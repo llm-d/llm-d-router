@@ -215,6 +215,20 @@
         {{- range .Values.router.epp.env }}
         {{- $eppEnvNames = append $eppEnvNames .name }}
         {{- end }}
+        {{- $predictorEnv := include "llm-d-router.latencyPredictor.env" . }}
+        {{- if .Values.router.epp.watchConfigFile }}
+          {{- $revisionEnvName := "EPP_STARTUP_CONFIG_REVISION" }}
+          {{- $userEnvNames := $eppEnvNames }}
+          {{- /* Check the rendered names because YAML can normalize predictor keys. */}}
+          {{- range $predictorEnv | fromYamlArray }}
+            {{- $userEnvNames = append $userEnvNames .name }}
+          {{- end }}
+          {{- if has $revisionEnvName $userEnvNames }}
+            {{- fail (printf "%s is reserved when router.epp.watchConfigFile is enabled" $revisionEnvName) }}
+          {{- end }}
+            - name: {{ $revisionEnvName }}
+              value: {{ include "llm-d-epp.startup-config-revision" . | quote }}
+        {{- end }}
         {{- if and (dig "limits" "memory" "" (.Values.router.epp.resources | default dict)) (not (has "GOMEMLIMIT" $eppEnvNames)) }}
             # Without a soft limit the Go GC lets garbage grow to twice the live heap,
             # which can pass the container limit and get the EPP OOM-killed.
@@ -234,7 +248,7 @@
                   key: {{ .key | quote }}
         {{- end }}
         {{- end }}
-        {{- include "llm-d-router.latencyPredictor.env" . | nindent 12 }}
+        {{- $predictorEnv | nindent 12 }}
         {{- if .Values.router.tracing.enabled }}
             - name: OTEL_SERVICE_NAME
               value: "llm-d-router/epp"

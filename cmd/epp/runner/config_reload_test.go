@@ -76,6 +76,117 @@ schedulingProfiles:
   - pluginRef: picker-a
 `
 
+func TestConfigStartupWaitsForExpectedRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stale  string
+		want   string
+		reason string
+	}{
+		{name: "upgrade", stale: "old", want: "new", reason: "found revision"},
+		{name: "rollback", stale: "new", want: "old", reason: "found revision"},
+		{name: "missing_file", want: "new", reason: "config file not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(startupConfigRevisionEnv, tc.want)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var startupLog string
+				ctx = log.IntoContext(ctx, funcr.New(func(_, args string) { startupLog = args }, funcr.Options{}))
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				writeConfig := func(revision string) {
+					t.Helper()
+					configText := startupConfigRevisionPrefix + revision + "\n" +
+						strings.ReplaceAll(reloadTestConfig, "picker-a", "picker-"+revision)
+					require.NoError(t, os.WriteFile(path+".new", []byte(configText), 0o600))
+					require.NoError(t, os.Rename(path+".new", path))
+				}
+				if tc.stale != "" {
+					writeConfig(tc.stale)
+				}
+				opts := runserver.NewOptions()
+				opts.ConfigFile = path
+				opts.WatchConfigFile = true
+				r := &Runner{}
+				done := make(chan error, 1)
+				go func() {
+					_, err := r.parseConfigurationPhaseOne(ctx, opts)
+					done <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("startup returned before the expected revision was projected: %v", err)
+				default:
+				}
+				require.Contains(t, startupLog, tc.reason)
+
+				writeConfig(tc.want)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				default:
+					t.Fatal("startup did not load the expected revision")
+				}
+				require.Equal(t, "picker-"+tc.want, r.startupSourceConfig.Plugins[0].Name)
+			})
+		})
+	}
+}
+
+func TestConfigStartupWaitCancels(t *testing.T) {
+	t.Setenv(startupConfigRevisionEnv, "expected")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		opts := runserver.NewOptions()
+		opts.ConfigFile = filepath.Join(t.TempDir(), "config.yaml")
+		opts.WatchConfigFile = true
+		r := &Runner{}
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.parseConfigurationPhaseOne(ctx, opts)
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Fatal("startup did not stop waiting when canceled")
+		}
+	})
+}
+
+func TestConfigStartupValidationRejectsStaleRevision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header string
+		reason string
+	}{
+		{name: "stale_revision", header: startupConfigRevisionPrefix + "stale\n", reason: `found revision "stale"`},
+		{name: "missing_header", reason: "file has no startup revision header"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(startupConfigRevisionEnv, "expected")
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.header+reloadTestConfig), 0o600))
+			opts := runserver.NewOptions()
+			opts.ConfigFile = path
+			opts.WatchConfigFile = true
+			opts.ValidateConfig = true
+			r := &Runner{}
+			_, err := r.parseConfigurationPhaseOne(t.Context(), opts)
+			require.ErrorContains(t, err, `expected startup config revision "expected", `+tc.reason)
+		})
+	}
+}
+
 func TestConfigFileReloadChangesPicker(t *testing.T) {
 	r, path, selectedEndpoint := runConfigWatcherForTest(t)
 	require.Equal(t, "endpoint-a", selectedEndpoint())

@@ -20,6 +20,10 @@ set -euo pipefail
 : "${EPP_IMAGE:?Set EPP_IMAGE to a tagged image with a registry, e.g. localhost/epp:reload}"
 [[ "$K8S_CONTEXT" == kind-* ]]
 [[ "$EPP_IMAGE" == */*:* && "$EPP_IMAGE" != *@* ]]
+if ! command -v yq >/dev/null; then
+    echo "yq v4 is required for the Helm config reload test" >&2
+    exit 1
+fi
 
 chart="$(dirname "${BASH_SOURCE[0]}")/../../config/charts/llm-d-router-standalone"
 namespace="epp-helm-reload-${RANDOM}"
@@ -66,10 +70,9 @@ for backend in blue green; do
 done
 "${kubectl[@]}" wait pod/blue pod/green --for=condition=Ready --timeout="${timeout}s"
 
-upgrade() {
+write_values() {
     local filter=$1 mutable_filter_backend=$2 repository=${EPP_IMAGE#*/}
-    helm upgrade --install "$release" "$chart" --kube-context "$K8S_CONTEXT" \
-        --namespace "$namespace" --wait --timeout "${timeout}s" -f - <<VALUES
+    cat >"$work/values.yaml" <<VALUES
 router:
   inferencePool:
     create: false
@@ -121,6 +124,11 @@ router:
       auth:
         enabled: false
 VALUES
+}
+
+upgrade() {
+    helm upgrade --install "$release" "$chart" --kube-context "$K8S_CONTEXT" \
+        --namespace "$namespace" --wait --timeout "${timeout}s" -f "$work/values.yaml"
     "${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
 }
 
@@ -167,21 +175,73 @@ assert_routes() {
     done <<< "$replicas"
 }
 
+epp_deployment() {
+    EPP_DEPLOYMENT="$release-epp" yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(EPP_DEPLOYMENT))'
+}
+
+stage_rollout() {
+    local manifest=$1 previous=$2 deadline pod candidates ready logs
+    # Apply the next pod template while the ConfigMap still supplies the old file.
+    "${kubectl[@]}" apply -f "$manifest"
+    deadline=$((SECONDS + timeout))
+    while (( SECONDS < deadline )); do
+        candidates="$(comm -13 <(cut -d ' ' -f 1 <<< "$previous") <(pods | cut -d ' ' -f 1))"
+        while read -r pod; do
+            [[ -n "$pod" ]] || continue
+            ready="$("${kubectl[@]}" get pod "$pod" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
+            if [[ "$ready" == True ]]; then
+                echo "Replacement pod $pod became ready before the intended config was published" >&2
+                return 1
+            fi
+            logs="$("${kubectl[@]}" logs "pod/$pod" -c epp --tail=20 2>/dev/null)" || continue
+            if grep -q 'Waiting for startup config revision' <<< "$logs"; then
+                echo "Replacement pod $pod is waiting for its expected config"
+                return 0
+            fi
+        done <<< "$candidates"
+        sleep 1
+    done
+    echo "No replacement pod reported waiting for its expected config" >&2
+    return 1
+}
+
+assert_replaced() {
+    local previous=$1 current=$2
+    if [[ -n "$(comm -12 <(cut -d ' ' -f 2 <<< "$previous" | sort) <(cut -d ' ' -f 2 <<< "$current" | sort))" ]]; then
+        echo "Startup config change retained an original EPP pod" >&2
+        return 1
+    fi
+}
+
 echo "Installing two EPP replicas with the blue profile"
-upgrade blue-filter green
+write_values blue-filter green
+upgrade
 initial="$(pods)"
 assert_routes "$initial" blue
 
 echo "Switching the existing profile to the green filter"
-upgrade mutable-filter green
+write_values mutable-filter green
+upgrade
 assert_routes "$initial" green
 [[ "$(pods)" == "$initial" ]] || { echo "Profile upgrade replaced a pod or restarted EPP" >&2; exit 1; }
 
+helm get manifest "$release" --kube-context "$K8S_CONTEXT" --namespace "$namespace" |
+    epp_deployment >"$work/rollback.yaml"
+
 echo "Changing the active filter's startup parameters to select blue"
-upgrade mutable-filter blue
+write_values mutable-filter blue
+helm template "$release" "$chart" --namespace "$namespace" --is-upgrade -f "$work/values.yaml" |
+    epp_deployment >"$work/upgrade.yaml"
+stage_rollout "$work/upgrade.yaml" "$initial"
+upgrade
 replacement="$(pods)"
-if [[ -n "$(comm -12 <(cut -d ' ' -f 2 <<< "$initial" | sort) <(cut -d ' ' -f 2 <<< "$replacement" | sort))" ]]; then
-    echo "Startup upgrade retained an original EPP pod" >&2
-    exit 1
-fi
+assert_replaced "$initial" "$replacement"
 assert_routes "$replacement" blue
+
+echo "Rolling back to the green startup settings"
+stage_rollout "$work/rollback.yaml" "$replacement"
+helm rollback "$release" 2 --kube-context "$K8S_CONTEXT" --namespace "$namespace" --wait --timeout "${timeout}s"
+"${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
+restored="$(pods)"
+assert_replaced "$replacement" "$restored"
+assert_routes "$restored" green
