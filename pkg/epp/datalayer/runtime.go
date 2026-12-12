@@ -449,6 +449,17 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 		}
 	}
 
+	return r.BindNotificationSources(mgr)
+}
+
+// HasNotificationSources reports whether Configure registered any notification source.
+func (r *Runtime) HasNotificationSources() bool {
+	return r.notification.Count() > 0
+}
+
+// BindNotificationSources binds every notification source to mgr. Start calls it; file-discovery
+// mode, which has no EPP controller manager, calls it with a manager that only runs these watches.
+func (r *Runtime) BindNotificationSources(mgr ctrl.Manager) error {
 	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())
 	err := r.notification.ForEach(func(srcName string, src fwkdl.NotificationSource) error {
 		var extractors []fwkdl.NotificationExtractor

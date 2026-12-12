@@ -467,14 +467,16 @@ that depends on a Kubernetes API server is inactive:
     controller.
   - The file is not re-read; the file-discovery `watchFile` option does
     not apply to it.
-- **`k8s-notification-source` data layer plugin** (and any other notification
-  source that needs the controller manager). The plugin loads from config
-  but is never bound to a manager, so it produces no events. Remove it from
-  `dataLayer.sources` when running in file discovery mode.
 
 If you copy a Kubernetes EPP config into a file-discovery deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
 at startup naming these inactive features.
+
+Data layer notification sources, such as `k8s-notification-source` and the
+Pod source `k8s-peer-discovery` registers, still run in file discovery mode.
+The EPP starts a manager that runs only their watches in the EPP namespace,
+so it needs Kubernetes API access (in-cluster or a kubeconfig) and RBAC to
+list and watch those objects.
 
 ### Pool namespace
 

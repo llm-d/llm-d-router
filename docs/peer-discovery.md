@@ -154,9 +154,6 @@ from its own goroutine, so the notifier's single-goroutine contract holds.
 The plugin closes `Ready()` when `Start` runs. Peers from the initial Pod
 list may arrive after that.
 
-The plugin needs the controller manager that owns the Pod watch, so the EPP
-fails at startup when it is configured in file-discovery mode.
-
 ### Parameters
 
 | Parameter | Type | Required | Description |
