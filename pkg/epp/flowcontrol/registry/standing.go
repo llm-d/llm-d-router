@@ -25,38 +25,70 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 )
 
-// standingState tracks whether one scope is standing: a request of it waited out the long budget, and it has
-// shown backlog since without a break as long as the short budget.
+// standingState tracks whether one scope is standing: a request of it waited out the long budget, or as many
+// callers gave up on its queue as it ever held queued, and it has shown backlog since without a break as long
+// as the short budget.
 type standingState struct {
 	longBudget, shortBudget time.Duration
 
 	mu          sync.Mutex
 	standingAt  time.Time
 	lastBacklog time.Time
+	// callersLeft counts the callers that gave up since the scope last showed no backlog for a short budget, and
+	// peakHeld is the most requests the scope held at once over the same time.
+	callersLeft int64
+	peakHeld    int64
 }
 
-// observe records whether the scope showed backlog at now. A standing scope stops standing once it has shown
-// none for a short budget: with a few dispatches per short budget, a queue held at that budget still
-// dispatches an occasional short wait.
-func (st *standingState) observe(backlogged bool, now time.Time) {
+// observe records whether the scope showed backlog at now, while it holds held queued requests. A standing
+// scope stops standing once it has shown none for a short budget: with a few dispatches per short budget, a
+// queue held at that budget still dispatches an occasional short wait. Only a band passes held; a flow counts
+// no callers.
+func (st *standingState) observe(backlogged bool, held int64, now time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if backlogged {
 		st.lastBacklog = now
-	} else if !st.standingAt.IsZero() && now.Sub(st.lastBacklog) >= st.shortBudget {
+	} else if now.Sub(st.lastBacklog) >= st.shortBudget {
 		st.standingAt = time.Time{}
+		st.callersLeft = 0
+		st.peakHeld = 0
 	}
+	st.peakHeld = max(st.peakHeld, held)
 }
 
-// enter records that a request of the scope waited out the long budget at now. The scope stands from the
-// first such request until it shows no backlog for a short budget.
+// enter makes the scope stand at now, unless it already does: a request of it waited out the long budget, or
+// as many callers gave up on its queue as its band ever held. It stands until it shows no backlog for a short
+// budget.
 func (st *standingState) enter(now time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.enterLocked(now)
+}
+
+func (st *standingState) enterLocked(now time.Time) {
 	if st.standingAt.IsZero() {
 		st.standingAt = now
 	}
 	st.lastBacklog = now
+}
+
+// callerLeft counts a caller of the scope that gave up at now, while the scope holds held queued requests. It
+// reports whether the scope stands: it holds requests, and as many callers have given up during its current
+// backlog as it held at its fullest. Until then its queue has taken in more requests than their callers gave
+// up, as it does while only a few callers are short of patience. The callers of one burst cannot reach that
+// number, because some of the burst is served, and the fullest queue does not shrink when its tail leaves at
+// once. Comparing two counts keeps the rule independent of the pool's rate.
+func (st *standingState) callerLeft(now time.Time, held int64) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.callersLeft++
+	st.peakHeld = max(st.peakHeld, held)
+	if held == 0 || st.callersLeft < st.peakHeld {
+		return false
+	}
+	st.enterLocked(now)
+	return true
 }
 
 // cutoff returns the latest enqueue time that has exhausted the standing budget, or zero until the scope
@@ -67,6 +99,8 @@ func (st *standingState) cutoff(now, regimeSince time.Time) time.Time {
 	defer st.mu.Unlock()
 	if !st.standingAt.IsZero() && regimeSince.After(st.standingAt) {
 		st.standingAt = time.Time{}
+		st.callersLeft = 0
+		st.peakHeld = 0
 	}
 	cutoff := now.Add(-st.shortBudget)
 	if st.standingAt.IsZero() || st.standingAt.After(cutoff) {
@@ -123,7 +157,8 @@ func (b *standingBand) recordDispatch(now time.Time) {
 		recent += n
 	}
 	b.mu.Unlock()
-	b.state.observe(b.backlog() >= recent, now)
+	held := b.backlog()
+	b.state.observe(held >= recent, held, now)
 }
 
 // standingQueue implements `contracts.StandingQueue`. It tracks the standing state of one flow with a
@@ -153,16 +188,16 @@ func newStandingQueue(longBudget, shortBudget time.Duration, clk clock.PassiveCl
 // band was empty too.
 func (s *standingQueue) Start() {
 	now := s.clock.Now()
-	s.state.observe(false, now)
+	s.state.observe(false, 0, now)
 	if s.band != nil && s.band.backlog() == 0 {
-		s.band.state.observe(false, now)
+		s.band.state.observe(false, 0, now)
 	}
 }
 
 // RecordDispatch records a dispatch. The flow shows backlog when the request waited at least half
 // the short budget.
 func (s *standingQueue) RecordDispatch(enqueued, now time.Time) {
-	s.state.observe(now.Sub(enqueued) >= s.state.shortBudget-s.state.shortBudget/2, now)
+	s.state.observe(now.Sub(enqueued) >= s.state.shortBudget-s.state.shortBudget/2, 0, now)
 	if s.band != nil {
 		s.band.recordDispatch(now)
 	}
@@ -177,6 +212,21 @@ func (s *standingQueue) LongBudgetExpired(enqueued, now time.Time) {
 	s.state.enter(now)
 	if s.band != nil {
 		s.band.state.enter(now)
+	}
+}
+
+// CallerLeft records that at now the caller of a request of the flow gave up: it cancelled the request in the
+// queue, with sinceDispatch zero, or left sinceDispatch after its dispatch and before any response body. It
+// counts a request that queued for at least the short budget and for at least as long as sinceDispatch: its
+// caller ran out of patience over the queue wait. The band, and with it the flow, stands once as many such
+// callers have given up during the band's backlog as the band held queued at its fullest. A queue outside a
+// band has no such count.
+func (s *standingQueue) CallerLeft(queued, sinceDispatch time.Duration, now time.Time) {
+	if queued < s.state.shortBudget || queued < sinceDispatch || s.band == nil {
+		return
+	}
+	if s.band.state.callerLeft(now, s.band.backlog()) {
+		s.state.enter(now)
 	}
 }
 

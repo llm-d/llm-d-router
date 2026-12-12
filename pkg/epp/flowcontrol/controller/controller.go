@@ -370,6 +370,25 @@ func (fc *FlowController) ReleaseDispatchReservation(requestID string) {
 	}
 }
 
+// RecordCallerLeft records that the caller of a request of the flow of key gave up after the request waited
+// queued in the queue: it cancelled the request there, with sinceDispatch zero, or left sinceDispatch after the
+// dispatch and before any response body. A band that sets standingRequestTTL counts such callers against the
+// most requests it held queued.
+func (fc *FlowController) RecordCallerLeft(key flowcontrol.FlowKey, queued, sinceDispatch time.Duration) {
+	managedQ, err := fc.registry.ManagedQueue(key)
+	if errors.Is(err, contracts.ErrPriorityBandNotFound) && key.Priority != 0 {
+		// withConnectionWithFallback queued the request at priority 0.
+		key.Priority = 0
+		managedQ, err = fc.registry.ManagedQueue(key)
+	}
+	if err != nil {
+		return // The flow was garbage collected, so it holds no backlog.
+	}
+	if standing := managedQ.StandingQueue(); standing != nil {
+		standing.CallerLeft(queued, sinceDispatch, fc.clock.Now())
+	}
+}
+
 // fallbackRequest wraps a FlowControlRequest to override its flow key, so a request that falls back to a different
 // priority is enqueued under the band that was actually leased rather than its original (unprovisioned) band.
 //
@@ -502,6 +521,10 @@ func (fc *FlowController) awaitFinalization(
 
 		cause := context.Cause(reqCtx)
 		item.Finalize(cause)
+		if item.FinalState().Outcome == types.QueueOutcomeEvictedContextCancelled {
+			// The caller gave up on a queued request.
+			fc.RecordCallerLeft(item.OriginalRequest().FlowKey(), fc.clock.Since(item.EnqueueTime()), 0)
+		}
 
 		// The processor will eventually discard this "zombie" item during its cleanup sweep.
 		return item.FinalState().Err

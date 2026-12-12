@@ -177,7 +177,8 @@ type ActiveFlowConnection interface {
 }
 
 // StandingQueue tracks whether a flow, and the priority band it belongs to, are standing: one of their requests
-// waited out the long queue-wait budget and backlog has continued since. A band that sets standingRequestTTL
+// waited out the long queue-wait budget, or callers left as many of the band's dispatched requests before a
+// response as the band held queued, and backlog has continued since. A band that sets standingRequestTTL
 // attaches one to each of its flow queues.
 //
 // Conformance: Implementations MUST be goroutine-safe.
@@ -192,6 +193,13 @@ type StandingQueue interface {
 	// LongBudgetExpired records that a request that entered the queue at enqueued waited out the long budget at
 	// now, which makes the flow and its band standing.
 	LongBudgetExpired(enqueued, now time.Time)
+
+	// CallerLeft records that at now the caller of a request gave up after the request had waited queued in the
+	// queue: it cancelled the request there, with sinceDispatch zero, or left sinceDispatch after the dispatch and
+	// before any response body. It counts when the request queued for at least the short budget and for at least
+	// as long as sinceDispatch. The band and the flow become standing once as many such callers have given up
+	// during the band's backlog as the band held queued at its fullest.
+	CallerLeft(queued, sinceDispatch time.Duration, now time.Time)
 
 	// ExpiryCutoff returns the latest enqueue time that has exhausted the standing budget of the flow or of its
 	// band, or zero while neither is standing. regimeSince is when the current period with endpoints began. A

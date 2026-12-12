@@ -35,6 +35,7 @@ import (
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
@@ -68,6 +69,7 @@ type realFlowControlOpts struct {
 	requestTTL      time.Duration // Defaults to one minute (effectively "never" for these tests).
 	bandMaxRequests uint64        // Zero means unbounded.
 	flowMaxRequests uint64        // Zero means unbounded.
+	standingTTL     time.Duration // Zero leaves the band without a standing budget.
 	clock           clock.WithTicker
 	onProbe         func()
 }
@@ -94,6 +96,14 @@ func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlow
 	if opts.flowMaxRequests > 0 {
 		bandOpts = append(bandOpts, fcregistry.WithBandMaxRequestsPerFlow(opts.flowMaxRequests))
 	}
+	requestTTL := opts.requestTTL
+	if requestTTL == 0 {
+		requestTTL = time.Minute
+	}
+	if opts.standingTTL > 0 {
+		bandOpts = append(bandOpts,
+			fcregistry.WithBandDefaultRequestTTL(requestTTL), fcregistry.WithBandStandingRequestTTL(opts.standingTTL))
+	}
 	band, err := fcregistry.NewPriorityBandConfig(0, defaults, bandOpts...)
 	require.NoError(t, err)
 	regCfg, err := fcregistry.NewConfig(defaults, fcregistry.WithPriorityBand(band))
@@ -101,10 +111,6 @@ func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlow
 	reg := fcregistry.NewFlowRegistry(regCfg, logr.Discard())
 	go reg.RunMaintenanceLoop(ctx)
 
-	requestTTL := opts.requestTTL
-	if requestTTL == 0 {
-		requestTTL = time.Minute
-	}
 	detector := &mockSaturationDetector{
 		SaturationFunc: func(context.Context, []fwkdl.Endpoint) float64 {
 			if opts.onProbe != nil {
@@ -378,4 +384,50 @@ func TestFlowControlAdmissionController_RealControllerSeam(t *testing.T) {
 		err := waitAdmit(t, admitAsync(ctx, h.ac, "shutdown-req"))
 		requireDropped(t, err, errcommon.ServiceUnavailable, errcommon.RequestDroppedReasonShuttingDown)
 	})
+}
+
+// TestDirector_CallersLeavingStartStandingBudget drives client disconnects through the director into a real
+// flow controller: once as many callers have left dispatched requests before any response body as the band
+// holds queued requests, the band applies its standing budget to those requests.
+func TestDirector_CallersLeavingStartStandingBudget(t *testing.T) {
+	t.Parallel()
+	const standingTTL = 200 * time.Millisecond
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	h := newRealFlowControlHarness(t, realFlowControlOpts{
+		saturation:  1.0,
+		candidates:  nonEmptyEndpoints(),
+		standingTTL: standingTTL,
+	})
+	director := NewDirectorWithConfig(nil, &mockScheduler{}, h.ac, nil, NewConfig(), "")
+	// callerLeaves ends a request of the queued requests' flow that waited two standing budgets in the queue.
+	callerLeaves := func() {
+		reqCtx := newSeamRequestContext("left-req")
+		reqCtx.Request.Headers = map[string]string{}
+		reqCtx.Response = &handlers.Response{Headers: map[string]string{}}
+		reqCtx.TargetPod = &fwkdl.EndpointMetadata{}
+		reqCtx.FlowControlAdmitted = true
+		reqCtx.FlowControlQueueDuration = 2 * standingTTL
+		reqCtx.RequestReceivedTimestamp = time.Now().Add(-2 * standingTTL)
+		reqCtx.TerminationCause = fwkrh.TerminationCauseClientDisconnect
+		director.HandleResponseBody(ctx, reqCtx, true)
+	}
+
+	queued := []<-chan error{
+		admitAsync(ctx, h.ac, "queued-1"), admitAsync(ctx, h.ac, "queued-2"), admitAsync(ctx, h.ac, "queued-3"),
+	}
+	require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 3 },
+		time.Second, time.Millisecond, "the requests should be queued")
+
+	callerLeaves()
+	callerLeaves()
+	select {
+	case err := <-queued[0]:
+		t.Fatalf("two callers leaving a band that holds three requests must not start the standing budget, got %v", err)
+	case <-time.After(3 * standingTTL):
+	}
+
+	callerLeaves()
+	for _, result := range queued {
+		requireDropped(t, waitAdmit(t, result), errcommon.ResourceExhausted, errcommon.RequestDroppedReasonTTLExpired)
+	}
 }

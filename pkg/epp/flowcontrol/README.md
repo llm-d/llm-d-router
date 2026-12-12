@@ -81,10 +81,21 @@ Tuning knobs, all under the `flowControl:` config section:
 * Per-band `standingRequestTTL` shortens the wait once the band's long budget is already expiring
   requests. Omit it or set it to `0s` to disable it. A positive value must be shorter than the band's
   effective `defaultRequestTTL`. With budgets of 30s and 3s, a flow and its band start standing when
-  one of the flow's requests waits out the 30s budget while the pool has endpoints. From then on the
-  expiry sweep applies the 3s budget from the later of enqueue or that moment. Until a request waits
-  out 30s, the band behaves as with `defaultRequestTTL` alone, so a burst or a short overload that
-  the long budget absorbs sees no extra 429s. A flow or band stops standing once it shows no backlog
+  one of the flow's requests waits out the 30s budget while the pool has endpoints. They also start
+  standing when callers give up sooner than 30s: once as many callers have given up on the band's
+  requests as the band held queued at its fullest, both since the band last showed no backlog for
+  3s. A caller gives up by cancelling a queued request or by disconnecting from a dispatched one
+  before any response body, and counts when its request queued for 3s or longer and for at least as
+  long as it then spent dispatched, so a caller that waited longer for the model server than in the
+  queue does not count. One burst over a pool with spare capacity does not reach that number,
+  whatever its size and however many of its callers leave: the head of the burst is served, and
+  callers that arrive behind it stop leaving once it has drained to their deadline. A steady
+  overload of ρ times capacity whose callers leave after D reaches it about 2ρD/(ρ-1) after it
+  starts, 60s at 1.5x and 220s at 1.1x for a D of 10s, by which time one queue of callers has left.
+  Patient callers in the band then get the short budget too. From then on the
+  expiry sweep applies the 3s budget from the later of enqueue or that moment. Until then the band
+  behaves as with `defaultRequestTTL` alone, so a burst or a short overload that the long budget
+  absorbs sees no extra 429s. A flow or band stops standing once it shows no backlog
   for 3s: a flow shows backlog when it dispatches a request that waited 1.5s or longer, and a band
   when it holds at least as many requests as it dispatched during the last 1.5s. The band-wide check
   covers traffic spread over many flows that each queue one request at a time, and while the band

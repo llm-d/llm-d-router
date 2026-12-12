@@ -847,9 +847,14 @@ type PriorityBandConfig struct {
 
 	// +optional
 	// StandingRequestTTL shortens the queue-wait budget once the band's DefaultRequestTTL is
-	// already expiring requests. A flow and its band start standing when one of the flow's
-	// requests waits out DefaultRequestTTL with endpoints available. From then on, queued requests
-	// receive the shorter budget from the later of enqueue or that moment. A flow or band stops
+	// already expiring requests or outlasts the band's callers. A flow and its band start standing
+	// when one of the flow's requests waits out DefaultRequestTTL with endpoints available, or when
+	// as many callers have given up on the band's requests as the band held queued at its fullest,
+	// both since the band last showed no backlog for StandingRequestTTL. A caller gives up by
+	// cancelling a queued request or by disconnecting from a dispatched one before any response
+	// body, and counts when its request queued for at least StandingRequestTTL and for at least as
+	// long as it then spent dispatched. From then on,
+	// queued requests receive the shorter budget from the later of enqueue or that moment. A flow or band stops
 	// standing once it shows no backlog for StandingRequestTTL: a flow shows backlog when it
 	// dispatches a request that waited at least half StandingRequestTTL, and a band when it holds
 	// at least as many requests as it dispatched during the last half StandingRequestTTL. Omitted

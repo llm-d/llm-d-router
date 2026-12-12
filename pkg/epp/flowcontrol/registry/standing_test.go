@@ -55,3 +55,12 @@ func TestStandingQueueKeepsShortBudgetThroughBriefRelief(t *testing.T) {
 	require.True(t, q.ExpiryCutoff(clk.Now(), time.Time{}).IsZero(),
 		"a short wait one short budget after the last long one ends the standing state")
 }
+
+func TestStandingQueueOutsideABandIgnoresCallersLeaving(t *testing.T) {
+	const long, short = 30 * time.Second, 3 * time.Second
+	clk := testclock.NewFakeClock(time.Unix(100, 0))
+	q := newStandingQueue(long, short, clk)
+	q.CallerLeft(long, 0, clk.Now())
+	require.True(t, q.ExpiryCutoff(clk.Now().Add(short), time.Time{}).IsZero(),
+		"a queue outside a band has no count of queued requests to compare with")
+}

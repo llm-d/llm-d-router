@@ -168,7 +168,9 @@ type PriorityBandConfig struct {
 	DefaultRequestTTL *time.Duration
 
 	// StandingRequestTTL enables a short queue-wait budget once a request of a flow has waited out
-	// DefaultRequestTTL. The flow and the band keep it until they show no backlog for StandingRequestTTL.
+	// DefaultRequestTTL, or as many callers have given up on the band's requests, queued or dispatched
+	// without a response yet, as the band held queued at its fullest. The flow and the band keep it
+	// until they show no backlog for StandingRequestTTL.
 	StandingRequestTTL time.Duration
 }
 
