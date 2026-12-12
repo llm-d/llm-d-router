@@ -18,6 +18,7 @@ package requestattributereporter
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -182,11 +183,32 @@ func TestPluginCreation(t *testing.T) {
 	}
 }
 
-// The config loader passes a nil decoder for an entry without parameters.
 func TestFactoryWithoutParameters(t *testing.T) {
-	_, err := RequestAttributeReporterPluginFactory("reporter", nil, plugin.NewEppHandle(t.Context(), nil))
-	if err == nil {
-		t.Fatal("expected an error for missing parameters")
+	tests := []struct {
+		name    string
+		decoder *json.Decoder
+	}{
+		{
+			name:    "nil_decoder",
+			decoder: nil,
+		},
+		{
+			name:    "strict_decoder_nil",
+			decoder: plugin.StrictDecoder(nil),
+		},
+		{
+			name:    "empty_json_object",
+			decoder: plugin.StrictDecoder(json.RawMessage("{}")),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := RequestAttributeReporterPluginFactory("reporter", tt.decoder, plugin.NewEppHandle(t.Context(), nil))
+			if err == nil {
+				t.Fatal("expected an error for missing parameters")
+			}
+		})
 	}
 }
 

@@ -102,7 +102,7 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 
 // CreateMissingDataProducers inspects the configured plugins, finds data keys
 // that are consumed (Required) but not produced, and auto-instantiates the
-// default DataProducer for each using nil parameters. Resolution is transitive:
+// default DataProducer for each with empty parameters. Resolution is transitive:
 // a producer created here may itself consume keys with registered defaults, so
 // creation repeats until no required key is missing.
 //
@@ -163,8 +163,8 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 			if !ok {
 				return fmt.Errorf("factory not found for default producer: %v, this is required by datakey: %v, which is consumed by: %v", defaultProducerNameOrType, key, consumerName)
 			}
-			// pass nil params as this is default instantiation.
-			plg, err := factory(defaultProducerNameOrType, nil, handle)
+			// Pass an empty-object decoder for default instantiation.
+			plg, err := factory(defaultProducerNameOrType, plugin.StrictDecoder(nil), handle)
 			if err != nil {
 				return fmt.Errorf("failed to instantiate data producer %q: %w, this is required by datakey: %v, which is consumed by: %v", defaultProducerNameOrType, err, key, consumerName)
 			}
