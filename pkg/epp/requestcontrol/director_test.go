@@ -917,6 +917,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 		propagatePriority         bool   // If true, enable requestHandler.propagatePriority on the director.
 		composeFairnessIDs        bool   // If true, enable requestHandler.composeFairnessIDs on the director.
 		requestStreamUsage        bool   // If true, enable requestHandler.requestStreamUsage on the director.
+		emitEndpointScores        bool   // If true, set EmitEndpointScores on the RequestContext.
 		wantUsageRequested        bool   // Asserted against returnedReqCtx.StreamUsageRequested.
 		fairnessIDHeader          string // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
 		wantFairnessID            string // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
@@ -1135,6 +1136,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 				m.scheduleResults = scoredScheduleResults
 			},
 			initialTargetModelName: model,
+			emitEndpointScores:     true,
 			wantReqCtx: &handlers.RequestContext{
 				ObjectiveKey:    objectiveName,
 				TargetModelName: model,
@@ -1154,6 +1156,30 @@ func TestDirector_HandleRequest(t *testing.T) {
 			inferenceObjectiveName: objectiveName,
 		},
 		{
+			name: "scored_endpoints_omit_scores_when_emit_disabled",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = scoredScheduleResults
+			},
+			initialTargetModelName: model,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000",
+			},
+			inferenceObjectiveName: objectiveName,
+		},
+		{
 			name: "a data-parallel rank is sent without fallback destinations and takes its address's best score",
 			reqBodyMap: map[string]any{
 				"model":  model,
@@ -1164,6 +1190,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 				m.scheduleResults = newRankScheduleResults()
 			},
 			initialTargetModelName: model,
+			emitEndpointScores:     true,
 			wantReqCtx: &handlers.RequestContext{
 				ObjectiveKey:    objectiveName,
 				TargetModelName: model,
@@ -2524,6 +2551,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 				}
 
 				reqCtx := &handlers.RequestContext{
+					EmitEndpointScores: test.emitEndpointScores,
 					Request: &handlers.Request{
 						ID: "epp-req-id-" + test.name,
 						Headers: map[string]string{

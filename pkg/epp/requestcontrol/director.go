@@ -1092,7 +1092,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	reqCtx.TargetPod = targets[0].GetMetadata()
 	reqCtx.TargetEndpoint = multiEndpointString
 
-	if len(primaryResult.ScoredCandidates) > 0 {
+	if reqCtx.EmitEndpointScores && len(primaryResult.ScoredCandidates) > 0 {
 		scores := make(map[string]float64, len(primaryResult.ScoredCandidates))
 		for _, scoredEndpoint := range primaryResult.ScoredCandidates {
 			curMetadata := scoredEndpoint.GetMetadata()
