@@ -200,6 +200,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
+		copyCompletionsPromptFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
 		// Completions never carries multimodal entries (see render.executeCompletions).
 		if len(ecParams) > 0 {
@@ -283,6 +284,18 @@ type prefillResponse struct {
 // the engine scheduler.
 func copyPrefillCacheFields(dst, src map[string]any) {
 	for _, field := range []string{reqcommon.FieldCacheSalt, reqcommon.FieldPriority} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
+	}
+}
+
+// copyCompletionsPromptFields copies the client fields vLLM uses to turn a
+// completions request into prompt tokens. Decode forwards the client body, so a
+// prefill without them computes KV for a different token sequence than the one
+// decode pulls it for.
+func copyCompletionsPromptFields(dst, src map[string]any) {
+	for _, field := range []string{reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens, reqcommon.FieldPromptEmbeds} {
 		if v, ok := src[field]; ok {
 			dst[field] = v
 		}
