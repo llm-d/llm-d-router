@@ -151,7 +151,7 @@ dataLayer:
 				{
 					name: "invalid json body",
 					requests: fwkepp.ReqRaw(
-						map[string]string{"hi": "mom"},
+						map[string]string{"hi": "mom", reqcommon.RequestIDHeaderKey: "test-request-id"},
 						"no healthy upstream",
 					),
 					pods: []eppharness.PodState{
@@ -159,7 +159,7 @@ dataLayer:
 					},
 					wantResponses: ExpectReject(
 						envoyTypePb.StatusCode_BadRequest,
-						"error extracting request body: invalid character 'o' in literal null (expecting 'u')",
+						"error extracting request body: invalid character 'o' in literal null (expecting 'u') (request_id: test-request-id)",
 					),
 				},
 				{
@@ -205,13 +205,14 @@ dataLayer:
 					name: "images edits: non-multipart content-type rejected",
 					requests: fwkepp.ReqRaw(
 						map[string]string{
-							":path":        "/v1/images/edits",
-							"content-type": "application/json",
+							":path":                      "/v1/images/edits",
+							"content-type":               "application/json",
+							reqcommon.RequestIDHeaderKey: "test-request-id",
 						},
 						`{"model":"my-model","prompt":"edit"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"images edits request must have a multipart/form-data content-type"),
+						"images edits request must have a multipart/form-data content-type (request_id: test-request-id)"),
 				},
 				{
 					name:               "no backend pods available",
@@ -223,20 +224,20 @@ dataLayer:
 				{
 					name: "request missing model field",
 					requests: fwkepp.ReqRaw(
-						map[string]string{"content-type": "application/json"},
+						map[string]string{"content-type": "application/json", reqcommon.RequestIDHeaderKey: "test-request-id"},
 						`{"prompt":"hello world"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"model not found in request body"),
+						"model not found in request body (request_id: test-request-id)"),
 				},
 				{
 					name: "messages API rejection uses the Anthropic envelope",
 					requests: fwkepp.ReqRaw(
-						map[string]string{":path": "/v1/messages", "content-type": "application/json"},
+						map[string]string{":path": "/v1/messages", "content-type": "application/json", reqcommon.RequestIDHeaderKey: "test-request-id"},
 						`{"model":"my-model","max_tokens":8}`,
 					),
 					wantResponses: ExpectRejectAnthropic(envoyTypePb.StatusCode_BadRequest,
-						"no parser registered matching path suffix for: /v1/messages"),
+						"no parser registered matching path suffix for: /v1/messages (request_id: test-request-id)"),
 				},
 
 				// --- Subsetting & Metadata ---
@@ -523,12 +524,6 @@ func trailerTerminatedModelRewriteCase(prio func(int) int) testCase {
 			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
 				Key: "x-went-into-resp-headers", RawValue: []byte("true"),
 			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key: "content-type", RawValue: []byte("text/event-stream"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key: "status", RawValue: []byte("200"),
-			}},
 		),
 		fwkepp.NewResponseStreamChunk(chunk, false),
 		fwkepp.NewResponseStreamChunk(heldBack, false),
@@ -572,19 +567,7 @@ var imagesEditsBody = strings.Join([]string{
 // expectImagesEditsRouteTo asserts the multipart request is routed to endpoint with its body
 // forwarded unchanged: multipart payloads are raw bytes, so no model rewrite is applied.
 func expectImagesEditsRouteTo(endpoint string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint,
-		[]byte(imagesEditsBody),
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: ":path", RawValue: []byte("/v1/images/edits"),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: "content-type", RawValue: []byte("multipart/form-data; boundary=" + imagesEditsBoundary),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
-		}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, []byte(imagesEditsBody))
 }
 
 // removeW3CTraceContextHeaders rewrites traced responses into the untraced shape

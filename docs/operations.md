@@ -86,6 +86,22 @@ before receiving each other's updates; this does not provide an atomic
 cluster-wide admission quota. Request-level `GetOrSet` coordination does not
 reserve capacity across different requests.
 
+How fresh the shared view is affects scheduling. With `redis-syncer`, each
+replica publishes every `syncInterval` and refreshes its copy of the other
+replicas' load only when it publishes, so the peer part of a score can be up to
+about two intervals old. During a burst, every replica then reads the same peer
+load and sends its requests to the same endpoints. In the measurements on
+[#3440](https://github.com/llm-d/llm-d-router/issues/3440), `active-request-scorer`
+with bursty arrivals had a higher TTFT p99 at the default `200ms` interval than
+with no syncer. To route bursty traffic with shared in-flight load, keep the
+shared view fresh: use
+[`p2p-syncer`](../pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/README.md)
+with an interval such as `20ms`, where a peer applies a change one `syncInterval`
+plus one network hop after it happens, or run `redis-syncer` with an interval of
+a few milliseconds and plan for the extra EPP and Redis CPU. `p2p-syncer` is
+Alpha, needs peer discovery, and does not support request-level `GetOrSet`
+coordination.
+
 During a Redis outage, EPP can start, and it keeps scheduling with the last peer
 state it read, plus its own live load, until Redis is reachable again. An EPP
 that has not read peer state yet uses local load only. Request-level

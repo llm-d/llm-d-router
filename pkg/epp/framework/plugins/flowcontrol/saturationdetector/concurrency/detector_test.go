@@ -421,7 +421,7 @@ func TestDetector_DispatchReservations(t *testing.T) {
 	reg := newLocalRegistry()
 	endpoint := newFakeEndpoint(reg, "endpoint-a")
 
-	t.Run("request mode dispatch reservations are idempotent but not counted", func(t *testing.T) {
+	t.Run("request mode counts pending dispatches idempotently", func(t *testing.T) {
 		t.Parallel()
 		detector := newDetector("test", config{mode: modeRequests, maxConcurrency: 8}, logr.Discard())
 
@@ -429,19 +429,15 @@ func TestDetector_DispatchReservations(t *testing.T) {
 			require.True(t, detector.ReserveDispatch(fmt.Sprintf("req-%d", i)))
 		}
 		require.False(t, detector.ReserveDispatch("req-0"), "duplicate reservation must be ignored")
-		// Dispatch reservations no longer contribute to saturation: InFlightLoad
-		// (with pick-time reservations) is the sole input for the
-		// pick-to-PreRequest window, so the saturation stays at the load-based
-		// value (0 here: the fake endpoint has no in-flight load).
-		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 
 		require.True(t, detector.ReleaseDispatch("req-0"))
 		require.False(t, detector.ReleaseDispatch("req-0"), "duplicate release must be ignored")
 		require.False(t, detector.ReleaseDispatch("unknown"), "unknown release must be ignored")
-		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+		require.InDelta(t, 0.625, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
 
-	t.Run("hybrid mode dispatch reservations are idempotent but not counted", func(t *testing.T) {
+	t.Run("hybrid mode uses pending request saturation as a lower bound", func(t *testing.T) {
 		t.Parallel()
 		detector := newDetector("test", config{
 			mode:                modeHybrid,
@@ -452,8 +448,7 @@ func TestDetector_DispatchReservations(t *testing.T) {
 		for i := range 6 {
 			detector.ReserveDispatch(fmt.Sprintf("hybrid-%d", i))
 		}
-		// Dispatch reservations no longer contribute to saturation.
-		require.InDelta(t, 0.0, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
+		require.InDelta(t, 0.75, detector.Saturation(ctx, []datalayer.Endpoint{endpoint}), 1e-6)
 	})
 
 	t.Run("token mode is unchanged", func(t *testing.T) {
@@ -501,19 +496,14 @@ func TestDetector_PeerDispatches(t *testing.T) {
 		want      float64
 		wantReads int
 	}{
-		// Local dispatch reservations no longer contribute: InFlightLoad
-		// includes pick-time reservations, so the local pick-to-PreRequest
-		// window is already counted through the load attribute. Peer
-		// dispatches still count: the local attribute does not include other
-		// replicas' requests.
-		{name: "peer_dispatches_count_toward_saturation", mode: modeRequests,
-			peers: &fakePeers{dispatching: 3, current: true}, want: 3.0 / 8, wantReads: 1},
+		{name: "peer_dispatches_count_as_pending", mode: modeRequests,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
 		{name: "stale_peer_view_is_ignored", mode: modeRequests,
-			peers: &fakePeers{dispatching: 3}, want: 0.0, wantReads: 1},
+			peers: &fakePeers{dispatching: 3}, want: 2.0 / 8, wantReads: 1},
 		{name: "peer_count_above_capacity_saturates_without_overflowing", mode: modeRequests,
-			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 8.0 / 8, wantReads: 1},
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 10.0 / 8, wantReads: 1},
 		{name: "hybrid_counts_peer_dispatches_in_the_request_ratio", mode: modeHybrid,
-			peers: &fakePeers{dispatching: 3, current: true}, want: 3.0 / 8, wantReads: 1},
+			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
 		{name: "tokens_mode_does_not_read_peer_dispatches", mode: modeTokens,
 			peers: &fakePeers{dispatching: 3, current: true}, want: 0},
 	}
@@ -535,7 +525,7 @@ func TestDetector_NilPeerViewClearsThePeers(t *testing.T) {
 	d := newDetectorWithLocalReservations(modeRequests)
 	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
 	d.SetPeerDemand(nil)
-	require.InDelta(t, 0.0, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+	require.InDelta(t, 2.0/8, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
 }
 
 // TestDetector_Lifecycle verifies the full state transition cycle.
@@ -1042,14 +1032,12 @@ func TestDetector_ConcurrencyStress(t *testing.T) {
 	reserved, outOfRange := race(detector.ReserveDispatch, func(int) bool { return true })
 	require.Equal(t, int64(numIDs), reserved, "each ID must be reserved exactly once")
 	require.False(t, outOfRange, "Saturation left [0, 1] during reservations")
-	// Dispatch reservations no longer contribute to saturation; the load-based
-	// value (0 for these endpoints) is the sole signal.
-	require.InDelta(t, 0.0, detector.Saturation(ctx, endpoints), 1e-9)
+	require.InDelta(t, 1.0, detector.Saturation(ctx, endpoints), 1e-9)
 
 	released, outOfRange := race(detector.ReleaseDispatch, func(i int) bool { return i%2 == 0 })
 	require.Equal(t, int64(numIDs/2), released, "each ID must be released exactly once")
 	require.False(t, outOfRange, "Saturation left [0, 1] during releases")
-	require.InDelta(t, 0.0, detector.Saturation(ctx, endpoints), 1e-9)
+	require.InDelta(t, 0.5, detector.Saturation(ctx, endpoints), 1e-9)
 }
 
 // TestDetector_NilMetadataEndpoint verifies that endpoints with nil metadata
@@ -1561,4 +1549,50 @@ func capacityGaugeValue(t *testing.T, detectorName, stage, unit string) float64 
 		}
 	}
 	return -1 // Series absent.
+}
+
+func TestDetector_ReservationsBoundSaturation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		configJSON string
+		want       bool
+	}{
+		{
+			name:       "default_requests_mode",
+			configJSON: `{}`,
+			want:       true,
+		},
+		{
+			name:       "explicit_requests_mode",
+			configJSON: `{"concurrencyMode":"requests"}`,
+			want:       true,
+		},
+		{
+			name:       "tokens_mode",
+			configJSON: `{"concurrencyMode":"tokens"}`,
+			want:       false,
+		},
+		{
+			name:       "hybrid_mode",
+			configJSON: `{"concurrencyMode":"hybrid"}`,
+			want:       false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p, err := ConcurrencyDetectorFactory("test-detector",
+				fwkplugin.StrictDecoder([]byte(tc.configJSON)),
+				fwkplugin.NewEppHandle(t.Context(), func() []types.NamespacedName { return nil }))
+			require.NoError(t, err)
+
+			bounded, ok := p.(flowcontrol.ReservationBoundedDetector)
+			require.True(t, ok, "concurrency detector must implement ReservationBoundedDetector")
+			require.Equal(t, tc.want, bounded.ReservationsBoundSaturation())
+		})
+	}
 }

@@ -129,8 +129,9 @@ behavior (`strip` by default):
 requestHandler:
   # "strip" (default): remove caller-supplied router-owned body fields.
   # "reject": return HTTP 400 for a text request that carries one of the fields.
-  # "trustCaller": keep the fields. Use this only for an EPP that clients cannot
-  # reach directly, such as an EPP behind the Coordinator.
+  # "trustCaller": keep the fields. Use this when only trusted callers, such as
+  # the Coordinator, can send requests to the gateway or standalone proxy in
+  # front of this EPP.
   bodyFieldsSanitizationPolicy: reject
 ```
 
@@ -179,6 +180,10 @@ requestHandler:
   grpcAllowedMethods:
   - /vllm.Control/GetModelInfo
 ```
+
+The EPP checks only the requests that pass through it.
+[Restrict access to model server ports](../config/charts/README.md#restrict-access-to-model-server-ports)
+has a `NetworkPolicy` for a direct call to a model server pod.
 
 #### Scheduling
 
@@ -390,7 +395,7 @@ a default, configure it explicitly.
 
 Scheduling:
 - When `schedulingProfiles` is omitted, a single `default` profile is created and populated with the
-  listed plugins that are filters, scorers, or pickers.
+  listed plugins that are filters, scorers, or pickers, in `plugins` order.
 - When there is exactly one profile (including the auto-created `default`) and no handler is configured, `single-profile-handler` is added.
 - A profile that lacks a picker gets the first `max-score-picker` in `plugins`, or the first picker in
   `plugins` when none is a `max-score-picker`. When no picker is configured, `max-score-picker` is added.
@@ -551,10 +556,17 @@ with weighted targets for A/B tests and canary rollouts.
 
 ### Current Assumptions
 
-- Single `InferencePool` and single `EPP` due to Envoy limitations
-- Model-based filtering can be handled within EPP
-- Currently only one base model **per `InferencePool`** is supported.
-  Multiple models are supported via multiple `InferencePools`.
+- An `InferencePool` selects the model-serving pods for one base model. To serve
+  several base models in one cluster, deploy one pool and an associated EPP
+  deployment for each model.
+- In Gateway mode, pools can share a Gateway. Configure distinct `HTTPRoute`
+  matches on that Gateway and point each rule's backend reference to the
+  intended pool. For example, the Gateway chart's `httpRoute.baseModel`
+  matches the `X-Gateway-Base-Model-Name` HTTP header. This match does not
+  inspect the JSON request body.
+- Size each pool's EPP from its traffic, prefix-matching configuration, and
+  number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
+  for resource and replica sizing, including high availability.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and

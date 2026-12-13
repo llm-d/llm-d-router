@@ -360,7 +360,7 @@ func countMediaInputs(field string, data json.RawMessage) (int, error) {
 		return 1, nil
 	}
 	count := 0
-	ok, err := parserutil.VisitArrayElements(trimmed, func(elem json.RawMessage) error {
+	ok, err := reqcommon.VisitJSONArrayElements(trimmed, func(elem json.RawMessage) error {
 		if len(elem) > 0 && elem[0] == '[' {
 			return fmt.Errorf("unsupported generate request: batched %s is not supported", field)
 		}
@@ -558,6 +558,9 @@ func hasAnyNonEmptyString(values []string) bool {
 }
 
 type sgLangResponse struct {
+	// Index is the sample index of a streamed parallel-sampling event, absent
+	// (zero) for a single-sample request.
+	Index    int      `json:"index"`
 	MetaInfo metaInfo `json:"meta_info"`
 }
 
@@ -640,8 +643,11 @@ func isEventStream(headers map[string]string) bool {
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal
-// SGLang /generate events. Cross-chunk completion_tokens summing for n > 1
-// streaming responses is left to a follow-up.
+// SGLang /generate events. Usage is that of the first sample that finished in
+// the chunk. With sampling_params.n above 1 each sample streams under its own
+// index and reports only its own completion count on its final event, so every
+// finished sample is also listed in SampleCompletionTokens for the EPP to sum
+// across chunks.
 func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 	parsed := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
@@ -650,14 +656,21 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		parsed.StreamedEvents++
-		var resp sgLangResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		var event sgLangResponse
+		if err := json.Unmarshal(data, &event); err != nil {
 			continue
 		}
-		if hasJSONValue(resp.MetaInfo.FinishReason) {
-			if usage := resp.MetaInfo.tokenUsage(); usage != nil {
-				parsed.Usage = usage
+		if !hasJSONValue(event.MetaInfo.FinishReason) {
+			continue
+		}
+		if parsed.Usage == nil {
+			parsed.Usage = event.MetaInfo.tokenUsage()
+		}
+		if event.MetaInfo.CompletionTokens != nil {
+			if parsed.SampleCompletionTokens == nil {
+				parsed.SampleCompletionTokens = make(map[int]int, 1)
 			}
+			parsed.SampleCompletionTokens[event.Index] = *event.MetaInfo.CompletionTokens
 		}
 	}
 	return parsed

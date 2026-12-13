@@ -70,6 +70,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -200,6 +201,13 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	return true
 }
 
+// ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
+// reservations, and hybrid mode evaluates token and per-endpoint ratios that reservations do not
+// update.
+func (d *detector) ReservationsBoundSaturation() bool {
+	return d.config.mode == modeRequests
+}
+
 // getIncomingTokens returns the uncached tokens the current request would add to the endpoint.
 func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 	if val, ok := m.Get(d.uncachedRequestTokensDataKey); ok {
@@ -267,11 +275,11 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		// Token saturation counts no dispatches, so it skips the peer view.
 		return ratio(tokInflight, tokCapacity)
 	}
-	peerDispatches := int64(0)
+	pendingDispatches := d.pendingDispatches.Load()
 	if peers := d.peers.Load(); peers != nil {
 		if dispatching, ok := peers.DispatchingRequests(); ok {
 			// Any count at or above capacity saturates the pool, so the bound changes no decision.
-			peerDispatches = int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
 		}
 	}
 
@@ -281,19 +289,18 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 			return 1.0
 		}
 		// The aggregate ratios cover endpoints whose capacity exceeds the average.
-		// InFlightLoad already includes pick-time reservations (the
-		// inflight-load-producer records each pick at scheduling time), so the
-		// pick-to-PreRequest window is counted exactly once through the load
-		// attribute; local dispatch reservations are no longer added to avoid
-		// double-counting that window. Peer dispatches are still added because
-		// the local attribute does not include other replicas' requests.
+		// Local dispatch reservations cover the window from flow-control
+		// dispatch to the pick (or to PreRequest for configurations without
+		// pick-time reservations); the director hands the reservation off to
+		// the pick-time reservation as soon as the pick lands, so a request
+		// is counted exactly once from dispatch to completion.
 		return max(
 			hybridSatSum/float64(endpointCount),
-			ratio(reqInflight+peerDispatches, reqCapacity),
+			ratio(reqInflight+pendingDispatches, reqCapacity),
 			ratio(tokInflight, tokCapacity),
 		)
 	default:
-		return ratio(reqInflight+peerDispatches, reqCapacity)
+		return ratio(reqInflight+pendingDispatches, reqCapacity)
 	}
 }
 

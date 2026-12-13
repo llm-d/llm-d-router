@@ -43,6 +43,12 @@ func (s *ReloadableScheduler) Schedule(ctx context.Context, request *fwksched.In
 	return s.active.Load().scheduler.Schedule(ctx, request, candidateEndpoints)
 }
 
+// ReservesAtPick reports the active generation's pick-time reservation
+// behavior; see Scheduler.ReservesAtPick.
+func (s *ReloadableScheduler) ReservesAtPick() bool {
+	return s.active.Load().scheduler.ReservesAtPick()
+}
+
 // Replace publishes scheduler as the next active generation.
 //
 // The replacement scheduler carries its own pick mutex: requests already

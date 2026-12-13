@@ -172,16 +172,14 @@ type PodCache struct {
 	mu sync.Mutex
 	// entries is ordered least recently added first.
 	entries []EntryRef
-	// capacity bounds len(entries); see overflowVictim for the entry an
-	// add beyond it evicts.
-	capacity int
 }
 
 // addAll inserts records with LRU semantics: an existing entry refreshes its
 // recency, a new entry appends, and overflow evicts the entry overflowVictim
-// selects. It returns the entry-count change, the count of pods dropped by
+// selects. capacity bounds len(entries); a non-positive capacity leaves it
+// unbounded. It returns the entry-count change, the count of pods dropped by
 // the capacity bound, and the growth of the entry-slice capacity.
-func (pc *PodCache) addAll(recs []EntryRef) (delta, truncated, slots int) {
+func (pc *PodCache) addAll(recs []EntryRef, capacity int) (delta, truncated, slots int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	before := cap(pc.entries)
@@ -198,7 +196,7 @@ func (pc *PodCache) addAll(recs []EntryRef) (delta, truncated, slots int) {
 		if found {
 			continue
 		}
-		if pc.capacity > 0 && len(pc.entries) >= pc.capacity {
+		if capacity > 0 && len(pc.entries) >= capacity {
 			victim := pc.overflowVictim(rec.Speculative)
 			if victim < 0 {
 				continue
@@ -445,7 +443,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	for _, requestKey := range requestKeys {
 		podCache, found := m.data.Get(requestKey)
 		if !found {
-			newPodCache := &PodCache{capacity: m.podCacheSize}
+			newPodCache := &PodCache{}
 
 			// Try to add, but use existing if another thread added it first
 			// This is a bounded retry (1) - not perfectly safe but for practical use-cases and scenarios
@@ -463,7 +461,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 			}
 		}
 
-		delta, truncated, slots := podCache.addAll(records)
+		delta, truncated, slots := podCache.addAll(records, m.podCacheSize)
 		m.entries.Add(int64(delta))
 		m.entrySlots.Add(int64(slots))
 		if truncated > 0 {
@@ -544,7 +542,9 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		for i, key := range keys {
 			rks, found := m.engineToRequestKeys.Peek(key)
 			if !found {
-				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				if traceLogger.Enabled() {
+					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				}
 				continue
 			}
 			groups[i] = rks
@@ -590,14 +590,18 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		}
 		return
 	}
 
 	removedEntries, isEmpty := podCache.removeAll(entries)
 	m.entries.Add(-int64(removedEntries))
 
-	traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	if traceLogger.Enabled() {
+		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	}
 
 	if !isEmpty {
 		return

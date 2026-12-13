@@ -22,7 +22,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"regexp"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -40,13 +39,6 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
-
-// validRequestID bounds a client-supplied x-request-id to alphanumerics and
-// dashes, at most 128 characters. handleInference replaces a header that fails
-// the match with a generated UUID before it reaches error responses; the
-// request-logging middleware redacts it. This keeps attacker-controlled content
-// out of both surfaces.
-var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	receivedAt := time.Now()
@@ -116,7 +108,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
@@ -126,7 +118,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// is logged.
 	reject := func(status int, msg string) {
 		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
-		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+		rejectInference(reqLog, cw, apiType, status, reqcommon.WithRequestID(msg, requestID))
 	}
 
 	var err error
@@ -386,11 +378,11 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
-		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
+		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
-		return http.StatusServiceUnavailable, fmt.Sprintf("%s service unavailable (request_id: %s)", upstream.Step, requestID)
+		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
@@ -403,9 +395,9 @@ func classifyPipelineError(err error, requestID string) (int, string) {
 // when the body has none.
 func upstreamRejectionMessage(upstream *pipeline.UpstreamError, requestID string) string {
 	if msg := reqcommon.APIErrorMessage([]byte(upstream.Body)); msg != "" {
-		return fmt.Sprintf("%s (request_id: %s)", msg, requestID)
+		return reqcommon.WithRequestID(msg, requestID)
 	}
-	return fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
+	return reqcommon.WithRequestID(fmt.Sprintf("%s rejected the request: HTTP %d", upstream.Step, upstream.StatusCode), requestID)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
