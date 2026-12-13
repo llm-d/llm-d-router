@@ -60,10 +60,12 @@ type (
 		// Defaults to "num_gpu_blocks" if empty.
 		CacheNumBlocksLabelName string `json:"cacheNumBlocksLabelName,omitempty"`
 		// CacheBlockSizeSpec defines the metric specification string for retrieving block size directly
-		// as a gauge value (alternative to CacheInfoSpec labels).
+		// as a gauge value (alternative to CacheInfoSpec labels). Optional: an absent family leaves
+		// CacheBlockSize unchanged and logs no error.
 		CacheBlockSizeSpec string `json:"cacheBlockSizeSpec,omitempty"`
 		// CacheNumBlocksSpec defines the metric specification string for retrieving num GPU blocks directly
-		// as a gauge value (alternative to CacheInfoSpec labels).
+		// as a gauge value (alternative to CacheInfoSpec labels). Optional: an absent family leaves
+		// CacheNumBlocks unchanged and logs no error.
 		CacheNumBlocksSpec string `json:"cacheNumBlocksSpec,omitempty"`
 		// CacheTotalTokensSpec defines the metric specification string for the KV cache capacity in
 		// tokens of the engine's offload-extended cache (e.g. SGLang's HiCache host pool). Optional:
