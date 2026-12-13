@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
@@ -155,14 +154,11 @@ func (s *Server) runConcurrentPD(
 			log.FromContext(r.Context()).Error(err, "failed to flush cached token response writer", "connector", connector)
 		}
 	}
-	// streamUsageFinish flushes the usage writer the prefill goroutine commits a
-	// streamed response through; unset when there is none.
-	var streamUsageFinish atomic.Pointer[func() error]
-	defer func() {
-		if finish := streamUsageFinish.Load(); finish != nil {
-			flushUsage(*finish)
-		}
-	}()
+	if deferred != nil {
+		defer func() {
+			flushUsage(deferred.finishCommitted)
+		}()
+	}
 
 	prefillHandler, err := s.prefillerProxyHandler(prefillHost)
 	if err != nil {
@@ -243,12 +239,11 @@ func (s *Server) runConcurrentPD(
 					// Prefill is done, so the count is known: decode's held output
 					// reaches the client through a writer that applies it.
 					dst := w
+					var finish func() error
 					if prefillCached != nil {
-						var finish func() error
 						dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, true)
-						streamUsageFinish.Store(&finish)
 					}
-					if deferred.commit(dst) {
+					if deferred.commitWithFinish(dst, finish) {
 						prefillResult <- nil
 					}
 				}
