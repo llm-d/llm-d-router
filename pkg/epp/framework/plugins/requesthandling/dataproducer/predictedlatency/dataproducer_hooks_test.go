@@ -228,6 +228,7 @@ func TestProduce_RunningRequestWithoutTPOTSLO(t *testing.T) {
 		{name: "no_running_request", wantTPOTValid: true, wantHeadroom: 5},
 		{name: "one_with_a_tighter_tpot_slo", running: []float64{20}, wantHeadroom: -5},
 		{name: "one_with_a_tighter_tpot_slo_and_one_without", running: []float64{20, 0}, wantHeadroom: -5},
+		{name: "request_without_tpot_slo_added_first", running: []float64{0, 20}, wantHeadroom: -5},
 		{name: "none_with_a_tpot_slo", running: []float64{0}, wantTPOTValid: true, wantHeadroom: 5},
 	}
 
