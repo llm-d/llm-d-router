@@ -31,6 +31,7 @@ A model server that runs several engines in one Pod exposes one series per engin
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
 -   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
+-   The SGLang decode prealloc queue attribute (`sglang_decode_prealloc_queue_reqs`) is the sum over the matching series, so it covers every engine rank of the Pod.
 
 An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
 
@@ -87,6 +88,8 @@ vLLM 0.28.0 or later reports these counters, and only when it runs with `Tiering
 No built-in plugin reads these attributes by default. `endpoint-attribute-scorer` reads them through `attributeKey`; `endpoint-attribute-filter` reads them through `attribute`. The values are cumulative counters.
 
 The built-in `vllm` config stores the number of open WebSocket connections as the `ActiveWebSockets` scalar attribute, read from `vllm:websocket_connections_active`. vLLM reports this metric only when the served model supports the realtime endpoint (`/v1/realtime`). An endpoint that has never reported it has no `ActiveWebSockets` attribute. To drop endpoints above a connection limit, use the [endpoint attribute filter](../../../scheduling/filter/endpointattribute/README.md) with `attribute: ActiveWebSockets`.
+
+The built-in `sglang` config stores the number of decode requests waiting on KV preallocation as the `sglang_decode_prealloc_queue_reqs` scalar attribute (`SGLangDecodePreallocQueueReqsDataKey`), read from `sglang:num_decode_prealloc_queue_reqs{priority=""}` with `aggregation: sum` and `optional: true`. SGLang reports this metric only on disaggregated decode workers; unified and prefill-only workers omit it without an extraction error, and an endpoint that has never reported it has no `sglang_decode_prealloc_queue_reqs` attribute. Consumers can read it via `endpoint-attribute-scorer` (`attributeKey: sglang_decode_prealloc_queue_reqs`) or `endpoint-attribute-filter` (`attribute: sglang_decode_prealloc_queue_reqs`).
 
 ## Configuration
 
