@@ -324,3 +324,45 @@ func TestAssign_OverflowGuardBalancesBeyondCap(t *testing.T) {
 	assert.Equal(t, map[string]int{"pod1": 4, "pod2": 4}, counts(entries),
 		"members beyond k*replicas must rebalance evenly rather than drop")
 }
+
+// A screener (e.g. endpoint-pin-screener) can narrow one request's candidates.
+// When such a request opens the window but is not placed, the groups after it
+// must still spread over their own candidates.
+func TestAssign_GroupsSpreadWhenWindowOpensWithNarrowedRequest(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4")}
+	pinned := group(1, []prefixhash.BlockHash{5, 5, 5}, replicas[3:])
+	groupA := group(4, []prefixhash.BlockHash{1, 2, 3}, replicas)
+	groupB := group(4, []prefixhash.BlockHash{9, 9, 9}, replicas)
+
+	assign(concat(pinned, groupA, groupB), unlimitedPerReplica, 0, false)
+
+	assert.Empty(t, assignedName(pinned[0]))
+	assert.Equal(t, map[string]int{"pod1": 4, "pod2": 4}, counts(concat(groupA, groupB)))
+}
+
+// Units whose requests can reach different replicas are each placed on a
+// replica of their own candidates.
+func TestAssign_GroupsStayOnTheirCandidates(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4")}
+	groupA := group(4, []prefixhash.BlockHash{1, 2, 3}, replicas[:2])
+	groupB := group(4, []prefixhash.BlockHash{9, 9, 9}, replicas[2:])
+
+	assign(concat(groupA, groupB), unlimitedPerReplica, 0, false)
+
+	assert.Equal(t, map[string]int{"pod1": 4}, counts(groupA))
+	assert.Equal(t, map[string]int{"pod3": 4}, counts(groupB))
+}
+
+// disaggregatedset-rollout-screener draws a revision per request, so the
+// samples of one prompt can reach disjoint endpoints. Each side still
+// co-locates on its own candidates.
+func TestAssign_GroupSplitAcrossRevisionsColocatesPerSide(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4")}
+	revA := group(3, []prefixhash.BlockHash{1, 2, 3}, replicas[:2])
+	revB := group(2, []prefixhash.BlockHash{1, 2, 3}, replicas[2:])
+
+	assign(concat(revA[:1], revB[:1], revA[1:], revB[1:]), unlimitedPerReplica, 0, false)
+
+	assert.Equal(t, map[string]int{"pod1": 3}, counts(revA))
+	assert.Equal(t, map[string]int{"pod3": 2}, counts(revB))
+}

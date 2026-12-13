@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
@@ -148,7 +149,6 @@ outer:
 func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	groups := map[string][]*entry{}
 	order := []string{}
-	var replicas []fwksched.Endpoint
 	for _, e := range entries {
 		key := groupKey(e.hashes)
 		if key == "" {
@@ -158,17 +158,17 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			order = append(order, key)
 		}
 		groups[key] = append(groups[key], e)
-		if replicas == nil {
-			replicas = e.pods
-		}
-	}
-	if len(replicas) == 0 {
-		return
 	}
 
 	shared := sharedPrefixKeys(groups, order, minColocateBlocks)
 	var groupUnits, singleUnits []string
 	counts := map[string]int{} // prefix-block count per placed unit, computed once
+	// Screeners narrow candidates per request, so a unit is split into parts
+	// whose members share a candidate, and each part is placed only on those.
+	// The fair share spans the candidates of every part.
+	parts := map[string][]unitPart{}
+	var replicas []fwksched.Endpoint
+	seen := map[fwkdl.ID]bool{}
 	for _, key := range order {
 		switch {
 		case len(groups[key]) >= 2:
@@ -179,8 +179,17 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			continue
 		}
 		counts[key] = totalBlocks(groups[key][0].hashes)
+		parts[key] = splitByReach(groups[key])
+		for _, part := range parts[key] {
+			for _, r := range part.pods {
+				if id := r.GetMetadata().ID; !seen[id] {
+					seen[id] = true
+					replicas = append(replicas, r)
+				}
+			}
+		}
 	}
-	if len(groupUnits) == 0 && len(singleUnits) == 0 {
+	if len(replicas) == 0 {
 		return
 	}
 
@@ -207,11 +216,58 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	// Groups first, then prefix-sharing singletons: same order as before, without
 	// allocating a combined slice.
 	for _, key := range groupUnits {
-		placeGroup(groups[key], replicas, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		for _, part := range parts[key] {
+			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		}
 	}
 	for _, key := range singleUnits {
-		placeGroup(groups[key], replicas, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		for _, part := range parts[key] {
+			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		}
 	}
+}
+
+// unitPart is a set of a unit's members and the endpoints all of them can reach.
+type unitPart struct {
+	members []*entry
+	pods    []fwksched.Endpoint
+}
+
+// splitByReach adds each member to the first part it shares an endpoint with,
+// narrowing that part's endpoints, or starts a new part. Members with the same
+// candidates stay in one part.
+func splitByReach(members []*entry) []unitPart {
+	var parts []unitPart
+next:
+	for _, m := range members {
+		for i := range parts {
+			if common := commonPods(parts[i].pods, m.pods); len(common) > 0 {
+				parts[i].members = append(parts[i].members, m)
+				parts[i].pods = common
+				continue next
+			}
+		}
+		parts = append(parts, unitPart{members: []*entry{m}, pods: m.pods})
+	}
+	return parts
+}
+
+// commonPods returns the endpoints of a that are also in b, in a's order.
+func commonPods(a, b []fwksched.Endpoint) []fwksched.Endpoint {
+	if slices.EqualFunc(a, b, func(x, y fwksched.Endpoint) bool { return x.GetMetadata().ID == y.GetMetadata().ID }) {
+		return a // the common case: every request has the same candidates
+	}
+	inB := make(map[fwkdl.ID]bool, len(b))
+	for _, p := range b {
+		inB[p.GetMetadata().ID] = true
+	}
+	var common []fwksched.Endpoint
+	for _, p := range a {
+		if inB[p.GetMetadata().ID] {
+			common = append(common, p)
+		}
+	}
+	return common
 }
 
 // sortByPrefixLen orders keys by descending prefix-block count (stable).
