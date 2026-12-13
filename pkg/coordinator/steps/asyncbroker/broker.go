@@ -227,7 +227,7 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 	// without a configured objective mapping.
 	reqCtx.OriginalHeaders.Del(s.cfg.ObjectiveHeader)
 	reqCtx.OriginalHeaders.Del(s.cfg.FairnessHeader)
-	if pair, ok := s.cfg.Objectives[tier]; ok {
+	if pair, ok := s.cfg.Objectives[strings.ToLower(tier)]; ok {
 		objective := pair.Reserved
 		if classification == asyncClassificationOverflow {
 			objective = pair.Overflow
