@@ -360,6 +360,31 @@ func TestResponsesPayloadWire_Tools(t *testing.T) {
 	}`, string(body))
 }
 
+// A tool schema number that does not fit a float64 is kept verbatim in the
+// render request instead of dropping the tools.
+func TestResponsesPayloadWire_ToolsKeepOutOfRangeNumbers(t *testing.T) {
+	r := &fwkrequest.ResponsesRequest{
+		Input: "hi",
+		Tools: json.RawMessage(`[{"type":"function","name":"f","parameters":{"type":"number","maximum":1e400}}]`),
+	}
+	got, err := responsesPayload(r)
+	require.NoError(t, err)
+	body, err := got.Marshal()
+	require.NoError(t, err)
+	// assert.JSONEq cannot parse 1e400 either; maps marshal with sorted keys.
+	assert.Contains(t, string(body),
+		`"tools":[{"function":{"name":"f","parameters":{"maximum":1e400,"type":"number"}},"type":"function"}]`)
+}
+
+// Tools that cannot be decoded fail the render request instead of being
+// dropped from it, which would undercount the prompt.
+func TestResponsesPayloadWire_UndecodableToolsError(t *testing.T) {
+	for _, tools := range []string{`[{"type":"function",}]`, `[] []`} {
+		_, err := responsesPayload(&fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(tools)})
+		assert.ErrorContains(t, err, "responses tools", "tools %s", tools)
+	}
+}
+
 func TestResponsesPayloadWire_EmptyInputErrors(t *testing.T) {
 	_, err := responsesPayload(&fwkrequest.ResponsesRequest{})
 	assert.ErrorContains(t, err, "no renderable input")

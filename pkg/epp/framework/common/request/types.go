@@ -460,7 +460,7 @@ type ChatCompletionsRequest struct {
 	Messages []Message `json:"messages,omitempty"`
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
-	// JSON Schema is not decoded. A non-array tools value is still rejected.
+	// JSON Schema is not decoded. A non-array tools value is rejected.
 	Tools []json.RawMessage `json:"tools,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
 	// Documents holds each document as raw JSON, for the same reason as Tools.

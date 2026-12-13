@@ -2115,7 +2115,7 @@ func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
 	const doc = `{"title":"t","text":"body"}`
 
-	t.Run("chat completions", func(t *testing.T) {
+	t.Run("chat_completions", func(t *testing.T) {
 		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `],"documents":[` + doc + `]}`
 		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathChatCompletions})
 		if err != nil {

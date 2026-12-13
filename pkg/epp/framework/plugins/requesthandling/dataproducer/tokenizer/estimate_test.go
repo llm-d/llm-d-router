@@ -951,11 +951,6 @@ func TestEstimateBackend_ResponsesAgenticItemsCounted(t *testing.T) {
 	assert.Greater(t, withSummary, empty, "reasoning summary must count toward the estimate")
 }
 
-// TestEstimateBackend_ResponsesSkipsUnrecognizedItems documents that an item
-// of a type this code does not know contributes nothing, rather than
-// guessing at its shape. function_call, function_call_output, and reasoning
-// have known shapes and contribute their text-bearing fields (see
-// TestEstimateBackend_ResponsesAgenticItemsCounted).
 // TestEstimateBackend_ResponsesTools checks that raw Responses tools seed the
 // prefix stream compacted, and that a literal null tools field adds nothing,
 // the same as an absent one.
@@ -981,6 +976,11 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 		"insignificant whitespace in tools must not change the stream")
 }
 
+// TestEstimateBackend_ResponsesSkipsUnrecognizedItems documents that an item
+// of a type this code does not know contributes nothing, rather than
+// guessing at its shape. function_call, function_call_output, and reasoning
+// have known shapes and contribute their text-bearing fields (see
+// TestEstimateBackend_ResponsesAgenticItemsCounted).
 func TestEstimateBackend_ResponsesSkipsUnrecognizedItems(t *testing.T) {
 	body := &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
 		Input: []any{
