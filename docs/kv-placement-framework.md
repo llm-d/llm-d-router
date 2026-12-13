@@ -1,5 +1,6 @@
 # KV Placement Policy Framework in EPP
 
+- **Authors:** Kaushik Mitra ([kaushikmitr](https://github.com/kaushikmitr)), Maroon Ayoub ([vMaroon](https://github.com/vMaroon))
 - **Status:** Proposed
 - **Date:** 2026-12-11
 - **Target components:** `llm-d-router` EPP (new `KVPlacementPolicy` and `KVExecutor` plugin types, a location registry in the data layer)
