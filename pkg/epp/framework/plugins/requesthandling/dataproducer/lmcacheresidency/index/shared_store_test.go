@@ -82,18 +82,16 @@ func TestSharedStore(t *testing.T) {
 		t.Errorf("index entries = %v", ids)
 	}
 
-	if ok := s.remove(key(1), "ns:e:a", coord.TierL1, ""); !ok {
-		t.Error("remove of the L1 placement: not removed")
-	}
-	if ok := s.remove(key(1), "ns:e:a", coord.TierL1, ""); ok {
-		t.Error("second remove: removed again")
+	s.remove(key(1), "ns:e:a", coord.TierL1, "")
+	s.remove(key(1), "ns:e:a", coord.TierL1, "") // a second remove changes nothing
+	if s.len() != 3 {
+		t.Errorf("len = %d after the remove of one of two placements, want 3", s.len())
 	}
 	if got := s.getMany([]Key{key(1)})[0]; len(got) != 1 || !got[0].Shared {
 		t.Errorf("after the remove of L1: %+v", got)
 	}
-	if ok := s.remove(key(1), "ns:e:b", coord.TierL2, "fs_native"); !ok {
-		t.Error("remove of the shared L2 placement by another server: not removed")
-	}
+	// another server removes the shared L2 placement
+	s.remove(key(1), "ns:e:b", coord.TierL2, "fs_native")
 	if s.len() != 2 {
 		t.Errorf("len = %d after the last placement of a key went, want 2", s.len())
 	}
@@ -177,7 +175,7 @@ func TestGateRulesKeepL2OnRestart(t *testing.T) {
 	if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
 		t.Fatalf("new incarnation: %s", r)
 	}
-	m := ix.LookupByTier(Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})[a]
+	m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})[a]
 	if m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 || m.ReadOrder != 1 {
 		t.Errorf("after the restart: %+v", m)
 	}
@@ -220,7 +218,7 @@ func TestLookupByTier(t *testing.T) {
 	ix.ApplyBatch(batch(b, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(99, 1)))
 
 	q := Query{Keys: [][]Key{{key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
-	got := ix.LookupByTier(q)
+	got := ix.tiers(t, q)
 	if m := got[a]; m.Chunks["cpu"] != 3 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
 		t.Errorf("prompt 1, server a: %+v", m)
 	}
@@ -229,7 +227,7 @@ func TestLookupByTier(t *testing.T) {
 	}
 
 	q.Keys = [][]Key{{key(11)}, {key(12)}, {key(13)}, {key(14)}}
-	got = ix.LookupByTier(q)
+	got = ix.tiers(t, q)
 	if m := got[a]; m.Chunks["cpu"] != 2 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 4 {
 		t.Errorf("prompt 2, server a: %+v", m)
 	}
@@ -240,7 +238,7 @@ func TestLookupByTier(t *testing.T) {
 	// an L2 backend that is not in the order does not count
 	q.Keys = [][]Key{{key(1)}}
 	q.L2Order = []string{"other"}
-	if m := ix.LookupByTier(q)[b]; m.Chunks["shared_storage"] != 0 {
+	if m := ix.tiers(t, q)[b]; m.Chunks["shared_storage"] != 0 {
 		t.Errorf("backend not in L2Order: %+v", m)
 	}
 
@@ -248,10 +246,10 @@ func TestLookupByTier(t *testing.T) {
 	q.L2Order = nil
 	q.StaleAfter = time.Second
 	ix.now = func() time.Time { return time.Unix(2000, 0) }
-	if m := ix.LookupByTier(q)[a]; !m.Unknown {
+	if m := ix.tiers(t, q)[a]; !m.Unknown {
 		t.Errorf("stale server: %+v", m)
 	}
-	if m := ix.LookupByTier(Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
+	if m := ix.tiers(t, Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
 		t.Errorf("server that is not known: %+v", m)
 	}
 }
@@ -286,7 +284,7 @@ func TestSnapshotDropsL1OfAnOlderIncarnation(t *testing.T) {
 		t.Error("a chunk stored by the new incarnation must stay")
 	}
 	q := Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}, L2Order: []string{"fs_native"}}
-	if m := ix.LookupByTier(q)[a]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 {
+	if m := ix.tiers(t, q)[a]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 {
 		t.Errorf("chunk 1 must be in L2 only: %+v", m)
 	}
 	s := ix.Server(a)

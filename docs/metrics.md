@@ -795,7 +795,7 @@ The `lmcache-residency-producer` emits these metrics, labelled by the producer i
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_lmcache_residency_produce_duration_seconds` | Histogram | `plugin_name` | Time to hash the prompt and read the index, per request. |
-| `llm_d_epp_lmcache_residency_tier_prefix_requests_total` | Counter | `plugin_name`, `result` | Requests by result: `hit` (an endpoint can read a chunk of the prompt), `miss` or `no_data` (no snapshot and no event yet). |
+| `llm_d_epp_lmcache_residency_tier_prefix_requests_total` | Counter | `plugin_name`, `result` | Requests by result: `hit` (an endpoint can read a chunk of the prompt), `miss`, `no_data` (no snapshot and no event yet) or `error` (the index lookup failed or did not end within `lookupTimeout`). |
 | `llm_d_epp_lmcache_residency_tier_prefix_read_chunks_total` | Counter | `plugin_name` | Chunks that LMCache can read in its read order, summed over the endpoints of each request. |
 | `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` | Counter | `plugin_name` | Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request. The prefix changes tier in the middle. |
 | `llm_d_epp_lmcache_residency_tier_prefix_lost_endpoints_total` | Counter | `plugin_name` | Endpoint evaluations with one lost chunk or more. |

@@ -17,6 +17,7 @@ limitations under the License.
 package index
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -59,6 +60,40 @@ func newTestIndex(t *testing.T) (*Index, *time.Time) {
 func (ix *Index) placements(k Key) ([]Placement, bool) {
 	ps := ix.st.getMany([]Key{k})[0]
 	return ps, len(ps) > 0
+}
+
+// tiers is LookupByTier with no time limit. The test fails on an error.
+func (ix *Index) tiers(t *testing.T, q Query) map[string]TierMatch {
+	t.Helper()
+	m, err := ix.LookupByTier(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// getMany returns the placements of every key, in the order of keys.
+func (s *sharedStore) getMany(keys []Key) [][]Placement {
+	hashes := hashesOf(keys)
+	found, err := s.lookupAll(context.Background(), hashes)
+	if err != nil {
+		panic(err)
+	}
+	out := make([][]Placement, len(keys))
+	for i, h := range hashes {
+		for _, e := range found[h] {
+			if p, ok := s.placementFrom(e); ok {
+				out[i] = append(out[i], p)
+			}
+		}
+	}
+	return out
+}
+
+func (s *sharedStore) store(k Key, p Placement) { s.storeMany([]Key{k}, p) }
+
+func (s *sharedStore) remove(k Key, server string, tier coord.Tier, backend string) {
+	s.removeMany([]Key{k}, server, tier, backend)
 }
 
 func TestGateRules(t *testing.T) {
@@ -131,12 +166,12 @@ func TestLookupNeedsEveryRankAndGroup(t *testing.T) {
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false,
 		coord.EventEntry{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r0.KVRank}, SizeBytes: 1}))
 	q := Query{Keys: [][]Key{{k0r0, k0r1}}, Servers: []string{s}}
-	if got := ix.LookupByTier(q)[s]; got.Chunks["cpu"] != 0 || got.ReadOrder != 0 {
+	if got := ix.tiers(t, q)[s]; got.Chunks["cpu"] != 0 || got.ReadOrder != 0 {
 		t.Fatalf("one rank missing: chunk must not count, got %+v", got)
 	}
 	ix.ApplyBatch(batch(s, 1, 2, coord.EventStore, coord.TierL1, "dram", false,
 		coord.EventEntry{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r1.KVRank}, SizeBytes: 1}))
-	if got := ix.LookupByTier(q)[s]; got.Chunks["cpu"] != 1 || got.ReadOrder != 1 {
+	if got := ix.tiers(t, q)[s]; got.Chunks["cpu"] != 1 || got.ReadOrder != 1 {
 		t.Fatalf("both ranks present: chunk must count, got %+v", got)
 	}
 }
@@ -177,11 +212,11 @@ func TestStaleServer(t *testing.T) {
 	s := "ns:eng:node1"
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(0, 1)))
 	q := Query{Keys: [][]Key{{key(0)}}, Servers: []string{s}, StaleAfter: 30 * time.Second}
-	if m := ix.LookupByTier(q)[s]; m.Unknown || m.Chunks["cpu"] != 1 {
+	if m := ix.tiers(t, q)[s]; m.Unknown || m.Chunks["cpu"] != 1 {
 		t.Fatalf("fresh server: %+v", m)
 	}
 	*now = now.Add(time.Minute)
-	if m := ix.LookupByTier(q)[s]; !m.Unknown || len(m.Chunks) != 0 {
+	if m := ix.tiers(t, q)[s]; !m.Unknown || len(m.Chunks) != 0 {
 		t.Fatalf("stale server must be unknown with no tiers: %+v", m)
 	}
 }

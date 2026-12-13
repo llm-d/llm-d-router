@@ -17,13 +17,16 @@ limitations under the License.
 package lmcacheresidency
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -263,5 +266,54 @@ func TestConfigParserRejectsAnUnknownField(t *testing.T) {
 	old := `{"sharedIndexProducerRef":"prefix","coordinatorURL":"http://c","serverMetricsPort":8080}`
 	if _, err := ConfigParser(json.NewDecoder(strings.NewReader(old)), nil); err == nil {
 		t.Fatal("a field that is not a parameter must be rejected")
+	}
+}
+
+// hangingKV is a KV-block index whose Lookup waits for the end of its context.
+type hangingKV struct {
+	kvblock.Index
+	hang bool
+}
+
+func (h *hangingKV) Lookup(ctx context.Context, keys []kvblock.BlockHash, pods sets.Set[string]) (map[kvblock.BlockHash][]kvblock.PodEntry, error) {
+	if h.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.Index.Lookup(ctx, keys, pods)
+}
+
+// A lookup that does not end within lookupTimeout gives no tier data. A tier
+// with the value 0 would replace the value that the host has for the tier.
+func TestTierPrefixTokensGivesNoDataAfterTheTimeLimit(t *testing.T) {
+	toks := tokens(600)
+	srv := fakeCoordinator(t, toks)
+	defer srv.Close()
+	host := newFakeHost(t)
+	kv := &hangingKV{Index: host.kv}
+	host.kv = kv
+	cfg := testConfig(srv.URL)
+	cfg.LookupTimeout = "20ms"
+	p, err := New(t.Context(), "res", cfg, nil, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.LoadOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	eps := []fwksched.Endpoint{endpoint("a1", "nodeA")}
+	if got := p.TierPrefixTokens(t.Context(), request(toks), eps); len(got) != 1 {
+		t.Fatalf("before the index hangs: %v, want data for 1 endpoint", got)
+	}
+	kv.hang = true
+	start := time.Now()
+	if got := p.TierPrefixTokens(t.Context(), request(toks), eps); got != nil {
+		t.Fatalf("with an index that hangs: %v, want no data", got)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("the lookup took %s, want about lookupTimeout (20ms)", d)
+	}
+	if _, err := (&Config{SharedIndexProducerRef: "prefix", CoordinatorURL: "http://c", LookupTimeout: "0"}).resolve(); err == nil {
+		t.Fatal("a lookupTimeout of 0 must be rejected")
 	}
 }

@@ -19,6 +19,8 @@ package index
 import (
 	"context"
 	"encoding/binary"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/cespare/xxhash/v2"
@@ -92,7 +94,9 @@ func chunkKeyHash(k Key) kvblock.BlockHash {
 type sharedStore struct {
 	kv    kvblock.Index
 	names TierNames
-	ctx   context.Context
+	// ctx is the context of the calls that the feed makes. A lookup for a
+	// request uses the context of the request.
+	ctx context.Context
 
 	mu    sync.Mutex
 	known map[kvblock.BlockHash]struct{}
@@ -134,13 +138,22 @@ func (s *sharedStore) placementFrom(e kvblock.PodEntry) (Placement, bool) {
 	return Placement{}, false
 }
 
-// entries returns the entries of one key that this store wrote.
-func (s *sharedStore) entries(h kvblock.BlockHash) []kvblock.PodEntry {
-	found, err := s.kv.Lookup(s.ctx, []kvblock.BlockHash{h}, sets.New[string]())
-	if err != nil {
-		return nil
+// storeBatch is the maximum number of keys in one call of the index.
+const storeBatch = 1024
+
+// noPodFilter is the pod filter of a lookup that returns all entries.
+var noPodFilter = sets.New[string]()
+
+func hashesOf(keys []Key) []kvblock.BlockHash {
+	out := make([]kvblock.BlockHash, len(keys))
+	for i, k := range keys {
+		out[i] = chunkKeyHash(k)
 	}
-	all := found[h]
+	return out
+}
+
+// own returns the entries that this store wrote.
+func (s *sharedStore) own(all []kvblock.PodEntry) []kvblock.PodEntry {
 	out := all[:0:0]
 	for _, e := range all {
 		if _, ok := s.placementFrom(e); ok {
@@ -150,49 +163,88 @@ func (s *sharedStore) entries(h kvblock.BlockHash) []kvblock.PodEntry {
 	return out
 }
 
-// store adds a placement.
-func (s *sharedStore) store(k Key, p Placement) {
-	h := chunkKeyHash(k)
-	if err := s.kv.Add(s.ctx, nil, []kvblock.BlockHash{h}, []kvblock.PodEntry{s.entryFor(p.Server, p.Tier, p.Backend, p.Shared)}); err != nil {
+// lookupAll returns the entries of every key, with one call of the index for
+// each storeBatch keys and one more call for each key that has no entry. A
+// lookup of the index stops at the first key with no entry: lookupAll
+// continues after that key.
+func (s *sharedStore) lookupAll(ctx context.Context, hashes []kvblock.BlockHash) (map[kvblock.BlockHash][]kvblock.PodEntry, error) {
+	out := make(map[kvblock.BlockHash][]kvblock.PodEntry, len(hashes))
+	for rest := hashes; len(rest) > 0; {
+		n := min(len(rest), storeBatch)
+		found, err := s.kv.Lookup(ctx, rest[:n], noPodFilter)
+		if err != nil {
+			return nil, err
+		}
+		next := n
+		for i, h := range rest[:n] {
+			es, ok := found[h]
+			if !ok {
+				next = i + 1
+				break
+			}
+			out[h] = es
+		}
+		rest = rest[next:]
+	}
+	return out, nil
+}
+
+// forget removes from the key set each key that has no entry of this store.
+func (s *sharedStore) forget(hashes []kvblock.BlockHash) {
+	found, err := s.lookupAll(s.ctx, hashes)
+	if err != nil {
 		return
 	}
 	s.mu.Lock()
-	s.known[h] = struct{}{}
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	for _, h := range hashes {
+		if len(s.own(found[h])) == 0 {
+			delete(s.known, h)
+		}
+	}
 }
 
-// remove deletes the placement of one server on one tier and backend. It
-// returns false when the store has no such placement.
-func (s *sharedStore) remove(k Key, server string, tier coord.Tier, backend string) bool {
-	h := chunkKeyHash(k)
+// storeMany adds one placement to each key, with one call of the index for
+// each storeBatch keys.
+func (s *sharedStore) storeMany(keys []Key, p Placement) {
+	entry := []kvblock.PodEntry{s.entryFor(p.Server, p.Tier, p.Backend, p.Shared)}
+	hashes := hashesOf(keys)
+	for rest := hashes; len(rest) > 0; {
+		n := min(len(rest), storeBatch)
+		if err := s.kv.Add(s.ctx, nil, rest[:n], entry); err == nil {
+			s.mu.Lock()
+			for _, h := range rest[:n] {
+				s.known[h] = struct{}{}
+			}
+			s.mu.Unlock()
+		}
+		rest = rest[n:]
+	}
+}
+
+// removeMany deletes the placement of one server on one tier and backend
+// from each key, with one call of the index for each storeBatch keys.
+func (s *sharedStore) removeMany(keys []Key, server string, tier coord.Tier, backend string) {
+	if len(keys) == 0 {
+		return
+	}
 	// A delete event does not say if the backend is shared. Remove the
 	// entry of the server and the entry of the pool for this backend.
 	victims := []kvblock.PodEntry{s.entryFor(server, tier, backend, false)}
 	if tier != coord.TierL1 {
 		victims = append(victims, s.entryFor(server, tier, backend, true))
 	}
-	before := s.entries(h)
-	removed := false
-	for _, v := range victims {
-		for _, e := range before {
-			if e.PodIdentifier == v.PodIdentifier && e.DeviceTier == v.DeviceTier {
-				removed = true
-			}
-		}
+	hashes := hashesOf(keys)
+	for rest := hashes; len(rest) > 0; {
+		n := min(len(rest), storeBatch)
+		_ = s.kv.Evict(s.ctx, kvblock.RequestKey, rest[:n], victims)
+		rest = rest[n:]
 	}
-	if !removed {
-		return false
-	}
-	_ = s.kv.Evict(s.ctx, kvblock.RequestKey, []kvblock.BlockHash{h}, victims)
-	if len(s.entries(h)) == 0 {
-		s.mu.Lock()
-		delete(s.known, h)
-		s.mu.Unlock()
-	}
-	return true
+	s.forget(hashes)
 }
 
 // dropTier removes every L1 placement of one server. The L2 placements stay.
+// The key set keeps the keys: the next snapshot corrects it.
 func (s *sharedStore) dropTier(server string, tier coord.Tier) {
 	if tier != coord.TierL1 {
 		return
@@ -200,28 +252,71 @@ func (s *sharedStore) dropTier(server string, tier coord.Tier) {
 	_ = s.kv.Clear(s.ctx, kvblock.ScopedIdentifier(kvblock.ScopeNode, server, ""))
 }
 
-// replaceAll makes the store equal to a directory snapshot.
+// replaceAll makes the store equal to a directory snapshot. The keys that
+// have the same placements go to the index in one call for each storeBatch
+// keys.
 func (s *sharedStore) replaceAll(fresh map[Key][]Placement) {
+	type group struct {
+		entries []kvblock.PodEntry
+		hashes  []kvblock.BlockHash
+	}
 	want := make(map[kvblock.BlockHash][]kvblock.PodEntry, len(fresh))
+	groups := map[string]*group{}
 	for k, ps := range fresh {
+		if len(ps) == 0 {
+			continue
+		}
 		h := chunkKeyHash(k)
+		es := make([]kvblock.PodEntry, 0, len(ps))
 		for _, p := range ps {
-			want[h] = append(want[h], s.entryFor(p.Server, p.Tier, p.Backend, p.Shared))
+			es = append(es, s.entryFor(p.Server, p.Tier, p.Backend, p.Shared))
+		}
+		sort.Slice(es, func(i, j int) bool {
+			if es[i].PodIdentifier != es[j].PodIdentifier {
+				return es[i].PodIdentifier < es[j].PodIdentifier
+			}
+			return es[i].DeviceTier < es[j].DeviceTier
+		})
+		want[h] = es
+		var sig strings.Builder
+		for _, e := range es {
+			sig.WriteString(e.PodIdentifier)
+			sig.WriteByte(0)
+			sig.WriteString(e.DeviceTier)
+			sig.WriteByte(0)
+		}
+		g, ok := groups[sig.String()]
+		if !ok {
+			g = &group{entries: es}
+			groups[sig.String()] = g
+		}
+		g.hashes = append(g.hashes, h)
+	}
+	for _, g := range groups {
+		for rest := g.hashes; len(rest) > 0; {
+			n := min(len(rest), storeBatch)
+			_ = s.kv.Add(s.ctx, nil, rest[:n], g.entries)
+			rest = rest[n:]
 		}
 	}
-	for h, es := range want {
-		_ = s.kv.Add(s.ctx, nil, []kvblock.BlockHash{h}, es)
-	}
 	s.mu.Lock()
-	old := s.known
+	old := make([]kvblock.BlockHash, 0, len(s.known))
+	for h := range s.known {
+		old = append(old, h)
+	}
 	s.known = make(map[kvblock.BlockHash]struct{}, len(want))
 	for h := range want {
 		s.known[h] = struct{}{}
 	}
 	s.mu.Unlock()
-	for h := range old {
+	// Remove the entries of this store that the snapshot does not have.
+	found, err := s.lookupAll(s.ctx, old)
+	if err != nil {
+		return
+	}
+	for _, h := range old {
 		var stale []kvblock.PodEntry
-		for _, e := range s.entries(h) {
+		for _, e := range s.own(found[h]) {
 			keep := false
 			for _, w := range want[h] {
 				if w.PodIdentifier == e.PodIdentifier && w.DeviceTier == e.DeviceTier {
@@ -239,11 +334,22 @@ func (s *sharedStore) replaceAll(fresh map[Key][]Placement) {
 	}
 }
 
-// getMany returns the placements of each key, in the order of keys.
-func (s *sharedStore) getMany(keys []Key) [][]Placement {
+// getPrefix returns the placements of each key, in the order of keys, with
+// one call of the index. The index stops at the first key that has no entry:
+// that key and each key after it have no placements in the result. This is
+// correct for a prefix lookup, which also stops there.
+func (s *sharedStore) getPrefix(ctx context.Context, keys []Key) ([][]Placement, error) {
 	out := make([][]Placement, len(keys))
-	for i, k := range keys {
-		es := s.entries(chunkKeyHash(k))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	hashes := hashesOf(keys)
+	found, err := s.kv.Lookup(ctx, hashes, noPodFilter)
+	if err != nil {
+		return nil, err
+	}
+	for i, h := range hashes {
+		es := found[h]
 		if len(es) == 0 {
 			continue
 		}
@@ -255,5 +361,5 @@ func (s *sharedStore) getMany(keys []Key) [][]Placement {
 		}
 		out[i] = ps
 	}
-	return out
+	return out, nil
 }

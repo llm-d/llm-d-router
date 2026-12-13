@@ -39,6 +39,10 @@ The plugin owns its three tier names. Its value replaces the value that
 endpoint with no LMCache server, or with a server that is stale, gets no value from the
 plugin.
 
+The plugin makes one call of the index for each request, and it holds no lock during that
+call. The feed makes its calls of the index in batches of keys, and it does not stop the
+lookups of the requests.
+
 The lookup cost does not depend on the number of keys in the index. It depends on the
 number of chunks in the prompt and on the number of LMCache servers.
 
@@ -107,6 +111,9 @@ snapshot is successful, the plugin gives no tier data.
   is not counted.
 - `staleAfter` (duration, optional, default: `30s` with Kafka, three times `pollInterval`
   without): Time without an event after which the placements of a server are not used.
+- `lookupTimeout` (duration, optional, default: `50ms`): Time limit of the index lookup of
+  one request. The lookup also ends when the request ends. After the limit, the plugin
+  gives no tier data for that request.
 
 The plugin rejects a parameter that it does not know.
 
@@ -163,7 +170,7 @@ servers and up to 50,000 keys.
 - `llm_d_epp_lmcache_residency_produce_duration_seconds`: time to hash the prompt and read
   the index, per request.
 - `llm_d_epp_lmcache_residency_tier_prefix_requests_total`: requests by `result` (`hit`,
-  `miss`, `no_data`).
+  `miss`, `no_data`, `error`).
 - `llm_d_epp_lmcache_residency_tier_prefix_read_chunks_total`,
   `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total`,
   `llm_d_epp_lmcache_residency_tier_prefix_lost_endpoints_total`: chunks that LMCache can

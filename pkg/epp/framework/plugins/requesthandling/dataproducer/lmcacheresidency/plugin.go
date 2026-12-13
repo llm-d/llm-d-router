@@ -117,12 +117,16 @@ type Config struct {
 	// trusted. Default 30s with Kafka, 3 x PollInterval without, and 0 (never)
 	// when there is neither a stream nor polling.
 	StaleAfter string `json:"staleAfter"`
+	// LookupTimeout is the time limit of the index lookup of one request.
+	// After it, the plugin gives no tier data for the request. Default 50ms.
+	LookupTimeout string `json:"lookupTimeout,omitempty"`
 	// TierNames are the device tier names of the LMCache tiers in the index. Defaults: l1 "cpu", l2 "storage", sharedL2 "shared_storage".
 	TierNames index.TierNames `json:"tierNames,omitempty"`
 }
 
 type resolved struct {
 	poll, stale       time.Duration
+	lookup            time.Duration
 	resync            time.Duration // 0: each poll is a full snapshot
 	keyCountTolerance float64
 	kafka             []string
@@ -202,6 +206,14 @@ func (c *Config) resolve() (resolved, error) {
 		}
 	} else if r.stale, err = time.ParseDuration(c.StaleAfter); err != nil {
 		return r, fmt.Errorf("staleAfter: %w", err)
+	}
+	if c.LookupTimeout == "" {
+		r.lookup = 50 * time.Millisecond
+	} else if r.lookup, err = time.ParseDuration(c.LookupTimeout); err != nil {
+		return r, fmt.Errorf("lookupTimeout: %w", err)
+	}
+	if r.lookup <= 0 {
+		return r, errors.New("lookupTimeout must be > 0")
 	}
 	return r, nil
 }
@@ -320,7 +332,7 @@ func New(ctx context.Context, name string, cfg Config, reg prometheus.Registerer
 		p.kafka = k
 	}
 	host.AddTierSource(p)
-	p.log.Info("LMCache residency producer configured", "prefixProducer", cfg.SharedIndexProducerRef, "coordinator", cfg.CoordinatorURL, "kafka", res.kafka, "pollInterval", res.poll.String(), "resyncInterval", res.resync.String(), "staleAfter", res.stale.String(), "chunkSize", cfg.ChunkSize, "worldSize", cfg.WorldSize, "l2Order", cfg.L2Order)
+	p.log.Info("LMCache residency producer configured", "prefixProducer", cfg.SharedIndexProducerRef, "coordinator", cfg.CoordinatorURL, "kafka", res.kafka, "pollInterval", res.poll.String(), "resyncInterval", res.resync.String(), "staleAfter", res.stale.String(), "lookupTimeout", res.lookup.String(), "chunkSize", cfg.ChunkSize, "worldSize", cfg.WorldSize, "l2Order", cfg.L2Order)
 	return p, nil
 }
 
@@ -371,7 +383,8 @@ func (p *Producer) serverFor(ep fwksched.Endpoint) string {
 // prefix in tokens for each tier name of the index. A tier with no chunk has
 // the value 0, so the value of the server replaces an older value for that
 // tier. An endpoint with no server, or with a server that sent no event
-// within staleAfter, is absent.
+// within staleAfter, is absent. The result is nil when the index lookup fails
+// or does not end within lookupTimeout.
 func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwkdl.ID]map[string]int {
 	start := time.Now()
 	defer func() { p.metrics.produce.Observe(time.Since(start).Seconds()) }()
@@ -418,8 +431,14 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 			servers = append(servers, s)
 		}
 	}
-	matches := p.ix.LookupByTier(index.Query{Keys: keys, Servers: servers, L2Order: p.cfg.L2Order, StaleAfter: p.res.stale})
-	if ctx.Err() != nil {
+	// The lookup holds no lock of the index. It ends with the request or
+	// after lookupTimeout. A lookup that fails gives no data: a tier with the
+	// value 0 would replace the value that the host has for that tier.
+	lookupCtx, cancel := context.WithTimeout(ctx, p.res.lookup)
+	matches, err := p.ix.LookupByTier(lookupCtx, index.Query{Keys: keys, Servers: servers, L2Order: p.cfg.L2Order, StaleAfter: p.res.stale})
+	cancel()
+	if err != nil || ctx.Err() != nil {
+		p.metrics.tierRequests.WithLabelValues("error").Inc()
 		return nil
 	}
 	names := p.ix.TierNames()

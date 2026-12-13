@@ -89,7 +89,7 @@ var (
 	tierRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_requests_total",
-		Help:      help("Requests by result: hit (an endpoint can read a chunk of the prompt), miss or no_data (no snapshot and no event yet)."),
+		Help:      help("Requests by result: hit (an endpoint can read a chunk of the prompt), miss, no_data (no snapshot and no event yet) or error (the index lookup failed or did not end within lookupTimeout)."),
 	}, []string{pluginNameLabel, "result"})
 
 	tierReadChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
