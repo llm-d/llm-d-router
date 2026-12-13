@@ -86,11 +86,30 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			outcome: outcomeLoadOverride,
 		},
 		{
-			name:   "congested_cold_targets_keep_sticky",
+			name:   "cold target guard keeps the sticky set",
 			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
 			input: []fwksched.Endpoint{
 				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
 				makeEndpointWithKV("b", 10, 50, 0, -1, 0.90),
+			},
+			// Without the guard, b's 450 ms lead would break stickiness.
+			outcome: outcomeColdTargetGuard,
+		},
+		{
+			name:   "congested cold targets within the penalty stay sticky",
+			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
+			input: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
+				makeEndpointWithKV("b", 10, 450, 0, -1, 0.90),
+			},
+			outcome: outcomeSticky,
+		},
+		{
+			name:   "congested cold targets without a signal stay sticky",
+			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
+			input: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
+				makeEndpointWithKV("b", 10, -1, 0, -1, 0.90),
 			},
 			outcome: outcomeSticky,
 		},
@@ -102,7 +121,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 		},
 	}
 
-	allOutcomes := []string{outcomeSticky, outcomeNoMatch, outcomeLoadOverride, outcomeExploration, outcomeNotApplicable, outcomeMissingSignal}
+	allOutcomes := []string{outcomeSticky, outcomeNoMatch, outcomeLoadOverride, outcomeColdTargetGuard, outcomeExploration, outcomeNotApplicable, outcomeMissingSignal}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
