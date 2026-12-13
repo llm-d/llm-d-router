@@ -27,6 +27,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/index"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
 type fakeSource struct {
@@ -73,7 +74,7 @@ func TestPollerLoadsSnapshotAndInstances(t *testing.T) {
 		}}},
 		inst: []coord.Instance{{InstanceID: "ns:e:n1", IP: "10.0.0.9"}},
 	}
-	ix := index.New()
+	ix := newIndex(t)
 	p := NewPoller(src, ix, 0, logr.Discard())
 	if err := p.LoadOnce(t.Context()); err != nil {
 		t.Fatal(err)
@@ -99,7 +100,7 @@ func TestPollerLoadsSnapshotAndInstances(t *testing.T) {
 
 func TestPollerRunStopsWithContext(t *testing.T) {
 	src := &fakeSource{keys: &coord.KeysSnapshot{}, inst: nil}
-	ix := index.New()
+	ix := newIndex(t)
 	p := NewPoller(src, ix, 5*time.Millisecond, logr.Discard())
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
 	defer cancel()
@@ -130,7 +131,7 @@ func eventOf(seq int64, kind coord.EventType, i int) coord.EventBatch {
 func TestPollerOnDemandReadsOnlyForAReason(t *testing.T) {
 	ctx := t.Context()
 	src := &fakeSource{keys: snapshotOf(200)}
-	ix := index.New()
+	ix := newIndex(t)
 	p := NewPoller(src, ix, 0, logr.Discard())
 	now := time.Unix(1000, 0)
 	p.now = func() time.Time { return now }
@@ -203,7 +204,7 @@ func TestPollerOnDemandReadsOnlyForAReason(t *testing.T) {
 // Tick in on-demand mode does not read the directory when there is no reason.
 func TestPollerOnDemandTick(t *testing.T) {
 	src := &fakeSource{keys: snapshotOf(3)}
-	p := NewPoller(src, index.New(), 5*time.Millisecond, logr.Discard())
+	p := NewPoller(src, newIndex(t), 5*time.Millisecond, logr.Discard())
 	p.SetOnDemand(time.Hour, 0)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
 	defer cancel()
@@ -214,4 +215,14 @@ func TestPollerOnDemandTick(t *testing.T) {
 	if p.Skipped() < 2 {
 		t.Fatalf("skipped = %d, want repeated checks", p.Skipped())
 	}
+}
+
+// newIndex returns an index on a KV-block index in memory.
+func newIndex(t *testing.T) *index.Index {
+	t.Helper()
+	kv, err := kvblock.NewInMemoryIndex(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return index.New(kv, index.TierNames{})
 }

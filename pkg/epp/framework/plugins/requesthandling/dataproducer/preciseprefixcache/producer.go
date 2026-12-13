@@ -44,6 +44,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	rhplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
@@ -80,6 +81,11 @@ type PluginConfig struct {
 	// lands, so a same-prefix request inside the TTL would see a full hit there
 	// and be sent decode-only.
 	SeedDecodeWhenDisaggregated bool `json:"seedDecodeWhenDisaggregated,omitempty"`
+	// TopologyProducerName selects the topology-extractor instance whose
+	// Topology attribute this producer consumes as an optional input. Empty
+	// selects the default one. A TierSource reads the attribute to find the
+	// node of an endpoint.
+	TopologyProducerName string `json:"topologyProducerName,omitempty"`
 }
 
 var (
@@ -118,6 +124,10 @@ type Producer struct {
 	kvBlockIndex kvblock.Index
 	// tierSources give the cached prefix on tiers that no engine reports.
 	tierSources []TierSource
+	// topoKey is the key of the Topology attribute, an optional input. The
+	// producer does not read it. A TierSource reads it on the endpoints that
+	// the producer passes to it.
+	topoKey plugin.DataKey
 
 	subscribersManager subscriberManager
 	kvEventsConfig     *kvevents.Config
@@ -314,6 +324,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		kvEventsConfig:              config.KVEventsConfig,
 		podSelector:                 podSelector,
 		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		topoKey:                     attrtopology.TopologyAttributeKey.WithNonEmptyProducerName(config.TopologyProducerName),
 		pluginState:                 plugin.NewPluginState(ctx),
 		speculative:                 speculative,
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
@@ -398,6 +409,11 @@ func (p *Producer) Produces() map[plugin.DataKey]any {
 // Level-2 attribute matching to require exact engine token IDs (accepting
 // exact renderers and the passthrough backend, while rejecting the estimate
 // backend's byte-packed pseudo-tokens at startup).
+//
+// The Topology attribute of topology-extractor is an optional input. It gives
+// the node of each endpoint to a TierSource, for a cache tier that all pods of
+// a node read. Without a topology-extractor the attribute is absent and the
+// producer works as before.
 func (p *Producer) Consumes() plugin.DataDependencies {
 	return plugin.DataDependencies{
 		Required: map[plugin.DataKey]any{
@@ -408,6 +424,7 @@ func (p *Producer) Consumes() plugin.DataDependencies {
 				}),
 			},
 		},
+		Optional: map[plugin.DataKey]any{p.topoKey: attrtopology.Topology{}},
 	}
 }
 

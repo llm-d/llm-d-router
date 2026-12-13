@@ -56,15 +56,9 @@ var (
 	produceSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_produce_duration_seconds",
-		Help:      help("Time to hash the prompt and read the residency index, per request."),
+		Help:      help("Time to hash the prompt and read the index, per request."),
 		Buckets:   []float64{.00005, .0001, .00025, .0005, .001, .0025, .005, .01, .025},
 	}, []string{pluginNameLabel})
-
-	requestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
-		Name:      "lmcache_residency_requests_total",
-		Help:      help("Requests by lookup result: hit (an LMCache server holds a chunk of the prompt), miss (the index has keys and none matches) or no_index (the index is empty)."),
-	}, []string{pluginNameLabel, "result"})
 
 	skipsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -95,25 +89,25 @@ var (
 	tierRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_requests_total",
-		Help:      help("Requests in shared-index mode by result: hit (an endpoint can read a chunk of the prompt), miss or no_data (no snapshot and no event yet)."),
+		Help:      help("Requests by result: hit (an endpoint can read a chunk of the prompt), miss or no_data (no snapshot and no event yet)."),
 	}, []string{pluginNameLabel, "result"})
 
 	tierReadChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_read_chunks_total",
-		Help:      help("Chunks that LMCache can read in its read order, summed over the endpoints of each request, in shared-index mode."),
+		Help:      help("Chunks that LMCache can read in its read order, summed over the endpoints of each request."),
 	}, []string{pluginNameLabel})
 
 	tierLostChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_lost_chunks_total",
-		Help:      help("Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request, in shared-index mode. The prefix changes tier in the middle."),
+		Help:      help("Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request. The prefix changes tier in the middle."),
 	}, []string{pluginNameLabel})
 
 	tierLostEndpointsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_lost_endpoints_total",
-		Help:      help("Endpoint evaluations with one lost chunk or more, in shared-index mode."),
+		Help:      help("Endpoint evaluations with one lost chunk or more."),
 	}, []string{pluginNameLabel})
 )
 
@@ -126,7 +120,6 @@ type metrics struct {
 	indexKeys     prometheus.Gauge
 	indexServers  prometheus.Gauge
 	configMissing *prometheus.GaugeVec
-	prompts       *prometheus.CounterVec
 
 	tierRequests      *prometheus.CounterVec
 	tierReadChunks    prometheus.Counter
@@ -135,7 +128,7 @@ type metrics struct {
 }
 
 func newMetrics(registerer prometheus.Registerer, pluginName string) (*metrics, error) {
-	if err := register(registerer, produceSeconds, requestsTotal, skipsTotal, indexKeys, indexServers, configMissing,
+	if err := register(registerer, produceSeconds, skipsTotal, indexKeys, indexServers, configMissing,
 		tierRequestsTotal, tierReadChunksTotal, tierLostChunksTotal, tierLostEndpointsTotal); err != nil {
 		return nil, err
 	}
@@ -148,7 +141,6 @@ func newMetrics(registerer prometheus.Registerer, pluginName string) (*metrics, 
 		indexKeys:     indexKeys.WithLabelValues(pluginName),
 		indexServers:  indexServers.WithLabelValues(pluginName),
 		configMissing: configMissing.MustCurryWith(name),
-		prompts:       requestsTotal.MustCurryWith(name),
 
 		tierRequests:      tierRequestsTotal.MustCurryWith(name),
 		tierReadChunks:    tierReadChunksTotal.WithLabelValues(pluginName),

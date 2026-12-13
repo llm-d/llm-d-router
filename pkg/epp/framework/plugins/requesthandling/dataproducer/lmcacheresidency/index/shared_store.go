@@ -29,7 +29,7 @@ import (
 )
 
 // TierNames are the device tier names that the LMCache tiers get in the
-// shared index and in PrefixCacheMatchInfo.CachedBlocksByTier.
+// index and in PrefixCacheMatchInfo.CachedBlocksByTier.
 type TierNames struct {
 	// L1 is the CPU memory of the LMCache server of a node.
 	L1 string `json:"l1"`
@@ -80,14 +80,15 @@ func chunkKeyHash(k Key) kvblock.BlockHash {
 }
 
 // sharedStore keeps the placements in a kvblock.Index that other producers
-// also use. A placement is one PodEntry with a node or pool scope:
+// also use. It has its own lock. A placement is one PodEntry with a node or
+// pool scope:
 //
 //	L1 on server S                  node:S     names.L1
 //	L2, not shared, S, backend B    node:S#B   names.L2
 //	L2, shared, backend B           pool:B     names.SharedL2
 //
 // The store keeps only the set of its key hashes, for the key count and for
-// the difference with a snapshot. It does not keep sizes or incarnations.
+// the difference with a snapshot. It does not keep incarnations.
 type sharedStore struct {
 	kv    kvblock.Index
 	names TierNames
@@ -100,8 +101,6 @@ type sharedStore struct {
 func newSharedStore(kv kvblock.Index, names TierNames) *sharedStore {
 	return &sharedStore{kv: kv, names: names.WithDefaults(), ctx: context.Background(), known: map[kvblock.BlockHash]struct{}{}}
 }
-
-func (s *sharedStore) concurrent() bool { return true }
 
 func (s *sharedStore) len() int {
 	s.mu.Lock()
@@ -151,18 +150,20 @@ func (s *sharedStore) entries(h kvblock.BlockHash) []kvblock.PodEntry {
 	return out
 }
 
-func (s *sharedStore) store(k Key, p Placement) int64 {
+// store adds a placement.
+func (s *sharedStore) store(k Key, p Placement) {
 	h := chunkKeyHash(k)
 	if err := s.kv.Add(s.ctx, nil, []kvblock.BlockHash{h}, []kvblock.PodEntry{s.entryFor(p.Server, p.Tier, p.Backend, p.Shared)}); err != nil {
-		return 0
+		return
 	}
 	s.mu.Lock()
 	s.known[h] = struct{}{}
 	s.mu.Unlock()
-	return 0
 }
 
-func (s *sharedStore) remove(k Key, server string, tier coord.Tier, backend string) (int64, bool) {
+// remove deletes the placement of one server on one tier and backend. It
+// returns false when the store has no such placement.
+func (s *sharedStore) remove(k Key, server string, tier coord.Tier, backend string) bool {
 	h := chunkKeyHash(k)
 	// A delete event does not say if the backend is shared. Remove the
 	// entry of the server and the entry of the pool for this backend.
@@ -180,7 +181,7 @@ func (s *sharedStore) remove(k Key, server string, tier coord.Tier, backend stri
 		}
 	}
 	if !removed {
-		return 0, false
+		return false
 	}
 	_ = s.kv.Evict(s.ctx, kvblock.RequestKey, []kvblock.BlockHash{h}, victims)
 	if len(s.entries(h)) == 0 {
@@ -188,9 +189,10 @@ func (s *sharedStore) remove(k Key, server string, tier coord.Tier, backend stri
 		delete(s.known, h)
 		s.mu.Unlock()
 	}
-	return 0, true
+	return true
 }
 
+// dropTier removes every L1 placement of one server. The L2 placements stay.
 func (s *sharedStore) dropTier(server string, tier coord.Tier) {
 	if tier != coord.TierL1 {
 		return
@@ -198,6 +200,7 @@ func (s *sharedStore) dropTier(server string, tier coord.Tier) {
 	_ = s.kv.Clear(s.ctx, kvblock.ScopedIdentifier(kvblock.ScopeNode, server, ""))
 }
 
+// replaceAll makes the store equal to a directory snapshot.
 func (s *sharedStore) replaceAll(fresh map[Key][]Placement) {
 	want := make(map[kvblock.BlockHash][]kvblock.PodEntry, len(fresh))
 	for k, ps := range fresh {
@@ -236,6 +239,7 @@ func (s *sharedStore) replaceAll(fresh map[Key][]Placement) {
 	}
 }
 
+// getMany returns the placements of each key, in the order of keys.
 func (s *sharedStore) getMany(keys []Key) [][]Placement {
 	out := make([][]Placement, len(keys))
 	for i, k := range keys {

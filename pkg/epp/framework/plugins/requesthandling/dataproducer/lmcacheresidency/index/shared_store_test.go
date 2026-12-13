@@ -23,7 +23,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/sets"
 
-	attrlmcache "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/lmcache"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
@@ -35,23 +34,6 @@ func newKV(t *testing.T) kvblock.Index {
 		t.Fatal(err)
 	}
 	return kv
-}
-
-// bothIndexes runs f on an index with the map store and on an index with the
-// shared store.
-func bothIndexes(t *testing.T, f func(t *testing.T, ix *Index)) {
-	t.Helper()
-	now := time.Unix(1000, 0)
-	t.Run("map", func(t *testing.T) {
-		ix := New()
-		ix.now = func() time.Time { return now }
-		f(t, ix)
-	})
-	t.Run("shared", func(t *testing.T) {
-		ix := NewShared(newKV(t), TierNames{})
-		ix.now = func() time.Time { return now }
-		f(t, ix)
-	})
 }
 
 func TestSharedStore(t *testing.T) {
@@ -100,16 +82,16 @@ func TestSharedStore(t *testing.T) {
 		t.Errorf("index entries = %v", ids)
 	}
 
-	if _, ok := s.remove(key(1), "ns:e:a", coord.TierL1, ""); !ok {
+	if ok := s.remove(key(1), "ns:e:a", coord.TierL1, ""); !ok {
 		t.Error("remove of the L1 placement: not removed")
 	}
-	if _, ok := s.remove(key(1), "ns:e:a", coord.TierL1, ""); ok {
+	if ok := s.remove(key(1), "ns:e:a", coord.TierL1, ""); ok {
 		t.Error("second remove: removed again")
 	}
 	if got := s.getMany([]Key{key(1)})[0]; len(got) != 1 || !got[0].Shared {
 		t.Errorf("after the remove of L1: %+v", got)
 	}
-	if _, ok := s.remove(key(1), "ns:e:b", coord.TierL2, "fs_native"); !ok {
+	if ok := s.remove(key(1), "ns:e:b", coord.TierL2, "fs_native"); !ok {
 		t.Error("remove of the shared L2 placement by another server: not removed")
 	}
 	if s.len() != 2 {
@@ -173,155 +155,142 @@ func TestSharedStoreNoCollisionWithBlockKeys(t *testing.T) {
 	}
 }
 
-func TestGateRulesBothStores(t *testing.T) {
-	bothIndexes(t, func(t *testing.T, ix *Index) {
-		a := "ns:e:a"
-		if r := ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10))); r != Applied {
-			t.Fatalf("first batch: %s", r)
-		}
-		if r := ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(3, 10))); r != Duplicate {
-			t.Fatalf("same seq: %s", r)
-		}
-		if r := ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10))); r != Applied {
-			t.Fatalf("L2 store: %s", r)
-		}
-		if r := ix.ApplyBatch(batch(a, 1, 3, coord.EventDelete, coord.TierL1, "", false, entry(2, 10))); r != Applied {
-			t.Fatalf("delete: %s", r)
-		}
-		if st := ix.Stats(); st.Keys != 1 {
-			t.Fatalf("keys = %d, want 1", st.Keys)
-		}
-		// a new incarnation drops L1 and keeps L2
-		if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
-			t.Fatalf("new incarnation: %s", r)
-		}
-		m := ix.LookupByTier(Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})[a]
-		if m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 || m.ReadOrder != 1 {
-			t.Errorf("after the restart: %+v", m)
-		}
-	})
+func TestGateRulesKeepL2OnRestart(t *testing.T) {
+	ix, _ := newTestIndex(t)
+	a := "ns:e:a"
+	if r := ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10))); r != Applied {
+		t.Fatalf("first batch: %s", r)
+	}
+	if r := ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(3, 10))); r != Duplicate {
+		t.Fatalf("same seq: %s", r)
+	}
+	if r := ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10))); r != Applied {
+		t.Fatalf("L2 store: %s", r)
+	}
+	if r := ix.ApplyBatch(batch(a, 1, 3, coord.EventDelete, coord.TierL1, "", false, entry(2, 10))); r != Applied {
+		t.Fatalf("delete: %s", r)
+	}
+	if st := ix.Stats(); st.Keys != 1 {
+		t.Fatalf("keys = %d, want 1", st.Keys)
+	}
+	// a new incarnation drops L1 and keeps L2
+	if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
+		t.Fatalf("new incarnation: %s", r)
+	}
+	m := ix.LookupByTier(Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})[a]
+	if m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 || m.ReadOrder != 1 {
+		t.Errorf("after the restart: %+v", m)
+	}
 }
 
-func TestSnapshotBothStores(t *testing.T) {
-	bothIndexes(t, func(t *testing.T, ix *Index) {
-		a := "ns:e:a"
-		ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
-		readAt := ix.BeginSnapshot()
-		// stored during the read: the snapshot does not have it
-		ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL1, "", false, entry(7, 10)))
-		// deleted during the read: the snapshot still has it
-		ix.ApplyBatch(batch(a, 1, 3, coord.EventDelete, coord.TierL1, "", false, entry(2, 10)))
-		snap := []coord.KeyPlacements{
-			{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
-			{Key: entry(3, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
+func TestSnapshotWithEventsOfItsRead(t *testing.T) {
+	ix, _ := newTestIndex(t)
+	a := "ns:e:a"
+	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
+	readAt := ix.BeginSnapshot()
+	// stored during the read: the snapshot does not have it
+	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL1, "", false, entry(7, 10)))
+	// deleted during the read: the snapshot still has it
+	ix.ApplyBatch(batch(a, 1, 3, coord.EventDelete, coord.TierL1, "", false, entry(2, 10)))
+	snap := []coord.KeyPlacements{
+		{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
+		{Key: entry(3, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
+	}
+	ix.ApplySnapshotAt(snap, readAt)
+	for i, want := range map[byte]bool{1: false, 2: false, 3: true, 7: true} {
+		_, ok := ix.placements(key(i))
+		if ok != want {
+			t.Errorf("key %d present = %v, want %v", i, ok, want)
 		}
-		ix.ApplySnapshotAt(snap, readAt)
-		for i, want := range map[byte]bool{1: false, 2: false, 3: true, 7: true} {
-			_, ok := ix.placements(key(i))
-			if ok != want {
-				t.Errorf("key %d present = %v, want %v", i, ok, want)
-			}
-		}
-		if st := ix.Stats(); st.Keys != 2 {
-			t.Errorf("keys = %d, want 2", st.Keys)
-		}
-	})
+	}
+	if st := ix.Stats(); st.Keys != 2 {
+		t.Errorf("keys = %d, want 2", st.Keys)
+	}
 }
 
 func TestLookupByTier(t *testing.T) {
-	bothIndexes(t, func(t *testing.T, ix *Index) {
-		a, b := "ns:e:a", "ns:e:b"
-		// prompt 1: chunks 1,2,3 in L1 of a and in the shared L2
-		ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 1), entry(2, 1), entry(3, 1)))
-		ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 1), entry(2, 1), entry(3, 1)))
-		// prompt 2: chunks 11,12 only in L1 of a; chunks 13,14 only in the shared L2
-		ix.ApplyBatch(batch(a, 1, 3, coord.EventStore, coord.TierL1, "", false, entry(11, 1), entry(12, 1)))
-		ix.ApplyBatch(batch(a, 1, 4, coord.EventStore, coord.TierL2, "fs_native", true, entry(13, 1), entry(14, 1)))
-		ix.ApplyBatch(batch(b, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(99, 1)))
+	ix, _ := newTestIndex(t)
+	a, b := "ns:e:a", "ns:e:b"
+	// prompt 1: chunks 1,2,3 in L1 of a and in the shared L2
+	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 1), entry(2, 1), entry(3, 1)))
+	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 1), entry(2, 1), entry(3, 1)))
+	// prompt 2: chunks 11,12 only in L1 of a; chunks 13,14 only in the shared L2
+	ix.ApplyBatch(batch(a, 1, 3, coord.EventStore, coord.TierL1, "", false, entry(11, 1), entry(12, 1)))
+	ix.ApplyBatch(batch(a, 1, 4, coord.EventStore, coord.TierL2, "fs_native", true, entry(13, 1), entry(14, 1)))
+	ix.ApplyBatch(batch(b, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(99, 1)))
 
-		q := Query{Keys: [][]Key{{key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
-		got := ix.LookupByTier(q)
-		if m := got[a]; m.Chunks["cpu"] != 3 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
-			t.Errorf("prompt 1, server a: %+v", m)
-		}
-		if m := got[b]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
-			t.Errorf("prompt 1, server b: %+v", m)
-		}
+	q := Query{Keys: [][]Key{{key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
+	got := ix.LookupByTier(q)
+	if m := got[a]; m.Chunks["cpu"] != 3 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
+		t.Errorf("prompt 1, server a: %+v", m)
+	}
+	if m := got[b]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
+		t.Errorf("prompt 1, server b: %+v", m)
+	}
 
-		q.Keys = [][]Key{{key(11)}, {key(12)}, {key(13)}, {key(14)}}
-		got = ix.LookupByTier(q)
-		if m := got[a]; m.Chunks["cpu"] != 2 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 4 {
-			t.Errorf("prompt 2, server a: %+v", m)
-		}
-		if m := got[b]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 0 {
-			t.Errorf("prompt 2, server b: %+v", m)
-		}
+	q.Keys = [][]Key{{key(11)}, {key(12)}, {key(13)}, {key(14)}}
+	got = ix.LookupByTier(q)
+	if m := got[a]; m.Chunks["cpu"] != 2 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 4 {
+		t.Errorf("prompt 2, server a: %+v", m)
+	}
+	if m := got[b]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 0 {
+		t.Errorf("prompt 2, server b: %+v", m)
+	}
 
-		// an L2 backend that is not in the order does not count
-		q.Keys = [][]Key{{key(1)}}
-		q.L2Order = []string{"other"}
-		if m := ix.LookupByTier(q)[b]; m.Chunks["shared_storage"] != 0 {
-			t.Errorf("backend not in L2Order: %+v", m)
-		}
+	// an L2 backend that is not in the order does not count
+	q.Keys = [][]Key{{key(1)}}
+	q.L2Order = []string{"other"}
+	if m := ix.LookupByTier(q)[b]; m.Chunks["shared_storage"] != 0 {
+		t.Errorf("backend not in L2Order: %+v", m)
+	}
 
-		// a server with no event within StaleAfter is unknown
-		q.L2Order = nil
-		q.StaleAfter = time.Second
-		later := time.Unix(2000, 0)
-		ix.now = func() time.Time { return later }
-		if m := ix.LookupByTier(q)[a]; !m.Unknown {
-			t.Errorf("stale server: %+v", m)
-		}
-		if m := ix.LookupByTier(Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
-			t.Errorf("server that is not known: %+v", m)
-		}
-	})
+	// a server with no event within StaleAfter is unknown
+	q.L2Order = nil
+	q.StaleAfter = time.Second
+	ix.now = func() time.Time { return time.Unix(2000, 0) }
+	if m := ix.LookupByTier(q)[a]; !m.Unknown {
+		t.Errorf("stale server: %+v", m)
+	}
+	if m := ix.LookupByTier(Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
+		t.Errorf("server that is not known: %+v", m)
+	}
 }
 
 // A server restarts while a snapshot is read. The pages were read before the
 // restart, so they hold the L1 placements of the old incarnation. The first
 // batch of the new incarnation arrives before the snapshot is applied.
 func TestSnapshotDropsL1OfAnOlderIncarnation(t *testing.T) {
-	bothIndexes(t, func(t *testing.T, ix *Index) {
-		a := "ns:e:a"
-		l1 := Compartment{Tier: coord.TierL1}
-		l2 := Compartment{Tier: coord.TierL2, Backend: "fs_native"}
-		ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
-		ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10)))
-		readAt := ix.BeginSnapshot()
-		// the pages are read here, before the restart
-		snap := []coord.KeyPlacements{
-			{Key: entry(1, 0).Key, Placements: []coord.Placement{
-				{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10},
-				{InstanceID: a, Incarnation: 1, Tier: coord.TierL2, Backend: "fs_native", Shared: true, SizeBytes: 10},
-			}},
-			{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
-		}
-		// the restart: the first batch of incarnation 2
-		if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
-			t.Fatalf("new incarnation: %s", r)
-		}
-		ix.ApplySnapshotAt(snap, readAt)
+	ix, _ := newTestIndex(t)
+	a := "ns:e:a"
+	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
+	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10)))
+	readAt := ix.BeginSnapshot()
+	// the pages are read here, before the restart
+	snap := []coord.KeyPlacements{
+		{Key: entry(1, 0).Key, Placements: []coord.Placement{
+			{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10},
+			{InstanceID: a, Incarnation: 1, Tier: coord.TierL2, Backend: "fs_native", Shared: true, SizeBytes: 10},
+		}},
+		{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
+	}
+	// the restart: the first batch of incarnation 2
+	if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
+		t.Fatalf("new incarnation: %s", r)
+	}
+	ix.ApplySnapshotAt(snap, readAt)
 
-		if _, ok := ix.placements(key(2)); ok {
-			t.Error("an L1 chunk of the old incarnation must not come back")
-		}
-		if _, ok := ix.placements(key(5)); !ok {
-			t.Error("a chunk stored by the new incarnation must stay")
-		}
-		q := Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}, L2Order: []string{"fs_native"}}
-		if m := ix.LookupByTier(q)[a]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 {
-			t.Errorf("chunk 1 must be in L2 only: %+v", m)
-		}
-		if m := ix.Lookup(q)[a]; len(m.Tiers) != 1 || m.Tiers[0] != attrlmcache.TierL2 {
-			t.Errorf("Lookup of chunk 1 = %+v, want L2", m)
-		}
-		s := ix.Server(a)
-		if s.Incarnation != 2 {
-			t.Errorf("incarnation = %d, want 2", s.Incarnation)
-		}
-		if s.Used[l1] != 10 || s.Used[l2] != 10 {
-			t.Errorf("used L1 = %d, L2 = %d, want 10 and 10", s.Used[l1], s.Used[l2])
-		}
-	})
+	if _, ok := ix.placements(key(2)); ok {
+		t.Error("an L1 chunk of the old incarnation must not come back")
+	}
+	if _, ok := ix.placements(key(5)); !ok {
+		t.Error("a chunk stored by the new incarnation must stay")
+	}
+	q := Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}, L2Order: []string{"fs_native"}}
+	if m := ix.LookupByTier(q)[a]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 {
+		t.Errorf("chunk 1 must be in L2 only: %+v", m)
+	}
+	s := ix.Server(a)
+	if s.Incarnation != 2 {
+		t.Errorf("incarnation = %d, want 2", s.Incarnation)
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"maps"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
@@ -34,7 +35,10 @@ type TierSource interface {
 	// TierPrefixTokens returns, for each endpoint, the number of prompt
 	// tokens from the first token until the first token that the endpoint
 	// cannot read from the tier, for each tier that the source owns. An
-	// endpoint or a tier with no data is absent.
+	// endpoint or a tier with no data is absent. The call is in the data
+	// scope of the producer: on the endpoints, the source can read the
+	// attributes that the producer consumes, of which the Topology attribute
+	// (see TierSourceHost.TopologyDataKey).
 	TierPrefixTokens(ctx context.Context, request *scheduling.InferenceRequest, endpoints []scheduling.Endpoint) map[datalayer.ID]map[string]int
 }
 
@@ -45,6 +49,11 @@ type TierSourceHost interface {
 	// KVBlockIndex returns the index of the producer, so a source can keep
 	// its entries in the same index.
 	KVBlockIndex() kvblock.Index
+	// TopologyDataKey returns the key of the Topology attribute that the
+	// producer consumes as an optional input. A source reads the attribute
+	// with this key to find the node of an endpoint. The attribute is absent
+	// when no topology-extractor with that name is configured.
+	TopologyDataKey() plugin.DataKey
 }
 
 var _ TierSourceHost = &Producer{}
@@ -56,6 +65,9 @@ func (p *Producer) AddTierSource(s TierSource) {
 
 // KVBlockIndex implements TierSourceHost.
 func (p *Producer) KVBlockIndex() kvblock.Index { return p.kvBlockIndex }
+
+// TopologyDataKey implements TierSourceHost.
+func (p *Producer) TopologyDataKey() plugin.DataKey { return p.topoKey }
 
 // tierSourceTokens asks each source once for the request. The result has one
 // map for each source that has data.

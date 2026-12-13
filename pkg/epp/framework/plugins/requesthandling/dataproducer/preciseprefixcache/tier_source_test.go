@@ -20,7 +20,27 @@ import (
 	"testing"
 
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
 )
+
+// The producer declares the Topology attribute as an optional input, with
+// the key that it gives to a tier source.
+func TestTopologyIsAnOptionalInput(t *testing.T) {
+	for name, want := range map[string]string{"": attrtopology.TopologyExtractorType, "topo-a": "topo-a"} {
+		wantKey := attrtopology.TopologyAttributeKey.WithNonEmptyProducerName(want)
+		p := &Producer{topoKey: attrtopology.TopologyAttributeKey.WithNonEmptyProducerName(name)}
+		if got := p.TopologyDataKey(); got != wantKey {
+			t.Errorf("topologyProducerName %q: key = %v, want %v", name, got, wantKey)
+		}
+		deps := p.Consumes()
+		if _, ok := deps.Optional[wantKey]; !ok {
+			t.Errorf("topologyProducerName %q: Topology is not an optional input: %v", name, deps.Optional)
+		}
+		if _, ok := deps.Required[wantKey]; ok {
+			t.Errorf("topologyProducerName %q: Topology is a required input", name)
+		}
+	}
+}
 
 func TestMergeTierSource(t *testing.T) {
 	base := func() *attrprefix.PrefixCacheMatchInfo {

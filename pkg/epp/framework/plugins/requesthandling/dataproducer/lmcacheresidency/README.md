@@ -2,25 +2,42 @@
 
 **Type:** `lmcache-residency-producer`
 
-Reports, for each candidate endpoint, the prefix of the prompt that [LMCache](https://github.com/LMCache/LMCache)
-can supply to it and the tier of each chunk. The plugin is for LMCache in multiprocess mode:
-one LMCache server on each node, shared by the vLLM pods of the node, and one coordinator
-that holds the directory of all chunk keys.
+Gives `precise-prefix-cache-producer` the prefix of the prompt that
+[LMCache](https://github.com/LMCache/LMCache) can supply to each candidate endpoint, tier by
+tier. The plugin is for LMCache in multiprocess mode: one LMCache server on each node,
+shared by the vLLM pods of the node, and one coordinator that holds the directory of all
+chunk keys.
 
-The plugin keeps an index of chunk placements: which server holds each chunk key in its
-memory (`l1`), in a storage adapter (`l2`), or can get it from another server (`p2p`). For
-each request it does these steps:
+The plugin has no index of its own and publishes no attribute. It keeps the chunk
+placements in the KV-block index of the `precise-prefix-cache-producer` that
+`sharedIndexProducerRef` names. Each placement is one entry of that index with a scope,
+which says which pods can read it:
 
-1. It reads the token IDs from `token-producer`.
+| LMCache location | Entry identifier | Device tier (default) | Readers |
+|---|---|---|---|
+| Memory (L1) of the server `S` | `node:S` | `cpu` | Pods on the node of `S` |
+| L2 adapter `B` of the server `S`, not shared | `node:S#B` | `storage` | Pods on the node of `S` |
+| L2 adapter `B`, shared | `pool:B` | `shared_storage` | All pods of the pool |
+
+For each request, `precise-prefix-cache-producer` calls the plugin, and the plugin does
+these steps:
+
+1. It reads the token IDs of the request, which `token-producer` supplies.
 2. It splits the tokens into chunks of `chunkSize` and hashes them with the LMCache chained
    blake3 hash. The result is the chunk keys that LMCache uses.
 3. It finds the node of each endpoint from the `Topology` attribute, and the LMCache server
-   that registered for that node. Without a `Topology` attribute it uses the server whose IP
-   is the node address of the endpoint.
-4. It reads the keys in the index in the order LMCache reads its tiers, and stops at the
-   first chunk that no tier holds.
-5. It writes a [`ResidencyMatchInfo`](../../../datalayer/attribute/lmcache/README.md) on
-   each endpoint.
+   that registered for that node. `precise-prefix-cache-producer` declares the attribute as
+   an optional input. Without a `Topology` attribute the plugin uses the server whose IP is
+   the node address of the endpoint.
+4. It reads the keys in the index. For each tier, it counts the chunks from the first chunk
+   until the first chunk that the endpoint cannot read from that tier.
+5. It returns the count of each tier in tokens. `precise-prefix-cache-producer` writes
+   them into `PrefixCacheMatchInfo.CachedBlocksByTier`, in blocks of its own block size.
+
+The plugin owns its three tier names. Its value replaces the value that
+`precise-prefix-cache-producer` has for the same tier name of the same endpoint. An
+endpoint with no LMCache server, or with a server that is stale, gets no value from the
+plugin.
 
 The lookup cost does not depend on the number of keys in the index. It depends on the
 number of chunks in the prompt and on the number of LMCache servers.
@@ -52,10 +69,16 @@ full read of the directory. The read time increases with the number of keys. Use
 configuration only where no broker is available.
 
 If the coordinator or the broker is not available at start, the EPP starts. Until a
-snapshot is successful, each `ResidencyMatchInfo` has `NoData` set.
+snapshot is successful, the plugin gives no tier data.
 
 ## Parameters
 
+- `sharedIndexProducerRef` (string, required): Name of the `precise-prefix-cache-producer`
+  instance that holds the index and publishes the result. That instance must be before
+  this plugin in the configuration.
+- `tierNames` (object, optional, default: `l1: cpu`, `l2: storage`,
+  `sharedL2: shared_storage`): Device tier names of the LMCache tiers in the index and in
+  `CachedBlocksByTier`.
 - `coordinatorURL` (string, required): URL of the LMCache coordinator.
 - `kafkaBootstrapServers` (string, optional): Comma-separated Kafka brokers of the event
   topic. Empty: snapshot polling only.
@@ -80,16 +103,12 @@ snapshot is successful, each `ResidencyMatchInfo` has `NoData` set.
   engines. A chunk counts only when the index holds the key of each rank.
 - `objectGroups` (int, optional, default: `1`): Object groups per chunk.
 - `l2Order` (list of strings, optional): L2 adapters in the order the LMCache server reads
-  them. Empty accepts all L2 placements.
+  them. Empty accepts all L2 placements. A placement on an adapter that is not in the list
+  is not counted.
 - `staleAfter` (duration, optional, default: `30s` with Kafka, three times `pollInterval`
-  without): Time without an event after which the placements of a server are reported as
-  `Unknown`.
-- `topologyProducerName` (string, optional): `topology-extractor` instance that supplies
-  the `Topology` attribute. Empty selects the default instance.
-- `serverMetricsPort` (int, optional, default: `0`): HTTP metrics port of the LMCache
-  servers. When set, the plugin polls the retrieve and store operations in flight on each
-  server and reports them in `ResidencyMatchInfo`. `0` turns the poll off.
-- `serverMetricsInterval` (duration, optional, default: `500ms`): Time between those polls.
+  without): Time without an event after which the placements of a server are not used.
+
+The plugin rejects a parameter that it does not know.
 
 ## Configuration
 
@@ -101,22 +120,23 @@ plugins:
       vllm:
         url: http://render:8000
   - type: topology-extractor
+  - type: precise-prefix-cache-producer
+    name: prefix
   - type: lmcache-residency-producer
     parameters:
+      sharedIndexProducerRef: prefix
       coordinatorURL: http://lmcache-coordinator.lmcache.svc.cluster.local:9300
       kafkaBootstrapServers: kafka.lmcache.svc.cluster.local:9092
       modelNames:
         model-name: /models/model-name
       l2Order: [fs_native]
-      serverMetricsPort: 8080
 ```
 
 ## Deployment Requirements
 
 - `token-producer` must render tokens exactly as the serving model does. The plugin
   requires exact tokens and gives no result for an estimate.
-- The EPP must reach the coordinator, the brokers and, with `serverMetricsPort`, the IP that
-  each LMCache server registered with the coordinator.
+- The EPP must reach the coordinator and the brokers.
 - Each LMCache server must register the name of its node, or have an ID that ends with the
   node name, or have the node address as its IP.
 - `chunkSize` and the model names must be equal to the values of the LMCache servers. A
@@ -125,16 +145,29 @@ plugins:
 
 ## Limits
 
-The plugin is `Alpha`. The index is in the memory of each EPP replica and has no size
-limit. The evidence for the plugin comes from a pool of 8 pods on 2 nodes with 2 LMCache
+The plugin is `Alpha`.
+
+- The chunk keys use the size limit and the eviction of the index of
+  `precise-prefix-cache-producer`. An entry that the index evicts comes back with the next
+  snapshot.
+- A prefix that changes tier in the middle is longer than the prefix of each tier. The
+  counter `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` counts the chunks
+  that no tier prefix covers.
+- The memory of an LMCache server on a different node (P2P) is not a tier.
+
+ The evidence for the plugin comes from a pool of 8 pods on 2 nodes with 2 LMCache
 servers and up to 50,000 keys.
 
 ## Metrics
 
 - `llm_d_epp_lmcache_residency_produce_duration_seconds`: time to hash the prompt and read
   the index, per request.
-- `llm_d_epp_lmcache_residency_requests_total`: requests by `result` (`hit`, `miss`,
-  `no_index`).
+- `llm_d_epp_lmcache_residency_tier_prefix_requests_total`: requests by `result` (`hit`,
+  `miss`, `no_data`).
+- `llm_d_epp_lmcache_residency_tier_prefix_read_chunks_total`,
+  `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total`,
+  `llm_d_epp_lmcache_residency_tier_prefix_lost_endpoints_total`: chunks that LMCache can
+  read, and the part of them that no tier prefix covers.
 - `llm_d_epp_lmcache_residency_skips_total`: lookups with no result, by `reason`
   (`no_model`, `no_server`, `unknown_server`).
 - `llm_d_epp_lmcache_residency_index_keys`, `llm_d_epp_lmcache_residency_index_servers`:
@@ -142,10 +175,8 @@ servers and up to 50,000 keys.
 - `llm_d_epp_lmcache_residency_config_missing`: configured names that the last snapshot
   does not contain, by `kind` (`model`, `l2_adapter`).
 
-See [LMCache residency and TTFT scorer](../../../../../../../docs/metrics.md#lmcache-residency-and-ttft-scorer).
+See [LMCache residency](../../../../../../../docs/metrics.md#lmcache-residency).
 
 ## Related Documentation
 
-- [LMCache TTFT Scorer](../../../scheduling/scorer/lmcachettft/README.md)
-- [LMCache Attributes](../../../datalayer/attribute/lmcache/README.md)
 - [Precise Prefix Cache Producer](../preciseprefixcache/README.md)

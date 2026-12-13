@@ -25,7 +25,7 @@ import (
 )
 
 func TestKafkaRecordDecodeAndApply(t *testing.T) {
-	ix := index.New()
+	ix := newIndex(t)
 	k := &KafkaConsumer{ix: ix, log: logr.Discard()}
 	hex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	// the record KafkaCacheEventSink.publish writes: CacheEventsRequest with one batch

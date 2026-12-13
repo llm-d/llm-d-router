@@ -788,29 +788,21 @@ and computing endpoints, so requests in one bucket can differ in cached-token ga
 length. TTFT by margin is diagnostic and does not measure the benefit of a pull.
 `outcome="pulled"` is the router's request, which the engine may still compute locally.
 
-### LMCache residency and TTFT scorer
+### LMCache residency
 
 The `lmcache-residency-producer` emits these metrics, labelled by the producer instance.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_lmcache_residency_produce_duration_seconds` | Histogram | `plugin_name` | Time to hash the prompt and read the residency index, per request. |
-| `llm_d_epp_lmcache_residency_requests_total` | Counter | `plugin_name`, `result` | Requests by lookup result: `hit` (an LMCache server holds a chunk of the prompt), `miss` (the index has keys and none matches) or `no_index` (the index is empty). |
+| `llm_d_epp_lmcache_residency_produce_duration_seconds` | Histogram | `plugin_name` | Time to hash the prompt and read the index, per request. |
+| `llm_d_epp_lmcache_residency_tier_prefix_requests_total` | Counter | `plugin_name`, `result` | Requests by result: `hit` (an endpoint can read a chunk of the prompt), `miss` or `no_data` (no snapshot and no event yet). |
+| `llm_d_epp_lmcache_residency_tier_prefix_read_chunks_total` | Counter | `plugin_name` | Chunks that LMCache can read in its read order, summed over the endpoints of each request. |
+| `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` | Counter | `plugin_name` | Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request. The prefix changes tier in the middle. |
+| `llm_d_epp_lmcache_residency_tier_prefix_lost_endpoints_total` | Counter | `plugin_name` | Endpoint evaluations with one lost chunk or more. |
 | `llm_d_epp_lmcache_residency_skips_total` | Counter | `plugin_name`, `reason` | Lookups with no result: `no_model` (the target model has no LMCache model name), `no_server` (the node of the endpoint has no registered LMCache server) or `unknown_server` (the server sent no event for longer than `staleAfter`). |
 | `llm_d_epp_lmcache_residency_index_keys` | Gauge | `plugin_name` | Keys in the residency index. |
 | `llm_d_epp_lmcache_residency_index_servers` | Gauge | `plugin_name` | LMCache servers in the residency index. |
 | `llm_d_epp_lmcache_residency_config_missing` | Gauge | `plugin_name`, `kind` | Configured names that the last directory snapshot does not contain, by `kind` (`model`, `l2_adapter`). A value above zero is a configuration that matches no chunk. |
-
-The `lmcache-ttft-scorer` emits these metrics, labelled by the scorer instance.
-
-| Full metric name | Type | Labels | Notes |
-|---|---|---|---|
-| `llm_d_epp_lmcache_ttft_decisions_total` | Counter | `plugin_name`, `result` | One per scored request: `scored`, `scored_no_residency` (no endpoint had residency data), `scored_over_budget` (scoring took longer than `budgetSeconds`) or `neutral_no_data` (the request has no prompt length). |
-| `llm_d_epp_lmcache_ttft_score_duration_seconds` | Histogram | `plugin_name` | Time to score all candidate endpoints of one request. |
-| `llm_d_epp_lmcache_ttft_estimate_error_seconds` | Histogram | `plugin_name` | Measured TTFT minus the estimate of the selected endpoint, per streaming request. A positive value is an estimate that was too low. |
-| `llm_d_epp_lmcache_ttft_inflight_requests` | Gauge | `plugin_name` | Requests that this EPP sent and that have no last token, on all endpoints. |
-| `llm_d_epp_lmcache_ttft_fixed_seconds` | Gauge | `plugin_name` | Fixed cost of a request in the estimate, configured or learned. |
-| `llm_d_epp_lmcache_ttft_per_request_seconds` | Gauge | `plugin_name` | Cost in the estimate of each request ahead on an endpoint, configured or learned. |
 
 ### Prefix-cache affinity filter and P2P
 

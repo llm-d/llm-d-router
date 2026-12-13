@@ -35,9 +35,8 @@ func snapKey(i byte) coord.KeyPlacements {
 // A delete and a store arrive while a paged snapshot is read, after a
 // sequence gap. The snapshot holds the deleted chunk and not the stored one.
 func TestSnapshotKeepsEventsOfItsRead(t *testing.T) {
-	ix, now := newTestIndex()
+	ix, now := newTestIndex(t)
 	s := snapServer
-	dram := Compartment{Tier: coord.TierL1, Backend: "dram"}
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(1, 10)))
 	*now = now.Add(time.Second)
 	if r := ix.ApplyBatch(batch(s, 1, 4, coord.EventStore, coord.TierL1, "dram", false, entry(2, 10))); r != AppliedWithGap {
@@ -50,7 +49,7 @@ func TestSnapshotKeepsEventsOfItsRead(t *testing.T) {
 	*now = now.Add(time.Second)
 	ix.ApplyBatch(batch(s, 1, 5, coord.EventDelete, coord.TierL1, "dram", false, entry(1, 10)))
 	ix.ApplyBatch(batch(s, 1, 6, coord.EventStore, coord.TierL1, "dram", false, entry(3, 7)))
-	// a store of a chunk that the snapshot holds must not count its bytes twice
+	// a store of a chunk that the snapshot holds
 	ix.ApplyBatch(batch(s, 1, 7, coord.EventStore, coord.TierL1, "dram", false, entry(2, 10)))
 	*now = now.Add(time.Second)
 	ix.ApplySnapshotAt(pages, readAt)
@@ -63,8 +62,8 @@ func TestSnapshotKeepsEventsOfItsRead(t *testing.T) {
 	if _, ok := ix.placements(key(2)); !ok {
 		t.Fatal("a chunk of the snapshot must stay")
 	}
-	if got := ix.Server(s).Used[dram]; got != 17 {
-		t.Fatalf("used bytes = %d, want 17", got)
+	if st := ix.Stats(); st.Keys != 2 {
+		t.Fatalf("keys = %d, want 2", st.Keys)
 	}
 	if ix.Server(s).Incomplete {
 		t.Fatal("the gap is older than the read: the mark must clear")
@@ -78,7 +77,7 @@ func TestSnapshotKeepsEventsOfItsRead(t *testing.T) {
 
 // A read that fails keeps no batches for the next read.
 func TestAbortSnapshotDropsItsBatches(t *testing.T) {
-	ix, _ := newTestIndex()
+	ix, _ := newTestIndex(t)
 	s := snapServer
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(1, 10)))
 	ix.BeginSnapshot()
@@ -95,7 +94,7 @@ func TestAbortSnapshotDropsItsBatches(t *testing.T) {
 
 // When the read has more batches than the index keeps, no server is complete.
 func TestSnapshotOverflowMarksIncomplete(t *testing.T) {
-	ix, _ := newTestIndex()
+	ix, _ := newTestIndex(t)
 	s := snapServer
 	readAt := ix.BeginSnapshot()
 	for i := int64(1); i <= maxPendingBatches+1; i++ {

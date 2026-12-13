@@ -14,12 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package lmcacheresidency implements lmcache-residency-producer. The
-// producer keeps an index of the chunks that each LMCache server holds and
-// on which tier. For each request it hashes the tokenized prompt into
-// LMCache chunk keys and writes a ResidencyMatchInfo attribute on each
-// endpoint: the prefix of the prompt that the endpoint can read through the
-// LMCache server of its node.
+// Package lmcacheresidency implements lmcache-residency-producer. The plugin
+// keeps the chunks that each LMCache server holds, and their tier, in the
+// kvblock index of a precise-prefix-cache-producer. For each request that
+// producer asks this plugin for the prefix of the prompt that each endpoint
+// can read through the LMCache server of its node, tier by tier, and writes
+// it into PrefixCacheMatchInfo.CachedBlocksByTier.
 //
 // The index has two feeds. A snapshot of the coordinator directory (GET
 // /directory/keys, GET /instances) gives the full state. A Kafka consumer of
@@ -45,25 +45,31 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
-	attrlmcache "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/lmcache"
 	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
-	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/feed"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/hash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/index"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/mpmetrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 )
 
+// PluginType is the type name of the plugin.
+const PluginType = "lmcache-residency-producer"
+
 // Config is the parameters block of the plugin.
 type Config struct {
+	// SharedIndexProducerRef is the name of a precise-prefix-cache-producer
+	// instance. It is required. The plugin keeps the chunk placements in the
+	// kvblock index of that instance (each entry has a node or pool scope)
+	// and gives it the cached prefix of each tier, which that instance writes
+	// into PrefixCacheMatchInfo.CachedBlocksByTier. That instance also gives
+	// the node of each endpoint: it reads the Topology attribute of the
+	// topology-extractor that its topologyProducerName parameter selects.
+	SharedIndexProducerRef string `json:"sharedIndexProducerRef" pluginRef:""`
 	// CoordinatorURL is the LMCache coordinator, for the snapshot and the
 	// registry (GET /directory/keys, GET /instances).
 	CoordinatorURL string `json:"coordinatorURL"`
@@ -111,39 +117,22 @@ type Config struct {
 	// trusted. Default 30s with Kafka, 3 x PollInterval without, and 0 (never)
 	// when there is neither a stream nor polling.
 	StaleAfter string `json:"staleAfter"`
-	// TopologyProducerName selects the topology-extractor instance that
-	// gives the node name of each endpoint. Empty selects the default one.
-	TopologyProducerName string `json:"topologyProducerName,omitempty"`
-	// ServerMetricsPort is the LMCache servers' HTTP metrics port (--http-port).
-	// When set, the producer polls each server's in-flight retrieves and
-	// stores and publishes them on MatchInfo, so the scorer sees the fetch
-	// load of every pod on the node, also from other EPP replicas or pools.
-	// 0 (the default) disables it.
-	ServerMetricsPort int `json:"serverMetricsPort"`
-	// ServerMetricsInterval between polls of the server metrics. Default 500ms.
-	ServerMetricsInterval string `json:"serverMetricsInterval"`
-	// SharedIndexProducerRef is the name of a precise-prefix-cache-producer
-	// instance. When it is set, the producer keeps the chunk placements in
-	// the kvblock index of that instance (each entry has a node or pool
-	// scope) and gives it the cached prefix of each tier, which that instance
-	// writes into PrefixCacheMatchInfo.CachedBlocksByTier. The producer then
-	// publishes no ResidencyMatchInfo. That instance must be before this
-	// plugin in the configuration.
-	SharedIndexProducerRef string `json:"sharedIndexProducerRef,omitempty" pluginRef:""`
-	// TierNames are the device tier names of the LMCache tiers in the shared
-	// index. Defaults: l1 "cpu", l2 "storage", sharedL2 "shared_storage".
+	// TierNames are the device tier names of the LMCache tiers in the index. Defaults: l1 "cpu", l2 "storage", sharedL2 "shared_storage".
 	TierNames index.TierNames `json:"tierNames,omitempty"`
 }
 
 type resolved struct {
-	poll, stale, serverMetrics time.Duration
-	resync                     time.Duration // 0: each poll is a full snapshot
-	keyCountTolerance          float64
-	kafka                      []string
+	poll, stale       time.Duration
+	resync            time.Duration // 0: each poll is a full snapshot
+	keyCountTolerance float64
+	kafka             []string
 }
 
 func (c *Config) resolve() (resolved, error) {
 	var r resolved
+	if c.SharedIndexProducerRef == "" {
+		return r, errors.New("sharedIndexProducerRef is required")
+	}
 	if c.CoordinatorURL == "" {
 		return r, errors.New("coordinatorURL is required")
 	}
@@ -214,41 +203,24 @@ func (c *Config) resolve() (resolved, error) {
 	} else if r.stale, err = time.ParseDuration(c.StaleAfter); err != nil {
 		return r, fmt.Errorf("staleAfter: %w", err)
 	}
-	if c.ServerMetricsPort < 0 || c.ServerMetricsPort > 65535 {
-		return r, fmt.Errorf("serverMetricsPort %d: want 0 (off) or a port", c.ServerMetricsPort)
-	}
-	if c.ServerMetricsInterval == "" {
-		r.serverMetrics = 500 * time.Millisecond
-	} else if r.serverMetrics, err = time.ParseDuration(c.ServerMetricsInterval); err != nil {
-		return r, fmt.Errorf("serverMetricsInterval: %w", err)
-	}
-	if r.serverMetrics <= 0 {
-		return r, errors.New("serverMetricsInterval must be > 0")
-	}
 	return r, nil
 }
 
-// Producer is the plugin.
+// Producer is the plugin. It is a tier source of a
+// precise-prefix-cache-producer.
 type Producer struct {
 	typedName plugin.TypedName
-	dk        plugin.DataKey
 	cfg       Config
 	res       resolved
 	hasher    *hash.Hasher
 	ix        *index.Index
-	// shared is true when the placements are in the index of a
-	// precise-prefix-cache-producer and the result goes to that producer.
-	shared bool
-	// epServers is the server of each endpoint (datalayer ID to server id),
-	// recorded by Produce in shared mode.
-	epServers sync.Map
-	topoKey   plugin.DataKey
-	poller    *feed.Poller
-	kafka     *feed.KafkaConsumer
-	load      *mpmetrics.Poller // nil when serverMetricsPort is 0
-	log       logr.Logger
-	kvRanks   []int
-	metrics   *metrics
+	// topoKey is the key of the Topology attribute that the host consumes.
+	topoKey plugin.DataKey
+	poller  *feed.Poller
+	kafka   *feed.KafkaConsumer
+	log     logr.Logger
+	kvRanks []int
+	metrics *metrics
 
 	// configMu guards lastCheck, the last configuration check result.
 	configMu  sync.Mutex
@@ -265,29 +237,40 @@ type configCheck struct {
 }
 
 var (
-	_ fwkrh.DataProducer = &Producer{}
-	_ plugin.StateDumper = &Producer{}
+	_ plugin.Plugin                 = &Producer{}
+	_ plugin.StateDumper            = &Producer{}
+	_ preciseprefixcache.TierSource = &Producer{}
 )
+
+// decodeConfig reads the parameters block. It rejects a field that it does
+// not know.
+func decodeConfig(decoder *json.Decoder) (Config, error) {
+	var cfg Config
+	if decoder != nil {
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&cfg); err != nil {
+			return cfg, fmt.Errorf("%s parameters: %w", PluginType, err)
+		}
+	}
+	return cfg, nil
+}
 
 // Factory builds the plugin from its parameters.
 func Factory(name string, decoder *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
-	var cfg Config
-	if decoder != nil {
-		if err := decoder.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("%s parameters: %w", attrlmcache.ResidencyProducerType, err)
-		}
+	cfg, err := decodeConfig(decoder)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SharedIndexProducerRef == "" {
+		return nil, fmt.Errorf("%s: sharedIndexProducerRef is required", PluginType)
+	}
+	host, ok := handle.Plugin(cfg.SharedIndexProducerRef).(preciseprefixcache.TierSourceHost)
+	if !ok {
+		return nil, fmt.Errorf("%s sharedIndexProducerRef %q: no %s plugin with this name is defined before this plugin",
+			PluginType, cfg.SharedIndexProducerRef, preciseprefixcache.PluginType)
 	}
 	ctx := handle.Context()
-	var host preciseprefixcache.TierSourceHost
-	if cfg.SharedIndexProducerRef != "" {
-		h, ok := handle.Plugin(cfg.SharedIndexProducerRef).(preciseprefixcache.TierSourceHost)
-		if !ok {
-			return nil, fmt.Errorf("%s sharedIndexProducerRef %q: no %s plugin with this name is defined before this plugin",
-				attrlmcache.ResidencyProducerType, cfg.SharedIndexProducerRef, preciseprefixcache.PluginType)
-		}
-		host = h
-	}
-	p, err := NewWithHost(ctx, name, cfg, handle.Metrics(), host)
+	p, err := New(ctx, name, cfg, handle.Metrics(), host)
 	if err != nil {
 		return nil, err
 	}
@@ -295,32 +278,25 @@ func Factory(name string, decoder *json.Decoder, handle plugin.Handle) (plugin.P
 	return p, nil
 }
 
-// New builds a producer without starting its feeds.
-func New(ctx context.Context, name string, cfg Config, reg prometheus.Registerer) (*Producer, error) {
-	return NewWithHost(ctx, name, cfg, reg, nil)
-}
-
-// NewWithHost builds a producer without starting its feeds. With a host, the
-// producer keeps its placements in the index of the host and registers as a
-// tier source of the host.
-func NewWithHost(ctx context.Context, name string, cfg Config, reg prometheus.Registerer, host preciseprefixcache.TierSourceHost) (*Producer, error) {
+// New builds the plugin without starting its feeds. The plugin keeps its
+// placements in the index of the host and registers as a tier source of the
+// host.
+func New(ctx context.Context, name string, cfg Config, reg prometheus.Registerer, host preciseprefixcache.TierSourceHost) (*Producer, error) {
+	if host == nil {
+		return nil, errors.New("a precise-prefix-cache-producer is required")
+	}
 	res, err := cfg.resolve()
 	if err != nil {
 		return nil, err
 	}
 	p := &Producer{
-		typedName: plugin.TypedName{Type: attrlmcache.ResidencyProducerType, Name: name},
-		dk:        attrlmcache.ResidencyDataKey.WithNonEmptyProducerName(name),
+		typedName: plugin.TypedName{Type: PluginType, Name: name},
 		cfg:       cfg,
 		res:       res,
 		hasher:    hash.New(cfg.ChunkSize),
-		ix:        index.New(),
-		shared:    host != nil,
-		topoKey:   attrtopology.TopologyAttributeKey.WithNonEmptyProducerName(cfg.TopologyProducerName),
-		log:       log.FromContext(ctx).WithName(attrlmcache.ResidencyProducerType),
-	}
-	if host != nil {
-		p.ix = index.NewShared(host.KVBlockIndex(), cfg.TierNames)
+		ix:        index.New(host.KVBlockIndex(), cfg.TierNames),
+		topoKey:   host.TopologyDataKey(),
+		log:       log.FromContext(ctx).WithName(PluginType),
 	}
 	for r := 0; r < cfg.WorldSize; r++ {
 		p.kvRanks = append(p.kvRanks, coord.KVRank(cfg.WorldSize, r, cfg.LocalWorldSize, r%cfg.LocalWorldSize))
@@ -336,9 +312,6 @@ func NewWithHost(ctx context.Context, name string, cfg Config, reg prometheus.Re
 	if res.resync > 0 {
 		p.poller.SetOnDemand(res.resync, res.keyCountTolerance)
 	}
-	if cfg.ServerMetricsPort > 0 {
-		p.load = mpmetrics.New(cfg.ServerMetricsPort, res.serverMetrics, p.serverTargets, p.log)
-	}
 	if len(res.kafka) > 0 {
 		k, err := feed.NewKafkaConsumer(feed.KafkaConfig{BootstrapServers: res.kafka, Topic: cfg.Topic, Group: cfg.ConsumerGroup}, p.ix, p.log)
 		if err != nil {
@@ -346,38 +319,19 @@ func NewWithHost(ctx context.Context, name string, cfg Config, reg prometheus.Re
 		}
 		p.kafka = k
 	}
-	if host != nil {
-		host.AddTierSource(p)
-	}
-	p.log.Info("LMCache residency producer configured", "sharedIndex", p.shared, "coordinator", cfg.CoordinatorURL, "kafka", res.kafka, "pollInterval", res.poll.String(), "resyncInterval", res.resync.String(), "staleAfter", res.stale.String(), "chunkSize", cfg.ChunkSize, "worldSize", cfg.WorldSize, "l2Order", cfg.L2Order, "serverMetricsPort", cfg.ServerMetricsPort, "serverMetricsInterval", res.serverMetrics.String())
+	host.AddTierSource(p)
+	p.log.Info("LMCache residency producer configured", "prefixProducer", cfg.SharedIndexProducerRef, "coordinator", cfg.CoordinatorURL, "kafka", res.kafka, "pollInterval", res.poll.String(), "resyncInterval", res.resync.String(), "staleAfter", res.stale.String(), "chunkSize", cfg.ChunkSize, "worldSize", cfg.WorldSize, "l2Order", cfg.L2Order)
 	return p, nil
 }
 
-// serverTargets lists the registered servers that have an IP, for the
-// metrics poller. The IP is the one the server registered with the
-// coordinator; its metrics endpoint is serverMetricsPort on that IP.
-func (p *Producer) serverTargets() []mpmetrics.Target {
-	ids := p.ix.Servers()
-	out := make([]mpmetrics.Target, 0, len(ids))
-	for _, id := range ids {
-		if s := p.ix.Server(id); s != nil && s.IP != "" {
-			out = append(out, mpmetrics.Target{ID: id, IP: s.IP})
-		}
-	}
-	return out
-}
-
-// Start runs the feeds (snapshot first, then the stream) and the node map.
+// Start runs the feeds: the snapshot first, then the stream.
 func (p *Producer) Start(ctx context.Context) {
 	go func() {
 		if err := p.poller.LoadOnce(ctx); err != nil {
-			p.log.Error(err, "first coordinator snapshot failed; scoring stays neutral until one succeeds")
+			p.log.Error(err, "first coordinator snapshot failed; the plugin gives no tier data until one succeeds")
 		}
 		if p.kafka != nil {
 			go p.kafka.Run(ctx)
-		}
-		if p.load != nil {
-			go p.load.Run(ctx)
 		}
 		p.poller.Tick(ctx) // the first snapshot was taken above; Run would take it again
 	}()
@@ -385,32 +339,6 @@ func (p *Producer) Start(ctx context.Context) {
 
 // TypedName implements plugin.Plugin.
 func (p *Producer) TypedName() plugin.TypedName { return p.typedName }
-
-// Produces declares the per-endpoint attribute.
-func (p *Producer) Produces() map[plugin.DataKey]any {
-	if p.shared {
-		return map[plugin.DataKey]any{}
-	}
-	return map[plugin.DataKey]any{p.dk: attrlmcache.ResidencyMatchInfo{}}
-}
-
-// Consumes declares the tokenized prompt from token-producer.
-func (p *Producer) Consumes() plugin.DataDependencies {
-	return plugin.DataDependencies{
-		Required: map[plugin.DataKey]any{
-			tokenproducer.TokenizedPromptDataKey: plugin.ConsumedData{
-				Type: fwkrequest.TokenizedRequest{},
-				Matches: plugin.MatchKeyValues(map[string]string{
-					tokenproducer.AttrExactTokens: tokenproducer.ExactTokensTrue,
-				}),
-			},
-		},
-		Optional: map[plugin.DataKey]any{p.topoKey: attrtopology.Topology{}},
-	}
-}
-
-// DataKey returns the key consumers must use for this instance.
-func (p *Producer) DataKey() plugin.DataKey { return p.dk }
 
 func (p *Producer) modelName(target string) string {
 	if m, ok := p.cfg.ModelNames[target]; ok {
@@ -420,157 +348,23 @@ func (p *Producer) modelName(target string) string {
 }
 
 // serverFor maps an endpoint to the LMCache server of its node, or "". The
-// node name comes from the Topology attribute. An LMCache server that runs
-// with host networking registers with the node IP, so the node address of the
-// endpoint finds it when the attribute is absent.
+// node name comes from the Topology attribute, which the host declares as an
+// optional input. An LMCache server that runs with host networking registers
+// with the node IP, so the node address of the endpoint finds it when the
+// attribute is absent.
 func (p *Producer) serverFor(ep fwksched.Endpoint) string {
-	if topo, ok := fwkdl.ReadAttribute[*attrtopology.Topology](ep, p.topoKey); ok && topo.Hostname != "" {
+	if topo, ok := fwkdl.ReadAttribute[*attrtopology.Topology](ep, p.topoKey); ok && topo != nil && topo.Hostname != "" {
 		if s := p.ix.ServerForNode(topo.Hostname); s != "" {
 			return s
 		}
 	}
-	if addr := ep.GetMetadata().GetNodeAddress(); addr != "" {
-		return p.ix.ServerForIP(addr)
+	if md := ep.GetMetadata(); md != nil {
+		if addr := md.GetNodeAddress(); addr != "" {
+			return p.ix.ServerForIP(addr)
+		}
 	}
 	return ""
 }
-
-// cachedServerFor returns the server that Produce recorded for the endpoint.
-// For an endpoint that Produce did not see yet, it uses the node address,
-// which is metadata and needs no attribute.
-func (p *Producer) cachedServerFor(ep fwksched.Endpoint) string {
-	md := ep.GetMetadata()
-	if md == nil {
-		return ""
-	}
-	if v, ok := p.epServers.Load(md.ID); ok {
-		if s := v.(string); s != "" {
-			return s
-		}
-	}
-	if addr := md.GetNodeAddress(); addr != "" {
-		return p.ix.ServerForIP(addr)
-	}
-	return ""
-}
-
-// Produce publishes a MatchInfo on every candidate endpoint.
-func (p *Producer) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
-	if p.shared {
-		// The precise producer calls TierPrefixTokens and publishes the
-		// result. That call runs in the data scope of the precise producer,
-		// which cannot read the Topology attribute. Record the server of each
-		// endpoint here, in the scope of this plugin.
-		for _, ep := range endpoints {
-			if md := ep.GetMetadata(); md != nil {
-				p.epServers.Store(md.ID, p.serverFor(ep))
-			}
-		}
-		return nil
-	}
-	start := time.Now()
-	defer func() { p.metrics.produce.Observe(time.Since(start).Seconds()) }()
-
-	noData := p.poller.Loads() == 0 && (p.kafka == nil || p.kafka.LastReceived().IsZero())
-	var tokens []uint32
-	var salt string
-	if request != nil && request.Body != nil && request.Body.TokenizedRequest != nil && len(request.Body.TokenizedRequest.Prompts) > 0 {
-		tokens = request.Body.TokenizedRequest.Prompts[0].TokenIDs
-		salt = request.Body.TokenizedRequest.CacheSalt
-	}
-	model := ""
-	if request != nil {
-		model = p.modelName(request.TargetModel)
-	}
-	digests := p.hasher.ChunkHashes(tokens)
-	base := attrlmcache.ResidencyMatchInfo{ChunkSize: p.cfg.ChunkSize, TotalChunks: len(digests), PromptTokens: len(tokens), NoData: noData}
-
-	if noData || model == "" || len(digests) == 0 {
-		if model == "" && len(tokens) > 0 {
-			p.metrics.noModel.Inc()
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for _, ep := range endpoints {
-			info := base
-			info.Server = p.serverFor(ep)
-			info.TiersByCount = map[string]int{}
-			ep.Put(p.dk, &info)
-		}
-		return nil
-	}
-
-	keys := make([][]index.Key, len(digests))
-	for i, d := range digests {
-		ks := make([]index.Key, 0, len(p.kvRanks)*p.cfg.ObjectGroups)
-		for _, r := range p.kvRanks {
-			for g := 0; g < p.cfg.ObjectGroups; g++ {
-				ks = append(ks, index.Key{ModelName: model, CacheSalt: salt, KVRank: r, ObjectGroup: g, Hash: d})
-			}
-		}
-		keys[i] = ks
-	}
-	servers := make([]string, 0, len(endpoints))
-	byEndpoint := make(map[fwksched.Endpoint]string, len(endpoints))
-	seen := map[string]bool{}
-	for _, ep := range endpoints {
-		s := p.serverFor(ep)
-		byEndpoint[ep] = s
-		if s != "" && !seen[s] {
-			seen[s] = true
-			servers = append(servers, s)
-		}
-	}
-	matches := p.ix.Lookup(index.Query{Keys: keys, Servers: servers, L2Order: p.cfg.L2Order, StaleAfter: p.res.stale})
-	var loads map[string]mpmetrics.Load
-	if p.load != nil {
-		loads = p.load.Snapshot()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	hit := false
-	for _, ep := range endpoints {
-		info := base
-		info.Server = byEndpoint[ep]
-		info.TiersByCount = map[string]int{}
-		if info.Server == "" {
-			info.Unknown = true
-			p.metrics.noServer.Inc()
-		} else {
-			m := matches[info.Server]
-			info.Tiers, info.Backends, info.Unknown, info.Incomplete = m.Tiers, m.Backends, m.Unknown, m.Incomplete
-			for _, t := range m.Tiers {
-				info.TiersByCount[t]++
-			}
-			if len(m.Tiers) > 0 {
-				hit = true
-			}
-			if m.Unknown {
-				p.metrics.unknownServer.Inc()
-			}
-			if l, ok := loads[info.Server]; ok {
-				info.ServerRetrieves, info.ServerStores, info.ServerLoadAt = l.Retrieves, l.Stores, l.At
-			}
-		}
-		ep.Put(p.dk, &info)
-	}
-	st := p.ix.Stats()
-	p.metrics.indexKeys.Set(float64(st.Keys))
-	p.metrics.indexServers.Set(float64(st.Servers))
-	switch {
-	case hit:
-		p.metrics.prompts.WithLabelValues("hit").Inc()
-	case st.Keys == 0:
-		p.metrics.prompts.WithLabelValues("no_index").Inc()
-	default:
-		p.metrics.prompts.WithLabelValues("miss").Inc()
-	}
-	return nil
-}
-
-var _ preciseprefixcache.TierSource = &Producer{}
 
 // TierPrefixTokens implements preciseprefixcache.TierSource. For each
 // endpoint whose node has a known LMCache server, it returns the cached
@@ -617,7 +411,7 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 	byEndpoint := make(map[fwksched.Endpoint]string, len(endpoints))
 	seen := map[string]bool{}
 	for _, ep := range endpoints {
-		s := p.cachedServerFor(ep)
+		s := p.serverFor(ep)
 		byEndpoint[ep] = s
 		if s != "" && !seen[s] {
 			seen[s] = true
@@ -761,18 +555,18 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		ids = ids[:maxDumpServers]
 	}
 	out := map[string]any{
-		"configCheck":  p.configMismatch(),
-		"index":        st,
-		"servers":      map[string]any{},
-		"totalServers": total,
-		"maxServers":   maxDumpServers,
-		"poller":       map[string]any{"loads": p.poller.Loads(), "failures": p.poller.Failures(), "lastOK": p.poller.LastOK(), "onDemand": p.poller.OnDemand(), "resyncs": p.poller.Resyncs(), "skipped": p.poller.Skipped(), "checkFailures": p.poller.CheckFailures()},
-		"kafka":        p.kafka != nil,
-		"sharedIndex":  p.shared,
-		"tierNames":    p.ix.TierNames(),
-		"kvRanks":      p.kvRanks,
-		"l2Order":      p.cfg.L2Order,
-		"chunkSz":      p.cfg.ChunkSize,
+		"configCheck":    p.configMismatch(),
+		"index":          st,
+		"servers":        map[string]any{},
+		"totalServers":   total,
+		"maxServers":     maxDumpServers,
+		"poller":         map[string]any{"loads": p.poller.Loads(), "failures": p.poller.Failures(), "lastOK": p.poller.LastOK(), "onDemand": p.poller.OnDemand(), "resyncs": p.poller.Resyncs(), "skipped": p.poller.Skipped(), "checkFailures": p.poller.CheckFailures()},
+		"kafka":          p.kafka != nil,
+		"prefixProducer": p.cfg.SharedIndexProducerRef,
+		"tierNames":      p.ix.TierNames(),
+		"kvRanks":        p.kvRanks,
+		"l2Order":        p.cfg.L2Order,
+		"chunkSz":        p.cfg.ChunkSize,
 	}
 	servers := out["servers"].(map[string]any)
 	for _, id := range ids {
@@ -784,17 +578,6 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		rec, bat, bad, res := p.kafka.Counters()
 		out["kafkaCounters"] = map[string]any{"records": rec, "batches": bat, "bad": bad, "results": res, "lastReceived": p.kafka.LastReceived()}
 	}
-	if p.load != nil {
-		scrapes, failures := p.load.Counters()
-		all := p.load.Snapshot()
-		load := make(map[string]mpmetrics.Load, len(ids))
-		for _, id := range ids {
-			if l, ok := all[id]; ok {
-				load[id] = l
-			}
-		}
-		out["serverLoad"] = map[string]any{"port": p.cfg.ServerMetricsPort, "interval": p.res.serverMetrics.String(), "scrapes": scrapes, "failures": failures, "servers": load}
-	}
 	return json.Marshal(out)
 }
 
@@ -802,13 +585,11 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 func (p *Producer) LoadOnce(ctx context.Context) error { return p.poller.LoadOnce(ctx) }
 
 // ConfigParser decodes the plugin parameters. The loader uses it to create
-// this producer after the plugin that sharedIndexProducerRef names.
+// this plugin after the plugin that sharedIndexProducerRef names.
 func ConfigParser(decoder *json.Decoder, _ plugin.Handle) (any, error) {
-	var cfg Config
-	if decoder != nil {
-		if err := decoder.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("%s parameters: %w", attrlmcache.ResidencyProducerType, err)
-		}
+	cfg, err := decodeConfig(decoder)
+	if err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }

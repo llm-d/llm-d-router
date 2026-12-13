@@ -20,8 +20,6 @@ import (
 	"testing"
 	"time"
 
-	attrlmcache "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/lmcache"
-
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/hash"
 )
@@ -49,15 +47,22 @@ func batch(server string, inc, seq int64, kind coord.EventType, tier coord.Tier,
 	return coord.EventBatch{InstanceID: server, Incarnation: inc, Seq: seq, EventType: kind, Tier: tier, Backend: backend, Shared: shared, Entries: entries}
 }
 
-func newTestIndex() (*Index, *time.Time) {
+func newTestIndex(t *testing.T) (*Index, *time.Time) {
+	t.Helper()
 	now := time.Unix(1000, 0)
-	ix := New()
+	ix := New(newKV(t), TierNames{})
 	ix.now = func() time.Time { return now }
 	return ix, &now
 }
 
+// placements returns the placements of one key.
+func (ix *Index) placements(k Key) ([]Placement, bool) {
+	ps := ix.st.getMany([]Key{k})[0]
+	return ps, len(ps) > 0
+}
+
 func TestGateRules(t *testing.T) {
-	ix, _ := newTestIndex()
+	ix, _ := newTestIndex(t)
 	s := "ns:eng:node1"
 	if r := ix.ApplyBatch(batch(s, 1, 5, coord.EventStore, coord.TierL1, "dram", false, entry(1, 10))); r != Applied {
 		t.Fatalf("first batch at seq 5 should apply without a gap mark, got %v", r)
@@ -101,16 +106,14 @@ func TestGateRules(t *testing.T) {
 	}
 }
 
-func TestStoreDeleteConfigAccounting(t *testing.T) {
-	ix, _ := newTestIndex()
+func TestStoreDeleteConfig(t *testing.T) {
+	ix, _ := newTestIndex(t)
 	s := "ns:eng:node1"
 	ix.ApplyBatch(coord.EventBatch{InstanceID: s, Incarnation: 1, Seq: 1, EventType: coord.EventConfig, Tier: coord.TierL1, Backend: "dram", CapacityBytes: 100})
 	ix.ApplyBatch(batch(s, 1, 2, coord.EventStore, coord.TierL1, "dram", false, entry(1, 30), entry(2, 30)))
 	ix.ApplyBatch(batch(s, 1, 3, coord.EventDelete, coord.TierL1, "dram", false, entry(1, 0)))
-	st := ix.Server(s)
-	c := Compartment{Tier: coord.TierL1, Backend: "dram"}
-	if st.Capacity[c] != 100 || st.Used[c] != 30 {
-		t.Fatalf("capacity/used = %d/%d, want 100/30", st.Capacity[c], st.Used[c])
+	if st := ix.Server(s); st.LastSeq != 3 {
+		t.Fatalf("last seq = %d, want 3: a config batch has a sequence number", st.LastSeq)
 	}
 	if _, ok := ix.placements(key(1)); ok {
 		t.Fatal("deleted key must have no placement")
@@ -120,57 +123,26 @@ func TestStoreDeleteConfigAccounting(t *testing.T) {
 	}
 }
 
-func TestLookupReadOrder(t *testing.T) {
-	ix, _ := newTestIndex()
-	a, b := "ns:eng:nodeA", "ns:eng:nodeB"
-	// chunk 0: L1 on A and shared L2; chunk 1: shared L2 only; chunk 2: L1 on B only;
-	// chunk 3: nowhere; chunk 4: L1 on A (unreachable, behind the hole)
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(0, 1), entry(4, 1)))
-	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(0, 1), entry(1, 1)))
-	ix.ApplyBatch(batch(b, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(2, 1)))
-	q := Query{Keys: [][]Key{{key(0)}, {key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
-
-	m := ix.Lookup(q)
-	ma := m[a]
-	if got := ma.Tiers; len(got) != 2 || got[0] != attrlmcache.TierL1 || got[1] != attrlmcache.TierL2 {
-		t.Fatalf("server A tiers = %v, want [l1 l2] (chunk 2 is only on B's L1, no P2P)", got)
-	}
-	mb := m[b]
-	if got := mb.Tiers; len(got) != 3 || got[0] != attrlmcache.TierL2 || got[1] != attrlmcache.TierL2 || got[2] != attrlmcache.TierL1 {
-		t.Fatalf("server B tiers = %v, want [l2 l2 l1] (shared L2 counts on B, chunk 2 is in B's own L1)", got)
-	}
-
-	// with P2P on both servers, chunk 2 is reachable from A through B's L1
-	ix.SetInstances([]coord.Instance{{InstanceID: a, P2PAdvertisedURL: "tcp://a"}, {InstanceID: b, P2PAdvertisedURL: "tcp://b"}})
-	m = ix.Lookup(q)
-	if got := m[a].Tiers; len(got) != 3 || got[2] != attrlmcache.TierP2P {
-		t.Fatalf("server A tiers with P2P = %v, want [l1 l2 p2p]", got)
-	}
-	if got := m[b].Tiers; len(got) != 3 || got[2] != attrlmcache.TierL1 {
-		t.Fatalf("server B tiers with P2P = %v, want [l2 l2 l1]", got)
-	}
-}
-
 func TestLookupNeedsEveryRankAndGroup(t *testing.T) {
-	ix, _ := newTestIndex()
+	ix, _ := newTestIndex(t)
 	s := "ns:eng:node1"
 	k0r0 := Key{ModelName: model, KVRank: coord.KVRank(2, 0, 2, 0), Hash: digest(0)}
 	k0r1 := Key{ModelName: model, KVRank: coord.KVRank(2, 1, 2, 1), Hash: digest(0)}
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false,
 		coord.EventEntry{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r0.KVRank}, SizeBytes: 1}))
 	q := Query{Keys: [][]Key{{k0r0, k0r1}}, Servers: []string{s}}
-	if got := ix.Lookup(q)[s].Tiers; len(got) != 0 {
-		t.Fatalf("one rank missing: chunk must not count, got %v", got)
+	if got := ix.LookupByTier(q)[s]; got.Chunks["cpu"] != 0 || got.ReadOrder != 0 {
+		t.Fatalf("one rank missing: chunk must not count, got %+v", got)
 	}
 	ix.ApplyBatch(batch(s, 1, 2, coord.EventStore, coord.TierL1, "dram", false,
 		coord.EventEntry{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r1.KVRank}, SizeBytes: 1}))
-	if got := ix.Lookup(q)[s].Tiers; len(got) != 1 {
-		t.Fatalf("both ranks present: chunk must count, got %v", got)
+	if got := ix.LookupByTier(q)[s]; got.Chunks["cpu"] != 1 || got.ReadOrder != 1 {
+		t.Fatalf("both ranks present: chunk must count, got %+v", got)
 	}
 }
 
 func TestSnapshotReplacesAndMarksSeen(t *testing.T) {
-	ix, now := newTestIndex()
+	ix, now := newTestIndex(t)
 	s := "ns:eng:node1"
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(9, 1)))
 	snap := []coord.KeyPlacements{{
@@ -189,9 +161,6 @@ func TestSnapshotReplacesAndMarksSeen(t *testing.T) {
 	if ix.Server(s).LastSeen != *now {
 		t.Fatal("snapshot must mark servers with placements as seen")
 	}
-	if ix.Server(s).Used[Compartment{Tier: coord.TierL2, Backend: "fs_native"}] != 5 {
-		t.Fatal("snapshot must recompute used bytes")
-	}
 	// a newer incarnation seen first in a snapshot restarts the stream's sequence
 	snap[0].Placements[0].Incarnation = 2
 	ix.ApplySnapshot(snap)
@@ -204,21 +173,21 @@ func TestSnapshotReplacesAndMarksSeen(t *testing.T) {
 }
 
 func TestStaleServer(t *testing.T) {
-	ix, now := newTestIndex()
+	ix, now := newTestIndex(t)
 	s := "ns:eng:node1"
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(0, 1)))
 	q := Query{Keys: [][]Key{{key(0)}}, Servers: []string{s}, StaleAfter: 30 * time.Second}
-	if m := ix.Lookup(q)[s]; m.Unknown || len(m.Tiers) != 1 {
+	if m := ix.LookupByTier(q)[s]; m.Unknown || m.Chunks["cpu"] != 1 {
 		t.Fatalf("fresh server: %+v", m)
 	}
 	*now = now.Add(time.Minute)
-	if m := ix.Lookup(q)[s]; !m.Unknown || len(m.Tiers) != 0 {
+	if m := ix.LookupByTier(q)[s]; !m.Unknown || len(m.Chunks) != 0 {
 		t.Fatalf("stale server must be unknown with no tiers: %+v", m)
 	}
 }
 
 func TestNodeFromInstance(t *testing.T) {
-	ix, _ := newTestIndex()
+	ix, _ := newTestIndex(t)
 	ix.SetInstances([]coord.Instance{
 		{InstanceID: "ns:eng:gc8367a", IP: "10.0.0.186", Metadata: map[string]any{}},
 		{InstanceID: "other", IP: "10.0.0.2", Metadata: map[string]any{"node": "nodeZ"}},
@@ -238,7 +207,7 @@ func TestNodeFromInstance(t *testing.T) {
 }
 
 func TestSnapshotClearsAnOlderGapOnly(t *testing.T) {
-	ix, now := newTestIndex()
+	ix, now := newTestIndex(t)
 	s := "ns:eng:node1"
 	ix.ApplyBatch(batch(s, 1, 1, coord.EventStore, coord.TierL1, "dram", false, entry(1, 10)))
 	beforeGap := *now
