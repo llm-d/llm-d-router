@@ -23,8 +23,10 @@ Python server.
   `MetricsRefreshInterval`, and caches it locally. (Bayesian Ridge
   coefficients and bucket counts are fetched from `GET /metrics`, while
   XGBoost JSON trees are fetched from `GET /model/ttft/xgb/json` and
-  `GET /model/tpot/xgb/json`; the artifacts are not sent along with
-  prediction requests.)
+  `GET /model/tpot/xgb/json` when `UseNativeXGBoost` is enabled; the
+  cached trees are exposed via `GetXGBoostTrees` and are not used by
+  `Predict`, and the artifacts are not sent along with prediction
+  requests.)
 - **Local vs. remote inference.** With the cached snapshot, single-item
   `Predict` evaluates Bayesian Ridge in-process from the cached
   coefficients with no HTTP hop, while single-item `Predict` for XGBoost

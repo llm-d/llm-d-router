@@ -49,7 +49,7 @@ automatically neutralized.
 Set this when clients send `"stream": true` and you want to train separate TTFT (time to
 first token) and TPOT (time per output token) models. TTFT is recorded on the first
 streaming chunk, and request-average TPOT is computed once at EOS from
-`(e2eMs - ttft) / (generatedTokenCount - 1)`.
+(time from dispatch to last token minus TTFT) / (output tokens - 1).
 
 ## TTFT Measurement
 
@@ -72,8 +72,11 @@ ensuring TPOT doesn't affect scoring, admission, or tier classification for pref
 | File | Purpose |
 |------|---------|
 | `plugin.go` | Struct, factory, config, per-request context, queue helpers |
-| `requestcontrol_hooks.go` | PreRequest, ResponseHeader, ResponseBody hooks |
+| `requestcontrol_hooks.go` | PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor hooks |
 | `dataproducer_hooks.go` | Produce, Produces, Consumes |
 | `training.go` | buildTrainingEntry, buildPredictionRequest, bulkPredict |
 | `prediction.go` | generatePredictions, validatePrediction, TPOT neutralization |
 | `running_request_tpot_slo_queue.go` | Per-pod request priority queue |
+| `metrics.go` | Prometheus metric definitions and recording helpers |
+| `duration.go` | Duration string JSON unmarshaler |
+| `constants/` | Plugin type constant |
