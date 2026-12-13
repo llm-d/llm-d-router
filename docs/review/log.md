@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-07
+
+* **Update**: Mined maintainer review threads and issues from `2026-10-30` through `2026-12-07` (917 pull requests, 2586 public review items, 232 issues, 566 issue comments). Added 1 Stage-1 rule ([vLLM and SGLang prefix-cache hit caps and hybrid residency](rules/external_wire_and_engine_contracts.md#vllm-and-sglang-prefix-cache-hit-caps-and-hybrid-residency)), refined 18 existing Stage-1 rules, and reinforced 2 across `rules/*.md` (21 rules total). Graduated [Non-Kubernetes InferenceObjective file schema](decisions/non_kubernetes_objectives_schema.md) from `open_questions/` to `decisions/` (`#3502`), added 8 decisions (38 total in [decisions/index.md](decisions/index.md)), added 6 open questions and updated [Prefix-cache affinity decode hotspot release formula](open_questions/prefix_cache_affinity_hotspot_release.md) (16 total in [open_questions/index.md](open_questions/index.md)), advanced [`provenance.json`](provenance.json) watermarks (`mined_through_pr` `3587`, `mined_through_issue` `5035`, `mined_through_date` `2026-12-07`) and `stale_after` timestamps to `2027-06-07T00:00:00Z`, and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
 ## 2026-11-27
 
 * **Update**: Settled [Sub-agent wire identity for concurrent KV session accounting](decisions/sub_agent_wire_identity.md) with Position B in `#4159`: moved it from `open_questions/` to `decisions/` and updated [open_questions/index.md](open_questions/index.md) and [decisions/index.md](decisions/index.md).

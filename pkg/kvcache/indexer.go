@@ -126,7 +126,10 @@ func (k *Indexer) SetSpeculativeIndex(speculative *SpeculativeIndex) {
 
 // CacheFormat returns the learned pod format, or the canonical plain format.
 func (k *Indexer) CacheFormat(podID string) kvblock.CacheFormat {
-	if format, ok := k.cacheFormats.Get(podID); ok && format.Bigram {
+	if format, ok := k.cacheFormats.Get(podID); ok {
+		if !format.Bigram {
+			format.BlockSize = k.tokenProcessor.BlockSize()
+		}
 		return format
 	}
 	return kvblock.CacheFormat{BlockSize: k.tokenProcessor.BlockSize()}

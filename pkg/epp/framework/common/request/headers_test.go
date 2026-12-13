@@ -134,6 +134,30 @@ func TestMatchPathSuffix(t *testing.T) {
 			suffix: "chat/completions/",
 			want:   true,
 		},
+		{
+			name:   "no_boundary_underscore",
+			path:   "/vertex_generate",
+			suffix: "generate",
+			want:   false,
+		},
+		{
+			name:   "no_boundary_health_generate",
+			path:   "/health_generate",
+			suffix: "generate",
+			want:   false,
+		},
+		{
+			name:   "no_boundary_word_prefix",
+			path:   "/regenerate",
+			suffix: "generate",
+			want:   false,
+		},
+		{
+			name:   "empty_suffix_does_not_match",
+			path:   "/generate",
+			suffix: "",
+			want:   false,
+		},
 	}
 
 	for _, tt := range tests {

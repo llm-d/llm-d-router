@@ -527,7 +527,7 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 			askedToOmit = true
 		}
 	}
-	body, err := reqcommon.MarshalRequestBody(renderBody)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(renderBody)
 	if err != nil {
 		return false, fmt.Errorf("marshaling request for render: %w", err)
 	}
@@ -535,7 +535,7 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 	url := s.serviceAddress + basePath + "/render"
 	logger.V(logutil.DEFAULT).Info("sending request", "url", url)
 
-	resp, err := s.sendRender(ctx, reqCtx, url, body)
+	resp, err := s.sendRender(ctx, reqCtx, url, bodySegments)
 	if err != nil {
 		return false, err
 	}
@@ -555,14 +555,14 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 // transport error, including the client timeout, or a 5xx, since the render
 // Service can route the second attempt to another pod. A failure to connect
 // on the last attempt wraps pipeline.ErrServiceUnavailable.
-func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestContext, url string, body []byte) (*http.Response, error) {
+func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestContext, url string, body [][]byte) (*http.Response, error) {
 	const attempts = 2
 	for attempt := 1; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 		if err != nil {
 			return nil, fmt.Errorf("creating render request: %w", err)
 		}
-		req.ContentLength = int64(len(body))
+		reqcommon.SetSegmentedBody(req, body)
 		req.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 		for k, v := range reqCtx.ForwardedHeaders() {
 			req.Header.Set(k, v)
@@ -570,7 +570,7 @@ func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestCon
 
 		call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamRender)
 		resp, err := s.client.Do(req)
-		call.Done()
+		call.Done(ctx)
 		if err == nil && resp.StatusCode < http.StatusInternalServerError {
 			return resp, nil
 		}

@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -193,88 +194,91 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	// Chat and Anthropic messages fold multimodal placeholders into the stream
 	// and report them as features.
 	if body.ChatCompletions != nil {
-		raw, features := b.chatCompletionsBytes(body.ChatCompletions, mmMetadataFromContext(ctx))
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		var p tokenPacker
+		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
+		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Messages != nil {
-		raw, features := b.messagesBytes(body.Messages)
-		tokens := PackBytes(raw)
+		var p tokenPacker
+		features := b.messages(&p, body.Messages)
+		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
 			"messageCount", len(body.Messages.Messages),
-			"rawBytes", len(raw),
 			"tokenCount", len(tokens),
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
 		)
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           tokens,
-			MultiModalFeatures: features,
-		}}}, nil
+		return promptTokens(tokens, features), nil
 	}
 	if body.Responses != nil {
-		raw, features := b.responsesBytes(body.Responses)
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		var p tokenPacker
+		features := b.responses(&p, body.Responses)
+		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Images != nil {
-		raw, features := b.imagesBytes(body.Images)
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		var p tokenPacker
+		features := b.images(&p, body.Images)
+		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Transcriptions != nil {
-		raw, features := b.transcriptionsBytes(body.Transcriptions, mmMetadataFromContext(ctx))
-		return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
-			TokenIDs:           PackBytes(raw),
-			MultiModalFeatures: features,
-		}}}, nil
+		var p tokenPacker
+		features := b.transcriptions(&p, body.Transcriptions, mmMetadataFromContext(ctx))
+		return promptTokens(p.Finish(), features), nil
 	}
 
 	if body.Completions != nil && len(body.Completions.Prompt.Strings) > 1 {
 		return estimateMultiStringCompletions(body.Completions)
 	}
 
-	raw, err := estimateBytes(body)
-	if err != nil {
-		return nil, err
+	// Conversations is a JSON structure rather than one prompt string, so it is
+	// serialized and packed as bytes. It is the only such body.
+	if body.Conversations != nil {
+		raw, err := json.Marshal(body.Conversations.Items)
+		if err != nil {
+			return nil, err
+		}
+		return promptTokens(PackBytes(raw), nil), nil
 	}
-	return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: PackBytes(raw)}}}, nil
+
+	if text, ok := estimateText(body); ok {
+		return promptTokens(PackString(text), nil), nil
+	}
+	return nil, errUnsupportedBody
+}
+
+// promptTokens wraps one prompt's tokens and multimodal features, the shape
+// every protocol path of produce returns.
+func promptTokens(tokens []uint32, features []fwkrequest.MultiModalFeature) *fwkrequest.TokenizedRequest {
+	return &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{
+		TokenIDs:           tokens,
+		MultiModalFeatures: features,
+	}}}
 }
 
 func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkrequest.TokenizedRequest, error) {
 	prompts := make([]fwkrequest.PromptTokens, 0, len(req.Prompt.Strings))
 	for _, s := range req.Prompt.Strings {
-		ids := PackBytes([]byte(s))
-		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: ids})
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: PackString(s)})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
 }
 
-// estimateBytes serializes the user input of a non-chat request body to a byte
-// stream. Coverage matches the protocols the approximate prefix-cache scorer
-// handles. The chat path is handled separately to emit multimodal features.
-func estimateBytes(body *fwkrequest.InferenceRequestBody) ([]byte, error) {
+// estimateText returns the prompt text of a body whose whole input is one
+// string, so it can be packed without a []byte round trip.
+func estimateText(body *fwkrequest.InferenceRequestBody) (string, bool) {
 	switch {
-	case body.Conversations != nil:
-		return json.Marshal(body.Conversations.Items)
 	case body.Completions != nil:
-		return []byte(body.Completions.Prompt.PlainText()), nil
+		return body.Completions.Prompt.PlainText(), true
 	case body.Embeddings != nil:
-		return []byte(body.Embeddings.Input.PlainText()), nil
+		return body.Embeddings.Input.PlainText(), true
 	case body.Generate != nil && body.Generate.Text != "":
-		return []byte(body.Generate.Text), nil
+		return body.Generate.Text, true
 	case body.AudioGenerate != nil:
-		return []byte(audioGenerateText(body.AudioGenerate)), nil
+		return audioGenerateText(body.AudioGenerate), true
 	case body.TextToSpeech != nil:
-		return []byte(ttsText(body.TextToSpeech)), nil
+		return ttsText(body.TextToSpeech), true
 	default:
-		return nil, errUnsupportedBody
+		return "", false
 	}
 }
 
@@ -290,22 +294,22 @@ func imageGenerationText(r *fwkrequest.ImagesGenerationsRequest) string {
 	return r.Prompt + "\n" + r.NegativePrompt
 }
 
-// imagesBytes flattens an images request's conditioning text and, for each of
-// an edits request's uploaded images, its placeholder tokens into the byte
-// stream with an image feature, mirroring the chat multimodal representation so
-// downstream consumers treat both alike. A request without an image part
-// (generations) carries the text alone.
-func (b estimateBackend) imagesBytes(images *fwkrequest.ImagesGenerationsRequest) ([]byte, []fwkrequest.MultiModalFeature) {
-	out := []byte(imageGenerationText(images))
+// images writes an images request's conditioning text and, for each of an
+// edits request's uploaded images, its placeholder tokens into the stream with
+// an image feature, mirroring the chat multimodal representation so downstream
+// consumers treat both alike. A request without an image part (generations)
+// carries the text alone.
+func (b estimateBackend) images(p *tokenPacker, images *fwkrequest.ImagesGenerationsRequest) []fwkrequest.MultiModalFeature {
+	p.WriteString(imageGenerationText(images))
 	var features []fwkrequest.MultiModalFeature
 	for _, img := range images.InputImages {
 		if img.SizeBytes == 0 {
 			continue
 		}
-		out, features = appendMMAssetHash(out, features, reqcommon.ModalityImage, img.Hash,
+		features = appendMMAssetHash(p, features, reqcommon.ModalityImage, img.Hash,
 			b.img.placeholderCountFromHead(img.Head))
 	}
-	return out, features
+	return features
 }
 
 // audioGenerateText joins an audio-generate request's prompt with its
@@ -334,73 +338,124 @@ func ttsText(r *fwkrequest.TextToSpeechRequest) string {
 	return text
 }
 
-// transcriptionsBytes flattens a transcription request's conditioning text and
-// uploaded audio into pseudo-token bytes with one audio feature, mirroring the
-// chat multimodal representation so downstream consumers treat both alike.
-func (b estimateBackend) transcriptionsBytes(tr *fwkrequest.TranscriptionRequest, meta mmMetadata) ([]byte, []fwkrequest.MultiModalFeature) {
-	out := []byte(tr.Prompt)
+// transcriptions writes a transcription request's conditioning text and its
+// uploaded audio into the stream as pseudo-tokens with one audio feature,
+// mirroring the chat multimodal representation so downstream consumers treat
+// both alike.
+func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.TranscriptionRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
+	p.WriteString(tr.Prompt)
 	if strings.TrimSpace(tr.Hotwords) != "" {
-		out = append(out, '\n')
-		out = append(out, []byte(tr.Hotwords)...)
+		p.WriteString("\n")
+		p.WriteString(tr.Hotwords)
 	}
-	return appendMMAssetHash(out, nil, reqcommon.ModalityAudio, tr.Audio.Hash,
+	return appendMMAssetHash(p, nil, reqcommon.ModalityAudio, tr.Audio.Hash,
 		b.aud.placeholderCountUploaded(tr.Audio.Head, tr.Audio.SizeBytes, meta.audio))
 }
 
-// chatCompletionsBytes flattens roles + text into pseudo-token bytes, folding
-// multimodal assets in on aligned boundaries. Each asset occupies N placeholder
+// chatCompletions flattens roles + text into pseudo-tokens, folding multimodal
+// assets in on aligned boundaries. Each asset occupies N placeholder
 // pseudo-tokens (its content hash repeated N times) so it carries weight in the
 // stream, and is reported as a MultiModalFeature with its token offset and span.
-func (b estimateBackend) chatCompletionsBytes(chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) ([]byte, []fwkrequest.MultiModalFeature) {
-	var out []byte
-	var features []fwkrequest.MultiModalFeature
+// The text bytes are summed first so a text-only stream is one allocation:
+// grown per write instead, a 40-message conversation reallocates 14 times and
+// each step copies the tokens already written. Multimodal placeholders and
+// object tool arguments grow the packer when they are written.
+func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
+	var tools []byte
 	if len(chat.Tools) > 0 {
 		if raw, err := json.Marshal(chat.Tools); err == nil {
-			out = append(out, raw...)
+			tools = raw
 		}
 	}
-	for _, msg := range chat.Messages {
-		out, features = b.appendChatMessage(out, features, msg, meta)
-	}
-	return out, features
+	p.Grow(len(tools) + chatTextBytes(chat.Messages))
+	p.WriteBytes(tools)
+	return b.appendChatMessages(p, nil, chat.Messages, meta)
 }
 
-// appendChatMessage flattens a single chat-completions message into the byte
+// chatTextBytes sums the plain-text bytes appendChatMessages writes. It reads
+// only string fields, so it never repeats the write walk's expensive work:
+// marshaling object tool-call arguments, decoding media blocks, or hashing
+// placeholders. Object arguments and multimodal assets grow the packer on
+// their own when written; text-only requests get an exact reservation.
+func chatTextBytes(msgs []fwkrequest.Message) int {
+	n := 0
+	for _, msg := range msgs {
+		n += len(msg.Role)
+		if msg.Content.Raw != "" {
+			n += len(msg.Content.Raw)
+		} else {
+			for _, block := range msg.Content.Structured {
+				if block.Type == reqcommon.PartTypeText {
+					n += len(block.Text)
+				}
+			}
+		}
+		for _, call := range msg.ToolCalls {
+			c, ok := call.(map[string]any)
+			if !ok {
+				continue
+			}
+			fn, ok := c["function"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, ok := fn["name"].(string); ok {
+				n += len(name)
+			}
+			if args, ok := fn["arguments"].(string); ok {
+				n += len(args)
+			}
+		}
+	}
+	return n
+}
+
+// appendChatMessages flattens messages into the stream.
+func (b estimateBackend) appendChatMessages(p *tokenPacker, features []fwkrequest.MultiModalFeature, msgs []fwkrequest.Message, meta mmMetadata) []fwkrequest.MultiModalFeature {
+	for _, msg := range msgs {
+		features = b.appendChatMessage(p, features, msg, meta)
+	}
+	return features
+}
+
+// appendChatMessage flattens a single chat-completions message into the token
 // stream, recording multimodal placeholders on aligned boundaries. Assistant
-// tool_calls follow the content, matching tool_use blocks in messagesBytes and
+// tool_calls follow the content, matching tool_use blocks in messages and
 // function_call items in appendResponsesItem.
-func (b estimateBackend) appendChatMessage(out []byte, features []fwkrequest.MultiModalFeature, msg fwkrequest.Message, meta mmMetadata) ([]byte, []fwkrequest.MultiModalFeature) {
+func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest.MultiModalFeature, msg fwkrequest.Message, meta mmMetadata) []fwkrequest.MultiModalFeature {
 	if msg.Role != "" {
-		out = append(out, []byte(msg.Role)...)
+		p.WriteString(msg.Role)
 	}
 	if msg.Content.Raw != "" {
-		out = append(out, []byte(msg.Content.Raw)...)
-		return appendChatToolCalls(out, msg.ToolCalls), features
+		p.WriteString(msg.Content.Raw)
+		appendChatToolCalls(p, msg.ToolCalls)
+		return features
 	}
 	for _, block := range msg.Content.Structured {
 		switch block.Type {
 		case reqcommon.PartTypeText:
-			out = append(out, []byte(block.Text)...)
+			p.WriteString(block.Text)
 		case "image_url":
-			out, features = appendMMAsset(out, features, reqcommon.ModalityImage, block.ImageURL.URL, b.img.placeholderCount(block.ImageURL.URL))
+			features = appendMMAsset(p, features, reqcommon.ModalityImage, block.ImageURL.URL, b.img.placeholderCount(block.ImageURL.URL))
 		case "video_url":
-			out, features = appendMMAsset(out, features, reqcommon.ModalityVideo, block.VideoURL.URL, b.vid.placeholderCount(meta.video))
+			features = appendMMAsset(p, features, reqcommon.ModalityVideo, block.VideoURL.URL, b.vid.placeholderCount(meta.video))
 		case "audio_url":
 			// A clip carried by URL has no payload to read a duration from.
-			out, features = appendMMAsset(out, features, reqcommon.ModalityAudio, block.AudioURL.URL, b.aud.placeholderCount("", meta.audio))
+			features = appendMMAsset(p, features, reqcommon.ModalityAudio, block.AudioURL.URL, b.aud.placeholderCount("", meta.audio))
 		case "input_audio":
 			data := block.InputAudio.Data + block.InputAudio.Format
-			out, features = appendMMAsset(out, features, reqcommon.ModalityAudio, data, b.aud.placeholderCount(block.InputAudio.Data, meta.audio))
+			features = appendMMAsset(p, features, reqcommon.ModalityAudio, data, b.aud.placeholderCount(block.InputAudio.Data, meta.audio))
 		}
 	}
-	return appendChatToolCalls(out, msg.ToolCalls), features
+	appendChatToolCalls(p, msg.ToolCalls)
+	return features
 }
 
-// appendChatToolCalls flattens an assistant message's tool_calls: the function
+// appendChatToolCalls writes an assistant message's tool_calls: the function
 // name and its arguments. Arguments are a JSON string on the wire; an object is
 // accepted too and contributes its JSON encoding. A call of any other shape
 // contributes nothing.
-func appendChatToolCalls(out []byte, toolCalls []any) []byte {
+func appendChatToolCalls(p *tokenPacker, toolCalls []any) {
 	for _, call := range toolCalls {
 		c, ok := call.(map[string]any)
 		if !ok {
@@ -411,185 +466,212 @@ func appendChatToolCalls(out []byte, toolCalls []any) []byte {
 			continue
 		}
 		if name, ok := fn["name"].(string); ok {
-			out = append(out, []byte(name)...)
+			p.WriteString(name)
 		}
 		switch args := fn["arguments"].(type) {
 		case string:
-			out = append(out, []byte(args)...)
+			p.WriteString(args)
 		case map[string]any:
 			if raw, err := json.Marshal(args); err == nil {
-				out = append(out, raw...)
+				p.WriteBytes(raw)
 			}
 		}
 	}
-	return out
 }
 
-// messagesBytes flattens an Anthropic /v1/messages request into pseudo-token
-// bytes.
-func (b estimateBackend) messagesBytes(req *fwkrequest.MessagesRequest) ([]byte, []fwkrequest.MultiModalFeature) {
-	var out []byte
-	var features []fwkrequest.MultiModalFeature
+// messages flattens an Anthropic /v1/messages request into pseudo-tokens. Like
+// chatCompletions, it sums the text bytes first so a text-only stream is one
+// allocation.
+func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
+	var tools []byte
 	if len(req.Tools) > 0 {
 		if raw, err := json.Marshal(req.Tools); err == nil {
-			out = append(out, raw...)
+			tools = raw
 		}
 	}
-	if sys := anthropicSystemText(req.System); sys != "" {
-		out = append(out, []byte(sys)...)
-	}
-	for _, msg := range req.Messages {
-		if msg.Role != "" {
-			out = append(out, []byte(msg.Role)...)
-		}
+	sys := anthropicSystemText(req.System)
+	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
+	p.WriteBytes(tools)
+	p.WriteString(sys)
+	return b.appendMessages(p, nil, req.Messages)
+}
+
+// messagesTextBytes sums the plain-text bytes appendMessages writes. Like
+// chatTextBytes it reads only fields already decoded on the request, so it
+// never repeats a tool_result json.Unmarshal or an image block's Source decode:
+// those blocks' text is not counted here and grows the packer when written,
+// and their placeholders are appended by AppendToken.
+func messagesTextBytes(msgs []fwkrequest.AnthropicMessage) int {
+	n := 0
+	for _, msg := range msgs {
+		n += len(msg.Role)
 		if msg.Content.Raw != "" {
-			out = append(out, []byte(msg.Content.Raw)...)
+			n += len(msg.Content.Raw)
 			continue
 		}
 		for _, block := range msg.Content.Structured {
 			switch block.Type {
 			case reqcommon.PartTypeText:
-				out = append(out, []byte(block.Text)...)
+				n += len(block.Text)
+			case blockTypeThinking:
+				n += len(block.Thinking)
+			case blockTypeToolUse:
+				n += len(block.ID) + len(block.Name) + len(block.Input)
+			}
+		}
+	}
+	return n
+}
+
+// appendMessages flattens Anthropic messages into the stream.
+func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.MultiModalFeature, msgs []fwkrequest.AnthropicMessage) []fwkrequest.MultiModalFeature {
+	for _, msg := range msgs {
+		if msg.Role != "" {
+			p.WriteString(msg.Role)
+		}
+		if msg.Content.Raw != "" {
+			p.WriteString(msg.Content.Raw)
+			continue
+		}
+		for _, block := range msg.Content.Structured {
+			switch block.Type {
+			case reqcommon.PartTypeText:
+				p.WriteString(block.Text)
 			case reqcommon.BlockTypeImage:
 				if content, count := b.img.placeholderForAnthropicImage(block.ImageSource()); content != "" {
-					out, features = appendMMAsset(out, features, reqcommon.ModalityImage, content, count)
+					features = appendMMAsset(p, features, reqcommon.ModalityImage, content, count)
 				}
 			case blockTypeThinking:
-				out = append(out, []byte(block.Thinking)...)
+				p.WriteString(block.Thinking)
 			case blockTypeToolUse:
-				out = append(out, []byte(block.ID)...)
-				out = append(out, []byte(block.Name)...)
-				out = append(out, block.Input...)
+				p.WriteString(block.ID)
+				p.WriteString(block.Name)
+				p.WriteBytes(block.Input)
 			case reqcommon.BlockTypeToolResult:
 				text, imageBlocks := anthropicToolResultContent(block)
-				out = append(out, []byte(text)...)
+				p.WriteString(text)
 				for _, img := range imageBlocks {
 					url := img.ImageURL.URL
-					out, features = appendMMAsset(out, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
+					features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
 				}
 			}
 		}
 	}
-	return out, features
+	return features
 }
 
-// responsesBytes flattens a /v1/responses request into pseudo-token bytes,
-// folding multimodal placeholders in on aligned boundaries. Tools and a
-// string Instructions contribute their bytes ahead of Input, matching
-// messagesBytes. Input is a string or an array of items (see
-// appendResponsesItem for per-item coverage).
-func (b estimateBackend) responsesBytes(r *fwkrequest.ResponsesRequest) ([]byte, []fwkrequest.MultiModalFeature) {
-	var out []byte
-	var features []fwkrequest.MultiModalFeature
+// responses flattens a /v1/responses request into pseudo-tokens, folding
+// multimodal placeholders in on aligned boundaries. Tools and a string
+// Instructions contribute their bytes ahead of Input, matching messages. Input
+// is a string or an array of items (see appendResponsesItem for per-item
+// coverage).
+func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
 	if r.Tools != nil {
 		if raw, err := json.Marshal(r.Tools); err == nil {
-			out = append(out, raw...)
+			p.WriteBytes(raw)
 		}
 	}
 	if sys, ok := r.Instructions.(string); ok && sys != "" {
-		out = append(out, []byte(sys)...)
+		p.WriteString(sys)
 	}
-	return b.appendResponsesInput(out, features, r.Input)
+	return b.appendResponsesInput(p, nil, r.Input)
 }
 
 // appendResponsesInput flattens the Responses Input field: a plain string, or
 // an array of items.
-func (b estimateBackend) appendResponsesInput(out []byte, features []fwkrequest.MultiModalFeature, input any) ([]byte, []fwkrequest.MultiModalFeature) {
+func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequest.MultiModalFeature, input any) []fwkrequest.MultiModalFeature {
 	switch v := input.(type) {
 	case string:
-		out = append(out, []byte(v)...)
+		p.WriteString(v)
 	case []any:
 		for _, item := range v {
-			out, features = b.appendResponsesItem(out, features, item)
+			features = b.appendResponsesItem(p, features, item)
 		}
 	}
-	return out, features
+	return features
 }
 
-// appendResponsesItem flattens one Input item for the byte estimate. An item
-// shaped like a plain chat message ({"role": ..., "content": ...}, with an
-// optional "type": "message") flattens through content. function_call,
-// function_call_output, and reasoning items flatten their own text-bearing
-// fields rather than contributing nothing: an agentic Responses turn is
-// mostly these item types, and undercounting their length feeds a too-short
-// estimate into the P/D disaggregation decider, context-length admission,
-// and prefix-hash scoring, all of which read this backend's token count. An
-// item of any other type contributes nothing, since this code does not know
-// its shape.
-func (b estimateBackend) appendResponsesItem(out []byte, features []fwkrequest.MultiModalFeature, item any) ([]byte, []fwkrequest.MultiModalFeature) {
+// appendResponsesItem flattens one Input item. An item shaped like a plain chat
+// message ({"role": ..., "content": ...}, with an optional "type": "message")
+// flattens through content. function_call, function_call_output, and reasoning
+// items flatten their own text-bearing fields rather than contributing
+// nothing: an agentic Responses turn is mostly these item types, and
+// undercounting their length feeds a too-short estimate into the P/D
+// disaggregation decider, context-length admission, and prefix-hash scoring,
+// all of which read this backend's token count. An item of any other type
+// contributes nothing, since this code does not know its shape.
+func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkrequest.MultiModalFeature, item any) []fwkrequest.MultiModalFeature {
 	m, ok := item.(map[string]any)
 	if !ok {
-		return out, features
+		return features
 	}
 	switch t, _ := m["type"].(string); t {
 	case "", reqcommon.ResponsesItemTypeMessage:
 		if role, ok := m["role"].(string); ok {
-			out = append(out, []byte(role)...)
+			p.WriteString(role)
 		}
-		return b.appendResponsesContent(out, features, m["content"])
+		return b.appendResponsesContent(p, features, m["content"])
 	case responsesItemTypeFunctionCall:
 		if name, ok := m["name"].(string); ok {
-			out = append(out, []byte(name)...)
+			p.WriteString(name)
 		}
 		if args, ok := m["arguments"].(string); ok {
-			out = append(out, []byte(args)...)
+			p.WriteString(args)
 		}
 	case responsesItemTypeFunctionCallOutput:
-		out = appendResponsesOutputText(out, m["output"])
+		appendResponsesOutputText(p, m["output"])
 	case responsesItemTypeReasoning:
-		out = appendResponsesSummaryText(out, m["summary"])
+		appendResponsesSummaryText(p, m["summary"])
 	}
-	return out, features
+	return features
 }
 
 // appendResponsesOutputText flattens a function_call_output item's "output"
 // field: a plain string, or an array of content parts shaped like
 // {"type": "output_text", "text": ...}.
-func appendResponsesOutputText(out []byte, output any) []byte {
+func appendResponsesOutputText(p *tokenPacker, output any) {
 	switch v := output.(type) {
 	case string:
-		return append(out, []byte(v)...)
+		p.WriteString(v)
 	case []any:
 		for _, part := range v {
-			if p, ok := part.(map[string]any); ok {
-				if text, ok := p["text"].(string); ok {
-					out = append(out, []byte(text)...)
+			if m, ok := part.(map[string]any); ok {
+				if text, ok := m["text"].(string); ok {
+					p.WriteString(text)
 				}
 			}
 		}
 	}
-	return out
 }
 
 // appendResponsesSummaryText flattens a reasoning item's "summary" field: an
 // array of {"type": "summary_text", "text": ...} parts.
-func appendResponsesSummaryText(out []byte, summary any) []byte {
+func appendResponsesSummaryText(p *tokenPacker, summary any) {
 	parts, ok := summary.([]any)
 	if !ok {
-		return out
+		return
 	}
 	for _, part := range parts {
-		if p, ok := part.(map[string]any); ok {
-			if text, ok := p["text"].(string); ok {
-				out = append(out, []byte(text)...)
+		if m, ok := part.(map[string]any); ok {
+			if text, ok := m["text"].(string); ok {
+				p.WriteString(text)
 			}
 		}
 	}
-	return out
 }
 
 // appendResponsesContent flattens an Input item's "content" field: a plain
 // string, or an array of content parts.
-func (b estimateBackend) appendResponsesContent(out []byte, features []fwkrequest.MultiModalFeature, content any) ([]byte, []fwkrequest.MultiModalFeature) {
+func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkrequest.MultiModalFeature, content any) []fwkrequest.MultiModalFeature {
 	switch v := content.(type) {
 	case string:
-		out = append(out, []byte(v)...)
+		p.WriteString(v)
 	case []any:
 		for _, part := range v {
-			out, features = b.appendResponsesContentPart(out, features, part)
+			features = b.appendResponsesContentPart(p, features, part)
 		}
 	}
-	return out, features
+	return features
 }
 
 // appendResponsesContentPart flattens one content part. input_image carries
@@ -597,22 +679,22 @@ func (b estimateBackend) appendResponsesContent(out []byte, features []fwkreques
 // {"image_url": {"url": ...}} shape. An input_audio part contributes
 // nothing: the Responses input content union does not define it, so the
 // model server refuses a request carrying one.
-func (b estimateBackend) appendResponsesContentPart(out []byte, features []fwkrequest.MultiModalFeature, part any) ([]byte, []fwkrequest.MultiModalFeature) {
-	p, ok := part.(map[string]any)
+func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []fwkrequest.MultiModalFeature, part any) []fwkrequest.MultiModalFeature {
+	m, ok := part.(map[string]any)
 	if !ok {
-		return out, features
+		return features
 	}
-	switch p["type"] {
+	switch m["type"] {
 	case reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText:
-		if text, ok := p["text"].(string); ok {
-			out = append(out, []byte(text)...)
+		if text, ok := m["text"].(string); ok {
+			p.WriteString(text)
 		}
 	case "input_image":
-		if url, ok := p["image_url"].(string); ok && url != "" {
-			out, features = appendMMAsset(out, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
+		if url, ok := m["image_url"].(string); ok && url != "" {
+			features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
 		}
 	}
-	return out, features
+	return features
 }
 
 // maxEstimatedPromptTokens bounds the token stream that multimodal placeholders
@@ -623,56 +705,188 @@ func (b estimateBackend) appendResponsesContentPart(out []byte, features []fwkre
 // affects requests the model server would reject anyway.
 const maxEstimatedPromptTokens = 1 << 20
 
-// appendMMAsset aligns out to a token boundary, appends count placeholder
+// appendMMAsset aligns the stream to a token boundary, appends count placeholder
 // pseudo-tokens derived from a stable content hash, and records the matching
 // feature under modality so labels agree with the vllm backend. count is
 // clamped so the stream stays within maxEstimatedPromptTokens, but every asset
 // keeps at least one placeholder so it still carries weight.
-func appendMMAsset(out []byte, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, content string, count int) ([]byte, []fwkrequest.MultiModalFeature) {
-	return appendMMAssetHash(out, features, modality, xxhash.Sum64String(content), count)
+func appendMMAsset(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, content string, count int) []fwkrequest.MultiModalFeature {
+	return appendMMAssetHash(p, features, modality, xxhash.Sum64String(content), count)
 }
 
 // appendMMAssetHash appends count placeholder tokens (a precomputed content
 // hash repeated count times) so the asset carries weight in the stream, and
 // reports it as a MultiModalFeature with its token offset and span.
-func appendMMAssetHash(out []byte, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) ([]byte, []fwkrequest.MultiModalFeature) {
-	out = align(out)
-	offset := len(out) / fwkrequest.BytesPerToken
+func appendMMAssetHash(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) []fwkrequest.MultiModalFeature {
+	offset := p.Align()
 	count = max(min(count, maxEstimatedPromptTokens-offset), 1)
+	p.AppendToken(uint32(sum), count) //#nosec G115 -- intentional hash truncation to build a placeholder token, not an overflow
 
-	token := make([]byte, fwkrequest.BytesPerToken)
-	binary.LittleEndian.PutUint32(token, uint32(sum)) //#nosec G115 -- intentional hash truncation to build a placeholder token, not an overflow
-	for i := 0; i < count; i++ {
-		out = append(out, token...)
-	}
-
-	features = append(features, fwkrequest.MultiModalFeature{
+	return append(features, fwkrequest.MultiModalFeature{
 		Modality: modality,
 		Hash:     strconv.FormatUint(sum, 16),
 		Offset:   offset,
 		Length:   count,
 	})
-	return out, features
 }
 
-// PackBytes packs bytes into little-endian uint32 tokens (zero-padded tail).
-// Reinterpreting them reproduces the input, so locality keys are unchanged.
+// tokenPacker encodes a request's byte stream into pseudo-token IDs as the
+// stream is written, so a prompt never exists as one []byte that is packed and
+// then dropped. Tokens are little-endian 4-byte groups, the encoding PackBytes
+// produces: a group shorter than BytesPerToken is zero-padded. The zero value is
+// ready to use.
+type tokenPacker struct {
+	out []uint32
+	// tail holds the bytes of the token being assembled; tail[:n] are valid.
+	// Bytes past n stay zero, so finishing a short tail pads it in place.
+	tail [fwkrequest.BytesPerToken]byte
+	n    int
+}
+
+// WriteString writes s into the stream.
+func (p *tokenPacker) WriteString(s string) {
+	bpt := fwkrequest.BytesPerToken
+	// Reserve the partial token this write leaves behind as well: growing by the
+	// whole tokens it fills leaves the packer one token short when the stream
+	// ends unaligned, and the Align that pads the tail then copies all of it.
+	if p.n+len(s) < bpt {
+		p.n += copy(p.tail[p.n:], s)
+		return
+	}
+	p.Grow(len(s))
+	if p.n > 0 {
+		c := copy(p.tail[p.n:], s)
+		p.n += c
+		s = s[c:]
+		p.flush()
+	}
+	full := len(s) / bpt
+	if full == 0 {
+		p.n = copy(p.tail[:], s)
+		return
+	}
+	// Whole tokens need no tail buffer. Reading the four bytes explicitly keeps
+	// this branch free of unsafe. Writing into a local header stops the append
+	// from writing p.out back on every token, and two tokens per iteration
+	// halves the loop overhead.
+	out := p.out
+	i := 0
+	for ; i+2 <= full; i += 2 {
+		j := i * bpt
+		out = append(out, packToken(s, j), packToken(s, j+bpt))
+	}
+	if i < full {
+		out = append(out, packToken(s, i*bpt))
+	}
+	p.out = out
+	p.n = copy(p.tail[:], s[full*bpt:])
+}
+
+// packToken reads the 4 bytes of s at j as one little-endian token. Callers
+// guarantee s has 4 bytes from j.
+func packToken(s string, j int) uint32 {
+	return uint32(s[j]) | uint32(s[j+1])<<8 | uint32(s[j+2])<<16 | uint32(s[j+3])<<24
+}
+
+// WriteBytes writes b into the stream.
+func (p *tokenPacker) WriteBytes(b []byte) {
+	bpt := fwkrequest.BytesPerToken
+	if p.n+len(b) < bpt {
+		p.n += copy(p.tail[p.n:], b)
+		return
+	}
+	p.Grow(len(b))
+	if p.n > 0 {
+		c := copy(p.tail[p.n:], b)
+		p.n += c
+		b = b[c:]
+		p.flush()
+	}
+	full := len(b) / bpt
+	if full == 0 {
+		p.n = copy(p.tail[:], b)
+		return
+	}
+	out := p.out
+	for i := 0; i < full; i++ {
+		out = append(out, binary.LittleEndian.Uint32(b[i*bpt:]))
+	}
+	p.out = out
+	p.n = copy(p.tail[:], b[full*bpt:])
+}
+
+// Grow reserves room for the tokens bytes more bytes of stream will occupy,
+// including the partial token a tail of 1 to BytesPerToken-1 bytes will need,
+// so a caller that knows its stream's length pays one allocation for it rather
+// than one per geometric step. A caller that does not know the length is still
+// correct: WriteString and WriteBytes grow for what they write.
+func (p *tokenPacker) Grow(bytes int) {
+	if bytes <= 0 {
+		return
+	}
+	p.out = slices.Grow(p.out, (p.n+bytes+fwkrequest.BytesPerToken-1)/fwkrequest.BytesPerToken)
+}
+
+// flush encodes the buffered tail as one zero-padded token.
+func (p *tokenPacker) flush() {
+	p.out = append(p.out, binary.LittleEndian.Uint32(p.tail[:]))
+	p.n = 0
+	clear(p.tail[:])
+}
+
+// Align zero-pads the stream up to a token boundary and returns the token
+// offset the next token lands on, the offset a multimodal feature reports.
+func (p *tokenPacker) Align() int {
+	if p.n > 0 {
+		p.flush()
+	}
+	return len(p.out)
+}
+
+// AppendToken appends count copies of tok on a token boundary: the placeholder
+// encoding for one multimodal asset.
+func (p *tokenPacker) AppendToken(tok uint32, count int) {
+	p.Align()
+	if count <= 0 {
+		return
+	}
+	out := slices.Grow(p.out, count)
+	for i := 0; i < count; i++ {
+		out = append(out, tok)
+	}
+	p.out = out
+}
+
+// Finish aligns the stream and returns its tokens.
+func (p *tokenPacker) Finish() []uint32 {
+	p.Align()
+	return p.out
+}
+
+// PackBytes packs raw into the token stream tokenPacker produces for the same
+// bytes, in one call: little-endian BytesPerToken-byte groups, zero-padded tail.
+// Reinterpreting them reproduces the input, so locality keys are unchanged. It
+// is the whole-input form, for a body that serializes to one []byte.
 func PackBytes(raw []byte) []uint32 {
-	if len(raw) == 0 {
-		return nil
-	}
-	raw = align(raw)
-	out := make([]uint32, len(raw)/fwkrequest.BytesPerToken)
-	for i := range out {
-		out[i] = binary.LittleEndian.Uint32(raw[i*fwkrequest.BytesPerToken:])
-	}
-	return out
+	var p tokenPacker
+	p.WriteBytes(raw)
+	return p.Finish()
 }
 
-// align zero-pads b up to a fwkrequest.BytesPerToken boundary.
-func align(b []byte) []byte {
-	if r := len(b) % fwkrequest.BytesPerToken; r != 0 {
-		b = append(b, make([]byte, fwkrequest.BytesPerToken-r)...)
+// PackString packs the concatenation of parts into the tokens PackBytes returns
+// for the same bytes, zero-padding the tail. Callers with the text in pieces
+// pass them all at once rather than joining them into a string first, and a
+// caller whose whole prompt is one string pays no copy of it. The parts' lengths
+// are known, so the result is one allocation.
+func PackString(parts ...string) []uint32 {
+	var p tokenPacker
+	n := 0
+	for _, part := range parts {
+		n += len(part)
 	}
-	return b
+	p.Grow(n)
+	for _, part := range parts {
+		p.WriteString(part)
+	}
+	return p.Finish()
 }

@@ -325,3 +325,62 @@ func TestRegisterScopeSpecs_ReregistrationReplacesTheSpec(t *testing.T) {
 	_, ok := scoped[0].Get(consumedKey)
 	assert.False(t, ok, "the registry must serve the last spec registered for a typed name")
 }
+
+type trackingCloneable struct {
+	clones int
+}
+
+func (c *trackingCloneable) Clone() fwkdl.Cloneable {
+	c.clones++
+	return &trackingCloneable{}
+}
+
+type nonPeekingEndpoint struct {
+	fwksched.Endpoint
+	gets int
+}
+
+func (e *nonPeekingEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func TestScopedEndpoint_Peek(t *testing.T) {
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+
+	plug := &producerConsumerPlugin{}
+	plug.name = "peek-scope-test"
+	plug.consumes = &fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{consumedKey: nil}}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	ep := newEndpoint(t)
+	tracked := &trackingCloneable{}
+	ep.Put(consumedKey, tracked)
+
+	scoped, _ := Scope(testLogger(), "test-extension-point", plug, []fwksched.Endpoint{ep})
+	require.Len(t, scoped, 1)
+	pk, ok := scoped[0].(peeker)
+	require.True(t, ok, "ScopedEndpoint must implement Peek")
+
+	first, found := pk.Peek(consumedKey)
+	require.True(t, found)
+	second, found := pk.Peek(consumedKey)
+	require.True(t, found)
+	assert.Same(t, first, second, "Peek must return the stored view without cloning")
+
+	// Undeclared keys are still denied through Peek.
+	_, found = pk.Peek(undeclaredKey)
+	assert.False(t, found)
+
+	// When the wrapped endpoint does not support Peek, ScopedEndpoint falls back to Get.
+	fallbackInner := &nonPeekingEndpoint{Endpoint: ep}
+	fallbackScoped, _ := Scope(testLogger(), "test-extension-point", plug, []fwksched.Endpoint{fallbackInner})
+	fallbackPK, ok := fallbackScoped[0].(peeker)
+	require.True(t, ok)
+	val, found := fallbackPK.Peek(consumedKey)
+	require.True(t, found)
+	assert.NotNil(t, val)
+	assert.Equal(t, 1, fallbackInner.gets)
+}

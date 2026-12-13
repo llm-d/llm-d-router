@@ -356,7 +356,7 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`. |
+| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |

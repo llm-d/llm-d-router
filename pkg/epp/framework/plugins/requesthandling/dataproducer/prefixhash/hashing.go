@@ -74,20 +74,19 @@ func GetBlockHashes(ctx context.Context, request *scheduling.InferenceRequest, b
 // matched block count back to tokens overshoots unless it is bounded by the
 // length of the prompt that produced the blocks.
 func GetBlockHashesWithPromptTokens(ctx context.Context, request *scheduling.InferenceRequest, blockSizeTokens int, maxPrefixBlocks int) ([][]BlockHash, []int) {
-	loggerDebug := log.FromContext(ctx).V(logutil.DEBUG)
 	if request == nil || request.Body == nil {
-		loggerDebug.Info("Request or request data is nil, skipping hashing")
+		log.FromContext(ctx).V(logutil.DEBUG).Info("Request or request data is nil, skipping hashing")
 		return nil, nil
 	}
 
 	tp := request.Body.TokenizedRequest
 	if tp == nil || tp.TokenCount() == 0 {
-		loggerDebug.Info("TokenizedRequest is empty, skipping hashing")
+		log.FromContext(ctx).V(logutil.DEBUG).Info("TokenizedRequest is empty, skipping hashing")
 		return nil, nil
 	}
 
-	var result [][]BlockHash
-	var promptTokens []int
+	result := make([][]BlockHash, 0, len(tp.Prompts))
+	promptTokens := make([]int, 0, len(tp.Prompts))
 	for _, p := range tp.Prompts {
 		hashes := computeBlockHashes(request, p.TokenIDs, blockSizeTokens, maxPrefixBlocks, p.MultiModalFeatures)
 		if len(hashes) > 0 {
@@ -96,7 +95,7 @@ func GetBlockHashesWithPromptTokens(ctx context.Context, request *scheduling.Inf
 		}
 	}
 	if len(result) == 0 {
-		loggerDebug.Info("No kv cache block found")
+		log.FromContext(ctx).V(logutil.DEBUG).Info("No kv cache block found")
 		return nil, nil
 	}
 	return result, promptTokens

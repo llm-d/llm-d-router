@@ -217,9 +217,13 @@ for mode in redis redis-single all-active all-active-single flag autoscaling; do
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--health-checking=true"])'
   assert_yaml "${output}" 'select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery") | (.spec.clusterIP == "None" and .spec.publishNotReadyAddresses != true and .spec.selector."llm-d-router-standalone" == "sync-test-epp" and .spec.ports[0].port == 9002)'
   assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.type == "STRICT_DNS" and .connect_timeout == "1s" and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp-discovery.default.svc.cluster.local")'
+  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.dns_refresh_rate == "1s" and .ignore_health_on_host_removal == true)'
   "${YQ}" -o=json 'select(.kind == "Service" and .metadata.name == "sync-test-epp") | .spec' "${output}" > "${TEMP_DIR}/service-after.json"
   diff -u "${TEMP_DIR}/service-before.json" "${TEMP_DIR}/service-after.json"
 done
+
+render --set router.epp.replicas=3 --set router.epp.haMode=all-active --set router.proxy.dnsRefreshRate=3s
+assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.dns_refresh_rate == "3s" and .ignore_health_on_host_removal == true)'
 
 render "${sync[@]}" --set router.epp.flags.health-checking=true
 assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--health-checking=true"])'
@@ -246,13 +250,13 @@ for mode in default leader flag single single-flag-off sidecar disabled priority
   "${YQ}" eval-all -e '[select(.kind == "Service" and .metadata.name == "sync-test-epp-discovery")] | length == 0' "${output}" > /dev/null
   case "${mode}" in
     default|leader|flag|single|single-flag-off|gke)
-      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
+      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and (has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
       ;;
     priority)
       assert_yaml "${output}" 'select(.kind == "Service" and .metadata.name == "sync-test-epp-headless") | (.spec.clusterIP == "None" and .spec.publishNotReadyAddresses == true)'
       ;;
     sidecar)
-      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "127.0.0.1"'
+      assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | ((has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "127.0.0.1")'
       ;;
     agentgateway)
       assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-agentgateway") | .data."config.yaml" | contains("sync-test-epp.default.svc.cluster.local:9002")'

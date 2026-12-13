@@ -73,6 +73,10 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 	if err != nil {
 		return nil, err
 	}
+	proxyOpt, err := http.ParseProxyURLOption(cfg.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
 	parser, observer := newMetricsParser(cfg.Families)
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
@@ -81,7 +85,7 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, observer,
+		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, proxyOpt, observer,
 		http.WithEndpointPaths(MetricsPathsLabel, mergeMetricMaps))
 }
 

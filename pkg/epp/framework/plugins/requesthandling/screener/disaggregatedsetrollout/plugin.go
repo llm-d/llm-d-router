@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -72,6 +73,14 @@ type Screener struct {
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
 	distribution revisionDistribution
+
+	// loggedMissingRoles holds the missing role set last logged by Screen.
+	loggedMissingRoles atomic.Pointer[loggedMissingRoles]
+}
+
+type loggedMissingRoles struct {
+	generation uint64
+	key        string
 }
 
 type podInfo struct {
@@ -84,6 +93,12 @@ type revisionDistribution struct {
 	roleCounts        map[string]map[string]int
 	shares            map[string]float64
 	needsCoordination bool
+	// generation increases on every rebuild so Screen can drop a stale
+	// snapshot's missing roles.
+	generation uint64
+	// missingRoles lists the required roles with no Ready Pod in scope in
+	// any revision while another role has one.
+	missingRoles []string
 }
 
 var (
@@ -295,8 +310,30 @@ func (c *Screener) rebuildDistributionLocked() {
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
+	next.missingRoles = missingRoles(roleCounts, requiredRoles)
+	next.generation = previous.generation + 1
 	c.distribution = next
 	recordRevisionGatingShares(c.typedName.Name, mode, previous, c.distribution)
+}
+
+func missingRoles(roleCounts map[string]map[string]int, requiredRoles []string) []string {
+	if len(roleCounts) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, role := range requiredRoles {
+		found := false
+		for _, perRole := range roleCounts {
+			if perRole[role] > 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, role)
+		}
+	}
+	return missing
 }
 
 func incrementRoleCount(counts map[string]map[string]int, pod podInfo) {

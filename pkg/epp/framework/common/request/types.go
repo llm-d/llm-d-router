@@ -20,6 +20,8 @@ package request
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"sort"
@@ -58,12 +60,15 @@ type MarshalablePayload interface {
 }
 
 // PayloadMap represents a JSON request body unmarshaled into a map.
+// Marshal splices json.RawMessage and *json.RawMessage values verbatim without
+// re-validating their JSON syntax. Callers must store only valid JSON in raw
+// values, such as values from UnmarshalEnvelope or json.Marshal.
 type PayloadMap map[string]any
 
 func (p PayloadMap) isRequestPayload()         {}
 func (p PayloadMap) IsParsed() bool            { return true }
 func (p PayloadMap) AsMap() (PayloadMap, bool) { return p, p != nil }
-func (p PayloadMap) Marshal() ([]byte, error)  { return json.Marshal(map[string]any(p)) }
+func (p PayloadMap) Marshal() ([]byte, error)  { return reqcommon.MarshalRequestBody(map[string]any(p)) }
 
 // PayloadProto represents a gRPC request body unmarshaled into a proto.Message.
 type PayloadProto struct {
@@ -1019,11 +1024,22 @@ type VideoBlock struct {
 	URL string `json:"url,omitempty"`
 }
 
-// UnmarshalJSON takes the type of a part without one from its media field, in
-// the order vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
+// exactCaseOptions make encoding/json/v2 read the keys of a chat content part
+// the way vLLM does: with exact case (the v2 default), the last of duplicate
+// keys winning, and invalid UTF-8 accepted as encoding/json accepts it.
+var exactCaseOptions = jsonv2.JoinOptions(
+	jsontext.AllowDuplicateNames(true),
+	jsontext.AllowInvalidUTF8(true),
+)
+
+// UnmarshalJSON reads the keys of a part with exact case, as vLLM does.
+// encoding/json matches keys case-insensitively, so a part with both "type"
+// and "Type" would otherwise be read as a different part than vLLM serves.
+// It takes the type of a part without one from its media field, in the order
+// vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
 func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 	type contentBlock ContentBlock
-	if err := json.Unmarshal(data, (*contentBlock)(b)); err != nil {
+	if err := jsonv2.Unmarshal(data, (*contentBlock)(b), exactCaseOptions); err != nil {
 		return err
 	}
 	if b.Type == "" {
@@ -1063,7 +1079,7 @@ func unmarshalMediaURL(data []byte, url *string) error {
 	var obj struct {
 		URL string `json:"url"`
 	}
-	if err := json.Unmarshal(data, &obj); err != nil {
+	if err := jsonv2.Unmarshal(data, &obj, exactCaseOptions); err != nil {
 		return err
 	}
 	*url = obj.URL

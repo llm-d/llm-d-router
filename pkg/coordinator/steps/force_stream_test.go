@@ -22,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,6 +206,7 @@ func TestForceStreamLossy(t *testing.T) {
 	// request that activates thinking via chat_template_kwargs.enable_thinking or
 	// reasoning_effort is lossy and takes the pass-through.
 	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}))
+	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}))
 	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": "high"}))
 
 	// Absent, empty, or false forms are not lossy.
@@ -211,6 +214,7 @@ func TestForceStreamLossy(t *testing.T) {
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"tools": []any{}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"logprobs": false}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": false}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": ""}))
 	// Reasoning is a chat concept; the text shape has no reasoning to drop.
 	require.False(t, forceStreamLossy(sseShapeText, map[string]any{"reasoning_effort": "high"}))
@@ -317,6 +321,7 @@ func TestForceStreamLossy_RawMessageFields(t *testing.T) {
 		{"logprobs true", `{"model":"m","stream":false,"logprobs":true}`},
 		{"logprobs count", `{"model":"m","stream":false,"logprobs":3}`},
 		{"enable_thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"enable_thinking":true}}`},
+		{"thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"thinking":true}}`},
 		{"reasoning_effort", `{"model":"m","stream":false,"reasoning_effort":"high"}`},
 	}
 	for _, tc := range lossy {
@@ -1208,6 +1213,7 @@ func TestForceStream_LossyRequest_PassThrough(t *testing.T) {
 		{"chat logprobs", reqcommon.PathChatCompletions, map[string]any{"logprobs": true}},
 		{"completions logprobs", reqcommon.PathCompletions, map[string]any{"logprobs": 5}},
 		{"chat enable_thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}},
+		{"chat thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}},
 		{"chat reasoning_effort", reqcommon.PathChatCompletions, map[string]any{"reasoning_effort": "high"}},
 	}
 	for _, tc := range cases {
@@ -2699,10 +2705,10 @@ func TestForceStream_Responses_EchoBudgetFull_FallsBack(t *testing.T) {
 // TestResponsesEchoBytes verifies only the Responses shape reserves its body
 // size; the shapes that reassemble the reply from deltas echo nothing back.
 func TestResponsesEchoBytes(t *testing.T) {
-	body := []byte(`{"model":"m","instructions":"long"}`)
-	require.EqualValues(t, len(body), responsesEchoBytes(sseShapeResponses, body))
+	bodyLen := int64(len(`{"model":"m","instructions":"long"}`))
+	require.Equal(t, bodyLen, responsesEchoBytes(sseShapeResponses, bodyLen))
 	for _, shape := range []sseShape{sseShapeChat, sseShapeText, sseShapeGenerate, sseShapeMessages} {
-		require.Zero(t, responsesEchoBytes(shape, body), "shape %d", shape)
+		require.Zero(t, responsesEchoBytes(shape, bodyLen), "shape %d", shape)
 	}
 }
 
@@ -3388,4 +3394,94 @@ func TestForceStream_PromptTokenParity(t *testing.T) {
 			require.EqualValues(t, 5, got["usage"].(map[string]any)[tc.promptKey], "the check does not change the reply")
 		})
 	}
+}
+
+func TestForceStream_Responses_SegmentedRawInput(t *testing.T) {
+	// Exceed forceStreamScanStartBytes (64 KiB) so the fixed SSE scanner buffer
+	// sits well below the copy budget for rawInput.
+	rawInput := json.RawMessage(fmt.Sprintf("%q", strings.Repeat("f", 256*1024)))
+	segmentsReaderType := reflect.TypeOf(reqcommon.NewSegmentsReader(nil))
+	ssePayload := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}\n\n"
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	capture := true
+	var gotBody []byte
+	var gotContentLength int64
+	var gotBodyType reflect.Type
+	var gotHasGetBody bool
+	var gaugeDuringRequest float64
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if capture {
+			gaugeDuringRequest = forceStreamGauge(t, reg)
+			gotBodyType = reflect.TypeOf(r.Body)
+			gotContentLength = r.ContentLength
+			gotHasGetBody = r.GetBody != nil
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		}, nil
+	})
+	withStubDefaultTransport(t, rt)
+
+	gwClient := gateway.NewWithTransport(nil, "http://example.invalid")
+	rawStep, err := newForcedDecodeStep(t, gwClient, "1GiB", "", map[string]any{})
+	require.NoError(t, err)
+	step := rawStep.(*DecodeStep)
+
+	baseBody := map[string]any{
+		"model":             "m",
+		"stream":            false,
+		"max_output_tokens": 16,
+		"input":             rawInput,
+	}
+	newReqCtx := func() *pipeline.RequestContext {
+		return &pipeline.RequestContext{
+			RequestID:        "req-resp-seg",
+			OriginalPath:     reqcommon.PathResponses,
+			Model:            "m",
+			Stream:           false,
+			KVTransferParams: map[string]any{},
+			Body:             maps.Clone(baseBody),
+			ResponseWriter:   httptest.NewRecorder(),
+		}
+	}
+
+	wantCtx := newReqCtx()
+	require.NoError(t, step.prepareDecodeBody(context.Background(), wantCtx))
+	wantBytes, err := reqcommon.MarshalRequestBody(forceStreamBody(wantCtx.Body, sseShapeResponses))
+	require.NoError(t, err)
+
+	probe := newReqCtx()
+	generated, ok := step.budget.estimateReservation(probe)
+	require.True(t, ok)
+
+	require.NoError(t, step.Execute(context.Background(), probe))
+	require.Equal(t, segmentsReaderType, gotBodyType, "force-stream must install a multi-segment reader for large raw input")
+	require.True(t, gotHasGetBody, "force-stream must populate GetBody for retries")
+	require.Equal(t, int64(len(wantBytes)), gotContentLength)
+	require.Equal(t, wantBytes, gotBody)
+	require.InDelta(t, float64(generated+int64(len(wantBytes))), gaugeDuringRequest, 1e-9,
+		"reservation must include the full multi-segment body length")
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation must be released after completion")
+
+	capture = false
+	bytesPerRun := allocedBytesPerRun(func() {
+		if runErr := step.Execute(context.Background(), newReqCtx()); runErr != nil {
+			t.Fatal(runErr)
+		}
+	})
+	require.Less(t, bytesPerRun, uint64(len(rawInput)/2),
+		"force-stream must not copy the 256 KB raw input field")
 }

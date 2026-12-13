@@ -317,7 +317,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 	}
 	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamAsyncBroker)
 	err = s.sub.SubmitRequest(ctx, msg)
-	call.Done()
+	call.Done(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			// go-redis retries the enqueue after a failed reply read, and the
@@ -342,7 +342,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		writePending(w, reqCtx.RequestID)
 		return pipeline.ErrPipelineDone
 	}
-	return s.waitForResult(ctx, reqCtx, tenant, timeout)
+	return s.waitForResult(ctx, reqCtx, tenant, timeout, true)
 }
 
 // cancelAbandoned cancels, pre-dispatch and best effort, a request whose
@@ -377,7 +377,9 @@ return 0
 // cancelled tombstone is cleared so the retry runs fresh. The revive can
 // lose its race with the AP dropping the copy, in which case the tombstone
 // it writes ends the hold with 499 and the next retry lands on the fresh
-// path. Returns the error that ends the pipeline when the response was
+// path. A wait that attached without reviving does not cancel on
+// disconnect, since the request belongs to the client that submitted or
+// revived it. Returns the error that ends the pipeline when the response was
 // written here; nil sends the caller to the fresh enqueue, which is also the
 // fallback on lookup errors.
 func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContext, mode asyncMode, tenant string, timeout time.Duration) error {
@@ -391,6 +393,7 @@ func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContex
 		logger.Error(err, "retry state lookup failed, enqueueing fresh", "id", id)
 		return nil
 	}
+	var revived bool
 	switch state {
 	case asyncStateUnknown:
 		return nil
@@ -403,16 +406,18 @@ func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	case asyncStatePending:
 		eid := envelopeID(tenant, id)
-		if err := unCancelScript.Run(ctx, s.rdb,
-			[]string{api.RequestCancellationKey(eid), api.RequestActiveTokenKey(eid)}).Err(); err != nil {
+		n, err := unCancelScript.Run(ctx, s.rdb,
+			[]string{api.RequestCancellationKey(eid), api.RequestActiveTokenKey(eid)}).Int()
+		if err != nil {
 			logger.Error(err, "failed to revive cancelled request on retry", "id", id)
 		}
+		revived = n == 1
 	}
 	if mode == asyncModeEnqueue {
 		writePending(reqCtx.ResponseWriter, id)
 		return pipeline.ErrPipelineDone
 	}
-	return s.waitForResult(ctx, reqCtx, tenant, timeout)
+	return s.waitForResult(ctx, reqCtx, tenant, timeout, revived)
 }
 
 // expireDelivered bounds the mailbox after a wait delivery. A success keeps
@@ -431,7 +436,7 @@ func (s *Step) expireDelivered(ctx context.Context, key string, pipelineResult e
 	return errors.Join(err, s.rdb.Expire(ctx, key, waitGraceFloor).Err())
 }
 
-func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContext, tenant string, timeout time.Duration) error {
+func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContext, tenant string, timeout time.Duration, cancelOnDisconnect bool) error {
 	logger := log.FromContext(ctx).WithName(StepName)
 	w := reqCtx.ResponseWriter
 	id := reqCtx.RequestID
@@ -497,7 +502,9 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 		select {
 		case <-waitCtx.Done():
 			if ctx.Err() != nil {
-				s.cancelAbandoned(ctx, tenant, id)
+				if cancelOnDisconnect {
+					s.cancelAbandoned(ctx, tenant, id)
+				}
 				return fmt.Errorf("%s: wait: %w", StepName, ctx.Err())
 			}
 			if holdIsDeadline {

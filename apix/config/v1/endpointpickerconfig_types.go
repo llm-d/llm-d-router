@@ -476,10 +476,12 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	//
 	// - "strip" (default): removes those fields on external text routes and
-	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	//   removes kv_transfer_params, ec_transfer_params, bootstrap_host,
+	//   bootstrap_port, and bootstrap_room on non-render routes.
 	// - "reject": rejects external text-route requests carrying any of those
 	//   fields with 400 Bad Request, and strips transfer fields on other
 	//   non-render routes.
@@ -496,6 +498,17 @@ type RequestHandlerConfig struct {
 	// for other callers. Cannot be combined with bodyFieldsSanitizationPolicy:
 	// trustCaller.
 	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks
+	// (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,
+	// /sglang.api.v1.SglangService/HealthCheck, and
+	// /vllm.grpc.engine.VllmEngine/HealthCheck). The EPP answers a call to any
+	// other gRPC method with PERMISSION_DENIED, because a model server serves
+	// admin RPCs on its generation port. Each entry is a full method name, for
+	// example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 
 	// +optional
 	// DataProducers lists DataProducer plugins that run during request
@@ -547,6 +560,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.TrustedCallerAuth != nil {
 		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))

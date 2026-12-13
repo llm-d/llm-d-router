@@ -903,6 +903,7 @@ func TestHandleECNIXLDecoderDirectDropsCallerPDFlags(t *testing.T) {
 
 	request := userMessageRequest(imageURLItem("https://example.com/img.jpg"))
 	request[reqcommon.FieldKVTransferParams] = map[string]any{reqcommon.FieldDoRemotePrefill: true}
+	request[reqcommon.FieldBootstrapHost] = "10.0.0.66"
 	reqBody, _ := json.Marshal(request)
 	httpReq := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, io.NopCloser(bytes.NewReader(reqBody)))
 
@@ -913,6 +914,7 @@ func TestHandleECNIXLDecoderDirectDropsCallerPDFlags(t *testing.T) {
 		return
 	}
 	assert.NotContains(t, parsed, reqcommon.FieldKVTransferParams)
+	assert.NotContains(t, parsed, reqcommon.FieldBootstrapHost)
 }
 
 // TestECEPDDecodeBody verifies where ec_transfer_params lands once the real

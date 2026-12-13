@@ -147,6 +147,7 @@ func InstantiateAndConfigure(
 	if len(dataConfig.Sources) == 0 {
 		logger.Info("No data sources configured; metrics collection is disabled")
 	}
+	warnStaleScrapeIntervals(handle, dataConfig, logger)
 
 	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
 	if err != nil {
@@ -168,6 +169,11 @@ func InstantiateAndConfigure(
 	if err != nil {
 		return nil, fmt.Errorf("parser registry build failed: %w", err)
 	}
+	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(rawConfig.RequestHandler.GRPCAllowedMethods)
+	if err != nil {
+		return nil, fmt.Errorf("requestHandler.grpcAllowedMethods: %w", err)
+	}
+	parserRegistry.SetGRPCMethodAllowlist(grpcMethods)
 
 	dataProducerPhases, err := buildDataProducerPhases(rawConfig.RequestHandler.DataProducers, handle)
 	if err != nil {

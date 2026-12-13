@@ -135,6 +135,75 @@ func TestAsyncBrokerConcurrentWaitsReceiveResult(t *testing.T) {
 	require.Equal(t, int64(1), n, "reattached waits must not submit more work")
 }
 
+// A retry that attached to a live request leaves it to the client that
+// submitted it; a retry that revived a cancelled request owns it.
+func TestAsyncBrokerReattachedWaitDisconnect(t *testing.T) {
+	tests := []struct {
+		name       string
+		cancelled  bool
+		wantCancel bool
+	}{
+		{name: "attached_to_a_live_request", cancelled: false, wantCancel: false},
+		{name: "revived_a_cancelled_request", cancelled: true, wantCancel: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step, rdb := newAsyncTestStep(t, nil)
+			t.Cleanup(func() { _ = step.rdb.Close() })
+			headers := map[string]string{
+				defaultModeHeader: "enqueue", defaultTenantHeader: "team-a",
+				reqcommon.RequestIDHeaderKey: "req-test-1", defaultTimeoutHeader: "30",
+			}
+			queued, queuedRec := asyncReqCtx(t, `{"model":"test-model"}`, headers)
+			require.ErrorIs(t, step.Execute(t.Context(), queued), pipeline.ErrPipelineDone)
+			require.Equal(t, http.StatusAccepted, queuedRec.Code)
+			eid := envelopeID("team-a", "req-test-1")
+			if tc.cancelled {
+				require.NoError(t, step.sub.CancelRequests(t.Context(), []string{eid}))
+			}
+
+			retryStep := *step
+			retryStep.rdb = redis.NewClient(step.rdb.Options())
+			t.Cleanup(func() { _ = retryStep.rdb.Close() })
+			parked := make(chan struct{})
+			reads := 0
+			retryStep.rdb.AddHook(waitResultReadHook(func(context.Context) error {
+				reads++
+				// The retry lookup is the first mailbox read; the second is
+				// inside waitForResult, after any revive.
+				if reads == 2 {
+					close(parked)
+				}
+				return nil
+			}))
+			headers[defaultModeHeader] = "wait"
+			req, _ := asyncReqCtx(t, `{"model":"test-model"}`, headers)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- retryStep.Execute(ctx, req) }()
+			select {
+			case <-parked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("wait request did not attach")
+			}
+			require.Zero(t, rdb.Exists(t.Context(), api.RequestCancellationKey(eid)).Val(), "an attached request is not cancelled")
+			cancel()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("wait request did not finish")
+			}
+
+			active, err := rdb.Get(t.Context(), api.RequestActiveTokenKey(eid)).Result()
+			require.NoError(t, err)
+			marker := rdb.Get(t.Context(), api.RequestCancellationKey(eid)).Val()
+			require.Equal(t, tc.wantCancel, marker == active, "cancel marker %q, active token %q", marker, active)
+		})
+	}
+}
+
 func TestAsyncBrokerWaitDeadlineResultIsRetained(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -180,7 +249,7 @@ func TestAsyncBrokerWaitDeadlineResultIsRetained(t *testing.T) {
 				return nil
 			}))
 
-			got := step.waitForResult(t.Context(), req, "team-a", 10*time.Millisecond)
+			got := step.waitForResult(t.Context(), req, "team-a", 10*time.Millisecond, true)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantDone, errors.Is(got, pipeline.ErrPipelineDone), "pipeline result: %v", got)
 			require.Equal(t, tc.res.StatusCode, rec.Code)
@@ -299,7 +368,7 @@ func TestAsyncBrokerWaitZeroFetchGraceKeepsResultForAttachedWaiters(t *testing.T
 	require.NoError(t, err)
 	require.NoError(t, rdb.LPush(t.Context(), key, result).Err())
 
-	require.ErrorIs(t, step.waitForResult(t.Context(), req, "team-a", time.Second), pipeline.ErrPipelineDone)
+	require.ErrorIs(t, step.waitForResult(t.Context(), req, "team-a", time.Second, true), pipeline.ErrPipelineDone)
 	require.Equal(t, http.StatusOK, rec.Code)
 	ttl, err := rdb.TTL(t.Context(), key).Result()
 	require.NoError(t, err)

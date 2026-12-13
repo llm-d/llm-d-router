@@ -677,3 +677,53 @@ func TestKVEventPrefillCompletion_RankEndpointResetDropsOnlyOwnRank(t *testing.T
 	require.Equal(t, int64(0), producer.requestTracker.get(fullEndpointName("prefill-0")))
 	require.Equal(t, float64(1), completions(name, signalKVEvent))
 }
+
+func TestKVEventPrefillCompletion_SGLangUnlabeledMultimodal(t *testing.T) {
+	t.Parallel()
+	const (
+		name               = "kv-sglang-unlabeled-mm"
+		placeholder uint32 = 151655
+		sentinel62  uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+	)
+	producer := newKVEventsProducer(t, name)
+	ctx := t.Context()
+	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillID := fullEndpointName("prefill-0")
+
+	// Prompt: 64 leading text tokens, 64 image tokens, 64 trailing text tokens.
+	prompt := seq(100, 192)
+	evTokens := make([]any, len(prompt))
+	for i, tok := range prompt {
+		evTokens[i] = uint64(tok)
+	}
+	for i := 64; i < 128; i++ {
+		prompt[i] = placeholder
+		evTokens[i] = sentinel62 + uint64(i%4) //nolint:gosec // small fixed bound
+	}
+
+	req := newStampedRequest("req-mm-unlabeled", prompt)
+	res := pdResult(prefill, decode)
+	require.NoError(t, producer.PreRequest(ctx, req, res))
+
+	payload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type":         "BlockStored",
+		"block_hashes": []uint64{10, 11, 12},
+		"token_ids":    evTokens,
+		"block_size":   blockSize,
+		"medium":       "GPU",
+		"cache_salt":   "sglang-mm-v1:aaaa",
+		"session_id":   "req-mm-unlabeled",
+	}}, nil})
+	require.NoError(t, err)
+	pod, model, batch, err := engineadapter.NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic: "kv@" + decodeSource + "@qwen-vl", Payload: payload,
+	})
+	require.NoError(t, err)
+	require.NoError(t, producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, batch))
+
+	// Trailing text block survives adapter decode and releases prefill load.
+	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+	require.Equal(t, int64(0), producer.tokenTracker.get(prefillID))
+	require.Equal(t, float64(1), completions(name, signalKVEvent))
+}

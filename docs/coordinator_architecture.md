@@ -298,9 +298,10 @@ any other leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
-every inference route. The fields name the pod a model server pulls KV blocks or encoder
-outputs from, and `p2p-source-producer` treats a request that carries `remote_prefiller`
-as a decode request.
+every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
+`bootstrap_room` that an SGLang decode worker reads. The fields name the pod a model
+server pulls KV blocks or encoder outputs from, and `p2p-source-producer` treats a request
+that carries `remote_prefiller` as a decode request.
 A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
 `kv_cache_report_mode` from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`, so the coordinator drops those copies too.
@@ -317,6 +318,15 @@ Under `strip` and `reject`, the passthrough forwards the body verbatim and sets
 requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`,
 and EPP removes the header before forwarding to the worker.
 [Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
+A model server serves admin RPCs on its generation port (`vllm.Control`, and `Abort` on
+`sglang.api.v1.SglangService`). The passthrough treats a request as gRPC when it carries a
+gRPC `content-type`, or `te: trailers` on a `/package.Service/Method` path suffix. It forwards a
+gRPC call only for a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in `server.grpc_allowed_methods`,
+and answers every other gRPC method with `PERMISSION_DENIED`. Passthrough traffic routes
+through the gateway to the EPP, so each method in `server.grpc_allowed_methods` must also
+appear in `requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
@@ -342,10 +352,14 @@ phase call to the configured gateway, and the EPP picks the pod for that phase.
 ### Caller fields
 
 The coordinator writes `kv_transfer_params` into the prefill and decode requests that it
-sends through the gateway, and `ec_transfer_params` for a multimodal request. With
+sends through the gateway, and `ec_transfer_params` for a multimodal request. On gRPC
+workers it writes the same data as `kv.kv_transfer_params` and `kv.ec_transfer_params`
+on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields.
+an external client and drops these fields (along with `kv.kv_transfer_params_json`
+and `kv.ec_transfer_params_json` on `vllm.Inference`).
 
 Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
 Coordinator-written fields while continuing to sanitize direct client requests
@@ -376,10 +390,8 @@ The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
 router-owned fields appear in the body and removes the header before forwarding
 upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
 downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
-cannot verify the Coordinator signature. Today the EPP verifies HTTP and Vertex
-AI routes and does not inspect native gRPC bodies (`vllm.Inference`,
-`sglang.api.v1`). Coordinator signing on gRPC `prefill` and `decode` legs is
-forward-looking for EPP native gRPC transfer-field sanitization.
+cannot verify the Coordinator signature. The EPP verifies HTTP, Vertex AI, and
+native gRPC (`vllm.Inference`, `sglang.api.v1`) routes.
 
 Use printable keys of at least 32 bytes, for example from
 `openssl rand -base64 32` or `openssl rand -hex 32`. Do not use raw random bytes,
@@ -395,14 +407,17 @@ before the next Secret edit:
 2. Move the new key to the first line, then roll out the Coordinators.
 3. Remove the old key, then roll out the EPPs.
 
-When clients cannot reach the EPP directly, you can alternatively set
-`requestHandler.bodyFieldsSanitizationPolicy` to `trustCaller` without a shared
-secret:
+When only the Coordinator can send requests to the gateway or standalone proxy
+in front of this EPP, set `requestHandler.bodyFieldsSanitizationPolicy` to
+`trustCaller`. This mode needs no shared secret:
 
 ```yaml
 requestHandler:
   bodyFieldsSanitizationPolicy: trustCaller
 ```
+
+With a built-in config of the Helm charts, the chart value
+`router.epp.bodyFieldsSanitizationPolicy: trustCaller` writes this setting.
 
 Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
 before the request reaches the worker and logs a one-time warning per distinct
