@@ -25,7 +25,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	testclock "k8s.io/utils/clock/testing"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 )
 
@@ -438,6 +440,28 @@ func TestPluginState_JanitorOptions(t *testing.T) {
 		_, ok := state.LastAccessTime(requestID)
 		return !ok
 	}, 2*time.Second, 5*time.Millisecond, "janitor should reap on the injected schedule")
+}
+
+// TestPluginState_JanitorOnHostClock verifies that the access times and the cleanup schedule are those of the host in
+// the context: a request is reaped only when the host's clock passes the staleness threshold.
+func TestPluginState_JanitorOnHostClock(t *testing.T) {
+	epoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := testclock.NewFakeClock(epoch)
+	ctx := hosting.Into(logutil.NewTestLoggerIntoContext(t.Context()), hosting.OnClock(clk))
+	state := NewPluginState(ctx, WithStalenessThreshold(time.Minute), WithCleanupInterval(time.Second))
+
+	requestID := "req-host"
+	state.Write(requestID, StateKey("foo"), &pluginTestData{value: "bar"})
+	accessed, ok := state.LastAccessTime(requestID)
+	assert.True(t, ok)
+	assert.Equal(t, epoch, accessed, "the access time should be the host's time")
+
+	assert.Eventually(t, clk.HasWaiters, time.Second, time.Millisecond, "the janitor should tick on the host's clock")
+	clk.Step(2 * time.Minute)
+	assert.Eventually(t, func() bool {
+		_, ok := state.LastAccessTime(requestID)
+		return !ok
+	}, 2*time.Second, 5*time.Millisecond, "the janitor should reap once the host's clock passes the threshold")
 }
 
 // TestSetDefaultStalenessThreshold verifies that the process-wide default is applied to new

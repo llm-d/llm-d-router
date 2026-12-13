@@ -29,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
@@ -123,7 +124,7 @@ func (b renderBackend) warmup(ctx context.Context) {
 			return
 		}
 		select {
-		case <-time.After(warmupRetryInterval):
+		case <-hosting.From(ctx).Clock().After(warmupRetryInterval):
 		case <-ctx.Done():
 			return
 		}

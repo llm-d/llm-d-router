@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package hosting
 
 import (
 	"context"
@@ -24,19 +24,21 @@ import (
 	"k8s.io/utils/clock"
 )
 
-// deadlineClock is a clock that makes its own context deadlines. A host that moves its clock only at points it
-// controls implements it, so that a deadline ends when the host decides and makes no timer of the host's clock.
-type deadlineClock interface {
+// deadliner is a clock that makes its own context deadlines, such as the clock of DeadlineClock. A host that moves its
+// clock only at points it controls gives one, so that a deadline ends when the host decides and makes no timer of the
+// host's clock.
+type deadliner interface {
 	WithDeadlineCause(parent context.Context, deadline time.Time, cause error) (context.Context, context.CancelFunc)
 }
 
-// withDeadlineCause is context.WithDeadlineCause with the deadline d on clk.
+// WithDeadlineCauseOn is context.WithDeadlineCause with the deadline d on clk. A nil cause means
+// context.DeadlineExceeded, as in context.WithDeadlineCause.
 //   - The wall clock (also a nil clk) uses context.WithDeadlineCause itself.
 //   - A clk with a WithDeadlineCause method makes the deadline itself.
 //   - Another clock ends the context with a timer of that clock, because the timers of package context always run on
 //     the wall clock. Err reports what ended the context, as context.WithDeadlineCause does, but a context derived from
 //     it reports context.Canceled after the deadline; context.Cause reports cause on both.
-func withDeadlineCause(
+func WithDeadlineCauseOn(
 	parent context.Context,
 	clk clock.WithTicker,
 	d time.Time,
@@ -45,8 +47,11 @@ func withDeadlineCause(
 	switch c := clk.(type) {
 	case nil, clock.RealClock, *clock.RealClock:
 		return context.WithDeadlineCause(parent, d, cause)
-	case deadlineClock:
+	case deadliner:
 		return c.WithDeadlineCause(parent, d, cause)
+	}
+	if cause == nil {
+		cause = context.DeadlineExceeded
 	}
 	if cur, ok := parent.Deadline(); ok && cur.Before(d) {
 		// The parent ends first, as context.WithDeadlineCause also decides.
@@ -87,7 +92,7 @@ func withDeadlineCause(
 	return ctx, stop
 }
 
-// clockDeadlineCtx is the context of withDeadlineCause on a clock that has no WithDeadlineCause method.
+// clockDeadlineCtx is the context of WithDeadlineCauseOn on a clock that has no WithDeadlineCause method.
 type clockDeadlineCtx struct {
 	context.Context
 	deadline time.Time

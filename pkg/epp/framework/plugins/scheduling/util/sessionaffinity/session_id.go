@@ -27,6 +27,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -156,6 +157,7 @@ type SessionIDHeader struct {
 	// running counts the requests running for a session on a pod. Guarded by mu.
 	running     map[placement]int
 	pluginState *plugin.PluginState
+	host        hosting.Host
 }
 
 // Consumes declares the request attributes the configured sources read. They
@@ -215,6 +217,7 @@ func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey pl
 		sweepInterval: sweep,
 		running:       map[placement]int{},
 		pluginState:   plugin.NewPluginState(handle.Context()),
+		host:          hosting.From(handle.Context()),
 	}
 	go s.runEviction(handle.Context(), s.sweepInterval)
 	return s, nil
@@ -368,7 +371,7 @@ func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.In
 		context.AfterFunc(ctx, func() { s.requestDone(p) })
 	}
 
-	fresh := binding{podName: podName, lastSeen: time.Now()}
+	fresh := binding{podName: podName, lastSeen: s.host.Now()}
 	existingValue, loaded := s.bindings.LoadOrStore(sessionID, fresh)
 	if !loaded {
 		log.FromContext(ctx).V(logging.DEBUG).Info("Session affinity - bound session to pod",
@@ -418,7 +421,7 @@ func (s *SessionIDHeader) requestDone(p placement) {
 		return
 	}
 	if b, ok := value.(binding); ok && b.podName == p.podName {
-		s.bindings.Store(p.sessionID, binding{podName: p.podName, lastSeen: time.Now()})
+		s.bindings.Store(p.sessionID, binding{podName: p.podName, lastSeen: s.host.Now()})
 	}
 }
 
@@ -456,15 +459,15 @@ func (s *SessionIDHeader) expired(lastSeen, now time.Time) bool {
 // runEviction drops bindings unused for longer than the TTL until ctx is
 // cancelled. A binding with a request running on its pod is in use.
 func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
+	ticker := s.host.Clock().NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			now := time.Now()
+		case <-ticker.C():
+			now := s.host.Now()
 			s.bindings.Range(func(key, value any) bool {
 				b, ok := value.(binding)
 				if !ok {

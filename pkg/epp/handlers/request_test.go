@@ -45,9 +45,11 @@ import (
 	grpcmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
+	testclock "k8s.io/utils/clock/testing"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -257,6 +259,18 @@ func TestHandleRequestHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHandleRequestHeadersStampsHostTime checks that the request's received time is the time of the host in the
+// context.
+func TestHandleRequestHeadersStampsHostTime(t *testing.T) {
+	epoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := hosting.Into(context.Background(), hosting.OnClock(testclock.NewFakeClock(epoch)))
+	reqCtx := &RequestContext{Request: &Request{Headers: make(map[string]string)}}
+	req := &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{}}}
+
+	require.NoError(t, (&StreamingServer{}).HandleRequestHeaders(ctx, reqCtx, req))
+	assert.Equal(t, epoch, reqCtx.RequestReceivedTimestamp)
 }
 
 // generateHeaders must inject W3C trace context for Envoy to forward to vLLM,

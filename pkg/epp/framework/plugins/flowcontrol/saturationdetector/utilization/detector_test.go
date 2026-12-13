@@ -26,9 +26,11 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	testclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -760,4 +762,29 @@ func TestUtilizationDetectorFactory_StalenessWarning(t *testing.T) {
 			require.Equal(t, tc.wantWarnings, sink.warnings)
 		})
 	}
+}
+
+// TestDetector_StalenessOnHostClock checks that the staleness of endpoint metrics is measured on the clock of the
+// host in the context: metrics stamped at the host's time are fresh there, and stale on the wall clock.
+func TestDetector_StalenessOnHostClock(t *testing.T) {
+	eppmetrics.Register()
+	epoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	detector := NewDetector("host-clock-test", Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Second,
+	}, logr.Discard())
+	// Filter returns every candidate when none passes, so a second candidate stamped on the wall clock keeps one.
+	candidates := []fwksched.Endpoint{
+		makeSchedulingEndpoint("host-stamped", 1, 0.1, epoch),
+		makeSchedulingEndpoint("wall-stamped", 1, 0.1, time.Now()),
+	}
+	endpoints := []fwkdl.Endpoint{makePodMetric("pod", 1, 0.1, epoch)}
+	hostCtx := hosting.Into(context.Background(), hosting.OnClock(testclock.NewFakeClock(epoch)))
+
+	require.Len(t, detector.Filter(hostCtx, nil, candidates), 2, "metrics stamped at the host's time should be fresh")
+	require.Len(t, detector.Filter(context.Background(), nil, candidates), 1,
+		"metrics stamped at the host's time should be stale on the wall clock")
+	require.Less(t, detector.Saturation(hostCtx, endpoints), detector.Saturation(context.Background(), endpoints),
+		"saturation should count the metrics as fresh on the host's clock")
 }

@@ -32,6 +32,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
@@ -319,14 +320,14 @@ func (p *dataProducer) peerImportOffPath() bool {
 
 // CleanUpInactivePods starts a goroutine that periodically removes inactive pods from the indexer.
 func (p *dataProducer) CleanUpInactivePods(ctx context.Context, handle plugin.Handle) {
-	ticker := time.NewTicker(podActiveCheckInterval)
+	ticker := hosting.From(ctx).Clock().NewTicker(podActiveCheckInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.C():
 			p.removeInactivePods(ctx, handle.PodList())
 		}
 	}

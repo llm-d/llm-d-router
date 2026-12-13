@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 )
 
@@ -240,13 +241,13 @@ func runLength(l *hashLRU, hashes []blockHash) int {
 
 // reportLRUSize starts a goroutine that periodically reports the LRU cache size metric.
 func (i *indexer) reportLRUSize(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
+	ticker := hosting.From(ctx).Clock().NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.C():
 			i.reportOnce(ctx)
 		}
 	}

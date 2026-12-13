@@ -48,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -680,7 +681,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	// dropping them would bias the histogram low.
 	recordRequestProcessing := sync.OnceFunc(func() {
 		if !reqCtx.RequestReceivedTimestamp.IsZero() {
-			metrics.RecordRequestProcessingLatency(reqCtx.apiSurface, time.Since(reqCtx.RequestReceivedTimestamp))
+			metrics.RecordRequestProcessingLatency(reqCtx.apiSurface, hosting.Since(ctx, reqCtx.RequestReceivedTimestamp))
 		}
 	})
 
@@ -1141,7 +1142,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				respBodyStart := time.Now()
 				if endOfStream {
 					reqCtx.responseComplete = true
-					reqCtx.responseCompleteTimestamp = time.Now()
+					reqCtx.responseCompleteTimestamp = hosting.Now(ctx)
 				}
 				reqCtx.observeToolCallingResponse(upstreamChunk, endOfStream, false, span)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
@@ -1155,7 +1156,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				respBodyStart := time.Now()
 				reqCtx.responseSize += len(chunk)
 				if reqCtx.firstTokenTimestamp.IsZero() && len(chunk) > 0 {
-					reqCtx.firstTokenTimestamp = respBodyStart
+					reqCtx.firstTokenTimestamp = hosting.Now(ctx)
 				}
 				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
 				if endOfStream {
@@ -1268,7 +1269,7 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 
 	start := time.Now()
 	reqCtx.responseComplete = true
-	reqCtx.responseCompleteTimestamp = time.Now()
+	reqCtx.responseCompleteTimestamp = hosting.Now(ctx)
 	reqCtx.observeToolCallingResponse(body, true, false, span)
 	reqCtx = s.HandleResponseBody(ctx, reqCtx, body, true)
 	if !modelStreaming {

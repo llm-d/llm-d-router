@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package hosting
 
 import (
 	"context"
@@ -47,7 +47,7 @@ func TestWithDeadlineCauseEndsOnClock(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := testclock.NewFakeClock(start)
-	ctx, cancel := withDeadlineCause(t.Context(), clk, start.Add(time.Minute), errDeadlineCause)
+	ctx, cancel := WithDeadlineCauseOn(t.Context(), clk, start.Add(time.Minute), errDeadlineCause)
 	defer cancel()
 
 	d, ok := ctx.Deadline()
@@ -69,7 +69,7 @@ func TestWithDeadlineCauseEndsWithParent(t *testing.T) {
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := testclock.NewFakeClock(start)
 	parent, cancelParent := context.WithCancelCause(t.Context())
-	ctx, cancel := withDeadlineCause(parent, clk, start.Add(time.Minute), errDeadlineCause)
+	ctx, cancel := WithDeadlineCauseOn(parent, clk, start.Add(time.Minute), errDeadlineCause)
 	defer cancel()
 
 	cancelParent(errParentCause)
@@ -87,7 +87,7 @@ func TestWithDeadlineCauseEndsWithCancel(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := testclock.NewFakeClock(start)
-	ctx, cancel := withDeadlineCause(t.Context(), clk, start.Add(time.Minute), errDeadlineCause)
+	ctx, cancel := WithDeadlineCauseOn(t.Context(), clk, start.Add(time.Minute), errDeadlineCause)
 
 	cancel()
 	waitDone(t, ctx.Done())
@@ -103,7 +103,7 @@ func TestWithDeadlineCausePastDeadline(t *testing.T) {
 	t.Parallel()
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := testclock.NewFakeClock(start)
-	ctx, cancel := withDeadlineCause(t.Context(), clk, start, errDeadlineCause)
+	ctx, cancel := WithDeadlineCauseOn(t.Context(), clk, start, errDeadlineCause)
 	defer cancel()
 
 	assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)

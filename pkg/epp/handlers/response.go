@@ -32,6 +32,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -66,11 +67,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	reqCtx.responseSize += len(responseBytes)
 
 	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		reqCtx.firstTokenTimestamp = time.Now()
+		reqCtx.firstTokenTimestamp = hosting.Now(ctx)
 	}
 
 	if reqCtx.modelServerStreaming && len(responseBytes) > 0 {
-		now := time.Now()
+		now := hosting.Now(ctx)
 		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
 			if itl >= 0 && reqCtx.itlObserver == nil {

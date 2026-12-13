@@ -26,6 +26,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -100,7 +101,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	// sync.Map before launching it so any cancellation-aware producer finishing
 	// a write cannot race with scheduling over lazy store initialization.
 	request.InitializeAttributeStore()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := hosting.From(ctx).WithTimeout(ctx, timeout)
 	defer cancel()
 
 	// Snapshot Body and TokenizedRequest struct fields before launching the

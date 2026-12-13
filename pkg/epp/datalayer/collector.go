@@ -23,8 +23,10 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -58,6 +60,15 @@ func NewTimeTicker(d time.Duration) Ticker {
 // Channel exposes the ticker's channel.
 func (t *TimeTicker) Channel() <-chan time.Time {
 	return t.C
+}
+
+// clockTicker implements a Ticker based on a ticker of a clock.WithTicker.
+type clockTicker struct {
+	clock.Ticker
+}
+
+func (t clockTicker) Channel() <-chan time.Time {
+	return t.C()
 }
 
 // Collector runs data collection for a single endpoint.
@@ -126,6 +137,7 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		ticker.Stop()
 	}()
 	logger := log.FromContext(ctx).WithValues("endpoint", ep.GetMetadata().GetIPAddress())
+	host := hosting.From(ctx)
 
 	statuses := make([]pollStatusRecorder, len(dispatchers))
 	for i, disp := range dispatchers {
@@ -151,11 +163,11 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 					// wrapper's Dispatch would advance it again.
 					disp = interval.PollingDispatcher
 				}
-				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
+				dispCtx, cancel := host.WithTimeout(ctx, defaultCollectionTimeout)
 				deadline, _ := dispCtx.Deadline()
-				start := time.Now()
+				start := host.Now()
 				err := disp.Dispatch(dispCtx, ep)
-				end := time.Now()
+				end := host.Now()
 				cancel()
 				// Classified against the same instant the duration uses, so a
 				// deadline that passes after Dispatch returned is not charged

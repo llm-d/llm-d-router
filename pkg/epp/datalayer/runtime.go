@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -523,7 +524,7 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 			logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
 			return nil
 		}
-		ticker := NewTimeTicker(r.pollingInterval)
+		ticker := clockTicker{hosting.From(ctx).Clock().NewTicker(r.pollingInterval)}
 		if err := collector.Start(ctx, ticker, endpoint, dispatchers); err != nil {
 			logger.Error(err, "failed to start collector for endpoint", "endpoint", key)
 			r.collectors.Remove(key)

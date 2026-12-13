@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	testclock "k8s.io/utils/clock/testing"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -173,36 +174,51 @@ featureGates:
 	}
 }
 
-// TestWithClockReachesFlowControl checks that the clock of WithClock is the clock of flow control: the processor's
-// tickers wait on it.
-func TestWithClockReachesFlowControl(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+// TestFlowControlClock checks the clock of flow control: the processor's tickers wait on the clock of WithClock, or
+// without it on the clock of the host in the context.
+func TestFlowControlClock(t *testing.T) {
+	epoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	withClock := testclock.NewFakeClock(epoch)
+	hostClock := testclock.NewFakeClock(epoch)
+	tests := []struct {
+		name   string
+		runner *Runner
+		host   hosting.Host
+		want   *testclock.FakeClock
+	}{
+		{name: "with_clock", runner: NewRunner().WithClock(withClock), host: hosting.Real(), want: withClock},
+		{name: "host_in_context", runner: NewRunner(), host: hosting.OnClock(hostClock), want: hostClock},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(hosting.Into(context.Background(), tc.host))
+			defer cancel()
 
-	opts := runserver.NewOptions()
-	opts.ConfigText = `apiVersion: llm-d.ai/v1
+			opts := runserver.NewOptions()
+			opts.ConfigText = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 featureGates:
 - flowControl
 `
-	opts.PoolName = testPoolName
+			opts.PoolName = testPoolName
 
-	clk := testclock.NewFakeClock(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
-	r := NewRunner().WithClock(clk)
-	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	t.Cleanup(r.stopServing)
-	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
-	require.NoError(t, err)
-	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
-	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
-	require.NoError(t, err)
+			r := tc.runner
+			r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
+			t.Cleanup(r.stopServing)
+			rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+			require.NoError(t, err)
+			ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
+			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
+			require.NoError(t, err)
 
-	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
-	_, admissionController, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, "")
+			endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
+			_, admissionController, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, "")
 
-	require.IsType(t, &requestcontrol.FlowControlAdmissionController{}, admissionController)
-	require.Eventually(t, clk.HasWaiters, time.Second, time.Millisecond,
-		"flow control's processor should make its tickers on the runner's clock")
+			require.IsType(t, &requestcontrol.FlowControlAdmissionController{}, admissionController)
+			require.Eventually(t, tc.want.HasWaiters, time.Second, time.Millisecond,
+				"flow control's processor should make its tickers on the expected clock")
+		})
+	}
 }
 
 // TestFeatureGatesFlagNotDuplicatedAcrossCalls pins the r.rawConfig cache against the flag path:
