@@ -365,11 +365,11 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 		require.Empty(t, pmRaw.GetDataUri())
 		require.Empty(t, pmRaw.GetUrl())
 
-		// Decode after prefill receives MediaNone.
+		// Decode after encode and prefill receives MediaNone.
 		require.Empty(t, decodeReq.GetMedia())
 	})
 
-	t.Run("prefill -> decode without encode sends full media to prefill and none to decode", func(t *testing.T) {
+	t.Run("prefill_then_decode_without_encode_sends_full_media_to_both", func(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			prefillReq *vllmpb.GenerateRequest
@@ -423,7 +423,9 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 		require.Len(t, prefillReq.GetMedia(), 2)
 		require.Equal(t, []byte("ipc-tensor-payload"), prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
 		require.Equal(t, []byte("raw-pixel-payload"), prefillReq.GetMedia()[1].GetRawBytes())
-		require.Empty(t, decodeReq.GetMedia())
+		require.Len(t, decodeReq.GetMedia(), 2)
+		require.Equal(t, []byte("ipc-tensor-payload"), decodeReq.GetMedia()[0].GetFeatures().GetKwargs())
+		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
 	})
 
 	t.Run("conditional-decode probe strips all media and decode-only preserves full media", func(t *testing.T) {

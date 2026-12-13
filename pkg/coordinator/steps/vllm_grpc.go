@@ -215,8 +215,6 @@ type vllmUnaryResult struct {
 func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
 
-	// Conditional-decode probes decode workers directly; decode workers never
-	// decode media bytes (Section 7.1).
 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
 		Media: vllmwire.MediaNone,
 	})
@@ -440,11 +438,16 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	var opts vllmwire.LegOptions
 	switch {
 	case vllmReq.PrefillRan:
-		// EngineCore pulls KV from prefill; strip all media items and do not
-		// attach ec_transfer_params because kv-offloading uses
+		// The worker expands media placeholders in token_ids and, for M-RoPE
+		// models, derives positions from the media, so without encode, decode
+		// needs the same media as prefill to rebuild the prompt whose KV it
+		// pulls. Do not attach ec_transfer_params: kv-offloading uses
 		// remote_prefiller rather than do_remote_prefill and would otherwise
 		// also run EC lookup.
-		opts.Media = vllmwire.MediaNone
+		opts.Media = vllmwire.MediaAll
+		if vllmReq.EncodeRan {
+			opts.Media = vllmwire.MediaNone
+		}
 		opts.KVTransferParams = s.kv.PrepareDecodeKVParams(ctx, reqCtx)
 	case vllmReq.EncodeRan:
 		opts.Media = vllmwire.MediaMetadataOnly
