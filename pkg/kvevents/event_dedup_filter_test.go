@@ -19,7 +19,10 @@ package kvevents //nolint:testpackage // tests use the unexported eventDedupFilt
 import (
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 func testScope(pod, tier string, group, dpRank int) blockScope {
@@ -229,6 +232,52 @@ func TestEventDedupFilter_ReleasedScopesAreDropped(t *testing.T) {
 
 	f.filterRemove(cpu, []uint64{1}, false)
 	assert.Empty(t, f.refs, "pod with no references left must be dropped")
+}
+
+// heldCounts sums the block hash counts the filter holds across pods and scopes.
+func heldCounts(f *eventDedupFilter) int {
+	n := 0
+	for _, pod := range f.refs {
+		for _, counts := range pod {
+			n += len(counts)
+		}
+	}
+	return n
+}
+
+// TestEventDedupFilter_EntriesFollowHeldCounts verifies the entries count and
+// its gauge through duplicate stores, other scopes and pods, suppressed and
+// forwarded removes, removes the filter does not track, and pod clears.
+func TestEventDedupFilter_EntriesFollowHeldCounts(t *testing.T) {
+	f := newEventDedupFilter()
+	gpu := gpuScope("pod-a")
+	cpu := testScope("pod-a", "cpu", noGroupIdx, noDataParallelRank)
+	other := gpuScope("pod-b")
+
+	steps := []struct {
+		name string
+		op   func()
+		want int
+	}{
+		{"store", func() { f.trackStore(gpu, []uint64{1, 2, 2}) }, 2},
+		{"duplicate store", func() { f.trackStore(gpu, []uint64{2, 3}) }, 3},
+		{"same hashes in another tier", func() { f.trackStore(cpu, []uint64{1, 2}) }, 5},
+		{"another pod", func() { f.trackStore(other, []uint64{7}) }, 6},
+		{"suppressed remove", func() { f.filterRemove(gpu, []uint64{2}, false) }, 6},
+		{"forwarded removes", func() { f.filterRemove(gpu, []uint64{1, 3}, false) }, 4},
+		{"untracked hash", func() { f.filterRemove(gpu, []uint64{9}, false) }, 4},
+		{"untracked pod", func() { f.filterRemove(gpuScope("pod-c"), []uint64{1}, false) }, 4},
+		{"clear pod-a", func() { f.clear("pod-a") }, 1},
+		{"clear an untracked pod", func() { f.clear("pod-c") }, 1},
+		{"last count released", func() { f.filterRemove(other, []uint64{7}, false) }, 0},
+	}
+	for _, step := range steps {
+		step.op()
+		assert.Equal(t, step.want, heldCounts(f), "%s: held counts", step.name)
+		assert.Equal(t, step.want, f.entries, "%s: entries", step.name)
+		assert.InDelta(t, float64(step.want), testutil.ToFloat64(metrics.DedupFilterEntries), 1e-9,
+			"%s: gauge", step.name)
+	}
 }
 
 // TestEventDedupFilter_NilSafe verifies the nil-receiver guards so a Pool
