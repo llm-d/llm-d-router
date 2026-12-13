@@ -1496,13 +1496,19 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 		name     string
 		tokenIDs []uint32
 		body     map[string]any
+		// omitsTruncate marks a truncate_prompt_tokens that prefill must not
+		// forward (-1, see copyCompletionsPromptFields).
+		omitsTruncate bool
 	}{
-		{"unrendered_truncate_prompt_tokens", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(4096)}},
-		{"unrendered_truncation_side", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(8), "truncation_side": "right"}},
-		{"unrendered_add_special_tokens", nil, map[string]any{"prompt": "hi", "add_special_tokens": false}},
-		{"unrendered_prompt_embeds", nil, map[string]any{"prompt_embeds": "ZW1iZWRz"}},
-		{"token_prompt_with_truncate_prompt_tokens", []uint32{1, 2, 3}, map[string]any{"prompt": []any{1.0, 2.0, 3.0}, "truncate_prompt_tokens": float64(2)}},
-		{"no_prompt_shaping_fields", nil, map[string]any{"prompt": "hi"}},
+		{"unrendered_truncate_prompt_tokens", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(4096)}, false},
+		{"unrendered_truncate_prompt_tokens_minus_one", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": json.RawMessage(`-1`)}, true},
+		{"unrendered_truncate_prompt_tokens_minus_one_float", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(-1)}, true},
+		{"unrendered_truncate_prompt_tokens_minus_one_json_number", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": json.Number("-1")}, true},
+		{"unrendered_truncation_side", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(8), "truncation_side": "right"}, false},
+		{"unrendered_add_special_tokens", nil, map[string]any{"prompt": "hi", "add_special_tokens": false}, false},
+		{"unrendered_prompt_embeds", nil, map[string]any{"prompt_embeds": "ZW1iZWRz"}, false},
+		{"token_prompt_with_truncate_prompt_tokens", []uint32{1, 2, 3}, map[string]any{"prompt": []any{1.0, 2.0, 3.0}, "truncate_prompt_tokens": float64(2)}, false},
+		{"no_prompt_shaping_fields", nil, map[string]any{"prompt": "hi"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newReqCtx := func() *pipeline.RequestContext {
@@ -1532,6 +1538,12 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 			for _, field := range []string{reqcommon.FieldPromptEmbeds, reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens} {
 				got, inPrefill := prefillBody[field]
 				want, inDecode := decodeCtx.Body[field]
+				if field == reqcommon.FieldTruncatePromptTokens && tc.omitsTruncate {
+					if inPrefill || !inDecode {
+						t.Errorf("%s: prefill has %v (present=%v), want absent; decode present=%v, want present", field, got, inPrefill, inDecode)
+					}
+					continue
+				}
 				if inPrefill != inDecode || got != want {
 					t.Errorf("%s: prefill has %v (present=%v), decode has %v (present=%v)", field, got, inPrefill, want, inDecode)
 				}

@@ -18,6 +18,7 @@ package steps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -294,10 +295,34 @@ func copyPrefillCacheFields(dst, src map[string]any) {
 // completions request into prompt tokens. Decode forwards the client body, so a
 // prefill without them computes KV for a different token sequence than the one
 // decode pulls it for.
+//
+// truncate_prompt_tokens -1 is the exception. vLLM v0.16 through v0.31 resolve
+// it to max_model_len - max_tokens, and prefill runs with max_tokens 1, so
+// forwarding it would keep more of an over-long prompt on prefill than decode
+// keeps, and decode would silently pull KV for other tokens. Without it, an
+// over-long prompt fails at prefill instead. A render step has already
+// truncated the prompt with the client's max_tokens, so prefill needs no
+// truncation then.
 func copyCompletionsPromptFields(dst, src map[string]any) {
 	for _, field := range []string{reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens, reqcommon.FieldPromptEmbeds} {
 		if v, ok := src[field]; ok {
 			dst[field] = v
 		}
 	}
+	if v, _ := reqcommon.FieldValue(src, reqcommon.FieldTruncatePromptTokens); isMinusOne(v) {
+		delete(dst, reqcommon.FieldTruncatePromptTokens)
+	}
+}
+
+// isMinusOne reports whether v is the JSON number -1, decoded as float64 or
+// json.Number.
+func isMinusOne(v any) bool {
+	switch n := v.(type) {
+	case float64:
+		return n == -1
+	case json.Number:
+		f, err := n.Float64()
+		return err == nil && f == -1
+	}
+	return false
 }
