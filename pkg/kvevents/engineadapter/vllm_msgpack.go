@@ -57,6 +57,7 @@ type eventWireSchema struct {
 	minimumStoredFields  int
 	minimumRemovedFields int
 	storedFields         []eventFieldDecoder
+	storedMapOnlyFields  []eventFieldDecoder
 	removedFields        []eventFieldDecoder
 	storedEvent          func(*typedEventFields) *kvevents.BlockStoredEvent
 	// skipUnknownTags drops events with an unknown tag instead of rejecting the batch.
@@ -315,27 +316,30 @@ func decodeBlockSizeField(dec *msgpack.Decoder, fields *typedEventFields) error 
 }
 
 type typedEventFields struct {
-	sessionID      *string
-	locality       string
-	ownership      string
-	tag            string
-	hasTag         bool
-	blockHashes    []uint64
-	hasHashes      bool
-	parentHash     uint64
-	tokens         []uint32
-	lookaheadToken *uint32
-	hasTokens      bool
-	blockSize      int
-	hasBlockSize   bool
-	loraID         *int
-	medium         string
-	loraName       *string
-	extraKeys      [][]any
-	cacheSalt      string
-	groupIdx       *int
-	specKind       kvevents.KVCacheSpecKind
-	slidingWindow  *int
+	sessionID           *string
+	locality            string
+	ownership           string
+	tag                 string
+	hasTag              bool
+	blockHashes         []uint64
+	hasHashes           bool
+	parentHash          uint64
+	tokens              []uint32
+	lookaheadToken      *uint32
+	hasTokens           bool
+	blockSize           int
+	hasBlockSize        bool
+	loraID              *int
+	medium              string
+	loraName            *string
+	extraKeys           [][]any
+	cacheSalt           string
+	requestCacheSalt    string
+	hasRequestCacheSalt bool
+	mmRoutingSpans      [][]sglangMMRoutingSpan
+	groupIdx            *int
+	specKind            kvevents.KVCacheSpecKind
+	slidingWindow       *int
 }
 
 type rawTypedMapField struct {
@@ -400,7 +404,7 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 	// Buffer fields before the tag because the tag defines their schema.
 	var deferred []rawTypedMapField
 	for range fieldCount {
-		name, err := dec.DecodeString()
+		name, err := decodeString(dec)
 		if err != nil {
 			return nil, fmt.Errorf("map-encoded event field name: %w", err)
 		}
@@ -421,14 +425,7 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 			}
 			deferred = nil
 		case !fields.hasTag:
-			knownField := false
-			for _, field := range typedFieldDecoders(eventTagBlockStored, schema) {
-				if field.name == name {
-					knownField = true
-					break
-				}
-			}
-			if !knownField {
+			if _, knownField := findTypedMapFieldDecoder(eventTagBlockStored, name, schema); !knownField {
 				err = skipValue(dec)
 				break
 			}
@@ -472,6 +469,22 @@ func decodeMapTypedEvent(dec *msgpack.Decoder, schema *eventWireSchema) (kvevent
 	}
 }
 
+func findTypedMapFieldDecoder(tag, name string, schema *eventWireSchema) (eventFieldDecoder, bool) {
+	for _, field := range typedFieldDecoders(tag, schema) {
+		if field.name == name {
+			return field, true
+		}
+	}
+	if tag == eventTagBlockStored {
+		for _, field := range schema.storedMapOnlyFields {
+			if field.name == name {
+				return field, true
+			}
+		}
+	}
+	return eventFieldDecoder{}, false
+}
+
 func decodeTypedMapField(
 	dec *msgpack.Decoder,
 	name string,
@@ -479,10 +492,8 @@ func decodeTypedMapField(
 	fields *typedEventFields,
 	schema *eventWireSchema,
 ) error {
-	for _, field := range typedFieldDecoders(tag, schema) {
-		if field.name == name {
-			return field.decode(dec, fields)
-		}
+	if field, ok := findTypedMapFieldDecoder(tag, name, schema); ok {
+		return field.decode(dec, fields)
 	}
 	return skipValue(dec)
 }
@@ -547,7 +558,7 @@ func decodeEventTag(dec *msgpack.Decoder) (string, error) {
 		return "", err
 	}
 	if msgpcode.IsString(code) {
-		return dec.DecodeString()
+		return decodeString(dec)
 	}
 	return "", fmt.Errorf("event tag is not a string: MessagePack code %#x", code)
 }
@@ -558,7 +569,7 @@ func decodeMapEventTag(dec *msgpack.Decoder) (string, error) {
 		return "", err
 	}
 	if msgpcode.IsString(code) {
-		return dec.DecodeString()
+		return decodeString(dec)
 	}
 	return "", fmt.Errorf(
 		"map-encoded event tag (%q) is not a string: MessagePack code %#x", "type", code)
@@ -809,11 +820,64 @@ func decodeOptionalString(dec *msgpack.Decoder) (*string, error) {
 	if !msgpcode.IsString(code) {
 		return nil, fmt.Errorf("unsupported string type: MessagePack code %#x", code)
 	}
-	value, err := dec.DecodeString()
+	value, err := decodeString(dec)
 	if err != nil {
 		return nil, err
 	}
 	return &value, nil
+}
+
+// decodeBytes reads a MessagePack binary or string payload with bounded initial
+// capacity because msgpack.Decoder.DecodeBytes preallocates the declared wire
+// length before reading.
+func decodeBytes(dec *msgpack.Decoder) ([]byte, error) {
+	code, err := dec.PeekCode()
+	if err != nil {
+		return nil, err
+	}
+	length, err := dec.DecodeBytesLen()
+	if err != nil {
+		return nil, err
+	}
+	if code == msgpcode.Nil {
+		return nil, nil
+	}
+	if length < 0 {
+		return nil, fmt.Errorf("invalid byte length: %d", length)
+	}
+	value := make([]byte, 0, min(length, maxDecodePreallocate))
+	for len(value) < length {
+		if len(value) == cap(value) {
+			nextCap := len(value) + min(length-len(value), cap(value))
+			grown := make([]byte, len(value), nextCap)
+			copy(grown, value)
+			value = grown
+		}
+		filled := len(value)
+		value = value[:cap(value)]
+		if err := dec.ReadFull(value[filled:]); err != nil {
+			return nil, err
+		}
+	}
+	return value, nil
+}
+
+// decodeString delegates short formats (<= 255 bytes) to Decoder.DecodeString
+// to reuse its scratch buffer, and reads larger string lengths incrementally so
+// truncated str16/str32 frames cannot grow the pooled decoder buffer.
+func decodeString(dec *msgpack.Decoder) (string, error) {
+	code, err := dec.PeekCode()
+	if err != nil {
+		return "", err
+	}
+	if msgpcode.IsFixedString(code) || code == msgpcode.Str8 || code == msgpcode.Nil {
+		return dec.DecodeString()
+	}
+	value, err := decodeBytes(dec)
+	if err != nil {
+		return "", err
+	}
+	return string(value), nil
 }
 
 func decodeExtraKeys(dec *msgpack.Decoder) ([][]any, error) {
@@ -898,9 +962,9 @@ func decodeAny(dec *msgpack.Decoder, depth int) (any, error) {
 	case code == msgpcode.Double:
 		return dec.DecodeFloat64()
 	case msgpcode.IsString(code):
-		return dec.DecodeString()
+		return decodeString(dec)
 	case msgpcode.IsBin(code):
-		return dec.DecodeBytes()
+		return decodeBytes(dec)
 	case msgpcode.IsFixedArray(code) || code == msgpcode.Array16 || code == msgpcode.Array32:
 		return decodeAnyArray(dec, depth+1)
 	case msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32:
@@ -933,7 +997,7 @@ func decodeAnyMap(dec *msgpack.Decoder, depth int) (map[string]any, error) {
 	}
 	values := make(map[string]any, min(count, maxDecodePreallocate))
 	for range count {
-		key, err := dec.DecodeString()
+		key, err := decodeString(dec)
 		if err != nil {
 			return nil, err
 		}

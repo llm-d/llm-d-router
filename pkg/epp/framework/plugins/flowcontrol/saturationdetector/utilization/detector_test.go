@@ -568,6 +568,48 @@ func TestDetector_Filter_KVLimitCappedAtOne(t *testing.T) {
 	require.Equal(t, []fwksched.Endpoint{healthy}, got)
 }
 
+func TestDetector_Filter_QueueLimitExact(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		threshold int
+		headroom  float64
+		queued    int
+		wantKept  bool
+	}{
+		{name: "at_limit_exact_product", threshold: 5, headroom: 0.2, queued: 6, wantKept: false},
+		{name: "at_limit_product_rounds_up_50", threshold: 50, headroom: 0.1, queued: 55, wantKept: false},
+		{name: "at_limit_product_rounds_up_100", threshold: 100, headroom: 0.1, queued: 110, wantKept: false},
+		{name: "below_limit_product_rounds_up", threshold: 100, headroom: 0.1, queued: 109, wantKept: true},
+		{name: "below_fractional_limit", threshold: 12, headroom: 0.2, queued: 14, wantKept: true},
+		{name: "above_fractional_limit", threshold: 12, headroom: 0.2, queued: 15, wantKept: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			config := Config{
+				QueueDepthThreshold:       tc.threshold,
+				KVCacheUtilThreshold:      0.8,
+				MetricsStalenessThreshold: time.Hour,
+				Headroom:                  tc.headroom,
+			}
+			now := time.Now()
+			endpoint := makeSchedulingEndpoint("endpoint", tc.queued, 0.1, now)
+			idle := makeSchedulingEndpoint("idle", 0, 0.1, now)
+
+			detector := NewDetector("test-detector", config, logr.Discard())
+			got := detector.Filter(context.Background(), nil, []fwksched.Endpoint{endpoint, idle})
+			want := []fwksched.Endpoint{idle}
+			if tc.wantKept {
+				want = []fwksched.Endpoint{endpoint, idle}
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 // staleGaugeValue reads the llm_d_epp_flow_control_stale_endpoints series for the given detector
 // and stage. It returns -1 when the series is absent.
 func staleGaugeValue(t *testing.T, detectorName, stage string) float64 {

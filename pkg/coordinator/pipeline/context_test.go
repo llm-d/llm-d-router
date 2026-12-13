@@ -101,6 +101,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 			"X-Llm-D-Pin-Host-Port":                  {"10.0.3.7:8000"},
 			"Prefer":                                 {"if-available"},
 			"X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port": {"10.0.0.9:7777"},
+			"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
 			"X-Request-Id":                           {"abc-123"},
 			"Authorization":                          {"Bearer token"},
 		},
@@ -108,7 +109,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 
 	out := rc.ForwardedHeaders()
 
-	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "prefer", routing.KVCachePrefillHeader} {
+	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "prefer", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader} {
 		if _, ok := out[name]; ok {
 			t.Fatalf("%s should not be forwarded: %v", name, out)
 		}
@@ -152,19 +153,40 @@ func TestForwardedHeaders_ExcludesClientSuppliedPeerTopology(t *testing.T) {
 func TestStripInternalHeaders(t *testing.T) {
 	headers := http.Header{
 		"X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port": {"10.0.0.9:7777"},
+		"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
 		"X-Llm-D-Peer-Topology":                  {"host=spoofed"},
+		"X-Llm-D-Unsanitized-Body":               {"true"},
+		"X-Llm-D-Trusted-Caller-Auth":            {"v1=1764878400.deadbeef"},
 		"X-Request-Id":                           {"abc-123"},
 	}
 
 	StripInternalHeaders(headers)
 
-	for _, name := range []string{routing.KVCachePrefillHeader, reqcommon.PeerTopologyHeaderKey} {
+	for _, name := range []string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey} {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s should be stripped: %v", name, headers)
 		}
 	}
 	if got := headers.Get("x-request-id"); got != "abc-123" {
 		t.Errorf("x-request-id = %q, want %q", got, "abc-123")
+	}
+}
+
+func TestForwardedHeaders_ExcludesTrustedCallerAuth(t *testing.T) {
+	rc := &RequestContext{
+		OriginalHeaders: http.Header{
+			"X-Llm-D-Trusted-Caller-Auth": {"v1=1764878400.deadbeef"},
+			"X-Keep":                      {"kept"},
+		},
+	}
+
+	out := rc.ForwardedHeaders()
+
+	if _, ok := out[reqcommon.TrustedCallerAuthHeaderKey]; ok {
+		t.Fatalf("%s should not be forwarded: %v", reqcommon.TrustedCallerAuthHeaderKey, out)
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
 	}
 }
 
@@ -180,5 +202,47 @@ func TestForwardedHeaders_UsesRevisionDecisionIDWithoutOriginalHeaders(t *testin
 	out := rc.ForwardedHeaders()
 	if got := out[reqcommon.RevisionDecisionIDHeaderKey]; got != rc.RevisionDecisionID {
 		t.Errorf("revision decision ID = %q, want %q", got, rc.RevisionDecisionID)
+	}
+}
+
+func TestForwardedHeaders_ExcludesConnectionNominatedHeaders(t *testing.T) {
+	rc := &RequestContext{
+		OriginalHeaders: http.Header{
+			"Connection":   {"keep-alive, X-Hop-Secret, x-second-hop"},
+			"X-Hop-Secret": {"secret"},
+			"X-Second-Hop": {"drop"},
+			"X-Keep":       {"kept"},
+		},
+	}
+
+	out := rc.ForwardedHeaders()
+
+	for _, excluded := range []string{"connection", "x-hop-secret", "x-second-hop"} {
+		if _, ok := out[excluded]; ok {
+			t.Errorf("header %q should be excluded: %v", excluded, out)
+		}
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
+	}
+}
+
+func TestStripHopByHopHeaders_RemovesConnectionNominatedHeaders(t *testing.T) {
+	headers := http.Header{
+		"Connection":       {"X-Hop-Secret, keep-alive"},
+		"Proxy-Connection": {"keep-alive"},
+		"X-Hop-Secret":     {"secret"},
+		"X-Keep":           {"kept"},
+	}
+
+	StripHopByHopHeaders(headers)
+
+	for _, excluded := range []string{"Connection", "Proxy-Connection", "X-Hop-Secret"} {
+		if got := headers.Values(excluded); len(got) != 0 {
+			t.Errorf("%s should be stripped: %v", excluded, headers)
+		}
+	}
+	if got := headers.Get("x-keep"); got != "kept" {
+		t.Errorf("X-Keep = %q, want %q", got, "kept")
 	}
 }

@@ -133,26 +133,36 @@ type endpoint struct {
 }
 
 // NewEndpoint builds a scheduling endpoint that copies its inputs, so later
-// mutations of meta or metrics do not affect the endpoint.
+// mutations of meta, metrics, or attr do not affect the endpoint.
 func NewEndpoint(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
-	return NewEndpointFromSnapshot(meta.Clone(), metrics.Clone(), attr)
+	var cloned fwkdl.AttributeMap
+	if attr != nil {
+		cloned = attr.Clone()
+	} else {
+		cloned = fwkdl.NewAttributes()
+	}
+
+	return &endpoint{
+		EndpointMetadata: meta.Clone(),
+		Metrics:          metrics.Clone(),
+		AttributeMap:     cloned,
+	}
 }
 
 // NewEndpointFromSnapshot builds a scheduling endpoint that shares meta and
 // metrics with the caller. The caller must pass immutable snapshots and must
 // not mutate them after the call. The datastore replaces both wholesale, so
-// request-path callers use this to avoid a per-request copy. Attributes are
-// cloned because data producers write per-request values into the scheduling
-// endpoint.
+// request-path callers use this to avoid a per-request copy.
+//
+// Attributes are wrapped in a copy-on-write overlay backed by attr, so reads
+// fall through without cloning the map and per-request Put writes stay local
+// to this scheduling endpoint. attr must be goroutine-safe when shared with
+// concurrent writers such as datalayer extractors.
 func NewEndpointFromSnapshot(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
-	if attr == nil {
-		attr = fwkdl.NewAttributes()
-	}
-
 	return &endpoint{
 		EndpointMetadata: meta,
 		Metrics:          metrics,
-		AttributeMap:     attr.Clone(),
+		AttributeMap:     fwkdl.NewOverlayAttributes(attr),
 	}
 }
 
@@ -217,10 +227,18 @@ type ProfileRunResult struct {
 	ScoredCandidates []ScoredEndpoint
 }
 
+// DefaultPrefillProfile is the prefill profile name a profile handler runs when
+// it does not name one.
+const DefaultPrefillProfile = "prefill"
+
 // SchedulingResult captures the result of the scheduling cycle.
 type SchedulingResult struct {
 	ProfileResults     map[string]*ProfileRunResult
 	PrimaryProfileName string
+	// PrefillProfileName names the profile that picked the prefill stage, when
+	// the profile handler ran one. The prefill profile name is configurable, so
+	// consumers read it here instead of looking up a fixed name.
+	PrefillProfileName string
 }
 
 // PrimaryEndpoint returns the first endpoint the primary profile picked, as
@@ -231,6 +249,16 @@ func (r *SchedulingResult) PrimaryEndpoint() Endpoint {
 		return nil
 	}
 	return r.ProfileResults[r.PrimaryProfileName].FirstEndpoint()
+}
+
+// PrefillProfile returns the profile result that picked the prefill stage, or
+// nil when the result is nil, has no prefill profile name, or that profile
+// picked none.
+func (r *SchedulingResult) PrefillProfile() *ProfileRunResult {
+	if r == nil || r.PrefillProfileName == "" {
+		return nil
+	}
+	return r.ProfileResults[r.PrefillProfileName]
 }
 
 // FirstEndpoint returns the first endpoint the profile picked, as stored, or

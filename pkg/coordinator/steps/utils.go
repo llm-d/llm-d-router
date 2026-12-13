@@ -30,6 +30,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/httplog"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -78,7 +79,7 @@ type gatewayRequest struct {
 	// upstream labels the call's metrics.
 	upstream string
 	path     string
-	body     []byte
+	body     [][]byte
 	headers  map[string]string
 }
 
@@ -87,12 +88,12 @@ type gatewayRequest struct {
 // the body already closed when the status was other than 200.
 func postToGateway(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, req gatewayRequest) (*http.Response, error) {
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info(req.logMsg, "method", "POST", "path", req.path, "bodyLen", len(req.body), "headers", httplog.RedactedHeaders(req.headers))
+		v.Info(req.logMsg, "method", "POST", "path", req.path, "bodyLen", reqcommon.SegmentsLen(req.body), "headers", httplog.RedactedHeaders(req.headers))
 	}
 
 	call := coordmetrics.StartUpstreamCall(req.upstream)
-	resp, err := gwClient.Post(ctx, req.path, req.body, req.headers)
-	call.Done()
+	resp, err := gwClient.PostSegments(ctx, req.path, req.body, req.headers)
+	call.Done(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: request: %w", req.step, err)
 	}
@@ -103,26 +104,55 @@ func postToGateway(ctx context.Context, logger logr.Logger, gwClient *gateway.Cl
 	return resp, nil
 }
 
-// parseUseOpenAIFormat reads the use_openai_format step parameter, defaulting to
-// true when absent. A present but non-bool value is a configuration error.
-func parseUseOpenAIFormat(params map[string]any) (bool, error) {
-	v, ok, err := paramBool(params, "use_openai_format")
-	if err != nil {
-		return false, err
+// parseWorkerFormat reads the worker_format step parameter, falling back to
+// the legacy use_openai_format boolean alias and defaulting to passthrough
+// when neither is set. Setting both keys or an invalid value is a configuration
+// error.
+func parseWorkerFormat(params map[string]any) (string, error) {
+	_, hasFormat := params[config.ParamWorkerFormat]
+	_, hasLegacy := params[config.ParamUseOpenAIFormat]
+	if hasFormat && hasLegacy {
+		return "", fmt.Errorf("%s and deprecated %s cannot both be set",
+			config.ParamWorkerFormat, config.ParamUseOpenAIFormat)
 	}
-	if !ok {
-		return true, nil
+	if hasFormat {
+		v, err := paramString(params, config.ParamWorkerFormat)
+		if err != nil {
+			return "", err
+		}
+		if v == "" {
+			return config.WorkerFormatPassthrough, nil
+		}
+		if err := config.ValidateWorkerFormat(v); err != nil {
+			return "", fmt.Errorf("%s must be %q or %q, got %q",
+				config.ParamWorkerFormat, config.WorkerFormatPassthrough, config.WorkerFormatTokens, v)
+		}
+		return v, nil
 	}
-	return v, nil
+	if hasLegacy {
+		v, ok, err := paramBool(params, config.ParamUseOpenAIFormat)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return config.WorkerFormatPassthrough, nil
+		}
+		return config.WorkerFormatFromLegacyBool(v), nil
+	}
+	return config.WorkerFormatPassthrough, nil
 }
 
-// rejectUseOpenAIFormatOverride returns an error if params sets use_openai_format.
-// decode and conditional-decode derive their body format directly from the
-// request's original path, so a step-level override has no effect; rejecting
-// the key surfaces stale config instead of silently ignoring it.
-func rejectUseOpenAIFormatOverride(step string, params map[string]any) error {
-	if _, ok := params["use_openai_format"]; ok {
-		return fmt.Errorf("%s: use_openai_format is not a valid parameter for this step", step)
+// rejectWorkerFormatOverride returns an error if params sets worker_format or
+// the deprecated use_openai_format alias. decode and conditional-decode derive
+// their body format directly from the request's original path, so a step-level
+// override has no effect; rejecting both keys surfaces stale config instead of
+// silently ignoring it.
+func rejectWorkerFormatOverride(step string, params map[string]any) error {
+	if _, ok := params[config.ParamWorkerFormat]; ok {
+		return fmt.Errorf("%s: %s is not a valid parameter for this step", step, config.ParamWorkerFormat)
+	}
+	if _, ok := params[config.ParamUseOpenAIFormat]; ok {
+		return fmt.Errorf("%s: %s is not a valid parameter for this step", step, config.ParamUseOpenAIFormat)
 	}
 	return nil
 }
@@ -137,15 +167,15 @@ func unreachableFormatError(format reqcommon.APIType) error {
 // resolveFormat maps a request path to the wire format a step emits. The steps
 // build only Completions, Chat Completions, Responses, Messages, and generate
 // bodies, so any other API collapses to APITypeVLLMGenerate; Chat Completions,
-// Responses, and Messages additionally require useOpenAIFormat. Generate is the
-// fallback because its body carries the prompt as reqCtx.TokenIDs and does not
-// depend on the client's request shape.
-func resolveFormat(useOpenAIFormat bool, path string) reqcommon.APIType {
+// Responses, and Messages stay on their original path unless workerFormat is
+// tokens. Generate is the fallback because its body carries the prompt as
+// reqCtx.TokenIDs and does not depend on the client's request shape.
+func resolveFormat(workerFormat string, path string) reqcommon.APIType {
 	switch detected := reqcommon.DetectAPIType(path); detected {
 	case reqcommon.APITypeCompletions:
 		return detected
 	case reqcommon.APITypeChatCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
-		if useOpenAIFormat {
+		if workerFormat != config.WorkerFormatTokens {
 			return detected
 		}
 	}
@@ -470,7 +500,7 @@ func generateContentPart(entry pipeline.MultimodalEntry, localIdx int, partsByMo
 // interleaves other tokens inside a range cannot have the span collapsed to
 // its first token: the worker would expand a different prompt than render
 // produced.
-func checkUniformSpan(tokenIDs []int, span pipeline.PlaceholderRange) error {
+func checkUniformSpan(tokenIDs []uint32, span pipeline.PlaceholderRange) error {
 	if span.Offset < 0 || span.Length < 1 || span.Offset > len(tokenIDs) || span.Length > len(tokenIDs)-span.Offset {
 		return fmt.Errorf("placeholder (offset %d, length %d) exceeds %d token_ids",
 			span.Offset, span.Length, len(tokenIDs))
@@ -488,13 +518,13 @@ func checkUniformSpan(tokenIDs []int, span pipeline.PlaceholderRange) error {
 // its first token. A generate request that carries content_parts takes an
 // unexpanded prompt: the worker's multimodal processor expands each
 // placeholder itself, so every span must pass checkUniformSpan.
-func collapsePlaceholders(tokenIDs []int, entries []pipeline.MultimodalEntry) ([]int, error) {
+func collapsePlaceholders(tokenIDs []uint32, entries []pipeline.MultimodalEntry) ([]uint32, error) {
 	ranges := make([]pipeline.PlaceholderRange, len(entries))
 	for i, entry := range entries {
 		ranges[i] = entry.Placeholder
 	}
 	slices.SortFunc(ranges, func(a, b pipeline.PlaceholderRange) int { return a.Offset - b.Offset })
-	collapsed := make([]int, 0, len(tokenIDs))
+	collapsed := make([]uint32, 0, len(tokenIDs))
 	pos := 0
 	for _, r := range ranges {
 		if r.Offset < pos {
@@ -534,26 +564,21 @@ func coerceParamsMap(logger logr.Logger, v any, label string) map[string]any {
 	}
 }
 
-// toIntSlice converts a JSON-unmarshalled []any of numeric elements to []int.
-// Each element must be a non-negative integer (see reqcommon.NonNegativeInt).
-// The returned error identifies the offending element by index and wraps
+// parseTokenIDs converts a JSON-unmarshalled []any of numeric elements to
+// token IDs (see reqcommon.ParseTokenIDs). The returned error wraps
 // pipeline.ErrBadRequest.
-func toIntSlice(values []any) ([]int, error) {
-	out := make([]int, 0, len(values))
-	for i, v := range values {
-		n, err := reqcommon.NonNegativeInt(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid token at index %d: %v: %w", i, err, pipeline.ErrBadRequest)
-		}
-		out = append(out, n)
+func parseTokenIDs(values []any) ([]uint32, error) {
+	ids, err := reqcommon.ParseTokenIDs(values)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", err, pipeline.ErrBadRequest)
 	}
-	return out, nil
+	return ids, nil
 }
 
-// extractTokenIDs converts body["token_ids"] from a JSON-unmarshalled value to []int.
-// Returns ErrBadRequest when the field is absent, not an array, empty, or contains
-// non-integer or negative values.
-func extractTokenIDs(raw any) ([]int, error) {
+// extractTokenIDs converts body["token_ids"] from a JSON-unmarshalled value to
+// token IDs. Returns ErrBadRequest when the field is absent, not an array,
+// empty, or contains an element that is not a uint32-range integer.
+func extractTokenIDs(raw any) ([]uint32, error) {
 	if raw == nil {
 		return nil, fmt.Errorf("token_ids is required: %w", pipeline.ErrBadRequest)
 	}
@@ -564,7 +589,7 @@ func extractTokenIDs(raw any) ([]int, error) {
 	if len(arr) == 0 {
 		return nil, fmt.Errorf("token_ids must not be empty: %w", pipeline.ErrBadRequest)
 	}
-	return toIntSlice(arr)
+	return parseTokenIDs(arr)
 }
 
 // mmModalityArray reads features[field][modality] as a JSON array. present is

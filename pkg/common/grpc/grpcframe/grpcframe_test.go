@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -215,6 +216,67 @@ func TestIsContentType(t *testing.T) {
 			require.Equal(t, tt.want, IsContentType(tt.contentType))
 		})
 	}
+}
+
+func TestHasTETrailers(t *testing.T) {
+	tests := []struct {
+		value string
+		want  bool
+	}{
+		{value: "trailers", want: true},
+		{value: "TRAILERS", want: true},
+		{value: " trailers ", want: true},
+		{value: "trailers;q=1", want: true},
+		{value: "gzip, trailers", want: true},
+		{value: "deflate, TRAILERS;q=0.5", want: true},
+		{value: "gzip", want: false},
+		{value: "trailers-extra", want: false},
+		{value: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			require.Equal(t, tt.want, HasTETrailers(tt.value))
+		})
+	}
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = HasTETrailers("gzip, trailers") }))
+}
+
+func TestHasPackageQualifiedMethodPath(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{name: "vllm_control", path: "/vllm.Control/Shutdown", want: true},
+		{name: "prefixed_vllm_control", path: "/openai/vllm.Control/Shutdown", want: true},
+		{name: "multi_prefixed_sglang", path: "/a/b/sglang.api.v1.SglangService/Abort", want: true},
+		{name: "sglang_service", path: "/sglang.api.v1.SglangService/Abort", want: true},
+		{name: "grpc_health", path: "/grpc.health.v1.Health/Check", want: true},
+		{name: "vllm_engine", path: "/vllm.grpc.engine.VllmEngine/HealthCheck", want: true},
+		{name: "http_models", path: "/v1/models", want: false},
+		{name: "prefixed_http_models", path: "/openai/v1/models", want: false},
+		{name: "http_model_id_with_dot", path: "/v1/models/gpt-4.1", want: false},
+		{name: "http_embeddings", path: "/v1/embeddings", want: false},
+		{name: "http_three_segments", path: "/v1/messages/count_tokens", want: false},
+		{name: "leading_dot_segment", path: "/.well-known/openid-configuration", want: false},
+		{name: "prefixed_leading_dot_segment", path: "/prefix/.well-known/openid-configuration", want: false},
+		{name: "trailing_dot_segment", path: "/v1./models", want: false},
+		{name: "trailing_dot_after_package", path: "/vllm.Control./Shutdown", want: false},
+		{name: "unqualified_service", path: "/Service/Method", want: false},
+		{name: "trailing_slash", path: "/vllm.Control/Shutdown/", want: false},
+		{name: "extra_segment", path: "/vllm.Control/Shutdown/extra", want: false},
+		{name: "empty_method", path: "/vllm.Control/", want: false},
+		{name: "single_segment", path: "/vllm.Control", want: false},
+		{name: "missing_leading_slash", path: "vllm.Control/Shutdown", want: false},
+		{name: "empty_service", path: "//Shutdown", want: false},
+		{name: "empty", path: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, HasPackageQualifiedMethodPath(tt.path))
+		})
+	}
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = HasPackageQualifiedMethodPath("/openai/vllm.Control/Shutdown") }))
 }
 
 func TestStatusAndHasErrorStatus(t *testing.T) {
@@ -695,6 +757,36 @@ func TestHTTPStatusToCodeMappings(t *testing.T) {
 	require.Equal(t, codes.Unavailable, LocalHTTPStatusToCode(http.StatusServiceUnavailable))
 	require.Equal(t, codes.DeadlineExceeded, LocalHTTPStatusToCode(http.StatusGatewayTimeout))
 	require.Equal(t, codes.Internal, LocalHTTPStatusToCode(http.StatusInternalServerError))
+}
+
+func TestHTTPStatus(t *testing.T) {
+	for code, want := range map[codes.Code]int{
+		codes.OK:                 http.StatusOK,
+		codes.Canceled:           499,
+		codes.Unknown:            http.StatusInternalServerError,
+		codes.InvalidArgument:    http.StatusBadRequest,
+		codes.DeadlineExceeded:   http.StatusGatewayTimeout,
+		codes.NotFound:           http.StatusNotFound,
+		codes.AlreadyExists:      http.StatusConflict,
+		codes.PermissionDenied:   http.StatusForbidden,
+		codes.ResourceExhausted:  http.StatusTooManyRequests,
+		codes.FailedPrecondition: http.StatusBadRequest,
+		codes.Aborted:            http.StatusConflict,
+		codes.OutOfRange:         http.StatusBadRequest,
+		codes.Unimplemented:      http.StatusNotImplemented,
+		codes.Internal:           http.StatusInternalServerError,
+		codes.Unavailable:        http.StatusServiceUnavailable,
+		codes.DataLoss:           http.StatusInternalServerError,
+		codes.Unauthenticated:    http.StatusUnauthorized,
+	} {
+		require.Equal(t, want, HTTPStatus(strconv.FormatUint(uint64(code), 10)), "code %d", code)
+	}
+
+	// A value that does not name a code is a server error, not a success.
+	require.Equal(t, http.StatusInternalServerError, HTTPStatus(""))
+	require.Equal(t, http.StatusInternalServerError, HTTPStatus("not a number"))
+	require.Equal(t, http.StatusInternalServerError, HTTPStatus("-1"))
+	require.Equal(t, http.StatusInternalServerError, HTTPStatus("99"))
 }
 
 func TestNewH2CAwareTransport(t *testing.T) {

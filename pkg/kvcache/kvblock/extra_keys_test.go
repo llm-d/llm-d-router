@@ -17,6 +17,7 @@ limitations under the License.
 package kvblock_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -154,6 +155,134 @@ func TestParseRawExtraKeys_MMOffsets(t *testing.T) {
 	}
 }
 
+func TestParseRawExtraKeys_MMLengths(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name        string
+		keys        []any
+		wantOffsets []int
+		wantLengths []int
+		wantSalt    string
+	}{
+		{
+			name:        "three_element_tuples",
+			keys:        []any{[]any{"a", int64(-4), int64(8)}, []any{"b", int8(10), uint8(6)}},
+			wantOffsets: []int{-4, 10},
+			wantLengths: []int{8, 6},
+		},
+		{
+			name:        "two_element_tuples_have_nil_lengths",
+			keys:        []any{[]any{"a", int64(4)}},
+			wantOffsets: []int{4},
+			wantLengths: nil,
+		},
+		{
+			name:        "mixed_three_then_two_drops_lengths",
+			keys:        []any{[]any{"a", int64(0), int64(4)}, []any{"b", int64(6)}},
+			wantOffsets: []int{0, 6},
+			wantLengths: nil,
+		},
+		{
+			name:        "mixed_two_then_three_drops_lengths",
+			keys:        []any{[]any{"a", int64(0)}, []any{"b", int64(6), int64(4)}},
+			wantOffsets: []int{0, 6},
+			wantLengths: nil,
+		},
+		{
+			name:        "zero_length_drops_lengths",
+			keys:        []any{[]any{"a", int64(0), int64(0)}},
+			wantOffsets: []int{0},
+			wantLengths: nil,
+		},
+		{
+			name:        "negative_length_drops_lengths",
+			keys:        []any{[]any{"a", int64(0), int64(-2)}},
+			wantOffsets: []int{0},
+			wantLengths: nil,
+		},
+		{
+			name:        "non_integer_length_drops_lengths",
+			keys:        []any{[]any{"a", int64(0), "bad"}},
+			wantOffsets: []int{0},
+			wantLengths: nil,
+		},
+		{
+			name:        "three_element_tuple_with_typed_cache_salt",
+			keys:        []any{[]any{"img", int64(4), int64(8)}, kvblock.CacheSaltKey("tenant-a")},
+			wantOffsets: []int{4},
+			wantLengths: []int{8},
+			wantSalt:    "tenant-a",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			result, err := kvblock.ParseRawExtraKeys([][]any{tt.keys}, "")
+			require.NoError(t, err)
+			require.NotNil(t, result[0])
+			assert.Equal(t, tt.wantOffsets, result[0].MMOffsets)
+			assert.Equal(t, tt.wantLengths, result[0].MMLengths)
+			assert.Equal(t, tt.wantSalt, result[0].CacheSalt)
+		})
+	}
+}
+
+func TestComposeAndValidateSGLangMMCacheSalt(t *testing.T) {
+	t.Parallel()
+
+	assert.Empty(t, kvblock.ComposeSGLangMMCacheSalt("tenant-a", nil))
+	assert.Empty(t, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{}))
+	assert.Empty(t, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{""}))
+	assert.Empty(t, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1", ""}))
+
+	const scopedPrefix = "llm-d-mm-v1:"
+	s1 := kvblock.ComposeSGLangMMCacheSalt("", []string{"img-1"})
+	s2 := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
+	s3 := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-2"})
+	assert.True(t, strings.HasPrefix(s1, scopedPrefix))
+	assert.True(t, kvblock.IsScopedSGLangMMCacheSalt(s1))
+	assert.True(t, kvblock.IsScopedSGLangMMCacheSalt(s2))
+	assert.Equal(t, s2, kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"}))
+	assert.NotEqual(t, s1, s2)
+	assert.NotEqual(t, s2, s3)
+
+	// Length-prefixed framing prevents boundary collisions across salt and labels.
+	// The first pair produces identical unprefixed-salt bytes:
+	// u64le(2) || u64le(9) || "a" || u64le(1) || u64le(1) || "b".
+	assert.NotEqual(t,
+		kvblock.ComposeSGLangMMCacheSalt("", []string{"a\x01\x00\x00\x00\x00\x00\x00\x00", "b"}),
+		kvblock.ComposeSGLangMMCacheSalt("\x02\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00a", []string{"b"}),
+	)
+	assert.NotEqual(t,
+		kvblock.ComposeSGLangMMCacheSalt("", []string{"ab", "c"}),
+		kvblock.ComposeSGLangMMCacheSalt("", []string{"a", "bc"}),
+	)
+	assert.NotEqual(t,
+		kvblock.ComposeSGLangMMCacheSalt("", []string{"a", "b"}),
+		kvblock.ComposeSGLangMMCacheSalt("", []string{"b", "a"}),
+	)
+
+	for _, tt := range []struct {
+		name string
+		salt string
+		want bool
+	}{
+		{name: "valid_composed", salt: s1, want: true},
+		{name: "empty", salt: "", want: false},
+		{name: "plain_tenant_salt", salt: "tenant-a", want: false},
+		{name: "sglang_engine_salt", salt: "sglang-mm-v1:" + strings.Repeat("a", 64), want: false},
+		{name: "short_digest", salt: scopedPrefix + strings.Repeat("a", 63), want: false},
+		{name: "long_digest", salt: scopedPrefix + strings.Repeat("a", 65), want: false},
+		{name: "uppercase_hex_rejected", salt: scopedPrefix + strings.Repeat("A", 64), want: false},
+		{name: "non_hex_rejected", salt: scopedPrefix + strings.Repeat("g", 64), want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, kvblock.IsScopedSGLangMMCacheSalt(tt.salt))
+		})
+	}
+}
+
 func TestParseRawExtraKeys_CacheSalt(t *testing.T) {
 	features := func(salt string, hashes ...string) *kvblock.BlockExtraFeatures {
 		f := &kvblock.BlockExtraFeatures{CacheSalt: salt}
@@ -193,6 +322,22 @@ func TestParseRawExtraKeys_CacheSalt(t *testing.T) {
 			name: "bare identifiers stay MM hashes",
 			raw:  [][]any{{"img", "salt"}, {"img"}},
 			want: []*kvblock.BlockExtraFeatures{features("", "img", "salt"), features("", "img")},
+		},
+		{
+			name: "typed_cache_salt_key_without_tuples",
+			raw:  [][]any{{kvblock.CacheSaltKey("salt")}, nil},
+			want: []*kvblock.BlockExtraFeatures{features("salt"), nil},
+		},
+		{
+			name:     "typed_cache_salt_key_matching_lora_name",
+			raw:      [][]any{{kvblock.CacheSaltKey("adapter")}, nil},
+			loraName: "adapter",
+			want:     []*kvblock.BlockExtraFeatures{features("adapter"), nil},
+		},
+		{
+			name: "typed_cache_salt_key_with_items",
+			raw:  [][]any{{[]any{"img", int64(4)}, kvblock.CacheSaltKey("salt")}},
+			want: []*kvblock.BlockExtraFeatures{features("salt", "img")},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

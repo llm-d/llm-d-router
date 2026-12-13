@@ -24,17 +24,21 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -42,6 +46,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
+	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
 
 // Mock Datastore
@@ -313,12 +319,36 @@ func TestHealthServer_Check(t *testing.T) {
 			wantStatus:            healthPb.HealthCheckResponse_SERVING,
 		},
 		{
-			// Drain also applies in all-active (no leader election).
-			name:                  "LeaderElectionDisabled_Draining_NotServing",
+			// In all-active mode (no leader election), liveness must stay Serving
+			// during drain so kubelet does not restart the pod mid-drain.
+			name:                  "LeaderElectionDisabled_Draining_Liveness_StillServing",
 			leaderElectionEnabled: false,
 			draining:              true,
 			hasSynced:             true,
 			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               LivenessCheckService,
+			wantStatus:            healthPb.HealthCheckResponse_SERVING,
+		},
+		{
+			// In all-active mode, readiness should still fail while draining so
+			// traffic is removed from the endpoint during graceful shutdown.
+			name:                  "LeaderElectionDisabled_Draining_Readiness_NotServing",
+			leaderElectionEnabled: false,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               ReadinessCheckService,
+			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
+		},
+		{
+			// Empty service name is used by load balancers and should report
+			// non-liveness drain state in all-active mode.
+			name:                  "LeaderElectionDisabled_Draining_EmptyService_NotServing",
+			leaderElectionEnabled: false,
+			draining:              true,
+			hasSynced:             true,
+			pool:                  &datalayer.EndpointPool{AppProtocol: v1.AppProtocolHTTP},
+			service:               "",
 			wantStatus:            healthPb.HealthCheckResponse_NOT_SERVING,
 		},
 		{
@@ -390,7 +420,7 @@ func TestHealthServer_Check(t *testing.T) {
 				draining:              &draining,
 			}
 
-			resp, err := s.Check(context.Background(), &healthPb.HealthCheckRequest{Service: tt.service})
+			resp, err := s.Check(t.Context(), &healthPb.HealthCheckRequest{Service: tt.service})
 			if err != nil {
 				t.Fatalf("Check failed: %v", err)
 			}
@@ -470,40 +500,159 @@ func TestHealthServer_StandbyLogging(t *testing.T) {
 func TestHealthServerKeepsIdleConnectionAtEnvoyKeepaliveInterval(t *testing.T) {
 	t.Parallel()
 
+	synctest.Test(t, func(t *testing.T) {
+		// An in-memory listener keeps all I/O inside the bubble; goroutines blocked on a real
+		// socket would stop the fake clock from advancing.
+		lis := bufconn.Listen(1 << 16)
+		var isLeader atomic.Bool
+		isLeader.Store(true)
+		srv := newHealthGRPCServer(testr.New(t), &mockDatastore{}, &isLeader, nil, false, nil, nil)
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			_ = srv.Serve(lis)
+		}()
+		defer func() {
+			srv.Stop()
+			<-serveDone
+		}()
+
+		// Envoy's interval; a 10s client interval would sit on the server's 10s MinTime and could strike.
+		conn, err := grpc.NewClient("passthrough:///pipe",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 15 * time.Second, Timeout: 3 * time.Second, PermitWithoutStream: true}))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer checkCancel()
+		if _, err := healthPb.NewHealthClient(conn).Check(checkCtx, &healthPb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
+			t.Fatalf("Check failed: %v (code %v)", err, status.Code(err))
+		}
+		// grpc-go updates the picker before the connectivity state manager, so a fast
+		// loopback Check can return while GetState still reports CONNECTING.
+		for state := conn.GetState(); state != connectivity.Ready; state = conn.GetState() {
+			if !conn.WaitForStateChange(checkCtx, state) {
+				t.Fatalf("connection state after Check = %v, want Ready", conn.GetState())
+			}
+		}
+
+		// With the default enforcement policy the server sends GOAWAY after the third ping (about 45s).
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 70*time.Second)
+		defer waitCancel()
+		start := time.Now()
+		if conn.WaitForStateChange(waitCtx, connectivity.Ready) {
+			t.Fatalf("idle connection left Ready after %v (state %v): server rejected 15s keepalive pings with GOAWAY too_many_pings",
+				time.Since(start).Round(time.Second), conn.GetState())
+		}
+	})
+}
+
+// TestExtProcReadiness_FollowsServing checks that readiness is NOT_SERVING until
+// the ext_proc server is serving, and drops again once it returns.
+func TestExtProcReadiness_FollowsServing(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = lis.Close() })
+	sr := runserver.NewDefaultExtProcServerRunner()
+	sr.SecureServing = false
+	sr.GrpcListener = lis
+	sr.Datastore = datastore.NewDatastore(t.Context(), nil)
+
 	var isLeader atomic.Bool
 	isLeader.Store(true)
-	srv := newHealthGRPCServer(testr.New(t), &mockDatastore{}, &isLeader, nil, false, nil, nil)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	s := &healthServer{
+		logger:            testr.New(t),
+		datastore:         &mockDatastore{hasSynced: true, pool: &datalayer.EndpointPool{}},
+		isLeader:          &isLeader,
+		readinessCheckers: []fwkplugin.ReadinessChecker{extProcReadiness{sr}},
+	}
+	check := func(service string) (healthPb.HealthCheckResponse_ServingStatus, error) {
+		resp, err := s.Check(t.Context(), &healthPb.HealthCheckRequest{Service: service})
+		return resp.GetStatus(), err
+	}
+	requireStatus := func(service string, want healthPb.HealthCheckResponse_ServingStatus, msg string) {
+		got, err := check(service)
+		require.NoError(t, err)
+		require.Equal(t, want, got, msg)
+	}
 
-	// Envoy's interval; a 10s client interval would sit on the server's 10s MinTime and could strike.
-	conn, err := grpc.NewClient(lis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 15 * time.Second, Timeout: 3 * time.Second, PermitWithoutStream: true}))
+	requireStatus(ReadinessCheckService, healthPb.HealthCheckResponse_NOT_SERVING, "readiness before the server starts")
+	requireStatus(LivenessCheckService, healthPb.HealthCheckResponse_SERVING, "liveness before the server starts")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- sr.AsRunnable(logutil.NewTestLogger()).Start(ctx) }()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := check(ReadinessCheckService)
+		assert.NoError(c, err)
+		assert.Equal(c, healthPb.HealthCheckResponse_SERVING, got)
+	}, 10*time.Second, 10*time.Millisecond, "readiness never became SERVING while the server is serving")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not return after cancel")
+	}
+	requireStatus(ReadinessCheckService, healthPb.HealthCheckResponse_NOT_SERVING, "readiness after the server returned")
+}
+
+// healthStatus asks the health server at addr for the status of service.
+func healthStatus(ctx context.Context, addr, service string) (healthPb.HealthCheckResponse_ServingStatus, error) {
+	cc, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		t.Fatalf("NewClient: %v", err)
+		return healthPb.HealthCheckResponse_UNKNOWN, err
 	}
-	t.Cleanup(func() { _ = conn.Close() })
+	defer cc.Close()
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	resp, err := healthPb.NewHealthClient(cc).Check(ctx, &healthPb.HealthCheckRequest{Service: service})
+	return resp.GetStatus(), err
+}
 
-	checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer checkCancel()
-	if _, err := healthPb.NewHealthClient(conn).Check(checkCtx, &healthPb.HealthCheckRequest{}, grpc.WaitForReady(true)); err != nil {
-		t.Fatalf("Check failed: %v (code %v)", err, status.Code(err))
-	}
-	if state := conn.GetState(); state != connectivity.Ready {
-		t.Fatalf("connection state after Check = %v, want Ready", state)
+// TestSetup_ReadinessWaitsForExtProc checks that the health server built by
+// setup() reports NOT_SERVING until the ext_proc server is serving.
+func TestSetup_ReadinessWaitsForExtProc(t *testing.T) {
+	ctx := t.Context()
+	modelServer, _ := newDrainTestBackend(t, &atomic.Bool{})
+	opts := newDrainTestOptions(modelServer)
+	r, _ := setupDrainTestRunner(ctx, t, opts)
+
+	healthListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	go func() { _ = r.healthGRPCServer.Serve(healthListener) }()
+	t.Cleanup(r.healthGRPCServer.Stop)
+	healthAddr := healthListener.Addr().String()
+
+	for _, service := range []string{ReadinessCheckService, "", extProcPb.ExternalProcessor_ServiceDesc.ServiceName} {
+		got, err := healthStatus(ctx, healthAddr, service)
+		require.NoError(t, err)
+		require.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, got, "service %q before ext_proc starts", service)
 	}
 
-	// With the default enforcement policy the server sends GOAWAY after the third ping (about 45s).
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), 70*time.Second)
-	defer waitCancel()
-	start := time.Now()
-	if conn.WaitForStateChange(waitCtx, connectivity.Ready) {
-		t.Fatalf("idle connection left Ready after %v (state %v): server rejected 15s keepalive pings with GOAWAY too_many_pings",
-			time.Since(start).Round(time.Second), conn.GetState())
-	}
+	grpcListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	r.serverRunner.GrpcListener = grpcListener
+	serveCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- r.serverRunner.AsRunnable(logutil.NewTestLogger()).Start(serveCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := healthStatus(ctx, healthAddr, ReadinessCheckService)
+		assert.NoError(c, err)
+		assert.Equal(c, healthPb.HealthCheckResponse_SERVING, got)
+	}, 10*time.Second, 20*time.Millisecond, "readiness never became SERVING once ext_proc served")
 }

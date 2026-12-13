@@ -30,6 +30,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -55,10 +56,11 @@ type FinalState struct {
 type FlowItem struct {
 	// --- Immutable fields during a single lifecycle ---
 
-	enqueueTime     time.Time
-	effectiveTTL    time.Duration
-	originalRequest flowcontrol.FlowControlRequest
-	logger          logr.Logger
+	enqueueTime        time.Time
+	effectiveTTL       time.Duration
+	originalRequest    flowcontrol.FlowControlRequest
+	releaseRequestBody func()
+	logger             logr.Logger
 	// clock measures the queue duration at finalization.
 	clock clock.PassiveClock
 	// span is the request's trace span, kept for the queue duration exemplar because finalization can run on a
@@ -90,8 +92,8 @@ type FlowItem struct {
 
 var _ flowcontrol.QueueItemAccessor = &FlowItem{}
 
-// NewItem allocates and initializes a new FlowItem for a request lifecycle. Only the trace span is kept from ctx.
-// A nil clk defaults to the real clock.
+// NewItem allocates and initializes a new FlowItem for a request lifecycle. It extracts the trace span and retains any
+// request body budget reservation from ctx. A nil clk defaults to the real clock.
 func NewItem(
 	ctx context.Context,
 	req flowcontrol.FlowControlRequest,
@@ -104,13 +106,22 @@ func NewItem(
 		clk = clock.RealClock{}
 	}
 	return &FlowItem{
-		enqueueTime:     enqueueTime,
-		effectiveTTL:    effectiveTTL,
-		originalRequest: req,
-		logger:          logger,
-		clock:           clk,
-		span:            trace.SpanFromContext(ctx),
-		done:            make(chan *FinalState, 1),
+		enqueueTime:        enqueueTime,
+		effectiveTTL:       effectiveTTL,
+		originalRequest:    req,
+		releaseRequestBody: fwkrequest.RetainRequestBody(ctx),
+		logger:             logger,
+		clock:              clk,
+		span:               trace.SpanFromContext(ctx),
+		done:               make(chan *FinalState, 1),
+	}
+}
+
+// ReleaseRequestBody releases the flow-control layer's reference to the request
+// body budget reservation once the item is no longer queued or buffered.
+func (fi *FlowItem) ReleaseRequestBody() {
+	if fi.releaseRequestBody != nil {
+		fi.releaseRequestBody()
 	}
 }
 

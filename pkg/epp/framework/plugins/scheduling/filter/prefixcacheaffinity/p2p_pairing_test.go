@@ -29,6 +29,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
@@ -37,7 +38,7 @@ import (
 func loadOverrideInput() (Config, []fwksched.Endpoint) {
 	return Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourcePrefillThroughput,
 			PeakPrefillThroughput: 1000, P2PSourceProducerName: "p2p"},
-		[]fwksched.Endpoint{makeEndpoint("a", 90, 10, 500, -1), makeEndpoint("b", 10, 10, 50, -1)}
+		[]fwksched.Endpoint{makeEndpoint("a", 90, 10, 500, 0), makeEndpoint("b", 10, 10, 50, 0)}
 }
 
 func newTestPairedPlugin(config Config) *pairedPlugin {
@@ -133,6 +134,33 @@ func TestPreRequestPairsAffinityOutcomeWithP2PDecision(t *testing.T) {
 	}
 }
 
+// The KV-full queue term reads the deferred queue size, optionally, and a paired
+// filter adds its pairing data to the same optional set.
+func TestConsumesDeferredQueueSize(t *testing.T) {
+	const fullGate = `"maxTTFTPenaltyMs": 2000, "ttftSource": "prefillThroughput", "peakPrefillThroughput": 1000, "ttftEstimate": "full"`
+	pairingKey := attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName("p2p")
+	for _, test := range []struct {
+		name         string
+		params       string
+		wantDeferred bool
+		wantPairing  bool
+	}{
+		{name: "unpaired, defaults", params: `{}`, wantDeferred: true},
+		{name: "unpaired, KV threshold default", params: `{` + fullGate + `}`, wantDeferred: true},
+		{name: "paired, KV threshold default", params: `{` + fullGate + `, "p2pSourceProducerName": "p2p"}`, wantDeferred: true, wantPairing: true},
+		{name: "paired, backlog estimate", params: `{"maxTTFTPenaltyMs": 2000, "ttftSource": "prefillThroughput", "peakPrefillThroughput": 1000, "ttftEstimate": "backlog", "p2pSourceProducerName": "p2p"}`, wantPairing: true},
+		{name: "unpaired, gate off", params: `{"maxTTFTPenaltyMs": 0, "ttftEstimate": "full"}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			optional := factoryPlugin(t, "affinity", test.params).(fwkplugin.ConsumerPlugin).Consumes().Optional
+			_, gotDeferred := optional[attrmetrics.DeferredQueueSizeDataKey]
+			_, gotPairing := optional[pairingKey]
+			assert.Equal(t, test.wantDeferred, gotDeferred, "DeferredQueueSizeDataKey")
+			assert.Equal(t, test.wantPairing, gotPairing, "P2PSourceDecisionDataKey")
+		})
+	}
+}
+
 // Only a paired filter has a PreRequest hook and declares the pairing data; an
 // unpaired filter is the plain Filter and stores nothing on the request.
 func TestFactoryAddsPreRequestOnlyWhenPaired(t *testing.T) {
@@ -145,7 +173,8 @@ func TestFactoryAddsPreRequestOnlyWhenPaired(t *testing.T) {
 	unpaired := factoryPlugin(t, "affinity", `{}`)
 	assert.NotImplements(t, (*fwkrh.PreRequest)(nil), unpaired)
 	assert.NotImplements(t, (*fwkplugin.ProducerPlugin)(nil), unpaired)
-	assert.Empty(t, unpaired.(fwkplugin.ConsumerPlugin).Consumes().Optional)
+	assert.NotContains(t, unpaired.(fwkplugin.ConsumerPlugin).Consumes().Optional,
+		attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName("p2p"))
 
 	_, endpoints := loadOverrideInput()
 	request := &fwksched.InferenceRequest{RequestID: "req", Headers: map[string]string{}}
@@ -168,7 +197,7 @@ func TestPairedInstancesKeepTheirOwnOutcome(t *testing.T) {
 	_, overloaded := loadOverrideInput()
 	prefill.(fwksched.Filter).Filter(context.Background(), request, overloaded)
 	decode.(fwksched.Filter).Filter(context.Background(), request,
-		[]fwksched.Endpoint{makeEndpoint("c", 90, 10, 50, -1), makeEndpoint("d", 10, 10, 50, -1)})
+		[]fwksched.Endpoint{makeEndpoint("c", 90, 10, 50, 0), makeEndpoint("d", 10, 10, 50, 0)})
 	publishP2PDecision(request, "pulled", "prefill")
 	for _, p := range []fwkplugin.Plugin{prefill, decode} {
 		require.NoError(t, p.(fwkrh.PreRequest).PreRequest(context.Background(), request, nil))

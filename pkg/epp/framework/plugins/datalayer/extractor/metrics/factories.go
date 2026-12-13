@@ -78,6 +78,9 @@ type (
 		CacheOffloadDetectionSpec string `json:"cacheOffloadDetectionSpec,omitempty"`
 		// CustomMetrics defines engine-specific scalar metrics to extract as endpoint attributes.
 		CustomMetrics []customMetricConfigParams `json:"customMetrics,omitempty"`
+		// RankLabelName is the label naming the data-parallel rank of a series. An endpoint
+		// with several ranks behind its port reads only the series of its own rank.
+		RankLabelName string `json:"rankLabelName,omitempty"`
 	}
 
 	customMetricConfigParams struct {
@@ -102,6 +105,10 @@ type (
 		// DefaultEngine specifies which engine to use as the default for unlabeled Pods.
 		// Can be any engine name from EngineConfigs. Defaults to "vllm".
 		DefaultEngine string `json:"defaultEngine"`
+		// FilterByRank filters scraped families to each endpoint's RankIndex using
+		// the engine's rankLabelName even when RankByHeader is false. Enable this
+		// for multi-port pools whose ranks share one scraped /metrics port.
+		FilterByRank bool `json:"filterByRank,omitempty"`
 		// EngineConfigs defines metric specifications for specific engine types.
 		// Built-in configs (vLLM, SGLang, ATOM, TokenSpeed, trtllm-serve, triton-tensorrt-llm, triton) are automatically appended if not explicitly defined.
 		EngineConfigs []engineConfigParams `json:"engineConfigs"`
@@ -118,6 +125,7 @@ var defaultEngineConfigs = []engineConfigParams{
 		KVUsageSpec:          "vllm:kv_cache_usage_perc",
 		LoRASpec:             "vllm:lora_requests_info",
 		CacheInfoSpec:        "vllm:cache_config_info",
+		RankLabelName:        "engine",
 		// The CPU offload tier reports its capacity as a label of
 		// vllm:kv_offload_config_info (vLLM after v0.32.0, from the engine's first
 		// scheduler step). With TieringOffloadingSpec the label is on the
@@ -142,9 +150,9 @@ var defaultEngineConfigs = []engineConfigParams{
 			{AttributeKey: "tiering_promotion_failures", MetricSpec: `vllm:kv_offload_tiering_promotion_job_failures_total{tier!="0:primary"}`, Aggregation: metricAggregationSum, Optional: true},
 			{AttributeKey: "tiering_allocation_failures", MetricSpec: "vllm:kv_offload_tiering_promotion_allocation_failures_total", Aggregation: metricAggregationSum, Optional: true},
 			// vLLM reports these only when it runs with the NixlConnector.
-			{AttributeKey: attrmetrics.NixlFailedTransfersKey, MetricSpec: "vllm:nixl_num_failed_transfers_total", Optional: true},
-			{AttributeKey: attrmetrics.NixlFailedNotificationsKey, MetricSpec: "vllm:nixl_num_failed_notifications_total", Optional: true},
-			{AttributeKey: attrmetrics.NixlKVExpiredRequestsKey, MetricSpec: "vllm:nixl_num_kv_expired_reqs_total", Optional: true},
+			{AttributeKey: attrmetrics.NixlFailedTransfersKey, MetricSpec: "vllm:nixl_num_failed_transfers_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: attrmetrics.NixlFailedNotificationsKey, MetricSpec: "vllm:nixl_num_failed_notifications_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: attrmetrics.NixlKVExpiredRequestsKey, MetricSpec: "vllm:nixl_num_kv_expired_reqs_total", Aggregation: metricAggregationSum, Optional: true},
 		},
 	},
 	{
@@ -162,9 +170,11 @@ var defaultEngineConfigs = []engineConfigParams{
 		},
 	},
 	{ //#nosec G101 -- CacheTotalTokensSpec names a metric, not a credential
-		Name:                "sglang",
-		QueuedRequestsSpec:  "sglang:num_queue_reqs",
-		RunningRequestsSpec: "sglang:num_running_reqs",
+		Name: "sglang",
+		// With --enable-priority-scheduling, SGLang reports the total under
+		// priority="" and adds one series per request priority.
+		QueuedRequestsSpec:  `sglang:num_queue_reqs{priority=""}`,
+		RunningRequestsSpec: `sglang:num_running_reqs{priority=""}`,
 		KVUsageSpec:         "sglang:token_usage",
 		LoRASpec:            "",
 		CacheInfoSpec:       "",
@@ -175,6 +185,7 @@ var defaultEngineConfigs = []engineConfigParams{
 		// larger than the device pool, and the host pool holds a copy of every
 		// device page, so this gauge alone is the cache's total capacity.
 		CacheTotalTokensSpec: "sglang:hicache_host_total_tokens",
+		RankLabelName:        "dp_rank",
 	},
 	{
 		Name:                "atom",
@@ -322,6 +333,7 @@ func newCoreMetricsExtractorPlugin(ctx context.Context, name string, params *mod
 			CacheTotalTokensLabel: engineConfig.CacheTotalTokensLabelName,
 			CacheOffloadDetection: engineConfig.CacheOffloadDetectionSpec,
 			CustomMetrics:         customMetrics,
+			RankLabel:             engineConfig.RankLabelName,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create mapping for engine %q: %w", engineConfig.Name, err)
@@ -353,6 +365,7 @@ func newCoreMetricsExtractorPlugin(ctx context.Context, name string, params *mod
 		return nil, err
 	}
 	extractor.typedName.Name = name
+	extractor.filterByRank = params.FilterByRank
 	return extractor, nil
 }
 

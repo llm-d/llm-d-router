@@ -94,6 +94,36 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 	}
 }
 
+// baseTick lowers pollingInterval to the smallest polling source interval in
+// cfg, so that no source is forced to run slower than its configured cadence,
+// and never below defaultRefreshInterval.
+func baseTick(cfg *Config, pollingInterval time.Duration) time.Duration {
+	tick := pollingInterval
+	for _, srcCfg := range cfg.Sources {
+		if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
+			if iv := disp.Interval(); iv > 0 && iv < tick {
+				tick = iv
+			}
+		}
+	}
+	return max(tick, defaultRefreshInterval)
+}
+
+// PollingIntervals returns the interval at which a Runtime created with
+// pollingInterval dispatches each polling source of cfg, keyed by source name.
+func PollingIntervals(cfg *Config, pollingInterval time.Duration) map[string]time.Duration {
+	tick := baseTick(cfg, pollingInterval)
+	intervals := make(map[string]time.Duration)
+	for _, srcCfg := range cfg.Sources {
+		if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
+			// tick is at least defaultRefreshInterval, so periodTicks cannot fail.
+			period, _ := periodTicks(disp.Interval(), tick)
+			intervals[disp.TypedName().Name] = time.Duration(period) * tick
+		}
+	}
+	return intervals
+}
+
 // Configure is called to transform the configuration information into the Runtime's
 // internal fields.
 func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
@@ -109,19 +139,8 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 	logger.Info("Configuring datalayer runtime", "numSources", numSources)
 
-	// Lower the base tick to the smallest source interval so that no
-	// source is forced to run slower than its configured cadence.
 	if cfg != nil {
-		for _, srcCfg := range cfg.Sources {
-			if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
-				if iv := disp.Interval(); iv > 0 && iv < r.pollingInterval {
-					r.pollingInterval = iv
-				}
-			}
-		}
-		if r.pollingInterval < defaultRefreshInterval {
-			r.pollingInterval = defaultRefreshInterval
-		}
+		r.pollingInterval = baseTick(cfg, r.pollingInterval)
 	}
 
 	// boundTypes tracks (srcName, extractor type) pairs bound by user config.
@@ -532,6 +551,10 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 func (r *Runtime) ReleaseEndpoint(ep fwkdl.Endpoint) {
 	key := ep.GetMetadata().GetID()
 	if r.crossReplicaPub != nil {
+		gen := r.crossReplicaPub.beginDelete(r.logger, key)
+		// Deferred so a panic below cannot leave key draining, which would
+		// block every later registration of the same key.
+		defer r.crossReplicaPub.finishDelete(key, gen)
 		_, err := r.crossReplicaPub.delete(context.Background(), key)
 		if err != nil {
 			r.logger.Error(err, "failed to delete cross-replica state", "endpoint", key)

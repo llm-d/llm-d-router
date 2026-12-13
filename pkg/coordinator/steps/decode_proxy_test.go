@@ -17,19 +17,26 @@ limitations under the License.
 package steps
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -105,6 +112,62 @@ func TestNewDecodeProxyRequest_PreferComesFromTheStepOnly(t *testing.T) {
 	if got := probe.Header.Get("Prefer"); got != "if-available" {
 		t.Fatalf("conditional probe Prefer = %q, want if-available", got)
 	}
+}
+
+func TestNewDecodeProxyRequest_SignsWhenTrustedCallerAuthConfigured(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:       "req-decode-sign",
+		OriginalPath:    reqcommon.PathChatCompletions,
+		OriginalHeaders: http.Header{http.CanonicalHeaderKey(reqcommon.TrustedCallerAuthHeaderKey): {"v1=0.spoofed"}},
+	}
+	body := map[string]any{
+		"model":              "llama-3-8b",
+		"kv_transfer_params": map[string]any{"do_remote_prefill": true},
+	}
+
+	t.Run("signed_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		req, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.NoError(t, auth.Verify(
+			req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			req.Header.Get(reqcommon.EPPProfileHeaderKey),
+			wireBody,
+		))
+	})
+
+	t.Run("signed_segmented_body_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		largeBody := map[string]any{
+			"model":              "llama-3-8b",
+			"messages":           json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("a", 8192) + `"}]`),
+			"kv_transfer_params": map[string]any{"do_remote_prefill": true},
+		}
+		req, err := newDecodeProxyRequest(t.Context(), logr.Discard(), DecodeStepName, reqCtx, gwClient, largeBody, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(wireBody)), req.ContentLength)
+		require.NoError(t, auth.Verify(
+			req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			req.Header.Get(reqcommon.EPPProfileHeaderKey),
+			wireBody,
+		))
+	})
+
+	t.Run("omitted_when_unconfigured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+		req, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		require.NoError(t, err)
+		require.Empty(t, req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey))
+	})
 }
 
 // TestNewDecodeProxy_StripsPeerTopologyFromClientResponse verifies that
@@ -201,7 +264,7 @@ func TestTimedRoundTripper_ExcludesStreamingBody(t *testing.T) {
 	var recorded time.Duration
 	rt := &timedRoundTripper{
 		inner:  http.DefaultTransport,
-		record: func(d time.Duration) { recorded = d },
+		record: func(_ context.Context, d time.Duration) { recorded = d },
 	}
 	logger := funcr.New(func(_, _ string) {}, funcr.Options{})
 	proxy, _ := newDecodeProxy(logger, rt, nil)
@@ -222,7 +285,7 @@ func TestTimedRoundTripper_RecordsOnTransportError(t *testing.T) {
 	called := false
 	rt := &timedRoundTripper{
 		inner:  roundTripperFunc(func(_ *http.Request) (*http.Response, error) { return nil, http.ErrHandlerTimeout }),
-		record: func(_ time.Duration) { called = true },
+		record: func(_ context.Context, _ time.Duration) { called = true },
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.invalid/", nil)
 	require.NoError(t, err)
@@ -232,6 +295,37 @@ func TestTimedRoundTripper_RecordsOnTransportError(t *testing.T) {
 	}
 	require.Error(t, err)
 	require.True(t, called, "record must fire on transport error to match gwClient.Post semantics")
+}
+
+// The decode step's span reaches the upstream duration through the outgoing
+// request's context, so the recorder must receive that span after the reverse
+// proxy clones the request.
+func TestTimedRoundTripper_RecordsWithStepSpan(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	stepCtx, span := provider.Tracer("decode-proxy-test").Start(context.Background(), "decode")
+	defer span.End()
+
+	var recordedSpanID trace.SpanID
+	rt := &timedRoundTripper{
+		inner: http.DefaultTransport,
+		record: func(ctx context.Context, _ time.Duration) {
+			recordedSpanID = trace.SpanFromContext(ctx).SpanContext().SpanID()
+		},
+	}
+	logger := funcr.New(func(_, _ string) {}, funcr.Options{})
+	proxy, _ := newDecodeProxy(logger, rt, nil)
+
+	req, err := http.NewRequestWithContext(stepCtx, http.MethodGet, upstream.URL, nil)
+	require.NoError(t, err)
+	proxy.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.Equal(t, span.SpanContext().SpanID(), recordedSpanID)
 }
 
 func TestNewDecodeProxy_TransportErrorsUseOpenAIEnvelope(t *testing.T) {
@@ -315,16 +409,48 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 	}
 }
 
+// The vLLM generate route has no error envelope, so an empty 5xx gets a bare
+// 502, as a transport failure does, without being recorded as one.
+func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          http.NoBody,
+			ContentLength: 0,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Empty(t, rec.Body.String())
+	require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+	require.Equal(t, http.StatusInternalServerError, outcome.Status)
+	require.NoError(t, outcome.TransportErr)
+}
+
 func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			const body = `{"upstream_error":"preserve this response"}`
+	const upstreamBody = `{"upstream_error":"preserve this response"}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "too_many_requests", status: http.StatusTooManyRequests, body: upstreamBody},
+		{name: "internal_server_error", status: http.StatusInternalServerError, body: upstreamBody},
+		{name: "bad_gateway", status: http.StatusBadGateway, body: upstreamBody},
+		{name: "empty_too_many_requests", status: http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 				return &http.Response{
-					StatusCode:    status,
+					StatusCode:    tc.status,
 					Header:        http.Header{reqcommon.HeaderContentType: {reqcommon.ContentTypeJSON}},
-					Body:          io.NopCloser(strings.NewReader(body)),
-					ContentLength: int64(len(body)),
+					Body:          io.NopCloser(strings.NewReader(tc.body)),
+					ContentLength: int64(len(tc.body)),
 				}, nil
 			})
 			proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
@@ -333,12 +459,55 @@ func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
 
 			proxy.ServeHTTP(rec, req)
 
-			require.Equal(t, status, rec.Code)
-			require.Equal(t, body, rec.Body.String())
-			require.Equal(t, status, outcome.Status)
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.body, rec.Body.String())
+			require.Equal(t, tc.status, outcome.Status)
 			require.NoError(t, outcome.TransportErr)
 		})
 	}
+}
+
+// A 5xx body is probed for emptiness; the probed byte must still reach the
+// client.
+func TestNewDecodeProxy_Probed5xxBodyIsForwarded(t *testing.T) {
+	const body = `{"upstream_error":"preserve this response"}`
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: -1,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil))
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Equal(t, body, rec.Body.String())
+	require.Equal(t, http.StatusInternalServerError, outcome.Status)
+}
+
+// A 5xx whose body read fails before any byte is a transport failure, not an
+// empty reply.
+func TestNewDecodeProxy_5xxBodyReadErrorIsTransportError(t *testing.T) {
+	readErr := errors.New("connection reset")
+	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusInternalServerError,
+			Header:        http.Header{},
+			Body:          io.NopCloser(iotest.ErrReader(readErr)),
+			ContentLength: -1,
+		}, nil
+	})
+	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+	rec := httptest.NewRecorder()
+
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.ErrorIs(t, outcome.TransportErr, readErr)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -630,4 +799,294 @@ func TestDecodeOutcome_StreamedError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewDecodeProxy_UsesSharedBufferPool(t *testing.T) {
+	proxyA, _ := newDecodeProxy(logr.Discard(), http.DefaultTransport, nil)
+	proxyB, _ := newDecodeProxy(logr.Discard(), http.DefaultTransport, nil)
+	require.Same(t, decodeProxyBufferPool, proxyA.BufferPool)
+	require.Same(t, decodeProxyBufferPool, proxyB.BufferPool)
+}
+
+func TestProxyBufferPool(t *testing.T) {
+	var created int
+	p := &proxyBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				created++
+				buf := make([]byte, decodeProxyBufferSize)
+				return &buf
+			},
+		},
+	}
+
+	buf := p.Get()
+	require.Len(t, buf, decodeProxyBufferSize)
+	require.Equal(t, decodeProxyBufferSize, cap(buf))
+	require.Equal(t, 1, created)
+
+	// Returning a resliced buffer with full capacity keeps its backing array valid.
+	p.Put(buf[:16])
+	reused := p.Get()
+	require.Len(t, reused, decodeProxyBufferSize)
+	require.Equal(t, decodeProxyBufferSize, cap(reused))
+
+	// Wrong-capacity slices are discarded instead of polluting the pool.
+	p.Put(make([]byte, 64))
+	p.Put(make([]byte, decodeProxyBufferSize*2))
+	fresh := p.Get()
+	require.Len(t, fresh, decodeProxyBufferSize)
+	require.Equal(t, decodeProxyBufferSize, cap(fresh))
+}
+
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func (w *discardResponseWriter) Header() http.Header         { return w.header }
+func (w *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *discardResponseWriter) WriteHeader(int)             {}
+
+func TestNewDecodeProxy_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
+	payload := bytes.Repeat([]byte("a"), 4*1024)
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(payload)),
+			Request:    req,
+		}, nil
+	})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.invalid/v1/chat/completions", nil)
+	require.NoError(t, err)
+
+	w := &discardResponseWriter{header: make(http.Header)}
+	runOnce := func() {
+		clear(w.header)
+		proxy, _ := newDecodeProxy(logr.Discard(), transport, nil)
+		proxy.ServeHTTP(w, req)
+	}
+	// Warm the pool before measuring.
+	runOnce()
+
+	const iterations = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range iterations {
+		runOnce()
+	}
+	runtime.ReadMemStats(&after)
+
+	allocBytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iterations
+	require.Less(t, allocBytesPerOp, uint64(decodeProxyBufferSize),
+		"pooled ReverseProxy must not allocate a 32 KB copy buffer per request")
+}
+
+func TestNewDecodeProxyRequest_SegmentedBodySetsContentLengthAndGetBody(t *testing.T) {
+	gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+	rawMessages := json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("m", 64*1024) + `"}]`)
+	body := map[string]any{
+		"max_tokens": 16,
+		"messages":   rawMessages,
+		"model":      "llama-3",
+		"stream":     true,
+	}
+	wantBytes, err := reqcommon.MarshalRequestBody(body)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-seg",
+		OriginalPath: reqcommon.PathChatCompletions,
+	}
+	proxyReq, err := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+	require.NoError(t, err)
+
+	require.Equal(t, int64(len(wantBytes)), proxyReq.ContentLength)
+	gotBody, err := io.ReadAll(proxyReq.Body)
+	require.NoError(t, err)
+	require.Equal(t, wantBytes, gotBody)
+
+	require.NotNil(t, proxyReq.GetBody)
+	for i := range 2 {
+		rc, err := proxyReq.GetBody()
+		require.NoError(t, err)
+		replay, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(wantBytes, replay), "replay %d differed", i)
+	}
+
+	bytesPerRun := allocedBytesPerRun(func() {
+		r, bErr := newDecodeProxyRequest(context.Background(), logr.Discard(), DecodeStepName, reqCtx, gwClient, body, nil)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		_ = r
+	})
+	require.Less(t, bytesPerRun, uint64(len(rawMessages)/2),
+		"newDecodeProxyRequest must not copy the 64 KB raw messages field")
+}
+
+func allocedBytesPerRun(f func()) uint64 {
+	const runs = 20
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	f() // warm up
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
+}
+
+func withStubDefaultTransport(t *testing.T, rt http.RoundTripper) {
+	t.Helper()
+	orig := http.DefaultTransport
+	http.DefaultTransport = rt
+	t.Cleanup(func() { http.DefaultTransport = orig })
+}
+
+type segmentedBodyCapture struct {
+	transport     http.RoundTripper
+	capture       bool
+	body          []byte
+	contentLength int64
+	bodyType      reflect.Type
+	hasGetBody    bool
+}
+
+func newSegmentedBodyCapture(responseJSON string) *segmentedBodyCapture {
+	c := &segmentedBodyCapture{capture: true}
+	c.transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if c.capture {
+			c.bodyType = reflect.TypeOf(r.Body)
+			c.contentLength = r.ContentLength
+			c.hasGetBody = r.GetBody != nil
+			var err error
+			c.body, err = io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(responseJSON)),
+		}, nil
+	})
+	return c
+}
+
+func (c *segmentedBodyCapture) assertSegmented(t *testing.T, rawLen int, want []byte, invoke func() error) {
+	t.Helper()
+	segmentsReaderType := reflect.TypeOf(reqcommon.NewSegmentsReader(nil))
+	require.NoError(t, invoke())
+	require.Equal(t, segmentsReaderType, c.bodyType, "step must install a multi-segment reader for large raw fields")
+	require.True(t, c.hasGetBody, "step must populate GetBody for retries")
+	require.Equal(t, int64(len(want)), c.contentLength)
+	require.Equal(t, want, c.body)
+
+	c.capture = false
+	bytesPerRun := allocedBytesPerRun(func() {
+		if runErr := invoke(); runErr != nil {
+			t.Fatal(runErr)
+		}
+	})
+	require.Less(t, bytesPerRun, uint64(rawLen/2),
+		"step must not copy the 64 KB raw messages field")
+}
+
+func newLargeRawMessages() json.RawMessage {
+	return json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("s", 64*1024) + `"}]`)
+}
+
+func TestPrefillStep_LargeRawFieldUsesSegmentedBody(t *testing.T) {
+	rawMessages := newLargeRawMessages()
+	capture := newSegmentedBodyCapture(`{"kv_transfer_params":{}}`)
+	withStubDefaultTransport(t, capture.transport)
+	gwClient := gateway.NewWithTransport(nil, "http://example.invalid")
+
+	rawStep, err := NewPrefillStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+	})
+	require.NoError(t, err)
+	step := rawStep.(*PrefillStep)
+	newReqCtx := func() *pipeline.RequestContext {
+		return &pipeline.RequestContext{
+			RequestID:    "req-prefill-seg",
+			OriginalPath: reqcommon.PathChatCompletions,
+			Body: map[string]any{
+				"messages": rawMessages,
+				"model":    "llama-3",
+			},
+		}
+	}
+	probe := newReqCtx()
+	format := resolveFormat(step.workerFormat, probe.OriginalPath)
+	expectedBody, err := step.buildPrefillBody(context.Background(), probe, format)
+	require.NoError(t, err)
+	want, err := reqcommon.MarshalRequestBody(expectedBody)
+	require.NoError(t, err)
+
+	capture.assertSegmented(t, len(rawMessages), want, func() error {
+		return step.Execute(context.Background(), newReqCtx())
+	})
+}
+
+func TestEncodeStep_LargeRawFieldUsesSegmentedBody(t *testing.T) {
+	rawMessages := newLargeRawMessages()
+	capture := newSegmentedBodyCapture(`{}`)
+	withStubDefaultTransport(t, capture.transport)
+	gwClient := gateway.NewWithTransport(nil, "http://example.invalid")
+
+	rawStep, err := NewEncodeStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+	})
+	require.NoError(t, err)
+	step := rawStep.(*EncodeStep)
+	newBody := func() map[string]any {
+		return map[string]any{
+			"messages": rawMessages,
+			"model":    "llama-3",
+		}
+	}
+	want, err := reqcommon.MarshalRequestBody(newBody())
+	require.NoError(t, err)
+
+	capture.assertSegmented(t, len(rawMessages), want, func() error {
+		reqCtx := &pipeline.RequestContext{
+			RequestID:    "req-encode-seg",
+			OriginalPath: reqcommon.PathChatCompletions,
+		}
+		_, _, execErr := step.executeOne(context.Background(), logr.Discard(), reqCtx, 0, newBody(), reqcommon.APITypeChatCompletions)
+		return execErr
+	})
+}
+
+func TestRenderStep_LargeRawFieldUsesSegmentedBody(t *testing.T) {
+	rawMessages := newLargeRawMessages()
+	capture := newSegmentedBodyCapture(`{"token_ids":[1,2,3]}`)
+
+	rawStep, err := NewRenderStep(nil, map[string]any{"address": "http://example.invalid"})
+	require.NoError(t, err)
+	step := rawStep.(*RenderStep)
+	step.client.Transport = capture.transport
+	renderBody := map[string]any{
+		"messages": rawMessages,
+		"model":    "llama-3",
+	}
+	want, err := reqcommon.MarshalRequestBody(renderBody)
+	require.NoError(t, err)
+
+	capture.assertSegmented(t, len(rawMessages), want, func() error {
+		reqCtx := &pipeline.RequestContext{
+			RequestID:    "req-render-seg",
+			OriginalPath: reqcommon.PathChatCompletions,
+			Body: map[string]any{
+				"messages": rawMessages,
+				"model":    "llama-3",
+			},
+		}
+		return step.Execute(context.Background(), reqCtx)
+	})
 }

@@ -18,6 +18,7 @@ package kvblock_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +35,7 @@ import (
 )
 
 // createRedisIndexForTesting creates a new RedisIndex with a mock Redis server for testing.
-func createRedisIndexForTesting(t *testing.T) Index {
+func createRedisIndexForTesting(t testing.TB) Index {
 	t.Helper()
 	server, err := miniredis.Run()
 	require.NoError(t, err)
@@ -320,4 +321,198 @@ func TestRedisLookup_PrefixEndIsQuietAtDefaultVerbosity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[BlockHash][]PodEntry{1: {pod}}, got)
 	require.Empty(t, logged)
+}
+
+func TestRedisLookup_SkipsSpeculativeFields(t *testing.T) {
+	const (
+		legacySpecOrphan = `{"PodIdentifier":"orphan:8000","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`
+		legacySpecTiered = `{"PodIdentifier":"orphan-gpu:8000","DeviceTier":"gpu","Speculative":true,"HasGroup":true,"GroupIdx":1}`
+		confirmedNoField = `{"PodIdentifier":"pod-new:8000","DeviceTier":"gpu"}`
+	)
+
+	confirmedPod := PodEntry{PodIdentifier: "pod-cpu:8000", DeviceTier: "cpu"}
+	confirmedNew := PodEntry{PodIdentifier: "pod-new:8000", DeviceTier: "gpu"}
+
+	tests := []struct {
+		name        string
+		rawFields   map[BlockHash][]string
+		confirmed   map[BlockHash][]PodEntry
+		speculative map[BlockHash][]PodEntry
+		lookupKeys  []BlockHash
+		filter      sets.Set[string]
+		want        map[BlockHash][]PodEntry
+	}{
+		{
+			name: "speculative_only_returns_empty",
+			rawFields: map[BlockHash][]string{
+				1: {legacySpecOrphan},
+				2: {legacySpecOrphan},
+			},
+			lookupKeys: []BlockHash{1, 2},
+			want:       map[BlockHash][]PodEntry{},
+		},
+		{
+			name: "skips_speculative_and_keeps_confirmed_on_same_key",
+			rawFields: map[BlockHash][]string{
+				1: {legacySpecOrphan, legacySpecTiered, confirmedNoField},
+			},
+			confirmed: map[BlockHash][]PodEntry{
+				1: {confirmedPod},
+			},
+			speculative: map[BlockHash][]PodEntry{
+				1: {{PodIdentifier: "orphan-add:8000", Speculative: true}},
+			},
+			lookupKeys: []BlockHash{1},
+			want: map[BlockHash][]PodEntry{
+				1: {confirmedPod, confirmedNew},
+			},
+		},
+		{
+			name: "speculative_only_key_cuts_prefix_chain",
+			rawFields: map[BlockHash][]string{
+				2: {legacySpecOrphan},
+			},
+			confirmed: map[BlockHash][]PodEntry{
+				1: {confirmedPod},
+				3: {confirmedPod},
+			},
+			lookupKeys: []BlockHash{1, 2, 3},
+			want: map[BlockHash][]PodEntry{
+				1: {confirmedPod},
+			},
+		},
+		{
+			name: "filtered_lookup_ignores_speculative_match",
+			rawFields: map[BlockHash][]string{
+				1: {legacySpecOrphan},
+			},
+			confirmed: map[BlockHash][]PodEntry{
+				1: {confirmedPod},
+			},
+			lookupKeys: []BlockHash{1},
+			filter:     sets.New("orphan:8000"),
+			want:       map[BlockHash][]PodEntry{},
+		},
+		{
+			name: "repeated_keys_skip_speculative_consistently",
+			rawFields: map[BlockHash][]string{
+				1: {legacySpecOrphan},
+			},
+			confirmed: map[BlockHash][]PodEntry{
+				1: {confirmedPod},
+			},
+			lookupKeys: []BlockHash{1, 1},
+			want: map[BlockHash][]PodEntry{
+				1: {confirmedPod},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+
+			ctx := t.Context()
+			for key, fields := range tt.rawFields {
+				for _, field := range fields {
+					server.HSet(key.String(), field, "")
+				}
+			}
+			for key, entries := range tt.confirmed {
+				require.NoError(t, index.Add(ctx, nil, []BlockHash{key}, entries))
+			}
+			for key, entries := range tt.speculative {
+				require.NoError(t, index.Add(ctx, nil, []BlockHash{key}, entries))
+			}
+
+			got, err := index.Lookup(ctx, tt.lookupKeys, tt.filter)
+			require.NoError(t, err)
+			require.Len(t, got, len(tt.want))
+			for key, wantEntries := range tt.want {
+				require.ElementsMatch(t, wantEntries, got[key])
+			}
+		})
+	}
+}
+
+func TestRedisClear_RemovesSpeculativeFields(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	key := BlockHash(42)
+	const orphanField = `{"PodIdentifier":"orphan:8000","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`
+	server.HSet(key.String(), orphanField, "")
+	keeper := PodEntry{PodIdentifier: "keeper:8000", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{key}, []PodEntry{keeper}))
+
+	require.NoError(t, index.Clear(ctx, "orphan:8000"))
+
+	fields, err := server.HKeys(key.String())
+	require.NoError(t, err)
+	require.NotContains(t, fields, orphanField, "Clear must remove legacy speculative fields from Redis")
+	require.Len(t, fields, 1)
+
+	got, err := index.Lookup(ctx, []BlockHash{key}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []PodEntry{keeper}, got[key])
+}
+
+func TestRedisLookup_ConcurrentWithSpeculativeFields(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	keys := []BlockHash{1, 2, 3, 4}
+	confirmed := PodEntry{PodIdentifier: "pod-gpu:8000", DeviceTier: "gpu"}
+	speculative := PodEntry{PodIdentifier: "orphan:8000", Speculative: true}
+	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{confirmed, speculative}))
+
+	const workers = 8
+	errCh := make(chan error, workers*20+2)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range 20 {
+				got, err := index.Lookup(ctx, keys, nil)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				for _, k := range keys {
+					for _, e := range got[k] {
+						if e.PodIdentifier == speculative.PodIdentifier {
+							errCh <- fmt.Errorf("unexpected speculative entry %+v for key %v", e, k)
+							return
+						}
+					}
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 10 {
+			if err := index.Add(ctx, nil, keys, []PodEntry{confirmed, speculative}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 5 {
+			if err := index.Clear(ctx, speculative.PodIdentifier); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	})
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
 }

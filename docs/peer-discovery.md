@@ -18,9 +18,10 @@
 ## Overview
 
 EPP replicas operating in an active-active topology need to know about each
-other so a future cross-replica syncer can exchange state (e.g. prefix-cache
-metadata) between them. **Peer discovery** is the mechanism that tracks the
-set of live EPP replicas and feeds it to consumers through a `PeerNotifier`.
+other so a cross-replica syncer such as `p2p-syncer` can exchange state (e.g.
+prefix-cache metadata) between them. **Peer discovery** is the mechanism that
+tracks the set of live EPP replicas and feeds it to consumers through a
+`PeerNotifier`.
 
 Peer discovery mirrors the [endpoint discovery](discovery.md) plugin model:
 

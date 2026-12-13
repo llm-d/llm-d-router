@@ -231,7 +231,11 @@ func (fr *FlowRegistry) deleteFlow(key flowcontrol.FlowKey) {
 			if mq.Len() > 0 {
 				fr.logger.V(logging.DEBUG).Info("Deregistering non-empty queue during GC, draining unswept items",
 					"flowKey", key, "unsweptCount", mq.Len())
-				mq.Drain()
+				for _, item := range mq.Drain() {
+					if releaser, ok := item.(interface{ ReleaseRequestBody() }); ok {
+						releaser.ReleaseRequestBody()
+					}
+				}
 			}
 		}
 		delete(band.queues, key.ID)

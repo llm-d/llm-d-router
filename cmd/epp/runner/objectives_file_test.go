@@ -109,7 +109,7 @@ func TestObjectivesFileWiring(t *testing.T) {
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			_, _, controlPlane, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig,
-				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)))
+				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "")
 			provisionObjectiveBands(controlPlane, priorities)
 
 			if gate == "flowControl=false" {

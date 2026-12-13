@@ -223,6 +223,15 @@ func TestVllmHTTPParser_ParseRequest_Generate(t *testing.T) {
 			},
 		},
 		{
+			name:    "stream flag that is not a boolean is rejected",
+			headers: map[string]string{":path": "/inference/v1/generate"},
+			body: map[string]any{
+				"token_ids": []any{10, 20, 30},
+				"stream":    "true",
+			},
+			wantErr: true,
+		},
+		{
 			name:    "generate request with token_ids and cache_salt",
 			headers: map[string]string{":path": "/inference/v1/generate"},
 			body: map[string]any{
@@ -387,7 +396,7 @@ func TestVllmHTTPParser_ParseRequest_GenerateErrorPaths(t *testing.T) {
 		{
 			name:        "negative token id surfaces unmarshal error",
 			body:        `{"token_ids":[1,2,-1]}`,
-			errContains: "token_ids[2]: invalid value",
+			errContains: "token_ids: token id at index 2",
 		},
 		{
 			name:        "empty token_ids surfaces empty-field error",

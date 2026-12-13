@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -183,6 +184,10 @@ type vllmConfig struct {
 	// server certificate. Use for self-signed certificates in development
 	// or when the cluster manages its own PKI.
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+	// CircuitBreaker skips rendering after consecutive render timeouts, so
+	// requests route without tokens instead of waiting for the render budget.
+	// Unset disables it.
+	CircuitBreaker *circuitBreakerConfig `json:"circuitBreaker,omitempty"`
 }
 
 // vllmHTTPRenderer implements the tokenizer interface by calling vLLM's
@@ -201,6 +206,9 @@ type vllmHTTPRenderer struct {
 	// failuresSinceLog counts failures since the last failure log line,
 	// including the one being logged.
 	failuresSinceLog atomic.Int64
+	// breakers holds one circuit breaker per render path and is nil unless
+	// circuitBreaker is configured.
+	breakers map[string]*renderCircuitBreaker
 }
 
 func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
@@ -244,6 +252,12 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 	if err != nil {
 		return nil, err
 	}
+	var breakers map[string]*renderCircuitBreaker
+	if cfg.CircuitBreaker != nil {
+		if breakers, err = newRenderCircuitBreakers(cfg.CircuitBreaker); err != nil {
+			return nil, err
+		}
+	}
 	return &vllmHTTPRenderer{
 		client: &http.Client{Transport: otelhttp.NewTransport(&renderTraceTransport{base: transport}, otelhttp.WithSpanNameFormatter(
 			// Name the outbound span after the render route instead of the
@@ -259,6 +273,7 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		prefillOnly:    cfg.PrefillOnly,
 		omitMMKwargs:   cfg.OmitMMKwargs,
 		failureLog:     rate.Sometimes{Interval: renderFailureLogInterval},
+		breakers:       breakers,
 	}, nil
 }
 
@@ -463,6 +478,15 @@ func (r *vllmHTTPRenderer) postJSON(ctx context.Context, path string, body fwkre
 		}
 	}
 
+	// Probes for warmup and render-mode discovery bypass the circuit breaker.
+	if b := r.breakers[path]; b != nil && ctx.Value(unobservedRenderCtxKey{}) == nil {
+		allowed, generation := r.admitRender(ctx, path, b)
+		if !allowed {
+			return errRenderCircuitOpen
+		}
+		defer func() { r.recordRender(ctx, path, b, generation, err) }()
+	}
+
 	start := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -610,13 +634,64 @@ func (r *vllmHTTPRenderer) postJSONAttempt(reqCtx context.Context, baseURL, path
 		_, _ = io.CopyN(io.Discard, httpResp.Body, maxErrorResponseDrainBytes)
 		return isRetryableRenderStatus(httpResp.StatusCode), &renderStatusError{StatusCode: httpResp.StatusCode}
 	}
-	if err := json.NewDecoder(httpResp.Body).Decode(out); err != nil {
+	if err := decodeRenderResponse(httpResp, out); err != nil {
 		// Connection failures can surface after successful response headers.
 		var networkErr net.Error
 		retryable := reqCtx.Err() != nil || errors.As(err, &networkErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 		return retryable, &renderPayloadError{summary: errRenderDecode, cause: err}
 	}
 	return false, nil
+}
+
+// maxPooledRenderResponseBytes is the largest response buffer returned to the pool, so a buffer
+// grown by an unusually large response is not held between renders.
+const maxPooledRenderResponseBytes = 16 << 20
+
+var renderResponseBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+// decodeRenderResponse reads the body into a pooled buffer sized from Content-Length before
+// unmarshaling, because json.Decoder grows its buffer by doubling to hold the whole value.
+func decodeRenderResponse(httpResp *http.Response, out any) error {
+	buf := renderResponseBuffers.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledRenderResponseBytes {
+			renderResponseBuffers.Put(buf)
+		}
+	}()
+	if n := httpResp.ContentLength; n > 0 {
+		// ReadFrom keeps MinRead bytes free for the read that returns EOF.
+		buf.Grow(int(min(n, maxPooledRenderResponseBytes)) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(httpResp.Body); err != nil {
+		return err
+	}
+	if buf.Len() == 0 {
+		return io.EOF
+	}
+	// Unmarshal appends to the existing slice, so one allocation holds every token ID.
+	if resp, ok := out.(*renderResponse); ok && resp.TokenIDs == nil {
+		if n := tokenIDsLen(buf.Bytes()); n > 0 {
+			resp.TokenIDs = make([]uint32, 0, n)
+		}
+	}
+	return json.Unmarshal(buf.Bytes(), out)
+}
+
+var tokenIDsKey = []byte(`"token_ids":[`)
+
+// tokenIDsLen counts the elements of the first token_ids array in a compact JSON body.
+func tokenIDsLen(body []byte) int {
+	start := bytes.Index(body, tokenIDsKey)
+	if start < 0 {
+		return 0
+	}
+	ids := body[start+len(tokenIDsKey):]
+	end := bytes.IndexByte(ids, ']')
+	if end <= 0 {
+		return 0
+	}
+	return bytes.Count(ids[:end], []byte{','}) + 1
 }
 
 // isRetryableRenderStatus reports whether a different endpoint may succeed.

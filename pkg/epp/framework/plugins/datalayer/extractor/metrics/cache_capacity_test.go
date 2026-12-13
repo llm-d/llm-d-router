@@ -285,6 +285,10 @@ func TestMappingCacheTotalTokensLabelRequiresSpec(t *testing.T) {
 //     --hicache-ratio 2 --max-total-tokens 200000.
 //   - sglang-old.prom: SGLang v0.5.9, same flags, which predates the host
 //     capacity gauge.
+//   - sglang-priority.prom: SGLang v0.5.23 with --enable-priority-scheduling
+//     --default-priority-value 0 --max-running-requests 4, 12 requests in
+//     flight at priorities 0 and 10.
+//   - sglang-nopriority.prom: same without priority scheduling.
 //   - trtllm-legacy.prom: trtllm-serve v1.3.0rc23, default KV cache manager,
 //     kv_cache_config.host_cache_size 4GiB.
 //   - trtllm-nohost.prom: same without host_cache_size.
@@ -345,6 +349,20 @@ func TestSGLangFixtures(t *testing.T) {
 				assert.Equal(t, 200000, m.CacheNumBlocks, "CacheNumBlocks")
 				assert.Equal(t, 1, m.CacheBlockSize, "CacheBlockSize")
 			}
+		})
+	}
+}
+
+// TestSGLangPriorityFixtures checks that the built-in SGLang config reads the
+// queue and running totals once whether or not SGLang runs with priority
+// scheduling, which adds one series per priority next to the priority=""
+// total. Both fixtures have 8 waiting and 4 running requests.
+func TestSGLangPriorityFixtures(t *testing.T) {
+	for _, fixture := range []string{"sglang-priority.prom", "sglang-nopriority.prom"} {
+		t.Run(fixture, func(t *testing.T) {
+			m := extractFixture(t, "sglang", fixture)
+			assert.Equal(t, 8, m.WaitingQueueSize, "WaitingQueueSize")
+			assert.Equal(t, 4, m.RunningRequestsSize, "RunningRequestsSize")
 		})
 	}
 }

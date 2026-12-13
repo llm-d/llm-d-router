@@ -20,6 +20,9 @@ LRU tracking is specific to cold requests only — a pod is added to the LRU whe
 **Configuration Example:**
 ```yaml
 plugins:
+  - type: token-producer
+    parameters:
+      modelName: model-name
   - type: precise-prefix-cache-producer
 
   - type: prefix-cache-scorer

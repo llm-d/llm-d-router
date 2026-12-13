@@ -70,8 +70,10 @@ func TestGenerateRoundTripFrame(t *testing.T) {
 		},
 		Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 64},
 		Kv: &vllmpb.KVCacheParameters{
-			CacheSalt:        "salt-1",
-			KvTransferParams: kvParams,
+			CacheSalt: "salt-1",
+			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{
+				KvTransferParams: kvParams,
+			},
 		},
 		Priority: 3,
 		LoraName: "adapter-a",

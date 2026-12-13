@@ -24,6 +24,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
 
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
@@ -33,21 +34,31 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
+// fastDeploymentOverrides bounds pod shutdown and probe intervals on
+// Deployments created by this suite without editing shared dev manifests.
+func fastDeploymentOverrides() testutils.DeploymentOverrides {
+	return testutils.DeploymentOverrides{
+		TerminationGracePeriodSeconds: ptr.To(int64(1)),
+		ProbePeriodSeconds:            1,
+	}
+}
+
 // standaloneConfig passes the suite's per-process settings to the standalone
 // router helpers.
 func standaloneConfig() standalone.Config {
 	return standalone.Config{
-		TestConfig:      testConfig,
-		Namespace:       getNamespace(),
-		EPPImage:        eppImage,
-		HTTPPort:        getPort(),
-		MetricsPort:     getMetricsPort(),
-		HTTPNodePort:    getNodePort(),
-		MetricsNodePort: getMetricsNodePort(),
-		K8sContext:      k8sContext,
-		PodSelector:     podSelector,
-		ReleaseName:     poolName,
-		KeepOnFailure:   keepClusterOnFailure,
+		TestConfig:          testConfig,
+		Namespace:           getNamespace(),
+		EPPImage:            eppImage,
+		HTTPPort:            getPort(),
+		MetricsPort:         getMetricsPort(),
+		HTTPNodePort:        getNodePort(),
+		MetricsNodePort:     getMetricsNodePort(),
+		K8sContext:          k8sContext,
+		PodSelector:         podSelector,
+		ReleaseName:         poolName,
+		KeepOnFailure:       keepClusterOnFailure,
+		DeploymentOverrides: fastDeploymentOverrides(),
 	}
 }
 
@@ -83,10 +94,13 @@ func createModelServersFromKustomize(kustomizeDir string, extra map[string]strin
 	manifests = manifest.RemoveEmptyArgs(manifests)
 	objects, err := manifest.DecodeCaseObjects([]byte(strings.Join(manifests, "\n---\n")), nsName)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	overrides := fastDeploymentOverrides()
 	for _, obj := range objects {
 		for _, edit := range edits {
 			edit(obj)
 		}
+		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
+			"applying deployment overrides to %s/%s", obj.GetKind(), obj.GetName())
 	}
 	resources := &lifecycle.CaseResources{Client: testConfig.K8sClient}
 	lifecycle.DeferCaseCleanup(testConfig, keepClusterOnFailure, resources, nsName, nil)
@@ -214,7 +228,13 @@ func createRender(nsName string) []string {
 			"${VLLM_RENDER_IMAGE}": vllmRenderImage,
 			"${VLLM_RENDER_PORT}":  vllmRenderPort,
 		})
-	objects := testutils.CreateObjsFromYaml(testConfig, renderYamls, nsName)
+	objs := testutils.CreateUnstructuredObjs(testConfig, renderYamls)
+	overrides := fastDeploymentOverrides()
+	for _, obj := range objs {
+		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
+			"applying deployment overrides to %s/%s", obj.GetKind(), obj.GetName())
+	}
+	objects := testutils.CreateAndVerifyObjs(testConfig, objs, nsName)
 	k8s.PodsInDeploymentsReady(testConfig, nsName, objects)
 	return objects
 }

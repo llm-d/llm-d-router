@@ -130,6 +130,13 @@ func TestValidate_GatingDisabledSkipsSubValidation(t *testing.T) {
 	}
 }
 
+func TestValidate_GatingDisabledWithoutScope(t *testing.T) {
+	cfg := Config{RevisionGating: &RevisionGating{Mode: GatingModeDisabled}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("gating.mode=disabled should validate without scope.labelSelector: %v", err)
+	}
+}
+
 func TestGating_Active(t *testing.T) {
 	if (*RevisionGating)(nil).Active() {
 		t.Errorf("nil should not be active")

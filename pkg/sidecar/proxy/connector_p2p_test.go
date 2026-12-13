@@ -517,14 +517,22 @@ var _ = Describe("P2P Connector cached token usage", func() {
 		return string(b), resp.Header
 	}
 
-	cachedTokens := func(body string) any {
+	// usageDetail reads the field a chat completion response's
+	// prompt_tokens_details carries.
+	usageDetail := func(body string, field string) any {
 		var response map[string]any
 		Expect(json.Unmarshal([]byte(body), &response)).To(Succeed())
 		usage, ok := response["usage"].(map[string]any)
 		Expect(ok).To(BeTrue(), body)
 		details, ok := usage["prompt_tokens_details"].(map[string]any)
 		Expect(ok).To(BeTrue(), body)
-		return details["cached_tokens"]
+		return details[field]
+	}
+	cachedTokens := func(body string) any {
+		return usageDetail(body, "cached_tokens")
+	}
+	createdCacheTokens := func(body string) any {
+		return usageDetail(body, "created_cache_tokens")
 	}
 
 	It("reports the prefill cached tokens in a JSON decode response", func() {
@@ -534,6 +542,26 @@ var _ = Describe("P2P Connector cached token usage", func() {
 		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
 
 		Expect(cachedTokens(body)).To(BeNumerically("==", 7))
+	})
+
+	It("reports the prefill created cache tokens in a JSON decode response", func() {
+		testInfo.prefillHandler.RawResponse = `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponse = decodeUsage49
+
+		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
+
+		Expect(createdCacheTokens(body)).To(BeNumerically("==", 4608))
+	})
+
+	It("keeps the decode created cache tokens when the prefill usage reports no count", func() {
+		// The prefill usage carries hits only: the write count was never
+		// measured, so the decoder's own count is the only one there is.
+		testInfo.prefillHandler.RawResponse = prefillUsage7
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49,"created_cache_tokens":1920}}}`
+
+		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
+
+		Expect(createdCacheTokens(body)).To(BeNumerically("==", 1920))
 	})
 
 	It("reports the prefill cached tokens in a streamed decode response", func() {

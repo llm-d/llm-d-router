@@ -18,6 +18,7 @@ package preciseprefixcache
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -58,34 +59,63 @@ type mmPromptContent struct {
 // KV-block keys, folding CacheSalt into each prompt's first block. The second
 // return value holds one MM content value per returned prompt (nil for
 // text-only prompts), aligned positionally with the keys.
+//
+// The third return value holds, per returned prompt, how many leading keys an
+// engine can serve from cache. vLLM caps a prefix hit at prompt_len - 1 tokens
+// because it must compute the last prompt token's logits, so a prompt that ends
+// on a block boundary never gets its last block from cache; SGLang caps at
+// prompt_len - 1 raw tokens before taking the bigram view (see
+// servableBlockKeys).
 func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 	request *scheduling.InferenceRequest, format kvblock.CacheFormat,
-) ([][]kvblock.BlockHash, []*mmPromptContent, error) {
+) ([][]kvblock.BlockHash, []*mmPromptContent, []int, error) {
 	if request == nil || request.Body == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	tp := request.Body.TokenizedRequest
 	if tp == nil || len(tp.Prompts) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	result := make([][]kvblock.BlockHash, 0, len(tp.Prompts))
 	mmContent := make([]*mmPromptContent, 0, len(tp.Prompts))
+	servable := make([]int, 0, len(tp.Prompts))
 	for _, p := range tp.Prompts {
 		if len(p.TokenIDs) == 0 {
 			continue
 		}
 		keys, mm, err := computeBlockKeysForTokens(ctx, idx, p.TokenIDs, p.MultiModalFeatures, tp.CacheSalt, request.TargetModel, format)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if len(keys) == 0 {
 			continue
 		}
 		result = append(result, keys)
 		mmContent = append(mmContent, mm)
+		servable = append(servable, servableBlockKeys(len(keys), len(p.TokenIDs), format))
 	}
-	return result, mmContent, nil
+	return result, mmContent, servable, nil
+}
+
+// servableBlockKeys returns how many of a prompt's numKeys leading block keys
+// an engine can serve from cache. Both engines cap a prefix hit one token short
+// of the prompt, so the last prompt token is always recomputed. For plain keys
+// that drops the last block only when the prompt is exactly numKeys whole
+// blocks. For bigram keys (SGLang with EAGLE) the cap applies to raw tokens
+// before the bigram view, so the match covers numTokens-2 bigram positions and
+// the last key goes whenever numTokens-1 is a whole number of blocks.
+func servableBlockKeys(numKeys, numTokens int, format kvblock.CacheFormat) int {
+	if format.BlockSize <= 0 || numKeys == 0 {
+		return numKeys
+	}
+	if format.Bigram {
+		return min(numKeys, max(0, numTokens-2)/format.BlockSize)
+	}
+	if numTokens == numKeys*format.BlockSize {
+		return numKeys - 1
+	}
+	return numKeys
 }
 
 func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
@@ -105,10 +135,62 @@ func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
 		if blockIndices := multimodalBlockIndices(mmFeatures, blockSizeTokens, len(tokens)); len(blockIndices) > 0 {
 			mm = &mmPromptContent{blockIndices: blockIndices, features: mmFeatures}
 		}
+		if format.MaskMMTokens {
+			tokens = maskLabeledMMTokens(tokens, mmFeatures)
+		}
 	}
 	extraFeatures = setCacheSalt(extraFeatures, cacheSalt, cachedPositions/blockSizeTokens)
 	keys, err := idx.ComputeBlockKeysForFormat(ctx, tokens, model, extraFeatures, format)
 	return keys, mm, err
+}
+
+// hasLabeledMMFeatures reports whether any prompt in request carries a labeled
+// multimodal span that MaskMMTokens could rewrite. When false, masked and
+// unmasked formats hash identically and can share one group.
+func hasLabeledMMFeatures(request *scheduling.InferenceRequest) bool {
+	if request == nil || request.Body == nil || request.Body.TokenizedRequest == nil {
+		return false
+	}
+	for _, p := range request.Body.TokenizedRequest.Prompts {
+		for _, f := range p.MultiModalFeatures {
+			if f.Hash != "" && f.Length > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maskLabeledMMTokens replaces token positions inside labeled multimodal spans
+// with kvblock.CanonicalMMToken on a cloned slice, leaving the caller's tokens
+// unchanged. Engines that emit content-derived pad sentinels in KV events match
+// through this canonical value without affecting engines that emit raw
+// placeholder token IDs.
+func maskLabeledMMTokens(tokens []uint32, mmFeatures []fwkrequest.MultiModalFeature) []uint32 {
+	var masked []uint32
+	for _, f := range mmFeatures {
+		if f.Hash == "" || f.Length <= 0 || f.Offset >= len(tokens) {
+			continue
+		}
+		start := max(f.Offset, 0)
+		end := len(tokens)
+		if f.Offset <= len(tokens)-f.Length {
+			end = f.Offset + f.Length
+		}
+		if start >= end {
+			continue
+		}
+		if masked == nil {
+			masked = slices.Clone(tokens)
+		}
+		for i := start; i < end; i++ {
+			masked[i] = kvblock.CanonicalMMToken
+		}
+	}
+	if masked != nil {
+		return masked
+	}
+	return tokens
 }
 
 // countMMMatchedBlocks counts entries in (sorted) mmBlockIndices that are

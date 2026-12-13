@@ -115,6 +115,12 @@ func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) 
 	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
 		return nil, fmt.Errorf("kv-events-source socketPort must be positive, got %d", cfg.PodDiscoveryConfig.SocketPort)
 	}
+	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
+	if port := cfg.PodDiscoveryConfig.ReplaySocketPort; port > 0 {
+		log.FromContext(ctx).Info("podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
+			"without snapshotSocketPort a sequence gap or engine restart is not recovered and the pod is indexed from live events only",
+			"replaySocketPort", port)
+	}
 	selector, err := labels.Parse(cfg.PodDiscoveryConfig.PodLabelSelector)
 	if err != nil {
 		return nil, fmt.Errorf("parse pod label selector: %w", err)
@@ -222,19 +228,39 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
-	cfg := s.config.PodDiscoveryConfig
-	socket := func(port int) string {
-		return "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(port+meta.GetRankIndex()))
+	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
+	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
+		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// PodIdentifier returns the per-endpoint KV-block index key for pod-discovery
+// subscriptions. Each engine publishes KV events on its own socket; when a pod
+// serves several ranks behind one port, the rank suffix keeps each rank's
+// blocks distinct in the index.
+func PodIdentifier(meta *fwkdl.EndpointMetadata) string {
+	if meta.RankByHeader {
+		return meta.Address + ":" + meta.Port + "/rank-" + strconv.Itoa(meta.RankIndex)
 	}
-	replay, snapshot := "", ""
-	if port := cfg.EffectiveReplayPort(); port > 0 {
-		replay = socket(port)
+	return meta.Address + ":" + meta.Port
+}
+
+// SubscriberEndpoints returns the endpoint's KV-events and snapshot socket
+// addresses; an empty snapshot address disables snapshot recovery. An
+// endpoint with ZMQPort gets no snapshot address: that port follows the
+// configured port plus rank offset and can belong to another engine on the
+// same address.
+func SubscriberEndpoints(meta *fwkdl.EndpointMetadata, cfg *events.PodDiscoveryConfig) (zmqEndpoint, snapshotEndpoint string) {
+	if meta.ZMQPort > 0 {
+		return "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(meta.ZMQPort)), ""
 	}
-	if cfg.SnapshotSocketPort > 0 {
-		snapshot = socket(cfg.SnapshotSocketPort)
+	// vLLM offsets each engine's publisher ports by its data-parallel rank,
+	// which RankIndex holds (global when a data-parallel group spans pods).
+	offset := meta.GetRankIndex()
+	zmqEndpoint = "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(cfg.SocketPort+offset))
+	if snapshotPort := cfg.SnapshotSocketPort; snapshotPort > 0 {
+		snapshotEndpoint = "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(snapshotPort+offset))
 	}
-	return s.subscribers.EnsureSubscriber(s.ctx, key, fmt.Sprintf("%s:%s", meta.Address, meta.Port),
-		socket(cfg.SocketPort), replay, snapshot, s.config.TopicFilter, true)
+	return zmqEndpoint, snapshotEndpoint
 }
 
 // ProcessEvents delivers a batch to every consumer. A resync batch reaches
@@ -268,26 +294,16 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 
 // Reset resets every consumer of the endpoint. A resync reset resets the
 // consumers that requested the resync and starts delivering the rebuild to
-// them. An aborted resync resets the consumers that hold its partial rebuild
-// and returns them to pending.
+// them.
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var targets map[int]bool
 	if source.Resync {
 		state := s.resyncState(source.Endpoint, true)
-		if source.ResyncAborted {
-			targets, state.active = state.active, map[int]bool{}
-		} else {
-			targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
-		}
+		targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
 		for i := range targets {
-			if source.ResyncAborted {
-				state.pending[i] = true
-				delete(state.skipThrough, i)
-			} else {
-				state.skipThrough[i] = source.Sequence
-			}
+			state.skipThrough[i] = source.Sequence
 		}
 	} else {
 		s.resyncMu.Lock()

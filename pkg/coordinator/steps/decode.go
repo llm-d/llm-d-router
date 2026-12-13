@@ -55,7 +55,7 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 	if gwClient == nil {
 		return nil, errors.New("decode: gateway client is required")
 	}
-	if err := rejectUseOpenAIFormatOverride(DecodeStepName, params); err != nil {
+	if err := rejectWorkerFormatOverride(DecodeStepName, params); err != nil {
 		return nil, err
 	}
 	if err := rejectForceStreamParams(DecodeStepName, params); err != nil {
@@ -136,6 +136,9 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 					}
 					// The prefill cache-hit count describes the handoff just dropped.
 					reqCtx.PrefillCachedTokens = nil
+					// The prefill cache-write count describes it too: decode
+					// recomputes the prompt and writes the cache itself.
+					reqCtx.PrefillCreatedCacheTokens = nil
 				}
 			}
 			forceStreamResult = result

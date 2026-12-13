@@ -65,12 +65,9 @@ func (f *HeaderBasedTestingFilter) WithName(name string) *HeaderBasedTestingFilt
 	return f
 }
 
-// Filter selects the endpoints that the "test-epp-endpoint-selection" header
-// names. An "IP" entry selects every endpoint at that IP, and an "IP:port"
-// entry every endpoint at that IP and port, which includes every
-// data-parallel rank served behind the port. Endpoints come back in the
-// header's order, those of one entry in candidate order, and an endpoint that
-// several entries select is returned once.
+// Filter selects endpoints whose IP or IP:port matches any value in the
+// "test-epp-endpoint-selection" header. Values may be "IP" or "IP:port".
+// If a port is provided, only an exact IP:port match is accepted.
 func (f *HeaderBasedTestingFilter) Filter(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	hv, ok := request.Headers[test.HeaderTestEppEndPointSelectionKey]
 	if !ok || strings.TrimSpace(hv) == "" {
@@ -79,11 +76,12 @@ func (f *HeaderBasedTestingFilter) Filter(_ context.Context, request *fwksched.I
 
 	normalizeIP := func(s string) string { return strings.Trim(s, "[]") }
 
-	// Index the candidates by ip and by ip:port (the latter only when the
-	// endpoint has a port). Several endpoints can share either key.
-	byIP := make(map[string][]int, len(endpoints))
-	byHostPort := make(map[string][]int, len(endpoints))
-	for i, e := range endpoints {
+	// Build lookup maps:
+	//   ip -> endpoints on that IP, in input order
+	//   ip:port -> endpoints on that ip:port, in input order (only when endpoint GetPort() is non-empty)
+	ipToEndpoints := make(map[string][]fwksched.Endpoint, len(endpoints))
+	hpToEndpoints := make(map[string][]fwksched.Endpoint, len(endpoints))
+	for _, e := range endpoints {
 		if e == nil || e.GetMetadata() == nil {
 			continue
 		}
@@ -91,35 +89,44 @@ func (f *HeaderBasedTestingFilter) Filter(_ context.Context, request *fwksched.I
 		if ip == "" {
 			continue
 		}
-		byIP[ip] = append(byIP[ip], i)
+		ipToEndpoints[ip] = append(ipToEndpoints[ip], e)
 		if port := strings.TrimSpace(e.GetMetadata().GetPort()); port != "" {
-			byHostPort[ip+":"+port] = append(byHostPort[ip+":"+port], i)
+			hpToEndpoints[ip+":"+port] = append(hpToEndpoints[ip+":"+port], e)
 		}
 	}
 
-	filteredEndpoints := []fwksched.Endpoint{}
-	selected := make([]bool, len(endpoints)) // de-dupe by endpoint
-	for _, raw := range strings.Split(hv, ",") {
+	headerVals := strings.Split(hv, ",")
+	filteredEndpoints := make([]fwksched.Endpoint, 0, len(headerVals))
+	seen := make(map[fwksched.Endpoint]struct{}, len(headerVals))
+
+	for _, raw := range headerVals {
 		item := strings.TrimSpace(raw)
 		if item == "" {
 			continue
 		}
 
-		host, port := item, ""
+		host := item
+		port := ""
 		if h, pt, err := net.SplitHostPort(item); err == nil {
 			host, port = h, pt
+		} else {
+			host = normalizeIP(host) // bare IP, possibly bracketed IPv6
 		}
-		host = normalizeIP(host) // bare IP, possibly bracketed IPv6
+		host = normalizeIP(host)
 
-		matches := byIP[host]
+		var matched []fwksched.Endpoint
 		if port != "" {
 			// Require an exact ip:port match
-			matches = byHostPort[host+":"+port]
+			matched = hpToEndpoints[host+":"+port]
+		} else {
+			// IP-only selection
+			matched = ipToEndpoints[host]
 		}
-		for _, i := range matches {
-			if !selected[i] {
-				selected[i] = true
-				filteredEndpoints = append(filteredEndpoints, endpoints[i])
+
+		for _, endpoint := range matched {
+			if _, dup := seen[endpoint]; !dup {
+				seen[endpoint] = struct{}{}
+				filteredEndpoints = append(filteredEndpoints, endpoint)
 			}
 		}
 	}

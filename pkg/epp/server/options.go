@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -44,9 +45,12 @@ import (
 )
 
 const (
-	DefaultGrpcPort      = 9002
-	DefaultPoolNamespace = "default"        // default when pool namespace is empty (CLI flag default is empty)
-	DefaultDrainTimeout  = 30 * time.Second // graceful shutdown drain window
+	DefaultGrpcPort               = 9002
+	DefaultMaxRequestBodySize     = 32 << 20         // 32 MiB per-request body cap
+	defaultRequestBodyMemoryLimit = 256 << 20        // 256 MiB fallback when GOMEMLIMIT is unset
+	DefaultRequestBodyTimeout     = 60 * time.Second // total time allowed to receive a request body
+	DefaultPoolNamespace          = "default"        // default when pool namespace is empty (CLI flag default is empty)
+	DefaultDrainTimeout           = 30 * time.Second // graceful shutdown drain window
 	// Leader election timings; these are the controller-runtime defaults.
 	DefaultLeaseDuration      = 15 * time.Second
 	DefaultRenewDeadline      = 10 * time.Second
@@ -75,19 +79,22 @@ type Options struct {
 	//
 	// ext_proc configuration.
 	//
-	GRPCPort              uint16        // gRPC port used for communicating with Envoy proxy.
-	EnableLeaderElection  bool          // Enables leader election for high availability
-	LeaseName             string        // Leader election Lease name; empty derives epp-<pool-namespace>-<pool-name>.llm-d.ai.
-	LeaseDuration         time.Duration // How long a standby waits after the last renewal before it takes the lease.
-	RenewDeadline         time.Duration // How long the leader retries a failed renewal before it gives up leadership.
-	RetryPeriod           time.Duration // Wait between attempts to acquire or renew the lease.
-	DrainTimeout          time.Duration // Graceful shutdown drain window; ext_proc keeps serving this long after SIGTERM.
-	GRPCMaxRecvMsgSize    int           // Maximum size of a gRPC message to receive (parsed bytes).
-	GRPCMaxSendMsgSize    int           // Maximum size of a gRPC message to send (parsed bytes).
-	GRPCMaxRecvMsgSizeStr string        // Raw string value from CLI flag for receive limit.
-	GRPCMaxSendMsgSizeStr string        // Raw string value from CLI flag for send limit.
-	MaxRequestBodySize    int           // Maximum request body size in bytes; 0 means unlimited.
-	MaxRequestBodySizeStr string        // Raw string value from CLI flag for the request body limit.
+	GRPCPort                  uint16        // gRPC port used for communicating with Envoy proxy.
+	EnableLeaderElection      bool          // Enables leader election for high availability
+	LeaseName                 string        // Leader election Lease name; empty derives epp-<pool-namespace>-<pool-name>.llm-d.ai.
+	LeaseDuration             time.Duration // How long a standby waits after the last renewal before it takes the lease.
+	RenewDeadline             time.Duration // How long the leader retries a failed renewal before it gives up leadership.
+	RetryPeriod               time.Duration // Wait between attempts to acquire or renew the lease.
+	DrainTimeout              time.Duration // Graceful shutdown drain window; ext_proc keeps serving this long after SIGTERM.
+	GRPCMaxRecvMsgSize        int           // Maximum size of a gRPC message to receive (parsed bytes).
+	GRPCMaxSendMsgSize        int           // Maximum size of a gRPC message to send (parsed bytes).
+	GRPCMaxRecvMsgSizeStr     string        // Raw string value from CLI flag for receive limit.
+	GRPCMaxSendMsgSizeStr     string        // Raw string value from CLI flag for send limit.
+	MaxRequestBodySize        int           // Maximum request body size in bytes; 0 means unlimited.
+	MaxRequestBodySizeStr     string        // Raw string value from CLI flag for the request body limit.
+	RequestBodyMemoryLimit    int64         // Shared EPP buffered request-body byte limit.
+	RequestBodyMemoryLimitStr string        // Raw string value from CLI flag for the shared body budget.
+	RequestBodyTimeout        time.Duration // Total time allowed to receive the request body; 0 disables it.
 	//
 	// InferencePool.
 	//
@@ -99,6 +106,7 @@ type Options struct {
 	//
 	EndpointSelector            labels.Selector // Parsed selector to filter model server pods on. Set via --endpoint-selector flag and parsed in Complete().
 	EndpointTargetPorts         []int           // Target ports of model server pods.
+	DataParallelStartRankLabel  string          // Pod label holding the pod's index in a data-parallel group that spans pods.
 	DisableEndpointSubsetFilter bool            // Disables respecting destination endpoint subset metadata in EPP.
 	EmitEndpointScores          bool            // Enables emitting per-endpoint scheduler scores in the request-path dynamic metadata.
 	//
@@ -121,11 +129,13 @@ type Options struct {
 	//
 	logging.LoggingOptions              // Logging configuration.
 	Tracing                    bool     // Enables emitting traces.
+	TraceBaggageKeys           []string // W3C Baggage keys recorded as attributes on the request span.
 	EnableToolCallingTelemetry bool     // Enables tool-calling request and response telemetry.
 	HealthChecking             bool     // Enables health checking.
 	MetricsPort                uint16   // The metrics port exposed by EPP.
 	GRPCHealthPort             uint16   // The port used for gRPC liveness and readiness probes.
 	EnablePprof                bool     // Enables pprof handlers.
+	EnableEndpointsAPI         bool     // Serves the read-only endpoints API on the metrics server.
 	CertPath                   string   // The path to the certificate for secure serving.
 	EnableCertReload           bool     // Enables certificate reloading of the certificates specified in --cert-path.
 	SecureServing              bool     // Enables secure serving.
@@ -141,29 +151,57 @@ type Options struct {
 	// clientCAs is the CA pool parsed from ClientCAFile.
 	clientCAs *x509.CertPool
 	// FairnessIDMetricLabelLimit caps the number of distinct fairness_id label values recorded on metrics; values
-	// beyond the cap collapse to a single overflow series, and 0 collapses all of them. default-flow does not count
-	// against the cap. Bounds metric cardinality in deployments with many distinct fairness IDs.
+	// beyond the cap collapse to a single overflow series, and 0 collapses all of them. default-flow and
+	// operator-configured fairness IDs do not count against the cap. Bounds metric cardinality in deployments with
+	// many distinct fairness IDs.
 	FairnessIDMetricLabelLimit int
 	//
 	// Configuration.
 	//
-	ConfigFile     string   // The path to the configuration file.
-	ConfigText     string   // The configuration specified as text, in lieu of a file.
-	ObjectivesFile string   // Objectives (name, priority) loaded in file-discovery mode.
-	FeatureGates   []string // Feature gates applied on top of the configuration's featureGates.
+	ConfigFile      string   // The path to the configuration file.
+	ConfigText      string   // The configuration specified as text, in lieu of a file.
+	WatchConfigFile bool     // Watches ConfigFile and reloads supported changes.
+	ObjectivesFile  string   // Objectives (name, priority) loaded in file-discovery mode.
+	FeatureGates    []string // Feature gates applied on top of the configuration's featureGates.
 
 	AllowExperimentalPlugins bool // Allows loading of experimental Alpha plugins.
 	ValidateConfig           bool // Validates the configuration and exits without starting the EPP.
 
 	// internal
-	fs                  *pflag.FlagSet // FlagSet used in AddFlags() and consulted in Validate()
-	endpointSelectorStr string         // Raw string from --endpoint-selector flag, parsed to EndpointSelector in Complete()
+	fs                        *pflag.FlagSet // FlagSet used in AddFlags() and consulted in Validate()
+	endpointSelectorStr       string         // Raw string from --endpoint-selector flag, parsed to EndpointSelector in Complete()
+	defaultMaxRequestBodySize int            // Default MaxRequestBodySize chosen by NewOptions() so Complete() can adjust it when only request-body-memory-limit changes.
+}
+
+func defaultRequestBodyMemoryLimitBytes() int64 {
+	if limit := debug.SetMemoryLimit(-1); limit > 0 && limit < math.MaxInt64 {
+		if derived := limit / 16; derived > 0 {
+			return derived
+		}
+		return 1
+	}
+	return defaultRequestBodyMemoryLimit
+}
+
+func defaultMaxRequestBodySizeForLimit(bodyLimit int64) int {
+	if bodyLimit > 0 {
+		if half := max(bodyLimit/2, 1); half < int64(DefaultMaxRequestBodySize) {
+			return int(half)
+		}
+	}
+	return DefaultMaxRequestBodySize
 }
 
 // NewOptions returns a new Options struct initialized with the default values.
 func NewOptions() *Options {
+	bodyLimit := defaultRequestBodyMemoryLimitBytes()
+	maxBody := defaultMaxRequestBodySizeForLimit(bodyLimit)
 	return &Options{ // "zero" values are no explicitly set
 		GRPCPort:                         DefaultGrpcPort,
+		MaxRequestBodySize:               maxBody,
+		defaultMaxRequestBodySize:        maxBody,
+		RequestBodyMemoryLimit:           bodyLimit,
+		RequestBodyTimeout:               DefaultRequestBodyTimeout,
 		DrainTimeout:                     DefaultDrainTimeout,
 		LeaseDuration:                    DefaultLeaseDuration,
 		RenewDeadline:                    DefaultRenewDeadline,
@@ -218,8 +256,14 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.GRPCMaxRecvMsgSizeStr, "grpc-max-recv-msg-size", opts.GRPCMaxRecvMsgSizeStr, "Maximum size of a gRPC message to receive (e.g., 10MiB, 25MB).")
 	fs.StringVar(&opts.GRPCMaxSendMsgSizeStr, "grpc-max-send-msg-size", opts.GRPCMaxSendMsgSizeStr, "Maximum size of a gRPC message to send (e.g., 10MiB, 25MB).")
 	fs.StringVar(&opts.MaxRequestBodySizeStr, "max-request-body-size", opts.MaxRequestBodySizeStr,
-		"Maximum size of a request body (e.g., 64MiB, 100MB). A larger body is rejected with 413 as soon as the "+
-			"buffered chunks exceed it. Empty or 0 means unlimited.")
+		"Maximum size of a single request body (e.g., 32MiB, 100MB). Default: 32MiB (or half of request-body-memory-limit if smaller). "+
+			"A larger body is rejected with 413. Set to 0 to disable the per-request cap.")
+	fs.StringVar(&opts.RequestBodyMemoryLimitStr, "request-body-memory-limit", opts.RequestBodyMemoryLimitStr,
+		"Maximum total buffered request body bytes held across concurrent streams. "+
+			"Default: one sixteenth of GOMEMLIMIT, or 256MiB when GOMEMLIMIT is unset.")
+	fs.DurationVar(&opts.RequestBodyTimeout, "request-body-timeout", opts.RequestBodyTimeout,
+		"Reject a request with 408 when the full request body does not arrive within this duration, releasing buffered bytes. "+
+			"Time after the body completes (queueing, scheduling, response) is not bounded. 0 disables the timeout.")
 	fs.StringVar(&opts.PoolGroup, "pool-group", opts.PoolGroup,
 		"Kubernetes resource group of the InferencePool this Endpoint Picker is associated with. "+
 			"Only `inference.networking.k8s.io` is currently supported.")
@@ -232,8 +276,16 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"set-based (e.g., 'env in (prod,staging),tier!=frontend'), and existence (e.g., 'key,!deprecated').")
 	fs.IntSliceVar(&opts.EndpointTargetPorts, "endpoint-target-ports", opts.EndpointTargetPorts, "Target ports of model server pods. "+
 		"Format: a comma-separated list of numbers without whitespace (e.g., '3000,3001,3002').")
+	fs.StringVar(&opts.DataParallelStartRankLabel, "data-parallel-start-rank-label", opts.DataParallelStartRankLabel,
+		"Pod label holding the pod's index in a data-parallel group that spans pods, such as "+
+			"leaderworkerset.sigs.k8s.io/worker-index. Pod k then serves global ranks k*N to k*N+N-1, where N is "+
+			"the pod's rank count, and requests and metrics use the global rank. A pod with more than one rank "+
+			"and no valid label gets no endpoints. vLLM's Python API server reads x-data-parallel-rank as a "+
+			"pod-local index under hybrid or external load balancing, so this label requires the vLLM Rust frontend.")
 	fs.BoolVar(&opts.DisableEndpointSubsetFilter, "disable-endpoint-subset-filter", opts.DisableEndpointSubsetFilter,
 		"Disables respecting the destination endpoint subset metadata for dispatching requests in EPP.")
+	_ = fs.MarkDeprecated("disable-endpoint-subset-filter",
+		"endpoint subsetting is deprecated and will be removed; the flag will be removed with it")
 	fs.BoolVar(&opts.EmitEndpointScores, "emit-endpoint-scores", opts.EmitEndpointScores,
 		"Enables emitting the scheduler's per-endpoint scores in the request-path dynamic metadata under the "+
 			"'x-gateway-destination-endpoint-scores' key of the 'envoy.lb' namespace.")
@@ -264,6 +316,9 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	opts.LoggingOptions.AddFlags(fs) // Add logging flags.
 
 	fs.BoolVar(&opts.Tracing, "tracing", opts.Tracing, "Enables emitting traces.")
+	fs.StringSliceVar(&opts.TraceBaggageKeys, "trace-baggage-keys", opts.TraceBaggageKeys,
+		"Comma-separated W3C Baggage keys to record as attributes on the request span, each named after its key. "+
+			"Baggage is set by the client, so list only keys that are safe to export. Empty records none.")
 	fs.BoolVar(&opts.EnableToolCallingTelemetry, "enable-tool-calling-telemetry", opts.EnableToolCallingTelemetry, "Enable tool-calling request and response telemetry.")
 	fs.BoolVar(&opts.HealthChecking, "health-checking", opts.HealthChecking, "Enables health checking.")
 	fs.Uint16Var(&opts.MetricsPort, "metrics-port", opts.MetricsPort, "The metrics port exposed by EPP.")
@@ -271,6 +326,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"The port used for gRPC liveness and readiness probes.")
 	fs.BoolVar(&opts.EnablePprof, "enable-pprof", opts.EnablePprof,
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
+	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
+		"Serves a read-only list of the pool's endpoints and their labels at "+EndpointsAPIPath+" on the metrics server. Defaults to false.")
 	fs.StringVar(&opts.CertPath, "cert-path", opts.CertPath,
 		"Directory with tls.crt and tls.key for secure serving. Empty generates a self-signed certificate, which is only suitable for testing.")
 	fs.BoolVar(&opts.EnableCertReload, "enable-cert-reload", opts.EnableCertReload,
@@ -279,7 +336,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Enables ext_proc gRPC stream metrics (in-flight gauge, hold-duration histogram, completions counter by code).")
 	fs.IntVar(&opts.FairnessIDMetricLabelLimit, "fairness-id-metric-label-limit", opts.FairnessIDMetricLabelLimit,
 		"Caps the number of distinct fairness_id label values recorded on metrics; values beyond the cap collapse to a "+
-			"single overflow series, and 0 collapses all of them. default-flow does not count against the cap. "+
+			"single overflow series, and 0 collapses all of them. default-flow and operator-configured fairness IDs "+
+			"do not count against the cap. "+
 			"Bounds metric cardinality with many distinct fairness IDs.")
 	fs.BoolVar(&opts.SecureServing, "secure-serving", opts.SecureServing, "Serve the listener over TLS.")
 	fs.StringVar(&opts.TLSMinVersion, "tls-min-version", opts.TLSMinVersion,
@@ -298,6 +356,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.ConfigText, "config-text", opts.ConfigText, "The configuration specified as text, in lieu of a file.")
 	fs.StringVar(&opts.ObjectivesFile, "objectives-file", opts.ObjectivesFile,
 		"YAML file of objectives (name, priority) loaded at startup. File-discovery mode only.")
+	fs.BoolVar(&opts.WatchConfigFile, "watch-config-file", opts.WatchConfigFile, "Watches --config-file and reloads supported scheduling profile changes.")
 	fs.StringSliceVar(&opts.FeatureGates, "feature-gates", opts.FeatureGates,
 		"Comma-separated list of feature gates to enable or disable, in kubelet style "+
 			"(e.g., 'flowControl=true'). A bare name enables the gate. Applied after the "+
@@ -372,6 +431,22 @@ func (opts *Options) Complete() error {
 			return fmt.Errorf("max-request-body-size overflows int: %d", val)
 		}
 		opts.MaxRequestBodySize = int(val)
+	}
+
+	if opts.RequestBodyMemoryLimitStr != "" {
+		s := sanitizeSizeString(opts.RequestBodyMemoryLimitStr)
+		q, err := resource.ParseQuantity(s)
+		if err != nil {
+			return fmt.Errorf("invalid request-body-memory-limit: %w", err)
+		}
+		val, ok := q.AsInt64()
+		if !ok || val <= 0 {
+			return errors.New("request-body-memory-limit must be a positive integer number of bytes")
+		}
+		opts.RequestBodyMemoryLimit = val
+	}
+	if opts.MaxRequestBodySizeStr == "" && opts.MaxRequestBodySize == opts.defaultMaxRequestBodySize {
+		opts.MaxRequestBodySize = defaultMaxRequestBodySizeForLimit(opts.RequestBodyMemoryLimit)
 	}
 
 	if opts.MetricsClientCAFile != "" {
@@ -473,6 +548,9 @@ func (opts *Options) Validate() error {
 	if opts.ConfigText != "" && opts.ConfigFile != "" {
 		return fmt.Errorf("both the %q and %q flags cannot be set at the same time", "config-file", "config-text")
 	}
+	if opts.WatchConfigFile && opts.ConfigFile == "" {
+		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
+	}
 
 	if opts.MetricsClientCAFile != "" && opts.MetricsCertDir == "" {
 		return errMetricsClientCARequiresCertDir
@@ -514,6 +592,16 @@ func (opts *Options) Validate() error {
 	}
 	if opts.MaxRequestBodySize < 0 {
 		return fmt.Errorf("max-request-body-size must be non-negative, got %d", opts.MaxRequestBodySize)
+	}
+	if opts.RequestBodyMemoryLimit <= 0 {
+		return errors.New("request-body-memory-limit must be positive")
+	}
+	if opts.MaxRequestBodySize > 0 && int64(opts.MaxRequestBodySize) > opts.RequestBodyMemoryLimit {
+		return fmt.Errorf("max-request-body-size (%d) must not exceed request-body-memory-limit (%d)",
+			opts.MaxRequestBodySize, opts.RequestBodyMemoryLimit)
+	}
+	if opts.RequestBodyTimeout < 0 {
+		return fmt.Errorf("request-body-timeout must be non-negative, got %s", opts.RequestBodyTimeout)
 	}
 	if opts.FairnessIDMetricLabelLimit < 0 {
 		return fmt.Errorf("fairness-id-metric-label-limit must be non-negative, got %d", opts.FairnessIDMetricLabelLimit)

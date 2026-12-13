@@ -44,12 +44,17 @@ var ErrPipelineDone = errors.New("pipeline done")
 // malformed request so the server can answer 400 instead of 502.
 var ErrBadRequest = errors.New("bad request")
 
+// ErrServiceUnavailable marks a step failure as caused by an upstream service
+// that no connection could reach. Steps wrap it together with an UpstreamError
+// naming the step, and the server answers 503 naming that step's service.
+var ErrServiceUnavailable = errors.New("service unavailable")
+
 // UpstreamError carries the HTTP status a step received from an upstream
 // service (render, gateway). The server forwards a 4xx status to the client
 // (the request was the root cause) and treats 5xx as a 502 gateway fault.
-// Body holds the upstream response for programmatic inspection only; it is
-// kept out of Error() (which may be logged) and off the client response, since
-// it can carry prompt or user data.
+// Body holds the upstream response and stays out of Error() (which may be
+// logged), since it can carry prompt or user data. For a 4xx the client gets
+// only the message of a JSON error envelope in Body.
 type UpstreamError struct {
 	Step       string
 	StatusCode int
@@ -65,12 +70,15 @@ func (e *UpstreamError) Error() string {
 
 // UpstreamStreamedError signals that a streaming step (decode,
 // conditional-decode) saw an upstream failure after the response was already
-// committed to the client. The reverse proxy either streamed a 4xx/5xx body
-// from the worker (StatusCode carries that status) or wrote 502 via its
-// ErrorHandler on a transport failure (StatusCode is 0, Cause carries the
-// transport error). Callers must classify this for request_error_total /
-// step_errors_total but must not write another response body: the client is
-// already committed.
+// committed to the client. The reverse proxy did one of the following:
+//   - streamed a 4xx/5xx body from the worker; StatusCode carries that status.
+//   - wrote 502 for an upstream 5xx that had no body; StatusCode carries the
+//     upstream status and Cause is nil.
+//   - wrote 502 on a transport failure; StatusCode is 0 and Cause carries the
+//     transport error.
+//
+// Callers must classify this for request_error_total / step_errors_total but
+// must not write another response body: the client is already committed.
 type UpstreamStreamedError struct {
 	Step       string
 	StatusCode int

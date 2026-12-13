@@ -1530,12 +1530,13 @@ type GenerateResponse struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// JSON key order is FIELD-NUMBER order: text, meta_info, then the
-	// conditionally-present output_ids and index — matching frame_value's
+	// JSON key order is FIELD-NUMBER order: text, meta_info, then output_ids
+	// and the conditionally-present index — matching frame_value's
 	// insertion order byte-for-byte.
 	Text     string            `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
 	MetaInfo *GenerateMetaInfo `protobuf:"bytes,2,opt,name=meta_info,json=metaInfo,proto3" json:"meta_info,omitempty"`
-	// Omitted while empty (a text-only frame).
+	// Set on every frame, as Python's output_ids is: empty when the frame
+	// carries no tokens (a zero-token finish, a text-only delta).
 	OutputIds *TokenIds `protobuf:"bytes,3,opt,name=output_ids,json=outputIds,proto3" json:"output_ids,omitempty"`
 	// Batch position; only on batch responses/frames.
 	Index          *uint32   `protobuf:"varint,4,opt,name=index,proto3,oneof" json:"index,omitempty"`

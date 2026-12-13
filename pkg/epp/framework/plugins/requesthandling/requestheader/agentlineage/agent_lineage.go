@@ -23,11 +23,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -55,15 +55,9 @@ var ResolvedBandKey = plugin.NewDataKey("resolved-band", "")
 
 const (
 	PluginType = "agent-lineage"
-	// ParentSessionHeader is the shared wire-convention header carrying the
-	// parent session ID one hop up. OpenCodeParentSessionHeader is
-	// opencode's vendor-specific form of the same link; opencode sends both.
-	ParentSessionHeader         = "x-parent-session-id"
+	// OpenCodeParentSessionHeader is opencode's vendor-specific form of the
+	// agentidentity.ParentSessionHeader link; opencode sends both.
 	OpenCodeParentSessionHeader = "x-opencode-parent-session-id"
-	// OpenCodeSessionHeader carries the request's own session ID. It is not
-	// interchangeable with agentidentity.OpenCodeSessionHeader
-	// (x-session-affinity), which carries the parent one hop up.
-	OpenCodeSessionHeader = "x-opencode-session-id"
 	// CodexTurnMetadataHeader carries a JSON blob whose session_id field is
 	// the root session identity shared by every thread in the tree. The flat
 	// session-id header is a derived cache-affinity key on root-thread
@@ -85,7 +79,7 @@ const (
 // Codex's x-codex-parent-thread-id is deliberately absent: it names a thread
 // ID while the parent map is keyed by session IDs, and Codex needs no parent
 // map because the turn-metadata session_id carries the root on every request.
-var defaultParentHeaders = []string{ParentSessionHeader, OpenCodeParentSessionHeader}
+var defaultParentHeaders = []string{agentidentity.ParentSessionHeader, OpenCodeParentSessionHeader}
 
 // defaultSessionHeaders resolves the request's own session ID, in priority
 // order. opencode's own-ID header comes first because x-session-affinity
@@ -93,7 +87,7 @@ var defaultParentHeaders = []string{ParentSessionHeader, OpenCodeParentSessionHe
 // affinity header stays last as a fallback for traffic without the own-ID
 // header. Codex's turn-metadata header is handled before this list.
 var defaultSessionHeaders = []string{
-	OpenCodeSessionHeader,
+	agentidentity.OpenCodeOwnSessionHeader,
 	agentidentity.ClaudeCodeSessionHeader,
 	agentidentity.CodexSessionHeader,
 	agentidentity.CodexSessionHeaderLegacy,
@@ -153,12 +147,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, _ plugin.Handle) (p
 	}
 	ttl := defaultParentEntryTTL
 	if params.ParentEntryTTLSeconds != 0 {
-		if params.ParentEntryTTLSeconds > float64(math.MaxInt64)/float64(time.Second) {
-			return nil, fmt.Errorf("agent-lineage: parentEntryTtlSeconds %v exceeds the representable duration", params.ParentEntryTTLSeconds)
-		}
-		ttl = time.Duration(params.ParentEntryTTLSeconds * float64(time.Second))
-		if ttl <= 0 {
-			return nil, fmt.Errorf("agent-lineage: parentEntryTtlSeconds %v is too small to represent as a duration", params.ParentEntryTTLSeconds)
+		var err error
+		if ttl, err = duration.FromSeconds("parentEntryTtlSeconds", params.ParentEntryTTLSeconds); err != nil {
+			return nil, fmt.Errorf("agent-lineage: %w", err)
 		}
 	}
 	maxEntries := params.MaxParentEntries
@@ -230,6 +221,13 @@ func (p *Plugin) TypedName() plugin.TypedName {
 // written by this request-header processor.
 func (p *Plugin) Produces() map[plugin.DataKey]any {
 	return map[plugin.DataKey]any{DerivedRootKey: "", ResolvedBandKey: 0}
+}
+
+// Consumes declares TenantKey as optional. The plugin scopes lineage links by
+// request.FairnessID, which a RequestHeaderProcessor producing TenantKey can
+// set, so the declaration orders this plugin after any such producer.
+func (p *Plugin) Consumes() plugin.DataDependencies {
+	return plugin.DataDependencies{Optional: map[plugin.DataKey]any{fwkrh.TenantKey: ""}}
 }
 
 // RequestHeader resolves the request's own session and parent IDs, records

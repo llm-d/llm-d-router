@@ -74,8 +74,14 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 
 	// The leg body is the client payload bytes, shared with decode and not
 	// copied, between a frame header and the bootstrap fields.
+	// SGLang 1.0 treats an unset bootstrap_host on prefill as having no decode
+	// peer (rejecting max_new_tokens > 1 or selecting TransferBackend.FAKE) and
+	// posts /register_dp_rank to bootstrap_host:bootstrap_port. The coordinator
+	// does not know the chosen prefill pod IP until prefill response headers
+	// return, so send loopback here and stamp the real prefill IP on decode
+	// (tracked in #4831 and sgl-project/sglang#54655).
 	payload := sglangReq.Payload
-	head, tail, err := sglangwire.LegEnvelope(len(payload), &sglangwire.Bootstrap{Port: port, Room: room})
+	head, tail, err := sglangwire.LegEnvelope(len(payload), &sglangwire.Bootstrap{Host: "127.0.0.1", Port: port, Room: room})
 	if err != nil {
 		return fmt.Errorf("prefill: build GenerateRequest: %w", err)
 	}
@@ -119,9 +125,18 @@ func (s *PrefillStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Re
 		return internalUpstreamError(PrefillStepName, reqCtx, cause)
 	}
 
-	reqCtx.KVTransferParams[reqcommon.FieldBootstrapHost] = routing.ExtractHost(prefillEndpoint)
-	reqCtx.KVTransferParams[reqcommon.FieldBootstrapPort] = port
-	reqCtx.KVTransferParams[reqcommon.FieldBootstrapRoom] = room
+	reqCtx.KVTransferParams = map[string]any{
+		reqcommon.FieldBootstrapHost: routing.ExtractHost(prefillEndpoint),
+		reqcommon.FieldBootstrapPort: port,
+		reqcommon.FieldBootstrapRoom: room,
+	}
+	if rawRank := strings.TrimSpace(routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillDataParallelRankHeader)); rawRank != "" && rawRank != routing.NoDataParallelRank {
+		if rank, ok := routing.ParseDataParallelRank(rawRank); ok {
+			reqCtx.KVTransferParams[reqcommon.FieldDisaggPrefillDPRank] = int64(rank)
+		} else {
+			logger.V(logutil.DEFAULT).Info("ignoring malformed prefill data-parallel rank header", "value", rawRank)
+		}
+	}
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	reqCtx.CaptureResponseHeaders(resp.Header)
 	sglangReq.PrefillStream = ps
@@ -249,6 +264,9 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 			return errors.New("decode: incomplete SGLang bootstrap parameters")
 		}
 		bootstrap = &sglangwire.Bootstrap{Host: host, Port: port, Room: room}
+		if rank, ok := int64FromParam(kvParams[reqcommon.FieldDisaggPrefillDPRank]); ok && rank >= 0 {
+			bootstrap.DisaggPrefillDPRank = &rank
+		}
 	}
 
 	payload := sglangReq.Payload
@@ -322,7 +340,16 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 		rewrite   frameRewriter
 		checkPeer peerFailureCheck
 	)
-	if ps != nil || reqCtx.CanRerunStep() {
+	// ingressTokens is the number of input_ids that the client sent. The worker
+	// uses them as sent, so the first frame with a count must report this
+	// number. ingressMismatch then keeps the comparison with the prefill worker
+	// from a second record for the same response.
+	ingressTokens, checkIngress := 0, false
+	if s.promptTokenParity != promptTokenParityOff {
+		ingressTokens, checkIngress = sglangIngressTokens(payload)
+	}
+	ingressMismatch := false
+	if ps != nil || reqCtx.CanRerunStep() || checkIngress {
 		var (
 			committed       bool
 			parityReported0 bool
@@ -331,6 +358,9 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 		)
 		if ps != nil && s.promptTokenParity != promptTokenParityOff {
 			onTerminal = func(index, promptTokens uint32) {
+				if ingressMismatch {
+					return
+				}
 				if index == 0 {
 					if parityReported0 {
 						return
@@ -367,6 +397,16 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 			rerunFrom = PrefillStepName
 		}
 		rewrite = func(frame []byte) ([]byte, error) {
+			if checkIngress {
+				if item, err := sglangwire.ScanStreamItem(frame[grpcframe.HeaderLen:]); err == nil && item.PromptTokens > 0 {
+					checkIngress = false
+					if got := int(item.PromptTokens); got != ingressTokens {
+						ingressMismatch = true
+						recordPromptTokenMismatch(logger, s.promptTokenParity, DecodeStepName, reqCtx.RequestID, reqCtx.Model,
+							reqcommon.APITypeSGLangGenerate, true, ingressTokens, got)
+					}
+				}
+			}
 			if ps == nil && committed {
 				return frame, nil
 			}
@@ -494,6 +534,23 @@ func sglangRetryableDecodeError(payload []byte, from string) error {
 		From:  from,
 		Cause: &pipeline.UpstreamError{Step: DecodeStepName, StatusCode: httpStatus},
 	}
+}
+
+// sglangIngressTokens returns the number of input_ids of a single text-only
+// request. A batch reports one count for each item, and the worker pads the
+// IDs of a request with media, so neither has one count to compare with.
+func sglangIngressTokens(payload []byte) (int, bool) {
+	fields, err := sglangwire.ScanRequestFields(payload)
+	if err != nil || !fields.InputIDs.Present || fields.InputIDs.Many {
+		return 0, false
+	}
+	for _, media := range []sglangwire.MediaScan{fields.ImageData, fields.VideoData, fields.AudioData} {
+		if media.Present || media.Nested {
+			return 0, false
+		}
+	}
+	n, err := sglangwire.CountTokenIDs(fields.InputIDs.One)
+	return n, err == nil && n > 0
 }
 
 func sglangPayloadHasInputIDs(payload []byte) bool {

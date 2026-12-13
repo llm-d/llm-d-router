@@ -236,7 +236,7 @@ var _ Index = &CostAwareMemoryIndex{}
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
 // When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
-func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry) error {
+func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -252,7 +252,7 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys)
+		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
 		for ek, rks := range mappings {
 			m.requestKeys.Add(ek, rks)
 		}
@@ -274,7 +274,9 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 		cost := podCache.CalculateByteSize(keyStr)
 		m.data.Set(keyStr, podCache, cost)
 		m.addKeyIndex(keyStr)
-		traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
+		if traceLogger.Enabled() {
+			traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
+		}
 	}
 	m.data.Wait()
 	return nil
@@ -360,7 +362,9 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys 
 		for _, key := range keys {
 			rks, found := m.requestKeys.Get(key)
 			if !found {
-				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				if traceLogger.Enabled() {
+					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				}
 				continue
 			}
 			for _, rk := range rks {
@@ -398,7 +402,9 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	keyStr := requestKey.String()
 	podCache, found := m.data.Get(keyStr)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		}
 		return
 	}
 
@@ -411,10 +417,14 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	if podCache.Len() == 0 {
 		m.data.Del(keyStr)
 		m.removeKeyIndex(keyStr)
-		traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+		}
 	} else if podCacheLenBefore != podCache.Len() {
 		m.data.Set(keyStr, podCache, podCache.CalculateByteSize(keyStr))
-		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		if traceLogger.Enabled() {
+			traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		}
 	}
 }
 
@@ -496,5 +506,22 @@ func (m *CostAwareMemoryIndex) GetRequestKey(ctx context.Context, engineKey Bloc
 	if !found || len(rks) == 0 {
 		return EmptyBlockHash, fmt.Errorf("engine key not found: %s", engineKey.String())
 	}
+	if rks[len(rks)-1] == EmptyBlockHash {
+		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
+	}
 	return rks[len(rks)-1], nil
+}
+
+// GetRequestKeys resolves each engine key on its own and does not take mu, so
+// a result can hold mappings from before and after a concurrent Add.
+func (m *CostAwareMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	if len(engineKeys) == 0 {
+		return nil, nil
+	}
+	groups := make([][]BlockHash, len(engineKeys))
+	for i, engineKey := range engineKeys {
+		rks, _ := m.requestKeys.Get(engineKey)
+		groups[i] = trimInteriorMark(rks)
+	}
+	return groups, nil
 }

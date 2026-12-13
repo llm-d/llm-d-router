@@ -30,7 +30,7 @@ import (
 const costAwareTestNumCounters int64 = 10_000
 
 // createCostAwareIndexForTesting creates a new CostAwareMemoryIndex for testing.
-func createCostAwareIndexForTesting(t *testing.T) Index {
+func createCostAwareIndexForTesting(t testing.TB) Index {
 	t.Helper()
 	config := DefaultCostAwareMemoryIndexConfig()
 	config.NumCounters = costAwareTestNumCounters

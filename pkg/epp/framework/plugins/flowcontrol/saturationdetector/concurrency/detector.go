@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -68,6 +69,7 @@ var (
 	_ fwksched.Filter                        = &detector{}
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ flowcontrol.PeerDemandConsumer         = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -78,7 +80,10 @@ type detector struct {
 	uncachedRequestTokensDataKey fwkplugin.DataKey
 	dispatchReservations         sync.Map
 	pendingDispatches            atomic.Int64
+	peers                        atomic.Pointer[peerSource]
 }
+
+type peerSource struct{ flowcontrol.PeerDemand }
 
 // newDetector creates a new instance of the Concurrency Detector.
 func newDetector(name string, cfg config, logger logr.Logger) *detector {
@@ -173,6 +178,16 @@ func (d *detector) ReserveDispatch(requestID string) bool {
 	return true
 }
 
+// SetPeerDemand implements flowcontrol.PeerDemandConsumer. Requests a peer replica released from its queue and
+// has not placed yet count as pending dispatches, since no endpoint shows them until the peer places them.
+func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
+	if peers == nil {
+		d.peers.Store(nil)
+		return
+	}
+	d.peers.Store(&peerSource{peers})
+}
+
 // ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.
 func (d *detector) ReleaseDispatch(requestID string) bool {
 	if requestID == "" {
@@ -245,11 +260,19 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		)
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)
+	if d.config.mode == modeTokens {
+		// Token saturation counts no dispatches, so it skips the peer view.
+		return ratio(tokInflight, tokCapacity)
+	}
 	pendingDispatches := d.pendingDispatches.Load()
+	if peers := d.peers.Load(); peers != nil {
+		if dispatching, ok := peers.DispatchingRequests(); ok {
+			// Any count at or above capacity saturates the pool, so the bound changes no decision.
+			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+		}
+	}
 
 	switch d.config.mode {
-	case modeTokens:
-		return ratio(tokInflight, tokCapacity)
 	case modeHybrid:
 		if endpointCount == 0 {
 			return 1.0
@@ -308,8 +331,8 @@ func (d *detector) Filter(
 			continue
 		}
 		reqCap, tokCap := d.capacityFor(e.GetMetadata())
-		reqLimit := int64(float64(reqCap) * (1.0 + d.config.headroom))
-		tokLimit := int64(float64(tokCap) * (1.0 + d.config.headroom))
+		reqLimit := burstLimit(reqCap, d.config.headroom)
+		tokLimit := burstLimit(tokCap, d.config.headroom)
 		load := d.getLoad(e)
 		var incomingTokens int64
 		if countIncoming {
@@ -334,6 +357,18 @@ func (d *detector) Filter(
 // their limit, which hides from a caller that no endpoint has room.
 func (d *detector) FailsOpen() bool {
 	return !d.config.failClosed
+}
+
+// burstLimit returns capacity * (1 + headroom) rounded down. float64 stores a headroom such as 0.15
+// slightly low, so 100 * 1.15 evaluates to 114.99999999999999. The float64 error of the product is
+// below 1e-15 of its value, so a product within 1e-14 of its value from an integer is taken as that
+// integer, and any larger fraction is rounded down.
+func burstLimit(capacity int64, headroom float64) int64 {
+	limit := float64(capacity) * (1.0 + headroom)
+	if rounded := math.Round(limit); math.Abs(limit-rounded) <= 1e-14*limit {
+		return int64(rounded)
+	}
+	return int64(limit)
 }
 
 // admits reports whether an endpoint can take the request within its safety limit for the active mode.

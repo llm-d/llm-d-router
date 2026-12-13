@@ -29,7 +29,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
-func createInstrumentedIndexForTesting(t *testing.T) Index {
+func createInstrumentedIndexForTesting(t testing.TB) Index {
 	t.Helper()
 	cfg := DefaultInMemoryIndexConfig()
 	cfg.PodCacheSize = 1000 // for testConcurrentOperations

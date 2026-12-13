@@ -45,8 +45,8 @@ func NewInstrumentedIndex(next Index) Index {
 	return m
 }
 
-func (m *instrumentedIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry) error {
-	err := m.next.Add(ctx, engineKeys, requestKeys, entries)
+func (m *instrumentedIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
+	err := m.next.Add(ctx, engineKeys, requestKeys, entries, geometry...)
 	if err == nil {
 		metrics.Admissions.Add(float64(len(requestKeys)))
 	}
@@ -92,6 +92,10 @@ func observeLookup(ctx context.Context, start time.Time) {
 
 func (m *instrumentedIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
 	return m.next.GetRequestKey(ctx, engineKey)
+}
+
+func (m *instrumentedIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	return m.next.GetRequestKeys(ctx, engineKeys)
 }
 
 func (m *instrumentedIndex) Clear(ctx context.Context, podIdentifier string) error {

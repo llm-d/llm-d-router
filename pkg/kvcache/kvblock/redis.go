@@ -160,12 +160,12 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 		var filteredPods []PodEntry
 		for _, p := range pods {
-			pod, ok := decodeRedisPodField(p)
-			if !ok {
+			decoded, ok := decodeRedisPodField(p)
+			if !ok || decoded.Speculative {
 				continue
 			}
-			if !filterPods || podIdentifierSet.Has(pod.PodIdentifier) {
-				filteredPods = append(filteredPods, pod)
+			if !filterPods || podIdentifierSet.Has(decoded.PodIdentifier) {
+				filteredPods = append(filteredPods, decoded.PodEntry)
 			}
 		}
 
@@ -199,7 +199,7 @@ func isPipelineFailure(results []*redis.StringSliceCmd) bool {
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
 // When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
-func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry) error {
+func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
@@ -215,7 +215,7 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys)
+		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
 		for ek, rks := range mappings {
 			for j, rk := range rks {
 				pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: float64(j), Member: rk.String()})
@@ -254,7 +254,7 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 
 	switch keyType {
 	case EngineKey:
-		groups, err := r.getRequestKeys(ctx, keys)
+		groups, err := r.GetRequestKeys(ctx, keys)
 		if err != nil {
 			return err
 		}
@@ -327,18 +327,27 @@ func encodeRedisPodField(entry PodEntry) (string, error) {
 	return string(value), nil
 }
 
-func decodeRedisPodField(field string) (PodEntry, bool) {
-	var entry PodEntry
-	if err := json.Unmarshal([]byte(field), &entry); err != nil {
-		return PodEntry{}, false
-	}
-
-	return entry, true
+// redisPodField decodes a Redis hash field. Speculative is decoded on the wire
+// type so Lookup skips speculative rows stored in Redis independently of
+// PodEntry's fields.
+type redisPodField struct {
+	PodEntry
+	Speculative bool
 }
 
-// getRequestKeys returns the request keys mapped to each engine key, aligned
-// with engineKeys. An engine key with no mapping yields an empty slice.
-func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+func decodeRedisPodField(field string) (redisPodField, bool) {
+	var decoded redisPodField
+	if err := json.Unmarshal([]byte(field), &decoded); err != nil {
+		return redisPodField{}, false
+	}
+
+	return decoded, true
+}
+
+// GetRequestKeys returns the request keys mapped to each engine key, aligned
+// with engineKeys, in one pipeline. An engine key with no mapping yields an
+// empty slice.
+func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
 	pipe := r.RedisClient.Pipeline()
 	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
 	for i, key := range engineKeys {
@@ -362,7 +371,7 @@ func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash)
 			}
 			rks = append(rks, BlockHash(hash))
 		}
-		groups[i] = rks
+		groups[i] = trimInteriorMark(rks)
 	}
 	return groups, nil
 }
@@ -385,6 +394,9 @@ func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (Bl
 	hash, err := strconv.ParseUint(vals[0], 10, 64)
 	if err != nil {
 		return EmptyBlockHash, fmt.Errorf("invalid hash format: %s", vals[0])
+	}
+	if BlockHash(hash) == EmptyBlockHash {
+		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
 	}
 	return BlockHash(hash), nil
 }

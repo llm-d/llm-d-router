@@ -17,12 +17,14 @@ limitations under the License.
 package proxy
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,6 +429,199 @@ func TestSharedStorage_UpstreamErrorForwardsHeaders(t *testing.T) {
 			header := recorder.Result().Header
 			require.Equal(t, "application/json", header.Get("Content-Type"))
 			require.Equal(t, "failed", header.Get("X-Upstream-Stage"))
+		})
+	}
+}
+
+// TestSharedStorage_StreamingDecodeFirstInformationalStatus covers a decoder
+// that sends a 1xx informational response (here 103 Early Hints) before its
+// final 200. The reverse proxy relays the 1xx through WriteHeader, and the final
+// status follows it (RFC 9110, section 15.2), so the attempt must still be
+// inspected for cache_threshold and fall back to prefill.
+func TestSharedStorage_StreamingDecodeFirstInformationalStatus(t *testing.T) {
+	const (
+		roleEvent      = `data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}` + "\n\n"
+		stopEvent      = `data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}` + "\n\n"
+		thresholdEvent = `data: {"choices":[{"delta":{},"finish_reason":"cache_threshold"}]}` + "\n\n"
+	)
+	var prefillCalls, decodeCalls atomic.Int32
+	prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		prefillCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer prefill.Close()
+	decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		first := decodeCalls.Add(1) == 1
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if first {
+			_, _ = io.WriteString(w, roleEvent+thresholdEvent)
+			return
+		}
+		_, _ = io.WriteString(w, roleEvent+stopEvent)
+	}))
+	defer decoder.Close()
+
+	decodeURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+	srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
+	srv.logger = log.Log
+	srv.decoderProxy = srv.createDecoderProxyHandler(decodeURL, false)
+	prefillHostPort := strings.TrimPrefix(prefill.URL, "http://")
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.handleSharedStorage(w, r, prefillHostPort, reqcommon.APITypeChatCompletions)
+	}))
+	defer front.Close()
+
+	resp, err := http.Post(front.URL+reqcommon.PathChatCompletions, "application/json", strings.NewReader(streamingDecodeFirstBody))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), prefillCalls.Load(), "cache_threshold attempt did not fall back to prefill")
+	require.Equal(t, roleEvent+stopEvent, string(got))
+}
+
+func TestResponseWriterWithBufferRecordsFinalStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		statuses []int
+		want     int
+	}{
+		{name: "100 then 200", statuses: []int{http.StatusContinue, http.StatusOK}, want: http.StatusOK},
+		{name: "103 then 200", statuses: []int{http.StatusEarlyHints, http.StatusOK}, want: http.StatusOK},
+		{name: "100 and 103 then 400", statuses: []int{http.StatusContinue, http.StatusEarlyHints, http.StatusBadRequest}, want: http.StatusBadRequest},
+		{name: "101 is final", statuses: []int{http.StatusSwitchingProtocols}, want: http.StatusSwitchingProtocols},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newResponseWriterWithBuffer(httptest.NewRecorder())
+			for _, code := range tt.statuses {
+				w.WriteHeader(code)
+			}
+			require.Equal(t, tt.want, w.getStatusCode())
+		})
+	}
+}
+
+// TestSharedStorage_ReportsPrefillCachedTokens covers the usage the client
+// sees after prefill: the prefill pod did the prompt work, so its cache counts
+// are reported instead of the decode pod's. A prefill response with no usage,
+// no count in its usage, or a body that fails to decode leaves the decode
+// counts, and a decode-first success keeps them because no prefill ran.
+func TestSharedStorage_ReportsPrefillCachedTokens(t *testing.T) {
+	const (
+		prefillUsage  = `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7,"created_cache_tokens":4608}}}`
+		decodeUsage   = `{"id":"chatcmpl-test","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49,"created_cache_tokens":1920}}}`
+		decodeSSE     = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"total_tokens\":65,\"prompt_tokens_details\":{\"cached_tokens\":49,\"created_cache_tokens\":1920}}}\n\ndata: [DONE]\n\n"
+		jsonRequest   = `{"model":"m","messages":[{"role":"user","content":"Hello"}],"max_tokens":50}`
+		streamRequest = `{"model":"m","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
+	)
+	tests := []struct {
+		name        string
+		request     string
+		prefillBody string
+		decodeBody  string
+		decodeType  string
+		wantPrefill bool
+		wantCached  int
+		wantCreated int
+		// passthrough wants the decode body relayed byte for byte.
+		passthrough bool
+	}{
+		{name: "JSON decode response", request: jsonRequest, prefillBody: prefillUsage, decodeBody: decodeUsage, wantPrefill: true, wantCached: 7, wantCreated: 4608},
+		{
+			name: "streamed decode response", request: streamRequest,
+			prefillBody: prefillUsage, decodeBody: decodeSSE, decodeType: "text/event-stream", wantPrefill: true, wantCached: 7, wantCreated: 4608,
+		},
+		{
+			// vLLM without --enable-prompt-tokens-details sends null details
+			// however many tokens were cached, so no count was measured.
+			name:        "prefill usage with null details",
+			request:     jsonRequest,
+			prefillBody: `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":null}}`,
+			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 49, wantCreated: 1920,
+		},
+		{
+			name: "prefill response without usage", request: jsonRequest,
+			prefillBody: `{"id":"cmpl-prefill","object":"chat.completion","choices":[]}`,
+			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 49, wantCreated: 1920, passthrough: true,
+		},
+		{
+			// 1e400 overflows float64 after usage is decoded.
+			name: "prefill response that fails to decode", request: jsonRequest,
+			prefillBody: `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}},"x":1e400}`,
+			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 49, wantCreated: 1920,
+		},
+		{
+			// The prefill measured cache writes only, so decode's hit count stays.
+			name: "prefill usage with only created cache tokens", request: jsonRequest,
+			prefillBody: `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"created_cache_tokens":4608}}}`,
+			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 49, wantCreated: 4608,
+		},
+		{
+			name:        "decode-first success runs no prefill",
+			request:     `{"model":"m","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"cache_hit_threshold":0.5}`,
+			prefillBody: prefillUsage, decodeBody: decodeUsage, wantPrefill: false, wantCached: 49, wantCreated: 1920,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var prefillCalled atomic.Bool
+			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				prefillCalled.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.prefillBody))
+			}))
+			defer prefill.Close()
+
+			decodeURL, err := url.Parse("http://decoder:8000")
+			require.NoError(t, err)
+			srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
+			srv.logger = log.Log
+			recorder := &signalingRecorder{ResponseRecorder: httptest.NewRecorder(), written: make(chan struct{})}
+			srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				contentType := tt.decodeType
+				if contentType == "" {
+					contentType = "application/json"
+				}
+				w.Header().Set("Content-Type", contentType)
+				if contentType != "text/event-stream" {
+					_, _ = w.Write([]byte(tt.decodeBody))
+					return
+				}
+				// Decode holds the rest of its stream until the first event reaches the client.
+				first, rest, _ := strings.Cut(tt.decodeBody, "\n\n")
+				_, _ = io.WriteString(w, first+"\n\n")
+				select {
+				case <-recorder.written:
+				case <-time.After(2 * time.Second):
+					t.Error("the first decode event did not reach the client while decode was running")
+				}
+				_, _ = io.WriteString(w, rest)
+			})
+
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tt.request))
+			srv.handleSharedStorage(recorder, req, strings.TrimPrefix(prefill.URL, "http://"), reqcommon.APITypeChatCompletions)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Equal(t, tt.wantPrefill, prefillCalled.Load())
+			body := recorder.Body.String()
+			if tt.passthrough {
+				require.Equal(t, tt.decodeBody, body)
+			}
+			if tt.decodeType == "text/event-stream" {
+				require.Contains(t, body, `"content":"hello"`)
+				require.Contains(t, body, "data: [DONE]")
+			}
+			require.Contains(t, body, fmt.Sprintf(`"prompt_tokens_details":{"cached_tokens":%d,"created_cache_tokens":%d}`, tt.wantCached, tt.wantCreated))
 		})
 	}
 }

@@ -96,7 +96,7 @@ func TestDecodeRequestBody(t *testing.T) {
 	}
 
 	t.Run("non-inspected large integer round-trips byte-identical", func(t *testing.T) {
-		raw := `{"seed":9007199254740993}`
+		raw := `{"seed":9007199254740993,"tools":{"zebra":{},"apple":{}}}`
 		got, err := DecodeRequestBody([]byte(raw), map[string]struct{}{"model": {}})
 		if err != nil {
 			t.Fatalf("DecodeRequestBody(%s) unexpected error: %v", raw, err)
@@ -106,7 +106,14 @@ func TestDecodeRequestBody(t *testing.T) {
 			t.Fatalf("json.Marshal: %v", err)
 		}
 		if string(out) != raw {
-			t.Errorf("round-trip = %s, want %s", out, raw)
+			t.Errorf("json.Marshal round-trip = %s, want %s", out, raw)
+		}
+		spliced, err := MarshalRequestBody(got)
+		if err != nil {
+			t.Fatalf("MarshalRequestBody: %v", err)
+		}
+		if string(spliced) != raw {
+			t.Errorf("MarshalRequestBody round-trip = %s, want %s", spliced, raw)
 		}
 	})
 }

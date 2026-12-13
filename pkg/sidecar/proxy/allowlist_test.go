@@ -36,12 +36,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -79,6 +83,26 @@ func newTestAllowlistValidator() *AllowlistValidator {
 		stopCh:         make(chan struct{}),
 	}
 	return validator
+}
+
+// newTestPodInformer returns a pod informer whose store already holds pods.
+// The allowlist is rebuilt from the store, so the informer need not run.
+func newTestPodInformer(pods ...*unstructured.Unstructured) cache.SharedInformer {
+	GinkgoHelper()
+	informer := cache.NewSharedInformer(&cache.ListWatch{}, &unstructured.Unstructured{}, 0)
+	for _, pod := range pods {
+		Expect(informer.GetStore().Add(pod)).To(Succeed())
+	}
+	return informer
+}
+
+func newTestPhasePod(name, podIP, phase string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]interface{}{"name": name, "namespace": "test"},
+		"status":     map[string]interface{}{"podIP": podIP, "phase": phase},
+	}}
 }
 
 var _ = Describe("AllowlistValidator", func() {
@@ -270,6 +294,103 @@ var _ = Describe("AllowlistValidator", func() {
 			Eventually(func() bool { return validator.IsAllowed("10.244.1.2:9000") },
 				3*time.Second, 10*time.Millisecond).Should(BeTrue())
 			Expect(validator.IsAllowed("10.244.1.2:8000")).To(BeFalse())
+		})
+
+		It("should drop the old pods when the new pool selector matches no pods", func() {
+			updated := pool.DeepCopy()
+			Expect(unstructured.SetNestedStringMap(updated.Object,
+				map[string]string{"app": "other"}, "spec", "selector", "matchLabels")).To(Succeed())
+			validator.onInferencePoolUpdate(pool, updated)
+
+			Eventually(func() bool {
+				return validator.IsAllowed("10.244.1.2:8000") || validator.IsAllowedHost("10.244.1.2")
+			}, 3*time.Second, 10*time.Millisecond).Should(BeFalse())
+		})
+
+		It("should follow a pod IP change", func() {
+			pod, err := client.Resource(podGVR).Namespace("test").Get(context.Background(), "pod-1", metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(unstructured.SetNestedField(pod.Object, "10.244.1.9", "status", "podIP")).To(Succeed())
+			_, err = client.Resource(podGVR).Namespace("test").Update(context.Background(), pod, metav1.UpdateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+
+			Eventually(func() bool { return validator.IsAllowed("10.244.1.9:8000") },
+				3*time.Second, 10*time.Millisecond).Should(BeTrue())
+			Expect(validator.IsAllowed("10.244.1.2:8000")).To(BeFalse())
+		})
+	})
+
+	Context("onPodUpdate", func() {
+		It("should rebuild the allowlist only when the pod IP changes", func() {
+			validator := newTestAllowlistValidator()
+			var rebuilds atomic.Int32
+			validator.logger = funcr.New(func(_, args string) {
+				if strings.Contains(args, `"rebuilt allowlist"`) {
+					rebuilds.Add(1)
+				}
+			}, funcr.Options{Verbosity: logging.TRACE})
+			pod := &unstructured.Unstructured{Object: map[string]interface{}{
+				"metadata": map[string]interface{}{"name": "pod-0", "namespace": "test"},
+				"status":   map[string]interface{}{"podIP": "10.244.1.1"},
+			}}
+
+			// A resync redelivers the cached pod as both old and new.
+			validator.onPodUpdate(pod, pod)
+			Expect(rebuilds.Load()).To(BeZero())
+
+			moved := pod.DeepCopy()
+			Expect(unstructured.SetNestedField(moved.Object, "10.244.1.9", "status", "podIP")).To(Succeed())
+			validator.onPodUpdate(pod, moved)
+			Expect(rebuilds.Load()).To(Equal(int32(1)))
+		})
+	})
+
+	Context("when a pod reaches a terminal phase", func() {
+		var validator *AllowlistValidator
+
+		BeforeEach(func() {
+			validator = newTestAllowlistValidator()
+			validator.poolPorts["test"] = []string{"8000"}
+		})
+
+		rebuild := func(pods ...*unstructured.Unstructured) {
+			validator.podInformers["test"] = newTestPodInformer(pods...)
+			validator.rebuildAllowlist()
+		}
+
+		DescribeTable("should not admit the pod",
+			func(phase string) {
+				rebuild(newTestPhasePod("pod-0", "10.244.1.1", phase))
+				Expect(validator.IsAllowed("10.244.1.1:8000")).To(BeFalse())
+				Expect(validator.IsAllowedHost("10.244.1.1")).To(BeFalse())
+				Expect(validator.IsAllowedHost("pod-0")).To(BeFalse())
+			},
+			Entry("Failed", "Failed"),
+			Entry("Succeeded", "Succeeded"),
+		)
+
+		It("should still admit a Running pod", func() {
+			rebuild(newTestPhasePod("pod-0", "10.244.1.1", "Running"))
+			Expect(validator.IsAllowed("10.244.1.1:8000")).To(BeTrue())
+			Expect(validator.IsAllowedHost("10.244.1.1")).To(BeTrue())
+			Expect(validator.IsAllowedHost("pod-0")).To(BeTrue())
+		})
+
+		It("should remove the pod when it turns Failed without changing its IP", func() {
+			running := newTestPhasePod("pod-0", "10.244.1.1", "Running")
+			informer := newTestPodInformer(running)
+			validator.podInformers["test"] = informer
+			validator.rebuildAllowlist()
+			Expect(validator.IsAllowed("10.244.1.1:8000")).To(BeTrue())
+
+			failed := running.DeepCopy()
+			Expect(unstructured.SetNestedField(failed.Object, "Failed", "status", "phase")).To(Succeed())
+			// The informer updates its store before it fans out the update.
+			Expect(informer.GetStore().Update(failed)).To(Succeed())
+			validator.onPodUpdate(running, failed)
+
+			Expect(validator.IsAllowed("10.244.1.1:8000")).To(BeFalse())
+			Expect(validator.IsAllowedHost("10.244.1.1")).To(BeFalse())
 		})
 	})
 

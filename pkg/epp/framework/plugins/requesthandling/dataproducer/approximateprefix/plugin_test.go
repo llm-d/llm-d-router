@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/uuid"
@@ -214,9 +215,10 @@ func dispatchPrompt(p *dataProducer, cfg config, decode, prefill fwksched.Endpoi
 	_ = p.Produce(context.Background(), req, []fwksched.Endpoint{decode, prefill})
 	res := &fwksched.SchedulingResult{
 		PrimaryProfileName: "default",
+		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
-			"default":                         {TargetEndpoints: []fwksched.Endpoint{decode}},
-			experimentalDefaultPrefillProfile: {TargetEndpoints: []fwksched.Endpoint{prefill}},
+			"default": {TargetEndpoints: []fwksched.Endpoint{decode}},
+			"prefill": {TargetEndpoints: []fwksched.Endpoint{prefill}},
 		},
 	}
 	_ = p.PreRequest(context.Background(), req, res)
@@ -428,9 +430,10 @@ func TestPrefixPluginPartialPrefixMatch(t *testing.T) {
 	// Simulate pod1 was picked and pod3 was picked as a prefill node.
 	schedulingResult := &fwksched.SchedulingResult{
 		PrimaryProfileName: "default",
+		PrefillProfileName: "prefill",
 		ProfileResults: map[string]*fwksched.ProfileRunResult{
-			"default":                         {TargetEndpoints: []fwksched.Endpoint{endpoint1}},
-			experimentalDefaultPrefillProfile: {TargetEndpoints: []fwksched.Endpoint{endpoint3}},
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint1}},
+			"prefill": {TargetEndpoints: []fwksched.Endpoint{endpoint3}},
 		},
 	}
 	_ = p.PreRequest(context.Background(), req1, schedulingResult)
@@ -488,9 +491,13 @@ func TestPrefixPluginExcludeDecodeWhenDisaggregated(t *testing.T) {
 				_ = p.Produce(context.Background(), req, endpoints)
 				results := map[string]*fwksched.ProfileRunResult{"decode": {TargetEndpoints: []fwksched.Endpoint{decode}}}
 				if withPrefill {
-					results[experimentalDefaultPrefillProfile] = &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{prefill}}
+					results["prefill"] = &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{prefill}}
 				}
-				_ = p.PreRequest(context.Background(), req, &fwksched.SchedulingResult{PrimaryProfileName: "decode", ProfileResults: results})
+				result := &fwksched.SchedulingResult{PrimaryProfileName: "decode", ProfileResults: results}
+				if withPrefill {
+					result.PrefillProfileName = "prefill"
+				}
+				_ = p.PreRequest(context.Background(), req, result)
 				p.wg.Wait()
 			}
 
@@ -1078,6 +1085,35 @@ func TestFactory_RejectsUnknownField(t *testing.T) {
 	}
 }
 
+func TestFactory_CrossReplicaStateTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		params  string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "unset", params: `{}`},
+		{name: "zero", params: `{"crossReplicaStateTTL": "0s"}`},
+		{name: "set", params: `{"crossReplicaStateTTL": "15s"}`, want: 15 * time.Second},
+		{name: "negative", params: `{"crossReplicaStateTTL": "-1s"}`, wantErr: "CrossReplicaStateTTL"},
+		{name: "not a duration", params: `{"crossReplicaStateTTL": "abc"}`, wantErr: "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			handle := plugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return nil }, plugin.WithMetricsRecorder(prometheus.NewRegistry()))
+
+			p, err := ApproxPrefixCacheFactory("test", plugin.StrictDecoder(json.RawMessage(tc.params)), handle)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, p.(*dataProducer).CrossReplicaState().StateTTL)
+		})
+	}
+}
+
 // TestFactory_DeprecatedBlockSizeMapped verifies that the deprecated
 // 'blockSize' field is accepted (with a warning) and maps to
 // 'blockSizeTokens'. Encodes the two-pass deprecation policy from #1068:
@@ -1507,6 +1543,70 @@ func TestPrefixPluginMultiModalPrefixMatch(t *testing.T) {
 			prefixInfo := info.(*attrprefix.PrefixCacheMatchInfo)
 			assert.Equal(t, tc.wantMatched, prefixInfo.MatchBlocks())
 			assert.Equal(t, 3, prefixInfo.TotalBlocks())
+		})
+	}
+}
+
+func TestProduce_ExceedsStackCandidateLimitAndColdCache(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		numPods int
+	}{
+		{name: "at_stack_limit", numPods: stackCandidateLimit},
+		{name: "one_over_stack_limit", numPods: stackCandidateLimit + 1},
+		{name: "above_stack_limit", numPods: stackCandidateLimit + 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+			assert.NoError(t, err)
+
+			pods, endpoints := benchPods(tc.numPods)
+			tokens := benchTokens(7, 4*benchBlockSize)
+			req := &fwksched.InferenceRequest{
+				RequestID:   "cold-then-warm-" + tc.name,
+				TargetModel: "bench-model",
+				Body:        tokenizedBody(tokens),
+			}
+
+			// Cold cache: every endpoint receives 0-block match info and maps stay nil.
+			assert.NoError(t, p.Produce(t.Context(), req, endpoints))
+			state, err := plugin.ReadPluginStateKey[*SchedulingContextState](p.PluginState(), req.RequestID, plugin.StateKey(ApproxPrefixCachePluginType))
+			assert.NoError(t, err)
+			assert.Empty(t, state.PrefixCacheServers)
+			assert.Empty(t, state.PredictedCachedTokens)
+			for i, ep := range endpoints {
+				raw, ok := ep.Get(p.dk)
+				assert.True(t, ok, "endpoint %d missing match info", i)
+				info := raw.(*attrprefix.PrefixCacheMatchInfo)
+				assert.Equal(t, 0, info.MatchBlocks())
+				assert.Equal(t, 4, info.TotalBlocks())
+			}
+
+			// Warm two pods across the candidate slice with distinct prefix depths.
+			hashes := benchHashes(p, tokens)
+			p.indexerInst.Add(hashes[:2], pods[1])
+			p.indexerInst.Add(hashes[:4], pods[tc.numPods-1])
+
+			req2 := &fwksched.InferenceRequest{
+				RequestID:   "warm-boundary-" + tc.name,
+				TargetModel: "bench-model",
+				Body:        tokenizedBody(tokens),
+			}
+			assert.NoError(t, p.Produce(t.Context(), req2, endpoints))
+			for i, ep := range endpoints {
+				raw, ok := ep.Get(p.dk)
+				assert.True(t, ok)
+				info := raw.(*attrprefix.PrefixCacheMatchInfo)
+				want := 0
+				switch i {
+				case 1:
+					want = 2
+				case tc.numPods - 1:
+					want = 4
+				}
+				assert.Equal(t, want, info.MatchBlocks(), "endpoint %d match blocks", i)
+				assert.Equal(t, 4, info.TotalBlocks())
+			}
 		})
 	}
 }
