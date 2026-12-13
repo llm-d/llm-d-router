@@ -698,8 +698,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	dpRank, prefillKV, decodeKV, err := s.prepareMooncakeKVParams(r.Context(), prefillPodHostPort)
 	if err != nil {
-		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
-		_ = errorBadGateway(w, r)
+		failMooncakeBootstrap(w, r, prefillPodHostPort, err)
 		return
 	}
 
