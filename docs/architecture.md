@@ -459,7 +459,7 @@ before profile selection.
 
 Polling sources share one Collector goroutine per endpoint. The base tick starts at
 `--refresh-metrics-interval` (default 50ms) and is lowered to the smallest positive
-polling source `interval` in config (clamped to a 50ms minimum). Each polling source plugin accepts an
+polling source `interval` when that is smaller, with a 50ms floor. Each polling source plugin accepts an
 `interval` parameter (e.g. `"1s"`) that is rounded to the nearest multiple of the base tick;
 when omitted, the source runs on every base tick. The runtime converts each source's
 interval to base-tick multiples and schedules dispatches accordingly.
@@ -502,8 +502,8 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
-It applies to decoder-only HTTP `/v1/chat/completions` requests (excluding data-parallel forwarding),
-decoder-only P2P-source requests, and serial HTTP NIXLv2 P/D; other P/D connectors
+It applies to HTTP decode requests on the decoder-only, P2P-source, and serial NIXLv2 P/D paths
+when they are not taken by data-parallel forwarding; other P/D connectors
 (shared-storage, mooncake, sglang, offloading, MoRI-IO parallel write) and EC-only decode invoke
 the decoder proxy directly without chunking.
 After each chunk the generated text is appended to the conversation context so the next
