@@ -446,11 +446,9 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 	// deadline, 202 fallback at the cap.
 	waitCap := timeout
 	holdIsDeadline := true
-	if s.cfg.WaitCapSeconds > 0 {
-		if capDur := s.cfg.waitCap(); capDur < waitCap {
-			waitCap = capDur
-			holdIsDeadline = false
-		}
+	if capDur := s.cfg.waitCap(); capDur > 0 && capDur < waitCap {
+		waitCap = capDur
+		holdIsDeadline = false
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, waitCap)
 	defer cancel()

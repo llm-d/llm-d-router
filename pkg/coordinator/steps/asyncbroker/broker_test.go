@@ -649,6 +649,26 @@ func TestAsyncBrokerWaitDeadlineAnswersTimeout(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
 }
 
+// TestAsyncBrokerWaitHugeCapAnswersTimeout checks that a wait_cap_seconds too
+// large for a time.Duration does not wrap negative and end the hold at once
+// with a 202: the request deadline is shorter, so the hold must end in a 504.
+func TestAsyncBrokerWaitHugeCapAnswersTimeout(t *testing.T) {
+	step, _ := newAsyncTestStep(t, map[string]any{
+		"wait_cap_seconds": int64(math.MaxInt64),
+		"timeouts":         map[string]any{"wait": map[string]any{"default_seconds": 1}},
+	})
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+		map[string]string{defaultModeHeader: "wait", defaultTenantHeader: "team-a"})
+
+	start := time.Now()
+	err := step.Execute(t.Context(), reqCtx)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, pipeline.ErrPipelineDone), "want a step error, got %v", err)
+	assert.GreaterOrEqual(t, time.Since(start), time.Second)
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
+}
+
 func TestAsyncBrokerDeadlineClamping(t *testing.T) {
 	readDeadline := func(t *testing.T, rdb *redis.Client) int64 {
 		t.Helper()
