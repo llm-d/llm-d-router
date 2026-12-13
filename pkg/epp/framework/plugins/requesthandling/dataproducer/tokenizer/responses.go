@@ -516,7 +516,7 @@ func responsesContentPart(p map[string]any) (tokenizerTypes.ContentBlock, error)
 // count, without them.
 func decodeResponsesTools(raw json.RawMessage) (any, error) {
 	if len(raw) == 0 {
-		return nil, nil
+		return nil, nil //nolint:nilnil // No tools field means no tools to render, not an error.
 	}
 	var tools any
 	if err := decodeJSONUseNumber(raw, &tools); err != nil {
