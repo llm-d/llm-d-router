@@ -241,7 +241,7 @@ func NewFlowController(
 		fc.logger.V(logutil.DEFAULT).Info("Starting the cross-replica band demand publisher.",
 			"syncer", cr.Syncer.TypedName(), "scope", cr.Scope, "peerDemandConsumer", readsPeers,
 			"saturationDetectorPeerDemandConsumer", detectorReadsPeers)
-		go publisher.Run(fc.parentCtx)
+		hosting.From(ctx).Go(func() { publisher.Run(fc.parentCtx) })
 	} else {
 		if _, ok := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer); ok {
 			fc.logger.Info("The usage limit policy reads peer demand, but flowControl.crossReplica is not set; "+
@@ -255,7 +255,7 @@ func NewFlowController(
 
 	fc.logger.V(logutil.DEFAULT).Info("Starting the Processor.")
 
-	go fc.processor.Run(fc.parentCtx)
+	hosting.From(ctx).Go(func() { fc.processor.Run(fc.parentCtx) })
 
 	return fc
 }
@@ -493,6 +493,9 @@ func (fc *FlowController) awaitFinalization(
 	reqCtx context.Context,
 	item *internal.FlowItem,
 ) error {
+	hosting.From(reqCtx).Park(func() bool {
+		return reqCtx.Err() != nil || fc.parentCtx.Err() != nil || item.FinalState() != nil
+	})
 	select {
 	case <-reqCtx.Done():
 		// Asynchronous Finalization (Controller-initiated):

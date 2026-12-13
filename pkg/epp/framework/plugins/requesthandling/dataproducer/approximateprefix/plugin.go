@@ -99,7 +99,7 @@ type dataProducer struct {
 	// AddOrUpdate so Extract can ignore stale deletes for a replaced object.
 	registeredEndpoints sync.Map
 	// lifecycleMu orders Extract's registration changes with
-	// CleanUpInactivePods, so the cleanup never removes an endpoint that was
+	// removeInactivePods, so the cleanup never removes an endpoint that was
 	// registered after it checked.
 	lifecycleMu sync.Mutex
 	// peerMerged tracks peer prompt keys already folded into the indexer per
@@ -274,7 +274,9 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 		recent:                newRecentWindow(maxSynced),
 	}
 
-	go p.CleanUpInactivePods(ctx, handle)
+	hosting.From(ctx).Every(ctx, "approximate-prefix-inactive-pods", podActiveCheckInterval, func(ctx context.Context) {
+		p.removeInactivePods(ctx, handle.PodList())
+	})
 
 	return p, nil
 }
@@ -316,21 +318,6 @@ func (p *dataProducer) peerImportOffPath() bool {
 	}
 	_, ok := p.handle.CrossReplicaSyncer().(datalayer.CrossReplicaPeerReader)
 	return ok
-}
-
-// CleanUpInactivePods starts a goroutine that periodically removes inactive pods from the indexer.
-func (p *dataProducer) CleanUpInactivePods(ctx context.Context, handle plugin.Handle) {
-	ticker := hosting.From(ctx).Clock().NewTicker(podActiveCheckInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C():
-			p.removeInactivePods(ctx, handle.PodList())
-		}
-	}
 }
 
 // removeInactivePods drops indexer, recent-window and merged-key state of pods
@@ -664,7 +651,9 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 
 	// Update indexer asynchronously to avoid blocking the request path. The
 	// cell guards against a rollback that lands before this goroutine runs.
-	p.wg.Go(func() {
+	p.wg.Add(1)
+	hosting.From(ctx).Go(func() {
+		defer p.wg.Done()
 		var decodeEntry []blockHash
 		if promptIndexed != nil {
 			defer func() { promptIndexed <- decodeEntry }()
@@ -736,7 +725,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	continuation, _ := plugin.ReadPluginStateKey[*continuationState](p.pluginState, request.RequestID, continuationStateKey)
 	p.pluginState.Delete(request.RequestID)
 	if !responseFailed(response) {
-		p.indexContinuation(request, response, continuation)
+		p.indexContinuation(ctx, request, response, continuation)
 		return
 	}
 

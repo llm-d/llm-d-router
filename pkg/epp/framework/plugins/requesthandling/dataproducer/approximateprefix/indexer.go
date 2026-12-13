@@ -67,7 +67,7 @@ func newIndexer(ctx context.Context, defaultLRUSize int, pluginName, pluginType 
 		logger:         log.FromContext(ctx).WithValues("plugin", pluginName),
 	}
 
-	go i.reportLRUSize(ctx, time.Second)
+	hosting.From(ctx).Every(ctx, "approximate-prefix-lru-size", time.Second, i.reportOnce)
 	return i
 }
 
@@ -237,20 +237,6 @@ func runLength(l *hashLRU, hashes []blockHash) int {
 		}
 	}
 	return held
-}
-
-// reportLRUSize starts a goroutine that periodically reports the LRU cache size metric.
-func (i *indexer) reportLRUSize(ctx context.Context, interval time.Duration) {
-	ticker := hosting.From(ctx).Clock().NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C():
-			i.reportOnce(ctx)
-		}
-	}
 }
 
 func (i *indexer) reportOnce(ctx context.Context) {

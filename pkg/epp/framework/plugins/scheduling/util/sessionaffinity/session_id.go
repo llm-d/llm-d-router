@@ -219,7 +219,7 @@ func NewSessionIDHeader(config SessionIDConfig, profileName string, pluginKey pl
 		pluginState:   plugin.NewPluginState(handle.Context()),
 		host:          hosting.From(handle.Context()),
 	}
-	go s.runEviction(handle.Context(), s.sweepInterval)
+	s.host.Go(func() { s.runEviction(handle.Context(), s.sweepInterval) })
 	return s, nil
 }
 
@@ -462,7 +462,9 @@ func (s *SessionIDHeader) runEviction(ctx context.Context, interval time.Duratio
 	ticker := s.host.Clock().NewTicker(interval)
 	defer ticker.Stop()
 
+	ready := func() bool { return ctx.Err() != nil || len(ticker.C()) > 0 }
 	for {
+		s.host.Park(ready)
 		select {
 		case <-ctx.Done():
 			return

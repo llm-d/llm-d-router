@@ -80,6 +80,7 @@ func (t clockTicker) Channel() <-chan time.Time {
 type Collector struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	host   hosting.Host
 	done   chan struct{}
 }
 
@@ -110,24 +111,35 @@ func (c *Collector) Start(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint,
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
+	c.host = hosting.From(ctx)
 	// Expose every outcome series at zero before the first poll, so a first
 	// error or timeout after a healthy run is a 0 -> 1 step that rate() and
 	// increase() can see, rather than a series born at 1.
 	for _, d := range dispatchers {
 		metrics.InitDataLayerPollMetrics(d.TypedName().Type)
 	}
-	go c.run(ctx, ticker, ep, dispatchers)
+	c.host.Go(func() { c.run(ctx, ticker, ep, dispatchers) })
 	return nil
 }
 
 // Stop cancels the collection goroutine and blocks until it has exited. Idempotent.
 func (c *Collector) Stop() {
 	c.mu.Lock()
-	cancel := c.cancel
+	cancel, host := c.cancel, c.host
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+		host.Park(c.stopped)
 		<-c.done
+	}
+}
+
+func (c *Collector) stopped() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -144,7 +156,9 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		statuses[i].slot = fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(disp.TypedName().Name))
 	}
 
+	ready := func() bool { return ctx.Err() != nil || len(ticker.Channel()) > 0 }
 	for {
+		host.Park(ready)
 		select {
 		case <-ctx.Done():
 			return

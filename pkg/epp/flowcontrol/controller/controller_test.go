@@ -42,6 +42,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/common/clamp"
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller/internal"
@@ -1211,6 +1212,62 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 }
 
 // TestFlowController_WorkerManagement covers the lifecycle of the processor (worker), including startup
+// countingHost counts the goroutines it starts and the waits it is told of.
+type countingHost struct {
+	hosting.Host
+	goes, parks atomic.Int64
+}
+
+func (h *countingHost) Go(fn func()) {
+	h.goes.Add(1)
+	h.Host.Go(fn)
+}
+
+func (h *countingHost) Park(ready func() bool) {
+	h.parks.Add(1)
+	h.Host.Park(ready)
+}
+
+// TestFlowController_BackgroundWorkOnHost checks that the controller starts its processor through the host of its
+// context, and that a request tells the host of its context before it waits for its outcome.
+func TestFlowController_BackgroundWorkOnHost(t *testing.T) {
+	host := &countingHost{Host: hosting.Real()}
+	ctx := hosting.Into(t.Context(), host)
+	itemSubmitted := make(chan struct{}, 1)
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			item.SetHandle(&fwkfcmocks.MockQueueItemHandle{})
+			itemSubmitted <- struct{}{}
+			return nil
+		},
+	}
+	h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute, NoEndpointRequestTTL: time.Minute}, nil, processor)
+	assert.EqualValues(t, 1, host.goes.Load(), "the processor should start on the host")
+	h.mockRegistry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(_ contracts.ActiveFlowConnection) error) error {
+		return fn(&mockActiveFlowConnection{RegistryV: h.mockRegistry, FlowKeyV: key})
+	}
+
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = h.fc.EnqueueAndWait(reqCtx, newTestRequest(defaultFlowKey))
+	}()
+	select {
+	case <-itemSubmitted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for item to be submitted to the processor")
+	}
+	require.Eventually(t, func() bool { return host.parks.Load() >= 1 }, time.Second, time.Millisecond,
+		"the request should park before it waits for its outcome")
+	cancelReq()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for EnqueueAndWait to return after the request was cancelled")
+	}
+}
+
 func TestFlowController_WorkerManagement(t *testing.T) {
 	t.Parallel()
 

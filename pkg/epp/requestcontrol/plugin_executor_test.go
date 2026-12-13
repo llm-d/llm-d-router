@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -153,6 +154,42 @@ func TestDataProducerPluginsWithTimeout_CancelsPluginContext(t *testing.T) {
 	plugin.wg.Wait()
 	assert.ErrorIs(t, plugin.observedCtxErr, context.DeadlineExceeded,
 		"plugin's context should be cancelled with DeadlineExceeded when timeout fires")
+}
+
+// countingHost counts the goroutines it starts and the waits it is told of.
+type countingHost struct {
+	hosting.Host
+	goes, parks atomic.Int64
+}
+
+func (h *countingHost) Go(fn func()) {
+	h.goes.Add(1)
+	h.Host.Go(fn)
+}
+
+func (h *countingHost) Park(ready func() bool) {
+	h.parks.Add(1)
+	h.Host.Park(ready)
+}
+
+// TestDataProducerPluginsWithTimeout_RunsOnHost checks that the producers run on a goroutine of the host of the
+// context, and that the caller tells the host before it waits for them.
+func TestDataProducerPluginsWithTimeout_RunsOnHost(t *testing.T) {
+	host := &countingHost{Host: hosting.Real()}
+	plugin := &ctxObservingPlugin{name: "fast"}
+	plugin.wg.Add(1)
+
+	err := dataProducerPluginsWithTimeout(
+		hosting.Into(context.Background(), host),
+		fwkrh.DataProducerExtensionPoint,
+		time.Second,
+		[]fwkrh.DataProducer{plugin},
+		&fwksched.InferenceRequest{},
+		nil,
+	)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, host.goes.Load(), "the producers should run on the host")
+	assert.EqualValues(t, 1, host.parks.Load(), "the caller should park before it waits for the producers")
 }
 
 func TestDataProducerPluginsWithTimeout_LateAttributeWriteIsSafe(t *testing.T) {

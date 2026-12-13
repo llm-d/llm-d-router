@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer/mocks"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -224,6 +225,41 @@ func TestCollectorCollectsOnTicks(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return atomic.LoadInt64(&source.CallCount) == 2
 	}, 1*time.Second, 2*time.Millisecond, "expected 2 collections")
+}
+
+// countingHost counts the goroutines it starts and the waits it is told of.
+type countingHost struct {
+	hosting.Host
+	goes, parks atomic.Int64
+}
+
+func (h *countingHost) Go(fn func()) {
+	h.goes.Add(1)
+	h.Host.Go(fn)
+}
+
+func (h *countingHost) Park(ready func() bool) {
+	h.parks.Add(1)
+	h.Host.Park(ready)
+}
+
+// TestCollectorRunsOnHost checks that the collector polls on a goroutine of the host of its context, parks before
+// each wait for a tick, and parks in Stop before it waits for that goroutine.
+func TestCollectorRunsOnHost(t *testing.T) {
+	host := &countingHost{Host: hosting.Real()}
+	source := &datasourcemocks.MetricsDataSource{}
+	c := NewCollector()
+	ticker := mocks.NewTicker()
+
+	require.NoError(t, c.Start(hosting.Into(context.Background(), host), ticker, endpoint, []fwkdl.PollingDispatcher{source}))
+	ticker.Tick()
+	require.Eventually(t, func() bool {
+		return atomic.LoadInt64(&source.CallCount) == 1 && host.parks.Load() == 2
+	}, time.Second, 2*time.Millisecond, "the poll loop should park before each wait for a tick")
+
+	c.Stop()
+	assert.EqualValues(t, 1, host.goes.Load(), "the poll loop should start on the host")
+	assert.EqualValues(t, 3, host.parks.Load(), "Stop should park before it waits for the poll loop")
 }
 
 // TestCollectorErrorMetrics confirms Poll/Extract errors increment per-event

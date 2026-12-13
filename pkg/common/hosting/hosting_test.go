@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -62,6 +63,31 @@ func TestOnClockWithTimeoutEndsOnClock(t *testing.T) {
 
 // recordingHost is a host on a fake clock whose deadlines record their time and end only with their parent or their
 // cancel function.
+// TestOnClockEveryRunsOnTicks checks that Every calls fn at each tick of the host's clock, and not after the context
+// ends.
+func TestOnClockEveryRunsOnTicks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := testclock.NewFakeClock(epoch)
+		ctx, cancel := context.WithCancel(t.Context())
+		var calls []time.Time
+		OnClock(clk).Every(ctx, "test", time.Second, func(context.Context) { calls = append(calls, clk.Now()) })
+
+		synctest.Wait()
+		assert.Empty(t, calls, "the first call should wait one interval")
+		clk.Step(time.Second)
+		synctest.Wait()
+		clk.Step(time.Second)
+		synctest.Wait()
+		assert.Equal(t, []time.Time{epoch.Add(time.Second), epoch.Add(2 * time.Second)}, calls)
+
+		cancel()
+		synctest.Wait()
+		clk.Step(time.Second)
+		synctest.Wait()
+		assert.Len(t, calls, 2, "Every should not run after the context ends")
+	})
+}
+
 type recordingHost struct {
 	Host
 	deadlines []time.Time

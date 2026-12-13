@@ -101,7 +101,8 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	// sync.Map before launching it so any cancellation-aware producer finishing
 	// a write cannot race with scheduling over lazy store initialization.
 	request.InitializeAttributeStore()
-	ctx, cancel := hosting.From(ctx).WithTimeout(ctx, timeout)
+	host := hosting.From(ctx)
+	ctx, cancel := host.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	// Snapshot Body and TokenizedRequest struct fields before launching the
@@ -122,11 +123,12 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 	invocations := scopeProducers(ctx, extensionPoint, plugins, request, endpoints)
 	errCh := make(chan error, 1)
 	release := fwkrequest.RetainRequestBody(ctx)
-	go func() {
+	host.Go(func() {
 		defer release()
 		errCh <- runProducers(ctx, extensionPoint, invocations)
-	}()
+	})
 
+	host.Park(func() bool { return len(errCh) > 0 || ctx.Err() != nil })
 	select {
 	case err := <-errCh:
 		return err

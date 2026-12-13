@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/hosting"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
@@ -2152,6 +2153,47 @@ func TestProcessor(t *testing.T) {
 }
 
 // TestProcessor_DropSummary verifies the periodic drop-count accounting introduced in #2101.
+// countingHost counts the goroutines it starts and the waits it is told of.
+type countingHost struct {
+	hosting.Host
+	goes, parks atomic.Int64
+}
+
+func (h *countingHost) Go(fn func()) {
+	h.goes.Add(1)
+	h.Host.Go(fn)
+}
+
+func (h *countingHost) Park(ready func() bool) {
+	h.parks.Add(1)
+	h.Host.Park(ready)
+}
+
+// TestProcessor_BackgroundWorkOnHost checks that the processor starts its cleanup sweep through the host of its
+// context, and tells the host before each wait: the run loop, the sweep, and the run loop's wait for the sweep at
+// shutdown.
+func TestProcessor_BackgroundWorkOnHost(t *testing.T) {
+	h := newTestHarness(t, testCleanupTick)
+	host := &countingHost{Host: hosting.OnClock(h.clock)}
+	ctx, cancel := context.WithCancel(hosting.Into(context.Background(), host))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.processor.Run(ctx)
+	}()
+
+	require.Eventually(t, func() bool { return host.parks.Load() >= 2 }, testWaitTimeout, time.Millisecond,
+		"the run loop and the sweep should each park before they wait")
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("timed out waiting for Run to return")
+	}
+	assert.EqualValues(t, 1, host.goes.Load(), "the cleanup sweep should start on the host")
+	assert.GreaterOrEqual(t, host.parks.Load(), int64(3), "the run loop should park before it waits for the sweep")
+}
+
 func TestProcessor_DropSummary(t *testing.T) {
 	t.Parallel()
 

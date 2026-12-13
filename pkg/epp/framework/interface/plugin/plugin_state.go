@@ -78,7 +78,9 @@ func NewPluginState(ctx context.Context, opts ...PluginStateOption) *PluginState
 	for _, opt := range opts {
 		opt(pluginState)
 	}
-	go pluginState.cleanup(ctx)
+	pluginState.host.Every(ctx, "plugin-state-cleanup", pluginState.cleanupInterval, func(context.Context) {
+		pluginState.cleanStaleRequests()
+	})
 	return pluginState
 }
 
@@ -227,21 +229,6 @@ func (s *PluginState) LastAccessTime(requestID string) (time.Time, bool) {
 		return val.(time.Time), true
 	}
 	return time.Time{}, false
-}
-
-// cleanup periodically deletes data associated with the given requestID.
-func (s *PluginState) cleanup(ctx context.Context) {
-	ticker := s.host.Clock().NewTicker(s.cleanupInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			log.FromContext(ctx).V(logutil.DEFAULT).Info("Shutting down plugin state cleanup")
-			return
-		case <-ticker.C():
-			s.cleanStaleRequests()
-		}
-	}
 }
 
 // cleanStaleRequests iterates through all requests and removes those that haven't been
