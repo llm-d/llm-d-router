@@ -110,8 +110,8 @@ To enable the step, add this block as the first entry under `steps:` in the coor
 | `timeout_header` | `x-llm-d-request-timeout-seconds` | per-request deadline for queued modes |
 | `routes` | none | selects queue and tier per (model, tenant), first match wins, empty fields match anything |
 | `default_queue` | `request-sortedset` | queue for requests matching no route |
-| `objectives` | none | InferenceObjective names stamped per tier, selected by quota classification |
-| `quota` | prefix `quota:`, attribute `userid`, window 300s | reserved concurrency limits per tenant, counters shared with the AP's redis-quota gate. Tenants without an entry are always classified reserved |
+| `objectives` | none | InferenceObjective names stamped per tier, selected by quota classification. Tier names are matched case-insensitively |
+| `quota` | prefix `quota:`, attribute `userid`, window 300s | reserved concurrency limits per tenant, counters shared with the AP's redis-quota gate. Tenants without an entry are always classified reserved. Tenant names in `limits` are matched case-insensitively, while the counter key keeps the tenant as sent |
 | `timeouts` | wait 60s, enqueue 1h | deadline bounds per queued mode. `max_seconds` caps client requested deadlines |
 | `wait_cap_seconds` | none | bounds held wait connections, ending the hold with the 202 response |
 | `fetch_grace_seconds` | 60 | mailbox TTL applied after a delivered fetch or wait. Zero deletes the result on a delivered fetch; a wait delivery keeps it for 5s |
