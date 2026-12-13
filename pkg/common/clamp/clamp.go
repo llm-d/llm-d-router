@@ -62,8 +62,12 @@ func Uint32[T int | int32 | int64](v T) uint32 {
 // MaxDurationSeconds is the largest whole number of seconds a time.Duration can hold.
 const MaxDurationSeconds = int64(math.MaxInt64) / int64(time.Second)
 
-// Seconds converts a non-negative number of seconds to a time.Duration, clamping to
-// MaxDurationSeconds instead of letting the multiplication overflow and wrap negative.
+// Seconds converts a number of seconds to a time.Duration, clamping to 0 if secs is
+// zero or negative and to MaxDurationSeconds instead of letting the multiplication
+// overflow and wrap.
 func Seconds[T int | int32 | int64](secs T) time.Duration {
+	if secs <= 0 {
+		return 0
+	}
 	return time.Duration(min(int64(secs), MaxDurationSeconds)) * time.Second
 }

@@ -29,6 +29,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 )
 
 func TestHostResolver_RawIPPassthrough(t *testing.T) {
@@ -85,7 +87,7 @@ func TestResolveTTLFromEnv(t *testing.T) {
 
 	// A value too large for a time.Duration is clamped, not wrapped negative.
 	t.Setenv(envMoRIIODNSResolveTTLSeconds, strconv.Itoa(math.MaxInt))
-	require.Greater(t, resolveTTLFromEnv(), 24*365*time.Hour)
+	require.Equal(t, clamp.Seconds(math.MaxInt), resolveTTLFromEnv())
 }
 
 func TestResolveTimeoutFromEnv(t *testing.T) {
@@ -103,7 +105,7 @@ func TestResolveTimeoutFromEnv(t *testing.T) {
 
 	// A value too large for a time.Duration is clamped, not wrapped negative.
 	t.Setenv(envMoRIIODNSResolveTimeoutSeconds, strconv.Itoa(math.MaxInt))
-	require.Greater(t, resolveTimeoutFromEnv(), 24*365*time.Hour)
+	require.Equal(t, clamp.Seconds(math.MaxInt), resolveTimeoutFromEnv())
 }
 
 // TestHostResolver_SingleflightDedupe verifies that a cold-start stampede of
