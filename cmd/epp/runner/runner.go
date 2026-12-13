@@ -270,6 +270,8 @@ func (r *Runner) WithCustomCollectors(collectors ...prometheus.Collector) *Runne
 
 // WithClock sets the clock that flow control reads: its enqueue times, request deadlines, queue TTLs and tickers.
 // A program that embeds the runner, such as a simulator, sets it to run flow control on its own time.
+// If clk has the method WithDeadlineCause(context.Context, time.Time, error) (context.Context, context.CancelFunc),
+// flow control makes its request deadlines with it; otherwise a timer of clk ends them.
 // The default is the wall clock.
 func (r *Runner) WithClock(clk clock.WithTicker) *Runner {
 	r.clock = clk

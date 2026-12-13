@@ -67,6 +67,32 @@ func (m *mockSaturationDetector) Saturation(_ context.Context, _ []datalayer.End
 	return 0.0
 }
 
+// deadlineFakeClock is a FakeClock that makes its own context deadlines, as a host that moves its clock only at points
+// it controls does. Its deadlines end only with their parent or their cancel function.
+type deadlineFakeClock struct {
+	*testclock.FakeClock
+
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *deadlineFakeClock) WithDeadlineCause(
+	parent context.Context,
+	d time.Time,
+	_ error,
+) (context.Context, context.CancelFunc) {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, d)
+	c.mu.Unlock()
+	return context.WithCancel(parent)
+}
+
+func (c *deadlineFakeClock) madeDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.deadlines...)
+}
+
 // testHarness holds the `FlowController` and its dependencies under test.
 type testHarness struct {
 	fc  *FlowController
@@ -1044,6 +1070,61 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			assert.Equal(t, types.QueueOutcomeEvictedTTL, outcome)
 			require.NotNil(t, item.FinalState())
 			assert.Equal(t, types.QueueOutcomeEvictedTTL, item.FinalState().Outcome)
+		})
+
+		// Validates that a clock with a WithDeadlineCause method makes both request deadlines, and that flow control then
+		// makes no timer of that clock for the request.
+		t.Run("DeadlinesFromClockWithDeadlineCause", func(t *testing.T) {
+			t.Parallel()
+			start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			clk := &deadlineFakeClock{FakeClock: testclock.NewFakeClock(start)}
+			itemSubmitted := make(chan *internal.FlowItem, 1)
+			processor := &mockProcessor{
+				SubmitFunc: func(item *internal.FlowItem) error {
+					item.SetHandle(&fwkfcmocks.MockQueueItemHandle{})
+					itemSubmitted <- item
+					return nil
+				},
+			}
+			const (
+				requestTTL    = time.Minute
+				sweepInterval = time.Second
+			)
+			h := newUnitHarness(t.Context(), t, &Config{
+				DefaultRequestTTL:     requestTTL,
+				NoEndpointRequestTTL:  requestTTL,
+				ExpiryCleanupInterval: sweepInterval,
+			}, nil, processor, withHarnessClock(clk))
+			h.mockRegistry.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(_ contracts.ActiveFlowConnection) error) error {
+				return fn(&mockActiveFlowConnection{RegistryV: h.mockRegistry, FlowKeyV: key})
+			}
+
+			reqCtx, cancelReq := context.WithCancel(context.Background())
+			var outcome types.QueueOutcome
+			var err error
+			done := make(chan struct{})
+			go func() {
+				outcome, err = h.fc.EnqueueAndWait(reqCtx, newTestRequest(defaultFlowKey))
+				close(done)
+			}()
+
+			select {
+			case <-itemSubmitted:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for item to be submitted to the processor")
+			}
+			assert.Equal(t, []time.Time{start.Add(requestTTL + 2*sweepInterval), start.Add(requestTTL)}, clk.madeDeadlines(),
+				"the clock should make the backstop, then the saturation TTL")
+			assert.False(t, clk.HasWaiters(), "flow control should make no timer of a clock that makes its own deadlines")
+
+			cancelReq()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for EnqueueAndWait to return after the request was cancelled")
+			}
+			assert.ErrorIs(t, err, types.ErrContextCancelled)
+			assert.Equal(t, types.QueueOutcomeEvictedContextCancelled, outcome)
 		})
 
 		// Validates that the Flow Registry lease is held (pinned) for the entire duration of the request, including the
