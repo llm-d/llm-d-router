@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	eppdatalayer "github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -257,6 +259,98 @@ func TestUtilizationFilter_WaitingQueueLeavesDeferredOut(t *testing.T) {
 	assert.Equal(t, []string{"all-deferred", "one-of-two-deferred", "negative-deferred"}, endpointNames(got))
 }
 
+func TestUtilizationFilter_MetricsStaleness(t *testing.T) {
+	kvCap := []condition{condCap(MetricKVCacheUtilization, 0.95)}
+	threshold := &metav1.Duration{Duration: 2 * time.Second}
+	withKV := func(name string, kvCache float64, age time.Duration) scheduling.Endpoint {
+		return newTestEndpointWithMetrics(name, datalayer.Metrics{
+			KVCacheUsagePercent: kvCache,
+			UpdateTime:          time.Now().Add(-age),
+		})
+	}
+	withoutMetrics := func(name string) scheduling.Endpoint {
+		ep := newStubEndpoint(name)
+		ep.metrics = nil
+		return ep
+	}
+
+	tests := []struct {
+		name      string
+		params    parameters
+		endpoints func() []scheduling.Endpoint
+		want      []string
+	}{
+		{
+			name:   "endpoint with stale metrics is dropped",
+			params: parameters{Conditions: kvCap, MetricsStalenessThreshold: threshold},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{withKV("stale", 0.30, 10*time.Second), withKV("fresh", 0.40, 0)}
+			},
+			want: []string{"fresh"},
+		},
+		{
+			name:   "endpoint without metrics is dropped",
+			params: parameters{Conditions: kvCap, MetricsStalenessThreshold: threshold},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{withoutMetrics("no-metrics"), withKV("fresh", 0.40, 0)}
+			},
+			want: []string{"fresh"},
+		},
+		{
+			name:   "endpoint never scraped is dropped",
+			params: parameters{Conditions: kvCap, MetricsStalenessThreshold: threshold},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{newTestEndpoint("never-scraped"), withKV("fresh", 0.40, 0)}
+			},
+			want: []string{"fresh"},
+		},
+		{
+			name:   "fresh endpoints are judged by the conditions only",
+			params: parameters{Conditions: kvCap, MetricsStalenessThreshold: threshold},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{withKV("full", 0.96, 0), withKV("fresh", 0.40, 0)}
+			},
+			want: []string{"fresh"},
+		},
+		{
+			name:   "unset threshold keeps stale endpoints",
+			params: parameters{Conditions: kvCap},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{withKV("stale", 0.30, 10*time.Second), withoutMetrics("no-metrics")}
+			},
+			want: []string{"stale", "no-metrics"},
+		},
+		{
+			name:   "all stale without fallback returns no endpoints",
+			params: parameters{Conditions: kvCap, MetricsStalenessThreshold: threshold},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{withKV("stale-a", 0.30, 10*time.Second), withKV("stale-b", 0.10, 3*time.Second)}
+			},
+			want: []string{},
+		},
+		{
+			name:   "all stale with fallback returns the candidates",
+			params: parameters{Conditions: kvCap, MetricsStalenessThreshold: threshold, FallbackOnEmpty: true},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{withKV("stale-a", 0.30, 10*time.Second), withKV("stale-b", 0.10, 3*time.Second)}
+			},
+			want: []string{"stale-a", "stale-b"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := testutils.NewTestContext(t)
+			filter, err := NewUtilizationFilter("", test.params)
+			require.NoError(t, err)
+
+			got := filter.Filter(ctx, nil, test.endpoints())
+
+			assert.Equal(t, test.want, endpointNames(got))
+		})
+	}
+}
+
 func TestNewUtilizationFilter_InvalidParameters(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -268,6 +362,14 @@ func TestNewUtilizationFilter_InvalidParameters(t *testing.T) {
 		{name: "missing maxValue", params: parameters{Conditions: []condition{{Metric: MetricActiveRequests}}}},
 		{name: "negative maxValue", params: parameters{Conditions: []condition{condCap(MetricActiveRequests, -1)}}},
 		{name: "kv-cache maxValue above 1", params: parameters{Conditions: []condition{condCap(MetricKVCacheUtilization, 80)}}},
+		{name: "zero metricsStalenessThreshold", params: parameters{
+			Conditions:                []condition{condCap(MetricKVCacheUtilization, 0.95)},
+			MetricsStalenessThreshold: &metav1.Duration{},
+		}},
+		{name: "negative metricsStalenessThreshold", params: parameters{
+			Conditions:                []condition{condCap(MetricKVCacheUtilization, 0.95)},
+			MetricsStalenessThreshold: &metav1.Duration{Duration: -time.Second},
+		}},
 	}
 
 	for _, test := range tests {
@@ -293,6 +395,26 @@ func TestUtilizationFilter_Factory(t *testing.T) {
 	require.Len(t, filter.conditions, 2)
 	assert.Equal(t, MetricRunningRequests, filter.conditions[0].Metric)
 	assert.Equal(t, 40.0, *filter.conditions[0].MaxValue)
+}
+
+// TestUtilizationFilter_FactoryMetricsStalenessThreshold decodes the
+// parameters the way the config loader does.
+func TestUtilizationFilter_FactoryMetricsStalenessThreshold(t *testing.T) {
+	ctx := testutils.NewTestContext(t)
+
+	p, err := Factory("pre-affinity-guard", fwkplugin.StrictDecoder(json.RawMessage(
+		`{"conditions": [{"metric": "kv-cache-utilization", "maxValue": 0.95}], "metricsStalenessThreshold": "2s"}`)),
+		testutils.NewTestHandle(ctx))
+	require.NoError(t, err)
+	filter, ok := p.(*UtilizationFilter)
+	require.True(t, ok)
+
+	got := filter.Filter(ctx, nil, []scheduling.Endpoint{
+		newTestEndpointWithMetrics("stale", datalayer.Metrics{KVCacheUsagePercent: 0.30, UpdateTime: time.Now().Add(-3 * time.Second)}),
+		newTestEndpointWithMetrics("fresh", datalayer.Metrics{KVCacheUsagePercent: 0.40, UpdateTime: time.Now()}),
+	})
+
+	assert.Equal(t, []string{"fresh"}, endpointNames(got))
 }
 
 func TestUtilizationFilter_FactoryRejectsMissingParameters(t *testing.T) {
