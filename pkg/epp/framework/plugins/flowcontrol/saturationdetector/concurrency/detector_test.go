@@ -501,14 +501,19 @@ func TestDetector_PeerDispatches(t *testing.T) {
 		want      float64
 		wantReads int
 	}{
-		{name: "peer_dispatches_count_as_pending", mode: modeRequests,
-			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
+		// Local dispatch reservations no longer contribute: InFlightLoad
+		// includes pick-time reservations, so the local pick-to-PreRequest
+		// window is already counted through the load attribute. Peer
+		// dispatches still count: the local attribute does not include other
+		// replicas' requests.
+		{name: "peer_dispatches_count_toward_saturation", mode: modeRequests,
+			peers: &fakePeers{dispatching: 3, current: true}, want: 3.0 / 8, wantReads: 1},
 		{name: "stale_peer_view_is_ignored", mode: modeRequests,
-			peers: &fakePeers{dispatching: 3}, want: 2.0 / 8, wantReads: 1},
+			peers: &fakePeers{dispatching: 3}, want: 0.0, wantReads: 1},
 		{name: "peer_count_above_capacity_saturates_without_overflowing", mode: modeRequests,
-			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 10.0 / 8, wantReads: 1},
+			peers: &fakePeers{dispatching: math.MaxUint64, current: true}, want: 8.0 / 8, wantReads: 1},
 		{name: "hybrid_counts_peer_dispatches_in_the_request_ratio", mode: modeHybrid,
-			peers: &fakePeers{dispatching: 3, current: true}, want: 5.0 / 8, wantReads: 1},
+			peers: &fakePeers{dispatching: 3, current: true}, want: 3.0 / 8, wantReads: 1},
 		{name: "tokens_mode_does_not_read_peer_dispatches", mode: modeTokens,
 			peers: &fakePeers{dispatching: 3, current: true}, want: 0},
 	}
@@ -530,7 +535,7 @@ func TestDetector_NilPeerViewClearsThePeers(t *testing.T) {
 	d := newDetectorWithLocalReservations(modeRequests)
 	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
 	d.SetPeerDemand(nil)
-	require.InDelta(t, 2.0/8, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+	require.InDelta(t, 0.0, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
 }
 
 // TestDetector_Lifecycle verifies the full state transition cycle.
