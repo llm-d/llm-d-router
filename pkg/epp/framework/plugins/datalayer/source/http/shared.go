@@ -63,6 +63,10 @@ func newSharedScrape(ttl time.Duration) *sharedScrape {
 // caller still stops waiting when its own ctx is done. A fetch in flight at
 // shutdown can therefore run for up to defaultStepTimeout after it.
 func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.Context) (any, error)) (any, error) {
+	// A cancelled caller gets neither a cached result nor a detached fetch.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e, ok := s.lookup(key); ok {
 		return e.value, e.err
 	}

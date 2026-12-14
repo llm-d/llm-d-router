@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -213,65 +214,89 @@ func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 }
 
 func TestSharedScrape_CoalescesConcurrentMisses(t *testing.T) {
-	cl := newCountingClient()
-	cl.gate = make(chan struct{})
-	cl.entered = make(chan struct{}, 8)
-	ds, _ := newSharedDS(cl, 500*time.Millisecond)
-	eps := rankEndpoints("10.0.0.1:9080", 8)
+	synctest.Test(t, func(t *testing.T) {
+		cl := newCountingClient()
+		cl.gate = make(chan struct{})
+		cl.entered = make(chan struct{}, 8)
+		ds, _ := newSharedDS(cl, 500*time.Millisecond)
+		eps := rankEndpoints("10.0.0.1:9080", 8)
 
-	var wg sync.WaitGroup
-	errs := make([]error, len(eps))
-	vals := make([]int, len(eps))
-	for i, ep := range eps {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			vals[i], errs[i] = ds.Poll(context.Background(), ep)
-		}()
-	}
-	<-cl.entered
-	// Let the other goroutines reach the in-flight request before releasing it.
-	time.Sleep(50 * time.Millisecond)
-	close(cl.gate)
-	wg.Wait()
+		var wg sync.WaitGroup
+		errs := make([]error, len(eps))
+		vals := make([]int, len(eps))
+		for i, ep := range eps {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				vals[i], errs[i] = ds.Poll(t.Context(), ep)
+			}()
+		}
+		<-cl.entered
+		// Every other goroutine blocks on the in-flight request before it is released.
+		synctest.Wait()
+		close(cl.gate)
+		wg.Wait()
 
-	for i := range eps {
-		require.NoError(t, errs[i])
-		assert.Equal(t, 1, vals[i])
-	}
-	assert.Equal(t, 1, cl.count(sharedTestURL))
+		for i := range eps {
+			require.NoError(t, errs[i])
+			assert.Equal(t, 1, vals[i])
+		}
+		assert.Equal(t, 1, cl.count(sharedTestURL))
+	})
 }
 
 func TestSharedScrape_CancelledLeaderDoesNotFailWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl := newCountingClient()
+		cl.gate = make(chan struct{})
+		cl.entered = make(chan struct{}, 1)
+		ds, _ := newSharedDS(cl, 500*time.Millisecond)
+		eps := rankEndpoints("10.0.0.1:9080", 2)
+
+		leaderCtx, cancelLeader := context.WithCancel(t.Context())
+		leaderErr := make(chan error, 1)
+		go func() {
+			_, err := ds.Poll(leaderCtx, eps[0])
+			leaderErr <- err
+		}()
+		<-cl.entered
+
+		waiter := make(chan error, 1)
+		var waiterVal int
+		go func() {
+			var err error
+			waiterVal, err = ds.Poll(t.Context(), eps[1])
+			waiter <- err
+		}()
+		// The waiter joins the in-flight request before the leader is cancelled.
+		synctest.Wait()
+		cancelLeader()
+		require.ErrorIs(t, <-leaderErr, context.Canceled)
+
+		close(cl.gate)
+		require.NoError(t, <-waiter)
+		assert.Equal(t, 1, waiterVal)
+		assert.Equal(t, 1, cl.count(sharedTestURL))
+	})
+}
+
+// A caller whose context is already cancelled gets its context error: it does
+// not read a cached result or start a fetch.
+func TestSharedScrape_CancelledCallerSkipsCacheAndFetch(t *testing.T) {
 	cl := newCountingClient()
-	cl.gate = make(chan struct{})
-	cl.entered = make(chan struct{}, 1)
 	ds, _ := newSharedDS(cl, 500*time.Millisecond)
 	eps := rankEndpoints("10.0.0.1:9080", 2)
 
-	leaderCtx, cancelLeader := context.WithCancel(context.Background())
-	leaderErr := make(chan error, 1)
-	go func() {
-		_, err := ds.Poll(leaderCtx, eps[0])
-		leaderErr <- err
-	}()
-	<-cl.entered
+	_, err := ds.Poll(t.Context(), eps[0])
+	require.NoError(t, err)
 
-	waiter := make(chan error, 1)
-	var waiterVal int
-	go func() {
-		var err error
-		waiterVal, err = ds.Poll(context.Background(), eps[1])
-		waiter <- err
-	}()
-	time.Sleep(20 * time.Millisecond)
-	cancelLeader()
-	require.ErrorIs(t, <-leaderErr, context.Canceled)
-
-	close(cl.gate)
-	require.NoError(t, <-waiter)
-	assert.Equal(t, 1, waiterVal)
-	assert.Equal(t, 1, cl.count(sharedTestURL))
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = ds.Poll(cancelled, eps[1])
+	require.ErrorIs(t, err, context.Canceled, "cache hit")
+	_, err = ds.Poll(cancelled, rankEndpoints("10.0.0.2:9080", 1)[0])
+	require.ErrorIs(t, err, context.Canceled, "cache miss")
+	assert.Equal(t, 1, cl.total(), "the cancelled calls do not fetch")
 }
 
 func TestSharedScrape_SweepsExpiredEntries(t *testing.T) {
