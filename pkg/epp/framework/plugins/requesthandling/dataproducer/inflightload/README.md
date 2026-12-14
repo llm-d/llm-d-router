@@ -59,6 +59,12 @@ duration at four output tokens per second, capped at 16,384, and do not use the
 bucket. Their prompt and hotwords contribute input tokens, and
 `max_completion_tokens` is applied per 30-second audio chunk with a 1-second
 split window, matching vLLM's chunking.
+Chat-completions requests that ask for audio output (`modalities` including
+`audio`) scale the text estimate by 2 to charge the Talker's codec-frame work,
+which runs one frame per generated token (Qwen3-Omni). Both caps bound the token
+count before the scale. An omitted `modalities` field is treated as text-only;
+some engines (vLLM-Omni) default it to include audio, which the request alone
+cannot reveal.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
 
