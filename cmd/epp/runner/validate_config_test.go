@@ -95,6 +95,7 @@ func TestValidateConfig(t *testing.T) {
 		endpointSelector    string
 		endpointTargetPorts []int
 		objectivesFile      string
+		allowExperimental   bool
 		wantErr             string
 	}{
 		{
@@ -167,6 +168,14 @@ func TestValidateConfig(t *testing.T) {
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
+		{
+			name: "k8s peer discovery in file-discovery mode",
+			configText: strings.Replace(peersConfig("peers"), "- type: approx-prefix-cache-producer",
+				"- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+"\n- type: approx-prefix-cache-producer", 1) +
+				"    endpoints:\n      pluginRef: file-disc\n",
+			poolNamespace:     "peer-ns",
+			allowExperimental: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -186,6 +195,7 @@ func TestValidateConfig(t *testing.T) {
 			opts.EndpointTargetPorts = tc.endpointTargetPorts
 			opts.ObjectivesFile = tc.objectivesFile
 			opts.ValidateConfig = true
+			opts.AllowExperimentalPlugins = tc.allowExperimental
 
 			r := NewRunner()
 			rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)

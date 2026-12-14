@@ -474,9 +474,11 @@ at startup naming these inactive features.
 
 Data layer notification sources, such as `k8s-notification-source` and the
 Pod source `k8s-peer-discovery` registers, still run in file discovery mode.
-The EPP starts a manager that runs only their watches in the EPP namespace,
-so it needs Kubernetes API access (in-cluster or a kubeconfig) and RBAC to
-list and watch those objects.
+The EPP starts a manager that runs only their watches. As in Kubernetes mode,
+Pods are watched in the namespace set by `--pool-namespace` and other kinds
+cluster-wide. The EPP needs Kubernetes API access (in-cluster or a kubeconfig)
+and RBAC to list and watch those objects, and it reports ready only after each
+source has processed its initial list.
 
 ### Pool namespace
 

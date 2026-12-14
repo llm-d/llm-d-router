@@ -35,12 +35,14 @@ import (
 	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -1470,17 +1472,31 @@ func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
 	), nil
 }
 
-// newNotificationManager returns a manager for file-discovery mode that runs only the data layer
-// notification watches, scoped to namespace, with no leader election, metrics or probe server.
-func newNotificationManager(namespace string) (ctrl.Manager, error) {
+// bindFileModeNotifications binds the data layer notification sources, such as the Pod source
+// k8s-peer-discovery registers, to a manager that only runs their watches, since file-discovery
+// mode has no EPP controller manager. It returns nil when no source is configured. As in
+// Kubernetes mode, Pods are watched in namespace and other kinds cluster-wide.
+func (r *Runner) bindFileModeNotifications(namespace string) (ctrl.Manager, error) {
+	if !r.dlRuntime.HasNotificationSources() {
+		return nil, nil //nolint:nilnil // no notification source is not an error
+	}
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
 		return nil, fmt.Errorf("notification sources need Kubernetes API access: %w", err)
 	}
-	return ctrl.NewManager(cfg, ctrl.Options{
-		Cache:   ctrlcache.Options{DefaultNamespaces: map[string]ctrlcache.Config{namespace: {}}},
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Cache: ctrlcache.Options{ByObject: map[client.Object]ctrlcache.ByObject{
+			&corev1.Pod{}: {Namespaces: map[string]ctrlcache.Config{namespace: {}}},
+		}},
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := r.dlRuntime.BindNotificationSources(mgr); err != nil {
+		return nil, fmt.Errorf("failed to bind notification sources: %w", err)
+	}
+	return mgr, nil
 }
 
 // validateConfig runs the configuration checks of a real start against an
@@ -1609,16 +1625,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	if err != nil {
 		return err
 	}
-	// File mode has no EPP controller manager, so notification sources, such as the Pod source
-	// k8s-peer-discovery registers, get a manager that only runs their watches.
-	var notificationMgr ctrl.Manager
-	if r.dlRuntime.HasNotificationSources() {
-		if notificationMgr, err = newNotificationManager(namespace); err != nil {
-			return err
-		}
-		if err := r.dlRuntime.BindNotificationSources(notificationMgr); err != nil {
-			return fmt.Errorf("failed to bind notification sources: %w", err)
-		}
+	notificationMgr, err := r.bindFileModeNotifications(namespace)
+	if err != nil {
+		return err
 	}
 	// Syncers start before newServerRunner, whose flow control publisher uses them right away.
 	if err := r.dlRuntime.StartCrossReplicaSync(r.servingCtx); err != nil {
@@ -1653,6 +1662,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	isLeader := &atomic.Bool{}
 	isLeader.Store(true)
 
+	readinessCheckers := append(pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()), extProcReadiness{serverRunner})
+	if notificationMgr != nil {
+		// As in Kubernetes mode, stay not ready until every source has processed its initial list.
+		readinessCheckers = append(readinessCheckers, r.dlRuntime)
+	}
 	healthSrv := grpc.NewServer()
 	healthPb.RegisterHealthServer(healthSrv, &healthServer{
 		logger:                ctrl.Log.WithName("health"),
@@ -1660,8 +1674,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		isLeader:              isLeader,
 		leaderElectionEnabled: false,
 		supporters:            r.appProtocolSupporters(),
-		readinessCheckers: append(pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
-			extProcReadiness{serverRunner}),
+		readinessCheckers:     readinessCheckers,
 	})
 
 	g := newRunnableGroup()
