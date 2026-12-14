@@ -27,7 +27,36 @@ import (
 // map keys at every depth on Marshal, which would reorder free-form content
 // such as tools[].function.parameters that chat templates render verbatim.
 // Each caller passes the set of fields it reads.
+//
+// Non-inspected json.RawMessage values alias raw with capacity capped at
+// length. Callers must not mutate raw or any returned json.RawMessage in
+// place; replace the map entry to modify a field.
 func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]any, error) {
+	var parsed map[string]any
+	ok, err := VisitJSONObject(raw, func(k string, v json.RawMessage, _ bool) error {
+		if parsed == nil {
+			parsed = make(map[string]any, 8)
+		}
+		if _, inspect := inspected[k]; !inspect {
+			parsed[k] = v
+			return nil
+		}
+		var decoded any
+		if err := json.Unmarshal(v, &decoded); err != nil {
+			return err
+		}
+		parsed[k] = decoded
+		return nil
+	})
+	// Fall through to json.Unmarshal on a callback error too. A later duplicate
+	// key can override an inspected value that failed to decode.
+	if ok && err == nil {
+		if parsed == nil {
+			return make(map[string]any), nil
+		}
+		return parsed, nil
+	}
+
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, err
@@ -35,7 +64,7 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 	if fields == nil {
 		return nil, errors.New("request body is not a JSON object")
 	}
-	parsed := make(map[string]any, len(fields))
+	parsed = make(map[string]any, len(fields))
 	for k, v := range fields {
 		if _, ok := inspected[k]; !ok {
 			parsed[k] = v

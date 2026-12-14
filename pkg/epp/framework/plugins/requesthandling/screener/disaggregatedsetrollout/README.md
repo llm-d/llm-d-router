@@ -356,7 +356,7 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`. |
+| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
@@ -403,8 +403,9 @@ filter then rejects the request with HTTP 429 although capacity exists.
   limits stay in the guard's config, so the two cannot drift apart. Only
   endpoints in `scope` count as room.
 - The guard must fail closed: a filter that returns every endpoint when all
-  are full never shows a full revision. A `concurrency-detector` with
-  `failOpen` unset or `true` is rejected at startup.
+  are full never shows a full revision. A `utilization-detector`, or a
+  `concurrency-detector` with `failOpen` unset or `true`, is rejected at
+  startup.
 - Nothing is stored: the next request is drawn again as usual, so only the
   overflowed request leaves the drawn revision.
 - When no revision has room, the drawn revision is kept. A strict revision

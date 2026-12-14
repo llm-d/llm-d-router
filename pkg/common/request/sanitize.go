@@ -60,8 +60,9 @@ func (p BodyFieldsSanitizationPolicy) Effective() BodyFieldsSanitizationPolicy {
 }
 
 // Top-level request fields that only a trusted caller may set on an external
-// text route. FieldPromptTokenIDs, FieldKVTransferParams, and
-// FieldECTransferParams are declared in constants.go.
+// text route. FieldPromptTokenIDs, FieldKVTransferParams,
+// FieldECTransferParams, and the SGLang bootstrap fields are declared in
+// constants.go.
 const (
 	FieldPromptRenderFingerprint = "prompt_render_fingerprint"
 	FieldRenderFingerprint       = "render_fingerprint"
@@ -74,6 +75,9 @@ const (
 //
 // Removing kv_transfer_params at the top level also removes nested fields such
 // as kv_transfer_params.prompt_token_ids and do_remote_prefill/do_remote_decode.
+// An SGLang decode server reads bootstrap_host, bootstrap_port, and
+// bootstrap_room at the top level and pulls the KV blocks of that room from
+// that host and port.
 // FindExternalTextFields and StripExternalTextFields also cover the copies of
 // the transfer fields in nestedTransferParams.
 var ExternalTextRouteSanitizedFields = []string{
@@ -83,13 +87,22 @@ var ExternalTextRouteSanitizedFields = []string{
 	FieldKVTransferParams,
 	FieldECTransferParams,
 	FieldInputIDs,
+	FieldBootstrapHost,
+	FieldBootstrapPort,
+	FieldBootstrapRoom,
 }
 
 // transferParams lists the fields that name the peer from which a model
-// server pulls KV blocks (kv_transfer_params) or encoder outputs
-// (ec_transfer_params). Only the Coordinator, the EPP plugins, and the sidecar
-// may write them.
-var transferParams = []string{FieldKVTransferParams, FieldECTransferParams}
+// server pulls KV blocks (kv_transfer_params and the SGLang bootstrap fields)
+// or encoder outputs (ec_transfer_params). Only the Coordinator, the EPP
+// plugins, and the sidecar may write them.
+var transferParams = []string{
+	FieldKVTransferParams,
+	FieldECTransferParams,
+	FieldBootstrapHost,
+	FieldBootstrapPort,
+	FieldBootstrapRoom,
+}
 
 // nestedTransferParams lists router-owned keys inside nested vLLM extra-arg
 // maps. The vLLM engine reads kv_transfer_params, ec_transfer_params, and

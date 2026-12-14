@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +62,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
@@ -775,6 +778,31 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "Success - grpcAllowedMethods defaults to the health checks",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Empty(t, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/grpc.health.v1.Health/Check"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+			},
+		},
+		{
+			name:       "Success - grpcAllowedMethods adds a method",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - /vllm.Control/GetModelInfo\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Equal(t, []string{"/vllm.Control/GetModelInfo"}, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/Shutdown"))
+			},
+		},
+		{
+			name:       "Error - grpcAllowedMethods entry without a leading slash",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - vllm.Control/GetModelInfo\n",
+			wantErr:    true,
+		},
+		{
 			name:       "Success - Default Scorer Weight",
 			configText: successWithNoWeightText,
 			wantErr:    false,
@@ -1041,6 +1069,11 @@ func TestInstantiateAndConfigure(t *testing.T) {
 		{
 			name:       "Error (Scheduling) - Two Pickers in One Profile",
 			configText: errorTwoPickersText,
+			wantErr:    true,
+		},
+		{
+			name:       "Error (Scheduling) - Duplicate PluginRef in One Profile",
+			configText: errorDuplicatePluginRefInProfileText,
 			wantErr:    true,
 		},
 		{
@@ -1477,6 +1510,47 @@ schedulingProfiles:
 				require.Equal(t, []string{tc.wantPicker}, pickers, "profile %q", last.Name)
 			}
 		})
+	}
+}
+
+func TestDefaultProfileKeepsConfigOrder(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(bylabel.DecodeRoleType, fwkplugin.StabilityStable, bylabel.DecodeRoleFactory)
+	fwkplugin.Register(bylabel.PrefillRoleType, fwkplugin.StabilityStable, bylabel.PrefillRoleFactory)
+
+	const configText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- name: first-filter
+  type: decode-filter
+- name: second-filter
+  type: prefill-filter
+- name: first-scorer
+  type: test-scorer
+- name: second-scorer
+  type: test-scorer
+- name: picker
+  type: test-picker
+`
+	want := []string{"first-filter", "second-filter", "first-scorer", "second-scorer", "picker"}
+
+	logger := logging.NewTestLogger()
+	// The loader keeps plugins in a map, so repeat to cover its iteration orders.
+	for range 20 {
+		rawConfig, _, err := LoadRawConfig([]byte(configText), logger)
+		require.NoError(t, err)
+		handle := testutils.NewTestHandle(t.Context())
+		_, err = InstantiateAndConfigure(rawConfig, handle, logger)
+		require.NoError(t, err)
+
+		require.Len(t, rawConfig.SchedulingProfiles, 1)
+		got := make([]string, 0, len(rawConfig.SchedulingProfiles[0].Plugins))
+		for _, ref := range rawConfig.SchedulingProfiles[0].Plugins {
+			got = append(got, ref.PluginRef)
+		}
+		require.Equal(t, want, got)
 	}
 }
 
@@ -2236,4 +2310,151 @@ func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, writer.String(), "DEPRECATION")
 	})
+}
+
+func TestLoadTrustedCallerAuth_Success(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const (
+		keyOne  = "test-epp-trusted-caller-key-0001"
+		keyTwo  = "test-epp-trusted-caller-key-0002"
+		fileKey = "test-epp-trusted-caller-file-001"
+	)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SECRET", keyOne+"\n"+keyTwo+"\n")
+	secretFile := filepath.Join(t.TempDir(), "secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte(fileKey+"\n"), 0o600))
+
+	tests := []struct {
+		name         string
+		configSuffix string
+		wantSkew     time.Duration
+		verifyKey    []byte
+	}{
+		{
+			name:         "secret_env_default_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n",
+			wantSkew:     reqcommon.DefaultTrustedCallerAuthMaxSkew,
+			verifyKey:    []byte(keyTwo),
+		},
+		{
+			name:         "secret_env_custom_skew_with_reject",
+			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n    maxClockSkew: 30s\n",
+			wantSkew:     30 * time.Second,
+			verifyKey:    []byte(keyOne),
+		},
+		{
+			name:         "secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + secretFile + "\n    maxClockSkew: 90s\n",
+			wantSkew:     90 * time.Second,
+			verifyKey:    []byte(fileKey),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			rawCfg, _, err := LoadRawConfig([]byte(successSchedulerConfigText+tc.configSuffix), logger)
+			require.NoError(t, err)
+
+			handle := testutils.NewTestHandle(t.Context())
+			cfg, err := InstantiateAndConfigure(rawCfg, handle, logger)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.TrustedCallerAuth)
+			require.Equal(t, tc.wantSkew, cfg.TrustedCallerAuth.MaxClockSkew())
+
+			signer, err := reqcommon.NewTrustedCallerAuth([][]byte{tc.verifyKey}, tc.wantSkew)
+			require.NoError(t, err)
+			now := time.Unix(1764878400, 0)
+			sig := signer.SignAt("decode", now, []byte(`{"model":"m"}`))
+			require.NoError(t, cfg.TrustedCallerAuth.VerifyAt(sig, "decode", []byte(`{"model":"m"}`), now))
+		})
+	}
+}
+
+func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const validKey = "test-epp-trusted-caller-valid-01"
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_VALID", validKey)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_EMPTY", "   \n")
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SHORT", "too-short")
+	tmpDir := t.TempDir()
+	validFile := filepath.Join(tmpDir, "valid-secret")
+	require.NoError(t, os.WriteFile(validFile, []byte(validKey+"\n"), 0o600))
+	emptyFile := filepath.Join(tmpDir, "empty-secret")
+	require.NoError(t, os.WriteFile(emptyFile, []byte("\n"), 0o600))
+	missingFile := filepath.Join(tmpDir, "missing-secret")
+
+	tests := []struct {
+		name         string
+		configSuffix string
+		wantErr      string
+	}{
+		{
+			name:         "neither_secret_env_nor_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth: {}\n",
+			wantErr:      "requires secretEnv or secretFile",
+		},
+		{
+			name:         "both_secret_env_and_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    secretFile: " + validFile + "\n",
+			wantErr:      "mutually exclusive",
+		},
+		{
+			name:         "combined_with_trust_caller_policy",
+			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n",
+			wantErr:      "cannot be combined with bodyFieldsSanitizationPolicy: trustCaller",
+		},
+		{
+			name:         "zero_max_clock_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 0s\n",
+			wantErr:      "maxClockSkew must be at least",
+		},
+		{
+			name:         "sub_second_max_clock_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 500ms\n",
+			wantErr:      "maxClockSkew must be at least",
+		},
+		{
+			name:         "unset_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_UNSET_4824\n",
+			wantErr:      "is not set",
+		},
+		{
+			name:         "empty_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_EMPTY\n",
+			wantErr:      "secret is empty",
+		},
+		{
+			name:         "short_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SHORT\n",
+			wantErr:      "at least 32 bytes",
+		},
+		{
+			name:         "missing_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + missingFile + "\n",
+			wantErr:      "read trusted caller auth secret file",
+		},
+		{
+			name:         "empty_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + emptyFile + "\n",
+			wantErr:      "secret is empty",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			rawCfg, _, err := LoadRawConfig([]byte(successSchedulerConfigText+tc.configSuffix), logger)
+			require.NoError(t, err)
+
+			handle := testutils.NewTestHandle(t.Context())
+			_, err = InstantiateAndConfigure(rawCfg, handle, logger)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

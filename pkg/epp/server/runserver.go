@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -103,6 +104,8 @@ type ExtProcServerRunner struct {
 	// keepaliveTime and keepaliveTimeout are overridden only by tests.
 	keepaliveTime    time.Duration
 	keepaliveTimeout time.Duration
+
+	serving atomic.Bool
 }
 
 // NewExtProcServerRunner builds a runner from the runtime options plus the dependencies the
@@ -179,21 +182,14 @@ func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	}, nil, nil, nil, nil, nil)
 }
 
-// SetupWithManager sets up the runner with the given manager.
+// SetupWithManager registers the InferenceObjective and InferenceModelRewrite
+// reconcilers when the EPP serves an InferencePool. The endpoint discovery
+// plugin watches the pool and its Pods.
 func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
-	// Create the controllers and register them with the manager
 	// When PopulateNonLeaderDatastore is set the reconcilers run on every
 	// replica (not just the leader) so non-leaders keep a populated datastore.
 	runOnNonLeaders := r.ControllerCfg.PopulateNonLeaderDatastore
 	if r.ControllerCfg.startCrdReconcilers {
-		if err := (&controller.InferencePoolReconciler{
-			Datastore:       r.Datastore,
-			Reader:          mgr.GetClient(),
-			RunOnNonLeaders: runOnNonLeaders,
-		}).SetupWithManager(mgr); err != nil {
-			return fmt.Errorf("failed setting up InferencePoolReconciler - %w", err)
-		}
-
 		if r.ControllerCfg.hasInferenceObjective {
 			if err := (&controller.InferenceObjectiveReconciler{
 				Datastore:                r.Datastore,
@@ -217,14 +213,6 @@ func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
 				return fmt.Errorf("failed setting up InferenceModelRewriteReconciler - %w", err)
 			}
 		}
-	}
-
-	if err := (&controller.PodReconciler{
-		Datastore:       r.Datastore,
-		Reader:          mgr.GetClient(),
-		RunOnNonLeaders: runOnNonLeaders,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("failed setting up PodReconciler - %w", err)
 	}
 	return nil
 }
@@ -251,6 +239,10 @@ func KeepaliveEnforcementPolicy() grpc.ServerOption {
 		PermitWithoutStream: true,
 	})
 }
+
+// Serving reports whether the ext-proc gRPC server has finished its setup (TLS
+// credentials, gRPC server, listener) and is serving.
+func (r *ExtProcServerRunner) Serving() bool { return r.serving.Load() }
 
 // AsRunnable returns a Runnable that can be used to start the ext-proc gRPC server.
 // The runnable implements LeaderElectionRunnable with leader election disabled.
@@ -358,11 +350,20 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			healthcheck.SetServingStatus(svcName, healthgrpc.HealthCheckResponse_SERVING)
 		}
 
-		// Forward to the gRPC runnable.
-		if r.GrpcListener != nil {
-			return runnable.GRPCServerOnListener("ext-proc", srv, r.GrpcListener).Start(ctx)
+		// Bind only after TLS setup, so the port refuses connections until the
+		// server can answer them.
+		lis := r.GrpcListener
+		if lis == nil {
+			var err error
+			lis, err = net.Listen("tcp", fmt.Sprintf(":%d", r.GrpcPort))
+			if err != nil {
+				return fmt.Errorf("ext-proc gRPC server failed to listen - %w", err)
+			}
 		}
-		return runnable.GRPCServer("ext-proc", srv, r.GrpcPort).Start(ctx)
+		// Readiness depends on this flag.
+		r.serving.Store(true)
+		defer r.serving.Store(false)
+		return runnable.GRPCServerOnListener("ext-proc", srv, lis).Start(ctx)
 	}))
 }
 

@@ -114,8 +114,8 @@ type Config struct {
 	PeakPrefillThroughput float64 `json:"peakPrefillThroughput,omitempty"`
 
 	// TTFTEstimate selects how to compute the TTFT when the source is set to prefillThroughput.
-	// TTFTEstimateBackLog (default) only accounts inFlightTokens and TTFTEstimateFull also handles
-	// the request's uncached tokens.
+	// TTFTEstimateFull (default) accounts for inFlightTokens, the request's uncached tokens,
+	// and queue wait; TTFTEstimateBackLog accounts only for inFlightTokens.
 	TTFTEstimate TTFTEstimate `json:"ttftEstimate,omitempty"`
 
 	// MaxNumSeqs is the model server's limit on running requests (vLLM
@@ -127,6 +127,12 @@ type Config struct {
 	// an endpoint's waiting requests wait for KV cache. With TTFTEstimateFull, a
 	// value > 0 adds their wait to the estimate; 0 leaves it out. Default: 0.95.
 	QueueWaitKVCacheThreshold float64 `json:"queueWaitKVCacheThreshold,omitempty"`
+
+	// MaxColdKVCacheUsage is the KV cache usage ceiling, in [0, 1], for non-sticky
+	// endpoints considered by the TTFT load gate. Non-sticky endpoints at or above
+	// this usage are excluded from spillover; when none remain below it, stickiness
+	// is kept. Set to 0 to disable. Default: 0.85.
+	MaxColdKVCacheUsage float64 `json:"maxColdKVCacheUsage,omitempty"`
 
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
 	LatencyPredictionInfoProducerName string `json:"latencyPredictionInfoProducerName,omitempty"`
@@ -147,8 +153,9 @@ var DefaultConfig = Config{
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
 	PeakPrefillThroughput:     15928,
-	TTFTEstimate:              TTFTEstimateBackLog,
+	TTFTEstimate:              TTFTEstimateFull,
 	QueueWaitKVCacheThreshold: 0.95,
+	MaxColdKVCacheUsage:       0.85,
 }
 
 type Plugin struct {
@@ -231,6 +238,9 @@ func (c *Config) validate() error {
 	if c.QueueWaitKVCacheThreshold < 0 || c.QueueWaitKVCacheThreshold > 1.0 {
 		return fmt.Errorf("queueWaitKVCacheThreshold must be in [0, 1], got %f", c.QueueWaitKVCacheThreshold)
 	}
+	if c.MaxColdKVCacheUsage < 0 || c.MaxColdKVCacheUsage > 1.0 {
+		return fmt.Errorf("maxColdKVCacheUsage must be in [0, 1], got %f", c.MaxColdKVCacheUsage)
+	}
 	if !c.usesLatencyPredictor() && c.MaxTTFTPenaltyMs > 0 && c.PeakPrefillThroughput == 0 {
 		return errors.New("peakPrefillThroughput must be > 0 when ttftSource is prefillThroughput")
 	}
@@ -308,22 +318,31 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 
 	// TTFT load gate: break stickiness if sticky endpoints are too slow.
 	if p.config.MaxTTFTPenaltyMs > 0 && len(nonSticky) > 0 {
-		bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
-		bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
-		if !stickyOk || !nonStickyOk {
-			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
-				"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
-			p.decide(request, span, outcomeMissingSignal)
-			return endpoints
-		}
-		penalty := bestStickyTTFT - bestNonStickyTTFT
-		span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
-		if penalty > p.config.MaxTTFTPenaltyMs {
-			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
-				"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
-				"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
-			p.decide(request, span, outcomeLoadOverride)
-			return endpoints
+		eligibleNonSticky := p.eligibleColdTargets(nonSticky)
+		if len(eligibleNonSticky) > 0 {
+			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
+			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(eligibleNonSticky)
+			if !stickyOk || !nonStickyOk {
+				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
+					"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
+				p.decide(request, span, outcomeMissingSignal)
+				return endpoints
+			}
+			penalty := bestStickyTTFT - bestNonStickyTTFT
+			span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+			if penalty > p.config.MaxTTFTPenaltyMs {
+				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
+					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
+					"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
+				p.decide(request, span, outcomeLoadOverride)
+				if len(eligibleNonSticky) == len(nonSticky) {
+					return endpoints
+				}
+				kept := make([]fwksched.Endpoint, 0, len(sticky)+len(eligibleNonSticky))
+				kept = append(kept, sticky...)
+				kept = append(kept, eligibleNonSticky...)
+				return kept
+			}
 		}
 	}
 
@@ -421,6 +440,35 @@ func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 		}
 	}
 	return 0
+}
+
+// eligibleColdTargets returns non-sticky endpoints with KV cache usage below
+// MaxColdKVCacheUsage. Endpoints without scraped metrics remain eligible.
+func (p *Plugin) eligibleColdTargets(nonSticky []fwksched.Endpoint) []fwksched.Endpoint {
+	if p.config.MaxColdKVCacheUsage <= 0 {
+		return nonSticky
+	}
+	var eligible []fwksched.Endpoint
+	filtered := false
+	for i, ep := range nonSticky {
+		if metrics := ep.GetMetrics(); metrics != nil && metrics.KVCacheUsagePercent >= p.config.MaxColdKVCacheUsage {
+			if !filtered {
+				filtered = true
+				if i > 0 {
+					eligible = make([]fwksched.Endpoint, i, len(nonSticky)-1)
+					copy(eligible, nonSticky[:i])
+				}
+			}
+			continue
+		}
+		if filtered {
+			eligible = append(eligible, ep)
+		}
+	}
+	if !filtered {
+		return nonSticky
+	}
+	return eligible
 }
 
 // bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints.

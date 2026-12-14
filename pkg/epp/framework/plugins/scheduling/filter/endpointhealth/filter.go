@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -88,7 +89,8 @@ type parameters struct {
 	ResponseFailureThreshold *int `json:"responseFailureThreshold,omitempty"`
 
 	// ResponseFailureCodes are the response statuses counted as failures.
-	// Defaults to 502 and 503.
+	// Defaults to 502 and 503. A 504 attributed to the prefill stage always
+	// counts against the prefill endpoint regardless of this list.
 	ResponseFailureCodes []int `json:"responseFailureCodes,omitempty"`
 
 	// EjectionDuration is how long the first response or stall ejection
@@ -320,24 +322,25 @@ func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.Inference
 }
 
 // ResponseHeader counts the response status toward the serving endpoint's
-// response health, and stops a request served by another endpoint from
-// counting toward the picked endpoint's stall health. A gRPC response's status
-// is not final when its headers arrive: it is carried by the trailers, or by
-// the headers of a trailers-only response, so gRPC responses are counted at
-// the end of the stream in ResponseBody instead. Counting the header-time
-// :status 200 as a success would reset the endpoint's failure run between two
-// failures that only the trailers report.
+// response health, stops a request served by another endpoint from counting
+// toward the picked endpoint's stall health, and registers a disaggregated
+// request on the decode endpoint once the sidecar's header confirms handoff.
+// The status of a gRPC or event-stream response is not final when its headers
+// arrive: a gRPC status is carried by the trailers, or by the headers of a
+// trailers-only response, and a model server that fails after it sent the
+// headers of an event stream reports the failure in an error event. Such
+// responses are counted at the end of the stream in ResponseBody instead.
+// Counting the header-time :status 200 as a success would reset the endpoint's
+// failure run between two failures that only the end of the stream reports.
 func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	if response == nil {
 		return
 	}
 	if f.tracker.stallEnabled() && targetEndpoint != nil {
-		if address := addressOf(targetEndpoint); servedElsewhere(response, address) {
-			f.tracker.forget(targetEndpoint.ID, address, requestID(request, response))
-		}
+		f.observeStallHeader(request, response, targetEndpoint)
 	}
-	if grpcResponse(response.Headers) {
+	if grpcResponse(response.Headers) || eventStreamResponse(response.Headers) {
 		return
 	}
 	code, ok := responseStatus(response.Headers)
@@ -348,31 +351,45 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 }
 
 // ResponseBody records the body event toward the serving endpoint's stall
-// health, and counts a gRPC response's status toward its response health once
-// the stream ended. The status is the grpc-status the headers or the trailers
-// carried, mapped to the HTTP status it corresponds to. A stream that ended
-// without a status the EPP could see, such as a disconnect before the
-// trailers arrived, counts nothing toward response health.
+// health, and counts a gRPC or event-stream response's status toward its
+// response health once the stream ended. A gRPC status is the grpc-status the
+// headers or the trailers carried, mapped to the HTTP status it corresponds
+// to. A gRPC stream that ended without a status the EPP could see, such as a
+// disconnect before the trailers arrived, counts nothing toward response
+// health. An event stream's status is the end-of-stream :status, which names
+// the status of the error event a failed stream carried. An event stream cut
+// short after its headers counts only an error status, so an aborted stream
+// does not reset the endpoint's failure run.
 func (f *EndpointHealthFilter) ResponseBody(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	if response == nil {
 		return
 	}
 	f.observeStallBody(request, response, targetEndpoint)
-	if !response.EndOfStream || !grpcResponse(response.Headers) {
+	if !response.EndOfStream {
 		return
 	}
-	grpcStatus := response.Headers[grpcframe.HeaderStatus]
-	if grpcStatus == "" {
-		return
+	switch {
+	case grpcResponse(response.Headers):
+		grpcStatus := response.Headers[grpcframe.HeaderStatus]
+		if grpcStatus == "" {
+			return
+		}
+		f.observeResponseStatus(ctx, request, response, targetEndpoint, grpcframe.HTTPStatus(grpcStatus))
+	case eventStreamResponse(response.Headers):
+		code, ok := responseStatus(response.Headers)
+		if !ok || code < http.StatusBadRequest && response.TerminationCause != fwkrh.TerminationCauseNatural {
+			return
+		}
+		f.observeResponseStatus(ctx, request, response, targetEndpoint, code)
 	}
-	f.observeResponseStatus(ctx, request, response, targetEndpoint, grpcframe.HTTPStatus(grpcStatus))
 }
 
 // PreRequest records the request on the endpoint the EPP sent it to, so stall
 // health can tell how long it has waited. A request that ran disaggregated
-// prefill or encode is not recorded: the decode endpoint relays every stage's
-// output, so its silence does not say which endpoint stalled.
+// prefill or encode is not recorded here so upstream stage latency is not
+// charged to the decode endpoint; streaming disaggregated requests are
+// registered in ResponseHeader once the sidecar confirms handoff.
 func (f *EndpointHealthFilter) PreRequest(_ context.Context, request *fwksched.InferenceRequest,
 	result *fwksched.SchedulingResult) error {
 	if !f.tracker.stallEnabled() || request == nil || request.RequestID == "" || disaggregated(result) {
@@ -386,8 +403,41 @@ func (f *EndpointHealthFilter) PreRequest(_ context.Context, request *fwksched.I
 	if md == nil {
 		return nil
 	}
-	f.tracker.observeDispatch(md.ID, addressOf(md), request.RequestID, f.now())
+	f.tracker.observeDispatch(md.ID, addressOf(md), request.RequestID, fwkdl.ID{}, f.now())
 	return nil
+}
+
+// observeStallHeader removes a request served by another endpoint from the
+// picked endpoint's stall wait, and registers a disaggregated request on its
+// decode endpoint once a 2xx response header carries StageNonePrefilled or
+// StageNone.
+func (f *EndpointHealthFilter) observeStallHeader(request *fwksched.InferenceRequest,
+	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+	address := addressOf(targetEndpoint)
+	id := requestID(request, response)
+	if servedElsewhere(response, address) {
+		f.tracker.forget(targetEndpoint.ID, address, id)
+		return
+	}
+	if id == "" {
+		return
+	}
+	stage := failedStage(request, response)
+	if stage != routing.StageNonePrefilled && stage != routing.StageNone {
+		return
+	}
+	code, ok := responseStatus(response.Headers)
+	if !ok || code < 200 || code > 299 {
+		return
+	}
+	if grpcResponse(response.Headers) && response.Headers[grpcframe.HeaderStatus] != "" {
+		return
+	}
+	var peer fwkdl.ID
+	if prefill := prefillTarget(request); prefill != nil {
+		peer = prefill.ID
+	}
+	f.tracker.observeDispatch(targetEndpoint.ID, address, id, peer, f.now())
 }
 
 // observeStallBody records a response body event toward stall health. Body
@@ -406,7 +456,33 @@ func (f *EndpointHealthFilter) observeStallBody(request *fwksched.InferenceReque
 		f.tracker.forget(targetEndpoint.ID, address, id)
 		return
 	}
-	f.tracker.observeBody(targetEndpoint.ID, address, id, bodyProgress(response), response.EndOfStream, f.now())
+	f.tracker.observeBody(targetEndpoint.ID, address, id, bodyProgress(response),
+		response.EndOfStream, silentTermination(response), f.now())
+}
+
+// silentTermination reports whether an end-of-stream event ended without server
+// output due to a disconnect, stream error, or unobserved termination rather
+// than a natural response, flow-control eviction, or server error status.
+func silentTermination(response *fwkrh.Response) bool {
+	if !response.EndOfStream {
+		return false
+	}
+	switch response.TerminationCause {
+	case fwkrh.TerminationCauseClientDisconnect,
+		fwkrh.TerminationCauseError,
+		fwkrh.TerminationCauseNotObserved:
+	default:
+		return false
+	}
+	if code, ok := responseStatus(response.Headers); ok && (code < 200 || code > 299) {
+		return false
+	}
+	if grpcResponse(response.Headers) {
+		if gs := response.Headers[grpcframe.HeaderStatus]; gs != "" && gs != grpcframe.StatusOK {
+			return false
+		}
+	}
+	return true
 }
 
 // bodyProgress reports whether a response body event delivered output of a
@@ -468,6 +544,24 @@ func grpcResponse(headers map[string]string) bool {
 	return grpcframe.IsContentType(headers[reqcommon.HeaderContentType])
 }
 
+func eventStreamResponse(headers map[string]string) bool {
+	return reqcommon.IsEventStream(headers[reqcommon.HeaderContentType])
+}
+
+// failedStage returns the sidecar's failed-stage marker on response, or empty
+// when the request carried no disaggregated routing headers. The sidecar drops
+// a marker the model server set, but a pool without the sidecar forwards one
+// through, and its failures must still count. The request headers, not the
+// resolved prefill target, decide: an address that matches no scheduled
+// endpoint still ran the sidecar.
+func failedStage(request *fwksched.InferenceRequest, response *fwkrh.Response) string {
+	if request == nil ||
+		(request.Headers[routing.PrefillEndpointHeader] == "" && request.Headers[routing.EncoderEndpointsHeader] == "") {
+		return ""
+	}
+	return response.Headers[routing.FailedStageHeader]
+}
+
 // observeResponseStatus charges code, the response status of the endpoint that
 // served the request, to the endpoint's response health. A response for a
 // request that ran disaggregated prefill is the decode endpoint's relay of
@@ -487,16 +581,7 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 	}
 	_, failed := f.tracker.cfg.responseFailureCodes[code]
 	prefill := prefillTarget(request)
-
-	stage := response.Headers[routing.FailedStageHeader]
-	if stage != "" && request != nil &&
-		request.Headers[routing.PrefillEndpointHeader] == "" && request.Headers[routing.EncoderEndpointsHeader] == "" {
-		// The sidecar drops a marker the model server set, but a pool without
-		// the sidecar forwards one through, and its failures must still count.
-		// The request headers, not the resolved prefill target, decide: an
-		// address that matches no scheduled endpoint still ran the sidecar.
-		stage = ""
-	}
+	stage := failedStage(request, response)
 
 	switch stage {
 	case routing.StageDecode, routing.StageNone:
@@ -510,6 +595,12 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 			f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, addressOf(prefill), false, f.now())
 		}
 	case routing.StagePrefill:
+		// A prefill 504 reports a sidecar-attributed prefill timeout, so it
+		// counts against the prefill endpoint even when 504 is outside
+		// responseFailureCodes.
+		if code == http.StatusGatewayTimeout {
+			failed = true
+		}
 		if prefill == nil || !failed {
 			// No prefill endpoint to charge, or a status outside
 			// responseFailureCodes, which is neither a failure nor a reset.

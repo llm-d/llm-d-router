@@ -38,7 +38,7 @@ import (
 // shared state key would let one test's publishes leak into another's assertions.
 
 func newScopedPublisher(syncer fwkdl.CrossReplicaSyncer, scope string) (*Publisher, string) {
-	p := NewPublisher(syncer, twoBands(), scope, time.Hour, time.Second, clock.RealClock{})
+	p := NewPublisher(syncer, twoBands(), scope, "pool", time.Hour, time.Second, clock.RealClock{})
 	return p, priorityBandDemandStateKeyPrefix + scope
 }
 

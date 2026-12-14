@@ -360,6 +360,34 @@ func TestMaybeReclaim_ZeroCeilingBand_NotEligibleDemand(t *testing.T) {
 	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "an attainable blocked ceiling must reclaim")
 }
 
+func TestDispatchCycle_EmptyPool_NoReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick)
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 6, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+
+	q := h.addQueue(testFlow) // Priority 10.
+	require.NoError(t, q.Add(h.newTestItem("req-blocked", testFlow, testTTL)))
+
+	// The built-in detectors report 1.0 for an empty pool. That value does not measure load, and
+	// revoking in-flight requests cannot change it or let the queued request dispatch.
+	h.saturationDetector.SaturationFunc = func(_ context.Context, endpoints []fwkdl.Endpoint) float64 {
+		if len(endpoints) == 0 {
+			return 1.0
+		}
+		return 1.2
+	}
+
+	h.endpointCandidates.Candidates = nil
+	assert.False(t, h.processor.dispatchCycle(h.ctx), "a cycle against an empty pool must not dispatch")
+	assert.Empty(t, evictor.totalEvictCalls(), "an empty pool must not trigger reclamation")
+
+	// Positive control: the same demand against a measured overload reclaims.
+	h.endpointCandidates.Candidates = []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
+	assert.False(t, h.processor.dispatchCycle(h.ctx), "a saturated cycle must not dispatch")
+	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a measured overload must reclaim")
+}
+
 func TestReclaim_PassesDemandPriorityAsVictimBound(t *testing.T) {
 	t.Parallel()
 	clk := testclock.NewFakeClock(time.Now())

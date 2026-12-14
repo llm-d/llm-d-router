@@ -84,6 +84,14 @@ var (
 		routing.EndpointPinHeader,
 	)
 
+	// CallerAuthHeaders carry per-hop caller authentication tokens verified by
+	// EPP. They stay on the request on ingress for verification and are always
+	// removed before forwarding upstream, even when ForwardInputControlHeaders
+	// is enabled on a multi-cluster hub.
+	CallerAuthHeaders = sets.New(
+		reqcommon.TrustedCallerAuthHeaderKey,
+	)
+
 	// TracePropagationHeaders are the W3C Trace Context and Baggage headers.
 	// generateHeaders sets them from the propagator, and EPP removes a client
 	// copy that the propagator does not re-inject.
@@ -95,11 +103,17 @@ var (
 
 	// ProtocolHeaders are managed by the proxy layer (Envoy/EPP).
 	ProtocolHeaders = sets.New("content-length").Union(TracePropagationHeaders)
+
+	// systemOwnedHeaders is the precomputed union checked by IsSystemOwnedHeader.
+	systemOwnedHeaders = InputControlHeaders.
+				Union(ScreeningHeaders).
+				Union(CallerAuthHeaders).
+				Union(OutputInjectionHeaders).
+				Union(ProtocolHeaders)
 )
 
 func IsSystemOwnedHeader(key string) bool {
-	k := strings.ToLower(key)
-	return InputControlHeaders.Has(k) || ScreeningHeaders.Has(k) || OutputInjectionHeaders.Has(k) || ProtocolHeaders.Has(k)
+	return systemOwnedHeaders.Has(strings.ToLower(key))
 }
 
 func lowerHeaderNames(keys ...string) sets.Set[string] {

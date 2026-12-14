@@ -26,21 +26,23 @@ import (
 
 // API paths shared by routing components.
 const (
-	PathChatCompletions   = "/v1/chat/completions"
-	PathCompletions       = "/v1/completions"
-	PathResponses         = "/v1/responses"
-	PathConversations     = "/v1/conversations"
-	PathModels            = "/v1/models"
-	PathEmbeddings        = "/v1/embeddings"
-	PathAudioSpeech       = "/v1/audio/speech"
-	PathAudioGenerate     = "/v1/audio/generate"
-	PathImagesGenerations = "/v1/images/generations"
-	PathImagesEdits       = "/v1/images/edits"
-	PathVideos            = "/v1/videos"
-	PathVideosSync        = "/v1/videos/sync"
-	PathMessages          = "/v1/messages"
-	PathVLLMGenerate      = "/inference/v1/generate"
-	PathSGLangGenerate    = "/generate"
+	PathChatCompletions     = "/v1/chat/completions"
+	PathCompletions         = "/v1/completions"
+	PathResponses           = "/v1/responses"
+	PathConversations       = "/v1/conversations"
+	PathModels              = "/v1/models"
+	PathEmbeddings          = "/v1/embeddings"
+	PathAudioSpeech         = "/v1/audio/speech"
+	PathAudioGenerate       = "/v1/audio/generate"
+	PathAudioTranscriptions = "/v1/audio/transcriptions"
+	PathAudioTranslations   = "/v1/audio/translations"
+	PathImagesGenerations   = "/v1/images/generations"
+	PathImagesEdits         = "/v1/images/edits"
+	PathVideos              = "/v1/videos"
+	PathVideosSync          = "/v1/videos/sync"
+	PathMessages            = "/v1/messages"
+	PathVLLMGenerate        = "/inference/v1/generate"
+	PathSGLangGenerate      = "/generate"
 )
 
 // APISurface identifies a generation API for observability. Its zero value is unknown.

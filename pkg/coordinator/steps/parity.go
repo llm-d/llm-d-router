@@ -181,8 +181,8 @@ func (p *parityCheck) onUsage(block map[string]any) {
 
 // recordPromptTokenMismatch compares got against expected and records the
 // prompt_token_mismatch_total metric and log entry when they differ. On HTTP
-// paths expected is the render step's token count; on gRPC P/D paths expected
-// is the prefill worker's reported prompt token count.
+// paths expected is the render step's token count. On gRPC legs it is the
+// number of token IDs in the client request, or the prefill worker's count.
 func recordPromptTokenMismatch(
 	logger logr.Logger,
 	mode, step, requestID, model string,
@@ -197,15 +197,15 @@ func recordPromptTokenMismatch(
 	keysAndValues := []any{
 		"request_id", requestID,
 		"step", step,
-		"rendered_tokens", expected,
+		"expected_tokens", expected,
 		"worker_prompt_tokens", got,
 		"api_type", apiType,
 		"ids_forwarded", idsForwarded,
 	}
 	if mode == promptTokenParityError {
 		coordmetrics.IncStepErrorTotal(step, coordmetrics.ErrorCodePromptTokenMismatch)
-		logger.Error(nil, "prompt token mismatch between render and worker", keysAndValues...)
+		logger.Error(nil, "prompt token mismatch", keysAndValues...)
 		return
 	}
-	logger.Info("prompt token mismatch between render and worker", keysAndValues...)
+	logger.Info("prompt token mismatch", keysAndValues...)
 }

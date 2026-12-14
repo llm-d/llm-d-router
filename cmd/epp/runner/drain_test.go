@@ -680,13 +680,22 @@ func drainTestFileDiscoveryConfig(t *testing.T, modelServer *httptest.Server) (s
 
 func setupDrainTestRunner(ctx context.Context, t *testing.T, opts *runserver.Options) (*Runner, fwkdl.Endpoint) {
 	t.Helper()
+	r, _, endpoint := setupDrainTestRunnerWithManager(ctx, t, opts)
+	return r, endpoint
+}
+
+// setupDrainTestRunnerWithManager is setupDrainTestRunner that also returns the
+// controller manager setup built and applies managerOverrides after its own.
+func setupDrainTestRunnerWithManager(ctx context.Context, t *testing.T, opts *runserver.Options,
+	managerOverrides ...func(*ctrl.Options)) (*Runner, ctrl.Manager, fwkdl.Endpoint) {
+	t.Helper()
 	r := NewRunner()
 	servingCtx, cancelServing := context.WithCancel(context.WithoutCancel(ctx))
 	r.cancelServing = cancelServing
 	t.Cleanup(r.stopServing)
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{corev1.SchemeGroupVersion})
 	mapper.Add(corev1.SchemeGroupVersion.WithKind("Pod"), meta.RESTScopeNamespace)
-	_, ds, err := r.setup(ctx, servingCtx, &rest.Config{Host: "http://127.0.0.1"}, opts, []func(*ctrl.Options){
+	overrides := append([]func(*ctrl.Options){
 		func(o *ctrl.Options) {
 			skipNameValidation := true
 			o.Controller.SkipNameValidation = &skipNameValidation
@@ -695,7 +704,8 @@ func setupDrainTestRunner(ctx context.Context, t *testing.T, opts *runserver.Opt
 				return mapper, nil
 			}
 		},
-	})
+	}, managerOverrides...)
+	mgr, ds, err := r.setup(ctx, servingCtx, &rest.Config{Host: "http://127.0.0.1"}, opts, overrides)
 	require.NoError(t, err)
 	require.Nil(t, r.servingCtx, "setup must not require a serving context stored on Runner")
 	require.Same(t, servingCtx, r.PluginHandle.Context())
@@ -709,7 +719,7 @@ func setupDrainTestRunner(ctx context.Context, t *testing.T, opts *runserver.Opt
 	})
 	endpoints := ds.PodList(func(fwkdl.Endpoint) bool { return true })
 	require.Len(t, endpoints, 1)
-	return r, endpoints[0]
+	return r, mgr, endpoints[0]
 }
 
 func startDrainTestServer(ctx context.Context, t *testing.T, r *Runner, listener net.Listener, drain time.Duration) (<-chan struct{}, <-chan error) {

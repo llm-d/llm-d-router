@@ -54,6 +54,8 @@ func (d *DynamicAttribute) Clone() Cloneable {
 // recommended path because it additionally pins the value type at compile
 // time.
 type AttributeMap interface {
+	// Put stores a clone of value under key so subsequent caller mutations to
+	// value do not affect the stored entry.
 	Put(fwkplugin.DataKey, Cloneable)
 	Get(fwkplugin.DataKey) (Cloneable, bool)
 	Keys() []fwkplugin.DataKey

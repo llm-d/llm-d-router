@@ -1,9 +1,9 @@
 # EPP configuration for per-team QoS classes on flow control.
 #
 # qos-contract maps each team to a class (a priority band), and moves traffic
-# outside its contract (size limits, concurrency and daily token budget) one
-# class down. program-aware-fairness shares each band between teams by least
-# attained service.
+# outside its contract (size limits, concurrency, daily token budget and request
+# rate) one class down. program-aware-fairness shares each band between teams
+# by least attained service.
 # latency-reporter records TTFT/TPOT for the critical class by prompt bucket and path.
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -30,6 +30,8 @@ plugins:
       class: standard
       maxConcurrency: 10
       dailyTokens: 20000000
+      maxReqsPerSec: 5
+      rateWindow: 60s # at most 300 requests in any 60s
     - id: evals
       class: batch
       dailyTokens: 50000000

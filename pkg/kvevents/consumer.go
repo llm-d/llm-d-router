@@ -34,10 +34,6 @@ type EventSource struct {
 	// consumers that requested a resync. On a Resync reset, Sequence is the
 	// last wire sequence the rebuild covers.
 	Resync bool
-	// ResyncAborted is set on a Resync reset when the rebuild failed after
-	// delivering part of its batches. The consumers that received them drop
-	// the partial state and wait for the next resync.
-	ResyncAborted bool
 }
 
 // EventConsumer receives decoded events in place of the pool's token-keyed
@@ -49,14 +45,14 @@ type EventConsumer interface {
 	// AllBlocksCleared events.
 	ProcessEvents(ctx context.Context, source EventSource, batch EventBatch) error
 	// Reset invalidates observations from the endpoint's stream. The pool
-	// calls it on a publisher restart, a failed replay, before a rebuild
-	// from a snapshot or a full replay, on subscriber attachment, and on
-	// endpoint removal. A dropped frame or an undecodable message without
-	// replay or snapshot recovery does not reset.
+	// calls it on a publisher restart, on a sequence gap with snapshot
+	// recovery, before a rebuild from a snapshot, on subscriber attachment,
+	// and on endpoint removal. A dropped frame or an undecodable message
+	// without snapshot recovery does not reset.
 	Reset(ctx context.Context, source EventSource) error
 }
 
-// NewConsumerPool uses the existing subscriber queues and replay handling with
+// NewConsumerPool uses the existing subscriber queues and snapshot handling with
 // a consumer that owns event processing. It performs no token hashing.
 func NewConsumerPool(cfg *Config, adapter EngineAdapter, consumer EventConsumer) (*Pool, error) {
 	p, err := NewPool(cfg, nil, nil, adapter)

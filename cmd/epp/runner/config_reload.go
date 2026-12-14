@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -52,7 +51,7 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 	reloadable := r.reloadableScheduler
 	profiles := append([]configapiv1.SchedulingProfile(nil), r.rawConfig.SchedulingProfiles...)
 	logger := log.FromContext(ctx).WithName("config-reloader").WithValues("path", opts.ConfigFile)
-	watcher, err := config.NewFileWatcher(opts.ConfigFile, r.startupConfigBytes, func(attempt config.FileAttempt) {
+	handleAttempt := func(attempt config.FileAttempt) {
 		started := time.Now()
 		if attempt.Err != nil {
 			result := "read_error"
@@ -84,11 +83,15 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 		metrics.RecordConfigReloadSuccess(generation)
 		logger.Info("config reload completed", "result", "success", "generation", generation,
 			"duration", time.Since(started), "contentHash", hash, "scheduler-config", schedulerConfig)
-	})
-	if err != nil {
-		return fmt.Errorf("failed to watch config file: %w", err)
 	}
-	logger.Info("watching config file for scheduling profile changes")
+	watcher, err := config.NewFileWatcher(opts.ConfigFile, r.startupConfigBytes, handleAttempt)
+	if err != nil {
+		metrics.RecordConfigReload("watch_error")
+		logger.Error(err, "config file watch setup failed, falling back to polling")
+		watcher = config.NewPollingFileWatcher(opts.ConfigFile, r.startupConfigBytes, handleAttempt)
+	} else {
+		logger.Info("watching config file for scheduling profile changes")
+	}
 	watcher.Run(ctx)
 	return nil
 }
