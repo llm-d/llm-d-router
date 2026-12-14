@@ -1194,8 +1194,8 @@ the count reported for a replacement endpoint with the same labels.
     that are still in flight. A pull counts from the request's `PreRequest` until its first
     response chunk, or until its end of stream if the request ends without one. That window
     includes the computing endpoint's queue wait and the rest of prefill, so the gauge is an
-    upper bound on the transfers in flight. A source's series is removed when its count
-    returns to zero or the source endpoint leaves the pool.
+    upper bound on the transfers in flight. A source's series stays at 0 when its count
+    returns to zero, and is removed when the source endpoint leaves the pool or is replaced.
 *   **Usage:** Pull load per source under a shared hot prefix. Sum across EPP replicas for the
     fleet-wide count.
 
@@ -1209,8 +1209,9 @@ the count reported for a replacement endpoint with the same labels.
 *   **Release Stage:** ALPHA
 *   **Description:** Sum of the sizes of the pulls counted by `llm_d_epp_p2p_inflight_pulls`. A
     pull's size is the prompt tokens its source holds beyond the computing endpoint, the value
-    `llm_d_epp_p2p_source_predicted_pulled_tokens` records for the request. The series is removed
-    when the source's pull count returns to zero or the source endpoint leaves the pool.
+    `llm_d_epp_p2p_source_predicted_pulled_tokens` records for the request. The series stays at 0
+    when the source's pull count returns to zero, and is removed when the source endpoint leaves
+    the pool or is replaced.
 *   **Usage:** Transfer load per source. A source's send time grows with these tokens. Sum across
     EPP replicas for the fleet-wide total.
 

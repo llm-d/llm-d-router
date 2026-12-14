@@ -92,14 +92,9 @@ func requirePulls(t *testing.T, producerName string, want int) {
 }
 
 // requireLoad checks the gauges: one pod-b series each with the given pulls
-// and tokens, or no series at all when pulls is 0.
+// and tokens. A source whose pulls are all released keeps its series at 0.
 func requireLoad(t *testing.T, producerName string, pulls, tokens int) {
 	t.Helper()
-	if pulls == 0 {
-		require.Equal(t, 0, promtestutil.CollectAndCount(inFlightPulls))
-		require.Equal(t, 0, promtestutil.CollectAndCount(inFlightPullTokens))
-		return
-	}
 	expected := fmt.Sprintf(`
 # HELP llm_d_epp_p2p_inflight_pulls [ALPHA] Current number of P2P KV cache pulls directed at each source endpoint, as tracked by the p2p-source-producer.
 # TYPE llm_d_epp_p2p_inflight_pulls gauge
@@ -112,6 +107,13 @@ llm_d_epp_p2p_inflight_pulls{endpoint_name="pod-b",namespace="",producer_name=%q
 llm_d_epp_p2p_inflight_pull_tokens{endpoint_name="pod-b",namespace="",producer_name=%q} %d
 `, producerName, tokens)
 	require.NoError(t, promtestutil.CollectAndCompare(inFlightPullTokens, strings.NewReader(expected), "llm_d_epp_p2p_inflight_pull_tokens"))
+}
+
+// requireNoSeries checks that neither gauge has a series.
+func requireNoSeries(t *testing.T) {
+	t.Helper()
+	require.Equal(t, 0, promtestutil.CollectAndCount(inFlightPulls))
+	require.Equal(t, 0, promtestutil.CollectAndCount(inFlightPullTokens))
 }
 
 // sourceEndpoint builds a datalayer endpoint for pod-b, the source pull and
@@ -233,6 +235,57 @@ func TestInFlightPulls_ReleasedOnAbandon(t *testing.T) {
 	requirePulls(t, "test", 0)
 }
 
+// A pull whose request gets no response chunk and is never abandoned stays
+// counted while the request's ctx is alive, and the janitor releases it once
+// the ctx has ended and the staleness threshold has passed.
+func TestInFlightPulls_ReleasedByJanitor(t *testing.T) {
+	p := newTrackingProducer(t, "test")
+	janitorCtx, stopJanitor := context.WithCancel(context.Background())
+	t.Cleanup(stopJanitor)
+	p.pulls.state = plugin.NewPluginState(janitorCtx,
+		plugin.WithStalenessThreshold(50*time.Millisecond), plugin.WithCleanupInterval(10*time.Millisecond))
+
+	reqCtx, endRequest := context.WithCancel(utils.NewTestContext(t))
+	t.Cleanup(endRequest)
+	computing := endpoint(p.Producer, "pod-a", "10.0.0.1", 1)
+	req := &scheduling.InferenceRequest{RequestID: "req-silent", Headers: map[string]string{}, Body: bodyWith(map[string]any{})}
+	require.NoError(t, p.Produce(reqCtx, req, []scheduling.Endpoint{computing, endpoint(p.Producer, "pod-b", "10.0.0.2", 3)}))
+	require.NoError(t, p.PreRequest(reqCtx, req, decodeOnly(computing)))
+	requirePulls(t, "test", 1)
+
+	// Several janitor sweeps past the threshold, no chunks.
+	time.Sleep(150 * time.Millisecond)
+	requirePulls(t, "test", 1)
+
+	endRequest()
+	require.Eventually(t, func() bool {
+		p.pulls.mu.Lock()
+		defer p.pulls.mu.Unlock()
+		load := p.pulls.loads[fwkdl.ID{Name: "pod-b"}]
+		return load == nil || load.pulls == 0
+	}, time.Second, 10*time.Millisecond, "the janitor releases the pull of an ended request")
+	requirePulls(t, "test", 0)
+}
+
+// A source whose pulls are all released keeps both series at 0 through an
+// update of its endpoint, and loses them when the endpoint is deleted.
+func TestInFlightPulls_KeptAtZeroUntilSourceDeleted(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	p := newTrackingProducer(t, "test")
+	source := sourceEndpoint()
+	extract(t, p, fwkdl.EventAddOrUpdate, source)
+
+	req := pull(t, p.Producer, "req-1")
+	p.ResponseBody(ctx, req, chunk(true, false), nil)
+	requirePulls(t, "test", 0)
+
+	extract(t, p, fwkdl.EventAddOrUpdate, source)
+	requirePulls(t, "test", 0)
+
+	extract(t, p, fwkdl.EventDelete, source)
+	requireNoSeries(t)
+}
+
 // A second PreRequest for the same request does not count the pull twice.
 func TestInFlightPulls_OnePullPerRequest(t *testing.T) {
 	ctx := utils.NewTestContext(t)
@@ -257,7 +310,7 @@ func TestInFlightPulls_NoHeaderNoCount(t *testing.T) {
 	require.NoError(t, p.PreRequest(ctx, req, decodeOnly(computing)))
 	require.NotContains(t, req.Headers, routing.KVCacheSourceHeader)
 
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 }
 
 // With tracking off, a pull is not counted.
@@ -267,7 +320,7 @@ func TestInFlightPulls_Off(t *testing.T) {
 	require.NoError(t, err)
 
 	pull(t, p.(*Producer), "req-off")
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 }
 
 // With ttftByDecision also set, the one response hook releases the pull at the
@@ -338,10 +391,10 @@ func TestInFlightPulls_DroppedWithDeletedSource(t *testing.T) {
 	requirePulls(t, "test", 1)
 
 	extract(t, p, fwkdl.EventDelete, source)
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 
 	p.ResponseBody(ctx, req, chunk(true, false), nil)
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 }
 
 // An endpoint that replaces a deleted source under the same ID starts at
@@ -358,7 +411,7 @@ func TestInFlightPulls_ReplacedSourceStartsAtZero(t *testing.T) {
 	extract(t, p, fwkdl.EventDelete, old)
 	replacement := sourceEndpoint()
 	extract(t, p, fwkdl.EventAddOrUpdate, replacement)
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 
 	live := pull(t, p.Producer, "req-new")
 	requirePulls(t, "test", 1)
@@ -384,7 +437,7 @@ func TestInFlightPulls_StaleDeleteIgnored(t *testing.T) {
 
 	replacement := sourceEndpoint()
 	extract(t, p, fwkdl.EventAddOrUpdate, replacement)
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 	live := pull(t, p.Producer, "req-new")
 	extract(t, p, fwkdl.EventAddOrUpdate, replacement)
 	requirePulls(t, "test", 1)
@@ -395,9 +448,9 @@ func TestInFlightPulls_StaleDeleteIgnored(t *testing.T) {
 	requirePulls(t, "test", 1)
 
 	extract(t, p, fwkdl.EventDelete, replacement)
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 	p.ResponseBody(ctx, live, chunk(true, false), nil)
-	requirePulls(t, "test", 0)
+	requireNoSeries(t)
 
 	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete}))
 }

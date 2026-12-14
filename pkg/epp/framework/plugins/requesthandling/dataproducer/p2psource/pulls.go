@@ -145,9 +145,11 @@ func (t *pullTracker) add(source fwkdl.ID, tokens int) *pullLoad {
 }
 
 // remove takes a pull of tokens out of load, the load add counted it in. A
-// source whose pull count reaches zero is dropped with its series. When the
-// source's endpoint was deleted or replaced after the pull, load is no longer
-// the source's, and the source's current load and series are left alone.
+// source whose pulls are all released keeps its load and series at 0, so no
+// pulls reads as 0 and not as missing data; they are dropped only when the
+// source's endpoint is deleted or replaced, as in inflightload. When that
+// happened after the pull, load is no longer the source's, and the source's
+// current load and series are left alone.
 func (t *pullTracker) remove(source fwkdl.ID, load *pullLoad, tokens int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -156,10 +158,6 @@ func (t *pullTracker) remove(source fwkdl.ID, load *pullLoad, tokens int) {
 	}
 	load.pulls--
 	load.tokens -= tokens
-	if load.pulls <= 0 {
-		t.drop(source)
-		return
-	}
 	t.setGauges(source, load)
 }
 
