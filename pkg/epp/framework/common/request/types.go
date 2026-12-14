@@ -476,7 +476,7 @@ type ChatCompletionsRequest struct {
 	Tools []json.RawMessage `json:"tools,omitempty"`
 	// Modalities is the client-requested output modality list, e.g.
 	// ["text", "audio"]. An absent field means the backend default, which for
-	// some engines (vLLM-Omni) includes audio; the request alone cannot tell.
+	// some engines includes audio.
 	Modalities []string `json:"modalities,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
 	// Documents holds each document as raw JSON, for the same reason as Tools.

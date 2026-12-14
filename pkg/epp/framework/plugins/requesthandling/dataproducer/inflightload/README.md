@@ -60,11 +60,11 @@ bucket. Their prompt and hotwords contribute input tokens, and
 `max_completion_tokens` is applied per 30-second audio chunk with a 1-second
 split window, matching vLLM's chunking.
 Chat-completions requests that ask for audio output (`modalities` including
-`audio`) scale the text estimate by 2 to charge the Talker's codec-frame work,
-which runs one frame per generated token (Qwen3-Omni). Both caps bound the token
-count before the scale. An omitted `modalities` field is treated as text-only;
-some engines (vLLM-Omni) default it to include audio, which the request alone
-cannot reveal.
+`audio`) scale the text estimate by 2, one frame per generated token. The caps
+bound the token count before the scale. An omitted `modalities` field is treated
+as text-only, although vLLM-Omni defaults it to include audio. The scale assumes
+`completion_tokens` excludes audio tokens, as in vLLM-Omni; a backend that
+includes them would charge the frames twice.
 When the `outlen-bucket` plugin is not enabled, every request reads as UNKNOWN and the producer
 logs a one-time warning.
 

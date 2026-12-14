@@ -303,44 +303,40 @@ func TestEstimateOutputFromRequest_Transcriptions(t *testing.T) {
 	})
 }
 
-// TestEstimateOutputFromRequest_ChatAudio verifies that a chat-completions
-// request asking for audio output charges the Talker codec-frame work on top of
-// the text estimate, while requests without "audio" keep the text estimate.
-// The frame count tracks the completion-token count (one frame per token), so
-// the client and operator caps bound the tokens and the frame scale applies
-// after them.
+// TestEstimateOutputFromRequest_ChatAudio verifies that audio output modalities
+// scale the capped text estimate, and that other modalities keep it.
 func TestEstimateOutputFromRequest_ChatAudio(t *testing.T) {
 	e := NewSimpleTokenEstimator(nil)
 
-	t.Run("LONG with audio", func(t *testing.T) {
+	t.Run("long_with_audio", func(t *testing.T) {
 		require.Equal(t, int64(8192), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, nil)))
 	})
 
-	t.Run("UNKNOWN with audio", func(t *testing.T) {
+	t.Run("unknown_with_audio", func(t *testing.T) {
 		require.Equal(t, int64(2000), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Unknown, nil)))
 	})
 
-	t.Run("SHORT with audio", func(t *testing.T) {
+	t.Run("short_with_audio", func(t *testing.T) {
 		require.Equal(t, int64(200), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Short, nil)))
 	})
 
-	t.Run("audio-only modalities", func(t *testing.T) {
+	t.Run("audio_only_modalities", func(t *testing.T) {
 		require.Equal(t, int64(2000), e.EstimateOutputFromRequest(chatRequest([]string{"audio"}, outlenbucket.Unknown, nil)))
 	})
 
-	t.Run("text-only modalities keep the text estimate", func(t *testing.T) {
+	t.Run("text_only_modalities_keep_text_estimate", func(t *testing.T) {
 		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(chatRequest([]string{"text"}, outlenbucket.Long, nil)))
 	})
 
-	t.Run("absent modalities keep the text estimate", func(t *testing.T) {
+	t.Run("absent_modalities_keep_text_estimate", func(t *testing.T) {
 		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(chatRequest(nil, outlenbucket.Long, nil)))
 	})
 
-	t.Run("client cap bounds the tokens before the frame scale", func(t *testing.T) {
+	t.Run("client_cap_bounds_tokens_before_frame_scale", func(t *testing.T) {
 		require.Equal(t, int64(4000), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, ptr.To(int64(2000)))))
 	})
 
-	t.Run("operator cap bounds the tokens before the frame scale", func(t *testing.T) {
+	t.Run("operator_cap_bounds_tokens_before_frame_scale", func(t *testing.T) {
 		capped := NewSimpleTokenEstimator(ptr.To(int64(200)))
 		require.Equal(t, int64(400), capped.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, nil)))
 	})

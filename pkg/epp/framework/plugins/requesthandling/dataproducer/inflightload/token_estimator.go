@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -95,12 +96,9 @@ const (
 	asrDefaultClipSeconds    = 30.0
 	asrDefaultOverlapSeconds = 1.0
 
-	// chatAudioWorkFactor scales a chat-completions request's text output
-	// estimate to also charge the Talker codec-frame work of audio output. The
-	// Talker is paced one frame per generated token (Qwen3-Omni), so one frame
-	// per text token is charged on top of the text decode itself. The client
-	// and operator caps apply to the token count first, since the frames track
-	// the capped tokens.
+	// chatAudioWorkFactor scales a chat-completions text estimate for audio
+	// output, whose codec frames track the generated tokens one for one. Caps
+	// apply to the token count before the scale.
 	chatAudioWorkFactor = 2.0
 )
 
@@ -199,11 +197,7 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 		}
 	}
 	est = e.clampOutput(est, request.Body.MaxOutputTokens)
-
-	// A chat-completions request that asks for audio output produces codec
-	// frames at the token rate, so scale the capped text estimate rather than
-	// clamping the combined work: the caps bound the tokens the frames follow.
-	if chat := request.Body.ChatCompletions; chat != nil && slices.Contains(chat.Modalities, "audio") {
+	if chat := request.Body.ChatCompletions; chat != nil && slices.Contains(chat.Modalities, string(reqcommon.ModalityAudio)) {
 		est = int64(math.Ceil(float64(est) * chatAudioWorkFactor))
 	}
 	return est
