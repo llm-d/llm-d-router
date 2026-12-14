@@ -40,6 +40,7 @@ import (
 // Missing/non-object/empty ec_transfer_params is warn-and-skip.
 func (s *Server) fanoutEncoderCollect(
 	ctx context.Context,
+	baseReq *http.Request,
 	originalRequest map[string]any,
 	encoderHostPorts []string,
 	requestID string,
@@ -57,7 +58,7 @@ func (s *Server) fanoutEncoderCollect(
 		paramsMu    sync.Mutex
 		contributed int
 	)
-	err := s.fanoutEncoder(ctx, originalRequest, items, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
+	err := s.fanoutEncoder(ctx, baseReq, originalRequest, items, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
 		var encoderResponse map[string]any
 		if err := json.Unmarshal(pw.bodyBytes(), &encoderResponse); err != nil {
 			return fmt.Errorf("failed to parse encoder response for item %d: %w", idx, err)
@@ -134,7 +135,7 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 	// Step 1: fan out to encoders, collect per-image ec_transfer_params.
 	if len(encodeEndPoints) > 0 {
 		encodeStart := time.Now()
-		params, contributed, total, err := s.fanoutEncoderCollect(r.Context(), body, encodeEndPoints, requestID, apiType)
+		params, contributed, total, err := s.fanoutEncoderCollect(r.Context(), r, body, encodeEndPoints, requestID, apiType)
 		if err != nil {
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(jsonErrorForLog(err), "encoder processing failed", "requestID", requestID)

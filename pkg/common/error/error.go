@@ -20,17 +20,13 @@ package error
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
-	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
-	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
@@ -120,17 +116,17 @@ func ModelServerStatusCode(status string) string {
 
 // httpCodes maps a canonical code to the HTTP status it is answered with. The
 // envelope derives its error type from the status (reqcommon.ErrorEnvelope).
-var httpCodes = map[string]envoyTypePb.StatusCode{
-	BadRequest:         envoyTypePb.StatusCode_BadRequest,
-	Unauthorized:       envoyTypePb.StatusCode_Unauthorized,
-	Forbidden:          envoyTypePb.StatusCode_Forbidden,
-	NotFound:           envoyTypePb.StatusCode_NotFound,
-	PreconditionFailed: envoyTypePb.StatusCode_PreconditionFailed,
-	PayloadTooLarge:    envoyTypePb.StatusCode_PayloadTooLarge,
-	RequestTimeout:     envoyTypePb.StatusCode_RequestTimeout,
-	ResourceExhausted:  envoyTypePb.StatusCode_TooManyRequests,
-	Internal:           envoyTypePb.StatusCode_InternalServerError,
-	ServiceUnavailable: envoyTypePb.StatusCode_ServiceUnavailable,
+var httpCodes = map[string]int{
+	BadRequest:         http.StatusBadRequest,
+	Unauthorized:       http.StatusUnauthorized,
+	Forbidden:          http.StatusForbidden,
+	NotFound:           http.StatusNotFound,
+	PreconditionFailed: http.StatusPreconditionFailed,
+	PayloadTooLarge:    http.StatusRequestEntityTooLarge,
+	RequestTimeout:     http.StatusRequestTimeout,
+	ResourceExhausted:  http.StatusTooManyRequests,
+	Internal:           http.StatusInternalServerError,
+	ServiceUnavailable: http.StatusServiceUnavailable,
 }
 
 // grpcCodes maps a canonical code to the gRPC status of the answer to a gRPC
@@ -152,52 +148,56 @@ var grpcCodes = map[string]codes.Code{
 
 // errorBody serializes the error in the envelope of the API the request was sent to.
 // Messages quote request fragments, so HTML characters are written verbatim.
-func errorBody(apiType reqcommon.APIType, e Error, httpCode envoyTypePb.StatusCode) ([]byte, error) {
+func errorBody(apiType reqcommon.APIType, e Error, httpCode int) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(reqcommon.ErrorEnvelope(apiType, int(httpCode), e.Msg)); err != nil {
+	if err := enc.Encode(reqcommon.ErrorEnvelope(apiType, httpCode, e.Msg)); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// BuildErrResponse maps an error to an Envoy ImmediateResponse with the appropriate
-// HTTP status code and a JSON body in the error envelope of apiType, with
-// requestID appended to the message. If the error code is not recognized, it
-// returns a gRPC error instead of an ImmediateResponse.
-func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*extProcPb.ProcessingResponse, error) {
+// ErrNoHTTPStatus reports that an error carries no canonical code with an HTTP
+// status, so it has no response to the client.
+var ErrNoHTTPStatus = errors.New("error has no HTTP status")
+
+// Response is the answer to a request that failed, independent of the
+// transport that delivers it.
+type Response struct {
+	// StatusCode is the HTTP status.
+	StatusCode int
+	// GRPCCode is the status of the answer to a gRPC request. It is codes.OK
+	// when the canonical code has no gRPC mapping, and the transport then
+	// derives the status from StatusCode.
+	GRPCCode codes.Code
+	// Headers are the headers of the error. They do not include the content
+	// type of Body, which is always reqcommon.ContentTypeJSON.
+	Headers map[string]string
+	// Body is the JSON error envelope of the request's API.
+	Body []byte
+}
+
+// FormatError maps an error to its HTTP status, gRPC status, headers and a JSON
+// body in the error envelope of apiType, with requestID appended to the
+// message. It returns ErrNoHTTPStatus if the error code is not recognized.
+func FormatError(err error, apiType reqcommon.APIType, requestID string) (Response, error) {
 	httpCode, ok := httpCodes[CanonicalCode(err)]
 	if !ok {
-		return nil, status.Errorf(status.Code(err), "failed to handle request: %v", err)
+		return Response{}, ErrNoHTTPStatus
 	}
 
 	e, _ := err.(Error)
 	e.Msg = reqcommon.WithRequestID(e.Msg, requestID)
 	body, encodeErr := errorBody(apiType, e, httpCode)
 	if encodeErr != nil {
-		return nil, status.Errorf(codes.Internal, "failed to encode error response: %v", encodeErr)
+		return Response{}, fmt.Errorf("failed to encode error response: %w", encodeErr)
 	}
 
-	contentType := &configPb.HeaderValueOption{
-		Header: &configPb.HeaderValue{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.ContentTypeJSON)},
-	}
-	setHeaders := append([]*configPb.HeaderValueOption{contentType}, envoy.GenerateHeadersMutation(e.Headers)...)
-
-	// Envoy applies the gRPC status only to a gRPC request.
-	var grpcStatus *extProcPb.GrpcStatus
-	if grpcCode, ok := grpcCodes[e.Code]; ok {
-		grpcStatus = &extProcPb.GrpcStatus{Status: uint32(grpcCode)}
-	}
-
-	return &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ImmediateResponse{
-			ImmediateResponse: &extProcPb.ImmediateResponse{
-				Status:     &envoyTypePb.HttpStatus{Code: httpCode},
-				Body:       body,
-				Headers:    &extProcPb.HeaderMutation{SetHeaders: setHeaders},
-				GrpcStatus: grpcStatus,
-			},
-		},
+	return Response{
+		StatusCode: httpCode,
+		GRPCCode:   grpcCodes[e.Code],
+		Headers:    e.Headers,
+		Body:       body,
 	}, nil
 }
