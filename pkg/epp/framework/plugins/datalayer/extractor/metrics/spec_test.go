@@ -120,6 +120,25 @@ func TestStringToMetricSpec(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "distinct_exclusions_for_same_label",
+			input:   `queued{state!="deferred",state!="paused"}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty_and_nonempty_exclusions_for_same_label",
+			input:   `queued{state!="",state!=paused}`,
+			wantErr: true,
+		},
+		{
+			name:  "repeated_exclusion_with_another_label",
+			input: `queued{state!="paused",pool!="b",state!=paused}`,
+			want: &Spec{
+				Name:      "queued",
+				Labels:    map[string]string{},
+				NotLabels: map[string]string{"state": "paused", "pool": "b"},
+			},
+		},
+		{
 			name:  "multiple labels",
 			input: "my_metric{label1=value1,label2=value2}",
 			want: &Spec{
