@@ -19,7 +19,7 @@ Each metric below lists the plugins that need it under **Required by**. You only
 The current total number of requests in the queue.
 
 - **Type:** Gauge
-- **Required by:** `queue-scorer`, `load-aware-scorer`, `latency-scorer` (via `predicted-latency`)
+- **Required by:** `queue-scorer`, `load-aware-scorer`, `latency-scorer` (via `predicted-latency`), `token-delay-scorer` (when `maxNumSeqs > 0` or `maxNumSeqsLabel` is non-empty, which is the default)
 
 | Model server | Metric |
 | --- | --- |
@@ -34,7 +34,7 @@ The current total number of requests in the queue.
 The current total number of requests actively being served on the model server.
 
 - **Type:** Gauge
-- **Required by:** `running-requests-size-scorer`, `latency-scorer` (via `predicted-latency`)
+- **Required by:** `running-requests-size-scorer`, `latency-scorer` (via `predicted-latency`), `token-delay-scorer`
 
 | Model server | Metric |
 | --- | --- |
@@ -49,7 +49,7 @@ The current total number of requests actively being served on the model server.
 The current KV cache utilization in percentage.
 
 - **Type:** Gauge
-- **Required by:** `kv-cache-utilization-scorer`, `latency-scorer` (via `predicted-latency`)
+- **Required by:** `kv-cache-utilization-scorer`, `latency-scorer` (via `predicted-latency`), `token-delay-scorer`
 
 | Model server | Metric |
 | --- | --- |
@@ -65,7 +65,7 @@ The block size in tokens to allocate memory. Used to auto-tune the approximate p
 If absent, the value is taken from the `approximate-prefix` plugin's `BlockSizeTokens` config.
 
 - **Type:** Labeled/Gauge
-- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled)
+- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled); optionally read by `token-delay-scorer` for capacity-scaled KV headroom
 
 | Model server | Metric | Label |
 | --- | --- | --- |
@@ -80,7 +80,7 @@ The total number of blocks in the HBM KV cache. Used to auto-tune the approximat
 If absent, the value is taken from the `approximate-prefix` plugin's `LRUCapacityPerServer` config.
 
 - **Type:** Labeled/Gauge
-- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled)
+- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled); optionally read by `token-delay-scorer` for capacity-scaled KV headroom
 
 | Model server | Metric | Label |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ them when the producer's `capacityTiers` lists a single tier. Absent on model se
 offload tier.
 
 - **Type:** Labeled/Gauge
-- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled)
+- **Required by:** `prefix-cache-scorer`, `prefix-cache-affinity-filter` (via `approximate-prefix` when `AutoTune` is enabled); optionally read by `token-delay-scorer` for capacity-scaled KV headroom
 
 | Model server | Metric | Label | Notes |
 | --- | --- | --- | --- |

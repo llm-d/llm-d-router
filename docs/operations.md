@@ -75,7 +75,7 @@ the chart does not deploy it. For values and Secret-based authentication, see
 
 The `inflight-load-producer` shares its per-endpoint load when
 `syncCrossReplicaState` is true (the default). Consumers such as
-`active-request-scorer` and `token-load-scorer` can use that shared view.
+`active-request-scorer`, `token-load-scorer`, and `token-delay-scorer` can use that shared view.
 The `approx-prefix-cache-producer` shares a capped recent window of prefix
 hashes the same way when `syncCrossReplicaState` is true (the default).
 Configuring a syncer does not change the scheduling profile or synchronize
@@ -293,7 +293,7 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | Component or Plugin | State Scope | Sync Mechanism and Notes |
 | :--- | :--- | :--- |
 | `approx-prefix-cache-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` (`redis-syncer` or `p2p-syncer`) when `syncCrossReplicaState` is `true` (default). Publishes a capped recent window of prompt block hashes per decode endpoint. Both `redis-syncer` and `p2p-syncer` implement `CrossReplicaPeerReader` (`PeerSnapshot`) and import peer windows off the request path; `redis-syncer` also honors `crossReplicaStateTTL` for in-place container restarts. |
-| `inflight-load-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` when `syncCrossReplicaState` is `true` (default). Shares per-endpoint in-flight request and token counts read by `active-request-scorer`, `token-load-scorer`, `utilization-detector` scrape-lag compensation, and `concurrency-detector`. |
+| `inflight-load-producer` | Synced (when enabled) | Uses `dataLayer.crossReplica` when `syncCrossReplicaState` is `true` (default). Shares per-endpoint in-flight request and token counts read by `active-request-scorer`, `token-load-scorer`, `token-delay-scorer`, `utilization-detector` scrape-lag compensation, and `concurrency-detector`. |
 | `multicluster-rendezvous-filter` | Synced (when enabled) | Uses `dataLayer.crossReplica` when configured to share moved-conversation entries per cluster across active-active hub replicas (off-path import with `redis-syncer` and `p2p-syncer` via `CrossReplicaPeerReader`; request-path merge only for syncers without peer snapshots). Without a syncer, moved entries stay per replica; run one replica or active-passive mode. |
 | `disaggregatedset-rollout-screener` | Coordinated via `GetOrSet` | Uses `CrossReplicaSyncer.GetOrSet` for atomic per-request revision decisions across replicas (required for parallel E/P/D). Requires `redis-syncer`; fails startup with `p2p-syncer` unless `revisionGating.disableCoordination: true` (for sequential P/D) or `revisionGating.mode: disabled` on decode. |
 | `flowControl.crossReplica` (`peer-demand-holdback-policy`, `concurrency-detector`, pool-wide gauges) | Partially synced | Publishes per-priority-band queued requests, bytes, and dispatching counts via a `CrossReplicaSyncer`. `peer-demand-holdback-policy` gates lower priority bands while any peer has higher-priority demand, `concurrency-detector` counts peer dispatching requests as reservations, and each replica exports summed `llm_d_epp_flow_control_replicas_*` gauges. Queues, per-replica queue capacity limits, and intra-band fairness accounting remain per replica. |
