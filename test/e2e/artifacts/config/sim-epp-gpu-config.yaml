@@ -13,7 +13,7 @@ plugins:
 - type: endpoint-attribute-filter
   name: gpu-utilization-filter
   parameters:
-    attribute: "GPUUtilization"
+    attributeKey: "GPUUtilization"
     producer: "dcgm-extractor"
     onMissing: "Pass"
     fallbackOnEmpty: true
