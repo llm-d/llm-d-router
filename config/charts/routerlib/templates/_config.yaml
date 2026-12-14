@@ -9,6 +9,12 @@ requestHandler fields that chart values add to the built-in EPP configs.
 {{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
 bodyFieldsSanitizationPolicy: {{ . | quote }}
 {{- end }}
+{{- with .Values.router.clientHTTPAdditionalPaths }}
+httpAllowedPaths:
+{{- range . }}
+- {{ . | quote }}
+{{- end }}
+{{- end }}
 {{- with .Values.router.epp.grpcAllowedMethods }}
 grpcAllowedMethods:
 {{- range . }}

@@ -529,20 +529,44 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 	}
 }
 
-// The allowlist applies to requests carrying a gRPC content-type or
-// te: trailers on a package-qualified method path suffix. Without either,
-// grpcio rejects the call for missing te: trailers, and grpc-go and tonic
-// reject it for a non-gRPC content-type.
-func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing.T) {
-	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
-	srv := newTestServerWithGateway(nil, upstream.URL)
+func TestPassthrough_HTTPAllowedPaths(t *testing.T) {
+	upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+	gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+	_, err := New(config.ServerConfig{HTTPAllowedPaths: []string{"/v1/*"}}, pipeline.New(nil), gw)
+	require.Error(t, err)
+	srv, err := New(config.ServerConfig{HTTPAllowedPaths: []string{"/v1/example"}}, pipeline.New(nil), gw)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/v1/example?model=m", nil)
+	rec := doPassthrough(t, srv, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	_, path, query, _, _ := capture.get()
+	require.Equal(t, "/v1/example", path)
+	require.Equal(t, "model=m", query)
+}
 
-	req := httptest.NewRequest(http.MethodPost, "/vllm.Control/Shutdown", strings.NewReader("{}"))
-	req.Header.Set(reqcommon.HeaderContentType, "application/json")
-	doPassthrough(t, srv, req)
-
-	_, path, _, _, _ := cap.get()
-	require.Equal(t, "/vllm.Control/Shutdown", path)
+func TestPassthrough_RejectsUnlistedHTTPPaths(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "method_like_path", path: "/vllm.Control/Shutdown"},
+		{name: "probe", path: "/health_generate"},
+		{name: "unknown_path", path: "/v1/unknown"},
+		{name: "unknown_video_action", path: "/v1/videos/example/unknown"},
+		{name: "encoded_separator", path: "/v1/videos/example%2Fcontent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("{}"))
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			rec := doPassthrough(t, srv, req)
+			require.Equal(t, http.StatusForbidden, rec.Code)
+			require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus))
+			_, gotPath, _, _, _ := capture.get()
+			require.Empty(t, gotPath)
+		})
+	}
 }
 
 func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {

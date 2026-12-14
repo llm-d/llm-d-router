@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
@@ -118,14 +119,23 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	reqCtx.RequestReceivedTimestamp = time.Now()
 	reqCtx.Request.populateFromEnvoyHeaders(req)
 
-	if err := s.rejectDisallowedGRPCMethod(ctx, reqCtx); err != nil {
-		return err
+	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
+	isGRPC := reqCtx.Request.grpcContentType ||
+		(reqCtx.Request.grpcTETrailers && grpcframe.HasPackageQualifiedMethodPath(path))
+	if isGRPC && !s.parserRegistry.AllowsGRPCMethod(path) {
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
+		return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
 	}
 
 	// Responders run before the EndOfStream fallback so they can intercept bodyless
 	// GETs (e.g. /v1/models) that would otherwise be routed to a random endpoint.
 	if handled, err := s.tryRespondLocally(ctx, reqCtx); handled {
 		return err
+	}
+
+	// Check before the bodyless and WebSocket paths can select an endpoint.
+	if !isGRPC && !s.parserRegistry.AllowsHTTPPath(fwkrequest.GetRequestPath(reqCtx.Request.Headers)) {
+		return errcommon.Error{Code: errcommon.Forbidden, Msg: "HTTP path is not allowed"}
 	}
 
 	// an EoS in the request headers means this request has no body or trailers.
@@ -181,26 +191,6 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	}
 
 	return nil
-}
-
-// rejectDisallowedGRPCMethod returns a Forbidden error for a gRPC call to a
-// method that no parser claims and the allowlist does not name. It runs before
-// a responder or the bodyless fallback can route the request.
-func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, reqCtx *RequestContext) error {
-	hasContentType := reqCtx.Request.grpcContentType
-	hasTETrailers := reqCtx.Request.grpcTETrailers
-	if !hasContentType && !hasTETrailers {
-		return nil
-	}
-	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
-	if !hasContentType && !grpcframe.HasPackageQualifiedMethodPath(path) {
-		return nil
-	}
-	if s.parserRegistry.AllowsGRPCMethod(path) {
-		return nil
-	}
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
-	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
 }
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
