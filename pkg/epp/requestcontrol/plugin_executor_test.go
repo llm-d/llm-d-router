@@ -19,21 +19,27 @@ package requestcontrol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
 )
 
 var (
@@ -279,6 +285,458 @@ func TestDataProducerPluginsWithTimeout_LateHeaderReadIsIsolated(t *testing.T) {
 	assert.NotContains(t, originalHeaders, routing.KVCacheSourceHeader)
 	assert.Equal(t, "v", request.Headers["x-client"])
 	assert.Equal(t, "10.0.0.1:5555", request.Headers[routing.KVCacheSourceHeader])
+}
+
+func TestDataProducerPluginsWithTimeoutRetainsRequestBodyUntilExit(t *testing.T) {
+	var refs atomic.Int32
+	ctx := fwkrequest.WithRequestBodyRetention(context.Background(), func() func() {
+		refs.Add(1)
+		return sync.OnceFunc(func() { refs.Add(-1) })
+	})
+	plugin := &lateAttributePlugin{
+		key:     testKeyA,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	request := &fwksched.InferenceRequest{RequestID: "req-retain"}
+
+	err := dataProducerPluginsWithTimeout(
+		ctx,
+		fwkrh.DataProducerExtensionPoint,
+		20*time.Millisecond,
+		[]fwkrh.DataProducer{plugin},
+		request,
+		nil,
+	)
+	require.Error(t, err)
+	<-plugin.started
+	require.Equal(t, int32(1), refs.Load(), "timed-out producer goroutine must retain request body reservation until exit")
+
+	close(plugin.release)
+	<-plugin.done
+	require.Eventually(t, func() bool { return refs.Load() == 0 }, time.Second, time.Millisecond)
+}
+
+// lateBodyPlugin runs fn on its scoped request after the timeout path returns,
+// modeling an abandoned producer that keeps reading or writing request.Body.
+type lateBodyPlugin struct {
+	started     chan struct{}
+	release     chan struct{}
+	done        chan struct{}
+	releaseOnce sync.Once
+	fn          func(*fwksched.InferenceRequest)
+}
+
+func (p *lateBodyPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: "late-body"}
+}
+
+func (p *lateBodyPlugin) Produce(_ context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) error {
+	defer close(p.done)
+	close(p.started)
+	<-p.release
+	p.fn(request)
+	return nil
+}
+
+func (p *lateBodyPlugin) Produces() map[fwkplugin.DataKey]any { return nil }
+
+func (p *lateBodyPlugin) ProduceTimeout() time.Duration { return 20 * time.Millisecond }
+
+func (p *lateBodyPlugin) stop() {
+	p.releaseOnce.Do(func() { close(p.release) })
+}
+
+func TestDataProducerPluginsWithTimeout_LateBodyReadIsIsolated(t *testing.T) {
+	originalKV := map[string]any{"existing": true}
+	originalItems := []any{map[string]any{"role": "user"}, "keep"}
+	originalPayload := fwkrequest.PayloadMap{
+		"model":                         "m",
+		"messages":                      json.RawMessage(`[{"role":"user","content":"hi"}]`),
+		"items":                         originalItems,
+		reqcommon.FieldKVTransferParams: originalKV,
+	}
+	// RawBody is nil so WirePayload returns Payload even before Mutated is set.
+	originalBody := &fwkrequest.InferenceRequestBody{
+		Payload: originalPayload,
+	}
+	request := &fwksched.InferenceRequest{Body: originalBody}
+
+	var (
+		observedBytes []byte
+		observedErr   error
+	)
+	plugin := &lateBodyPlugin{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+		fn: func(req *fwksched.InferenceRequest) {
+			marshaler, ok := req.Body.WirePayload().(fwkrequest.Marshaler)
+			if !ok {
+				observedErr = errors.New("wire payload is not a Marshaler")
+				return
+			}
+			observedBytes, observedErr = marshaler.Marshal()
+		},
+	}
+	t.Cleanup(plugin.stop)
+
+	err := dataProducerPluginsWithTimeout(
+		t.Context(),
+		fwkrh.DataProducerExtensionPoint,
+		plugin.ProduceTimeout(),
+		[]fwkrh.DataProducer{plugin},
+		request,
+		nil,
+	)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	<-plugin.started
+	t.Cleanup(func() {
+		plugin.stop()
+		<-plugin.done
+	})
+
+	// Release before mutating so -race observes any shared-state overlap.
+	plugin.stop()
+
+	request.Body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+		kv := m[reqcommon.FieldKVTransferParams].(map[string]any)
+		kv[reqcommon.FieldRemoteKVSource] = "10.0.0.1:5555"
+		m[reqcommon.FieldKVTransferParams] = kv
+		items := m["items"].([]any)
+		items[0].(map[string]any)["role"] = "assistant"
+		items[1] = "changed"
+	})
+	rewritten, mutated, err := parsers.RewritePriority(
+		fwkrh.PriorityRewriteContext{},
+		request.Body.Payload.(fwkrequest.MarshalablePayload),
+		5,
+	)
+	require.NoError(t, err)
+	require.True(t, mutated)
+	request.Body.Payload = rewritten
+	request.Body.Mutated = true
+
+	<-plugin.done
+	require.NoError(t, observedErr)
+
+	var observed map[string]any
+	require.NoError(t, json.Unmarshal(observedBytes, &observed))
+	assert.NotContains(t, observed, reqcommon.FieldPriority)
+	observedKV, ok := observed[reqcommon.FieldKVTransferParams].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, map[string]any{"existing": true}, observedKV)
+	assert.Equal(t, []any{map[string]any{"role": "user"}, "keep"}, observed["items"])
+
+	assert.False(t, originalBody.Mutated)
+	assert.True(t, request.Body.Mutated)
+	assert.NotContains(t, originalPayload, reqcommon.FieldPriority)
+	assert.NotContains(t, originalKV, reqcommon.FieldRemoteKVSource)
+	assert.Equal(t, "user", originalItems[0].(map[string]any)["role"])
+	assert.Equal(t, "keep", originalItems[1])
+
+	detachedPayload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
+	require.True(t, ok)
+	assert.Equal(t, 5, detachedPayload[reqcommon.FieldPriority])
+	detachedKV, ok := detachedPayload[reqcommon.FieldKVTransferParams].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.1:5555", detachedKV[reqcommon.FieldRemoteKVSource])
+	assert.Equal(t, "assistant", detachedPayload["items"].([]any)[0].(map[string]any)["role"])
+	assert.Equal(t, "changed", detachedPayload["items"].([]any)[1])
+}
+
+// onCancelWritePlugin runs optional hooks before and after ctx cancellation so
+// tests can pin pre-deadline writes and writes overlapping with <-ctx.Done().
+type onCancelWritePlugin struct {
+	beforeCancel func(*fwksched.InferenceRequest)
+	done         chan struct{}
+	fn           func(*fwksched.InferenceRequest)
+}
+
+func (p *onCancelWritePlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: "on-cancel-write"}
+}
+
+func (p *onCancelWritePlugin) Produce(ctx context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) error {
+	defer close(p.done)
+	if p.beforeCancel != nil {
+		p.beforeCancel(request)
+	}
+	<-ctx.Done()
+	if p.fn != nil {
+		p.fn(request)
+	}
+	return ctx.Err()
+}
+
+func (p *onCancelWritePlugin) Produces() map[fwkplugin.DataKey]any { return nil }
+
+func (p *onCancelWritePlugin) ProduceTimeout() time.Duration { return 20 * time.Millisecond }
+
+func TestDataProducerPluginsWithTimeout_LateTokenizedWriteIsIsolated(t *testing.T) {
+	t.Run("nil_tokenized", func(t *testing.T) {
+		request := &fwksched.InferenceRequest{
+			Body: &fwkrequest.InferenceRequestBody{Model: "m"},
+		}
+		plugin := &lateBodyPlugin{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+			fn: func(req *fwksched.InferenceRequest) {
+				req.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3}})
+			},
+		}
+		t.Cleanup(plugin.stop)
+
+		err := dataProducerPluginsWithTimeout(
+			t.Context(),
+			fwkrh.DataProducerExtensionPoint,
+			plugin.ProduceTimeout(),
+			[]fwkrh.DataProducer{plugin},
+			request,
+			nil,
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		<-plugin.started
+		t.Cleanup(func() {
+			plugin.stop()
+			<-plugin.done
+		})
+
+		plugin.stop()
+		view := request.Body.ResponsePhaseView()
+		gotTokenized := request.Body.TokenizedRequest
+		<-plugin.done
+
+		assert.Nil(t, gotTokenized)
+		assert.Nil(t, view.TokenizedRequest)
+		assert.Nil(t, request.Body.TokenizedRequest)
+	})
+
+	t.Run("prepopulated_cache_salt", func(t *testing.T) {
+		request := &fwksched.InferenceRequest{
+			Body: &fwkrequest.InferenceRequestBody{
+				Model:            "m",
+				TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3}}),
+			},
+		}
+		plugin := &lateBodyPlugin{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+			fn: func(req *fwksched.InferenceRequest) {
+				req.Body.TokenizedRequest.CacheSalt = "late-salt"
+			},
+		}
+		t.Cleanup(plugin.stop)
+
+		err := dataProducerPluginsWithTimeout(
+			t.Context(),
+			fwkrh.DataProducerExtensionPoint,
+			plugin.ProduceTimeout(),
+			[]fwkrh.DataProducer{plugin},
+			request,
+			nil,
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		<-plugin.started
+		t.Cleanup(func() {
+			plugin.stop()
+			<-plugin.done
+		})
+
+		plugin.stop()
+		gotSalt := request.Body.TokenizedRequest.CacheSalt
+		<-plugin.done
+
+		assert.Empty(t, gotSalt)
+		assert.Empty(t, request.Body.TokenizedRequest.CacheSalt)
+		assert.Equal(t, []uint32{1, 2, 3}, request.Body.TokenizedRequest.Prompts[0].TokenIDs)
+	})
+
+	t.Run("write_on_cancel_uses_prelaunch_snapshot", func(t *testing.T) {
+		request := &fwksched.InferenceRequest{
+			Body: &fwkrequest.InferenceRequestBody{
+				Model:            "m",
+				TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3}}),
+			},
+		}
+		plugin := &onCancelWritePlugin{
+			done: make(chan struct{}),
+			fn: func(req *fwksched.InferenceRequest) {
+				req.Body.TokenizedRequest.CacheSalt = "late-salt"
+				req.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{{9}})
+			},
+		}
+
+		err := dataProducerPluginsWithTimeout(
+			t.Context(),
+			fwkrh.DataProducerExtensionPoint,
+			plugin.ProduceTimeout(),
+			[]fwkrh.DataProducer{plugin},
+			request,
+			nil,
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		<-plugin.done
+
+		require.NotNil(t, request.Body.TokenizedRequest)
+		assert.Empty(t, request.Body.TokenizedRequest.CacheSalt)
+		assert.Equal(t, []uint32{1, 2, 3}, request.Body.TokenizedRequest.Prompts[0].TokenIDs)
+	})
+
+	t.Run("pre_deadline_write_is_dropped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			request := &fwksched.InferenceRequest{
+				Body: &fwkrequest.InferenceRequestBody{Model: "m"},
+			}
+			wrote := make(chan struct{})
+			plugin := &onCancelWritePlugin{
+				beforeCancel: func(req *fwksched.InferenceRequest) {
+					tp := fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3}})
+					tp.CacheSalt = "pre-deadline"
+					req.Body.TokenizedRequest = tp
+					close(wrote)
+				},
+				done: make(chan struct{}),
+			}
+
+			err := dataProducerPluginsWithTimeout(
+				t.Context(),
+				fwkrh.DataProducerExtensionPoint,
+				plugin.ProduceTimeout(),
+				[]fwkrh.DataProducer{plugin},
+				request,
+				nil,
+			)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			select {
+			case <-wrote:
+			default:
+				t.Fatal("producer write did not complete before timeout")
+			}
+			<-plugin.done
+
+			assert.Nil(t, request.Body.TokenizedRequest)
+		})
+	})
+}
+
+func TestDataProducerPluginsWithTimeout_BodyLifecycle(t *testing.T) {
+	t.Run("nil_body_stays_nil_on_timeout", func(t *testing.T) {
+		request := &fwksched.InferenceRequest{}
+		plugin := &onCancelWritePlugin{
+			done: make(chan struct{}),
+			fn:   func(*fwksched.InferenceRequest) {},
+		}
+
+		err := dataProducerPluginsWithTimeout(
+			t.Context(),
+			fwkrh.DataProducerExtensionPoint,
+			plugin.ProduceTimeout(),
+			[]fwkrh.DataProducer{plugin},
+			request,
+			nil,
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		<-plugin.done
+
+		assert.Nil(t, request.Body)
+	})
+
+	t.Run("preserves_body_pointer_and_tokens_without_timeout", func(t *testing.T) {
+		originalBody := &fwkrequest.InferenceRequestBody{Model: "m"}
+		request := &fwksched.InferenceRequest{Body: originalBody}
+		plugin := &lateBodyPlugin{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+			fn: func(req *fwksched.InferenceRequest) {
+				req.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{{4, 5}})
+			},
+		}
+		close(plugin.release)
+
+		err := dataProducerPluginsWithTimeout(
+			t.Context(),
+			fwkrh.DataProducerExtensionPoint,
+			time.Second,
+			[]fwkrh.DataProducer{plugin},
+			request,
+			nil,
+		)
+		require.NoError(t, err)
+		<-plugin.done
+
+		assert.Same(t, originalBody, request.Body)
+		require.NotNil(t, request.Body.TokenizedRequest)
+		assert.Equal(t, []uint32{4, 5}, request.Body.TokenizedRequest.Prompts[0].TokenIDs)
+	})
+}
+
+func TestDetachRequestBody(t *testing.T) {
+	t.Run("clones_nested_payload_map_and_preserves_typed_nils", func(t *testing.T) {
+		nestedPayload := fwkrequest.PayloadMap{"k": "orig"}
+		var nilPayloadMap fwkrequest.PayloadMap
+		var nilMap map[string]any
+		var nilSlice []any
+
+		snapshot := fwkrequest.InferenceRequestBody{
+			Payload: fwkrequest.PayloadMap{
+				"nested_payload": nestedPayload,
+				"nil_payload":    nilPayloadMap,
+				"nil_map":        nilMap,
+				"nil_slice":      nilSlice,
+				"raw":            json.RawMessage(`{"a":1}`),
+			},
+		}
+
+		detached := detachRequestBody(snapshot, fwkrequest.TokenizedRequest{})
+		cloned, ok := detached.Payload.(fwkrequest.PayloadMap)
+		require.True(t, ok)
+
+		clonedNested, ok := cloned["nested_payload"].(fwkrequest.PayloadMap)
+		require.True(t, ok)
+		clonedNested["k"] = "mutated"
+		assert.Equal(t, "orig", nestedPayload["k"])
+
+		gotNilPayload, ok := cloned["nil_payload"].(fwkrequest.PayloadMap)
+		require.True(t, ok)
+		assert.Nil(t, gotNilPayload)
+		_, hasMap := gotNilPayload.AsMap()
+		assert.False(t, hasMap)
+
+		gotNilMap, ok := cloned["nil_map"].(map[string]any)
+		require.True(t, ok)
+		assert.Nil(t, gotNilMap)
+
+		gotNilSlice, ok := cloned["nil_slice"].([]any)
+		require.True(t, ok)
+		assert.Nil(t, gotNilSlice)
+
+		assert.Equal(t, json.RawMessage(`{"a":1}`), cloned["raw"])
+	})
+
+	t.Run("preserves_nil_payload_map", func(t *testing.T) {
+		var nilPayload fwkrequest.PayloadMap
+		detached := detachRequestBody(fwkrequest.InferenceRequestBody{Payload: nilPayload}, fwkrequest.TokenizedRequest{})
+		got, ok := detached.Payload.(fwkrequest.PayloadMap)
+		require.True(t, ok)
+		assert.Nil(t, got)
+		_, hasMap := got.AsMap()
+		assert.False(t, hasMap)
+	})
+
+	t.Run("preserves_non_map_payloads", func(t *testing.T) {
+		raw := fwkrequest.RawPayload(`{"model":"m"}`)
+		detachedRaw := detachRequestBody(fwkrequest.InferenceRequestBody{Payload: raw}, fwkrequest.TokenizedRequest{})
+		assert.Equal(t, raw, detachedRaw.Payload)
+
+		bytesPayload := fwkrequest.PayloadBytes{0x01, 0x02}
+		detachedBytes := detachRequestBody(fwkrequest.InferenceRequestBody{Payload: bytesPayload}, fwkrequest.TokenizedRequest{})
+		assert.Equal(t, bytesPayload, detachedBytes.Payload)
+	})
 }
 
 func TestDataProducerPluginsWithTimeout(t *testing.T) {

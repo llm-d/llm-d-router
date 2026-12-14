@@ -18,6 +18,7 @@ limitations under the License.
 package loader
 
 import (
+	"errors"
 	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -169,13 +170,23 @@ func ensureSchedulingLayer(
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
+	return ensureSchedulingLayerWithRegistration(cfg, handle, allPlugins, true)
+}
+
+func ensureSchedulingLayerWithRegistration(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	registerDefaults bool,
+) error {
 	if len(cfg.SchedulingProfiles) == 0 {
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
-		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
-		for name, p := range allPlugins {
-			switch p.(type) {
+		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins, in
+		// configuration order since filters run in profile order.
+		for _, spec := range cfg.Plugins {
+			switch allPlugins[spec.Name].(type) {
 			case fwksched.Filter, fwksched.Scorer, fwksched.Picker:
-				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: name})
+				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: spec.Name})
 			}
 		}
 		cfg.SchedulingProfiles = []configapiv1.SchedulingProfile{defaultProfile}
@@ -191,6 +202,9 @@ func ensureSchedulingLayer(
 			}
 		}
 		if !hasHandler {
+			if !registerDefaults {
+				return errors.New("no startup profile handler is available")
+			}
 			if err := registerDefaultPlugin(cfg, handle, single.SingleProfileHandlerType); err != nil {
 				return err
 			}
@@ -214,7 +228,7 @@ func ensureSchedulingLayer(
 
 		if !hasPicker {
 			if defaultPicker == "" {
-				name, err := defaultPickerName(cfg, handle, allPlugins)
+				name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
 				if err != nil {
 					return err
 				}
@@ -232,8 +246,8 @@ func ensureSchedulingLayer(
 
 // defaultPickerName returns the picker appended to profiles that list none:
 // the first max-score-picker in configuration order, else the first picker in
-// configuration order, else a max-score-picker registered with default parameters.
-func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) (string, error) {
+// configuration order, else the system default max-score-picker.
+func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin, registerDefaults bool) (string, error) {
 	firstPicker := ""
 	for _, spec := range cfg.Plugins {
 		if _, ok := allPlugins[spec.Name].(fwksched.Picker); !ok {
@@ -248,6 +262,12 @@ func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.H
 	}
 	if firstPicker != "" {
 		return firstPicker, nil
+	}
+	if !registerDefaults {
+		if _, ok := allPlugins[maxscore.MaxScorePickerType].(fwksched.Picker); ok {
+			return maxscore.MaxScorePickerType, nil
+		}
+		return "", errors.New("no startup picker is available")
 	}
 	if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
 		return "", err
@@ -282,9 +302,8 @@ func ensureFlowControlLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplu
 
 // ensureParsers guarantees that at least one parser is configured.
 // If no parsers are configured, the openAI, anthropic, vllmHTTP and systemone
-// parsers are configured by default, followed by the passthrough parser so a
-// path claimed by none of them is forwarded without interpretation instead of
-// rejected. The passthrough parser is last because the registry stops at the
+// parsers are configured by default, followed by the passthrough parser for
+// allowed paths none of them claims. The registry stops at the
 // first parser claiming no paths.
 func ensureParsers(
 	cfg *configapiv1.EndpointPickerConfig,
@@ -320,6 +339,15 @@ func ensureSaturationDetector(
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
+	return ensureSaturationDetectorWithRegistration(cfg, handle, allPlugins, true)
+}
+
+func ensureSaturationDetectorWithRegistration(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	registerDefaults bool,
+) error {
 	if cfg.FlowControl == nil {
 		cfg.FlowControl = &configapiv1.FlowControlConfig{}
 	}
@@ -334,7 +362,7 @@ func ensureSaturationDetector(
 		sdConfig.PluginRef = utilization.UtilizationDetectorType
 	}
 
-	if sdConfig.PluginRef == utilization.UtilizationDetectorType {
+	if registerDefaults && sdConfig.PluginRef == utilization.UtilizationDetectorType {
 		if _, ok := allPlugins[sdConfig.PluginRef]; !ok {
 			if err := registerDefaultPlugin(cfg, handle, utilization.UtilizationDetectorType); err != nil {
 				return err
@@ -422,7 +450,7 @@ func registerDefaultPlugin(
 		return fmt.Errorf("plugin type '%s' not found in registry", pluginType)
 	}
 
-	plugin, err := factory(name, nil, handle) // default plugins have no parameters
+	plugin, err := factory(name, fwkplugin.StrictDecoder(nil), handle) // default plugins have no parameters
 	if err != nil {
 		return fmt.Errorf("failed to instantiate default plugin '%s': %w", name, err)
 	}

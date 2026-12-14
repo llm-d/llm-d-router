@@ -172,16 +172,14 @@ type PodCache struct {
 	mu sync.Mutex
 	// entries is ordered least recently added first.
 	entries []EntryRef
-	// capacity bounds len(entries); see overflowVictim for the entry an
-	// add beyond it evicts.
-	capacity int
 }
 
 // addAll inserts records with LRU semantics: an existing entry refreshes its
 // recency, a new entry appends, and overflow evicts the entry overflowVictim
-// selects. It returns the entry-count change, the count of pods dropped by
+// selects. capacity bounds len(entries); a non-positive capacity leaves it
+// unbounded. It returns the entry-count change, the count of pods dropped by
 // the capacity bound, and the growth of the entry-slice capacity.
-func (pc *PodCache) addAll(recs []EntryRef) (delta, truncated, slots int) {
+func (pc *PodCache) addAll(recs []EntryRef, capacity int) (delta, truncated, slots int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	before := cap(pc.entries)
@@ -198,7 +196,7 @@ func (pc *PodCache) addAll(recs []EntryRef) (delta, truncated, slots int) {
 		if found {
 			continue
 		}
-		if pc.capacity > 0 && len(pc.entries) >= pc.capacity {
+		if capacity > 0 && len(pc.entries) >= capacity {
 			victim := pc.overflowVictim(rec.Speculative)
 			if victim < 0 {
 				continue
@@ -437,10 +435,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
-		for ek, rks := range mappings {
-			m.engineToRequestKeys.Add(ek, rks)
-		}
+		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys.
@@ -448,7 +443,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	for _, requestKey := range requestKeys {
 		podCache, found := m.data.Get(requestKey)
 		if !found {
-			newPodCache := &PodCache{capacity: m.podCacheSize}
+			newPodCache := &PodCache{}
 
 			// Try to add, but use existing if another thread added it first
 			// This is a bounded retry (1) - not perfectly safe but for practical use-cases and scenarios
@@ -466,7 +461,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 			}
 		}
 
-		delta, truncated, slots := podCache.addAll(records)
+		delta, truncated, slots := podCache.addAll(records, m.podCacheSize)
 		m.entries.Add(int64(delta))
 		m.entrySlots.Add(int64(slots))
 		if truncated > 0 {
@@ -481,6 +476,50 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 
 	m.reportResidency()
 	return nil
+}
+
+// setEngineMappings stores the proportional engine-key mappings without
+// building the intermediate map. Distribution position i maps to engine key
+// i*len(engineKeys)/n and request key i*len(requestKeys)/n, both monotone in
+// i, so each engine key's request keys are one contiguous subslice of
+// requestKeys: a run longer than one position arises only when
+// len(requestKeys) equals n, where the subslice is exact, and every shorter
+// run takes one request key. The equal-length geometry stores subslices and
+// allocates nothing. Engine keys within one Add are distinct (per-event
+// block hashes are chained); a repeated engine key would keep only its last
+// run, where the map-based build accumulated all of them. The caller holds
+// mu.
+func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) {
+	e, r := len(engineKeys), len(requestKeys)
+	if e == 0 || r == 0 {
+		return
+	}
+	n := max(e, r)
+	var sizes EngineGeometry
+	if len(geometry) > 0 {
+		sizes = geometry[0]
+	}
+	for prev := 0; prev < n; {
+		pe := prev * e / n
+		next := prev + 1
+		for next < n && next*e/n == pe {
+			next++
+		}
+		lo := prev * r / n
+		rks := requestKeys[lo : lo+next-prev]
+		if e > r {
+			// A many:1 engine block names a request key only when it ends
+			// one, mirroring engineToRequestMapping's geometry pass.
+			if !endsCanonicalBlock(pe, e, r, sizes) {
+				rks = append(slices.Clone(rks), EmptyBlockHash)
+			} else if sizes.valid() {
+				ri := min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
+				rks = requestKeys[ri : ri+1]
+			}
+		}
+		m.engineToRequestKeys.Add(engineKeys[pe], rks)
+		prev = next
+	}
 }
 
 // Evict removes keys and their associated pod entries from the index backend.
@@ -503,7 +542,9 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		for i, key := range keys {
 			rks, found := m.engineToRequestKeys.Peek(key)
 			if !found {
-				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				if traceLogger.Enabled() {
+					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				}
 				continue
 			}
 			groups[i] = rks
@@ -549,14 +590,18 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash, entries []PodEntry, traceLogger logr.Logger) {
 	podCache, found := m.data.Peek(requestKey)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		}
 		return
 	}
 
 	removedEntries, isEmpty := podCache.removeAll(entries)
 	m.entries.Add(-int64(removedEntries))
 
-	traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	if traceLogger.Enabled() {
+		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+	}
 
 	if !isEmpty {
 		return
@@ -667,6 +712,20 @@ func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) 
 		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
 	}
 	return rks[len(rks)-1], nil
+}
+
+// GetRequestKeys resolves each engine key on its own and does not take mu, so
+// a result can hold mappings from before and after a concurrent Add.
+func (m *InMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	if len(engineKeys) == 0 {
+		return nil, nil
+	}
+	groups := make([][]BlockHash, len(engineKeys))
+	for i, engineKey := range engineKeys {
+		rks, _ := m.engineToRequestKeys.Get(engineKey)
+		groups[i] = trimInteriorMark(rks)
+	}
+	return groups, nil
 }
 
 // podsPerKeyPrintHelper formats a map of keys to pod names for printing.

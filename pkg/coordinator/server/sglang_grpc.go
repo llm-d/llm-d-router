@@ -32,8 +32,8 @@ func scanSGLangGenerate(_ *http.Request, payload []byte) (grpcScanResult, error)
 		return grpcScanResult{}, err
 	}
 	return grpcScanResult{
-		req:       &pipeline.SGLangGRPCRequest{Payload: genReq.Payload},
-		stream:    true, // SglangService/Generate is always server-streaming on the wire.
-		logStream: genReq.Stream,
+		req:          &pipeline.SGLangGRPCRequest{Payload: genReq.Payload},
+		stream:       true, // SglangService/Generate is always server-streaming on the wire.
+		clientStream: genReq.Stream,
 	}, nil
 }

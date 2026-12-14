@@ -152,7 +152,7 @@ featureGates:
 			endpointCandidates := contracts.EndpointCandidates(
 				requestcontrol.NewDatastoreEndpointCandidates(ds))
 			_, admissionController, controlPlane, _ :=
-				r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates)
+				r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, "")
 
 			if wantEnabled {
 				require.IsType(t, &requestcontrol.FlowControlAdmissionController{}, admissionController)

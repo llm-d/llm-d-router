@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -262,7 +263,19 @@ func (c *asyncBrokerConfig) fetchGrace() time.Duration {
 	if c.FetchGraceSeconds == nil {
 		return resultFetchGraceTTL
 	}
-	return time.Duration(*c.FetchGraceSeconds) * time.Second
+	// Clamp before scaling: a value above maxTimeoutSeconds would overflow
+	// time.Duration to a negative TTL.
+	return time.Duration(min(*c.FetchGraceSeconds, maxTimeoutSeconds)) * time.Second
+}
+
+// waitCap resolves WaitCapSeconds to a duration, or 0 when no cap is set. The
+// value is clamped before scaling so a very large cap cannot overflow
+// time.Duration to a negative one.
+func (c *asyncBrokerConfig) waitCap() time.Duration {
+	if c.WaitCapSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(min(c.WaitCapSeconds, maxTimeoutSeconds)) * time.Second
 }
 
 // waitGrace resolves the mailbox TTL applied after a wait delivery of a
@@ -324,7 +337,8 @@ func parseAsyncBrokerConfig(params map[string]any) (*asyncBrokerConfig, error) {
 	// params; they are not async-broker settings.
 	delete(clean, steps.ParamKVConnector)
 	delete(clean, steps.ParamECConnector)
-	delete(clean, "use_openai_format")
+	delete(clean, config.ParamWorkerFormat)
+	delete(clean, config.ParamUseOpenAIFormat)
 
 	raw, err := json.Marshal(clean)
 	if err != nil {

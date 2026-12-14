@@ -31,8 +31,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -75,12 +78,14 @@ func DefaultConfig() Config {
 	}
 }
 
+// pruneDurations returns the idle TTL and sweep interval. A zero TTL turns
+// pruning off.
+func (c Config) pruneDurations() (idleTTL, sweep time.Duration, err error) {
+	return duration.TTLAndSweep("idleTtlSeconds", c.IdleTTLSeconds, "sweepSeconds", c.SweepSeconds)
+}
+
 func (c Config) validate() error {
 	switch {
-	case c.IdleTTLSeconds < 0:
-		return fmt.Errorf("idleTtlSeconds must be >= 0, got %v", c.IdleTTLSeconds)
-	case c.SweepSeconds <= 0:
-		return fmt.Errorf("sweepSeconds must be > 0, got %v", c.SweepSeconds)
 	case c.CostPerRequest < 0:
 		return fmt.Errorf("costPerRequest must be >= 0, got %v", c.CostPerRequest)
 	case c.CostPerInputToken < 0:
@@ -109,6 +114,9 @@ type weightedFairShare struct {
 	name string
 	cfg  Config
 
+	idleTTL time.Duration // zero turns pruning off
+	sweep   time.Duration
+
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
 	state sync.Map // flowcontrol.FlowKey -> *flowState
 
@@ -132,6 +140,10 @@ func WeightedFairShareFairnessPolicyFactory(
 			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
 		}
 	}
+	idleTTL, sweep, err := cfg.pruneDurations()
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
 	}
@@ -154,7 +166,14 @@ func WeightedFairShareFairnessPolicyFactory(
 	for id := range cfg.FlowWeights {
 		metricsutil.PinFairnessID(id)
 	}
-	return &weightedFairShare{name: name, cfg: cfg, vserviceGauge: vservice, weightGauge: weight}, nil
+	return &weightedFairShare{
+		name:          name,
+		cfg:           cfg,
+		idleTTL:       idleTTL,
+		sweep:         sweep,
+		vserviceGauge: vservice,
+		weightGauge:   weight,
+	}, nil
 }
 
 func (p *weightedFairShare) TypedName() fwkplugin.TypedName {
@@ -239,6 +258,19 @@ func (p *weightedFairShare) ResponseBody(
 		if promptTokens <= 0 && request.Body != nil {
 			promptTokens = request.Body.TokenizedRequest.TokenCount()
 		}
+	} else if promptTokens <= 0 && completionTokens <= 0 && response.ResponseSizeBytes > 0 && !isErrorResponse(response.Headers) {
+		// A response no parser reads, such as one on a passthrough route, reports neither usage nor
+		// events. Its observed size stands in for the output, and the request size for the prompt
+		// when no tokenized prompt exists. An error response is not charged, since its body is not output.
+		completionTokens = max(response.ResponseSizeBytes/fwkrequest.BytesPerToken, 1)
+		// A negative reported count must not reduce the cost when no prompt size is known.
+		promptTokens = 0
+		if request.Body != nil {
+			promptTokens = request.Body.TokenizedRequest.TokenCount()
+		}
+		if promptTokens <= 0 && request.RequestSizeBytes > 0 {
+			promptTokens = max(request.RequestSizeBytes/fwkrequest.BytesPerToken, 1)
+		}
 	}
 	cost := p.cfg.CostPerRequest +
 		p.cfg.CostPerInputToken*float64(promptTokens) +
@@ -249,6 +281,22 @@ func (p *weightedFairShare) ResponseBody(
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
 	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
 	setFlowGauge(p.vserviceGauge, key, vs)
+}
+
+// isErrorResponse reports whether the response headers carry a status other than a 2xx HTTP
+// status or an OK gRPC status. A status that is not a number counts as an error.
+func isErrorResponse(headers map[string]string) bool {
+	status := headers[reqcommon.PseudoHeaderStatus]
+	if status == "" {
+		status = headers[reqcommon.HeaderStatus]
+	}
+	if status != "" {
+		if code, err := strconv.Atoi(status); err != nil || code < 200 || code >= 300 {
+			return true
+		}
+	}
+	grpcStatus := headers[grpcframe.HeaderStatus]
+	return grpcStatus != "" && grpcStatus != grpcframe.StatusOK
 }
 
 // flowState is one flow's virtual service; lastSeen drives idle pruning.
@@ -315,12 +363,11 @@ func (p *weightedFairShare) weightFor(key flowcontrol.FlowKey) float64 {
 
 // maybePrune runs an idle sweep at most once per sweepSeconds.
 func (p *weightedFairShare) maybePrune(now time.Time) {
-	if p.cfg.IdleTTLSeconds <= 0 {
+	if p.idleTTL <= 0 {
 		return
 	}
-	interval := int64(p.cfg.SweepSeconds * float64(time.Second))
 	last := p.lastSweep.Load()
-	if last != 0 && now.UnixNano()-last < interval {
+	if last != 0 && now.UnixNano()-last < int64(p.sweep) {
 		return
 	}
 	if !p.lastSweep.CompareAndSwap(last, now.UnixNano()) {
@@ -331,7 +378,6 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 
 // prune drops flows untouched for longer than the idle TTL, with their metric series.
 func (p *weightedFairShare) prune(now time.Time) {
-	ttl := time.Duration(p.cfg.IdleTTLSeconds * float64(time.Second))
 	p.state.Range(func(key, value any) bool {
 		st, ok := value.(*flowState)
 		if !ok {
@@ -339,7 +385,7 @@ func (p *weightedFairShare) prune(now time.Time) {
 			return true
 		}
 		// A zero timestamp is a freshly created entry Pick has not read yet.
-		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= ttl {
+		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= p.idleTTL {
 			return true
 		}
 		p.state.Delete(key)

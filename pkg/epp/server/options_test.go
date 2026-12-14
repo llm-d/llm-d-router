@@ -19,8 +19,10 @@ package server
 
 import (
 	"crypto/tls"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +39,124 @@ const (
 	testPoolName   = "test-pool"
 	testConfigFile = "fake-config.yaml"
 )
+
+func TestRequestBodyMemoryLimitOption(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    int64
+		wantErr bool
+	}{
+		{value: "128MiB", want: 128 << 20},
+		{value: "0", wantErr: true},
+		{value: "-1Mi", wantErr: true},
+		{value: "invalid", wantErr: true},
+		{value: "10Ei", wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			opts := NewOptions()
+			flags := pflag.NewFlagSet("request-body-budget", pflag.ContinueOnError)
+			opts.AddFlags(flags)
+			require.NoError(t, flags.Parse([]string{"--request-body-memory-limit", tc.value}))
+			err := opts.Complete()
+			if err == nil {
+				err = opts.Validate()
+			}
+			if tc.wantErr {
+				require.ErrorContains(t, err, "request-body-memory-limit")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.RequestBodyMemoryLimit)
+		})
+	}
+}
+
+func TestRequestBodyMemoryLimitDefaultFromGOMEMLIMIT(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	for _, tc := range []struct {
+		name        string
+		goMemLimit  int64
+		wantBudget  int64
+		wantMaxBody int
+	}{
+		{name: "unset falls back to 256MiB", goMemLimit: math.MaxInt64, wantBudget: 256 << 20, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "512MiB pod clamps default max body to half budget", goMemLimit: 512 << 20, wantBudget: 32 << 20, wantMaxBody: 16 << 20},
+		{name: "1GiB pod keeps 32MiB default max body", goMemLimit: 1 << 30, wantBudget: 64 << 20, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "16GiB pod", goMemLimit: 16 << 30, wantBudget: 1 << 30, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "128MiB pod clamps default max body", goMemLimit: 128 << 20, wantBudget: 8 << 20, wantMaxBody: 4 << 20},
+		{name: "tiny GOMEMLIMIT keeps minimum 1 byte cap", goMemLimit: 16, wantBudget: 1, wantMaxBody: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			debug.SetMemoryLimit(tc.goMemLimit)
+			opts := NewOptions()
+			require.Equal(t, tc.wantBudget, opts.RequestBodyMemoryLimit)
+			require.Equal(t, tc.wantMaxBody, opts.MaxRequestBodySize)
+		})
+	}
+
+	t.Run("explicit memory limit restores default max body after small GOMEMLIMIT", func(t *testing.T) {
+		debug.SetMemoryLimit(128 << 20)
+		opts := NewOptions()
+		flags := pflag.NewFlagSet("override", pflag.ContinueOnError)
+		opts.AddFlags(flags)
+		require.NoError(t, flags.Parse([]string{"--request-body-memory-limit", "128MiB"}))
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+		require.EqualValues(t, 128<<20, opts.RequestBodyMemoryLimit)
+		require.Equal(t, DefaultMaxRequestBodySize, opts.MaxRequestBodySize)
+	})
+}
+
+func TestRequestBodyTimeoutOption(t *testing.T) {
+	opts := NewOptions()
+	require.Equal(t, DefaultRequestBodyTimeout, opts.RequestBodyTimeout)
+
+	for _, tc := range []struct {
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{value: "5s", want: 5 * time.Second},
+		{value: "0", want: 0},
+		{value: "-1s", wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			opts := NewOptions()
+			flags := pflag.NewFlagSet("request-body-timeout", pflag.ContinueOnError)
+			opts.AddFlags(flags)
+			require.NoError(t, flags.Parse([]string{"--request-body-timeout", tc.value}))
+			require.NoError(t, opts.Complete())
+			err := opts.Validate()
+			if tc.wantErr {
+				require.ErrorContains(t, err, "request-body-timeout")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.RequestBodyTimeout)
+		})
+	}
+}
+
+func TestGRPCReceiveWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bodyLimit  int64
+		wantStream int32
+		wantConn   int32
+	}{
+		{name: "tiny budget clamps to floor", bodyLimit: 512 << 10, wantStream: 256 << 10, wantConn: 256 << 10},
+		{name: "512MiB pod (32MiB budget)", bodyLimit: 32 << 20, wantStream: 1 << 20, wantConn: 4 << 20},
+		{name: "16GiB pod (1GiB budget)", bodyLimit: 1 << 30, wantStream: 1 << 20, wantConn: 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStream, gotConn := grpcReceiveWindows(tc.bodyLimit)
+			require.Equal(t, tc.wantStream, gotStream)
+			require.Equal(t, tc.wantConn, gotConn)
+		})
+	}
+}
 
 func TestToolCallingTelemetryOption(t *testing.T) {
 	opts := NewOptions()
@@ -265,16 +385,24 @@ func TestGRPCFlags(t *testing.T) {
 }
 
 func TestMaxRequestBodySizeFlag(t *testing.T) {
+	prev := debug.SetMemoryLimit(math.MaxInt64)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
 	tests := []struct {
 		name        string
 		args        []string
 		want        int
 		expectError bool
 	}{
-		{name: "Default is unlimited", want: 0},
+		{name: "Default is 32MiB", want: DefaultMaxRequestBodySize},
+		{name: "Zero disables cap", args: []string{"--max-request-body-size", "0"}, want: 0},
 		{name: "Raw integer", args: []string{"--max-request-body-size", "1048576"}, want: 1048576},
 		{name: "Binary unit with B suffix", args: []string{"--max-request-body-size", "64MiB"}, want: 64 << 20},
 		{name: "Decimal unit", args: []string{"--max-request-body-size", "64M"}, want: 64000000},
+		{name: "Exceeds memory limit", args: []string{"--max-request-body-size", "128MiB", "--request-body-memory-limit", "64MiB"}, expectError: true},
+		{name: "Explicit max body up to memory limit", args: []string{"--max-request-body-size", "16MiB", "--request-body-memory-limit", "16MiB"}, want: 16 << 20},
+		{name: "Small memory limit clamps default max body to half", args: []string{"--request-body-memory-limit", "16MiB"}, want: 8 << 20},
+		{name: "Large grpc receive size works with default budget", args: []string{"--grpc-max-recv-msg-size", "200MiB"}, want: DefaultMaxRequestBodySize},
 		{name: "Invalid unit", args: []string{"--max-request-body-size", "64invalid"}, expectError: true},
 		{name: "Negative", args: []string{"--max-request-body-size", "-1Mi"}, expectError: true},
 		{name: "Overflow", args: []string{"--max-request-body-size", "10Ei"}, expectError: true},
@@ -528,6 +656,36 @@ func TestValidateWithoutPoolNameOrEndpointSelector(t *testing.T) {
 	opts.AddFlags(pflag.NewFlagSet("pool-selector", pflag.ContinueOnError))
 	opts.ConfigFile = testConfigFile
 	require.NoError(t, opts.Validate(), "file discovery runs without pool-name or endpoint-selector")
+}
+
+func TestValidateWatchConfigFile(t *testing.T) {
+	tests := []struct {
+		name       string
+		configFile string
+		configText string
+		wantErr    bool
+	}{
+		{name: "config file", configFile: testConfigFile},
+		{name: "missing config file", wantErr: true},
+		{name: "config text", configText: "fake: config", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tt.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.ConfigFile = tt.configFile
+			opts.ConfigText = tt.configText
+			opts.WatchConfigFile = true
+			err := opts.Validate()
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "watch-config-file")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestMetricsMTLSFlags(t *testing.T) {

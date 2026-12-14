@@ -776,7 +776,7 @@ func TestSidecarFailureLogPrivacy(t *testing.T) {
 			s.decoderProxy = statusHandler(http.StatusOK, `{"choices":[]}`)
 			rw := httptest.NewRecorder()
 			s.runConcurrentPD(rw, withContextLogger(s, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)),
-				[]byte(`{}`), []byte(`{}`), "prefill:8000", constants.KVConnectorSGLang, nil, nil)
+				[]byte(`{}`), []byte(`{}`), "prefill:8000", constants.KVConnectorSGLang, false, nil, nil)
 			select {
 			case <-panicLogged:
 			case <-time.After(time.Second):
@@ -821,6 +821,12 @@ func TestSidecarJSONErrorLogPrivacy(t *testing.T) {
 		for _, verbosity := range []int{logging.DEBUG, logging.TRACE} {
 			t.Run(fmt.Sprintf("%s/verbosity=%d", stage, verbosity), func(t *testing.T) {
 				badResponse := fmt.Sprintf(`{"0":{"engine_id":"engine","argument":%s}}`, numberSecret)
+				switch stage {
+				case "encoder":
+					badResponse = `{"ec_transfer_params":` + badResponse + "}"
+				case "parallel":
+					badResponse = `{"kv_transfer_params":` + badResponse + "}"
+				}
 				upstream := httptest.NewServer(statusHandler(http.StatusOK, badResponse))
 				defer upstream.Close()
 				upstreamURL, err := url.Parse(upstream.URL)
@@ -1251,7 +1257,7 @@ func TestSharedStoragePrefillToolCalling(t *testing.T) {
 						target = "%invalid"
 					}
 					r := httptest.NewRequest(http.MethodPost, api.Path(), strings.NewReader(tt.body))
-					prefillErr := s.prefill(httptest.NewRecorder(), r, target, body, api, toolFields)
+					_, _, prefillErr := s.prefill(httptest.NewRecorder(), r, target, body, api, toolFields)
 					require.Equal(t, tt.invalidTarget, prefillErr != nil)
 					if tt.invalidTarget {
 						require.Zero(t, dispatched.Load())
@@ -1366,7 +1372,7 @@ func TestRunConcurrentPDToolCallingMetrics(t *testing.T) {
 					done := make(chan struct{})
 					go func() {
 						defer close(done)
-						s.runConcurrentPD(rw, r, []byte(tt.prefill), []byte(tt.decode), prefillURL.Host, constants.KVConnectorSGLang, nil, toolFields)
+						s.runConcurrentPD(rw, r, []byte(tt.prefill), []byte(tt.decode), prefillURL.Host, constants.KVConnectorSGLang, false, nil, toolFields)
 					}()
 					select {
 					case <-done:
@@ -1444,7 +1450,7 @@ func TestRunConcurrentPDMetrics(t *testing.T) {
 			before := snapshotStageMetrics(t)
 			body := []byte(`{"model":"m","messages":[]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
-			s.runConcurrentPD(tt.client(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, nil, nil)
+			s.runConcurrentPD(tt.client(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil)
 
 			// Prefill runs in a goroutine; wait for its sample so it cannot leak
 			// into a later test's delta.
@@ -1484,7 +1490,7 @@ func TestRunConcurrentPDDecodeAbortMetrics(t *testing.T) {
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, nil, toolFields)
+		s.runConcurrentPD(httptest.NewRecorder(), req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, toolFields)
 	}()
 	assert.Equal(t, http.ErrAbortHandler, recovered, "abort panic must propagate")
 

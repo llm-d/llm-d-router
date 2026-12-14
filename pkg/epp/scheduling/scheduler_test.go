@@ -20,6 +20,7 @@ package scheduling
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -29,12 +30,14 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
@@ -301,6 +304,239 @@ func TestFillDefaultPrefillProfile(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tc.want, tc.result.PrefillProfileName)
+		})
+	}
+}
+
+// saturationTestFilter is a testPlugin filter that is also a saturation detector.
+type saturationTestFilter struct {
+	testPlugin
+}
+
+func (f *saturationTestFilter) Saturation(context.Context, []fwkdl.Endpoint) float64 { return 1 }
+
+var _ fwkfc.SaturationDetector = &saturationTestFilter{}
+
+// TestScheduleFilterDrainClassification checks that a drain is reported as
+// saturation only when the filter that removed the last candidate is a
+// saturation detector.
+func TestScheduleFilterDrainClassification(t *testing.T) {
+	pod1 := k8stypes.NamespacedName{Name: "pod1"}
+	keepPod1 := func(name string) *testPlugin {
+		return &testPlugin{typedName: fwkplugin.TypedName{Type: name, Name: name}, FilterRes: []k8stypes.NamespacedName{pod1}}
+	}
+	drain := func(name string) *testPlugin {
+		return &testPlugin{typedName: fwkplugin.TypedName{Type: name, Name: name}}
+	}
+	saturation := func(p *testPlugin) *saturationTestFilter { return &saturationTestFilter{testPlugin: *p} }
+
+	tests := []struct {
+		name          string
+		filters       []fwksched.Filter
+		wantSaturated bool
+	}{
+		{
+			name:          "saturation_filter_drains_the_candidates",
+			filters:       []fwksched.Filter{saturation(drain("saturation"))},
+			wantSaturated: true,
+		},
+		{
+			name:          "saturation_filter_drains_what_an_earlier_filter_kept",
+			filters:       []fwksched.Filter{keepPod1("label"), saturation(drain("saturation"))},
+			wantSaturated: true,
+		},
+		{
+			name:    "plain_filter_drains_the_candidates",
+			filters: []fwksched.Filter{drain("label")},
+		},
+		{
+			name:          "saturation_filter_drains_before_a_plain_filter",
+			filters:       []fwksched.Filter{saturation(drain("saturation")), keepPod1("label")},
+			wantSaturated: true,
+		},
+		{
+			name:    "plain_filter_drains_what_a_saturation_filter_kept",
+			filters: []fwksched.Filter{saturation(keepPod1("saturation")), drain("label")},
+		},
+		{
+			name:    "plain_filter_drains_before_a_saturation_filter",
+			filters: []fwksched.Filter{drain("label"), saturation(keepPod1("saturation"))},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := NewSchedulerProfile().
+				WithFilters(tt.filters...).
+				WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+			scheduler := NewSchedulerWithConfig(NewSchedulerConfig(single.NewSingleProfileHandler(),
+				map[string]fwksched.SchedulerProfile{"default": profile}))
+			input := []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: pod1}, &fwkdl.Metrics{}, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, &fwkdl.Metrics{}, nil),
+			}
+
+			result, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, input)
+			assert.Nil(t, result)
+			var typedErr errcommon.Error
+			if !errors.As(err, &typedErr) {
+				t.Fatalf("Schedule error is not an errcommon.Error: %v", err)
+			}
+			if tt.wantSaturated {
+				assert.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
+				assert.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+				assert.True(t, isSaturatedError(err))
+			} else {
+				assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
+				assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+				assert.False(t, isSaturatedError(err))
+			}
+		})
+	}
+}
+
+// TestScheduleEmptyCandidatesNotSaturated checks that a saturation detector filter
+// given no candidates does not turn the empty pool into a saturation rejection.
+func TestScheduleEmptyCandidatesNotSaturated(t *testing.T) {
+	filter := &saturationTestFilter{testPlugin{typedName: fwkplugin.TypedName{Type: "saturation", Name: "saturation"}}}
+	profile := NewSchedulerProfile().
+		WithFilters(filter).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	scheduler := NewSchedulerWithConfig(NewSchedulerConfig(single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"default": profile}))
+
+	_, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, nil)
+	require.Equal(t, 1, filter.FilterCallCount, "the filter runs on the empty candidate list")
+	var typedErr errcommon.Error
+	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
+	assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
+	assert.False(t, isSaturatedError(err))
+}
+
+// runAllProfilesHandler runs every profile once and fails when any profile failed.
+type runAllProfilesHandler struct{}
+
+func (runAllProfilesHandler) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "run-all", Name: "run-all"}
+}
+
+func (runAllProfilesHandler) Pick(_ context.Context, _ *fwksched.InferenceRequest, profiles map[string]fwksched.SchedulerProfile,
+	results map[string]*fwksched.ProfileRunResult,
+) map[string]fwksched.SchedulerProfile {
+	if len(results) > 0 {
+		return nil
+	}
+	return profiles
+}
+
+func (runAllProfilesHandler) ProcessResults(_ context.Context, _ *fwksched.InferenceRequest,
+	results map[string]*fwksched.ProfileRunResult,
+) (*fwksched.SchedulingResult, error) {
+	for name, result := range results {
+		if result == nil {
+			return nil, fmt.Errorf("profile %q failed", name)
+		}
+	}
+	return &fwksched.SchedulingResult{ProfileResults: results}, nil
+}
+
+// TestScheduleMixedProfileFailuresNotSaturated checks that the request is a
+// saturation rejection only when every failed profile was drained by a
+// saturation detector filter.
+// The saturated profile sorts first, so errors.As would pick it if it were joined.
+func TestScheduleMixedProfileFailuresNotSaturated(t *testing.T) {
+	pod1 := k8stypes.NamespacedName{Name: "pod1"}
+	newProfile := func(filter fwksched.Filter) fwksched.SchedulerProfile {
+		return NewSchedulerProfile().WithFilters(filter).WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	}
+	saturated := &saturationTestFilter{testPlugin{typedName: fwkplugin.TypedName{Type: "saturation", Name: "saturation"}}}
+	plain := &testPlugin{typedName: fwkplugin.TypedName{Type: "label", Name: "label"}}
+	input := []fwksched.Endpoint{fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: pod1}, &fwkdl.Metrics{}, nil)}
+
+	mixed := NewSchedulerWithConfig(NewSchedulerConfig(runAllProfilesHandler{},
+		map[string]fwksched.SchedulerProfile{"a-encode": newProfile(saturated), "b-prefill": newProfile(plain)}))
+	_, err := mixed.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, input)
+	var typedErr errcommon.Error
+	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
+	assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
+	assert.False(t, isSaturatedError(err))
+
+	allSaturated := NewSchedulerWithConfig(NewSchedulerConfig(runAllProfilesHandler{},
+		map[string]fwksched.SchedulerProfile{"a-encode": newProfile(saturated), "b-prefill": newProfile(saturated)}))
+	_, err = allSaturated.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, input)
+	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
+	assert.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
+	assert.True(t, isSaturatedError(err))
+}
+
+// failingProfile is a scheduler profile that always fails with err.
+type failingProfile struct {
+	err error
+}
+
+func (p failingProfile) Run(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
+	return nil, p.err
+}
+
+// TestScheduleSaturationNeedsCodeAndReason checks that a profile error counts as
+// a saturation drain only with both the ResourceExhausted code and the
+// rejected-saturated drop reason.
+// Profile "a" is always a saturation drain and sorts first, so errors.As would
+// pick it if it were joined.
+func TestScheduleSaturationNeedsCodeAndReason(t *testing.T) {
+	saturatedErr := errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+	}
+	profileAErr := fmt.Errorf("profile a: %w", saturatedErr)
+	tests := []struct {
+		name          string
+		otherErr      error
+		wantSaturated bool
+	}{
+		{
+			name:          "saturated",
+			otherErr:      saturatedErr,
+			wantSaturated: true,
+		},
+		{
+			name:          "wrapped_saturated",
+			otherErr:      fmt.Errorf("profile b: %w", saturatedErr),
+			wantSaturated: true,
+		},
+		{
+			name: "resource_exhausted_flow_limit",
+			otherErr: errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonFlowLimit)},
+			},
+		},
+		{
+			name:     "resource_exhausted_without_reason",
+			otherErr: errcommon.Error{Code: errcommon.ResourceExhausted},
+		},
+		{
+			name: "service_unavailable_saturated_reason",
+			otherErr: errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			},
+		},
+		{
+			name:     "untyped",
+			otherErr: errors.New("profile b failed"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheduler := NewSchedulerWithConfig(NewSchedulerConfig(runAllProfilesHandler{},
+				map[string]fwksched.SchedulerProfile{"a": failingProfile{err: profileAErr}, "b": failingProfile{err: tt.otherErr}}))
+
+			_, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, nil)
+			require.Error(t, err)
+			assert.Equal(t, tt.wantSaturated, isSaturatedError(err))
+			assert.Equal(t, tt.wantSaturated, errors.Is(err, profileAErr), "the saturated profile error is joined only when every profile is saturated")
 		})
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,9 @@ import (
 type contextKey string
 
 const requestStartTimeKey contextKey = "request_start_time"
+
+// prefillDPRankKey holds the data-parallel rank the EPP picked on the prefill worker.
+const prefillDPRankKey contextKey = "prefill_dp_rank"
 
 func openAIAPIAttr(apiType reqcommon.APIType) attribute.KeyValue {
 	return semconv.LLMDOpenAIAPI(apiType.String())
@@ -142,6 +146,16 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 				return
 			}
 			logger.V(logging.DEBUG).Info("SSRF protection: prefill target allowed", "target", prefillHostPort)
+		}
+
+		if rank := strings.TrimSpace(routing.TakeRoutingHeaderValue(r.Header, routing.PrefillDataParallelRankHeader)); rank != "" {
+			if rank == routing.NoDataParallelRank {
+				r = r.WithContext(context.WithValue(r.Context(), prefillDPRankKey, ""))
+			} else if n, ok := routing.ParseDataParallelRank(rank); !ok {
+				logger.Info("ignoring malformed prefill data-parallel rank header", "value", rank)
+			} else {
+				r = r.WithContext(context.WithValue(r.Context(), prefillDPRankKey, strconv.Itoa(n)))
+			}
 		}
 
 		p2p := p2pRouting{prefill: parsePrefillP2P(logger, strings.TrimSpace(routing.TakeRoutingHeaderValue(r.Header, routing.KVCachePrefillHeader)))}
@@ -262,13 +276,21 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 
 		logger.V(logging.DEBUG).Info("no prefiller or encoder, using decoder only")
 		// dataParallelHandler and the decoder passthrough forward r as given, so
-		// a caller's P/D flags are removed here for every HTTP branch below. An
-		// unknown data-parallel replica is refused without reading the body.
+		// a caller's P/D flags are removed here for every HTTP and vLLM gRPC
+		// branch below. A vLLM gRPC request whose frame was already read for a
+		// KV cache source is rebuilt without any client transfer params further
+		// down. An unknown data-parallel replica is refused without reading the body.
 		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
 		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
 		if !isGRPCRequest(r) && !unknownReplica {
 			var ok bool
 			if r, ok = s.decoderOnlyRequest(w, r, p2p, apiType); !ok {
+				return
+			}
+		}
+		if p2p.grpcReq == nil && isVLLMGRPCRequest(r) && !unknownReplica {
+			var ok bool
+			if r, ok = s.decoderOnlyVLLMGRPCRequest(w, r); !ok {
 				return
 			}
 		}

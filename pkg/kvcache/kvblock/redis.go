@@ -160,12 +160,12 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 		var filteredPods []PodEntry
 		for _, p := range pods {
-			pod, ok := decodeRedisPodField(p)
-			if !ok {
+			decoded, ok := decodeRedisPodField(p)
+			if !ok || decoded.Speculative {
 				continue
 			}
-			if !filterPods || podIdentifierSet.Has(pod.PodIdentifier) {
-				filteredPods = append(filteredPods, pod)
+			if !filterPods || podIdentifierSet.Has(decoded.PodIdentifier) {
+				filteredPods = append(filteredPods, decoded.PodEntry)
 			}
 		}
 
@@ -254,7 +254,7 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 
 	switch keyType {
 	case EngineKey:
-		groups, err := r.getRequestKeys(ctx, keys)
+		groups, err := r.GetRequestKeys(ctx, keys)
 		if err != nil {
 			return err
 		}
@@ -327,18 +327,27 @@ func encodeRedisPodField(entry PodEntry) (string, error) {
 	return string(value), nil
 }
 
-func decodeRedisPodField(field string) (PodEntry, bool) {
-	var entry PodEntry
-	if err := json.Unmarshal([]byte(field), &entry); err != nil {
-		return PodEntry{}, false
-	}
-
-	return entry, true
+// redisPodField decodes a Redis hash field. Speculative is decoded on the wire
+// type so Lookup skips speculative rows stored in Redis independently of
+// PodEntry's fields.
+type redisPodField struct {
+	PodEntry
+	Speculative bool
 }
 
-// getRequestKeys returns the request keys mapped to each engine key, aligned
-// with engineKeys. An engine key with no mapping yields an empty slice.
-func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+func decodeRedisPodField(field string) (redisPodField, bool) {
+	var decoded redisPodField
+	if err := json.Unmarshal([]byte(field), &decoded); err != nil {
+		return redisPodField{}, false
+	}
+
+	return decoded, true
+}
+
+// GetRequestKeys returns the request keys mapped to each engine key, aligned
+// with engineKeys, in one pipeline. An engine key with no mapping yields an
+// empty slice.
+func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
 	pipe := r.RedisClient.Pipeline()
 	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
 	for i, key := range engineKeys {
@@ -362,7 +371,7 @@ func (r *RedisIndex) getRequestKeys(ctx context.Context, engineKeys []BlockHash)
 			}
 			rks = append(rks, BlockHash(hash))
 		}
-		groups[i] = rks
+		groups[i] = trimInteriorMark(rks)
 	}
 	return groups, nil
 }

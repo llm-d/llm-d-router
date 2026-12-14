@@ -70,13 +70,14 @@ func (ms *modelRewriteStore) set(infModelRewrite *v1alpha2.InferenceModelRewrite
 		}
 	}
 
-	// Sort all rule lists by timestamp to maintain precedence.
-	sort.Slice(ms.genericRules, func(i, j int) bool {
+	// Sort all rule lists by timestamp to maintain precedence. The sort is stable
+	// so that rules of one rewrite keep their list order.
+	sort.SliceStable(ms.genericRules, func(i, j int) bool {
 		return ms.genericRules[i].createTimestamp.Before(ms.genericRules[j].createTimestamp)
 	})
 
 	for model := range ms.rulesByExactModelMatch {
-		sort.Slice(ms.rulesByExactModelMatch[model], func(i, j int) bool {
+		sort.SliceStable(ms.rulesByExactModelMatch[model], func(i, j int) bool {
 			return ms.rulesByExactModelMatch[model][i].createTimestamp.Before(ms.rulesByExactModelMatch[model][j].createTimestamp)
 		})
 	}

@@ -25,15 +25,23 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       src: ${{ steps.filter.outputs.src }}
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
+      - name: Resolve base commit
+        id: base
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
       - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
             src:
               - '**/*.md'
+              - '.github/actions/merge-pr-onto-base/action.yml'
+              - '.github/scripts/merge-pr-onto-base.sh'
 
   lychee:
     name: Check Markdown Links
@@ -49,6 +57,11 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+
+      - name: Merge PR onto live base branch
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.check-for-markdown-files.outputs.base_sha }}
 
       # A missing cache is fine. Lychee then checks every link.
       - id: cache-key

@@ -44,6 +44,31 @@ import (
 // from overwhelming the Go scheduler with too many goroutines.
 const maxCleanupWorkers = 4
 
+// maxDispatchesPerTick bounds how many dispatch steps a single burst-drain tick can execute,
+// capping burst throughput at 8,000 dispatches/s at the 1ms tick interval. Requests dispatched in
+// one tick are scheduled against the same per-endpoint in-flight counts, so the cap also bounds
+// how many of them can land on one endpoint before PreRequest publishes their load.
+const maxDispatchesPerTick = 8
+
+// burstDrainTimeBudget ends a burst once the steps run so far have taken this long, so a burst
+// leaves part of each 1ms tick for ctx.Done(), enqueueChan, priority-band updates, and registry
+// GC. Step cost grows with the number of endpoints the saturation detector scans, so on large
+// pools this budget, not maxDispatchesPerTick, sets the burst size. The step that crosses the
+// budget completes, so a burst can overrun it by one step, and every burst runs at least one step.
+const burstDrainTimeBudget = 500 * time.Microsecond
+
+type dispatchStepOutcome uint8
+
+const (
+	// dispatchStepBlocked indicates the pool is saturated or no band yielded an item.
+	dispatchStepBlocked dispatchStepOutcome = iota
+	// dispatchStepProgressed indicates an already-finalized (zombie) or concurrently swept head
+	// item was cleared without dispatching, so the band may still hold live items behind it.
+	dispatchStepProgressed
+	// dispatchStepDispatched indicates an item was dispatched to downstream scheduling.
+	dispatchStepDispatched
+)
+
 // ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
 var ErrProcessorBusy = errors.New("processor is busy")
@@ -74,6 +99,7 @@ type Processor struct {
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
+	burstDrain           bool
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -155,6 +181,7 @@ func NewProcessor(
 		registryBackground:   registryBackground,
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
+		burstDrain:           reservationsBoundSaturation(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -282,7 +309,11 @@ func (p *Processor) Run(ctx context.Context) {
 			p.enqueue(item)
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
 		case <-dispatchTicker.C():
-			p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			if p.burstDrain {
+				p.drainBurst(ctx)
+			} else {
+				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			}
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -294,6 +325,12 @@ func (p *Processor) Run(ctx context.Context) {
 // enqueue processes an item received from the enqueueChan.
 // It handles capacity checks, checks for external finalization, and either admits the item to a queue or rejects it.
 func (p *Processor) enqueue(item *FlowItem) {
+	queued := false
+	defer func() {
+		if !queued {
+			item.ReleaseRequestBody()
+		}
+	}()
 
 	req := item.OriginalRequest()
 	key := req.FlowKey()
@@ -393,6 +430,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, finalErr))
 		return
 	}
+	queued = true
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -481,6 +519,33 @@ func (p *Processor) recordCapacityUtilization() {
 	}
 }
 
+// drainBurst dispatches queued items in a bounded burst within a single dispatch tick. It continues past
+// finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
+// saturation, empty queues, pending arrivals on enqueueChan, context cancellation, or once the
+// burst has run for burstDrainTimeBudget.
+func (p *Processor) drainBurst(ctx context.Context) {
+	start := p.clock.Now()
+	for range maxDispatchesPerTick {
+		if ctx.Err() != nil {
+			return
+		}
+		if p.dispatchStep(ctx) == dispatchStepBlocked {
+			return
+		}
+		if len(p.enqueueChan) > 0 {
+			return
+		}
+		if p.clock.Since(start) >= burstDrainTimeBudget {
+			return
+		}
+	}
+}
+
+func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
+	bounded, ok := sd.(flowcontrol.ReservationBoundedDetector)
+	return ok && bounded.ReservationsBoundSaturation()
+}
+
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
 // order chosen by the BandSelectionPolicy. It applies the configured policies for each band to select an item
 // and then attempts to dispatch it. It returns true if an item was successfully dispatched, and false
@@ -494,6 +559,10 @@ func (p *Processor) recordCapacityUtilization() {
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
 func (p *Processor) dispatchCycle(ctx context.Context) bool {
+	return p.dispatchStep(ctx) == dispatchStepDispatched
+}
+
+func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	dispatchCycleStart := p.clock.Now()
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
@@ -607,10 +676,10 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		if !dispatched {
 			// The band may still hold live items. End the cycle so the next one re-selects from it
 			// before any lower-ranked band is offered the slot.
-			return false
+			return dispatchStepProgressed
 		}
 		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
-		return true
+		return dispatchStepDispatched
 	}
 
 	// The cycle dispatched nothing. When a band is gated, the break is where head-of-line blocking bit, and
@@ -618,11 +687,13 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
 			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		if p.reclamation != nil {
+		// An empty pool has no measured load to reclaim against, and the blocked work cannot dispatch
+		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
+		if p.reclamation != nil && len(pool) > 0 {
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}
-	return false
+	return dispatchStepBlocked
 }
 
 // ceilingsBuffer returns the reusable ceilings buffer sized to n, every element reset to 1.0 (no
@@ -663,16 +734,17 @@ func partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, interleave
 		if ep == nil {
 			continue
 		}
-		meta := ep.GetMetadata()
-		if meta == nil || meta.Labels == nil {
-			decode = append(decode, ep)
-			continue
+		role, ok := "", false
+		if meta := ep.GetMetadata(); meta != nil {
+			role, ok = meta.Labels[bylabel.RoleLabel]
 		}
-		role := meta.Labels[bylabel.RoleLabel]
+		if !ok {
+			role = bylabel.RoleDecode
+		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
 			prefill = append(prefill, ep)
-		case bylabel.RoleDecode, "":
+		case bylabel.RoleDecode:
 			decode = append(decode, ep)
 		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 			interleaved = append(interleaved, ep)
@@ -733,6 +805,7 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 		// Nothing to finalize on an unknown type; surface the error so the cycle moves to the next band.
 		return false, fmt.Errorf("internal error: item %q for flow %s has unexpected type %T", req.ID(), key, removedItemAcc)
 	}
+	defer removedItem.ReleaseRequestBody()
 	// The request can be finalized asynchronously while it is being removed. Do not create a
 	// reservation for work that will not proceed past flow control.
 	if finalState := removedItem.FinalState(); finalState != nil {
@@ -814,8 +887,11 @@ func (p *Processor) sweepFinalizedItems() {
 		removedItems := managedQ.Cleanup(predicate)
 		if len(removedItems) > 0 {
 			for _, itemAcc := range removedItems {
-				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil && fi.FinalState() != nil {
-					p.recordDrop(fi.FinalState().Outcome)
+				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
+					fi.ReleaseRequestBody()
+					if fi.FinalState() != nil {
+						p.recordDrop(fi.FinalState().Outcome)
+					}
 				}
 			}
 			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",
@@ -878,6 +954,7 @@ func (p *Processor) shutdown() {
 				}
 				// Finalize buffered items.
 				p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, types.ErrFlowControllerNotRunning))
+				item.ReleaseRequestBody()
 			default:
 				break DrainLoop
 			}
@@ -906,6 +983,7 @@ func (p *Processor) evictAll() {
 
 			// The per-request log is emitted by EnqueueAndWait when it unblocks.
 			p.finalizeAndRecordDrop(item, errShutdown)
+			item.ReleaseRequestBody()
 		}
 	}
 	p.processAllQueuesConcurrently("evictAll", processFn)

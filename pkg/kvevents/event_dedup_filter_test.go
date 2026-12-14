@@ -35,6 +35,11 @@ func gpuScope(pod string) blockScope {
 	return testScope(pod, "gpu", noGroupIdx, noDataParallelRank)
 }
 
+// forwarded returns the hashes filterRemove forwards to the index.
+func forwarded(kept, _ []uint64) []uint64 {
+	return kept
+}
+
 // TestEventDedupFilter_DuplicateStoreSuppressesFirstRemove is the core contract:
 // two announcements of the same hashes (overlapping offloaded chunks) require
 // two removes before the index eviction is forwarded.
@@ -46,9 +51,9 @@ func TestEventDedupFilter_DuplicateStoreSuppressesFirstRemove(t *testing.T) {
 	f.trackStore(s, hashes)
 	f.trackStore(s, hashes) // sibling chunk re-announces the same constituent hashes
 
-	assert.Empty(t, f.filterRemove(s, hashes),
+	assert.Empty(t, forwarded(f.filterRemove(s, hashes, false)),
 		"first of two duplicate removes must be fully suppressed")
-	assert.Equal(t, hashes, f.filterRemove(s, hashes),
+	assert.Equal(t, hashes, forwarded(f.filterRemove(s, hashes, false)),
 		"second remove must forward every hash to the index")
 }
 
@@ -64,8 +69,8 @@ func TestEventDedupFilter_AggregatesAcrossSources(t *testing.T) {
 	f.trackStore(s, []uint64{7}) // source 1
 	f.trackStore(s, []uint64{7}) // source 2, same scope
 
-	assert.Empty(t, f.filterRemove(s, []uint64{7}), "one reference still outstanding")
-	assert.Equal(t, []uint64{7}, f.filterRemove(s, []uint64{7}), "last reference released")
+	assert.Empty(t, forwarded(f.filterRemove(s, []uint64{7}, false)), "one reference still outstanding")
+	assert.Equal(t, []uint64{7}, forwarded(f.filterRemove(s, []uint64{7}, false)), "last reference released")
 }
 
 // TestEventDedupFilter_TierIndependence verifies a CPU store cannot mask a GPU
@@ -81,10 +86,10 @@ func TestEventDedupFilter_TierIndependence(t *testing.T) {
 
 	// A single cpu remove must forward (cpu count 1->0); if the counts were
 	// shared this would be suppressed (2->1) and kept empty.
-	assert.Equal(t, []uint64{1}, f.filterRemove(cpu, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(cpu, []uint64{1}, false)),
 		"cpu remove must not be masked by the gpu store")
 	// The gpu reference is still outstanding and forwards independently.
-	assert.Equal(t, []uint64{1}, f.filterRemove(gpu, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(gpu, []uint64{1}, false)),
 		"gpu remove must still forward after the cpu remove")
 }
 
@@ -98,7 +103,7 @@ func TestEventDedupFilter_GroupIndependence(t *testing.T) {
 	f.trackStore(g0, []uint64{1})
 	f.trackStore(g1, []uint64{1})
 
-	assert.Equal(t, []uint64{1}, f.filterRemove(g1, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(g1, []uint64{1}, false)),
 		"group 1 remove must be independent of the group 0 store")
 }
 
@@ -114,7 +119,7 @@ func TestEventDedupFilter_DataParallelRankIndependence(t *testing.T) {
 	f.trackStore(dp0, []uint64{1})
 	f.trackStore(dp1, []uint64{1})
 
-	assert.Equal(t, []uint64{1}, f.filterRemove(dp1, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(dp1, []uint64{1}, false)),
 		"rank 1 remove must be independent of the rank 0 store")
 }
 
@@ -124,15 +129,39 @@ func TestEventDedupFilter_UnknownRemovePassesThrough(t *testing.T) {
 	f := newEventDedupFilter()
 	s := gpuScope("pod-a")
 
-	assert.Equal(t, []uint64{42}, f.filterRemove(s, []uint64{42}),
+	assert.Equal(t, []uint64{42}, forwarded(f.filterRemove(s, []uint64{42}, false)),
 		"unknown remove must pass through")
-	assert.Equal(t, []uint64{42}, f.filterRemove(s, []uint64{42}),
+	assert.Equal(t, []uint64{42}, forwarded(f.filterRemove(s, []uint64{42}, false)),
 		"repeated unknown remove must keep passing through (no negative count)")
 
 	// A store after underflow attempts still yields a clean single reference.
 	f.trackStore(s, []uint64{42})
-	assert.Equal(t, []uint64{42}, f.filterRemove(s, []uint64{42}),
+	assert.Equal(t, []uint64{42}, forwarded(f.filterRemove(s, []uint64{42}, false)),
 		"store must establish a fresh single reference")
+}
+
+// TestEventDedupFilter_ReportsHashesReleasedPodWide verifies that a hash is
+// reported as released only when its last reference in any scope of the pod is
+// gone, and only when the caller asks.
+func TestEventDedupFilter_ReportsHashesReleasedPodWide(t *testing.T) {
+	f := newEventDedupFilter()
+	gpu := gpuScope("pod-a")
+	cpu := testScope("pod-a", "cpu", noGroupIdx, noDataParallelRank)
+	f.trackStore(gpu, []uint64{1, 2, 2})
+	f.trackStore(cpu, []uint64{1, 5})
+	f.trackStore(gpuScope("pod-b"), []uint64{2})
+
+	kept, released := f.filterRemove(gpu, []uint64{1, 2, 2, 3}, true)
+	assert.Equal(t, []uint64{1, 2, 3}, kept)
+	assert.Equal(t, []uint64{2}, released, "hash 1 is held on cpu and hash 3 matched no store")
+
+	kept, released = f.filterRemove(cpu, []uint64{1}, true)
+	assert.Equal(t, []uint64{1}, kept)
+	assert.Equal(t, []uint64{1}, released)
+
+	kept, released = f.filterRemove(cpu, []uint64{5}, false)
+	assert.Equal(t, []uint64{5}, kept)
+	assert.Empty(t, released)
 }
 
 // TestEventDedupFilter_PartialForward verifies a mixed remove forwards only the
@@ -146,7 +175,7 @@ func TestEventDedupFilter_PartialForward(t *testing.T) {
 	f.trackStore(s, []uint64{2}) // hash 2: count 1 (released by one remove)
 
 	// hash 1 suppressed (2->1), hash 2 forwarded (1->0), hash 3 unknown forwarded.
-	assert.Equal(t, []uint64{2, 3}, f.filterRemove(s, []uint64{1, 2, 3}))
+	assert.Equal(t, []uint64{2, 3}, forwarded(f.filterRemove(s, []uint64{1, 2, 3}, false)))
 }
 
 // TestEventDedupFilter_ClearResets verifies clear zeroes a pod's counts.
@@ -160,7 +189,7 @@ func TestEventDedupFilter_ClearResets(t *testing.T) {
 	f.clear("pod-a")
 
 	// If clear had not reset the count, this remove would be suppressed (2->1).
-	assert.Equal(t, []uint64{1}, f.filterRemove(s, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(s, []uint64{1}, false)),
 		"clear must reset the count so the remove passes through")
 }
 
@@ -178,9 +207,9 @@ func TestEventDedupFilter_ClearIsolatesPods(t *testing.T) {
 
 	f.clear("pod-a")
 
-	assert.Equal(t, []uint64{1}, f.filterRemove(a, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(a, []uint64{1}, false)),
 		"cleared pod-a count must be reset")
-	assert.Empty(t, f.filterRemove(b, []uint64{1}),
+	assert.Empty(t, forwarded(f.filterRemove(b, []uint64{1}, false)),
 		"pod-b count must survive pod-a clear (first of two removes suppressed)")
 }
 
@@ -194,11 +223,11 @@ func TestEventDedupFilter_ReleasedScopesAreDropped(t *testing.T) {
 	f.trackStore(gpu, []uint64{1, 2})
 	f.trackStore(cpu, []uint64{1})
 
-	f.filterRemove(gpu, []uint64{1, 2})
+	f.filterRemove(gpu, []uint64{1, 2}, false)
 	assert.NotContains(t, f.refs["pod-a"], gpu.podScope(), "released gpu scope must be dropped")
 	assert.Contains(t, f.refs["pod-a"], cpu.podScope(), "cpu scope still holds a reference")
 
-	f.filterRemove(cpu, []uint64{1})
+	f.filterRemove(cpu, []uint64{1}, false)
 	assert.Empty(t, f.refs, "pod with no references left must be dropped")
 }
 
@@ -210,7 +239,7 @@ func TestEventDedupFilter_NilSafe(t *testing.T) {
 
 	assert.NotPanics(t, func() { f.trackStore(s, []uint64{1}) })
 	assert.NotPanics(t, func() { f.clear("pod-a") })
-	assert.Equal(t, []uint64{1}, f.filterRemove(s, []uint64{1}),
+	assert.Equal(t, []uint64{1}, forwarded(f.filterRemove(s, []uint64{1}, false)),
 		"nil filter must forward removes unchanged")
 }
 

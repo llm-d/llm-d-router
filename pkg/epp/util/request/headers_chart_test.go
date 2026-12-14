@@ -43,7 +43,7 @@ func TestStandaloneFallbackRouteRemovesRoutingHeaders(t *testing.T) {
 	removed, err := fallbackRouteRemovedHeaders(string(values))
 	require.NoError(t, err)
 
-	want := InternalRoutingHeaders.Union(ScreeningHeaders)
+	want := InternalRoutingHeaders.Union(ScreeningHeaders).Union(CallerAuthHeaders)
 	assert.Equal(t, sets.List(want), sets.List(removed))
 }
 

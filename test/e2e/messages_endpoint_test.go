@@ -245,13 +245,13 @@ func logLinesContaining(logs, marker string) []string {
 	return found
 }
 
-var _ = ginkgo.Describe("Messages API", ginkgo.Ordered, testWrapper(func() {
+var _ = ginkgo.Describe("Messages API", func() {
 	for _, topology := range []string{"aggregated", "P/D"} {
-		ginkgo.Describe(topology+" routing", func() {
+		ginkgo.Describe(topology+" routing", ginkgo.Ordered, testWrapper(func() {
 			var prefillPods, decodePods []string
 			var metricsURL string
 
-			ginkgo.BeforeEach(func() {
+			ginkgo.BeforeAll(func() {
 				config := simpleConfig
 				if topology == "P/D" {
 					createModelServersPDSharedStorage(1)
@@ -392,13 +392,14 @@ var _ = ginkgo.Describe("Messages API", ginkgo.Ordered, testWrapper(func() {
 						chat := reqcommon.APITypeChatCompletions.String()
 						g.Expect(after[surface]["request_error_total"] - before[surface]["request_error_total"]).To(gomega.Equal(float64(1)))
 						g.Expect(after[surface]["request_total"] - before[surface]["request_total"]).To(gomega.Equal(failureCase.processed))
+						g.Expect(after[surface]["request_running"]).To(gomega.BeZero())
 						g.Expect(after[chat]["request_error_total"]).To(gomega.Equal(before[chat]["request_error_total"]))
 					}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 				})
 			}
-		})
+		}))
 	}
-}))
+})
 
 type messagesResponse struct {
 	ID      string `json:"id"`

@@ -133,26 +133,36 @@ type endpoint struct {
 }
 
 // NewEndpoint builds a scheduling endpoint that copies its inputs, so later
-// mutations of meta or metrics do not affect the endpoint.
+// mutations of meta, metrics, or attr do not affect the endpoint.
 func NewEndpoint(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
-	return NewEndpointFromSnapshot(meta.Clone(), metrics.Clone(), attr)
+	var cloned fwkdl.AttributeMap
+	if attr != nil {
+		cloned = attr.Clone()
+	} else {
+		cloned = fwkdl.NewAttributes()
+	}
+
+	return &endpoint{
+		EndpointMetadata: meta.Clone(),
+		Metrics:          metrics.Clone(),
+		AttributeMap:     cloned,
+	}
 }
 
 // NewEndpointFromSnapshot builds a scheduling endpoint that shares meta and
 // metrics with the caller. The caller must pass immutable snapshots and must
 // not mutate them after the call. The datastore replaces both wholesale, so
-// request-path callers use this to avoid a per-request copy. Attributes are
-// cloned because data producers write per-request values into the scheduling
-// endpoint.
+// request-path callers use this to avoid a per-request copy.
+//
+// Attributes are wrapped in a copy-on-write overlay backed by attr, so reads
+// fall through without cloning the map and per-request Put writes stay local
+// to this scheduling endpoint. attr must be goroutine-safe when shared with
+// concurrent writers such as datalayer extractors.
 func NewEndpointFromSnapshot(meta *fwkdl.EndpointMetadata, metrics *fwkdl.Metrics, attr fwkdl.AttributeMap) Endpoint {
-	if attr == nil {
-		attr = fwkdl.NewAttributes()
-	}
-
 	return &endpoint{
 		EndpointMetadata: meta,
 		Metrics:          metrics,
-		AttributeMap:     attr.Clone(),
+		AttributeMap:     fwkdl.NewOverlayAttributes(attr),
 	}
 }
 

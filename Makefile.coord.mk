@@ -1,15 +1,15 @@
 SHELL := /usr/bin/env bash
 
 # Defaults
-TARGETOS ?= $(shell command -v go >/dev/null 2>&1 && go env GOOS || uname -s | tr '[:upper:]' '[:lower:]')
-TARGETARCH ?= $(shell command -v go >/dev/null 2>&1 && go env GOARCH || uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7l/arm/')
+TARGETOS ?= $(shell uname -s | tr '[:upper:]' '[:lower:]')
+TARGETARCH ?= $(shell uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7l/arm/')
 PROJECT_NAME ?= llm-d-coordinator
 BUILDER_IMAGE_NAME ?= llm-d-builder
 IMAGE_REGISTRY ?= ghcr.io/llm-d
 
 # Image tags
 COORDINATOR_TAG      ?= dev
-VLLM_SIMULATOR_TAG   ?= v1.2.0
+VLLM_SIMULATOR_TAG   ?= v1.1.0
 EPP_TAG              ?= dev
 
 # Full image references (derived; override only if you need a non-standard repo)
@@ -58,7 +58,7 @@ LINT_NEW_ONLY ?= false
 # Optional: override the runtime base image used in container builds.
 BASE_IMAGE ?=
 
-TEST_PACKAGES = $$(go list ./pkg/coordinator/... ./cmd/coordinator/... | tr '\n' ' ')
+TEST_PACKAGES = $$(go list ./pkg/coordinator/... ./cmd/coordinator/... | tr "\n" " ")
 
 # Common flags for running the builder container: mounts source, Go caches, and runs as current user.
 # Podman rootless requires --userns=keep-id to correctly map host UID; docker uses -u directly.
@@ -202,7 +202,7 @@ test: test-unit ## Run all tests
 .PHONY: test-unit
 test-unit: image-build-builder
 	@printf "\033[33;1m==== Running Unit Tests ====\033[0m\n"
-	$(BUILDER_RUN) "go test -v -race $(TEST_PACKAGES)"
+	$(BUILDER_RUN) 'go test -v -race $(TEST_PACKAGES)'
 
 .PHONY: test-e2e-coordinator-run
 test-e2e-coordinator-run: image-pull ## Run coordinator e2e tests against pre-loaded builder/coordinator/epp images (CI entry point; use test-e2e-coordinator locally)

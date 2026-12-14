@@ -150,6 +150,11 @@ type Index interface {
 	// GetRequestKey returns the requestKey associated with the given engineKey. An
 	// engineKey that ends inside a canonical block names none and returns an error.
 	GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error)
+	// GetRequestKeys returns the requestKeys mapped to each engineKey, aligned
+	// with engineKeys, in one backend operation. An engineKey with no mapping
+	// yields an empty slice, and one that ends inside a canonical block yields
+	// the requestKey of that block. Callers must not modify the result.
+	GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error)
 	// Clear removes all index entries for the given pod, across every device tier.
 	// It backs the AllBlocksCleared KV-event (a vLLM prefix-cache reset, e.g. after
 	// an RLHF weight update), which is pod-wide — vLLM emits it with no tier. Clear is
@@ -256,6 +261,15 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 		}
 	}
 	return mappings
+}
+
+// trimInteriorMark returns the request keys of an engine key mapping without
+// the EmptyBlockHash that marks an engine key ending inside a canonical block.
+func trimInteriorMark(rks []BlockHash) []BlockHash {
+	if n := len(rks); n > 0 && rks[n-1] == EmptyBlockHash {
+		return rks[:n-1]
+	}
+	return rks
 }
 
 // valid reports whether the sizes place a canonical block boundary.

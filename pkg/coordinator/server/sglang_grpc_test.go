@@ -35,6 +35,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -299,8 +300,8 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	if prefillProto != 2 || decodeProto != 2 {
 		t.Fatalf("expected HTTP/2 on prefill (%d) and decode (%d)", prefillProto, decodeProto)
 	}
-	if prefillGenReq.GetBootstrapHost() != nil {
-		t.Fatalf("prefill request should not carry bootstrap_host, got %v", prefillGenReq.GetBootstrapHost())
+	if got := prefillGenReq.GetBootstrapHost().GetOne().GetValue(); got != "127.0.0.1" {
+		t.Fatalf("prefill bootstrap_host = %q, want 127.0.0.1", got)
 	}
 	room := prefillGenReq.GetBootstrapRoom().GetOne().GetValue()
 	port := prefillGenReq.GetBootstrapPort().GetOne().GetValue()
@@ -1461,6 +1462,345 @@ func TestSGLangGRPC_PromptTokenParityMismatchRecorded(t *testing.T) {
 	}
 	if got := stepErrors(t, reg, steps.DecodeStepName); got != 1 {
 		t.Fatalf("decode step_errors_total = %v, want 1 in error mode", got)
+	}
+}
+
+func TestSGLangGRPC_ForwardsPrefillDPRankToDecodeAndStripsClientHeaders(t *testing.T) {
+	tests := []struct {
+		name           string
+		prefillRankHdr string
+		wantDecodeRank *int64
+	}{
+		{
+			name:           "prefill rank 1 forwarded to decode",
+			prefillRankHdr: "1",
+			wantDecodeRank: proto.Int64(1),
+		},
+		{
+			name:           "prefill rank 0 forwarded to decode",
+			prefillRankHdr: "0",
+			wantDecodeRank: proto.Int64(0),
+		},
+		{
+			name:           "malformed prefill rank ignored",
+			prefillRankHdr: "not-a-rank",
+			wantDecodeRank: nil,
+		},
+		{
+			name:           "negative prefill rank ignored",
+			prefillRankHdr: "-1",
+			wantDecodeRank: nil,
+		},
+		{
+			name:           "absent prefill rank omitted on decode",
+			prefillRankHdr: "",
+			wantDecodeRank: nil,
+		},
+		{
+			name:           "none sentinel omitted on decode",
+			prefillRankHdr: routing.NoDataParallelRank,
+			wantDecodeRank: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				prefillHeaders http.Header
+				decodeHeaders  http.Header
+				decodeGenReq   *sglangapiv1.GenerateRequest
+			)
+
+			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read gateway request: %v", err)
+					return
+				}
+				payload, err := grpcframe.ParsePayload(raw)
+				if err != nil {
+					t.Errorf("parse gateway gRPC payload: %v", err)
+					return
+				}
+				var genReq sglangapiv1.GenerateRequest
+				if err := proto.Unmarshal(payload, &genReq); err != nil {
+					t.Errorf("unmarshal GenerateRequest: %v", err)
+					return
+				}
+
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhasePrefill:
+					mu.Lock()
+					prefillHeaders = r.Header.Clone()
+					mu.Unlock()
+
+					w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+					w.Header().Set(routing.PrefillEndpointHeader, "10.2.3.4:30011")
+					if tt.prefillRankHdr != "" {
+						w.Header().Set(routing.PrefillDataParallelRankHeader, tt.prefillRankHdr)
+					}
+					w.WriteHeader(http.StatusOK)
+					frameBytes, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{
+						Item: &sglangapiv1.GenerateStreamItem_Frame{
+							Frame: &sglangapiv1.GenerateResponse{
+								MetaInfo: &sglangapiv1.GenerateMetaInfo{
+									PromptTokens: 12,
+									CachedTokens: 4,
+								},
+							},
+						},
+					})
+					if err != nil {
+						t.Errorf("marshal prefill frame: %v", err)
+						return
+					}
+					_, _ = w.Write(frameBytes)
+					w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+
+				case gateway.PhaseDecode:
+					mu.Lock()
+					decodeHeaders = r.Header.Clone()
+					decodeGenReq = proto.Clone(&genReq).(*sglangapiv1.GenerateRequest)
+					mu.Unlock()
+
+					w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+					w.Header().Set(routing.PrefillDataParallelRankHeader, "77")
+					w.WriteHeader(http.StatusOK)
+					frameBytes, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{
+						Item: &sglangapiv1.GenerateStreamItem_Frame{
+							Frame: &sglangapiv1.GenerateResponse{
+								Text: "ok",
+								MetaInfo: &sglangapiv1.GenerateMetaInfo{
+									PromptTokens:     12,
+									CompletionTokens: 1,
+								},
+							},
+						},
+					})
+					if err != nil {
+						t.Errorf("marshal decode frame: %v", err)
+						return
+					}
+					_, _ = w.Write(frameBytes)
+					w.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
+				}
+			}))
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, newSGLangPDPipeline(t, gwClient), gwClient)
+			conn := grpctest.Dial(t, addr)
+			client := sglangapiv1.NewSglangServiceClient(conn)
+
+			callCtx := metadata.NewOutgoingContext(testCtx(t), metadata.Pairs(
+				routing.PrefillDataParallelRankHeader, "99",
+			))
+			var respHeaders metadata.MD
+			stream, err := client.Generate(callCtx, &sglangapiv1.GenerateRequest{
+				Text: &sglangapiv1.StringOrList{
+					Value: &sglangapiv1.StringOrList_One{One: "Hello"},
+				},
+				Stream: proto.Bool(true),
+			}, grpc.Header(&respHeaders))
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			for {
+				_, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					break
+				}
+				if recvErr != nil {
+					t.Fatalf("Recv: %v", recvErr)
+				}
+			}
+
+			if got := respHeaders.Get(routing.PrefillDataParallelRankHeader); len(got) != 0 {
+				t.Fatalf("prefill DP rank leaked to client: %v", got)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if got := prefillHeaders.Get(routing.PrefillDataParallelRankHeader); got != "" {
+				t.Fatalf("client spoofed prefill DP rank reached prefill: %q", got)
+			}
+			if got := decodeHeaders.Get(routing.PrefillDataParallelRankHeader); got != "" {
+				t.Fatalf("client spoofed prefill DP rank reached decode: %q", got)
+			}
+			if tt.wantDecodeRank == nil {
+				if decodeGenReq.DisaggPrefillDpRank != nil {
+					t.Fatalf("decode disagg_prefill_dp_rank = %d, want nil", *decodeGenReq.DisaggPrefillDpRank)
+				}
+			} else {
+				if decodeGenReq.DisaggPrefillDpRank == nil || *decodeGenReq.DisaggPrefillDpRank != *tt.wantDecodeRank {
+					t.Fatalf("decode disagg_prefill_dp_rank = %v, want %d", decodeGenReq.DisaggPrefillDpRank, *tt.wantDecodeRank)
+				}
+			}
+		})
+	}
+}
+
+// A decode worker uses the input_ids of a single text-only request as sent, so
+// the count that it reports must equal the number of IDs that the client sent.
+// The check also keeps the comparison with the prefill worker's count.
+func TestSGLangGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
+	// Each token request below carries the IDs {1, 2, 3}.
+	const (
+		ingressTokens = 3
+		otherTokens   = 7
+
+		tokenPrompt = "token"
+		textPrompt  = "text"
+		// batchPrompt holds two token lists. A batch has one count for each
+		// item, and the check covers a single request only.
+		batchPrompt = "batch"
+		// mediaPrompt holds token IDs and an image. The worker pads the IDs of
+		// such a request, so its count is not the number of client IDs.
+		mediaPrompt = "media"
+	)
+	tokenIDs := &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}
+	oneTokenList := &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: tokenIDs}}
+	requests := map[string]*sglangapiv1.GenerateRequest{
+		tokenPrompt: {InputIds: oneTokenList},
+		textPrompt:  {Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "Hello"}}},
+		batchPrompt: {InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_Many{
+			Many: &sglangapiv1.TokenIdsList{Items: []*sglangapiv1.TokenIds{tokenIDs, tokenIDs}},
+		}}},
+		mediaPrompt: {
+			InputIds: oneTokenList,
+			ImageData: &sglangapiv1.MediaInput{Value: &sglangapiv1.MediaInput_Item{Item: &sglangapiv1.MediaItem{
+				Value: &sglangapiv1.MediaItem_Source{Source: "https://example.com/cat.png"},
+			}}},
+		},
+	}
+
+	tests := []struct {
+		name   string
+		prompt string
+		parity string
+		// withPrefill adds the prefill step in front of decode.
+		withPrefill bool
+		// firstFrameNoPromptTokens leaves PromptTokens at 0 on the first decode
+		// frame so the check must wait for a later frame that carries a count.
+		firstFrameNoPromptTokens    bool
+		prefillTokens, decodeTokens uint32
+		wantMismatches              float64
+		// wantIDsForwarded is the ids_forwarded label of the mismatch.
+		wantIDsForwarded bool
+	}{
+		{name: "decode_only_match", prompt: tokenPrompt, decodeTokens: ingressTokens},
+		{name: "decode_only_mismatch", prompt: tokenPrompt, decodeTokens: otherTokens, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_first_frame_without_prompt_tokens_then_match", prompt: tokenPrompt, firstFrameNoPromptTokens: true, decodeTokens: ingressTokens},
+		{name: "decode_only_first_frame_without_prompt_tokens_then_mismatch", prompt: tokenPrompt, firstFrameNoPromptTokens: true, decodeTokens: otherTokens, wantMismatches: 1, wantIDsForwarded: true},
+		// A worker that adds or drops one token, such as a start-of-sequence token.
+		{name: "decode_only_one_extra_token", prompt: tokenPrompt, decodeTokens: ingressTokens + 1, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_one_token_short", prompt: tokenPrompt, decodeTokens: ingressTokens - 1, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_mismatch_with_parity_off", prompt: tokenPrompt, parity: "off", decodeTokens: otherTokens},
+		{name: "decode_only_text_prompt_has_no_count", prompt: textPrompt, decodeTokens: otherTokens},
+		{name: "decode_only_batch_is_not_checked", prompt: batchPrompt, decodeTokens: otherTokens},
+		{name: "decode_only_media_is_not_checked", prompt: mediaPrompt, decodeTokens: otherTokens},
+		{
+			name: "prefill_and_decode_match", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: ingressTokens,
+		},
+		{
+			name: "prefill_and_decode_agree_and_differ_from_ingress", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "decode_matches_ingress_and_prefill_differs", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: ingressTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "decode_differs_from_ingress_and_from_prefill_once", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: 5, decodeTokens: otherTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "text_prompt_keeps_the_prefill_comparison", prompt: textPrompt,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+			wantMismatches: 1,
+		},
+		{
+			name: "media_keeps_the_prefill_comparison", prompt: mediaPrompt,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "media_prefill_and_decode_agree", prompt: mediaPrompt,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+
+			frame := func(text string, promptTokens uint32, finish *sglangapiv1.FinishReason) *sglangapiv1.GenerateStreamItem {
+				return &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{
+					Frame: &sglangapiv1.GenerateResponse{
+						Text:     text,
+						MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: promptTokens, CompletionTokens: 1, FinishReason: finish},
+					},
+				}}
+			}
+			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					w.Header().Set(routing.PrefillEndpointHeader, "10.2.3.4:30000")
+					grpctest.WriteFrames(t, w, frame("", tt.prefillTokens, &sglangapiv1.FinishReason{
+						Kind: &sglangapiv1.FinishReason_Length{Length: &sglangapiv1.FinishLength{Length: proto.Uint64(1)}},
+					}))
+					return
+				}
+				firstTokens := tt.decodeTokens
+				if tt.firstFrameNoPromptTokens {
+					firstTokens = 0
+				}
+				grpctest.WriteFrames(t, w,
+					frame("out", firstTokens, nil),
+					frame("out put", tt.decodeTokens, &sglangapiv1.FinishReason{
+						Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}},
+					}),
+				)
+			}))
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+			parity := tt.parity
+			if parity == "" {
+				parity = "error"
+			}
+			var pipelineSteps []pipeline.Step
+			if tt.withPrefill {
+				prefill, err := steps.NewPrefillStep(gwClient, map[string]any{steps.ParamKVConnector: kv.SGLang})
+				require.NoError(t, err)
+				pipelineSteps = append(pipelineSteps, prefill)
+			}
+			decode, err := steps.NewDecodeStep(gwClient, map[string]any{
+				steps.ParamKVConnector:       kv.SGLang,
+				steps.ParamPromptTokenParity: parity,
+			})
+			require.NoError(t, err)
+			pipelineSteps = append(pipelineSteps, decode)
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New(pipelineSteps), gwClient)
+
+			req, ok := requests[tt.prompt]
+			require.True(t, ok, "unknown prompt %q", tt.prompt)
+			stream, err := sglangapiv1.NewSglangServiceClient(grpctest.Dial(t, addr)).Generate(testCtx(t), req)
+			require.NoError(t, err)
+			for {
+				if _, err := stream.Recv(); err != nil {
+					require.ErrorIs(t, err, io.EOF)
+					break
+				}
+			}
+
+			apiType := reqcommon.APITypeSGLangGenerate.String()
+			require.Equal(t, tt.wantMismatches, promptMismatchCount(t, reg, apiType, tt.wantIDsForwarded))
+			require.Zero(t, promptMismatchCount(t, reg, apiType, !tt.wantIDsForwarded))
+			require.Equal(t, tt.wantMismatches, stepErrors(t, reg, steps.DecodeStepName))
+			require.Zero(t, stepErrors(t, reg, steps.PrefillStepName))
+		})
 	}
 }
 

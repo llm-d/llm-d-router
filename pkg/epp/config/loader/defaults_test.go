@@ -18,6 +18,7 @@ package loader
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -251,4 +252,27 @@ func TestEnsureSaturationDetector_InjectsFilter(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, cfg.SchedulingProfiles[0].Plugins, 2, "already present, no duplicate")
 	})
+}
+
+func TestRegisterDefaultPluginPassesNonNilDecoder(t *testing.T) {
+	const pluginType = "test-default-strict-decoder"
+	fwkplugin.Register(pluginType, fwkplugin.StabilityStable, func(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		require.NotNil(t, parameters, "default plugin factory must receive a non-nil decoder")
+		var cfg struct {
+			Flag bool `json:"flag"`
+		}
+		if err := parameters.Decode(&cfg); err != nil {
+			return nil, err
+		}
+		return &mockPlugin{t: fwkplugin.TypedName{Type: pluginType, Name: name}}, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, pluginType)
+		delete(fwkplugin.RegistryMetadata, pluginType)
+	})
+
+	cfg := &configapiv1.EndpointPickerConfig{}
+	handle := testutils.NewTestHandle(t.Context())
+	require.NoError(t, registerDefaultPlugin(cfg, handle, pluginType))
+	require.NotNil(t, handle.Plugin(pluginType))
 }

@@ -19,7 +19,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  resolve-base:
+    name: Resolve base commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      base_sha: ${{ steps.base.outputs.pinned_base_sha }}
+    steps:
+      - name: Checkout source
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+      - name: Resolve base commit
+        id: base
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          mode: resolve
+
   analyze:
+    needs: resolve-base
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -43,15 +61,54 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
 
+      - name: Merge PR onto live base branch
+        id: merge-base
+        uses: ./.github/actions/merge-pr-onto-base
+        with:
+          base-sha: ${{ needs.resolve-base.outputs.base_sha }}
+          on-attempt-mismatch: use-cached
+
       - name: Set up Go
         if: matrix.language == 'go'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # Use the same module cache path as CI - Test / test so
+      # actions/cache/restore extracts gomod-* into the directory Go reads.
+      - name: Resolve Go cache paths
+        id: go-cache
+        if: matrix.language == 'go'
+        run: |
+          mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
+          echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
+          echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+          echo "GOMODCACHE=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_ENV"
+          echo "GOCACHE=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_ENV"
+
+      - name: Restore Go modules
+        if: matrix.language == 'go'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.mod }}
+          key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        id: go-build-cache
+        if: matrix.language == 'go'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('**/*.go', '!**/*_test.go', 'go.mod', 'go.sum') }}
+          restore-keys: |
+            gobuild-codeql-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -61,9 +118,23 @@ jobs:
         if: matrix.language == 'go'
         run: go build ./...
 
+      # Undocumented internal dependency: codeql-action v4.39.4 resolves the SARIF
+      # upload commit via `git rev-parse HEAD`. Point HEAD back to github.sha while
+      # keeping the merged working tree on disk. On codeql-action upgrades, watch
+      # for SARIF upload failing with a missing-commit error (422) if the action
+      # stops reading HEAD or validates it before this step.
+      # Note: results for the re-merged tree are uploaded against github.sha, so
+      # Code Scanning PR diffing can attribute alerts introduced on the moved base
+      # branch to this PR until the branch is rebased.
+      - name: Restore workflow commit ref for SARIF upload
+        if: steps.merge-base.outputs.merged == 'true'
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: git reset --soft "$WORKFLOW_SHA"
+
       - name: Perform CodeQL analysis
         id: analyze
-        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: '/language:${{ matrix.language }}'
 
@@ -75,3 +146,10 @@ jobs:
           sarif-file: ${{ steps.analyze.outputs.sarif-output }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Save Go build cache (main branch only)
+        if: matrix.language == 'go' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}

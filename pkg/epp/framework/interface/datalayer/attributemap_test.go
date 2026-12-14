@@ -18,10 +18,12 @@ limitations under the License.
 package datalayer
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -166,4 +168,185 @@ func TestDynamicAttribute(t *testing.T) {
 	got2, ok := attrs.Get(dynamicKey)
 	assert.True(t, ok)
 	assert.Equal(t, "changed", got2.(*dummy).Text)
+}
+
+func TestOverlayAttributes_ReadThroughAndWriteIsolation(t *testing.T) {
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"from-base"})
+
+	overlay := NewOverlayAttributes(base)
+
+	// Read-through returns a cloned copy so mutating it does not affect base.
+	got, ok := overlay.Get(keyA)
+	require.True(t, ok)
+	got.(*dummy).Text = "mutated-by-caller"
+
+	baseVal, ok := base.Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "from-base", baseVal.(*dummy).Text)
+
+	// Put writes only to the overlay and isolates from caller mutation.
+	written := &dummy{"overlay-b"}
+	overlay.Put(keyB, written)
+	written.Text = "mutated-after-put"
+
+	gotB, ok := overlay.Get(keyB)
+	require.True(t, ok)
+	assert.Equal(t, "overlay-b", gotB.(*dummy).Text)
+
+	_, inBase := base.Get(keyB)
+	assert.False(t, inBase, "overlay Put must not mutate base")
+
+	// Put with nil value is a no-op and must not shadow base.
+	overlay.Put(keyA, nil)
+	gotA, ok := overlay.Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "from-base", gotA.(*dummy).Text)
+}
+
+func TestOverlayAttributes_PutTypedNilClone(t *testing.T) {
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"from-base"})
+
+	overlay := NewOverlayAttributes(base)
+
+	var typedNil *DynamicAttribute
+	overlay.Put(keyA, typedNil)
+	overlay.Put(keyB, typedNil)
+
+	assert.Nil(t, overlay.(*overlayAttributes).state.Load(), "Put with nil Clone() must not allocate overlay state")
+
+	gotA, ok := overlay.Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "from-base", gotA.(*dummy).Text)
+
+	_, ok = overlay.Get(keyB)
+	assert.False(t, ok)
+
+	assert.ElementsMatch(t, []fwkplugin.DataKey{keyA}, overlay.Keys())
+
+	clonedA, ok := overlay.Clone().Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "from-base", clonedA.(*dummy).Text)
+}
+
+func TestOverlayAttributes_ShadowingAndKeysDeduplication(t *testing.T) {
+	keyC := fwkplugin.NewDataKey("c", "test-producer")
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"base-a"})
+	base.Put(keyB, &dummy{"base-b"})
+
+	overlay := NewOverlayAttributes(base)
+	assert.ElementsMatch(t, []fwkplugin.DataKey{keyA, keyB}, overlay.Keys())
+
+	overlay.Put(keyB, &dummy{"overlay-b"})
+	overlay.Put(keyC, &dummy{"overlay-c"})
+
+	gotB, ok := overlay.Get(keyB)
+	require.True(t, ok)
+	assert.Equal(t, "overlay-b", gotB.(*dummy).Text)
+
+	baseB, ok := base.Get(keyB)
+	require.True(t, ok)
+	assert.Equal(t, "base-b", baseB.(*dummy).Text)
+
+	assert.ElementsMatch(t, []fwkplugin.DataKey{keyA, keyB, keyC}, overlay.Keys())
+}
+
+func TestOverlayAttributes_Peek(t *testing.T) {
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"base-a"})
+
+	overlay := NewOverlayAttributes(base)
+	p := overlay.(peeker)
+
+	// Before any Put, Peek delegates to base without cloning.
+	basePeek, ok := base.(*Attributes).Peek(keyA)
+	require.True(t, ok)
+	overlayPeek, ok := p.Peek(keyA)
+	require.True(t, ok)
+	assert.Same(t, basePeek, overlayPeek, "Peek on untouched overlay should return base's stored instance")
+
+	// After Put, Peek returns the overlay's stored instance without cloning.
+	overlay.Put(keyA, &dummy{"overlay-a"})
+	first, ok := p.Peek(keyA)
+	require.True(t, ok)
+	second, ok := p.Peek(keyA)
+	require.True(t, ok)
+	assert.Same(t, first, second)
+	assert.Equal(t, "overlay-a", first.(*dummy).Text)
+
+	// A DynamicAttribute in overlay that resolves to nil shadows base rather than falling through.
+	overlay.Put(keyA, &DynamicAttribute{Get: func() Cloneable { return nil }})
+	_, ok = overlay.Get(keyA)
+	assert.False(t, ok)
+	_, ok = p.Peek(keyA)
+	assert.False(t, ok)
+}
+
+func TestOverlayAttributes_NilBase(t *testing.T) {
+	overlay := NewOverlayAttributes(nil)
+
+	_, ok := overlay.Get(keyA)
+	assert.False(t, ok)
+	_, ok = overlay.(peeker).Peek(keyA)
+	assert.False(t, ok)
+	assert.Empty(t, overlay.Keys())
+	assert.Empty(t, overlay.Clone().Keys())
+
+	overlay.Put(keyA, &dummy{"only-overlay"})
+	got, ok := overlay.Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "only-overlay", got.(*dummy).Text)
+	assert.ElementsMatch(t, []fwkplugin.DataKey{keyA}, overlay.Keys())
+}
+
+func TestOverlayAttributes_CloneDecouplesFromBaseAndOverlay(t *testing.T) {
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"base-a"})
+	base.Put(keyB, &dummy{"base-b"})
+
+	overlay := NewOverlayAttributes(base)
+	overlay.Put(keyB, &dummy{"overlay-b"})
+
+	cloned := overlay.Clone()
+
+	// Mutating both base and overlay afterwards must not affect cloned.
+	base.Put(keyA, &dummy{"base-a-updated"})
+	overlay.Put(keyB, &dummy{"overlay-b-updated"})
+
+	gotA, ok := cloned.Get(keyA)
+	require.True(t, ok)
+	assert.Equal(t, "base-a", gotA.(*dummy).Text)
+
+	gotB, ok := cloned.Get(keyB)
+	require.True(t, ok)
+	assert.Equal(t, "overlay-b", gotB.(*dummy).Text)
+}
+
+func TestOverlayAttributes_ConcurrentAccess(t *testing.T) {
+	base := NewAttributes()
+	base.Put(keyA, &dummy{"base"})
+
+	overlay := NewOverlayAttributes(base)
+	p := overlay.(peeker)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				overlay.Put(keyB, &dummy{"overlay"})
+				base.Put(keyA, &dummy{"base-updated"})
+				_, _ = overlay.Get(keyA)
+				_, _ = overlay.Get(keyB)
+				_, _ = p.Peek(keyA)
+				_, _ = p.Peek(keyB)
+				_ = overlay.Keys()
+				_ = overlay.Clone()
+			}
+		}()
+	}
+	wg.Wait()
 }

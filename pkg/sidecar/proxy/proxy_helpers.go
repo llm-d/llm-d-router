@@ -318,13 +318,25 @@ func (s *Server) readJSONBody(r *http.Request, w http.ResponseWriter) ([]byte, m
 	return raw, parsed, true
 }
 
+// sglangBootstrapFields are the top-level fields from which an SGLang decode
+// server reads the prefill pod and room to pull KV blocks from.
+var sglangBootstrapFields = []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom}
+
 // deleteCallerPDFlags removes a caller's do_remote_prefill and do_remote_decode
 // from kv_transfer_params and from sampling_params.extra_args.kv_transfer_params,
-// which vLLM's generate route reads, and reports whether either was present.
-// The P/D connectors set both flags themselves. A caller's do_remote_prefill on
-// a decoder-only request makes vLLM's NIXL scheduler assert.
+// which vLLM's generate route reads, and a caller's sglangBootstrapFields, and
+// reports whether any was present. The P/D connectors set these fields
+// themselves. A caller's do_remote_prefill on a decoder-only request makes
+// vLLM's NIXL scheduler assert, and a caller's bootstrap_host and
+// bootstrap_port make an SGLang decode server connect to that address.
 func deleteCallerPDFlags(body map[string]any) bool {
 	removed := false
+	for _, field := range sglangBootstrapFields {
+		if _, ok := body[field]; ok {
+			delete(body, field)
+			removed = true
+		}
+	}
 	if params, ok := body[reqcommon.FieldKVTransferParams].(json.RawMessage); ok {
 		if cleaned, stripped := stripPDFlags(params); stripped {
 			removed = true
@@ -343,11 +355,7 @@ func deleteExtraArgsPDFlags(body map[string]any) bool {
 	case map[string]any:
 		extraArgs, _ := samplingParams[reqcommon.FieldExtraArgs].(map[string]any)
 		params, _ := extraArgs[reqcommon.FieldKVTransferParams].(map[string]any)
-		_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
-		_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
-		delete(params, reqcommon.FieldDoRemotePrefill)
-		delete(params, reqcommon.FieldDoRemoteDecode)
-		return hasPrefill || hasDecode
+		return deletePDFlags(params)
 	case json.RawMessage:
 		var samplingFields, extraArgs map[string]json.RawMessage
 		if json.Unmarshal(samplingParams, &samplingFields) != nil ||
@@ -378,6 +386,16 @@ func deleteExtraArgsPDFlags(body map[string]any) bool {
 	return false
 }
 
+// deletePDFlags removes do_remote_prefill and do_remote_decode from params and
+// reports whether either was present.
+func deletePDFlags[V any](params map[string]V) bool {
+	_, hasPrefill := params[reqcommon.FieldDoRemotePrefill]
+	_, hasDecode := params[reqcommon.FieldDoRemoteDecode]
+	delete(params, reqcommon.FieldDoRemotePrefill)
+	delete(params, reqcommon.FieldDoRemoteDecode)
+	return hasPrefill || hasDecode
+}
+
 // stripPDFlags returns params without do_remote_prefill and do_remote_decode,
 // or nil when no other key is left, and whether either flag was present. Params
 // that cannot name a flag, such as one holding only prompt_token_ids, are not decoded.
@@ -390,13 +408,9 @@ func stripPDFlags(params json.RawMessage) (json.RawMessage, bool) {
 	if json.Unmarshal(params, &fields) != nil {
 		return params, false
 	}
-	_, hasPrefill := fields[reqcommon.FieldDoRemotePrefill]
-	_, hasDecode := fields[reqcommon.FieldDoRemoteDecode]
-	if !hasPrefill && !hasDecode {
+	if !deletePDFlags(fields) {
 		return params, false
 	}
-	delete(fields, reqcommon.FieldDoRemotePrefill)
-	delete(fields, reqcommon.FieldDoRemoteDecode)
 	if len(fields) == 0 {
 		return nil, true
 	}
@@ -409,8 +423,9 @@ func stripPDFlags(params json.RawMessage) (json.RawMessage, bool) {
 
 // decoderOnlyRequest returns r with deleteCallerPDFlags applied,
 // re-encoding the body only when it changed. Responses bodies go through
-// readJSONBody's guards. Any other body that can name kv_transfer_params and
-// does not decode is refused, since the engine's parser accepts bodies Go rejects.
+// readJSONBody's guards. Any other body that can name kv_transfer_params or a
+// bootstrap field and does not decode is refused, since the engine's parser
+// accepts bodies Go rejects.
 func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p p2pRouting, apiType reqcommon.APIType) (*http.Request, bool) {
 	body := p2p.body
 	if body == nil {
@@ -436,6 +451,7 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 			// A key spelled with \u escapes, or a UTF-16 or UTF-32 body, which
 			// always holds a NUL byte, has no literal key to find.
 			if !bytes.Contains(raw, []byte(reqcommon.FieldKVTransferParams)) &&
+				!slices.ContainsFunc(sglangBootstrapFields, func(field string) bool { return bytes.Contains(raw, []byte(field)) }) &&
 				!escapesKeyChar(raw) && !bytes.Contains(raw, []byte{0}) {
 				return r, true
 			}
@@ -462,8 +478,8 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 }
 
 // escapesKeyChar reports whether raw holds a \u escape of '_' or a lower-case
-// letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params and both
-// P/D flags.
+// letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params, both
+// P/D flags, and the bootstrap fields.
 func escapesKeyChar(raw []byte) bool {
 	for {
 		i := bytes.Index(raw, []byte(`\u00`))
@@ -491,11 +507,17 @@ func readBody(r *http.Request) ([]byte, error) {
 
 func cloneRequestWithBody(ctx context.Context, r *http.Request, body []byte) *http.Request {
 	cloned := r.Clone(ctx)
-	cloned.Body = io.NopCloser(bytes.NewReader(body))
-	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
-	cloned.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	cloned.ContentLength = int64(len(body))
+	setRequestBody(cloned, body)
 	return cloned
+}
+
+// setRequestBody installs body on r, replacing the Body and GetBody that
+// r.Clone copies from the original request.
+func setRequestBody(r *http.Request, body []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	r.ContentLength = int64(len(body))
 }
 
 func newUUID() string {

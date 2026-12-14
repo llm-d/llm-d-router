@@ -715,6 +715,20 @@ vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 0.0
 vllm:nixl_num_kv_expired_reqs_created{engine="0",model_name="Qwen/Qwen3-8B"} 1.790782437044533e+09
 `
 
+// vllmNixlFailureSecondEngineExposition holds the counters of the engine in
+// vllmNixlFailureExposition and of a second engine, as a data-parallel vLLM pod
+// reports them.
+const vllmNixlFailureSecondEngineExposition = `# TYPE vllm:nixl_num_failed_transfers_total counter
+vllm:nixl_num_failed_transfers_total{engine="0",model_name="Qwen/Qwen3-8B"} 44.0
+vllm:nixl_num_failed_transfers_total{engine="1",model_name="Qwen/Qwen3-8B"} 6.0
+# TYPE vllm:nixl_num_failed_notifications_total counter
+vllm:nixl_num_failed_notifications_total{engine="0",model_name="Qwen/Qwen3-8B"} 22.0
+vllm:nixl_num_failed_notifications_total{engine="1",model_name="Qwen/Qwen3-8B"} 3.0
+# TYPE vllm:nixl_num_kv_expired_reqs_total counter
+vllm:nixl_num_kv_expired_reqs_total{engine="0",model_name="Qwen/Qwen3-8B"} 0.0
+vllm:nixl_num_kv_expired_reqs_total{engine="1",model_name="Qwen/Qwen3-8B"} 5.0
+`
+
 // TestMetricsExtractionNixlFailureCounters verifies that the built-in vllm
 // engine config stores the NIXL failure counters as endpoint attributes, and
 // that a vLLM endpoint not reporting them extracts without error.
@@ -731,6 +745,15 @@ func TestMetricsExtractionNixlFailureCounters(t *testing.T) {
 				attrmetrics.NixlFailedTransfersKey:     44,
 				attrmetrics.NixlFailedNotificationsKey: 22,
 				attrmetrics.NixlKVExpiredRequestsKey:   0,
+			},
+		},
+		{
+			name:       "endpoint_with_several_engines_reports_their_sum",
+			exposition: vllmSchedulingExposition + vllmNixlFailureSecondEngineExposition,
+			want: map[string]float64{
+				attrmetrics.NixlFailedTransfersKey:     50,
+				attrmetrics.NixlFailedNotificationsKey: 25,
+				attrmetrics.NixlKVExpiredRequestsKey:   5,
 			},
 		},
 		{
@@ -964,6 +987,55 @@ func TestMetricsExtractionTieredOffloading(t *testing.T) {
 				require.Equal(t, wantOK, ok, "attribute %q presence", key)
 				assert.InDelta(t, want, float64(got), 0.001, "attribute %q", key)
 			}
+		})
+	}
+}
+
+const vllmWebSocketExposition = `# TYPE vllm:websocket_connections_active gauge
+vllm:websocket_connections_active 3.0
+`
+
+// TestMetricsExtractionActiveWebSockets verifies that the built-in vllm
+// engine config stores the open WebSocket count as an endpoint attribute, and
+// that a vLLM endpoint not reporting it extracts without error.
+func TestMetricsExtractionActiveWebSockets(t *testing.T) {
+	tests := []struct {
+		name       string
+		exposition string
+		wantOK     bool
+		want       float64
+	}{
+		{
+			name:       "endpoint reporting the gauge",
+			exposition: vllmSchedulingExposition + vllmWebSocketExposition,
+			wantOK:     true,
+			want:       3,
+		},
+		{
+			name:       "endpoint not reporting the gauge",
+			exposition: vllmSchedulingExposition,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := serveMetricsText(t, tt.exposition)
+
+			p, err := buildPipeline(t, srv.URL, nil)
+			require.NoError(t, err)
+
+			ctx := context.Background()
+			ep := newEndpointAt(mustHost(t, srv.URL), map[string]string{
+				DefaultEngineTypeLabelKey: "vllm",
+			})
+
+			data, err := p.source.Poll(ctx, ep)
+			require.NoError(t, err)
+			require.NoError(t, p.ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: data, Endpoint: ep}))
+
+			got, ok := attrmetrics.ReadScalarMetricValue(ep.GetAttributes(), attrmetrics.ActiveWebSocketsDataKey)
+			require.Equal(t, tt.wantOK, ok, "attribute presence")
+			assert.InDelta(t, tt.want, float64(got), 0.001, "ActiveWebSockets")
 		})
 	}
 }

@@ -22,6 +22,7 @@ metadata:
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "llm-d-router.labels" $ | nindent 4 }}
+    llm-d.ai/model-server-type: {{ $.Values.router.modelServers.type | default "vllm" | quote }}
   annotations:
     cloud.google.com/neg: '{"exposed_ports":{"{{ include "llm-d-router.epp.extProcPort" $ }}":{}}}'
 spec:
@@ -49,6 +50,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "llm-d-router.labels" . | nindent 4 }}
+    llm-d.ai/model-server-type: {{ .Values.router.modelServers.type | default "vllm" | quote }}
 spec:
   selector:
     {{- include "llm-d-router.selectorLabels" . | nindent 4 }}

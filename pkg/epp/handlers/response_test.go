@@ -36,6 +36,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -69,6 +70,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -1254,6 +1256,117 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 	}
 }
 
+// With sampling_params.n above 1 SGLang streams each sample under its own index
+// and reports only that sample's completion tokens on its final event, so the
+// samples must be summed across chunks rather than merged last-wins.
+func TestHandleResponseBodySGLangParallelSamplingAcrossChunks(t *testing.T) {
+	t.Parallel()
+
+	sse := func(index int, completion int, finished bool) string {
+		finish := "null"
+		if finished {
+			finish = `{"type":"stop"}`
+		}
+		return fmt.Sprintf(`data: {"text":"x","index":%d,"meta_info":{"prompt_tokens":10,"completion_tokens":%d,"cached_tokens":4,"finish_reason":%s}}`+"\n\n",
+			index, completion, finish)
+	}
+	grpcFrame := func(index uint32, completion uint64, finished bool) string {
+		meta := &sglangapiv1.GenerateMetaInfo{PromptTokens: 10, CompletionTokens: completion, CachedTokens: 4}
+		if finished {
+			meta.FinishReason = &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{
+				Length: &sglangapiv1.FinishLength{Length: proto.Uint64(completion)},
+			}}
+		}
+		framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{
+			Frame: &sglangapiv1.GenerateResponse{Text: "x", Index: proto.Uint32(index), MetaInfo: meta},
+		}})
+		require.NoError(t, err)
+		return string(framed)
+	}
+
+	tests := []struct {
+		name        string
+		parser      fwkrh.Parser
+		path        string
+		contentType string
+		chunks      []string
+		want        fwkrequest.Usage
+	}{
+		{
+			name:        "http samples finishing in separate chunks",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				sse(0, 1, false) + sse(1, 1, false),
+				sse(1, 5, true),
+				sse(0, 2, false),
+				sse(0, 3, true) + "data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 8, TotalTokens: 18,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+		{
+			name:        "http samples finishing in one chunk",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				sse(0, 1, false) + sse(1, 1, false) + sse(2, 1, false),
+				sse(2, 4, true) + sse(0, 3, true) + sse(1, 6, true) + "data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 13, TotalTokens: 23,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+		{
+			name:        "http single sample without index",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				`data: {"text":"he","meta_info":{"prompt_tokens":10,"completion_tokens":2,"finish_reason":null}}` + "\n\n",
+				`data: {"text":"hello","meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"stop"}}}` + "\n\n",
+				"data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+		},
+		{
+			name:        "grpc samples finishing in separate chunks",
+			parser:      sglanggrpc.NewSGLangGRPCParser(),
+			path:        sglangapiv1.SglangService_Generate_FullMethodName,
+			contentType: grpcframe.MediaType + "+proto",
+			chunks: []string{
+				grpcFrame(0, 1, false) + grpcFrame(1, 1, false),
+				grpcFrame(0, 3, true),
+				grpcFrame(1, 7, true),
+				"",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				Request:              &Request{Headers: map[string]string{":path": tc.path}},
+				Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				modelServerStreaming: true,
+			}
+			for i, chunk := range tc.chunks {
+				server.HandleResponseBody(t.Context(), reqCtx, []byte(chunk), i == len(tc.chunks)-1)
+			}
+			assert.Equal(t, tc.want, reqCtx.Usage)
+		})
+	}
+}
+
 // A large response.completed event split across chunks must still yield usage.
 func TestHandleResponseBodyModelStreaming_LargeResponsesCompletedSplit(t *testing.T) {
 	t.Parallel()
@@ -1483,9 +1596,6 @@ func TestCompleteSSELines(t *testing.T) {
 			}
 		})
 	}
-
-	assert.True(t, isEventStream("text/event-stream; charset=utf-8"))
-	assert.False(t, isEventStream("application/grpc"))
 }
 
 // The Anthropic streaming format reports prompt tokens in message_start and completion
@@ -1677,6 +1787,135 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 	assert.Zero(t, histogramSampleCount(t, "llm_d_epp_request_output_tokens", labels))
 }
 
+func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
+	usageChunk := `data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":64}}}` + "\n"
+	tests := []struct {
+		name      string
+		chunks    []string
+		streaming bool
+		endStream bool
+		wantTTFT  bool
+		want      map[attribute.Key]attribute.Value
+	}{
+		{
+			name:      "usage with cached tokens",
+			chunks:    []string{`data: {"choices":[{"text":"Hello"}]}` + "\n", usageChunk + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:          attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey:         attribute.IntValue(10),
+				semconv.GenAIUsageCacheReadInputTokensKey: attribute.IntValue(64),
+			},
+		},
+		{
+			name:      "no usage reported",
+			chunks:    []string{`data: {"choices":[{"text":"Hello"}]}` + "\n", `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			name:      "usage without cache details",
+			chunks:    []string{`data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}` + "\n" + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:  attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey: attribute.IntValue(10),
+			},
+		},
+		{
+			name:      "zero cached tokens reported",
+			chunks:    []string{`data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":0}}}` + "\n" + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:          attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey:         attribute.IntValue(10),
+				semconv.GenAIUsageCacheReadInputTokensKey: attribute.IntValue(0),
+			},
+		},
+		{
+			name:      "stream does not reach its end",
+			chunks:    []string{usageChunk},
+			streaming: true,
+			endStream: false,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			name:      "stream ends without body bytes",
+			chunks:    []string{""},
+			streaming: true,
+			endStream: true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			// The first chunk of a non-streaming response is the whole response.
+			name:      "non-streaming response",
+			chunks:    []string{`{"choices":[{"text":"Hello"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`},
+			endStream: true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:  attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey: attribute.IntValue(10),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+			ctx, span := provider.Tracer("test").Start(context.Background(), "request")
+
+			server := &StreamingServer{
+				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			contentType := "application/json"
+			if tc.streaming {
+				contentType = "text/event-stream"
+			}
+			reqCtx := &RequestContext{
+				RequestReceivedTimestamp: time.Now().Add(-time.Second),
+				modelServerStreaming:     tc.streaming,
+				Response: &Response{
+					Headers: map[string]string{"content-type": contentType},
+				},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			for i, chunk := range tc.chunks {
+				server.HandleResponseBody(ctx, reqCtx, []byte(chunk), tc.endStream && i == len(tc.chunks)-1)
+			}
+			span.End()
+
+			require.Len(t, recorder.Ended(), 1)
+			got := map[attribute.Key]attribute.Value{}
+			var ttft attribute.Value
+			for _, kv := range recorder.Ended()[0].Attributes() {
+				if kv.Key == semconv.LLMDEPPTTFTMsKey {
+					ttft = kv.Value
+					continue
+				}
+				got[kv.Key] = kv.Value
+			}
+			assert.Equal(t, tc.want, got)
+			if tc.wantTTFT {
+				wantTTFT := float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp)) / float64(time.Millisecond)
+				assert.Equal(t, attribute.FLOAT64, ttft.Type())
+				assert.InDelta(t, wantTTFT, ttft.AsFloat64(), 1e-6)
+			} else {
+				assert.Equal(t, attribute.EMPTY, ttft.Type(), "unexpected TTFT")
+			}
+		})
+	}
+}
+
 func TestGenerateResponseHeaders_Sanitization(t *testing.T) {
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
@@ -1836,13 +2075,398 @@ func TestRewriteModelName(t *testing.T) {
 			want:          "data: [DONE]\n",
 			wantMutated:   false,
 		},
+		{
+			name:          "empty body is unchanged",
+			body:          "",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+			want:          "",
+			wantMutated:   false,
+		},
+		{
+			name:          "equal-length model rewrite in place",
+			body:          `data: {"id":"cmpl-1","model":"vllm-backend-01","choices":[]}` + "\n\n",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			want:          `data: {"id":"cmpl-1","model":"public-model-01","choices":[]}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "equal-length multiple occurrences in one chunk",
+			body:          `data: {"model":"vllm-backend-01"}` + "\n\n" + `data: {"model":"vllm-backend-01"}` + "\n\n",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			want:          `data: {"model":"public-model-01"}` + "\n\n" + `data: {"model":"public-model-01"}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "shorter replacement multiple occurrences in one chunk",
+			body:          `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n" + `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n",
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			want:          `data: {"model":"llama-8b"}` + "\n\n" + `data: {"model":"llama-8b"}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "longer replacement multiple occurrences in one chunk",
+			body:          `data: {"model":"llama-8b"}` + "\n\n" + `data: {"model":"llama-8b"}` + "\n\n",
+			targetModel:   "llama-8b",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+			want:          `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n" + `data: {"model":"meta-llama/Llama-3.1-8B-Instruct"}` + "\n\n",
+			wantMutated:   true,
+		},
+		{
+			name:          "spaced model field multiple occurrences",
+			body:          `data: {"model": "vllm-backend-01"}` + "\n\n" + `data: {"model": "vllm-backend-01"}` + "\n\n",
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+			want:          `data: {"model": "gpt-4-proxy"}` + "\n\n" + `data: {"model": "gpt-4-proxy"}` + "\n\n",
+			wantMutated:   true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, mutated := rewriteModelName([]byte(tc.body), tc.targetModel, tc.incomingModel)
+			reqCtx := &RequestContext{
+				TargetModelName:   tc.targetModel,
+				IncomingModelName: tc.incomingModel,
+			}
+			got, mutated := reqCtx.rewriteModelName([]byte(tc.body))
 			assert.Equal(t, tc.want, string(got))
 			assert.Equal(t, tc.wantMutated, mutated)
+		})
+	}
+}
+
+func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
+	reqCtx := &RequestContext{
+		TargetModelName:   "vllm-backend-01",
+		IncomingModelName: "gpt-4-proxy",
+	}
+
+	chunks := []struct {
+		in          string
+		want        string
+		wantMutated bool
+	}{
+		{
+			in:          `data: {"id":"1","model":"vllm-backend-01","choices":[{"delta":{"content":"a"}}]}` + "\n\n",
+			want:        `data: {"id":"1","model":"gpt-4-proxy","choices":[{"delta":{"content":"a"}}]}` + "\n\n",
+			wantMutated: true,
+		},
+		{
+			in:          `data: {"id":"2","model":"vllm-backend-01","choices":[{"delta":{"content":"longer text payload in chunk two"}}]}` + "\n\n",
+			want:        `data: {"id":"2","model":"gpt-4-proxy","choices":[{"delta":{"content":"longer text payload in chunk two"}}]}` + "\n\n",
+			wantMutated: true,
+		},
+		{
+			in:          "data: [DONE]\n\n",
+			want:        "data: [DONE]\n\n",
+			wantMutated: false,
+		},
+	}
+	for _, chunk := range chunks {
+		got, mutated := reqCtx.rewriteModelName([]byte(chunk.in))
+		assert.Equal(t, chunk.want, string(got))
+		assert.Equal(t, chunk.wantMutated, mutated)
+	}
+
+	// Updating the model names refreshes the cached needles.
+	reqCtx.TargetModelName = "model-a"
+	reqCtx.IncomingModelName = "model-b"
+	in := []byte(`{"model":"model-a"}`)
+	got, mutated := reqCtx.rewriteModelName(in)
+	assert.True(t, mutated)
+	assert.Equal(t, `{"model":"model-b"}`, string(got))
+	assert.Equal(t, &in[0], &got[0], "equal-length rewrite should mutate in place")
+}
+
+func TestRewriteModelName_Allocs(t *testing.T) {
+	cases := []struct {
+		name          string
+		body          []byte
+		targetModel   string
+		incomingModel string
+		wantMutated   bool
+	}{
+		{
+			name:          "equal_length",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+			wantMutated:   true,
+		},
+		{
+			name:          "shorter",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			wantMutated:   true,
+		},
+		{
+			name:          "longer",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"llama-8b","choices":[{"index":0,"delta":{"content":"token"}}],"usage":null}` + "\n\n"),
+			targetModel:   "llama-8b",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+			wantMutated:   true,
+		},
+		{
+			name:          "spaced",
+			body:          []byte(`data: {"id": "chatcmpl-1", "model": "meta-llama/Llama-3.1-8B-Instruct", "choices": [{"delta": {"content": "token"}}]}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			wantMutated:   true,
+		},
+		{
+			name:          "no_match",
+			body:          []byte("data: [DONE]\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+			wantMutated:   false,
+		},
+		{
+			name:          "same_model",
+			body:          []byte(`data: {"id":"chatcmpl-1","model":"meta-llama/Llama-3.1-8B-Instruct","choices":[]}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+			wantMutated:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &RequestContext{
+				TargetModelName:   tc.targetModel,
+				IncomingModelName: tc.incomingModel,
+			}
+			work := make([]byte, len(tc.body))
+			copy(work, tc.body)
+			_, mutated := reqCtx.rewriteModelName(work)
+			require.Equal(t, tc.wantMutated, mutated)
+
+			allocs := testing.AllocsPerRun(100, func() {
+				copy(work, tc.body)
+				_, _ = reqCtx.rewriteModelName(work)
+			})
+			assert.Zero(t, allocs, "steady-state chunk rewrite should not allocate")
+		})
+	}
+
+	t.Run("first_chunk_with_precomputed_needles", func(t *testing.T) {
+		body := []byte(`data: {"id":"chatcmpl-1","model":"llama-8b","choices":[{"delta":{"content":"token"}}]}` + "\n\n")
+		var rewriter modelNameRewriter
+		rewriter.init("llama-8b", "meta-llama/Llama-3.1-8B-Instruct")
+		allocs := testing.AllocsPerRun(100, func() {
+			rewriter.buf = nil
+			_, _ = rewriter.rewrite(body, "llama-8b", "meta-llama/Llama-3.1-8B-Instruct")
+		})
+		assert.LessOrEqual(t, allocs, float64(1), "first differing-length chunk should allocate at most the output buffer")
+	})
+}
+
+// TestRewriteStreamedModelName drives one streamed response through the rewrite chunk by
+// chunk. An occurrence that straddles a chunk boundary is rewritten once it completes,
+// and only the bytes that could still become an occurrence are held back, so the test
+// asserts each chunk's output rather than the concatenated stream.
+func TestRewriteStreamedModelName(t *testing.T) {
+	tests := []struct {
+		name          string
+		targetModel   string
+		incomingModel string
+		chunks        []string
+		want          []string
+	}{
+		{
+			name:          "compact encoding in one chunk",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model":"llama-canary","x":1}`},
+			want:          []string{`{"model":"llama","x":1}`},
+		},
+		{
+			name:          "spaced encoding in one chunk",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model": "llama-canary","x":1}`},
+			want:          []string{`{"model": "llama","x":1}`},
+		},
+		{
+			name:          "compact occurrence split inside the model name",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model":"llama-`, `canary","x":1}`},
+			want:          []string{`{`, `"model":"llama","x":1}`},
+		},
+		{
+			name:          "spaced occurrence split inside the model name",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model": "llama-`, `canary","x":1}`},
+			want:          []string{`{`, `"model": "llama","x":1}`},
+		},
+		{
+			name:          "carry held across two boundaries",
+			targetModel:   "llama-canary",
+			incomingModel: "llama",
+			chunks:        []string{`{"model":`, `"llama-`, `canary","x":1}`},
+			want:          []string{`{`, ``, `"model":"llama","x":1}`},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}
+			got := make([]string, len(tc.chunks))
+			for i, chunk := range tc.chunks {
+				got[i] = string(reqCtx.rewriteStreamedModelName([]byte(chunk), i == len(tc.chunks)-1))
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("one-byte chunks", func(t *testing.T) {
+		const body = `{"model":"llama-canary"}`
+		reqCtx := &RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}
+
+		got := make([]string, 0, len(body))
+		for i := 0; i < len(body); i++ {
+			got = append(got, string(reqCtx.rewriteStreamedModelName([]byte{body[i]}, i == len(body)-1)))
+		}
+
+		// The opening brace passes through; the occurrence is then held one byte at a time
+		// until its closing quote arrives, which rewrites it and releases all but the
+		// quote; the next chunk joins that quote with the closing brace.
+		want := append([]string{"{"}, make([]string, len(`"model":"llama-canary`))...)
+		want = append(want, `"model":"llama`, `"}`)
+		assert.Equal(t, want, got)
+	})
+}
+
+type modelRewritingDirector struct {
+	mockDirector
+	incomingModel string
+	targetModel   string
+}
+
+func (d *modelRewritingDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	reqCtx.IncomingModelName = d.incomingModel
+	reqCtx.TargetModelName = d.targetModel
+	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
+}
+
+func TestProcessRewritesModelNameAcrossChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		targetModel   string
+		incomingModel string
+	}{
+		{name: "equal_length", targetModel: "vllm-backend-01", incomingModel: "public-model-01"},
+		{name: "shorter", targetModel: "meta-llama/Llama-3.1-8B-Instruct", incomingModel: "llama-8b"},
+		{name: "longer", targetModel: "llama-8b", incomingModel: "meta-llama/Llama-3.1-8B-Instruct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := []string{
+				`data: {"id":"1","model":"` + tc.targetModel + `","choices":[{"delta":{"content":"hello"}}]}` + "\n\n",
+				`data: {"id":"1","model":"` + tc.targetModel + `","choices":[{"delta":{"content":" world"}}]}` + "\n\n",
+				"data: [DONE]\n\n",
+			}
+			want := `data: {"id":"1","model":"` + tc.incomingModel + `","choices":[{"delta":{"content":"hello"}}]}` + "\n\n" +
+				`data: {"id":"1","model":"` + tc.incomingModel + `","choices":[{"delta":{"content":" world"}}]}` + "\n\n" +
+				"data: [DONE]\n\n"
+
+			srv := &replayProcessServer{
+				ctx: context.Background(),
+				reqs: []*extProcPb.ProcessingRequest{
+					newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
+					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
+						Body:        []byte(`{"model":"` + tc.incomingModel + `","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+						EndOfStream: true,
+					}}},
+					{Request: &extProcPb.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+							{Key: reqcommon.HeaderContentType, RawValue: []byte(reqcommon.MediaTypeEventStream)},
+						}},
+					}}},
+				},
+			}
+			for i, chunk := range chunks {
+				srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+					ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk), EndOfStream: i == len(chunks)-1},
+				}})
+			}
+			director := &modelRewritingDirector{
+				mockDirector:  mockDirector{stream: true},
+				incomingModel: tc.incomingModel,
+				targetModel:   tc.targetModel,
+			}
+			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+
+			var forwarded []byte
+			for _, sent := range srv.sentResponses {
+				if body := sent.GetResponseBody(); body != nil {
+					forwarded = append(forwarded, body.GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()...)
+				}
+			}
+			require.Equal(t, want, string(forwarded))
+		})
+	}
+}
+
+func BenchmarkRewriteModelName(b *testing.B) {
+	cases := []struct {
+		name          string
+		body          []byte
+		targetModel   string
+		incomingModel string
+	}{
+		{
+			name:          "equal_length",
+			body:          []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1740002445,"model":"vllm-backend-01","choices":[{"index":0,"delta":{"content":"token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "public-model-01",
+		},
+		{
+			name:          "shorter",
+			body:          []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1740002445,"model":"meta-llama/Llama-3.1-8B-Instruct","choices":[{"index":0,"delta":{"content":"token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n"),
+			targetModel:   "meta-llama/Llama-3.1-8B-Instruct",
+			incomingModel: "llama-8b",
+		},
+		{
+			name:          "longer",
+			body:          []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1740002445,"model":"llama-8b","choices":[{"index":0,"delta":{"content":"token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n"),
+			targetModel:   "llama-8b",
+			incomingModel: "meta-llama/Llama-3.1-8B-Instruct",
+		},
+		{
+			name:          "spaced",
+			body:          []byte(`data: {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1740002445, "model": "vllm-backend-01", "choices": [{"index": 0, "delta": {"content": "token"}}], "usage": null}` + "\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+		},
+		{
+			name:          "no_match",
+			body:          []byte("data: [DONE]\n\n"),
+			targetModel:   "vllm-backend-01",
+			incomingModel: "gpt-4-proxy",
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			reqCtx := &RequestContext{
+				TargetModelName:   tc.targetModel,
+				IncomingModelName: tc.incomingModel,
+			}
+			work := make([]byte, len(tc.body))
+			copy(work, tc.body)
+			_, _ = reqCtx.rewriteModelName(work)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(work, tc.body)
+				_, _ = reqCtx.rewriteModelName(work)
+			}
 		})
 	}
 }
@@ -2631,4 +3255,125 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 	if allocs > maxAllocsPerChunk {
 		t.Errorf("steady-state streaming chunk allocations regressed: got %.1f, ceiling %d", allocs, maxAllocsPerChunk)
 	}
+}
+
+func TestGenerateResponseHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	server := &StreamingServer{director: &mockDirector{}}
+	reqCtx := &RequestContext{
+		Request:  &Request{},
+		Response: &Response{},
+	}
+	envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extProcPb.HttpHeaders{
+			Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("200")},
+				{Key: "content-type", RawValue: []byte("application/json")},
+				{Key: "x-backend-server", RawValue: []byte("vllm")},
+				{Key: "x-rewritten", RawValue: []byte("old")},
+				{Key: routing.FailedStageHeader, RawValue: []byte(routing.StagePrefill)},
+			}},
+		},
+	}
+
+	reqCtx = server.HandleResponseHeaders(ctx, reqCtx, envoyResp)
+	reqCtx.Response.Headers["x-rewritten"] = "new"
+	reqCtx.Response.Headers["x-llm-d-peer-topology"] = "host=node12"
+
+	mutation := server.generateResponseHeaderResponse(reqCtx).
+		GetResponseHeaders().GetResponse().GetHeaderMutation()
+
+	gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+	for _, h := range mutation.GetSetHeaders() {
+		gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+
+	assert.Equal(t, map[string]string{
+		"x-went-into-resp-headers": "true",
+		"x-rewritten":              "new",
+		"x-llm-d-peer-topology":    "host=node12",
+	}, gotSet)
+	assert.Equal(t, []string{routing.FailedStageHeader}, mutation.GetRemoveHeaders())
+}
+
+func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
+	t.Run("duplicate inbound response header is re-emitted so Envoy collapses it", func(t *testing.T) {
+		ctx := log.IntoContext(t.Context(), logr.Discard())
+		server := &StreamingServer{director: &mockDirector{}}
+		reqCtx := &RequestContext{
+			Request:  &Request{},
+			Response: &Response{},
+		}
+		envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "x-dup", RawValue: []byte("first")},
+					{Key: "x-dup", RawValue: []byte("second")},
+					{Key: "x-unique", RawValue: []byte("stay")},
+				}},
+			},
+		}
+
+		reqCtx = server.HandleResponseHeaders(ctx, reqCtx, envoyResp)
+		mutation := server.generateResponseHeaderResponse(reqCtx).
+			GetResponseHeaders().GetResponse().GetHeaderMutation()
+
+		gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+		for _, h := range mutation.GetSetHeaders() {
+			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+
+		assert.Equal(t, "second", gotSet["x-dup"], "duplicate inbound response header must be re-emitted")
+		assert.NotContains(t, gotSet, "x-unique")
+	})
+
+	t.Run("repopulating clears previous frame headers and first grpc-status wins even when empty", func(t *testing.T) {
+		r := &Response{}
+		first := &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte("100")},
+					{Key: "x-first-only", RawValue: []byte("stale")},
+				}},
+			},
+		}
+		r.populateFromEnvoyHeaders(first, logr.Discard())
+		assert.Equal(t, "stale", r.Headers["x-first-only"])
+
+		r.inboundPopulated = false
+		second := &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "grpc-status", RawValue: []byte("")},
+					{Key: "grpc-status", RawValue: []byte("13")},
+				}},
+			},
+		}
+		meta := r.populateFromEnvoyHeaders(second, logr.Discard())
+		assert.NotContains(t, r.Headers, "x-first-only", "stale header from earlier frame must be cleared")
+		assert.Empty(t, meta.grpcStatus, "empty first grpc-status must win over a later value")
+	})
+}
+
+func TestGenerateResponseHeaderResponse_ConstantAllocsForUnchangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	measure := func(count int) float64 {
+		server := &StreamingServer{director: &mockDirector{}}
+		reqCtx := &RequestContext{
+			Request:  &Request{},
+			Response: &Response{},
+		}
+		reqCtx = server.HandleResponseHeaders(ctx, reqCtx, buildBenchEnvoyResponseHeaders(count))
+		return testing.AllocsPerRun(50, func() {
+			_ = server.generateResponseHeaderResponse(reqCtx)
+		})
+	}
+
+	allocs15 := measure(15)
+	allocs40 := measure(40)
+	assert.Equal(t, allocs15, allocs40,
+		"unchanged upstream headers must not scale generateResponseHeaderResponse allocations (15 headers: %.1f, 40 headers: %.1f)",
+		allocs15, allocs40)
 }

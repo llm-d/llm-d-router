@@ -57,7 +57,9 @@ const (
 type Response struct {
 	// RequestID is the unique identifier for the request; see scheduling.InferenceRequest.RequestID.
 	RequestID string
-	// Headers is a map of the response headers. Nil during body processing
+	// Headers is a map of the response headers.
+	// At end of stream, a 2xx event stream that carried an error event reports the event's status
+	// as :status, so a plugin classifies it as it would the same failure without streaming.
 	Headers map[string]string
 	// StartOfStream when true indicates that this invocation contains the first chunk of the response
 	StartOfStream bool
@@ -75,6 +77,10 @@ type Response struct {
 	// was generated; ParsedResponse documents which parsers count and how the
 	// count deviates from the token count.
 	StreamedEvents int
+	// ResponseSizeBytes is the number of response body bytes received from the model server,
+	// before any rewriting. Set only at end of stream. A stream that ends early reports the
+	// bytes received before it ended.
+	ResponseSizeBytes int
 	// TerminationCause labels how the stream ended.
 	TerminationCause TerminationCause
 	// Completion is set only on the end-of-stream call; see ParsedResponse.

@@ -1969,6 +1969,84 @@ func TestDatastore_ConcurrentAddRemoveCompleteness(t *testing.T) {
 	}
 }
 
+// TestClear_ReleasesOrKeepsEndpointStoredDuringClear verifies that an endpoint stored while
+// Clear is releasing the others is either released or kept by Clear, so its pod is tracked
+// again when the pool returns. The upsert read the pool before Clear and stores without ds.mu.
+// The factory wraps a Runtime, whose collector registry refuses an endpoint until its earlier
+// registration is released.
+func TestClear_ReleasesOrKeepsEndpointStoredDuringClear(t *testing.T) {
+	const existingPods = 31
+	// Every run starts from a new map with a random hash seed. The late endpoint is stored in a
+	// part of the map that Clear has already passed in about 31 of 32 runs.
+	const runs = 8
+	pool := poolutil.InferencePoolToEndpointPool(inferencePool)
+
+	for run := range runs {
+		pods := make([]corev1.Pod, existingPods)
+		for i := range pods {
+			pods[i] = *fwkk8s.MakePod("pod-" + strconv.Itoa(i)).Namespace("default").IP("10.0.0." + strconv.Itoa(i+1)).ReadyCondition().ObjRef()
+		}
+		late := fwkk8s.MakePod("late").Namespace("default").IP("10.0.1.1").ReadyCondition().ObjRef()
+
+		rt := datalayer.NewTestRuntime(t, time.Second)
+		var mu sync.Mutex
+		created, released := 0, 0
+		var lateOnce sync.Once
+		lateReadPool := make(chan struct{})
+		storeLate := make(chan struct{})
+		lateStored := make(chan struct{})
+		factory := &datalayer.FakeEndpointFactory{
+			NewEndpointFn: func(ctx context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+				if meta.Name == late.Name {
+					lateOnce.Do(func() {
+						close(lateReadPool)
+						<-storeLate
+					})
+				}
+				ep := rt.NewEndpoint(ctx, meta)
+				if ep != nil {
+					mu.Lock()
+					created++
+					mu.Unlock()
+				}
+				return ep
+			},
+			ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+				rt.ReleaseEndpoint(ep)
+				mu.Lock()
+				released++
+				lastExisting := released == existingPods
+				mu.Unlock()
+				if lastExisting {
+					close(storeLate)
+					<-lateStored
+				}
+			},
+		}
+		ds := NewDatastore(t.Context(), factory)
+		require.NoError(t, ds.PoolSet(t.Context(), fake.NewClientBuilder().WithLists(&corev1.PodList{Items: pods}).Build(), pool))
+
+		var lateErr error
+		go func() {
+			defer close(lateStored)
+			lateErr = ds.PodUpdateOrAddIfNotExist(t.Context(), late)
+		}()
+		<-lateReadPool
+		ds.Clear()
+		<-lateStored
+		require.NoError(t, lateErr)
+		mu.Lock()
+		untracked := created - released - len(ds.PodList(AllPodsPredicate))
+		mu.Unlock()
+		assert.Zero(t, untracked, "run %d: endpoints neither released nor kept by Clear", run)
+
+		// The pool is created again with the same pods.
+		withLate := fake.NewClientBuilder().WithLists(&corev1.PodList{Items: pods}).WithObjects(late).Build()
+		require.NoError(t, ds.PoolSet(t.Context(), withLate, pool), "run %d", run)
+		assert.Len(t, ds.PodList(AllPodsPredicate), existingPods+1, "run %d", run)
+	}
+}
+
 func TestDiscoveryNotifier_WorksAlongsideDirectUpsert(t *testing.T) {
 	ctx := context.Background()
 	ds := NewDatastore(ctx, &mockEndpointFactory{})

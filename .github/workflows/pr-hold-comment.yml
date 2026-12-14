@@ -4,6 +4,11 @@
 # thumbs up once the label action completes. Reactions are unsupported on
 # review bodies, so a review submission is confirmed by the label change.
 # pr-hold-gate.yml blocks merge while the label is present.
+#
+# A /hold in a review body cannot label a cross-repository PR: that event
+# runs with a read-only GITHUB_TOKEN and withholds secrets, so no token the
+# workflow can mint may change labels. The workflow rejects it with that
+# explanation; a /hold comment runs in the base-repo context and works.
 
 name: Hold comment
 
@@ -31,6 +36,7 @@ jobs:
       HAS_APP: ${{ secrets.RELEASE_NOTES_APP_ID != '' && secrets.RELEASE_NOTES_APP_PRIVATE_KEY != '' }}
       PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
       REPO: ${{ github.repository }}
+      PR_IS_FORK: ${{ github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
       - name: Parse hold command
         id: cmd
@@ -61,6 +67,15 @@ jobs:
             echo "User $COMMENTER is not the PR author and does not have write access (got: $level). Skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Reject review-body commands on cross-repository PRs
+        # The App token cannot be minted either: secrets are withheld on
+        # pull_request_review from a fork, so HAS_APP is false and both label
+        # steps below would run with the read-only github.token.
+        if: steps.cmd.outputs.cmd != '' && steps.check-access.outputs.skip != 'true' && env.PR_IS_FORK == 'true'
+        run: |
+          echo "::error::A /hold in a review body cannot change labels on a cross-repository PR: the pull_request_review event from a fork runs with a read-only GITHUB_TOKEN and withholds secrets. Post /hold as a comment instead."
+          exit 1
 
       # Reuses the llm-d-router-release-notes App, scoped to pull-requests: write.
       # Label changes made with github.token do not trigger pull_request

@@ -78,6 +78,9 @@ func NewDatastoreEndpointCandidates(ds Datastore, opts ...EndpointCandidatesOpti
 // It supports:
 // 1. Returning all endpoint candidates if no specific subset filter is present.
 // 2. Returning a filtered list of endpoint candidates if "x-gateway-destination-endpoint-subset" is present.
+//
+// Deprecated: endpoint subsetting is deprecated and will be removed; flow control
+// saturation does not honor it.
 func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadata map[string]any) []fwkdl.Endpoint {
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
 
@@ -103,6 +106,10 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 	if !found {
 		return d.datastore.PodList(datastore.AllPodsPredicate)
 	}
+
+	log.FromContext(ctx).V(logutil.DEFAULT).Info(
+		"DEPRECATION: endpoint subsetting (envoy.lb.subset_hint/x-gateway-destination-endpoint-subset) " +
+			"is deprecated and will be removed; flow control saturation does not honor it")
 
 	// If the filter key exists but the list is empty, it implies a filter that matched nothing upstream (or malformed
 	// data), so we return nothing.

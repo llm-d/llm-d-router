@@ -69,8 +69,8 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
 
 	step, err := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -198,8 +198,8 @@ func TestPrefillStep_GenerateUsesMMMetadataWhenECPresent(t *testing.T) {
 
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
 	step, err := NewPrefillStep(gwClient, map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -266,8 +266,8 @@ func TestPrefillStep_GenerateFallsBackToKwargsWhenNoEC(t *testing.T) {
 	defer server.Close()
 
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -332,8 +332,8 @@ func TestPrefillStep_GeneratePartialECCoverage_SplitsPerEntry(t *testing.T) {
 	defer server.Close()
 
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -519,6 +519,28 @@ func TestPrefillStep_UpstreamStatusSurvivesInterruptedTraceRead(t *testing.T) {
 	var upstream *pipeline.UpstreamError
 	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected UpstreamError 503, got %v", err)
+	}
+}
+
+func TestPrefillStep_RejectsIncompleteResponseAfterMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "3")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-incomplete",
+		OriginalPath: reqcommon.PathCompletions,
+		Model:        "test-model",
+		Body:         map[string]any{"prompt": "Hello"},
+	}
+	if err := step.Execute(t.Context(), reqCtx); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected incomplete response error, got %v", err)
 	}
 }
 
@@ -916,21 +938,21 @@ func TestPrefillStep_ChatCompletionsFormat_StripsClientMinTokens(t *testing.T) {
 func TestSharedStorage_OmitsECTransferParams_InPrefillBody(t *testing.T) {
 	cases := []struct {
 		name         string
-		useOpenAI    bool
+		workerFormat string
 		originalPath string
 		body         map[string]any
 	}{
 		{
 			name:         "ChatCompletions",
-			useOpenAI:    true,
+			workerFormat: config.WorkerFormatPassthrough,
 			originalPath: reqcommon.PathChatCompletions,
 			body: map[string]any{
 				"model":    "m",
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 		},
-		{name: "Completions", useOpenAI: true, originalPath: reqcommon.PathCompletions},
-		{name: "Generate", useOpenAI: false, originalPath: reqcommon.PathChatCompletions},
+		{name: "Completions", workerFormat: config.WorkerFormatPassthrough, originalPath: reqcommon.PathCompletions},
+		{name: "Generate", workerFormat: config.WorkerFormatTokens, originalPath: reqcommon.PathChatCompletions},
 	}
 
 	for _, tc := range cases {
@@ -943,8 +965,8 @@ func TestSharedStorage_OmitsECTransferParams_InPrefillBody(t *testing.T) {
 			defer server.Close()
 
 			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-				"use_openai_format": tc.useOpenAI,
-				ParamECConnector:    ec.SharedStorage,
+				config.ParamWorkerFormat: tc.workerFormat,
+				ParamECConnector:         ec.SharedStorage,
 			})
 			if err != nil {
 				t.Fatalf("NewPrefillStep: %v", err)
@@ -988,8 +1010,8 @@ func TestPrefillStep_ConflictingECParams_RejectsRequest(t *testing.T) {
 	defer server.Close()
 
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		"use_openai_format": false,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1196,9 +1218,9 @@ func TestPrefillStep_CoercesInvalidKVTransferParams(t *testing.T) {
 			defer server.Close()
 
 			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-				"use_openai_format": false,
-				ParamKVConnector:    tc.kvConn,
-				ParamECConnector:    ec.NIXL,
+				config.ParamWorkerFormat: config.WorkerFormatTokens,
+				ParamKVConnector:         tc.kvConn,
+				ParamECConnector:         ec.NIXL,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1220,7 +1242,7 @@ func TestPrefillStep_CoercesInvalidKVTransferParams(t *testing.T) {
 			if len(reqCtx.KVTransferParams) != 0 {
 				t.Fatalf("expected no kv_transfer_params recorded, got %v", reqCtx.KVTransferParams)
 			}
-			gotWarn := countLogMsgs(sink.infos, "prefill returned no kv_transfer_params")
+			gotWarn := countLogMsgs(sink.infos, "prefill returned no kv_transfer_params.remote_block_ids")
 			if tc.wantWarn && gotWarn == 0 {
 				t.Fatalf("expected a warning log for missing kv_transfer_params with %s, infos=%v", tc.kvConn, sink.infos)
 			}
@@ -1238,9 +1260,9 @@ func TestPrefillStep_DebugRequestRecord(t *testing.T) {
 	defer server.Close()
 
 	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		"use_openai_format": false,
-		ParamKVConnector:    kv.SharedStorage,
-		ParamECConnector:    ec.NIXL,
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamKVConnector:         kv.SharedStorage,
+		ParamECConnector:         ec.NIXL,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1380,12 +1402,76 @@ func TestPrefillStep_ForwardPromptTokenIDs_RejectsInvalidParams(t *testing.T) {
 		params map[string]any
 	}{
 		{name: "non_bool", params: map[string]any{ParamForwardPromptTokenIDs: "yes"}},
-		{name: "tokens_in_format", params: map[string]any{ParamForwardPromptTokenIDs: true, "use_openai_format": false}},
+		{name: "tokens_in_format", params: map[string]any{ParamForwardPromptTokenIDs: true, config.ParamWorkerFormat: config.WorkerFormatTokens}},
+		{name: "deprecated_tokens_in_format", params: map[string]any{ParamForwardPromptTokenIDs: true, config.ParamUseOpenAIFormat: false}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), tc.params); err == nil {
 				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestPrefillStep_PreservesRawFieldsUnescaped(t *testing.T) {
+	var sent []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent, _ = io.ReadAll(r.Body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const rawMessages = `[{"role":"user","content":"<b>a&b</b>"}]`
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body: map[string]any{
+			"model":    testModelName,
+			"messages": json.RawMessage(rawMessages),
+		},
+	}
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	wantSubstr := `"messages":` + rawMessages
+	if !strings.Contains(string(sent), wantSubstr) {
+		t.Fatalf("prefill wire body did not preserve unescaped raw messages:\n got: %s\nwant substring: %s", sent, wantSubstr)
+	}
+}
+
+func TestPrefillStep_RejectsOversizedResponse(t *testing.T) {
+	padding := strings.Repeat(" ", reqcommon.MaxPrefillResponseBytes)
+	for _, tc := range []struct {
+		name, prefix, suffix string
+	}{
+		{"within_json", "{", "}"},
+		{"after_json", "{}", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.prefix)
+				_, _ = io.WriteString(w, padding)
+				_, _ = io.WriteString(w, tc.suffix)
+			}))
+			defer server.Close()
+			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx := &pipeline.RequestContext{
+				RequestID: "req-limit", OriginalPath: reqcommon.PathCompletions,
+				Model: testModelName, Body: map[string]any{"prompt": "Hello"},
+			}
+			var limit *http.MaxBytesError
+			if err := step.Execute(t.Context(), reqCtx); !errors.As(err, &limit) {
+				t.Fatalf("expected response limit error, got %v", err)
 			}
 		})
 	}

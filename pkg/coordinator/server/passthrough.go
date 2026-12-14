@@ -41,7 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// passthroughHandler is the chi NotFound catch-all: any path the coordinator
+// passthroughHandler is the chi NotFound handler. A client path the coordinator
 // does not register (e.g. /v1/models, /v1/messages/count_tokens, /v1/embeddings)
 // is reverse-proxied to the gateway with x-llm-d-epp-profile: decode, so EPP dispatches
 // it to a decode pod. Method, body, query, and forwarded headers are preserved;
@@ -49,9 +49,15 @@ import (
 // coordinator-owned headers are stripped from the request and the response,
 // as on the registered paths.
 type passthroughHandler struct {
-	gatewayURL         *url.URL
-	transport          http.RoundTripper
-	maxRequestBodySize int64
+	gatewayURL          *url.URL
+	transport           http.RoundTripper
+	maxRequestBodySize  int64
+	markUnsanitizedBody bool
+	// grpcMethods names the gRPC methods that the passthrough forwards. A
+	// model server serves admin RPCs on its generation port, so every other
+	// gRPC method is answered with PERMISSION_DENIED.
+	grpcMethods reqcommon.GRPCMethodAllowlist
+	httpPaths   reqcommon.HTTPPathAllowlist
 }
 
 // newPassthroughHandler resolves and validates the gateway target once, at
@@ -59,7 +65,7 @@ type passthroughHandler struct {
 // than the first passthrough request. maxRequestBodySize is the same MB
 // bound New() applies to /v1/chat/completions et al; the passthrough enforces
 // it via http.MaxBytesReader so unregistered paths cannot bypass the cap.
-func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64) (*passthroughHandler, error) {
+func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool, grpcMethods reqcommon.GRPCMethodAllowlist, httpPaths reqcommon.HTTPPathAllowlist) (*passthroughHandler, error) {
 	if gwClient == nil {
 		return nil, errors.New("server: gateway client is required")
 	}
@@ -71,16 +77,19 @@ func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64) (
 		return nil, fmt.Errorf("server: gateway URL %q is missing a host", gwClient.BaseURL())
 	}
 	return &passthroughHandler{
-		gatewayURL:         gatewayURL,
-		transport:          gwClient.Transport(),
-		maxRequestBodySize: maxRequestBodySize,
+		gatewayURL:          gatewayURL,
+		transport:           gwClient.Transport(),
+		maxRequestBodySize:  maxRequestBodySize,
+		markUnsanitizedBody: markUnsanitizedBody,
+		grpcMethods:         grpcMethods,
+		httpPaths:           httpPaths,
 	}, nil
 }
 
 func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
@@ -93,9 +102,20 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
 
+	if isGRPCRequest(r) {
+		if !h.grpcMethods.Allows(r.URL.Path) {
+			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
+			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
+			return
+		}
+	} else if !h.httpPaths.Allows(r.URL.EscapedPath()) {
+		http.Error(w, "HTTP path is not allowed", http.StatusForbidden)
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID)
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, h.markUnsanitizedBody)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
@@ -111,10 +131,11 @@ var forwardedHeaderKeys = []struct {
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound scheme/host to the gateway, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
-// request id. Transport errors return 502; a failure after the upstream
-// response has started can only surface through ErrorLog, so it is wired to
-// the request-scoped logger.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string) *httputil.ReverseProxy {
+// request id. Transport errors return 502, as does an empty 5xx on a route
+// with an error envelope (see gateway.ErrEmptyServerError); a failure after
+// the upstream response has started can only surface through ErrorLog, so it
+// is wired to the request-scoped logger.
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			nominated := pipeline.ConnectionTokens(pr.In.Header)
@@ -147,18 +168,25 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
+			if markUnsanitizedBody {
+				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
+			}
 		},
 		// A plugin on the decode profile can stamp coordinator-owned headers on
-		// the response.
+		// the response. An empty 5xx is rewritten only on a route with an error
+		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			if isOpenAIPassthroughPath(resp.Request.URL.Path) {
+				return gateway.CheckServerErrorBody(resp)
+			}
 			return nil
 		},
 		FlushInterval: -1,
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
-			isGRPC := grpcframe.IsContentType(req.Header.Get(reqcommon.HeaderContentType))
+			isGRPC := isGRPCRequest(req)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				logger.V(logutil.DEFAULT).Info("passthrough proxy: request body exceeds cap", "capBytes", maxBytesErr.Limit)
@@ -181,7 +209,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			// a client cancellation.
 			if ctxErr := req.Context().Err(); ctxErr != nil {
 				logger.V(logutil.VERBOSE).Info("passthrough proxy: client cancelled", "error", ctxErr)
-			} else {
+			} else if !errors.Is(err, gateway.ErrEmptyServerError) {
 				logger.Error(err, "passthrough proxy error")
 			}
 			switch {
@@ -194,6 +222,21 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			}
 		},
 	}
+}
+
+// isGRPCRequest reports whether r carries a gRPC Content-Type, or a TE header
+// containing trailers on a package-qualified gRPC method path suffix. Python
+// grpcio drops content-type without validating it and keys only on
+// te: trailers. Requiring a package-qualified method suffix for the te-only
+// case keeps HTTP requests such as /v1/models and /v1/embeddings out of the
+// gRPC allowlist. Every header line is scanned because Go stores duplicate
+// header lines separately and ReverseProxy forwards them.
+func isGRPCRequest(r *http.Request) bool {
+	if slices.ContainsFunc(r.Header.Values(reqcommon.HeaderContentType), grpcframe.IsContentType) {
+		return true
+	}
+	return grpcframe.HasPackageQualifiedMethodPath(r.URL.Path) &&
+		slices.ContainsFunc(r.Header.Values(grpcframe.HeaderTE), grpcframe.HasTETrailers)
 }
 
 // Match exact endpoints because DetectAPIType treats unknown paths as OpenAI.
