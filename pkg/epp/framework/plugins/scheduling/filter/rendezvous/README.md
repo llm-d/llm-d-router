@@ -36,7 +36,7 @@ Also:
   [extractor README](../../../datalayer/extractor/metrics/README.md#multi-cluster-support).
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
 - `maxWaitSeconds` must stay below the spokes' flow control queue TTL and any client or gateway request timeout.
-  An expired or cancelled request counts as a wait of about its TTL or timeout, so with a lower one the mean-wait check never fires and only the stall and predicted-wait checks can mark the cluster full.
+  An expired or cancelled request counts as a wait of about its TTL or timeout, so with a lower one the mean-wait check never fires and only the no-dispatch and predicted-wait checks can mark the cluster full.
 - A cluster EPP with several replicas behind one Service is read one replica at a time. When the scrape
   connection moves to another replica, the predicted wait can read low for up to 30 s.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
