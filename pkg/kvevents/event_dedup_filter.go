@@ -100,8 +100,8 @@ func (s blockScope) podScope() podScope {
 // index-internal eviction with no matching wire remove, both of which leave a
 // harmless over-estimate (see above) rather than a correctness error. This
 // mirrors the bounded-by-the-wire behavior of Dynamo's EventDedupFilter.
-// The llm_d_epp_kv_cache_events_dedup_filter_entries gauge reports the counts
-// held, next to the index state series.
+// The llm_d_epp_kv_cache_events_dedup_filter_entries gauge sums the counts
+// held by every filter, one filter per KV-event pool.
 //
 // The counts live in one map[uint64]int per (pod, scope), so an entry holds no
 // pointers and the garbage collector does not scan the maps that hold them.
@@ -113,8 +113,6 @@ func (s blockScope) podScope() podScope {
 type eventDedupFilter struct {
 	mu   sync.Mutex
 	refs map[string]map[podScope]map[uint64]int // podIdentifier -> scope -> block hash -> reference count
-	// entries is the number of counts held across all pods and scopes.
-	entries int
 }
 
 func newEventDedupFilter() *eventDedupFilter {
@@ -146,7 +144,7 @@ func (f *eventDedupFilter) trackStore(scope blockScope, blockHashes []uint64) {
 	for _, h := range blockHashes {
 		counts[h]++
 	}
-	f.addEntries(len(counts) - held)
+	addHeldEntries(len(counts) - held)
 }
 
 // filterRemove decrements the reference count for each removed block hash and
@@ -190,7 +188,7 @@ func (f *eventDedupFilter) filterRemove(
 		}
 		counts[h] = count // still referenced -> suppress this remove
 	}
-	f.addEntries(len(counts) - held)
+	addHeldEntries(len(counts) - held)
 	if len(counts) == 0 {
 		delete(pod, ps)
 		if len(pod) == 0 {
@@ -226,15 +224,13 @@ func (f *eventDedupFilter) clear(podIdentifier string) {
 		held += len(counts)
 	}
 	delete(f.refs, podIdentifier)
-	f.addEntries(-held)
+	addHeldEntries(-held)
 }
 
-// addEntries adjusts the held count by delta and refreshes the gauge. The
-// caller holds f.mu.
-func (f *eventDedupFilter) addEntries(delta int) {
-	if delta == 0 {
-		return
+// addHeldEntries adds a filter's change in held counts to the gauge. Each
+// filter adds its own changes, so the gauge is the total across filters.
+func addHeldEntries(delta int) {
+	if delta != 0 {
+		metrics.DedupFilterEntries.Add(float64(delta))
 	}
-	f.entries += delta
-	metrics.DedupFilterEntries.Set(float64(f.entries))
 }

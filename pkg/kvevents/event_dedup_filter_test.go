@@ -21,6 +21,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -234,49 +235,46 @@ func TestEventDedupFilter_ReleasedScopesAreDropped(t *testing.T) {
 	assert.Empty(t, f.refs, "pod with no references left must be dropped")
 }
 
-// heldCounts sums the block hash counts the filter holds across pods and scopes.
-func heldCounts(f *eventDedupFilter) int {
-	n := 0
-	for _, pod := range f.refs {
-		for _, counts := range pod {
-			n += len(counts)
-		}
-	}
-	return n
-}
-
-// TestEventDedupFilter_EntriesFollowHeldCounts verifies the entries count and
-// its gauge through duplicate stores, other scopes and pods, suppressed and
-// forwarded removes, removes the filter does not track, and pod clears.
-func TestEventDedupFilter_EntriesFollowHeldCounts(t *testing.T) {
-	f := newEventDedupFilter()
-	gpu := gpuScope("pod-a")
-	cpu := testScope("pod-a", "cpu", noGroupIdx, noDataParallelRank)
-	other := gpuScope("pod-b")
+// TestIndexConsumer_DedupFilterEntriesGauge drives two index consumers, as two
+// precise-prefix-cache-producer instances would, through duplicate stores,
+// suppressed and forwarded removes and resets. The gauge must follow the
+// counts both filters hold.
+func TestIndexConsumer_DedupFilterEntriesGauge(t *testing.T) {
+	_, indexA, tokenProcessor := newTestPool(t, 16)
+	_, indexB, _ := newTestPool(t, 16)
+	consumerA := NewIndexConsumer(indexA, tokenProcessor)
+	consumerB := NewIndexConsumer(indexB, tokenProcessor)
+	podA := EventSource{Endpoint: "pod-a", ModelName: "model"}
+	podB := EventSource{Endpoint: "pod-b", ModelName: "model"}
+	tokens := makeTokens(64)
+	storeA := &BlockStoredEvent{BlockHashes: []uint64{1, 2, 3, 4}, Tokens: tokens, BlockSize: 16}
+	storeB := &BlockStoredEvent{BlockHashes: []uint64{1, 2, 3}, Tokens: tokens[:48], BlockSize: 16}
+	removeA := &BlockRemovedEvent{BlockHashes: []uint64{1, 2}}
 
 	steps := []struct {
-		name string
-		op   func()
-		want int
+		name     string
+		consumer *Pool
+		source   EventSource
+		event    GenericEvent // nil resets the source
+		want     float64
 	}{
-		{"store", func() { f.trackStore(gpu, []uint64{1, 2, 2}) }, 2},
-		{"duplicate store", func() { f.trackStore(gpu, []uint64{2, 3}) }, 3},
-		{"same hashes in another tier", func() { f.trackStore(cpu, []uint64{1, 2}) }, 5},
-		{"another pod", func() { f.trackStore(other, []uint64{7}) }, 6},
-		{"suppressed remove", func() { f.filterRemove(gpu, []uint64{2}, false) }, 6},
-		{"forwarded removes", func() { f.filterRemove(gpu, []uint64{1, 3}, false) }, 4},
-		{"untracked hash", func() { f.filterRemove(gpu, []uint64{9}, false) }, 4},
-		{"untracked pod", func() { f.filterRemove(gpuScope("pod-c"), []uint64{1}, false) }, 4},
-		{"clear pod-a", func() { f.clear("pod-a") }, 1},
-		{"clear an untracked pod", func() { f.clear("pod-c") }, 1},
-		{"last count released", func() { f.filterRemove(other, []uint64{7}, false) }, 0},
+		{"store_on_a", consumerA, podA, storeA, 4},
+		{"duplicate_store_on_a", consumerA, podA, storeA, 4},
+		{"suppressed_remove_on_a", consumerA, podA, removeA, 4},
+		{"forwarded_remove_on_a", consumerA, podA, removeA, 2},
+		{"store_on_b", consumerB, podB, storeB, 5},
+		{"reset_a", consumerA, podA, nil, 3},
+		{"reset_b", consumerB, podB, nil, 0},
 	}
+	base := testutil.ToFloat64(metrics.DedupFilterEntries)
 	for _, step := range steps {
-		step.op()
-		assert.Equal(t, step.want, heldCounts(f), "%s: held counts", step.name)
-		assert.Equal(t, step.want, f.entries, "%s: entries", step.name)
-		assert.InDelta(t, float64(step.want), testutil.ToFloat64(metrics.DedupFilterEntries), 1e-9,
-			"%s: gauge", step.name)
+		if step.event == nil {
+			require.NoError(t, step.consumer.Reset(t.Context(), step.source), step.name)
+		} else {
+			require.NoError(t, step.consumer.ProcessEvents(t.Context(), step.source,
+				EventBatch{Events: []GenericEvent{step.event}}), step.name)
+		}
+		assert.InDelta(t, step.want, testutil.ToFloat64(metrics.DedupFilterEntries)-base, 1e-9, step.name)
 	}
 }
 
