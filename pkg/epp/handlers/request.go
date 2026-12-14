@@ -69,6 +69,9 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 	toWebSocket := false
 	connectionUpgrades := false
 	for _, header := range rawHeaders {
+		if header == nil {
+			continue
+		}
 		key := strings.ToLower(header.Key)
 		val := envoy.GetHeaderValue(header)
 		switch key {
@@ -115,6 +118,9 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 }
 
 func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
+	if req == nil {
+		return nil
+	}
 	reqCtx.RequestReceivedTimestamp = time.Now()
 	reqCtx.Request.populateFromEnvoyHeaders(req)
 
@@ -129,7 +135,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	}
 
 	// an EoS in the request headers means this request has no body or trailers.
-	if req.RequestHeaders.EndOfStream {
+	if req.RequestHeaders.GetEndOfStream() {
 		// We will route this request to a random endpoint as this is assumed to just be a GET
 		// More context: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/526
 		// The above PR will address endpoint admission, but currently any request without a body will be
