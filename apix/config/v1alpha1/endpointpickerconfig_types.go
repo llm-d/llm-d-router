@@ -447,6 +447,12 @@ type RequestHandlerConfig struct {
 	// TrustedCallerAuth configures shared-secret HMAC verification for trusted
 	// internal callers such as the Coordinator.
 	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks. Each entry is
+	// a full method name, for example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -478,6 +484,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.TrustedCallerAuth != nil {
 		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

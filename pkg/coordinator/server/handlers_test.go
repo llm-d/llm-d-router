@@ -228,6 +228,19 @@ func TestHandleInference_Upstream4xxForwardsErrorMessage(t *testing.T) {
 	}
 }
 
+func TestHandleInference_UpstreamRejectionCarriesOneRequestID(t *testing.T) {
+	// An EPP rejection on a gateway leg already ends with the coordinator's
+	// request ID, which the leg sends as x-request-id.
+	const eppBody = `{"error":{"message":"request timed out in queue: request TTL expired (request_id: req-1)","type":"rate_limit_error","code":429}}`
+	stepErr := fmt.Errorf("prefill: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusTooManyRequests, Body: eppBody})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+	rec := httptest.NewRecorder()
+	newTestServer(stepErr).handleInference(rec, req)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.JSONEq(t, eppBody, rec.Body.String())
+}
+
 func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {
 	// A 5xx is a gateway fault, so its message stays in the log.
 	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError,

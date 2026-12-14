@@ -1485,6 +1485,54 @@ func TestUncachedInputTokens_UsesCachedBlockCount(t *testing.T) {
 	})
 }
 
+func TestUncachedInputTokens_PartialFinalBlock(t *testing.T) {
+	tests := []struct {
+		name        string
+		inputTokens int64
+		matchBlocks int
+		totalBlocks int
+		blockSize   int
+		want        int64
+	}{
+		{
+			// 100 tokens round up to 2 blocks of 64 (128 indexed); nothing is
+			// cached, so the charge stays at the prompt's own 100.
+			name:        "partial_final_block_no_match",
+			inputTokens: 100,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        100,
+		},
+		{
+			// 128 tokens are exactly 2 blocks, so the clamp does not bite.
+			name:        "exact_block_alignment",
+			inputTokens: 128,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        128,
+		},
+		{
+			// 8 indexed minus 4 cached (input 5) is the smaller count and wins.
+			name:        "indexed_smaller_than_input",
+			inputTokens: 5,
+			matchBlocks: 1,
+			totalBlocks: 2,
+			blockSize:   4,
+			want:        4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := newStubSchedulingEndpoint("test-ep")
+			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.matchBlocks, tt.totalBlocks, tt.blockSize))
+
+			require.Equal(t, tt.want, uncachedInputTokens(endpoint, tt.inputTokens, attrprefix.PrefixCacheMatchInfoDataKey))
+		})
+	}
+}
+
 func TestInFlightLoadProducer_PanicSafety(t *testing.T) {
 	producer := newTestProducer(t)
 	ctx := context.Background()

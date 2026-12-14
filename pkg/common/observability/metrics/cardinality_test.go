@@ -245,6 +245,21 @@ func TestPinFairnessIDIgnoresUnemittableIDs(t *testing.T) {
 	require.Equal(t, OverflowValue, BoundFairnessID(long))
 }
 
+// FairnessIDAdmitted reports the IDs that keep their own label and takes no cap slot itself.
+func TestFairnessIDAdmitted(t *testing.T) {
+	resetFairnessPins(t)
+
+	SetFairnessIDLabelLimit(1)
+	PinFairnessID("configured")
+	require.False(t, FairnessIDAdmitted("probe"), "an ID not seen yet is not admitted")
+	require.Equal(t, "first", BoundFairnessID("first"), "checking an ID takes no cap slot")
+	require.Equal(t, OverflowValue, BoundFairnessID("second"))
+
+	require.True(t, FairnessIDAdmitted("first"), "an ID holding a cap slot is admitted")
+	require.False(t, FairnessIDAdmitted("second"), "an ID the cap folded is not admitted")
+	require.True(t, FairnessIDAdmitted("configured"), "a pinned ID is admitted without a cap slot")
+}
+
 // PinnedFairnessIDCount counts each pinned ID once.
 func TestPinnedFairnessIDCountCountsDistinctIDs(t *testing.T) {
 	resetFairnessPins(t)

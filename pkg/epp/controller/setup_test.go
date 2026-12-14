@@ -77,25 +77,13 @@ func newCapturingManager(t *testing.T) *capturingManager {
 // TestReconcilerRunOnNonLeaders verifies that every reconciler that populates the
 // datastore honors RunOnNonLeaders: the controller it registers must need leader
 // election exactly when RunOnNonLeaders is false. This guards the (identical,
-// copy-pasted) wiring across the four reconcilers against a missed or inverted
+// copy-pasted) wiring across the reconcilers against a missed or inverted
 // case.
 func TestReconcilerRunOnNonLeaders(t *testing.T) {
 	setups := []struct {
 		name  string
 		setup func(mgr ctrl.Manager, runOnNonLeaders bool) error
 	}{
-		{
-			name: "PodReconciler",
-			setup: func(mgr ctrl.Manager, r bool) error {
-				return (&PodReconciler{RunOnNonLeaders: r}).SetupWithManager(mgr)
-			},
-		},
-		{
-			name: "InferencePoolReconciler",
-			setup: func(mgr ctrl.Manager, r bool) error {
-				return (&InferencePoolReconciler{RunOnNonLeaders: r}).SetupWithManager(mgr)
-			},
-		},
 		{
 			name: "InferenceObjectiveReconciler",
 			setup: func(mgr ctrl.Manager, r bool) error {

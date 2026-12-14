@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -39,6 +40,23 @@ func TestNewTracedIndex(t *testing.T) {
 	// Wrap it with tracing
 	tracedIdx := kvblock.NewTracedIndex(baseIdx)
 	require.NotNil(t, tracedIdx)
+}
+
+func TestWithoutTracing(t *testing.T) {
+	walking, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+	require.NoError(t, err)
+	_, isWalker := kvblock.Index(walking).(kvblock.KeyWalker)
+	require.True(t, isWalker)
+	plain := &failingIndex{}
+	_, isWalker = kvblock.Index(plain).(kvblock.KeyWalker)
+	require.False(t, isWalker)
+
+	for name, base := range map[string]kvblock.Index{"key walker": walking, "plain index": plain} {
+		t.Run(name, func(t *testing.T) {
+			assert.Same(t, base, kvblock.WithoutTracing(kvblock.NewTracedIndex(base)))
+			assert.Same(t, base, kvblock.WithoutTracing(base), "an index without the wrapper is returned as is")
+		})
+	}
 }
 
 func TestTracedIndexBehavior(t *testing.T) {

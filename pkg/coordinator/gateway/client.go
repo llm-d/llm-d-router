@@ -215,10 +215,7 @@ func (c *Client) PostSegments(ctx context.Context, path string, segments [][]byt
 // StreamGRPC sends a signed gRPC POST request to the gateway and returns the
 // streaming response without buffering the body, regardless of log verbosity.
 // The body is sent as the concatenation of segments, which are not joined, so
-// a large segment can be shared between requests. Signing native gRPC legs is
-// forward-looking: EPP does not inspect or verify native gRPC bodies yet, and
-// signing prepares Coordinator rollouts ahead of EPP gRPC transfer-field
-// sanitization.
+// a large segment can be shared between requests.
 func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, true, segments...)
 }

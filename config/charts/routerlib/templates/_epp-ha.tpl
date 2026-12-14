@@ -29,6 +29,9 @@
   {{- end -}}
   {{- $_ := set $flags "watch-config-file" true -}}
 {{- end -}}
+{{- if and $epp.sharedPlugins (or (hasKey $flags "config-file") (hasKey $flags "config-text")) -}}
+  {{- fail "router.epp.sharedPlugins requires the chart-mounted config; remove the config-file and config-text flag overrides" -}}
+{{- end -}}
 {{- $mode := $epp.haMode | default "" -}}
 {{- $crossReplica := $epp.crossReplica | default dict -}}
 {{- $autoscaling := $epp.autoscaling | default dict -}}

@@ -80,10 +80,12 @@ var (
 	stopMaxNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "max_new_tokens")
 	stopMinNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "min_new_tokens")
 
-	kvBypassPrefixCache = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
-	kvCacheSalt         = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")
-	kvTransferParams    = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params")
-	ecTransferParams    = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params")
+	kvBypassPrefixCache  = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
+	kvCacheSalt          = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")
+	kvTransferParams     = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params")
+	ecTransferParams     = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params")
+	kvTransferParamsJSON = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params_json")
+	ecTransferParamsJSON = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params_json")
 
 	mediaModality = protoscan.FieldNum(&vllmpb.MediaItem{}, "modality")
 	mediaURL      = protoscan.FieldNum(&vllmpb.MediaItem{}, "url")
@@ -109,7 +111,30 @@ var (
 	finishKVTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
 	finishECTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params")
 	finishNumCachedTokens  = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_cached_tokens")
+
+	// clientTransferParamFields lists every KVCacheParameters field that names
+	// a remote worker or KV/EC transfer coordinate.
+	clientTransferParamFields = []clientTransferField{
+		{num: kvTransferParams, name: "kv.kv_transfer_params"},
+		{num: ecTransferParams, name: "kv.ec_transfer_params"},
+		{num: kvTransferParamsJSON, name: "kv.kv_transfer_params_json"},
+		{num: ecTransferParamsJSON, name: "kv.ec_transfer_params_json"},
+	}
 )
+
+type clientTransferField struct {
+	num  protowire.Number
+	name string
+}
+
+func clientTransferFieldIndex(num protowire.Number) int {
+	for i, f := range clientTransferParamFields {
+		if f.num == num {
+			return i
+		}
+	}
+	return -1
+}
 
 // inlineSpans is the number of byte spans a Request stores without a heap
 // allocation. A canonical GenerateRequest has at most four base spans
@@ -309,8 +334,9 @@ func (r *Request) RequestsPerTokenExtras() bool { return r.perTokenExtras }
 // Priority returns GenerateRequest.priority and whether the client set it.
 func (r *Request) Priority() (int32, bool) { return r.priority, r.hasPriority }
 
-// HadClientTransferParams reports whether the client sent kv.kv_transfer_params
-// or kv.ec_transfer_params. Frames built from r never carry them.
+// HadClientTransferParams reports whether the client sent kv.kv_transfer_params,
+// kv.ec_transfer_params, kv.kv_transfer_params_json, or
+// kv.ec_transfer_params_json. Frames built from r never carry them.
 func (r *Request) HadClientTransferParams() bool { return r.hadClientTransfer }
 
 // ClientKVTransferParams decodes the client's kv.kv_transfer_params. The
@@ -591,6 +617,11 @@ func (r *Request) scanKV(body []byte) error {
 				return err
 			}
 			hasTransfer = true
+		case kvTransferParamsJSON, ecTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			hasTransfer = true
 		}
 		return nil
 	})
@@ -612,7 +643,7 @@ func (r *Request) scanKV(body []byte) error {
 	r.hadClientTransfer = true
 	r.copyKVBody(len(body))
 	err = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
-		if num == kvTransferParams || num == ecTransferParams {
+		if clientTransferFieldIndex(num) >= 0 {
 			return nil
 		}
 		r.hasKV = true

@@ -438,6 +438,175 @@ func TestPassthrough_GRPCProxyErrorResponses(t *testing.T) {
 	}
 }
 
+func TestPassthrough_RejectsGRPCMethodOutsideAllowlist(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		contentTypes []string
+		teValues     []string
+	}{
+		{name: "vllm_control_method", path: "/vllm.Control/Shutdown", contentTypes: []string{grpcframe.MediaType}},
+		{name: "sglang_abort", path: "/sglang.api.v1.SglangService/Abort", contentTypes: []string{grpcframe.MediaType}},
+		{name: "proto_subtype", path: "/vllm.Control/LoadLora", contentTypes: []string{grpcframe.MediaType + "+proto"}},
+		{name: "method_that_only_another_deployment_lists", path: "/vllm.Control/ListLoras", contentTypes: []string{grpcframe.MediaType}},
+		{name: "duplicate_content_type_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain", grpcframe.MediaType}},
+		{name: "te_trailers_without_content_type", path: "/vllm.Control/Shutdown", teValues: []string{"trailers"}},
+		{name: "te_trailers_with_text_plain", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"trailers"}},
+		{name: "te_trailers_with_json", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/json"}, teValues: []string{"trailers"}},
+		{name: "te_trailers_with_grpc_web", path: "/vllm.Control/Shutdown", contentTypes: []string{"application/grpc-web"}, teValues: []string{"trailers"}},
+		{name: "duplicate_te_headers", path: "/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"gzip", "trailers"}},
+		{name: "prefixed_control_method_with_te_trailers", path: "/openai/vllm.Control/Shutdown", contentTypes: []string{"text/plain"}, teValues: []string{"trailers"}},
+		{name: "unqualified_path_with_grpc_content_type", path: reqcommon.PathModels, contentTypes: []string{grpcframe.MediaType}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+			srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo"}}, pipeline.New(nil), gw)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			for _, ct := range tt.contentTypes {
+				req.Header.Add(reqcommon.HeaderContentType, ct)
+			}
+			for _, te := range tt.teValues {
+				req.Header.Add(grpcframe.HeaderTE, te)
+			}
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+			method, _, _, _, _ := cap.get()
+			require.Empty(t, method, "the gateway must not see the request")
+		})
+	}
+}
+
+// newH2CPathRecorder returns a cleartext HTTP/2 server, which is how the
+// passthrough reaches the gateway for a gRPC request, and the path it received.
+func newH2CPathRecorder(t *testing.T) (*httptest.Server, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var path string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		path = r.URL.Path
+		mu.Unlock()
+	}))
+	srv.Config.Protocols = new(http.Protocols)
+	srv.Config.Protocols.SetUnencryptedHTTP2(true)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return path
+	}
+}
+
+func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+	}{
+		{name: "health_check", path: "/grpc.health.v1.Health/Check"},
+		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck"},
+		{name: "configured_method", path: "/vllm.Control/GetModelInfo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, receivedPath := newH2CPathRecorder(t)
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL)
+			srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo"}}, pipeline.New(nil), gw)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			doPassthrough(t, srv, req)
+
+			require.Equal(t, tt.path, receivedPath())
+		})
+	}
+}
+
+// The allowlist applies to requests carrying a gRPC content-type or
+// te: trailers on a package-qualified method path suffix. Without either,
+// grpcio rejects the call for missing te: trailers, and grpc-go and tonic
+// reject it for a non-gRPC content-type.
+func TestPassthrough_ForwardsUnregisteredHTTPPathThatLooksLikeAMethod(t *testing.T) {
+	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+	srv := newTestServerWithGateway(nil, upstream.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/vllm.Control/Shutdown", strings.NewReader("{}"))
+	req.Header.Set(reqcommon.HeaderContentType, "application/json")
+	doPassthrough(t, srv, req)
+
+	_, path, _, _, _ := cap.get()
+	require.Equal(t, "/vllm.Control/Shutdown", path)
+}
+
+func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		contentType string
+		body        string
+	}{
+		{name: "get_models", method: http.MethodGet, path: reqcommon.PathModels},
+		{name: "get_model_by_id_with_dot", method: http.MethodGet, path: "/v1/models/gpt-4.1"},
+		{name: "post_embeddings", method: http.MethodPost, path: reqcommon.PathEmbeddings, contentType: reqcommon.ContentTypeJSON, body: `{"model":"m","input":"hi"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"ok":true}`)
+			srv := newTestServerWithGateway(nil, upstream.URL)
+
+			var body io.Reader
+			if tt.body != "" {
+				body = strings.NewReader(tt.body)
+			}
+			req := httptest.NewRequest(tt.method, tt.path, body)
+			if tt.contentType != "" {
+				req.Header.Set(reqcommon.HeaderContentType, tt.contentType)
+			}
+			req.Header.Set(grpcframe.HeaderTE, "trailers")
+
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus))
+			require.Equal(t, `{"ok":true}`, rec.Body.String())
+			gotMethod, gotPath, _, _, _ := cap.get()
+			require.Equal(t, tt.method, gotMethod)
+			require.Equal(t, tt.path, gotPath)
+		})
+	}
+}
+
+func TestPassthrough_HTTPErrorEnvelopeWithTETrailers(t *testing.T) {
+	gwURL, err := url.Parse("http://gw:80")
+	require.NoError(t, err)
+	proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", true)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	req.Header.Set(grpcframe.HeaderTE, "trailers")
+
+	proxy.ErrorHandler(rec, req, errors.New("connection refused"))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Empty(t, rec.Header().Get(grpcframe.HeaderStatus))
+	require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
+	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
+}
+
+func TestNewRejectsMalformedGRPCAllowedMethod(t *testing.T) {
+	gw := gateway.NewWithTransport(&http.Transport{}, "http://gw:80")
+	_, err := New(config.ServerConfig{GRPCAllowedMethods: []string{"vllm.Control/GetModelInfo"}}, pipeline.New(nil), gw)
+	require.ErrorContains(t, err, "grpc_allowed_methods")
+}
+
 func TestPassthrough_UpstreamErrorsAreForwarded(t *testing.T) {
 	for _, path := range []string{reqcommon.PathModels, "/v1/messages/count_tokens"} {
 		t.Run(path, func(t *testing.T) {

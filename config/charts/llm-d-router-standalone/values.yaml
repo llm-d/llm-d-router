@@ -133,6 +133,9 @@ router:
       # so requests fail open with their body when no EPP host is healthy.
       healthyPanicThreshold: 10.0
 
+    # DNS refresh interval for discovering all-active EPP pods in mode: service.
+    dnsRefreshRate: "1s"
+
     # Active gRPC health check configuration for the ext_proc cluster.
     healthCheckInterval: "5s"
     healthCheckTimeout: "2s"
@@ -538,13 +541,16 @@ router:
                       # Hold ejection for 30s to allow replacement pod startup and avoid flapping.
                       base_ejection_time: 30s
                     {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
-                    # Fail fast on EPP pod IPs that are gone but not yet removed by DNS refresh or health checks.
+                    # Fail fast on EPP pod IPs that are gone but not yet removed by DNS.
                     connect_timeout: 1s
                     # Drop an EPP pod at the first DNS refresh after it leaves the headless Service, instead of
                     # waiting for health checks to fail a host that last passed one.
                     dns_refresh_rate: 1s
                     ignore_health_on_host_removal: true
                     lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}
+                    dns_refresh_rate: {{ .Values.router.proxy.dnsRefreshRate }}
+                    # Remove a host that DNS no longer lists even while its health checks pass.
+                    ignore_health_on_host_removal: true
                     {{- else }}
                     connect_timeout: 86400s
                     lb_policy: {{ .Values.router.proxy.lbPolicy | default "LEAST_REQUEST" }}

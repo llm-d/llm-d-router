@@ -700,7 +700,7 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 			require.Equal(t, "img-uri-2", prefillReq.GetMedia()[1].GetUuid())
 			require.Empty(t, prefillReq.GetMedia()[1].GetDataUri())
 
-			require.Empty(t, decodeReq.GetMedia(), "decode after prefill must receive MediaNone")
+			require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must receive MediaNone")
 
 			if ecName == ec.NIXL {
 				require.Equal(t, map[string]any{
@@ -784,7 +784,10 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 	require.NoError(t, err)
 	p := pipeline.New([]pipeline.Step{decodeStep})
 
-	srv, err := server.New(config.ServerConfig{SecureServing: true}, p, gwClient)
+	srv, err := server.New(config.ServerConfig{
+		SecureServing:      true,
+		GRPCAllowedMethods: []string{vllmpb.Control_GetServerInfo_FullMethodName},
+	}, p, gwClient)
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -835,10 +838,15 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 
-	// Auxiliary vllm.Control RPC passes through to the backend via passthrough.
-	ctrlResp, err := vllmpb.NewControlClient(conn).GetServerInfo(testCtx(t), &vllmpb.GetServerInfoRequest{})
+	// A vllm.Control RPC in server.grpc_allowed_methods passes through to the backend.
+	ctrlClient := vllmpb.NewControlClient(conn)
+	ctrlResp, err := ctrlClient.GetServerInfo(testCtx(t), &vllmpb.GetServerInfoRequest{})
 	require.NoError(t, err)
 	require.Equal(t, "vllm-grpc", ctrlResp.GetEngineVersion())
+
+	// Every other vllm.Control RPC stays at the coordinator.
+	_, err = ctrlClient.GetModelInfo(testCtx(t), &vllmpb.GetModelInfoRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
 func TestVLLMGRPC_ErrorPropagationTruncationAndCancellation(t *testing.T) {
@@ -1624,7 +1632,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, uint64(2), prefillReq.GetMedia()[0].GetFeatures().GetLength())
 		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
 		require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Empty(t, decodeReq.GetMedia(), "decode after prefill must strip all media")
+		require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must strip all media")
 		mu.Unlock()
 
 		// 2. Streaming SSE POST /inference/v1/generate with include_usage=true.

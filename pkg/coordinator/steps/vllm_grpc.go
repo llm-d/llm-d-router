@@ -215,8 +215,6 @@ type vllmUnaryResult struct {
 func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
 	logger := log.FromContext(ctx).WithName(ConditionalDecodeStepName)
 
-	// Conditional-decode probes decode workers directly; decode workers never
-	// decode media bytes (Section 7.1).
 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
 		Media: vllmwire.MediaNone,
 	})
@@ -385,8 +383,6 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	path := vllmpb.Inference_Generate_FullMethodName
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
-	// Sign transfer-bearing gRPC legs ahead of EPP native gRPC sanitization.
-	// EPP does not inspect or verify native gRPC bodies yet.
 	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamPrefill, path, gatewayHeaders(reqCtx, gateway.PhasePrefill), segs...)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -442,11 +438,16 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	var opts vllmwire.LegOptions
 	switch {
 	case vllmReq.PrefillRan:
-		// EngineCore pulls KV from prefill; strip all media items and do not
-		// attach ec_transfer_params because kv-offloading uses
+		// The worker expands media placeholders in token_ids and, for M-RoPE
+		// models, derives positions from the media, so without encode, decode
+		// needs the same media as prefill to rebuild the prompt whose KV it
+		// pulls. Do not attach ec_transfer_params: kv-offloading uses
 		// remote_prefiller rather than do_remote_prefill and would otherwise
 		// also run EC lookup.
-		opts.Media = vllmwire.MediaNone
+		opts.Media = vllmwire.MediaAll
+		if vllmReq.EncodeRan {
+			opts.Media = vllmwire.MediaNone
+		}
 		opts.KVTransferParams = s.kv.PrepareDecodeKVParams(ctx, reqCtx)
 	case vllmReq.EncodeRan:
 		opts.Media = vllmwire.MediaMetadataOnly
@@ -491,8 +492,6 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path, "stream", reqCtx.Stream)
 
-	// Sign transfer-bearing gRPC legs ahead of EPP native gRPC sanitization.
-	// EPP does not inspect or verify native gRPC bodies yet.
 	resp, err := streamGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamDecode, path, headers, segs...)
 	if err != nil {
 		return legTransportError(ctx, DecodeStepName, reqCtx, err)
