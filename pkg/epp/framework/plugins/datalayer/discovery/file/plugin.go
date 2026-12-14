@@ -98,6 +98,8 @@ type FileDiscovery struct {
 	// changes the watch misses, such as the file being moved aside or deleted
 	// and recreated.
 	pollInterval time.Duration
+	// pollTick replaces the poll ticker when set; tests send on it to drive polls.
+	pollTick <-chan time.Time
 	// lastHash is the hash of the content last read, so an unchanged file is not
 	// reloaded.
 	lastHash [sha256.Size]byte
@@ -203,7 +205,7 @@ func (f *FileDiscovery) Ready() <-chan struct{} { return f.ready }
 func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotifier) error {
 	logger := log.FromContext(ctx).WithValues("plugin", PluginType, "path", f.path)
 
-	if err := f.load(notifier); err != nil {
+	if _, err := f.load(notifier); err != nil {
 		return fmt.Errorf("file-discovery: initial load failed: %w", err)
 	}
 	f.readyOnce.Do(func() { close(f.ready) })
@@ -223,20 +225,32 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 		return fmt.Errorf("file-discovery: failed to watch %s: %w", f.path, err)
 	}
 
-	poll := time.NewTicker(f.pollInterval)
-	defer poll.Stop()
+	pollTick := f.pollTick
+	if pollTick == nil {
+		poll := time.NewTicker(f.pollInterval)
+		defer poll.Stop()
+		pollTick = poll.C
+	}
+
+	// reload logs only a reload that changed the content, whichever path triggered it.
+	reload := func() {
+		changed, err := f.load(notifier)
+		if err != nil {
+			logger.Error(err, "failed to reload endpoints file")
+		} else if changed {
+			logger.Info("endpoints file changed, reloaded")
+		}
+	}
 
 	logger.Info("watching endpoints file for changes")
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-poll.C:
+		case <-pollTick:
 			// Re-attach in case the watch was lost, then reload if the content changed.
 			_ = watcher.Add(f.path)
-			if err := f.load(notifier); err != nil {
-				logger.Error(err, "failed to reload endpoints file")
-			}
+			reload()
 		case event, ok := <-watcher.Events:
 			if !ok {
 				return nil
@@ -249,10 +263,7 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 				_ = watcher.Add(f.path)
 			}
 			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Remove) {
-				logger.Info("endpoints file changed, reloading")
-				if err := f.load(notifier); err != nil {
-					logger.Error(err, "failed to reload endpoints file")
-				}
+				reload()
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -267,34 +278,36 @@ const maxEndpointsFileSize = 1 << 20 // 1 MiB
 
 const defaultPollInterval = 10 * time.Second
 
-func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) error {
+// load reads the endpoints file and applies it. changed reports whether the content
+// differs from the last read; an unchanged file is skipped.
+func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, err error) {
 	fh, err := os.Open(f.path)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", f.path, err)
+		return false, fmt.Errorf("reading %s: %w", f.path, err)
 	}
 	defer fh.Close()
 
 	data, err := io.ReadAll(io.LimitReader(fh, maxEndpointsFileSize+1))
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", f.path, err)
+		return false, fmt.Errorf("reading %s: %w", f.path, err)
 	}
 	if len(data) > maxEndpointsFileSize {
-		return fmt.Errorf("endpoints file %s exceeds 1 MiB limit", f.path)
+		return false, fmt.Errorf("endpoints file %s exceeds 1 MiB limit", f.path)
 	}
 	hash := sha256.Sum256(data)
 	if hash == f.lastHash {
-		return nil
+		return false, nil
 	}
 	f.lastHash = hash
 
 	jsonData, err := yaml.YAMLToJSON(data)
 	if err != nil {
-		return fmt.Errorf("parsing %s: %w", f.path, err)
+		return true, fmt.Errorf("parsing %s: %w", f.path, err)
 	}
 
 	var ef EndpointsFile
 	if err := json.Unmarshal(jsonData, &ef); err != nil {
-		return fmt.Errorf("unmarshalling %s: %w", f.path, err)
+		return true, fmt.Errorf("unmarshalling %s: %w", f.path, err)
 	}
 
 	type rankKey struct {
@@ -373,5 +386,5 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) error {
 			notifier.Delete(id)
 		}
 	}
-	return errors.Join(errs...)
+	return true, errors.Join(errs...)
 }

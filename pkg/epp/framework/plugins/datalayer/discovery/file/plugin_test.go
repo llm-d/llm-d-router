@@ -18,6 +18,7 @@ package file
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -552,7 +553,8 @@ func TestStart_WatchFileReloadsAfterAtomicReplace(t *testing.T) {
 func TestStart_WatchFileReloadsAfterRenameAway(t *testing.T) {
 	path := writeTemp(t, validYAML)
 	fd := newFD(path, true)
-	fd.pollInterval = 100 * time.Millisecond
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
 	notifier := &recordingNotifier{}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -575,7 +577,9 @@ func TestStart_WatchFileReloadsAfterRenameAway(t *testing.T) {
 		return []byte("endpoints:\n  - name: " + name + "\n    address: \"10.0.0.9\"\n    port: \"9000\"\n")
 	}
 
-	// An in-place write confirms the watcher is attached.
+	// An in-place write confirms the watcher is attached. Wait for the initial load first, so
+	// it cannot read this write before the watch exists.
+	<-fd.Ready()
 	require.Eventually(t, func() bool {
 		if err := os.WriteFile(path, endpointYAML("in-place-1"), 0o600); err != nil {
 			return false
@@ -583,21 +587,18 @@ func TestStart_WatchFileReloadsAfterRenameAway(t *testing.T) {
 		return upserted("in-place-1")
 	}, 2*time.Second, 50*time.Millisecond)
 
-	// Move the file aside as a backup, then write a new one at the watched path.
+	// Move the file aside as a backup, write a new one at the watched path, then send one poll
+	// tick: the poll re-attaches the lost watch and loads the new file.
 	require.NoError(t, os.Rename(path, path+".bak"))
-	require.Eventually(t, func() bool {
-		if err := os.WriteFile(path, endpointYAML("replaced"), 0o600); err != nil {
-			return false
-		}
-		return upserted("replaced")
-	}, 2*time.Second, 50*time.Millisecond, "reload missed after renaming the file away")
+	require.NoError(t, os.WriteFile(path, endpointYAML("replaced"), 0o600))
+	ticks <- time.Now()
+	require.Eventually(t, func() bool { return upserted("replaced") },
+		2*time.Second, 50*time.Millisecond, "reload missed after renaming the file away")
 
-	require.Eventually(t, func() bool {
-		if err := os.WriteFile(path, endpointYAML("in-place-2"), 0o600); err != nil {
-			return false
-		}
-		return upserted("in-place-2")
-	}, 2*time.Second, 50*time.Millisecond, "reload missed for in-place write after renaming the file away")
+	// No poll tick is sent, so only a re-attached watch can deliver this write.
+	require.NoError(t, os.WriteFile(path, endpointYAML("in-place-2"), 0o600))
+	require.Eventually(t, func() bool { return upserted("in-place-2") },
+		2*time.Second, 50*time.Millisecond, "reload missed for in-place write after renaming the file away")
 
 	cancel()
 	assert.NoError(t, <-done)
@@ -632,7 +633,8 @@ func TestStart_PollSkipsUnchangedFile(t *testing.T) {
 func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
 	path := writeTemp(t, validYAML)
 	fd := newFD(path, true)
-	fd.pollInterval = 100 * time.Millisecond
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
 	notifier := &recordingNotifier{}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -655,7 +657,9 @@ func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
 		return []byte("endpoints:\n  - name: " + name + "\n    address: \"10.0.0.9\"\n    port: \"9000\"\n")
 	}
 
-	// An in-place write confirms the watcher is attached.
+	// An in-place write confirms the watcher is attached. Wait for the initial load first, so
+	// it cannot read this write before the watch exists.
+	<-fd.Ready()
 	require.Eventually(t, func() bool {
 		if err := os.WriteFile(path, endpointYAML("in-place-1"), 0o600); err != nil {
 			return false
@@ -663,26 +667,20 @@ func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
 		return upserted("in-place-1")
 	}, 2*time.Second, 50*time.Millisecond)
 
-	// Delete the file on the first poll and create a new one on later polls, so the
-	// removal is handled while no file exists at the watched path.
-	removed := false
-	require.Eventually(t, func() bool {
-		if !removed {
-			removed = os.Remove(path) == nil
-			return false
-		}
-		if err := os.WriteFile(path, endpointYAML("recreated"), 0o600); err != nil {
-			return false
-		}
-		return upserted("recreated")
-	}, 2*time.Second, 50*time.Millisecond, "reload missed after deleting and creating the file")
+	// Delete the file and give the Remove event time to be handled while no file exists, so its
+	// own re-attach fails and only the poll can recover the watch. Then create a new file and
+	// send one poll tick, which re-attaches the watch and loads it.
+	require.NoError(t, os.Remove(path))
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, os.WriteFile(path, endpointYAML("recreated"), 0o600))
+	ticks <- time.Now()
+	require.Eventually(t, func() bool { return upserted("recreated") },
+		2*time.Second, 50*time.Millisecond, "reload missed after deleting and creating the file")
 
-	require.Eventually(t, func() bool {
-		if err := os.WriteFile(path, endpointYAML("in-place-2"), 0o600); err != nil {
-			return false
-		}
-		return upserted("in-place-2")
-	}, 2*time.Second, 50*time.Millisecond, "reload missed for in-place write after deleting and creating the file")
+	// No poll tick is sent, so only a re-attached watch can deliver this write.
+	require.NoError(t, os.WriteFile(path, endpointYAML("in-place-2"), 0o600))
+	require.Eventually(t, func() bool { return upserted("in-place-2") },
+		2*time.Second, 50*time.Millisecond, "reload missed for in-place write after deleting and creating the file")
 
 	cancel()
 	assert.NoError(t, <-done)
@@ -852,7 +850,8 @@ func TestDumpStateConcurrentWithLoad(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			_ = f.load(notifier)
+			f.lastHash = [sha256.Size]byte{} // force a full load each time, not the unchanged-file skip
+			_, _ = f.load(notifier)
 		}
 	}()
 	go func() {
