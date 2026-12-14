@@ -23,6 +23,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// newPodEntry resolves ref's ordinals to the names they were assigned to.
+func newPodEntry(ordinalResolver OrdinalResolver, ref *EntryRef) PodEntry {
+	return PodEntry{
+		PodIdentifier: ordinalResolver.PodName(ref.PodOrdinal),
+		DeviceTier:    ordinalResolver.TierName(ref.TierOrdinal),
+		EntryAttrs:    ref.EntryAttrs,
+	}
+}
+
 func TestWalkKeysUnlocksAfterPanic(t *testing.T) {
 	ctx := t.Context()
 	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1, PodCacheSize: 2})
