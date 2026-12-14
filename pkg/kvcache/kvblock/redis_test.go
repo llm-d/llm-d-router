@@ -266,6 +266,62 @@ func TestRedisIndexEngineEvictKeepsMappingAddedConcurrently(t *testing.T) {
 	require.Equal(t, requestKey, got)
 }
 
+// TestRedisIndexEngineEvictKeepsMappingChangedSinceRead verifies that an
+// engine-key eviction whose group was read before another store remapped the
+// engine key keeps the new mapping, so the later BlockRemoved for that engine
+// key still resolves it.
+func TestRedisIndexEngineEvictKeepsMappingChangedSinceRead(t *testing.T) {
+	const (
+		engineKey BlockHash = 9101
+		oldKey    BlockHash = 1
+		newKey    BlockHash = 2
+	)
+	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
+
+	tests := []struct {
+		name       string
+		dropOldSet bool
+	}{
+		{name: "mapping_added_to_set"},
+		{name: "set_recreated_with_other_key", dropOldSet: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, []BlockHash{oldKey}, []PodEntry{podA}))
+
+			// Remap the engine key after Evict has read its group and before
+			// the prune script runs.
+			remapped := make(chan error, 1)
+			var once sync.Once
+			server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+				if command == "EVALSHA" || command == "EVAL" {
+					once.Do(func() {
+						if tt.dropOldSet {
+							server.Del("engine:" + engineKey.String())
+						}
+						remapped <- index.Add(ctx, []BlockHash{engineKey}, []BlockHash{newKey}, []PodEntry{podB})
+					})
+				}
+				return false
+			})
+
+			require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{engineKey}, []PodEntry{podA}))
+			require.NoError(t, <-remapped)
+
+			require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{engineKey}, []PodEntry{podB}))
+			result, err := index.Lookup(ctx, []BlockHash{newKey}, nil)
+			require.NoError(t, err)
+			require.Empty(t, result, "pod B's BlockRemoved must resolve the engine key to its request key")
+		})
+	}
+}
+
 // TestRedisLookup_OneBadKeyDoesNotDiscardOtherMatches verifies that a single
 // key with a Redis type conflict (for example a stale key of the wrong type
 // sharing the request-key namespace) does not fail keys elsewhere in the

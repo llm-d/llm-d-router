@@ -83,21 +83,34 @@ var _ Index = &RedisIndex{}
 // associated request key hashes are all empty. This prevents a TOCTOU race
 // where a concurrent Add could insert into a request key between checking and
 // deleting. KEYS holds one group per engine key: the engine key
-// ("engine:<hash>") followed by its request key hashes. ARGV[i] is the number
-// of request keys in group i. Returns the number of engine keys pruned.
+// ("engine:<hash>") followed by its request key hashes. ARGV[1] is the
+// interior mark (EmptyBlockHash) and ARGV[i+1] the number of request keys in
+// group i. Returns the number of engine keys pruned.
+//
+// The group is read before the script runs, so an Add in between may map the
+// engine key to another request key. A mapping is pruned only while its sorted
+// set still holds exactly the request keys of the group, besides the interior
+// mark: otherwise the script would check only the old request keys and drop
+// the new mapping.
 var pruneEngineKeyScript = redis.NewScript(`
 	local pruned = 0
 	local idx = 1
-	for i = 1, #ARGV do
+	for i = 2, #ARGV do
 		local n = tonumber(ARGV[i])
-		local allEmpty = true
+		local members = n
+		if redis.call('ZSCORE', KEYS[idx], ARGV[1]) then
+			members = n + 1
+		end
+		local prune = redis.call('ZCARD', KEYS[idx]) == members
 		for j = idx + 1, idx + n do
-			if redis.call('HLEN', KEYS[j]) > 0 then
-				allEmpty = false
+			if not prune then
 				break
 			end
+			if not redis.call('ZSCORE', KEYS[idx], KEYS[j]) or redis.call('HLEN', KEYS[j]) > 0 then
+				prune = false
+			end
 		end
-		if allEmpty then
+		if prune then
 			redis.call('DEL', KEYS[idx])
 			pruned = pruned + 1
 		end
@@ -284,25 +297,25 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 // GetRequestKeys returns them. Engine keys with no mapping are skipped. It
 // returns the number of engine keys pruned.
 func (r *RedisIndex) pruneEngineKeys(ctx context.Context, engineKeys []BlockHash, groups [][]BlockHash) (int64, error) {
-	// scriptKeys and groupSizes carry the per-engine-key layout that
+	// scriptKeys and scriptArgs carry the per-engine-key layout that
 	// pruneEngineKeyScript expects.
 	var scriptKeys []string
-	var groupSizes []interface{}
+	scriptArgs := []interface{}{EmptyBlockHash.String()}
 	for i, rks := range groups {
 		if len(rks) == 0 {
 			continue
 		}
 		scriptKeys = append(scriptKeys, redisEngineKey(engineKeys[i]))
-		groupSizes = append(groupSizes, len(rks))
+		scriptArgs = append(scriptArgs, len(rks))
 		for _, rk := range rks {
 			scriptKeys = append(scriptKeys, rk.String())
 		}
 	}
 
-	if len(groupSizes) == 0 {
+	if len(scriptArgs) == 1 {
 		return 0, nil
 	}
-	pruned, err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, groupSizes...).Int64()
+	pruned, err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, scriptArgs...).Int64()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return 0, fmt.Errorf("failed to prune engine key mappings: %w", err)
 	}
