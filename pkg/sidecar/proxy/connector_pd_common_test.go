@@ -424,3 +424,45 @@ func TestRunConcurrentPDGraceCancelsPrefill(t *testing.T) {
 	delta := runConcurrentPDAgainst(context.Background(), t, prefill, decoder, nil)
 	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1}, delta)
 }
+
+// TestRunSequentialPDPrefillTimeout verifies Config.PrefillTimeout bounds the
+// sequential-dispatch prefill leg: a prefiller that accepts the connection and
+// never answers is answered with a 504 instead of holding the request until the
+// client or the engine gives up. Decode must not be dispatched on that path.
+func TestRunSequentialPDPrefillTimeout(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	held := newHeldPrefill(t)
+
+	decode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("decode must not be dispatched after a prefill timeout")
+	}))
+	defer decode.Close()
+	decodeURL, err := url.Parse(decode.URL)
+	require.NoError(t, err)
+
+	s := NewProxy(Config{Port: "0", DecoderURL: decodeURL, PrefillTimeout: timeout})
+	s.logger = log.Log
+	s.decoderProxy = s.createDecoderProxyHandler(decodeURL, false)
+
+	ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+	defer cancel()
+	ctx, summary := withRequestSummary(context.WithValue(ctx, http.ServerContextKey, &http.Server{}))
+	body := []byte(`{"model":"m","messages":[]}`)
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	before := snapshotStageMetrics(t)
+	s.runSequentialPD(stampFailedStage(rec, summary), req, held.host(), constants.KVConnectorOffloading,
+		&httpSequentialPDLeg{s: s, prefillBody: body, decodeBody: body})
+
+	require.NoError(t, ctx.Err(), "the prefill timeout must not wait for the client deadline")
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "prefill request timed out after 50ms")
+	held.requireCancelled(t)
+	var delta stageMetrics
+	require.Eventually(t, func() bool {
+		delta = snapshotStageMetrics(t).delta(before)
+		return delta.prefillCount == 1
+	}, concurrentPDTestWait, 10*time.Millisecond, "prefill sample was not recorded")
+	assert.Equal(t, 1.0, delta.prefillErrors)
+}
