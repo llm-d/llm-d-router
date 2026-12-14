@@ -750,6 +750,7 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+2
 	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, gapsBefore+1, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+3, readCounterVec(t, metrics.EventsMissed, podID))
 
 	// Seq 8 misses seq 6 and 7.
@@ -757,7 +758,16 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+3
 	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, gapsBefore+2, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+5, readCounterVec(t, metrics.EventsMissed, podID))
+
+	// Seq 10 misses seq 9.
+	h.send(t, 10, buildDistinctBlockStoredPayload(t, 1000))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+4
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, gapsBefore+3, readCounterVec(t, metrics.EventsSequenceGaps, podID))
+	assert.Equal(t, missedBefore+6, readCounterVec(t, metrics.EventsMissed, podID))
 }
 
 func TestZMQSubscriber_MalformedFrameIncrementsDroppedMetric(t *testing.T) {
