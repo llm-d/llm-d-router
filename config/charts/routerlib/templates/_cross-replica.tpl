@@ -24,7 +24,7 @@
 {{- if not (regexMatch "^[0-9]+$" $portStr) -}}
   {{- fail (printf "router.epp.crossReplica.p2p.port must be an integer between 1 and 65535, got %q" $portStr) -}}
 {{- end -}}
-{{- $port := int $portStr -}}
+{{- $port := atoi $portStr -}}
 {{- if or (lt $port 1) (gt $port 65535) -}}
   {{- fail (printf "router.epp.crossReplica.p2p.port must be between 1 and 65535, got %d" $port) -}}
 {{- end -}}

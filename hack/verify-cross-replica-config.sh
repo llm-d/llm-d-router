@@ -240,6 +240,17 @@ EOF
   assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9105", "refreshInterval": "250ms", "stateTTL": "5s"} | sort_keys(..) | to_json)'
   assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "routing", "port": "9105", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
 
+  # Verify leading-zero string ports parse strictly in base 10.
+  for spec in 01234:1234 09005:9005; do
+    raw_port="${spec%%:*}"
+    expected_port="${spec##*:}"
+    render "${p2p[@]}" --set-string "router.epp.crossReplica.p2p.port=${raw_port}"
+    PORT="${expected_port}" assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "p2p") | .containerPort == env(PORT)'
+    "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+    PORT="${expected_port}" assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | .parameters.port == strenv(PORT)'
+    PORT="${expected_port}" assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | .parameters.port == strenv(PORT)'
+  done
+
   # Verify Mode 2 (hot standby + state sync): leader-elected with P2P and Redis.
   for le_flag in "--set router.epp.haMode=leader-elected" "--set router.epp.flags.ha-enable-leader-election=true"; do
     # shellcheck disable=SC2086
@@ -316,6 +327,7 @@ EOF
   for conflict_port in 9002 9003 9090; do
     assert_rejected 'conflicts with an EPP built-in port' "${p2p[@]}" --set "router.epp.crossReplica.p2p.port=${conflict_port}"
   done
+  assert_rejected 'conflicts with an EPP built-in port' "${p2p[@]}" --set-string router.epp.crossReplica.p2p.port=09002
   assert_rejected 'already configures p2p-syncer' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"p2p-syncer"}]'
   assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"k8s-peer-discovery"}]'
   assert_rejected 'already configures dataLayer.discovery.peers' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfig.dataLayer.discovery.peers.pluginRef=manual
