@@ -1422,11 +1422,11 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, opts *ru
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
 // together. See docs/flow-control-eviction.md.
 func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
-	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, nil, nil)
+	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, fwkplugin.StrictDecoder(nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction ordering policy: %w", err)
 	}
-	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, nil, nil)
+	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, fwkplugin.StrictDecoder(nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction filter policy: %w", err)
 	}
