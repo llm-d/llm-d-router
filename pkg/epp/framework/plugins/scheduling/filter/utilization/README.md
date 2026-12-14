@@ -17,7 +17,7 @@ Supported metrics:
 
 Endpoints missing a metric are treated as having a zero value for it. When every endpoint is filtered out and `fallbackOnEmpty` is `true`, the original candidate list is returned unchanged, so the request can still be routed somewhere.
 
-When `metricsStalenessThreshold` is set, an endpoint whose model-server metrics are missing or older than the threshold is also dropped, by the same rule as the [`utilization-detector`](../../../flowcontrol/saturationdetector/utilization/README.md) filter. Without it, an endpoint whose metrics stopped updating is judged by its last scraped values. If the metrics poll interval is longer than the threshold, every endpoint reads stale between polls.
+When `metricsStalenessThreshold` is set, an endpoint whose model-server metrics are missing or older than the threshold is also dropped, by the same rule as the [`utilization-detector`](../../../flowcontrol/saturationdetector/utilization/README.md) filter. Without it, an endpoint whose metrics stopped updating is judged by its last scraped values. If the metrics poll interval is longer than the threshold, every endpoint reads stale between polls, and the filter logs a warning at startup.
 
 ## Inputs consumed
 

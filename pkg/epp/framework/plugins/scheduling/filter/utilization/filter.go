@@ -86,8 +86,10 @@ type parameters struct {
 var _ scheduling.Filter = &UtilizationFilter{}
 var _ plugin.ConsumerPlugin = &UtilizationFilter{}
 
-// Factory defines the factory function for UtilizationFilter.
-func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
+// Factory defines the factory function for UtilizationFilter. Like the
+// utilization-detector factory, it warns when the metrics refresh interval
+// exceeds the metrics staleness threshold.
+func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
 	params := parameters{}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
@@ -95,7 +97,20 @@ func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.
 		}
 	}
 
-	return NewUtilizationFilter(name, params)
+	f, err := NewUtilizationFilter(name, params)
+	if err != nil {
+		return nil, err
+	}
+	if threshold := f.metricsStalenessThreshold; threshold > 0 {
+		if refresh := handle.RefreshMetricsInterval(); refresh > threshold {
+			log.FromContext(handle.Context()).Info("Warning: refresh-metrics-interval exceeds metricsStalenessThreshold; "+
+				"metrics will be stale between polls",
+				"filter", f.typedName.Name,
+				"refreshMetricsInterval", refresh.String(),
+				"metricsStalenessThreshold", threshold.String())
+		}
+	}
+	return f, nil
 }
 
 // NewUtilizationFilter validates the given parameters and returns a new
@@ -189,9 +204,10 @@ func (f *UtilizationFilter) Consumes() plugin.DataDependencies {
 	return deps
 }
 
-// Filter keeps the endpoints that satisfy every condition. When all endpoints
-// are filtered out and fallbackOnEmpty is set, the original candidates are
-// returned.
+// Filter keeps the endpoints that satisfy every condition. With a metrics
+// staleness threshold, it also drops the endpoints whose model-server metrics
+// are missing or older than the threshold. When all endpoints are filtered out
+// and fallbackOnEmpty is set, the original candidates are returned.
 func (f *UtilizationFilter) Filter(ctx context.Context, _ *scheduling.InferenceRequest,
 	endpoints []scheduling.Endpoint) []scheduling.Endpoint {
 	filtered := make([]scheduling.Endpoint, 0, len(endpoints))
