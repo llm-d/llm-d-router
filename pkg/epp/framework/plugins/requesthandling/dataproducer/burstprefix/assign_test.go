@@ -366,3 +366,43 @@ func TestAssign_GroupSplitAcrossRevisionsColocatesPerSide(t *testing.T) {
 	assert.Equal(t, map[string]int{"pod1": 3}, counts(revA))
 	assert.Equal(t, map[string]int{"pod3": 2}, counts(revB))
 }
+
+// A sample pinned to one endpoint must not pull the rest of its group onto
+// that endpoint past maxPerReplica.
+func TestAssign_PinnedSampleKeepsCap(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4")}
+	for _, pinnedFirst := range []bool{true, false} {
+		free := group(3, []prefixhash.BlockHash{1, 2, 3}, replicas)
+		pinned := group(1, []prefixhash.BlockHash{1, 2, 3}, replicas[3:])
+		in := concat(free, pinned)
+		if pinnedFirst {
+			in = concat(pinned, free)
+		}
+
+		assign(in, 2, 0, false)
+
+		assert.Equal(t, "pod4", assignedName(pinned[0]), "pinnedFirst=%v", pinnedFirst)
+		assert.Equal(t, map[string]int{"pod1": 2, "pod2": 1, "pod4": 1}, counts(in), "pinnedFirst=%v", pinnedFirst)
+	}
+}
+
+// The parts of one group that reach different endpoints share its
+// maxPerReplica budget, whatever the arrival order.
+func TestAssign_SplitGroupSharesCap(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	for _, pin := range replicas {
+		for _, pinnedFirst := range []bool{true, false} {
+			free := group(3, []prefixhash.BlockHash{1, 2, 3}, replicas)
+			pinned := group(1, []prefixhash.BlockHash{1, 2, 3}, []fwksched.Endpoint{pin})
+			in := concat(free, pinned)
+			if pinnedFirst {
+				in = concat(pinned, free)
+			}
+
+			assign(in, 2, 1, false)
+
+			assert.Equal(t, map[string]int{"pod1": 2, "pod2": 2}, counts(in),
+				"pinned to %s, pinnedFirst=%v", pin.GetMetadata().ID.Name, pinnedFirst)
+		}
+	}
+}

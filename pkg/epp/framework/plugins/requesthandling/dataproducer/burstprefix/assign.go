@@ -216,58 +216,51 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	// Groups first, then prefix-sharing singletons: same order as before, without
 	// allocating a combined slice.
 	for _, key := range groupUnits {
+		perReplica := map[string]int{} // shared by the unit's parts so they share k
 		for _, part := range parts[key] {
-			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
 		}
 	}
 	for _, key := range singleUnits {
+		perReplica := map[string]int{} // shared by the unit's parts so they share k
 		for _, part := range parts[key] {
-			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
 		}
 	}
 }
 
-// unitPart is a set of a unit's members and the endpoints all of them can reach.
+// unitPart is a set of a unit's members with the same candidate endpoints.
 type unitPart struct {
+	key     string // the sorted candidate IDs
 	members []*entry
 	pods    []fwksched.Endpoint
 }
 
-// splitByReach adds each member to the first part it shares an endpoint with,
-// narrowing that part's endpoints, or starts a new part. Members with the same
-// candidates stay in one part.
+// splitByReach groups a unit's members by their exact candidate set. Parts are
+// ordered narrowest first (ties by candidates), so a narrowed member takes its
+// few endpoints before members that can go elsewhere fill them, and the result
+// does not depend on arrival order.
 func splitByReach(members []*entry) []unitPart {
 	var parts []unitPart
-next:
+	index := map[string]int{}
 	for _, m := range members {
-		for i := range parts {
-			if common := commonPods(parts[i].pods, m.pods); len(common) > 0 {
-				parts[i].members = append(parts[i].members, m)
-				parts[i].pods = common
-				continue next
-			}
+		ids := make([]string, len(m.pods))
+		for i, p := range m.pods {
+			ids[i] = p.GetMetadata().ID.String()
 		}
-		parts = append(parts, unitPart{members: []*entry{m}, pods: m.pods})
+		slices.Sort(ids)
+		key := strings.Join(ids, "\x00")
+		if i, ok := index[key]; ok {
+			parts[i].members = append(parts[i].members, m)
+			continue
+		}
+		index[key] = len(parts)
+		parts = append(parts, unitPart{key: key, members: []*entry{m}, pods: m.pods})
 	}
+	slices.SortFunc(parts, func(a, b unitPart) int {
+		return cmp.Or(cmp.Compare(len(a.pods), len(b.pods)), cmp.Compare(a.key, b.key))
+	})
 	return parts
-}
-
-// commonPods returns the endpoints of a that are also in b, in a's order.
-func commonPods(a, b []fwksched.Endpoint) []fwksched.Endpoint {
-	if slices.EqualFunc(a, b, func(x, y fwksched.Endpoint) bool { return x.GetMetadata().ID == y.GetMetadata().ID }) {
-		return a // the common case: every request has the same candidates
-	}
-	inB := make(map[fwkdl.ID]bool, len(b))
-	for _, p := range b {
-		inB[p.GetMetadata().ID] = true
-	}
-	var common []fwksched.Endpoint
-	for _, p := range a {
-		if inB[p.GetMetadata().ID] {
-			common = append(common, p)
-		}
-	}
-	return common
 }
 
 // sortByPrefixLen orders keys by descending prefix-block count (stable).
@@ -281,8 +274,9 @@ func sortByPrefixLen(keys []string, counts map[string]int) {
 // request). The first (primary) replica is chosen with the inter-unit prefix
 // preference bounded by the fair-share cap; remaining samples (when k caps the
 // group) spill to least-loaded replicas. The unit's blocks are then recorded so
-// later units can match against it.
-func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load map[string]int, byTokens bool) {
+// later units can match against it. perReplica counts the unit's requests
+// already on each replica, across all of its parts.
+func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load, perReplica map[string]int, byTokens bool) {
 	if len(replicas) == 0 {
 		return
 	}
@@ -297,7 +291,6 @@ func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBl
 		matches = idx.longestPrefix(hashes)
 	}
 
-	perReplica := map[string]int{} // requests of this unit already on a replica
 	i := 0
 	for i < len(members) {
 		target := pickReplica(replicas, perReplica, k, load, matches, minColocateBlocks, maxShare, preferMatch)
