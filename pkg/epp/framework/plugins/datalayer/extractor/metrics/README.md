@@ -86,6 +86,8 @@ vLLM 0.28.0 or later reports these counters, and only when it runs with `Tiering
 
 No built-in plugin reads these attributes by default. `endpoint-attribute-scorer` reads them through `attributeKey`; `endpoint-attribute-filter` reads them through `attribute`. The values are cumulative counters.
 
+The built-in `vllm` config stores the number of open WebSocket connections as the `ActiveWebSockets` scalar attribute, read from `vllm:websocket_connections_active`. vLLM reports this metric only when the served model supports the realtime endpoint (`/v1/realtime`). An endpoint that has never reported it has no `ActiveWebSockets` attribute. To drop endpoints above a connection limit, use the [endpoint attribute filter](../../../scheduling/filter/endpointattribute/README.md) with `attribute: ActiveWebSockets`.
+
 ## Configuration
 
 The plugin config supports:

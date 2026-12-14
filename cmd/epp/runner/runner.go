@@ -85,6 +85,7 @@ import (
 	extmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/models"
 	exttopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/topology"
 	srcdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/dcgm"
+	sourcehealth "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/health"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	srcmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/models"
@@ -867,6 +868,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.RegisterWithPluginDependencies(preciseproducer.PluginType, fwkplugin.StabilityBeta, preciseproducer.PluginFactory, preciseproducer.ConfigParser)
 	// Alpha
 	fwkplugin.Register(headerprofile.HeaderProfileHandlerType, fwkplugin.StabilityAlpha, headerprofile.HeaderProfileHandlerFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.NixlHealthPDDeciderPluginType, fwkplugin.StabilityAlpha, disagg.NixlHealthPDDeciderPluginFactory, disagg.NixlHealthPDDeciderConfigParser)
 	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityAlpha, endpointattribute.EndpointAttributeScorerFactory)
 	fwkplugin.Register(latencyobservation.ScorerType, fwkplugin.StabilityAlpha, latencyobservation.ScorerFactory)
 	fwkplugin.Register(topologyaffinityscorer.ScorerType, fwkplugin.StabilityAlpha, topologyaffinityscorer.Factory)
@@ -946,6 +948,10 @@ func (r *Runner) registerInTreePlugins() {
 	// multicluster variants: a pool-aggregate metrics source and extractor
 	fwkplugin.Register(sourcemetrics.MultiClusterMetricsDataSourceType, fwkplugin.StabilityAlpha, sourcemetrics.MultiClusterMetricsDataSourceFactory)
 	fwkplugin.Register(extractormetrics.MultiClusterMetricsExtractorType, fwkplugin.StabilityAlpha, extractormetrics.MultiClusterMetricsExtractorFactory)
+
+	// register datalayer health probe source, read by endpoint-health-filter through pollSource
+	// Alpha
+	fwkplugin.Register(sourcehealth.HealthDataSourceType, fwkplugin.StabilityAlpha, sourcehealth.HealthDataSourceFactory)
 
 	// register datalayer notification source plugins
 	// Beta
@@ -1401,18 +1407,26 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, opts *ru
 	}
 	// Scraped sensors (utilization detector, or any custom detector, conservatively): the freed
 	// capacity is visible only after the engine reclaims it and the next non-stale scrape lands.
-	return opts.RefreshMetricsInterval + opts.MetricsStalenessThreshold + evictionEngineReclaimBudget
+	// The utilization detector's staleness window is its metricsStalenessThreshold parameter. For
+	// any other detector the window is unknown, so the grace falls back to
+	// --metrics-staleness-threshold. The grace takes the larger of the two, so raising the
+	// detector's threshold above the flag lengthens the grace and the default is unchanged.
+	staleness := opts.MetricsStalenessThreshold
+	if d, ok := detector.(*utilization.Detector); ok {
+		staleness = max(staleness, d.MetricsStalenessThreshold())
+	}
+	return opts.RefreshMetricsInterval + staleness + evictionEngineReclaimBudget
 }
 
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
 // together. See docs/flow-control-eviction.md.
 func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
-	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, nil, nil)
+	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, fwkplugin.StrictDecoder(nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction ordering policy: %w", err)
 	}
-	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, nil, nil)
+	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, fwkplugin.StrictDecoder(nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction filter policy: %w", err)
 	}

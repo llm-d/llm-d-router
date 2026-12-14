@@ -365,11 +365,11 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 		require.Empty(t, pmRaw.GetDataUri())
 		require.Empty(t, pmRaw.GetUrl())
 
-		// Decode after prefill receives MediaNone.
+		// Decode after encode and prefill receives MediaNone.
 		require.Empty(t, decodeReq.GetMedia())
 	})
 
-	t.Run("prefill -> decode without encode sends full media to prefill and none to decode", func(t *testing.T) {
+	t.Run("prefill_then_decode_without_encode_sends_full_media_to_both", func(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			prefillReq *vllmpb.GenerateRequest
@@ -423,10 +423,12 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 		require.Len(t, prefillReq.GetMedia(), 2)
 		require.Equal(t, []byte("ipc-tensor-payload"), prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
 		require.Equal(t, []byte("raw-pixel-payload"), prefillReq.GetMedia()[1].GetRawBytes())
-		require.Empty(t, decodeReq.GetMedia())
+		require.Len(t, decodeReq.GetMedia(), 2)
+		require.Equal(t, []byte("ipc-tensor-payload"), decodeReq.GetMedia()[0].GetFeatures().GetKwargs())
+		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
 	})
 
-	t.Run("conditional-decode probe strips all media and decode-only preserves full media", func(t *testing.T) {
+	t.Run("conditional_decode_probe_and_decode_only_send_full_media", func(t *testing.T) {
 		var (
 			mu        sync.Mutex
 			probeReq  *vllmpb.GenerateRequest
@@ -470,7 +472,9 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		require.Empty(t, probeReq.GetMedia(), "conditional-decode probe must send MediaNone")
+		require.Len(t, probeReq.GetMedia(), 2)
+		require.Equal(t, []byte("ipc-tensor-payload"), probeReq.GetMedia()[0].GetFeatures().GetKwargs())
+		require.Equal(t, []byte("raw-pixel-payload"), probeReq.GetMedia()[1].GetRawBytes())
 		require.Len(t, decodeReq.GetMedia(), 2, "decode-only passthrough must preserve MediaAll")
 		require.Equal(t, []byte("raw-pixel-payload"), decodeReq.GetMedia()[1].GetRawBytes())
 	})
@@ -626,7 +630,7 @@ func TestBuildHTTPGenerateResponse_OutputMode(t *testing.T) {
 }
 
 func TestVLLMGRPC_ResponseHeadersFlowFromConditionalDecodeMiss(t *testing.T) {
-	for _, deferral := range []string{"http_412", "trailers_only_failed_precondition", "failed_precondition_trailer"} {
+	for _, deferral := range []string{"http_204", "http_412", "trailers_only_failed_precondition", "failed_precondition_trailer"} {
 		t.Run(deferral, func(t *testing.T) {
 			decodeFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{
 				Outputs: &vllmpb.SequenceOutput{
@@ -643,6 +647,8 @@ func TestVLLMGRPC_ResponseHeadersFlowFromConditionalDecodeMiss(t *testing.T) {
 				if r.Header.Get("Prefer") == "if-available" {
 					w.Header().Set("X-LLM-D-Disagg-Revision", "revision-b")
 					switch deferral {
+					case "http_204":
+						w.WriteHeader(http.StatusNoContent)
 					case "http_412":
 						w.WriteHeader(http.StatusPreconditionFailed)
 					case "trailers_only_failed_precondition":
