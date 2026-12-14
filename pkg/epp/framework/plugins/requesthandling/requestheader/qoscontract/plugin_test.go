@@ -672,6 +672,23 @@ func TestUncachedRateWithoutCachedTokensChargesThePrompt(t *testing.T) {
 	assert.Zero(t, cacheHit(p, "team-u"), "a response without cached tokens leaves the ratio unchanged")
 }
 
+func TestBothTokenRatesChargeAndSettleTheirOwnTokens(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxInputTokensPerSec = 1000
+		params.Teams[0].MaxUncachedTokensPerSec = 500
+	})
+	req := newRequest("team-a", 400, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), req))
+	require.Equal(t, 100, servedPriority(req))
+	assert.InDelta(t, 600, inputLevel(p, "team-a"), 1e-9, "the 400-token prompt estimate is reserved")
+	assert.InDelta(t, 100, uncachedLevel(p, "team-a"), 1e-9, "no ratio is observed yet: the whole prompt is reserved")
+
+	completeCached(p, req, 600, 10, 450)
+	assert.InDelta(t, 400, inputLevel(p, "team-a"), 1e-9, "settled to the 600 reported prompt tokens")
+	assert.InDelta(t, 350, uncachedLevel(p, "team-a"), 1e-9, "settled to the 150 uncached tokens")
+}
+
 func TestCacheHitRatioLearnsFromTrafficOutsideTheContract(t *testing.T) {
 	p, _ := newTestPlugin(t, func(params *Parameters) {
 		params.Teams[0].MaxConcurrency = 0
