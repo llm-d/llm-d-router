@@ -209,6 +209,11 @@ func Load(path string) (*Config, error) {
 	// file or env values from the default for conflict and deprecation checks.
 	_ = v.BindEnv("pipeline." + ParamWorkerFormat)
 	_ = v.BindEnv("pipeline." + ParamUseOpenAIFormat)
+	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
+	// none, so a key with no default needs a binding for its env override.
+	_ = v.BindEnv("gateway.address")
+	_ = v.BindEnv("pipeline.kv_connector")
+	_ = v.BindEnv("pipeline.ec_connector")
 	v.SetDefault("pipeline.forward_response_headers", []string{request.DisaggregatedRevisionHeaderKey})
 	v.SetDefault("pipeline.force_stream", false)
 	v.SetDefault("pipeline.force_stream_buffer_size", "")
@@ -217,6 +222,16 @@ func Load(path string) (*Config, error) {
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	// A section with no children ("gateway:") reads as null, which hides the
+	// section's env overrides from Unmarshal. Store an empty map in its place.
+	for _, section := range []string{"server", "gateway", "pipeline"} {
+		if v.InConfig(section) {
+			continue
+		}
+		if err := v.MergeConfigMap(map[string]any{section: map[string]any{}}); err != nil {
+			return nil, fmt.Errorf("reading config: %w", err)
+		}
 	}
 
 	var cfg Config

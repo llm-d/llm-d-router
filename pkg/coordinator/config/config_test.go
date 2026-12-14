@@ -355,6 +355,26 @@ func TestLoadEnvOverride(t *testing.T) {
 			envVal: "/etc/coordinator-tls",
 			check:  func(c *Config) (any, any) { return c.Server.CertPath, "/etc/coordinator-tls" },
 		},
+		{
+			// gateway.address and the connector keys have no default and body
+			// omits them, so only the environment names them.
+			name:   "gateway_address",
+			envKey: "COORDINATOR_GATEWAY_ADDRESS",
+			envVal: "http://inference-gateway:80",
+			check:  func(c *Config) (any, any) { return c.Gateway.Address, "http://inference-gateway:80" },
+		},
+		{
+			name:   "kv_connector",
+			envKey: "COORDINATOR_PIPELINE_KV_CONNECTOR",
+			envVal: "kv-nixl",
+			check:  func(c *Config) (any, any) { return c.Pipeline.KVConnector, "kv-nixl" },
+		},
+		{
+			name:   "ec_connector",
+			envKey: "COORDINATOR_PIPELINE_EC_CONNECTOR",
+			envVal: "ec-nixl",
+			check:  func(c *Config) (any, any) { return c.Pipeline.ECConnector, "ec-nixl" },
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -390,6 +410,32 @@ func TestLoadInferenceListenerTLS(t *testing.T) {
 	}
 	if got, want := cfg.Server.CertPath, "/etc/coordinator-tls"; got != want {
 		t.Errorf("server.cert_path = %q, want %q", got, want)
+	}
+}
+
+// A section header with no children must not hide the section's env overrides.
+func TestLoadEnvOverrideEmptySection(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_LISTEN_ADDR", ":9999")
+	t.Setenv("COORDINATOR_GATEWAY_ADDRESS", "http://gateway.test")
+	t.Setenv("COORDINATOR_GATEWAY_AUTH_SECRET_ENV", "CALLER_AUTH_SECRET")
+	t.Setenv("COORDINATOR_PIPELINE_KV_CONNECTOR", "kv-nixl")
+	path := writeConfig(t, "server:\ngateway:\npipeline:\n")
+
+	// Unmarshal walks viper's keys in map order, so one load can pass by chance.
+	for range 50 {
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		got := []string{cfg.Server.ListenAddr, cfg.Gateway.Address, cfg.Gateway.AuthSecretEnv, cfg.Pipeline.KVConnector}
+		want := []string{":9999", "http://gateway.test", "CALLER_AUTH_SECRET", "kv-nixl"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("Load() = %q, want %q", got, want)
+		}
+		if cfg.Server.MetricsPort != 9090 || cfg.Gateway.MaxIdleConnsPerHost != 100 {
+			t.Fatalf("defaults lost: metrics_port %d, max_idle_conns_per_host %d",
+				cfg.Server.MetricsPort, cfg.Gateway.MaxIdleConnsPerHost)
+		}
 	}
 }
 
