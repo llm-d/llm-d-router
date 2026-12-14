@@ -110,7 +110,7 @@ func TestEppWorkloadGKNN(t *testing.T) {
 		// Not truncated to "igw" as a Deployment name would be.
 		{name: "statefulset", podName: "igw-epp-0", wantName: "igw-epp", wantKind: statefulSet},
 		{name: "statefulset ordinal 12", podName: "igw-epp-12", wantName: "igw-epp", wantKind: statefulSet},
-		{name: "unparseable", podName: "epp", wantErr: "--pool-name"},
+		{name: "unparsable", podName: "epp", wantErr: "--pool-name"},
 		{name: "no POD_NAME", podName: "", wantErr: "POD_NAME"},
 	}
 	for _, tt := range tests {
