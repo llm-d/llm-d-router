@@ -545,7 +545,12 @@ pipeline:
     # worker serves the request aggregated, computing any missing prefill
     # itself, and encode/prefill are skipped. Otherwise the probe is
     # deferred with HTTP 412 and the pipeline continues through
-    # encode/prefill/decode as normal. Uncomment to enable.
+    # encode/prefill/decode as normal.
+    #
+    # Deferred multimodal probes send media again on downstream legs
+    # (encode when enabled, or prefill and decode for P/D): inline media
+    # is uploaded on each leg, and URL-sourced media is fetched by each
+    # worker. Uncomment to enable.
     # -------------------------------------------------------------------
     # - type: conditional-decode
     #   params:
