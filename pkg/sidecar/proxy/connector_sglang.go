@@ -187,7 +187,7 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 		"bootstrap_port", sglangBootstrapPort,
 		"bootstrap_room", roomID)
 
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, false, nil, nil)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, nil, nil)
 }
 
 // parseDPRank returns the data-parallel rank in raw, or nil when raw is not a

@@ -62,7 +62,7 @@ func TestDataParallelRank_VllmInference(t *testing.T) {
 			name:         "a pod without ranks keeps the client value",
 			queues:       [3]int{0, 5, 9},
 			wantEndpoint: "192.168.1.1:8000",
-			wantRank:     clientRank,
+			wantRank:     "",
 		},
 	}
 	for _, tt := range tests {
@@ -112,9 +112,11 @@ func TestDataParallelRank_VllmInference(t *testing.T) {
 				routing.DataParallelRankHeader: clientRank,
 			}, string(payload)), 2)
 
-			setHeaders := responses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
+			mutation := responses[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
+			setHeaders := mutation.GetSetHeaders()
 			require.Equal(t, tt.wantEndpoint, headerValue(setHeaders, metadata.DestinationEndpointKey))
 			require.Equal(t, tt.wantRank, headerValue(setHeaders, routing.DataParallelRankHeader))
+			require.NotContains(t, mutation.GetRemoveHeaders(), routing.DataParallelRankHeader)
 		})
 	}
 }
