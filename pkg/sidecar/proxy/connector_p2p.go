@@ -305,13 +305,14 @@ func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWrite
 // --enable-prompt-tokens-details sends no details however many tokens were
 // cached, and the decode response is then relayed unchanged.
 func prefillCacheCounts(logger logr.Logger, body []byte) (cachedTokens, createdCacheTokens *int) {
-	var response map[string]any
+	var response struct {
+		Usage any `json:"usage"`
+	}
 	if err := json.Unmarshal(body, &response); err != nil {
-		// A type error leaves the fields decoded before it in the map.
 		logger.Error(jsonErrorForLog(err), "failed to parse prefill response; decode usage is relayed unchanged")
 		return nil, nil
 	}
-	return usage.CacheCounts(response[reqcommon.FieldUsage])
+	return usage.CacheCounts(response.Usage)
 }
 
 func (s *Server) handleP2PSequentialRequests(w http.ResponseWriter, r *http.Request, prefillBody, decodeBody []byte, prefillHost string, toolFields *toolCallingRequest, streaming bool) {

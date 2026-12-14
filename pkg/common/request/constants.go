@@ -16,6 +16,10 @@ limitations under the License.
 
 package request
 
+// MaxPrefillResponseBytes bounds buffered prefill and encoder responses.
+// The response only needs enough room for handoff metadata and usage.
+const MaxPrefillResponseBytes = 8 << 20 // 8 MiB
+
 const (
 	RequestIDHeaderKey = "x-request-id"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
@@ -141,6 +145,7 @@ const (
 	FieldOutput                = "output"
 	FieldFunctions             = "functions"
 	FieldLogprobs              = "logprobs"
+	FieldTopLogprobs           = "top_logprobs"
 	FieldReturnTokenIDs        = "return_token_ids"
 	FieldUseBeamSearch         = "use_beam_search"
 	FieldReturnPromptText      = "return_prompt_text"
