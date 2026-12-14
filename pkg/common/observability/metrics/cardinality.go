@@ -109,6 +109,15 @@ func (b *BoundedLabel) BoundWithOverflow(v string) (string, bool) {
 	return v, false
 }
 
+// admitted reports whether v is pinned or holds a cap slot. It admits nothing.
+func (b *BoundedLabel) admitted(v string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	_, pin := b.pinned[v]
+	_, ok := b.seen[v]
+	return pin || ok
+}
+
 // validLabelValue reports whether v fits Prometheus and the length cap.
 func validLabelValue(v string) bool {
 	return len(v) <= MaxLabelValueLength && utf8.ValidString(v)
@@ -177,6 +186,12 @@ func BoundFairnessID(fairnessID string) string {
 // cap folded the ID.
 func BoundFairnessIDWithOverflow(fairnessID string) (string, bool) {
 	return fairnessLimiter.Load().BoundWithOverflow(fairnessID)
+}
+
+// FairnessIDAdmitted reports whether fairnessID is pinned or already holds a cap slot. Unlike
+// BoundFairnessID, it never admits the ID.
+func FairnessIDAdmitted(fairnessID string) bool {
+	return fairnessLimiter.Load().admitted(fairnessID)
 }
 
 // PinFairnessID keeps an operator-configured fairness ID on its own label value

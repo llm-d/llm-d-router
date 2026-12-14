@@ -340,6 +340,8 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 		done      = "data: [DONE]\n\n"
 		chatBody  = `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
 		msgBody   = `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+		// The chunk SGLang 1.0.0 streams for a request that finds the waiting queue full.
+		sglAbort = `data: {"text":"","output_ids":[],"meta_info":{"id":"r","finish_reason":{"type":"abort","status_code":503,"message":"The request queue is full."},"completion_tokens":0}}` + "\n\n"
 	)
 	tests := []struct {
 		name            string
@@ -388,6 +390,18 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			wantCode:        errcommon.ModelServerError,
 			wantOutcome:     "failed",
 			wantDirectorEnd: 500,
+		},
+		{
+			name:            "sglang_generate_abort",
+			reqs:            append(outcomeRequest(reqcommon.PathSGLangGenerate, `{"text":"hi","stream":true}`), outcomeEventStreamResponse("200", sglAbort, done)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 503,
+		},
+		{
+			name:        "sglang_abort_chunk_on_another_route",
+			reqs:        append(outcomeRequest(reqcommon.PathChatCompletions, chatBody), outcomeEventStreamResponse("200", sglAbort, done)...),
+			wantOutcome: "completed",
 		},
 		{
 			name:        "stream_without_error_event",

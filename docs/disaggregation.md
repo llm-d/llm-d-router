@@ -554,6 +554,10 @@ It always triggers disaggregation, regardless of prefix cache state or prompt ch
 
 It’s useful for validating end-to-end prefill/decode splitting and comparing system performance under forced disaggregation.
 
+#### NIXL-Health PD Decider
+
+The `nixl-health-pd-decider` wraps another PD decider. It declines remote prefill for a decode endpoint whose engine reports failed NIXL KV cache transfers (`vllm:nixl_num_failed_transfers_total`) at or above a threshold within a window. For a decline period that grows while the failures continue, the decode endpoint serves requests without remote prefill. Parameters and limitations are in the [plugin README](../pkg/epp/framework/plugins/scheduling/profilehandler/disagg/README.md#nixlhealthpddecider).
+
 ### Encode Deciders
 
 Encode deciders determine whether multimodal encoding should be offloaded to dedicated encode workers.
@@ -824,6 +828,7 @@ the sidecar's outbound connections to the encode, prefill and decode stages.
 | `--tracing` | — | `true` / `false` | `false` | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing). |
 | `--enable-tool-calling-telemetry` | — | `true` / `false` | `false` | Observe tool-calling request fields. Traces and the metrics listener are configured separately. |
 | `--metrics-port` | — | port | `0` (disabled) | Serve Prometheus `/metrics` on this port. See [P/D sidecar metrics](metrics.md#pd-sidecar). |
+| `--health-path` | — | clean path (e.g. `/proxy/health`) | `/health` | HTTP path for the sidecar's own `GET`/`HEAD` health check (`200 OK`). Set a path other than `/health` so `GET`/`HEAD` `/health` passes through to the local decoder model server (update any Kubernetes probes on the sidecar container to match). Do not use a path the model server serves, such as `/metrics`, which the sidecar would then answer instead. The inference paths the sidecar serves are rejected. YAML: `health-path`. |
 
 ### Sidecar Tracing
 

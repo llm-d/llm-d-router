@@ -97,15 +97,13 @@ type Selector struct {
 
 ### Factory function
 
-Plugins are instantiated via factory functions. The factory receives the instance name, a `*json.Decoder` over the plugin's raw configuration parameters (or `nil` when the plugin was instantiated without parameters), and a `plugin.Handle`:
+Plugins are instantiated via factory functions. The factory receives the instance name, a non-nil `*json.Decoder` over the plugin's raw configuration parameters (an empty JSON object `{}` when no parameters are configured), and a `plugin.Handle`:
 
 ```go
 func SelectorFactory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
     parameters := metav1.LabelSelector{}
-    if rawParameters != nil {
-        if err := rawParameters.Decode(&parameters); err != nil {
-            return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", LabelSelectorFilterType, err)
-        }
+    if err := rawParameters.Decode(&parameters); err != nil {
+        return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", LabelSelectorFilterType, err)
     }
     return NewSelector(name, &parameters)
 }
