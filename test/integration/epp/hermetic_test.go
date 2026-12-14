@@ -317,7 +317,9 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					// No EndOfStream: the upgraded stream stays open with no body.
+					// The scheduled response carries the destination; unchanged
+					// single-line headers stay with Envoy's original request.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -327,6 +329,21 @@ dataLayer:
 					}),
 					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
 					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+				},
+
+				{
+					// The rejection must carry the no-endpoints dropped-reason,
+					// like the body path's.
+					name: "protocol: websocket upgrade with no backend pods",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
