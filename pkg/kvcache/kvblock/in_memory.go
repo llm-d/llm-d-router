@@ -748,7 +748,7 @@ func (m *InMemoryIndex) evictPodsFromRequestKey(requestKey, engineKey BlockHash,
 	m.entrySlots.Add(int64(slots))
 
 	if traceLogger.Enabled() {
-		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", records)
+		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
 	}
 
 	if !isEmpty {
