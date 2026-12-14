@@ -81,7 +81,7 @@ func outcomeGRPCResponse(grpcStatus string) []*extProcPb.ProcessingRequest {
 func outcomeGRPCTrailersOnlyResponse(grpcStatus string) []*extProcPb.ProcessingRequest {
 	return []*extProcPb.ProcessingRequest{
 		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
-			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			ResponseHeaders: &extProcPb.HttpHeaders{EndOfStream: true, Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
 				{Key: ":status", RawValue: []byte("200")},
 				{Key: "content-type", RawValue: []byte(grpcframe.MediaType)},
 				{Key: grpcframe.HeaderStatus, RawValue: []byte(grpcStatus)},
@@ -139,6 +139,11 @@ func TestProcessRecordsRequestOutcome(t *testing.T) {
 			reqs:        append(outcomeRequest("/v1/completions", outcomeTestBody), outcomeGRPCTrailersOnlyResponse("14")...),
 			wantOutcome: "failed",
 			wantReason:  errcommon.ModelServerError,
+		},
+		{
+			name:        "gRPC trailers-only OK",
+			reqs:        append(outcomeRequest("/v1/completions", outcomeTestBody), outcomeGRPCTrailersOnlyResponse(grpcframe.StatusOK)...),
+			wantOutcome: "completed",
 		},
 		{
 			name:        "gRPC trailers-only invalid argument",
