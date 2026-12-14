@@ -5,6 +5,7 @@ const {
   RE_APPROVE_LABEL,
   isHumanReviewer,
   hasApprovalCommand,
+  removeLabelIfPresent,
 } = require('./pr-needs-rebase.cjs');
 
 // Checked here rather than only in pr-hold-gate.yml: `needs-rebase` and `re-approve`
@@ -40,6 +41,14 @@ const PR_STATUS_QUERY = `
             name
           }
         }
+        latestOpinionatedReviews(first: 100, writersOnly: true) {
+          nodes {
+            state
+            commit {
+              oid
+            }
+          }
+        }
       }
     }
   }
@@ -57,12 +66,21 @@ const OPEN_APPROVED_PRS_QUERY = `
           number
           isDraft
           reviewDecision
+          headRefOid
           mergeQueueEntry {
             id
           }
           labels(first: 100) {
             nodes {
               name
+            }
+          }
+          latestOpinionatedReviews(first: 100, writersOnly: true) {
+            nodes {
+              state
+              commit {
+                oid
+              }
             }
           }
         }
@@ -239,9 +257,21 @@ async function resolvePullRequestNumbers({ github, context }) {
   return [];
 }
 
+// An approving review on the head commit satisfies `re-approve`. `PR Needs Rebase` cannot
+// remove the label on a fork PR review (read-only token), so the merge queue does.
+function isApprovedOnHead(pr) {
+  return (pr.latestOpinionatedReviews?.nodes || []).some(
+    (r) => r.state === 'APPROVED' && r.commit?.oid === pr.headRefOid
+  );
+}
+
 function getBlockingLabels(pr) {
   const names = (pr.labels?.nodes || []).map((l) => l.name);
-  return names.filter((name) => BLOCKING_LABELS.includes(name));
+  const approvedOnHead = isApprovedOnHead(pr);
+  return names.filter(
+    (name) =>
+      BLOCKING_LABELS.includes(name) && !(name === RE_APPROVE_LABEL && approvedOnHead)
+  );
 }
 
 async function evaluateAndEnqueue({
@@ -307,6 +337,11 @@ async function evaluateAndEnqueue({
       `PR #${pull_number} has blocking label(s) [${blocking.join(', ')}]; skipping.`
     );
     return { enqueued: false, reason: 'blocking_label' };
+  }
+
+  if ((pr.labels?.nodes || []).some((l) => l.name === RE_APPROVE_LABEL)) {
+    await removeLabelIfPresent(github, owner, repo, pull_number, RE_APPROVE_LABEL);
+    console.log(`Removed ${RE_APPROVE_LABEL} from PR #${pull_number}: approved on head commit.`);
   }
 
   if (pr.reviewDecision !== 'APPROVED') {

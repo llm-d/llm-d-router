@@ -83,6 +83,90 @@ describe('evaluateAndEnqueue', () => {
     });
   }
 
+  it('removes re-approve and enqueues when an approving review is on the head commit', async () => {
+    const removed = [];
+    let enqueued = false;
+    const github = {
+      graphql: async (query) => {
+        if (query.includes('enqueuePullRequest')) {
+          enqueued = true;
+          return {
+            enqueuePullRequest: {
+              mergeQueueEntry: { id: 'MQE_5', position: 1, state: 'QUEUED' },
+            },
+          };
+        }
+        return {
+          repository: {
+            pullRequest: makePr({
+              labels: { nodes: [{ name: 're-approve' }] },
+              latestOpinionatedReviews: {
+                nodes: [{ state: 'APPROVED', commit: { oid: 'deadbeef' } }],
+              },
+            }),
+          },
+        };
+      },
+      rest: {
+        issues: {
+          removeLabel: async ({ issue_number, name }) => {
+            removed.push({ issue_number, name });
+          },
+        },
+      },
+    };
+
+    const res = await evaluateAndEnqueue({
+      github,
+      owner: 'llm-d',
+      repo: 'llm-d-router',
+      pull_number: 42,
+      sleep: async () => {},
+    });
+
+    assert.deepEqual(removed, [{ issue_number: 42, name: 're-approve' }]);
+    assert.equal(enqueued, true);
+    assert.equal(res.enqueued, true);
+  });
+
+  for (const [name, labels, reviewOid] of [
+    ['approval_on_older_commit', ['re-approve'], 'oldsha'],
+    ['other_blocking_label', ['re-approve', 'hold'], 'deadbeef'],
+  ]) {
+    it(`keeps re-approve when ${name}`, async () => {
+      const github = {
+        graphql: async () => ({
+          repository: {
+            pullRequest: makePr({
+              labels: { nodes: labels.map((l) => ({ name: l })) },
+              latestOpinionatedReviews: {
+                nodes: [{ state: 'APPROVED', commit: { oid: reviewOid } }],
+              },
+            }),
+          },
+        }),
+        rest: {
+          issues: {
+            removeLabel: async () => {
+              throw new Error('removeLabel must not be called');
+            },
+          },
+        },
+      };
+
+      const res = await evaluateAndEnqueue({
+        github,
+        owner: 'llm-d',
+        repo: 'llm-d-router',
+        pull_number: 42,
+        sleep: async () => {},
+      });
+
+      assert.equal(res.enqueued, false);
+      assert.equal(res.reason, 'blocking_label');
+    });
+  }
+
   it('skips PR that is not approved', async () => {
     const github = {
       graphql: async () => ({
@@ -281,6 +365,17 @@ describe('listApprovedCandidatePullRequestNumbers', () => {
               // Duplicate across pages and a valid second candidate.
               { number: 10, isDraft: false, reviewDecision: 'APPROVED', mergeQueueEntry: null, labels: { nodes: [] } },
               { number: 20, isDraft: false, reviewDecision: 'APPROVED', mergeQueueEntry: null, labels: { nodes: [{ name: 'kind/bug' }] } },
+              // re-approve is satisfied only by an approval on the head commit.
+              {
+                number: 21, isDraft: false, reviewDecision: 'APPROVED', mergeQueueEntry: null, headRefOid: 'head21',
+                labels: { nodes: [{ name: 're-approve' }] },
+                latestOpinionatedReviews: { nodes: [{ state: 'APPROVED', commit: { oid: 'head21' } }] },
+              },
+              {
+                number: 22, isDraft: false, reviewDecision: 'APPROVED', mergeQueueEntry: null, headRefOid: 'head22',
+                labels: { nodes: [{ name: 're-approve' }] },
+                latestOpinionatedReviews: { nodes: [{ state: 'APPROVED', commit: { oid: 'old22' } }] },
+              },
             ],
           },
         };
@@ -294,7 +389,7 @@ describe('listApprovedCandidatePullRequestNumbers', () => {
     });
 
     assert.deepEqual(cursors, [null, 'cursor-1']);
-    assert.deepEqual(nums, [10, 20]);
+    assert.deepEqual(nums, [10, 20, 21]);
   });
 });
 
