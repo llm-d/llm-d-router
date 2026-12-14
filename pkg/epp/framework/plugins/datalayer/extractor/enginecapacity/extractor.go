@@ -53,9 +53,8 @@ var (
 var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
 
 const (
-	maxNumSeqsFlag = "--max-num-seqs"
 	//#nosec G101 -- engine flag name, not a credential
-	maxNumBatchedTokensFlag = "--max-num-batched-tokens"
+	maxNumSeqsFlag = "--max-num-seqs"
 )
 
 // EngineCapacityExtractor stamps each endpoint with an EngineCapacity attribute.
@@ -210,13 +209,13 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
-	capacity := parsePodEngineCapacity(obj)
-	if capacity == nil {
+	maxNumSeqs := parsePodEngineCapacity(obj)
+	if maxNumSeqs == nil {
 		return nil
 	}
 
 	h.ext.mu.Lock()
-	h.ext.capacities[key] = capacity
+	h.ext.capacities[key] = &attrenginecapacity.EngineCapacity{MaxNumSeqs: maxNumSeqs}
 	eps := make([]fwkdl.Endpoint, 0, len(h.ext.endpoints[key]))
 	for _, ep := range h.ext.endpoints[key] {
 		eps = append(eps, ep)
@@ -224,16 +223,18 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	h.ext.mu.Unlock()
 
 	for _, ep := range eps {
-		h.ext.slot.Put(ep.GetAttributes(), capacity)
+		h.ext.slot.Put(ep.GetAttributes(), &attrenginecapacity.EngineCapacity{MaxNumSeqs: maxNumSeqs})
 	}
 	return nil
 }
 
-// parsePodEngineCapacity extracts the engine's concurrency limits from the
-// pod's containers. The first container whose command line sets at least one
-// of the recognized limits supplies the values; limits it does not set stay
-// nil. Returns nil when no container sets any limit.
-func parsePodEngineCapacity(obj *unstructured.Unstructured) *attrenginecapacity.EngineCapacity {
+// parsePodEngineCapacity extracts the engine's request concurrency limit
+// (--max-num-seqs) from the pod's containers. The first container whose
+// command line sets it supplies the value. Returns nil when no container sets
+// it. The engine's --max-num-batched-tokens is deliberately not parsed: it
+// bounds the tokens of a single engine step, which is not the in-flight token
+// capacity a detector's token accounting needs.
+func parsePodEngineCapacity(obj *unstructured.Unstructured) *int64 {
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
 	for _, c := range containers {
 		container, ok := c.(map[string]any)
@@ -247,36 +248,32 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) *attrenginecapacity.
 				tokens = append(tokens, strings.Fields(entry)...)
 			}
 		}
-		maxNumSeqs, maxNumBatchedTokens := parseEngineLimits(tokens)
-		if maxNumSeqs != nil || maxNumBatchedTokens != nil {
-			return &attrenginecapacity.EngineCapacity{
-				MaxNumSeqs:          maxNumSeqs,
-				MaxNumBatchedTokens: maxNumBatchedTokens,
-			}
+		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
+			return maxNumSeqs
 		}
 	}
 	return nil
 }
 
-// parseEngineLimits scans a command line for --max-num-seqs and
-// --max-num-batched-tokens. Both "--flag value" and "--flag=value" forms are
-// accepted; a value must be a strictly positive integer, and a flag whose
-// value is missing or not a positive integer is ignored.
-func parseEngineLimits(tokens []string) (maxNumSeqs, maxNumBatchedTokens *int64) {
+// parseMaxNumSeqs scans a command line for --max-num-seqs. Both
+// "--flag value" and "--flag=value" forms are accepted; a value must be a
+// strictly positive integer, and a flag whose value is missing or not a
+// positive integer is ignored. A later occurrence overrides an earlier one,
+// matching engine flag parsing.
+func parseMaxNumSeqs(tokens []string) *int64 {
+	var maxNumSeqs *int64
 	for i := 0; i < len(tokens); i++ {
 		flag, value, hasInline := strings.Cut(tokens[i], "=")
-		switch flag {
-		case maxNumSeqsFlag:
-			maxNumSeqs = flagValue(value, hasInline, func() string {
-				return nextToken(tokens, i)
-			})
-		case maxNumBatchedTokensFlag:
-			maxNumBatchedTokens = flagValue(value, hasInline, func() string {
-				return nextToken(tokens, i)
-			})
+		if flag != maxNumSeqsFlag {
+			continue
+		}
+		if parsed := flagValue(value, hasInline, func() string {
+			return nextToken(tokens, i)
+		}); parsed != nil {
+			maxNumSeqs = parsed
 		}
 	}
-	return maxNumSeqs, maxNumBatchedTokens
+	return maxNumSeqs
 }
 
 // flagValue resolves the value of one flag occurrence: the inline value after

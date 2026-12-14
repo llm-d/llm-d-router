@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package enginecapacity declares the EngineCapacity attribute that carries
-// the concurrency limits the serving engine was configured with, for
+// the concurrency limit the serving engine was configured with, for
 // capacity-aware routing plugins.
 package enginecapacity
 
@@ -34,18 +34,17 @@ const (
 // each endpoint.
 var EngineCapacityAttributeKey = plugin.NewDataKey("EngineCapacity", EngineCapacityExtractorType)
 
-// EngineCapacity carries the concurrency limits the serving engine runs with,
-// parsed from the serving container's command line. A nil field means the
-// engine's command line did not set that limit.
+// EngineCapacity carries the request concurrency limit the serving engine runs
+// with, parsed from the serving container's command line. A nil field means
+// the engine's command line did not set the limit.
 type EngineCapacity struct {
 	// MaxNumSeqs is the engine's --max-num-seqs: the maximum number of
 	// sequences it runs concurrently. It is the engine-derived request
-	// capacity of the endpoint.
+	// capacity of the endpoint. The engine's --max-num-batched-tokens is
+	// deliberately not carried: it bounds the tokens of a single engine step,
+	// which is not the in-flight token capacity a detector's token accounting
+	// needs.
 	MaxNumSeqs *int64
-	// MaxNumBatchedTokens is the engine's --max-num-batched-tokens: the
-	// token budget of a single engine step. It is the engine-derived token
-	// capacity of the endpoint.
-	MaxNumBatchedTokens *int64
 }
 
 // Clone returns an independent copy of the EngineCapacity.

@@ -87,8 +87,8 @@ type apiConfig struct {
 	// to endpoints matching no EndpointOverrides entry.
 	//
 	// When set, this value is authoritative for every endpoint whose matched override entry
-	// does not set the limit. When unset, the limit resolves from the engine's own
-	// configuration (see EngineCapacityExtractorName) and then from the built-in default.
+	// does not set the limit. The token limit never resolves from the engine: the engine's
+	// --max-num-batched-tokens bounds one engine step, not in-flight tokens.
 	//
 	// Defaults to 1000000 if unset.
 	MaxTokenConcurrency      *int64 `json:"maxTokenConcurrency,omitempty"`
@@ -111,12 +111,12 @@ type apiConfig struct {
 	EndpointOverrides []apiEndpointOverride `json:"endpointOverrides,omitempty"`
 
 	// EngineCapacityExtractorName selects the engine-capacity-extractor instance whose
-	// EngineCapacity attribute supplies the engine-derived capacity of an endpoint
-	// (--max-num-seqs, --max-num-batched-tokens parsed from the pod's serving container).
-	// Defaults to the extractor's default instance. Engine-derived capacity applies beneath
-	// endpointOverrides and beneath explicitly configured pool-level limits: an override
-	// entry that sets a limit, or a configured maxConcurrency / maxTokenConcurrency, wins;
-	// a limit left unset everywhere resolves from the engine when discoverable, else from
+	// EngineCapacity attribute supplies the engine-derived request capacity of an endpoint
+	// (--max-num-seqs parsed from the pod's serving container). Defaults to the extractor's
+	// default instance. The engine-derived tier applies to the request limit only and sits
+	// beneath endpointOverrides and an explicitly configured maxConcurrency: a matched
+	// override entry that sets the limit, or a configured maxConcurrency, wins; a request
+	// limit left unset everywhere resolves from the engine when discoverable, else from
 	// the built-in default.
 	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
 }

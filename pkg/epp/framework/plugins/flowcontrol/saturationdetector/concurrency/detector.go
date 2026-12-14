@@ -89,9 +89,9 @@ type detector struct {
 	pendingDispatches            atomic.Int64
 	peers                        atomic.Pointer[peerSource]
 	handle                       fwkplugin.Handle
-	// warnedConfigFallback records the endpoints whose fallback to the pool-level
-	// capacity has already been logged, so the warning is emitted once per endpoint.
-	warnedConfigFallback sync.Map
+	// warnedConfigFallback records that the built-in-default fallback has already been
+	// logged, so the warning is emitted once per detector.
+	warnedConfigFallback atomic.Bool
 }
 
 type peerSource struct{ flowcontrol.PeerDemand }
@@ -189,33 +189,34 @@ func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer
 	if override != nil {
 		overrideSeqs, overrideTokens = override.maxConcurrency, override.maxTokenConcurrency
 	}
-	var engineSeqs, engineTokens *int64
+	// The engine-derived tier applies to the request limit only: --max-num-batched-tokens
+	// bounds one engine step, not in-flight tokens, so the token limit never resolves from
+	// the engine.
+	var engineSeqs *int64
 	if engine != nil {
-		engineSeqs, engineTokens = engine.MaxNumSeqs, engine.MaxNumBatchedTokens
+		engineSeqs = engine.MaxNumSeqs
 	}
-
 	requests, reqSource = resolveLimit(overrideSeqs, d.config.explicitMaxConcurrency, engineSeqs, d.config.maxConcurrency)
-	tokens, tokSource = resolveLimit(overrideTokens, d.config.explicitMaxTokenConcurrency, engineTokens, d.config.maxTokenConcurrency)
+	tokens, tokSource = resolveLimit(overrideTokens, d.config.explicitMaxTokenConcurrency, nil, d.config.maxTokenConcurrency)
 
 	// A limit that resolved from the built-in default means neither an override nor the
-	// operator configured it and the engine's limits are unknown.
+	// operator configured it.
 	d.warnConfigFallback(meta,
 		overrideSeqs == nil && d.config.explicitMaxConcurrency == nil && engineSeqs == nil,
-		overrideTokens == nil && d.config.explicitMaxTokenConcurrency == nil && engineTokens == nil,
+		overrideTokens == nil && d.config.explicitMaxTokenConcurrency == nil,
 		requests, tokens)
 	return requests, tokens, reqSource, tokSource
 }
 
-// warnConfigFallback logs one warning per endpoint the first time a limit the active mode
-// evaluates resolves from the built-in default. The per-source capacity gauges report the
-// resolution continuously; this log names the endpoint once.
+// warnConfigFallback logs one warning the first time a limit the active mode evaluates resolves
+// from the built-in default, naming the endpoint that triggered it.
 func (d *detector) warnConfigFallback(meta *datalayer.EndpointMetadata, reqDefaulted, tokDefaulted bool, requests, tokens int64) {
 	reqFallback := d.config.mode != modeTokens && reqDefaulted
 	tokFallback := d.config.mode != modeRequests && tokDefaulted
 	if (!reqFallback && !tokFallback) || meta == nil {
 		return
 	}
-	if _, loaded := d.warnedConfigFallback.LoadOrStore(meta.ID.String(), struct{}{}); loaded {
+	if !d.warnedConfigFallback.CompareAndSwap(false, true) {
 		return
 	}
 	d.logger.V(logutil.DEFAULT).Info(
@@ -238,7 +239,7 @@ func resolveLimit(override, explicit, engine *int64, poolDefault int64) (int64, 
 	case engine != nil:
 		return *engine, flowcontrol.CapacitySourceEngine
 	default:
-		return poolDefault, flowcontrol.CapacitySourceConfig
+		return poolDefault, flowcontrol.CapacitySourceDefault
 	}
 }
 

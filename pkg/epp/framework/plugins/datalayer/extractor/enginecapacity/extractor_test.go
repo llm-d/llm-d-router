@@ -162,35 +162,29 @@ func podEvent(t fwkdl.EventType, pod *unstructured.Unstructured) fwkdl.Notificat
 
 // --- command line parsing ---
 
-func TestParseEngineLimits(t *testing.T) {
+func TestParseMaxNumSeqs(t *testing.T) {
 	seqs := int64(256)
 	seqs2 := int64(128)
-	tokens2 := int64(512)
 	tests := []struct {
-		name              string
-		tokens            []string
-		wantMaxNumSeqs    *int64
-		wantMaxNumBatched *int64
+		name   string
+		tokens []string
+		want   *int64
 	}{
-		{name: "separate_value_form", tokens: []string{"vllm", "serve", "model", "--max-num-seqs", "256"}, wantMaxNumSeqs: &seqs},
-		{name: "inline_value_form", tokens: []string{"--max-num-seqs=256"}, wantMaxNumSeqs: &seqs},
-		{name: "both_flags", tokens: []string{"--max-num-seqs", "256", "--max-num-batched-tokens=512"}, wantMaxNumSeqs: &seqs, wantMaxNumBatched: &tokens2},
+		{name: "separate_value_form", tokens: []string{"vllm", "serve", "model", "--max-num-seqs", "256"}, want: &seqs},
+		{name: "inline_value_form", tokens: []string{"--max-num-seqs=256"}, want: &seqs},
 		{name: "missing_value", tokens: []string{"--max-num-seqs"}},
-		{name: "value_is_flag", tokens: []string{"--max-num-seqs", "--max-num-batched-tokens", "512"}, wantMaxNumBatched: &tokens2},
+		{name: "value_is_flag", tokens: []string{"--max-num-seqs", "--max-model-len", "4096"}},
 		{name: "zero_value_ignored", tokens: []string{"--max-num-seqs", "0"}},
 		{name: "negative_value_ignored", tokens: []string{"--max-num-seqs", "-1"}},
 		{name: "non_numeric_value_ignored", tokens: []string{"--max-num-seqs", "auto"}},
-		{name: "last_occurrence_wins", tokens: []string{"--max-num-seqs", "256", "--max-num-seqs", "128"}, wantMaxNumSeqs: &seqs2},
+		{name: "last_occurrence_wins", tokens: []string{"--max-num-seqs", "256", "--max-num-seqs", "128"}, want: &seqs2},
 		{name: "no_flags", tokens: []string{"vllm", "serve", "--model", "qwen"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotSeqs, gotTokens := parseEngineLimits(tt.tokens)
-			if !equalPtr(gotSeqs, tt.wantMaxNumSeqs) {
-				t.Errorf("maxNumSeqs = %v, want %v", ptrStr(gotSeqs), ptrStr(tt.wantMaxNumSeqs))
-			}
-			if !equalPtr(gotTokens, tt.wantMaxNumBatched) {
-				t.Errorf("maxNumBatchedTokens = %v, want %v", ptrStr(gotTokens), ptrStr(tt.wantMaxNumBatched))
+			got := parseMaxNumSeqs(tt.tokens)
+			if !equalPtr(got, tt.want) {
+				t.Errorf("maxNumSeqs = %v, want %v", ptrStr(got), ptrStr(tt.want))
 			}
 		})
 	}
@@ -213,33 +207,21 @@ func equalPtr(got, want *int64) bool {
 func TestParsePodEngineCapacity_ContainerOrder(t *testing.T) {
 	pod := makePod("worker-1", true,
 		container([]string{"sidecar"}, []string{"--verbose"}),
-		container(nil, []string{"--max-num-seqs", "256", "--max-num-batched-tokens", "512"}),
+		container(nil, []string{"--max-num-seqs", "256"}),
 	)
 	got := parsePodEngineCapacity(pod)
-	if got == nil {
-		t.Fatal("expected EngineCapacity")
-	}
-	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
-		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
-	}
-	if got.MaxNumBatchedTokens == nil || *got.MaxNumBatchedTokens != 512 {
-		t.Errorf("MaxNumBatchedTokens = %v, want 512", ptrStr(got.MaxNumBatchedTokens))
+	if got == nil || *got != 256 {
+		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got))
 	}
 }
 
 func TestParsePodEngineCapacity_CommandAndArgsCombined(t *testing.T) {
 	pod := makePod("worker-2", true,
-		container([]string{"vllm", "serve", "model"}, []string{"--max-num-batched-tokens=4096"}),
+		container([]string{"vllm", "serve", "model"}, []string{"--max-num-seqs=64"}),
 	)
 	got := parsePodEngineCapacity(pod)
-	if got == nil {
-		t.Fatal("expected EngineCapacity")
-	}
-	if got.MaxNumSeqs != nil {
-		t.Errorf("MaxNumSeqs = %v, want nil", ptrStr(got.MaxNumSeqs))
-	}
-	if got.MaxNumBatchedTokens == nil || *got.MaxNumBatchedTokens != 4096 {
-		t.Errorf("MaxNumBatchedTokens = %v, want 4096", ptrStr(got.MaxNumBatchedTokens))
+	if got == nil || *got != 64 {
+		t.Errorf("MaxNumSeqs = %v, want 64", ptrStr(got))
 	}
 }
 
@@ -249,11 +231,8 @@ func TestParsePodEngineCapacity_ScriptStringForm(t *testing.T) {
 		container([]string{"bash", "-c"}, []string{"vllm serve model --max-num-seqs 256"}),
 	)
 	got := parsePodEngineCapacity(pod)
-	if got == nil {
-		t.Fatal("expected EngineCapacity")
-	}
-	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
-		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
+	if got == nil || *got != 256 {
+		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got))
 	}
 }
 
@@ -292,9 +271,6 @@ func TestPodFirst_SingleEndpoint(t *testing.T) {
 	}
 	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
 		t.Errorf("MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
-	}
-	if got.MaxNumBatchedTokens != nil {
-		t.Errorf("MaxNumBatchedTokens = %v, want nil", ptrStr(got.MaxNumBatchedTokens))
 	}
 }
 

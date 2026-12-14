@@ -1750,25 +1750,27 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		}
 	}
 
-	seqs, tokens := int64(256), int64(4096)
+	seqs := int64(256)
 
-	t.Run("engine values supply both limits when unset in config", func(t *testing.T) {
+	t.Run("engine value supplies the request limit when unset in config", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := buildConfig(&apiConfig{})
 		require.NoError(t, err)
 		d := newDetector("engine-both", *cfg, logr.Discard())
 
-		ep := newEngineEndpoint(newLocalRegistry(), "engine-1", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs, MaxNumBatchedTokens: &tokens})
+		ep := newEngineEndpoint(newLocalRegistry(), "engine-1", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
 		req, tok, reqSource, tokSource := d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
 		require.EqualValues(t, 256, req)
-		require.EqualValues(t, 4096, tok)
 		require.Equal(t, flowcontrol.CapacitySourceEngine, reqSource)
-		require.Equal(t, flowcontrol.CapacitySourceEngine, tokSource)
+		// The token limit never resolves from the engine: --max-num-batched-tokens bounds one
+		// engine step, not in-flight tokens.
+		require.EqualValues(t, 1000000, tok)
+		require.Equal(t, flowcontrol.CapacitySourceDefault, tokSource)
 
 		// The engine-derived capacities are the saturation denominators: 20 in flight over
 		// 2 x 256.
 		driveLoad(t.Context(), ep.reg, d, "engine-1", 10)
-		ep2 := newEngineEndpoint(ep.reg, "engine-2", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs, MaxNumBatchedTokens: &tokens})
+		ep2 := newEngineEndpoint(ep.reg, "engine-2", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
 		driveLoad(t.Context(), ep.reg, d, "engine-2", 10)
 		require.InDelta(t, 20.0/512.0, d.Saturation(t.Context(), []datalayer.Endpoint{ep, ep2}), 1e-9)
 	})
@@ -1782,7 +1784,7 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		require.NoError(t, err)
 		d := newDetector("engine-explicit", *cfg, logr.Discard())
 
-		ep := newEngineEndpoint(newLocalRegistry(), "engine-1b", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs, MaxNumBatchedTokens: &tokens})
+		ep := newEngineEndpoint(newLocalRegistry(), "engine-1b", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
 		req, tok, reqSource, tokSource := d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
 		require.EqualValues(t, 10, req, "the configured limit is authoritative")
 		require.Equal(t, flowcontrol.CapacitySourceConfig, reqSource)
@@ -1790,7 +1792,7 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		require.Equal(t, flowcontrol.CapacitySourceConfig, tokSource)
 	})
 
-	t.Run("override beats engine and unset limit chains to engine", func(t *testing.T) {
+	t.Run("override beats engine; limits it leaves unset fall through", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := buildConfig(&apiConfig{
 			EndpointOverrides: []apiEndpointOverride{{
@@ -1801,13 +1803,15 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		require.NoError(t, err)
 		d := newDetector("engine-override", *cfg, logr.Discard())
 
-		ep := newEngineEndpoint(newLocalRegistry(), "big-1", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs, MaxNumBatchedTokens: &tokens})
+		ep := newEngineEndpoint(newLocalRegistry(), "big-1", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
 		ep.GetMetadata().Labels = map[string]string{"gpu": "big"}
 		req, tok, reqSource, tokSource := d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
 		require.EqualValues(t, 30, req, "the matching override supplies the request capacity")
 		require.Equal(t, flowcontrol.CapacitySourceOverride, reqSource)
-		require.EqualValues(t, 4096, tok, "the limit the override leaves unset chains to the engine value")
-		require.Equal(t, flowcontrol.CapacitySourceEngine, tokSource)
+		// The token limit the override leaves unset falls through the configured pool value
+		// (unset here) and the engine tier (requests only) to the built-in default.
+		require.EqualValues(t, 1000000, tok)
+		require.Equal(t, flowcontrol.CapacitySourceDefault, tokSource)
 	})
 
 	t.Run("limit the engine does not set falls back to the default", func(t *testing.T) {
@@ -1821,7 +1825,7 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		require.EqualValues(t, 256, req)
 		require.Equal(t, flowcontrol.CapacitySourceEngine, reqSource)
 		require.EqualValues(t, 1000000, tok)
-		require.Equal(t, flowcontrol.CapacitySourceConfig, tokSource)
+		require.Equal(t, flowcontrol.CapacitySourceDefault, tokSource)
 	})
 
 	t.Run("named extractor instance is selected", func(t *testing.T) {
@@ -1880,7 +1884,7 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		require.Empty(t, kept, "12 in flight reaches the engine-derived limit")
 	})
 
-	t.Run("default fallback warns once per endpoint", func(t *testing.T) {
+	t.Run("default fallback warns once per detector", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := buildConfig(&apiConfig{})
 		require.NoError(t, err)
@@ -1888,21 +1892,53 @@ func TestDetector_EngineCapacity(t *testing.T) {
 
 		ep := newEngineEndpoint(newLocalRegistry(), "engine-7", nil)
 		_, _, reqSource, _ := d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
-		require.Equal(t, flowcontrol.CapacitySourceConfig, reqSource)
-		_, warned := d.warnedConfigFallback.Load(ep.GetMetadata().ID.String())
-		require.True(t, warned, "the first default fallback logs a warning")
+		require.Equal(t, flowcontrol.CapacitySourceDefault, reqSource)
+		require.True(t, d.warnedConfigFallback.Load(), "the first default fallback logs a warning")
 
-		// A second resolution of the same endpoint does not re-warn.
-		d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
-		count := 0
-		d.warnedConfigFallback.Range(func(_, _ any) bool { count++; return true })
-		require.Equal(t, 1, count)
+		// A second defaulted endpoint does not warn again: the warning is once per detector.
+		second := newEngineEndpoint(newLocalRegistry(), "engine-7b", nil)
+		_, _, _, _ = d.capacityFor(second.GetMetadata(), second.GetAttributes())
+		require.True(t, d.warnedConfigFallback.Load())
 
-		// An endpoint whose engine capacity is known never warns.
-		covered := newEngineEndpoint(newLocalRegistry(), "engine-8", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
-		d.capacityFor(covered.GetMetadata(), covered.GetAttributes())
-		_, warned = d.warnedConfigFallback.Load(covered.GetMetadata().ID.String())
-		require.False(t, warned)
+		// A detector whose endpoints all resolve from the engine never warns.
+		covered := newDetector("engine-warn-covered", *cfg, logr.Discard())
+		known := newEngineEndpoint(newLocalRegistry(), "engine-8", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
+		covered.capacityFor(known.GetMetadata(), known.GetAttributes())
+		require.False(t, covered.warnedConfigFallback.Load())
+	})
+
+	t.Run("tokens mode keeps the token limit off the engine", func(t *testing.T) {
+		t.Parallel()
+		reg := newLocalRegistry()
+		cfg, err := buildConfig(&apiConfig{
+			ConcurrencyMode: ptr.To(modeTokens),
+			// failOpen returns every endpoint when the only one is over its limit, which
+			// would hide the admission this test asserts.
+			FailOpen: ptr.To(false),
+		})
+		require.NoError(t, err)
+		d := newDetector("engine-tokens", *cfg, logr.Discard())
+
+		ep := &liveSchedulingEndpoint{
+			metadata:       &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "engine-9", Namespace: "default"}},
+			reg:            reg,
+			id:             fullEndpointName("engine-9"),
+			engineCapacity: &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs},
+		}
+		req, tok, _, tokSource := d.capacityFor(ep.GetMetadata(), ep)
+		require.EqualValues(t, 256, req, "the engine-derived request limit still resolves")
+		require.EqualValues(t, 1000000, tok, "the token limit stays the built-in default")
+		require.Equal(t, flowcontrol.CapacitySourceDefault, tokSource)
+
+		// 200 requests of 1 input token load 600 tokens: above a --max-num-batched-tokens
+		// budget of 512, far below the configured default. The endpoint must stay admitted.
+		reqs := make([]*fwksched.InferenceRequest, 200)
+		for i := range reqs {
+			reqs[i] = makeTokenRequest(fmt.Sprintf("tk-%d", i), 1)
+		}
+		driveTokenLoad(t.Context(), reg, d, "engine-9", reqs)
+		kept := d.Filter(t.Context(), nil, []fwksched.Endpoint{ep})
+		require.Len(t, kept, 1, "600 in-flight tokens fit the configured token limit")
 	})
 }
 
