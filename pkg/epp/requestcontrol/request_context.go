@@ -65,7 +65,9 @@ type RequestContext struct {
 	Usage                    fwkrequest.Usage
 	StreamedEvents           int
 	// Completion is set at end of stream from a response with a 200 status.
-	Completion *fwkrh.Completion
+	Completion         *fwkrh.Completion
+	stopReason         stopReasonState
+	stopReasonTerminal bool
 	// StreamUsageRequested is set when the director asked the model server for
 	// usage the client did not ask for; the usage-only frame is then removed
 	// from the streamed response before it reaches the client.
@@ -152,6 +154,54 @@ type Response struct {
 // forwarding the request to a model server.
 func (r *RequestContext) HasAnswer() bool {
 	return r.AnswerStatus != 0
+}
+
+type stopReasonState uint8
+
+const (
+	stopReasonEmpty stopReasonState = iota
+	stopReasonToolCall
+	stopReasonTurnEnded
+	stopReasonUnknown
+)
+
+func stopReasonCode(reason fwkrh.StopReason) stopReasonState {
+	switch reason {
+	case fwkrh.StopReasonToolCall:
+		return stopReasonToolCall
+	case fwkrh.StopReasonTurnEnded:
+		return stopReasonTurnEnded
+	case fwkrh.StopReasonUnknown:
+		return stopReasonUnknown
+	default:
+		return stopReasonEmpty
+	}
+}
+
+// StopReason returns the last normalized stop reason observed on the response
+// stream, or empty when none was observed.
+func (r *RequestContext) StopReason() fwkrh.StopReason {
+	switch r.stopReason {
+	case stopReasonToolCall:
+		return fwkrh.StopReasonToolCall
+	case stopReasonTurnEnded:
+		return fwkrh.StopReasonTurnEnded
+	case stopReasonUnknown:
+		return fwkrh.StopReasonUnknown
+	default:
+		return ""
+	}
+}
+
+// RecordParsedStopReason merges one parsed response chunk's stop reason into
+// the request. A terminal failed or incomplete response is sticky: a later
+// chunk cannot turn it back into a completed tool call.
+func (r *RequestContext) RecordParsedStopReason(reason fwkrh.StopReason, terminal bool) {
+	if r.stopReasonTerminal {
+		return
+	}
+	r.stopReason = stopReasonCode(fwkrh.MergeStopReason(r.StopReason(), reason, terminal))
+	r.stopReasonTerminal = terminal
 }
 
 // AdvanceBatchPrefill passes a parsed response chunk to ObserveBatchPrefill and
