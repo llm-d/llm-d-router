@@ -257,6 +257,7 @@ payload size. Duration is resolved per clip: the `x-llm-d-audio-duration-seconds
 header wins, then the payload itself — exact for PCM WAV, whose header declares a
 byte rate, and payload bytes ÷ the byte rate for anything else — then
 `defaultDuration`, which is what a clip carried by reference falls back to.
+The payload is the `input_audio` data or the data URL of an `audio_url`.
 The rate is the one knob a new tower needs: gemma4's mel front end emits a token
 per 40ms of audio (`tokensPerSecond: 25`), Qwen3-Omni's encoder 13 per 1s chunk
 (`tokensPerSecond: 13`), and both wrap a clip in begin/end markers
