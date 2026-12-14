@@ -61,9 +61,8 @@ that, such as flow control wait. In streaming mode the `ttft` gauge therefore re
 The TTFT SLO counts from the request's arrival at the EPP, so the TTFT SLO violation metrics add
 the time before `PreRequest` to the measured TTFT.
 
-A response that carries an error status (4xx/5xx) records no TTFT and adds no training data: the
-model server rejected the request without running it, so the time to its first byte measures the
-rejection path.
+A response that carries an error status (4xx/5xx, or a non-OK gRPC status) records no TTFT and
+adds no training data.
 
 ## Disaggregated Serving
 

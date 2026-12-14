@@ -20,7 +20,7 @@ package predictedlatency
 import (
 	"context"
 	"errors"
-	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -28,6 +28,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -353,10 +355,14 @@ func processTokenForLatencyPrediction(
 // A rejected request never ran on the model server, so the time to its first
 // byte measures the rejection path rather than the load of the target.
 func responseFailed(headers map[string]string) bool {
+	// A gRPC model server answers :status 200 and reports the outcome in the
+	// grpc-status trailer.
+	if grpcStatus := strings.TrimSpace(headers[grpcframe.HeaderStatus]); grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
+		return true
+	}
 	status := headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
 		status = headers[reqcommon.HeaderStatus]
 	}
-	code, err := strconv.Atoi(status)
-	return err == nil && code >= 400
+	return status != "" && errcommon.ModelServerStatusCode(status) != ""
 }

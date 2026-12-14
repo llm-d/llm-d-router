@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -62,6 +63,9 @@ func TestResponseBody_ErrorStatusSkipsTTFTTraining(t *testing.T) {
 			}, endpoint.GetMetadata())
 
 			assert.Equal(t, tt.wantEntries, countTTFTTrainingEntries(predictor))
+			if tt.wantEntries == 0 {
+				assert.Empty(t, predictor.capturedTrainingEntries, "an error response adds no training entry")
+			}
 			assertRequestReleased(t, router, request, endpoint)
 		})
 	}
@@ -71,11 +75,16 @@ func TestResponseBody_ErrorStatusSkipsTTFTTrainingNonStreaming(t *testing.T) {
 	tests := []struct {
 		name        string
 		status      string
+		grpcStatus  string
 		wantEntries int
 	}{
 		{name: "status_400", status: "400", wantEntries: 0},
 		{name: "status_500", status: "500", wantEntries: 0},
+		{name: "status_503", status: "503", wantEntries: 0},
 		{name: "status_200", status: "200", wantEntries: 1},
+		{name: "unparsable_status", status: "error", wantEntries: 0},
+		{name: "grpc_status_unavailable", status: "200", grpcStatus: "14", wantEntries: 0},
+		{name: "grpc_status_ok", status: "200", grpcStatus: "0", wantEntries: 1},
 	}
 
 	for _, tt := range tests {
@@ -84,12 +93,15 @@ func TestResponseBody_ErrorStatusSkipsTTFTTrainingNonStreaming(t *testing.T) {
 			router.config.StreamingMode = false
 
 			router.ResponseBody(context.Background(), request, &fwkrh.Response{
-				Headers:          statusHeaders(tt.status),
+				Headers:          statusHeadersWithGRPC(tt.status, tt.grpcStatus),
 				EndOfStream:      true,
 				TerminationCause: fwkrh.TerminationCauseNatural,
 			}, endpoint.GetMetadata())
 
 			assert.Equal(t, tt.wantEntries, countTTFTTrainingEntries(predictor))
+			if tt.wantEntries == 0 {
+				assert.Empty(t, predictor.capturedTrainingEntries, "an error response adds no training entry")
+			}
 			assertRequestReleased(t, router, request, endpoint)
 		})
 	}
@@ -106,7 +118,9 @@ func TestResponseFailed(t *testing.T) {
 		{name: "pseudo_status_200", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200"}, want: false},
 		{name: "header_status_502", headers: map[string]string{reqcommon.HeaderStatus: "502"}, want: true},
 		{name: "pseudo_status_wins", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", reqcommon.HeaderStatus: "500"}, want: false},
-		{name: "unparsable_status", headers: map[string]string{reqcommon.PseudoHeaderStatus: "error"}, want: false},
+		{name: "unparsable_status_is_a_server_error", headers: map[string]string{reqcommon.PseudoHeaderStatus: "error"}, want: true},
+		{name: "grpc_status_unavailable", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "14"}, want: true},
+		{name: "grpc_status_ok", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "0"}, want: false},
 		{name: "no_status", headers: nil, want: false},
 	}
 
@@ -152,6 +166,20 @@ func statusHeaders(status string) map[string]string {
 		return nil
 	}
 	return map[string]string{reqcommon.PseudoHeaderStatus: status}
+}
+
+// statusHeadersWithGRPC returns the headers of a gRPC response, whose :status
+// stays 200 while grpc-status carries the outcome.
+func statusHeadersWithGRPC(status, grpcStatus string) map[string]string {
+	headers := statusHeaders(status)
+	if grpcStatus == "" {
+		return headers
+	}
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	headers[grpcframe.HeaderStatus] = grpcStatus
+	return headers
 }
 
 func countTTFTTrainingEntries(predictor *mockPredictor) int {
