@@ -73,6 +73,17 @@ type dispatchReservationReleaser interface {
 	ReleaseDispatchReservation(requestID string)
 }
 
+// callerLeftRecorder is an admission controller that counts a caller that left an admitted request before any
+// response body.
+type callerLeftRecorder interface {
+	RecordCallerLeft(reqCtx *handlers.RequestContext)
+}
+
+// flowCallerLeftRecorder is the flow controller's side of callerLeftRecorder.
+type flowCallerLeftRecorder interface {
+	RecordCallerLeft(key flowcontrol.FlowKey, queued, sinceDispatch time.Duration)
+}
+
 // rejectIfSheddableAndSaturated checks if a request should be immediately rejected.
 func rejectIfSheddableAndSaturated(
 	ctx context.Context,
@@ -295,6 +306,17 @@ func (fcac *FlowControlAdmissionController) Admit(
 func (fcac *FlowControlAdmissionController) ReleaseDispatchReservation(requestID string) {
 	if releaser, ok := fcac.flowController.(dispatchReservationReleaser); ok {
 		releaser.ReleaseDispatchReservation(requestID)
+	}
+}
+
+// RecordCallerLeft reports the flow of reqCtx, the time the request spent in flow control and the time since then
+// when the configured flow controller counts callers that leave before a response.
+func (fcac *FlowControlAdmissionController) RecordCallerLeft(reqCtx *handlers.RequestContext) {
+	if recorder, ok := fcac.flowController.(flowCallerLeftRecorder); ok {
+		queued := reqCtx.FlowControlQueueDuration
+		recorder.RecordCallerLeft(
+			flowcontrol.FlowKey{ID: reqCtx.SchedulingRequest.FairnessID, Priority: reqCtx.Priority},
+			queued, time.Since(reqCtx.RequestReceivedTimestamp)-queued)
 	}
 }
 

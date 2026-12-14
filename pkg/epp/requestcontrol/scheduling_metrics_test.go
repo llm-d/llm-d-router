@@ -20,6 +20,7 @@ package requestcontrol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -28,6 +29,8 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -56,6 +59,52 @@ func (s *schedulingMetricsStream) Recv() (*extProcPb.ProcessingRequest, error) {
 	request := s.requests[0]
 	s.requests = s.requests[1:]
 	return request, nil
+}
+
+// disconnectingStream delivers its requests and then ends as a client that went away does: the stream context
+// is cancelled and Recv returns the cancellation. With disconnect false it ends in a plain EOF instead.
+type disconnectingStream struct {
+	schedulingMetricsStream
+	cancel     context.CancelFunc
+	disconnect bool
+}
+
+func (s *disconnectingStream) Recv() (*extProcPb.ProcessingRequest, error) {
+	if len(s.requests) == 0 && s.disconnect {
+		s.cancel()
+		return nil, status.Error(codes.Canceled, "client disconnected")
+	}
+	return s.schedulingMetricsStream.Recv()
+}
+
+// TestProcessRecordsCallerThatLeftBeforeAnyResponse drives the ext_proc loop: a client that disconnects after its
+// request was dispatched and before any response reaches the admission controller as a caller that left.
+func TestProcessRecordsCallerThatLeftBeforeAnyResponse(t *testing.T) {
+	for _, disconnect := range []bool{true, false} {
+		t.Run(fmt.Sprintf("disconnect=%t", disconnect), func(t *testing.T) {
+			director, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
+			admission := &mockAdmissionController{flowControlled: true}
+			director.admissionController = admission
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stream := &disconnectingStream{cancel: cancel, disconnect: disconnect, schedulingMetricsStream: schedulingMetricsStream{
+				ctx: ctx, requests: []*extProcPb.ProcessingRequest{
+					{Request: &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{{Key: ":path", RawValue: []byte(reqcommon.APITypeChatCompletions.Path())}}}}}},
+					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`), EndOfStream: true}}},
+				}}}
+			server := handlers.NewStreamingServer(nil, director, handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard()), 0)
+
+			_ = server.Process(stream)
+
+			require.Len(t, admission.admitPriorities, 1, "the request should reach admission")
+			if !disconnect {
+				require.Empty(t, admission.callersLeft, "a stream that ends without a client disconnect is not a caller that left")
+				return
+			}
+			require.Len(t, admission.callersLeft, 1)
+			require.NotNil(t, admission.callersLeft[0].TargetPod, "the request was dispatched and scheduled")
+		})
+	}
 }
 
 type apiSurfaceProfile struct {

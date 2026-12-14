@@ -63,6 +63,9 @@ type mockFlowController struct {
 	delay             time.Duration
 	request           flowcontrol.FlowControlRequest
 	releasedRequestID string
+	leftKey           flowcontrol.FlowKey
+	leftQueued        time.Duration
+	leftSinceDispatch time.Duration
 }
 
 func (m *mockFlowController) EnqueueAndWait(
@@ -79,6 +82,39 @@ func (m *mockFlowController) EnqueueAndWait(
 
 func (m *mockFlowController) ReleaseDispatchReservation(requestID string) {
 	m.releasedRequestID = requestID
+}
+
+func (m *mockFlowController) RecordCallerLeft(key flowcontrol.FlowKey, queued, sinceDispatch time.Duration) {
+	m.leftKey, m.leftQueued, m.leftSinceDispatch = key, queued, sinceDispatch
+}
+
+// plainFlowController implements only the required flow controller interface.
+type plainFlowController struct{}
+
+func (plainFlowController) EnqueueAndWait(context.Context, flowcontrol.FlowControlRequest) (fctypes.QueueOutcome, error) {
+	return fctypes.QueueOutcomeDispatched, nil
+}
+
+func TestFlowControlAdmissionController_RecordCallerLeft(t *testing.T) {
+	t.Parallel()
+	const queued, sinceDispatch = 7 * time.Second, 3 * time.Second
+	reqCtx := &handlers.RequestContext{
+		Priority:                 3,
+		SchedulingRequest:        &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		FlowControlQueueDuration: queued,
+		RequestReceivedTimestamp: time.Now().Add(-queued - sinceDispatch),
+	}
+	fc := &mockFlowController{}
+
+	NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{}).RecordCallerLeft(reqCtx)
+
+	require.Equal(t, flowcontrol.FlowKey{ID: "tenant-a", Priority: 3}, fc.leftKey)
+	require.Equal(t, queued, fc.leftQueued)
+	require.InDelta(t, sinceDispatch, fc.leftSinceDispatch, float64(time.Second),
+		"the time since dispatch is the time since receipt less the time in flow control")
+
+	// A flow controller that does not count these callers is left alone.
+	NewFlowControlAdmissionController(plainFlowController{}, "pool", &mocks.MockEndpointCandidates{}).RecordCallerLeft(reqCtx)
 }
 
 func TestFlowControlAdmissionController_ReleaseDispatchReservation(t *testing.T) {

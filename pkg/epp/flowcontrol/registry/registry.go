@@ -142,6 +142,7 @@ var (
 	_ contracts.FlowRegistry             = &FlowRegistry{}
 	_ contracts.PriorityBandControlPlane = &FlowRegistry{}
 	_ contracts.FlowRegistryBackground   = &FlowRegistry{}
+	_ contracts.StandingSweepRegistry    = &FlowRegistry{}
 )
 
 // RegistryOption allows configuring the `FlowRegistry` during initialization.
@@ -233,6 +234,41 @@ func (fr *FlowRegistry) PriorityBandUpdateChannel() <-chan map[int]struct{} {
 // FlowGCTimeout returns the interval between registry garbage collection cycles.
 func (fr *FlowRegistry) FlowGCTimeout() time.Duration {
 	return fr.config.FlowGCTimeout
+}
+
+// minStandingSweepPeriod limits short-budget queue scans to ten per second.
+const minStandingSweepPeriod = 100 * time.Millisecond
+
+// StandingSweepPeriod includes templates that can create bands after the processor starts.
+func (fr *FlowRegistry) StandingSweepPeriod(ordinary time.Duration) time.Duration {
+	fr.mu.RLock()
+	defer fr.mu.RUnlock()
+	period := ordinary
+	consider := func(b *PriorityBandConfig) {
+		if b != nil && b.StandingRequestTTL > 0 {
+			period = min(period, b.StandingRequestTTL)
+		}
+	}
+	consider(fr.config.DefaultPriorityBand)
+	consider(fr.config.DefaultNegativePriorityBand)
+	for _, b := range fr.config.PriorityBands {
+		consider(b)
+	}
+	period = max(period, minStandingSweepPeriod)
+	if period >= ordinary {
+		return 0
+	}
+	return period
+}
+
+// NeedsStandingSweep checks the current band instance before enumerating its active flows.
+func (fr *FlowRegistry) NeedsStandingSweep(priority int, ordinary time.Duration) bool {
+	value, ok := fr.priorityBands.Load(priority)
+	if !ok {
+		return false
+	}
+	short := value.(*priorityBand).config.StandingRequestTTL
+	return short > 0 && short < ordinary
 }
 
 // ApplyDesiredPriorities provisions missing priority bands and removes idle bands no longer desired.

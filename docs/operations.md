@@ -27,8 +27,21 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
   of the inflight-request sizing above. The global `flowControl.maxRequests` / `maxBytes` caps
   default to unlimited, so set a global `maxBytes` under the container memory limit: at the per-band
   default, a handful of bands clears the sizing guidance below before any band cap engages. Lower
-  these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding. A
-  `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
+  these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding.
+  For latency-sensitive bands, set `standingRequestTTL` to shorten the wait once `defaultRequestTTL`
+  starts expiring requests, or once callers have given up on as many requests as the band held queued
+  at its fullest. Until then the band behaves as with `defaultRequestTTL` alone, so bursts and short
+  overloads that the long budget absorbs see no extra 429s. Under a lasting overload the pool serves
+  about the same number of requests with either budget when the first response byte follows dispatch
+  closely, and the short budget decides how long they wait. When callers share a timeout and the
+  first byte is slow, as with non-streaming responses or long prompts, the long budget dispatches
+  each request shortly before its caller leaves, and the pool spends its time on requests it then
+  aborts; the short budget gives that capacity back. It suits bands whose callers stop after a few
+  resends of a 429, as the OpenAI SDKs do after two. Callers that resend until served keep their
+  share of the pool and can wait several times longer for it. This option is off by default
+  because it also shortens waits in bands held behind higher priorities.
+  See the [flow-control tuning guide](../pkg/epp/flowcontrol/README.md#enabling-disabling-and-tuning).
+  A `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.
 - **Sizing Guidelines**:
   - For a request rate of 50 to 100 requests/second with 1k output tokens, EPP requires between **4 GiB and 6 GiB** of memory.

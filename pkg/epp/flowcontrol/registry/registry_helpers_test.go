@@ -764,3 +764,284 @@ func TestDeleteFlow_ReleasesDrainedItemRequestBody(t *testing.T) {
 
 	assert.Equal(t, 1, item.released, "deleteFlow must release request body reservations for unswept drained items")
 }
+
+// newStandingBandHarness builds a registry whose only configured band uses queue-wait budgets of 10s and 2s.
+func newStandingBandHarness(t *testing.T) (*testHarness, *testclock.FakeClock) {
+	t.Helper()
+	long := 10 * time.Second
+	cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(), WithPriorityBand(&PriorityBandConfig{
+		Priority: highPriority, DefaultRequestTTL: &long, StandingRequestTTL: 2 * time.Second,
+	}))
+	require.NoError(t, err)
+	clk := testclock.NewFakeClock(time.Unix(100, 0))
+	return &testHarness{t: t, registry: NewFlowRegistry(cfg, logr.Discard(), withClock(clk))}, clk
+}
+
+func TestStandingBandCoversRefilledFlow(t *testing.T) {
+	h, clk := newStandingBandHarness(t)
+	steady := flowcontrol.FlowKey{ID: "steady", Priority: highPriority}
+	late := flowcontrol.FlowKey{ID: "late", Priority: highPriority}
+	h.synchronizeFlow(steady)
+	h.synchronizeFlow(late)
+
+	h.addItem(steady, 1)
+	enqueued := clk.Now()
+	clk.Step(10 * time.Second)
+	steadyQ, err := h.registry.ManagedQueue(steady)
+	require.NoError(t, err)
+	steadyQ.StandingQueue().LongBudgetExpired(enqueued, clk.Now())
+	clk.Step(time.Second)
+	h.addItem(late, 1)
+	clk.Step(2 * time.Second)
+
+	q, err := h.registry.ManagedQueue(late)
+	require.NoError(t, err)
+	assert.True(t, q.StandingQueue().ExpiryCutoff(clk.Now(), time.Time{}).Equal(clk.Now().Add(-2*time.Second)),
+		"a flow that refilled 2s ago gets the short budget while its band stands")
+}
+
+func TestStandingBandStandsOnceCallersLeftMatchItsQueue(t *testing.T) {
+	const short = 2 * time.Second // of newStandingBandHarness
+	for _, tc := range []struct {
+		name                  string
+		held, left            int
+		queued, sinceDispatch time.Duration
+		wantStanding          bool
+	}{
+		{"fewer_callers_than_requests_held", 3, 2, short, 0, false},
+		{"as_many_callers_as_requests_held", 3, 3, short, short, true},
+		{"no_request_held", 0, 3, short, 0, false},
+		{"queued_for_less_than_the_short_budget", 1, 3, short - time.Nanosecond, 0, false},
+		{"queued_for_less_than_the_time_since_dispatch", 1, 3, 2 * short, 2*short + time.Nanosecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, clk := newStandingBandHarness(t)
+			queue := func(id string) *managedQueue {
+				key := flowcontrol.FlowKey{ID: id, Priority: highPriority}
+				h.synchronizeFlow(key)
+				q, err := h.registry.ManagedQueue(key)
+				require.NoError(t, err)
+				return q.(*managedQueue)
+			}
+			a, b, held := queue("a"), queue("b"), queue("held")
+			for range tc.held {
+				h.addItem(held.key, 1)
+			}
+
+			// The band counts the callers of all its flows against the requests it holds.
+			for i := range tc.left {
+				[]*managedQueue{a, b}[i%2].StandingQueue().CallerLeft(tc.queued, tc.sinceDispatch, clk.Now())
+			}
+
+			// A request queued when a scope starts standing gets one short budget from that moment.
+			now := clk.Now().Add(short)
+			assert.Equal(t, tc.wantStanding, !held.StandingQueue().ExpiryCutoff(now, time.Time{}).IsZero(),
+				"the band's budget covers a flow none of whose callers left")
+			last := []*managedQueue{a, b}[(tc.left-1)%2]
+			assert.Equal(t, tc.wantStanding, !last.standing.state.cutoff(now, time.Time{}).IsZero(),
+				"the flow whose caller left last stands with the band")
+			assert.True(t, held.standing.state.cutoff(now, time.Time{}).IsZero(),
+				"a flow none of whose callers left stands only through its band")
+		})
+	}
+}
+
+func TestStandingBandComparesCallersLeftWithItsFullestQueue(t *testing.T) {
+	const short = 2 * time.Second // of newStandingBandHarness
+	h, clk := newStandingBandHarness(t)
+	key := flowcontrol.FlowKey{ID: "a", Priority: highPriority}
+	h.synchronizeFlow(key)
+	q, err := h.registry.ManagedQueue(key)
+	require.NoError(t, err)
+	standing := func() bool {
+		return !q.StandingQueue().ExpiryCutoff(clk.Now().Add(short), time.Time{}).IsZero()
+	}
+	callersLeave := func(n int) {
+		for range n {
+			q.StandingQueue().CallerLeft(short, 0, clk.Now())
+		}
+	}
+
+	// A burst of six requests is seen at a dispatch, then its tail of four leaves the queue at once.
+	items := make([]flowcontrol.QueueItemAccessor, 0, 6)
+	for range 6 {
+		items = append(items, h.addItem(key, 1))
+	}
+	q.StandingQueue().RecordDispatch(clk.Now(), clk.Now())
+	for _, item := range items[2:] {
+		h.removeItem(key, item)
+	}
+	callersLeave(4)
+	assert.False(t, standing(), "four callers left a queue that held six, although it holds two now")
+
+	callersLeave(1)
+	assert.False(t, standing(), "five callers left a queue that held six")
+	callersLeave(1)
+	assert.True(t, standing(), "as many callers left as the queue held at its fullest")
+}
+
+func TestStandingBandCountsCallersLeftWithinOneBacklog(t *testing.T) {
+	h, clk := newStandingBandHarness(t)
+	key := flowcontrol.FlowKey{ID: "a", Priority: highPriority}
+	h.synchronizeFlow(key)
+	q, err := h.registry.ManagedQueue(key)
+	require.NoError(t, err)
+	hold := func() []flowcontrol.QueueItemAccessor {
+		return []flowcontrol.QueueItemAccessor{h.addItem(key, 1), h.addItem(key, 1), h.addItem(key, 1)}
+	}
+	twoCallersLeave := func() {
+		q.StandingQueue().CallerLeft(5*time.Second, 0, clk.Now())
+		q.StandingQueue().CallerLeft(5*time.Second, 0, clk.Now())
+	}
+
+	items := hold()
+	twoCallersLeave()
+	for _, item := range items {
+		h.removeItem(key, item)
+	}
+	// The band has drained, so the refill starts a new backlog.
+	hold()
+	twoCallersLeave()
+
+	assert.True(t, q.StandingQueue().ExpiryCutoff(clk.Now().Add(2*time.Second), time.Time{}).IsZero(),
+		"callers that left during an earlier backlog do not count against this one")
+}
+
+func TestStandingBandMeasuresItsFullestQueuePerBacklog(t *testing.T) {
+	const short = 2 * time.Second // of newStandingBandHarness
+	for _, tc := range []struct {
+		name string
+		// between ends the first backlog, in which the band held three requests and one caller left.
+		between func(t *testing.T, h *testHarness, clk *testclock.FakeClock, q contracts.ManagedQueue, items []flowcontrol.QueueItemAccessor) time.Time
+	}{
+		{"after_the_band_drained", func(_ *testing.T, h *testHarness, _ *testclock.FakeClock, q contracts.ManagedQueue, items []flowcontrol.QueueItemAccessor) time.Time {
+			for _, item := range items {
+				h.removeItem(q.FlowQueueAccessor().FlowKey(), item)
+			}
+			h.addItem(q.FlowQueueAccessor().FlowKey(), 1)
+			return time.Time{}
+		}},
+		{"after_an_empty_pool", func(t *testing.T, h *testHarness, clk *testclock.FakeClock, q contracts.ManagedQueue, items []flowcontrol.QueueItemAccessor) time.Time {
+			for range 2 {
+				q.StandingQueue().CallerLeft(short, 0, clk.Now())
+			}
+			clk.Step(short)
+			require.False(t, q.StandingQueue().ExpiryCutoff(clk.Now(), time.Time{}).IsZero())
+			endpointsBack := clk.Now()
+			require.True(t, q.StandingQueue().ExpiryCutoff(clk.Now(), endpointsBack).IsZero())
+			for _, item := range items[1:] {
+				h.removeItem(q.FlowQueueAccessor().FlowKey(), item)
+			}
+			return endpointsBack
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, clk := newStandingBandHarness(t)
+			key := flowcontrol.FlowKey{ID: "a", Priority: highPriority}
+			h.synchronizeFlow(key)
+			q, err := h.registry.ManagedQueue(key)
+			require.NoError(t, err)
+			items := []flowcontrol.QueueItemAccessor{h.addItem(key, 1), h.addItem(key, 1), h.addItem(key, 1)}
+			q.StandingQueue().CallerLeft(short, 0, clk.Now())
+
+			regimeSince := tc.between(t, h, clk, q, items)
+			q.StandingQueue().CallerLeft(short, 0, clk.Now())
+
+			assert.False(t, q.StandingQueue().ExpiryCutoff(clk.Now().Add(short), regimeSince).IsZero(),
+				"one caller left the one request the band holds now, whatever it held before")
+		})
+	}
+}
+
+func TestStandingBandCountsCallersLeftAnewAfterAnEmptyPool(t *testing.T) {
+	h, clk := newStandingBandHarness(t)
+	key := flowcontrol.FlowKey{ID: "a", Priority: highPriority}
+	h.synchronizeFlow(key)
+	q, err := h.registry.ManagedQueue(key)
+	require.NoError(t, err)
+	for range 3 {
+		h.addItem(key, 1)
+	}
+	for range 3 {
+		q.StandingQueue().CallerLeft(5*time.Second, 0, clk.Now())
+	}
+	clk.Step(2 * time.Second)
+	require.False(t, q.StandingQueue().ExpiryCutoff(clk.Now(), time.Time{}).IsZero())
+
+	// The pool lost its endpoints and got them back: the band stops standing and counts callers anew.
+	endpointsBack := clk.Now()
+	require.True(t, q.StandingQueue().ExpiryCutoff(clk.Now(), endpointsBack).IsZero())
+	q.StandingQueue().CallerLeft(5*time.Second, 0, clk.Now())
+
+	assert.True(t, q.StandingQueue().ExpiryCutoff(clk.Now().Add(2*time.Second), endpointsBack).IsZero(),
+		"one caller leaving after the endpoints returned does not match the three requests held")
+}
+
+func TestStandingBandRelief(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		queuedBehind int
+		every        time.Duration
+		dispatches   int
+		wantStanding bool
+	}{
+		// The window of recent dispatches is 1s. Every 300ms it holds up to 4 dispatches against 1 queued.
+		{"relief_shorter_than_the_short_budget_is_ignored", 1, 300 * time.Millisecond, 4, true},
+		{"relief_lasting_a_short_budget_ends_the_standing_state", 1, 300 * time.Millisecond, 8, false},
+		// Every 600ms it holds 2 dispatches against 2 queued.
+		{"backlog_equal_to_recent_dispatches_keeps_the_standing_state", 2, 600 * time.Millisecond, 8, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, clk := newStandingBandHarness(t)
+			steady := flowcontrol.FlowKey{ID: "steady", Priority: highPriority}
+			late := flowcontrol.FlowKey{ID: "late", Priority: highPriority}
+			h.synchronizeFlow(steady)
+			h.synchronizeFlow(late)
+			q, err := h.registry.ManagedQueue(steady)
+			require.NoError(t, err)
+
+			queued := []flowcontrol.QueueItemAccessor{h.addItem(steady, 1)}
+			enqueued := []time.Time{clk.Now()}
+			clk.Step(12 * time.Second)
+			q.StandingQueue().LongBudgetExpired(enqueued[0], clk.Now())
+			for range tc.dispatches {
+				for len(queued) <= tc.queuedBehind {
+					queued, enqueued = append(queued, h.addItem(steady, 1)), append(enqueued, clk.Now())
+				}
+				h.removeItem(steady, queued[0])
+				q.StandingQueue().RecordDispatch(enqueued[0], clk.Now())
+				queued, enqueued = queued[1:], enqueued[1:]
+				clk.Step(tc.every)
+			}
+
+			h.addItem(late, 1)
+			clk.Step(2 * time.Second)
+			lateQ, err := h.registry.ManagedQueue(late)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStanding, !lateQ.StandingQueue().ExpiryCutoff(clk.Now(), time.Time{}).IsZero())
+		})
+	}
+}
+
+func TestStandingBandRefillAfterIdleEndsStandingState(t *testing.T) {
+	h, clk := newStandingBandHarness(t)
+	steady := flowcontrol.FlowKey{ID: "steady", Priority: highPriority}
+	h.synchronizeFlow(steady)
+	q, err := h.registry.ManagedQueue(steady)
+	require.NoError(t, err)
+
+	first, second := h.addItem(steady, 1), h.addItem(steady, 1)
+	enqueued := clk.Now()
+	clk.Step(12 * time.Second)
+	q.StandingQueue().LongBudgetExpired(enqueued, clk.Now())
+	h.removeItem(steady, first)
+	q.StandingQueue().RecordDispatch(enqueued, clk.Now())
+	h.removeItem(steady, second)
+	q.StandingQueue().RecordDispatch(enqueued, clk.Now())
+
+	clk.Step(30 * time.Second)
+	h.addItem(steady, 1)
+	clk.Step(2 * time.Second)
+	assert.True(t, q.StandingQueue().ExpiryCutoff(clk.Now(), time.Time{}).IsZero(),
+		"a burst into a band that sat empty gets the long budget")
+}
