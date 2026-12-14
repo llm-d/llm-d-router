@@ -31,7 +31,7 @@ type SetInternalStateRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// Python's `SetInternalStateReq.server_args: Dict[str, int | float]`. The
+	// Python's `SetInternalStateReq.server_args: Dict[str, int | float | None]`. The
 	// key set is the scheduler's (`Scheduler.set_internal_state` rejects
 	// unknown keys), so the object passes through as JSON text.
 	ServerArgs *string `protobuf:"bytes,1,opt,name=server_args,json=serverArgs,proto3,oneof" json:"server_args,omitempty"`
