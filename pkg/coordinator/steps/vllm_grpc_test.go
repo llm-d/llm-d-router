@@ -518,6 +518,41 @@ func TestVLLMGRPC_PrefillMissingNIXLParamsKeepsDecodeCachedTokens(t *testing.T) 
 	require.Nil(t, reqCtx.PrefillCachedTokens, "missing kv_transfer_params under kv-nixl means decode recomputes prompt")
 }
 
+func TestVLLMGRPC_PrefillMissingNIXLParamsReleasesRevision(t *testing.T) {
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
+		w.Header().Set("X-Disagg-Slice", "nvl72-domain-2")
+		grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+			Outputs: &vllmpb.SequenceOutput{
+				FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1},
+			},
+		})
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+	prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+	require.NoError(t, err)
+	p, err := pipeline.NewWithForwardResponseHeaders(
+		[]pipeline.Step{prefillStep}, []string{reqcommon.DisaggregatedRevisionHeaderKey, "x-disagg-slice"})
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-no-nixl-revision",
+		OriginalPath:   vllmpb.Inference_Generate_FullMethodName,
+		ResponseWriter: httptest.NewRecorder(),
+		GRPC: &pipeline.VLLMGRPCRequest{
+			Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			}),
+		},
+	}
+	require.NoError(t, p.Execute(t.Context(), reqCtx))
+
+	forwarded := reqCtx.ForwardedHeaders()
+	require.Equal(t, "nvl72-domain-2", forwarded["x-disagg-slice"])
+	require.NotContains(t, forwarded, reqcommon.DisaggregatedRevisionHeaderKey)
+}
+
 func TestVLLMGRPC_DecodeClassifiesTransportError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
