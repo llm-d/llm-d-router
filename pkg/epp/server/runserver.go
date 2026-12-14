@@ -182,21 +182,14 @@ func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	}, nil, nil, nil, nil, nil)
 }
 
-// SetupWithManager sets up the runner with the given manager.
+// SetupWithManager registers the InferenceObjective and InferenceModelRewrite
+// reconcilers when the EPP serves an InferencePool. The endpoint discovery
+// plugin watches the pool and its Pods.
 func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
-	// Create the controllers and register them with the manager
 	// When PopulateNonLeaderDatastore is set the reconcilers run on every
 	// replica (not just the leader) so non-leaders keep a populated datastore.
 	runOnNonLeaders := r.ControllerCfg.PopulateNonLeaderDatastore
 	if r.ControllerCfg.startCrdReconcilers {
-		if err := (&controller.InferencePoolReconciler{
-			Datastore:       r.Datastore,
-			Reader:          mgr.GetClient(),
-			RunOnNonLeaders: runOnNonLeaders,
-		}).SetupWithManager(mgr); err != nil {
-			return fmt.Errorf("failed setting up InferencePoolReconciler - %w", err)
-		}
-
 		if r.ControllerCfg.hasInferenceObjective {
 			if err := (&controller.InferenceObjectiveReconciler{
 				Datastore:                r.Datastore,
@@ -220,14 +213,6 @@ func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
 				return fmt.Errorf("failed setting up InferenceModelRewriteReconciler - %w", err)
 			}
 		}
-	}
-
-	if err := (&controller.PodReconciler{
-		Datastore:       r.Datastore,
-		Reader:          mgr.GetClient(),
-		RunOnNonLeaders: runOnNonLeaders,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("failed setting up PodReconciler - %w", err)
 	}
 	return nil
 }

@@ -106,9 +106,9 @@ table.
 | POST | `/v1/messages` | served | served | forwards |
 | POST | `/generate` | served | passthrough [1] | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
-| POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough | no route |
+| POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough [6] | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
-| POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough | no route |
+| POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough [6] | no route |
 | not POST | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | passthrough [3] | 405 | terminates `GET /v1/responses` (WebSocket) |
 | not POST | `/generate` | passthrough [3] | passthrough [3] | no route |
 | POST | `/v1/messages/count_tokens` | passthrough | passthrough | forwards |
@@ -124,7 +124,7 @@ table.
 | POST | `/v1/chat/completions/render`, `/v1/completions/render` | passthrough | passthrough | no route |
 | GET, POST, DELETE | `/v1/chat/completions/{id}`, `/v1/chat/completions/{id}/messages` | passthrough [2] | passthrough [2] | no route |
 | GET, POST, DELETE | `/v1/messages/batches` and its sub-paths | passthrough [2] | passthrough [2] | no route |
-| GET, HEAD | `/health` | answered | passthrough | terminates |
+| GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
 | any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
@@ -142,3 +142,10 @@ table.
 5. When `pipeline.worker_protocol` is `grpc`, the coordinator translates HTTP
    `POST /inference/v1/generate` requests and responses to `vllm.Inference` gRPC
    calls. The default `http` protocol forwards HTTP JSON to workers.
+6. The coordinator forwards a gRPC call only for a health check
+   (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`,
+   `/sglang.api.v1.SglangService/HealthCheck`,
+   `/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in
+   `server.grpc_allowed_methods`, and answers every other gRPC method with
+   `PERMISSION_DENIED`. EPP applies the same rule to a method that no parser
+   claims, with `requestHandler.grpcAllowedMethods`.

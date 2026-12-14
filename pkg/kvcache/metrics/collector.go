@@ -173,12 +173,12 @@ var (
 			"Total number of ZMQ subscriber errors", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, "operation"})
 	// LiveOnlySubscribers counts subscribers indexing live events without a
-	// snapshot or replay base after a load failed, from the first such event
+	// snapshot base after a load failed, from the first such event
 	// until the subscriber follows a complete event sequence again or is removed.
 	LiveOnlySubscribers = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_live_only_subscribers",
 		Help: metricsutil.HelpMsgWithStability(
-			"Number of ZMQ subscribers indexing from live events only after a failed snapshot or replay load",
+			"Number of ZMQ subscribers indexing from live events only after a failed snapshot load",
 			compbasemetrics.ALPHA),
 	})
 	// SnapshotLoadDuration observes successful snapshot loads, from the request

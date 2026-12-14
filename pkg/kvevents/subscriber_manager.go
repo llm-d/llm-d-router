@@ -39,7 +39,6 @@ type subscriberEntry struct {
 	cancel           context.CancelFunc
 	endpoint         string
 	sourceEndpoint   string
-	replayEndpoint   string
 	snapshotEndpoint string
 	// done is closed once the subscriber's goroutine has returned.
 	done chan struct{}
@@ -55,12 +54,12 @@ func NewSubscriberManager(pool *Pool) *SubscriberManager {
 }
 
 // EnsureSubscriber ensures a subscriber exists for the given pod.
-// If the subscriber already exists with the same transport, source, replay and
+// If the subscriber already exists with the same transport, source and
 // snapshot endpoints, it's a no-op. If an endpoint changed, the old subscriber is
 // removed and a new one is created.
 func (sm *SubscriberManager) EnsureSubscriber(
 	ctx context.Context,
-	podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter string,
+	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 	remoteSocket bool,
 ) error {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -71,7 +70,7 @@ func (sm *SubscriberManager) EnsureSubscriber(
 	// Check if subscriber already exists
 	if entry, exists := sm.subscribers[podIdentifier]; exists {
 		if entry.endpoint == endpoint && entry.sourceEndpoint == sourceEndpoint &&
-			entry.replayEndpoint == replayEndpoint && entry.snapshotEndpoint == snapshotEndpoint {
+			entry.snapshotEndpoint == snapshotEndpoint {
 			// Subscriber already exists with the same endpoint, nothing to do
 			log.FromContext(ctx).V(logging.TRACE).Info("Subscriber already exists", "podIdentifier", podIdentifier, "endpoint", endpoint)
 			return nil
@@ -83,8 +82,8 @@ func (sm *SubscriberManager) EnsureSubscriber(
 			"newEndpoint", endpoint,
 			"oldSourceEndpoint", entry.sourceEndpoint,
 			"newSourceEndpoint", sourceEndpoint,
-			"oldReplayEndpoint", entry.replayEndpoint,
-			"newReplayEndpoint", replayEndpoint)
+			"oldSnapshotEndpoint", entry.snapshotEndpoint,
+			"newSnapshotEndpoint", snapshotEndpoint)
 		sm.retireSubscriber(entry)
 		delete(sm.subscribers, podIdentifier)
 		if err := ctx.Err(); err != nil {
@@ -99,7 +98,7 @@ func (sm *SubscriberManager) EnsureSubscriber(
 	// Create new subscriber
 	debugLogger.Info("Creating new subscriber", "podIdentifier", podIdentifier, "endpoint", endpoint)
 	subscriber := newZMQSubscriber(
-		sm.pool, podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter, remoteSocket)
+		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 	subscriber.replayTimers = sm.replayTimers
 
 	// Create a context and start subscriber
@@ -119,7 +118,6 @@ func (sm *SubscriberManager) EnsureSubscriber(
 		cancel:           cancel,
 		endpoint:         endpoint,
 		sourceEndpoint:   sourceEndpoint,
-		replayEndpoint:   replayEndpoint,
 		snapshotEndpoint: snapshotEndpoint,
 		done:             done,
 	}
@@ -151,14 +149,14 @@ func (sm *SubscriberManager) RemoveSubscriber(ctx context.Context, podIdentifier
 }
 
 // RequestResync asks the subscribers of a serving endpoint to reset its
-// consumers and load the publisher's state again from its snapshot or replay
-// buffer. A subscriber with neither endpoint has no state to load and keeps
-// its stream as is.
+// consumers and load the publisher's state again from its snapshot. A
+// subscriber without a snapshot endpoint has no state to load and keeps its
+// stream as is.
 func (sm *SubscriberManager) RequestResync(sourceEndpoint string) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	for _, entry := range sm.subscribers {
-		if entry.sourceEndpoint == sourceEndpoint && (entry.replayEndpoint != "" || entry.snapshotEndpoint != "") {
+		if entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
 			entry.subscriber.resync.Store(true)
 		}
 	}

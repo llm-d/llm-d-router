@@ -128,11 +128,11 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 		// DeepSeek V3.1 and Granite 3.2 templates take a boolean
 		// chat_template_kwargs={"thinking": true}.
 		if enableThinking == nil {
-			enableThinking = boolPtrFromAny(kwArgs["thinking"])
+			enableThinking = boolPtrFromAny(kwArgs[reqcommon.FieldChatTemplateThinking])
 		}
 		// DeepSeek V4 activation: extra_body={"thinking":{"type":"enabled"|"disabled"}}.
 		if enableThinking == nil {
-			if m, ok := kwArgs["thinking"].(map[string]any); ok {
+			if m, ok := kwArgs[reqcommon.FieldChatTemplateThinking].(map[string]any); ok {
 				switch stringFromAny(m["type"]) {
 				case "enabled":
 					t := true

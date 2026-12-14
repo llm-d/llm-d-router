@@ -54,7 +54,7 @@ func WithAttributionHandoff(next http.Handler) http.Handler {
 		r.Header.Del(FairnessSourceHandoffHeader)
 
 		switch source {
-		case AttributionSourceHeader, AttributionSourceAgentIdentity, AttributionSourceDerivedRoot:
+		case AttributionSourceHeader, AttributionSourceAgentIdentity, AttributionSourceDerivedRoot, AttributionSourceTenantKey:
 		default:
 			id = ""
 		}

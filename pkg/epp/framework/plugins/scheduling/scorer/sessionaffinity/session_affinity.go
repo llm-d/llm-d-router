@@ -97,10 +97,14 @@ func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (pl
 	if err := plugin.ValidateProfileName(handle, params.ProfileName); err != nil {
 		return nil, fmt.Errorf("invalid profileName of the '%s' scorer - %w", SessionAffinityType, err)
 	}
+	s, err := newStrategy(params, handle)
+	if err != nil {
+		return nil, fmt.Errorf("invalid parameters of the '%s' scorer - %w", SessionAffinityType, err)
+	}
 
 	return &SessionAffinity{
 		typedName: plugin.TypedName{Type: SessionAffinityType, Name: name},
-		strategy:  newStrategy(params, handle),
+		strategy:  s,
 	}, nil
 }
 
@@ -128,11 +132,11 @@ type strategy interface {
 	responseHeader(ctx context.Context, request *scheduling.InferenceRequest, response *fwkrh.Response, targetPod *datalayer.EndpointMetadata)
 }
 
-func newStrategy(params parameters, handle plugin.Handle) strategy {
+func newStrategy(params parameters, handle plugin.Handle) (strategy, error) {
 	if params.Strategy == StrategySessionID {
 		return newSessionIDHeaderStrategy(params, handle)
 	}
-	return newEncodedEndpointHeaderStrategy(params)
+	return newEncodedEndpointHeaderStrategy(params), nil
 }
 
 // SessionAffinity is a routing scorer that routes a session's requests to the

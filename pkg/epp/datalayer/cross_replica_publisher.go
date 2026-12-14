@@ -436,7 +436,7 @@ func (p *crossReplicaPublisher) handleEndpointEvent(ctx context.Context, event f
 		return
 	}
 	endpointID := event.Endpoint.GetMetadata().GetNamespacedName().String()
-	event.Endpoint.GetAttributes().Put(spec.AttributeKey, &fwkdl.DynamicAttribute{
+	fwkdl.NewSlot[*fwkdl.DynamicAttribute](spec.AttributeKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
 		Get: func() fwkdl.Cloneable {
 			value, ok, err := p.get(ctx, spec, endpointID)
 			if err != nil || !ok {

@@ -1802,6 +1802,18 @@ func TestPluginFactory_NullKVEventsConfigUsesDefaults(t *testing.T) {
 	require.Equal(t, kvevents.DefaultConfig(), p.kvEventsConfig)
 }
 
+// A config that still sets the deprecated replaySocketPort loads.
+func TestPluginFactory_AcceptsDeprecatedReplaySocketPort(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	handle := plugin.NewEppHandle(ctx, nil)
+	raw := json.RawMessage(`{"kvEventsConfig":{"discoverPods":true,"podDiscoveryConfig":{"socketPort":5557,"replaySocketPort":5558}}}`)
+
+	result, err := PluginFactory("test", plugin.StrictDecoder(raw), handle)
+	require.NoError(t, err)
+	p := result.(*Producer)
+	defer p.subscribersManager.Shutdown(ctx)
+}
+
 // A non-positive kvEventsConfig.concurrency fails plugin creation with a
 // config error naming the field.
 func TestPluginFactory_RejectsNonPositiveKVEventsConcurrency(t *testing.T) {
@@ -1838,6 +1850,44 @@ func TestPluginFactory_GlobalZMQEndpointGuard(t *testing.T) {
 
 	require.Equal(t, "tcp://0.0.0.0:0", p.kvEventsConfig.ZMQEndpoint)
 	require.True(t, p.kvEventsConfig.AllowUntrustedPublishers)
+}
+
+// A configured kvCacheBackendConfigs list replaces the defaults: an entry
+// without a weight scores 0 whatever default sits at the same index.
+func TestConfigParser_KVCacheBackendConfigsReplaceDefaults(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want []*kvcache.KVCacheBackendConfig
+	}{
+		{
+			name: "entry_without_weight_after_gpu",
+			raw:  `{"indexerConfig":{"kvCacheBackendConfigs":[{"name":"gpu","weight":1.0},{"name":"storage","tailOnly":true}]}}`,
+			want: []*kvcache.KVCacheBackendConfig{
+				{Name: "gpu", Weight: 1.0},
+				{Name: "storage", TailOnly: true},
+			},
+		},
+		{
+			name: "single_entry_without_weight",
+			raw:  `{"indexerConfig":{"kvCacheBackendConfigs":[{"name":"cpu_pinned"}]}}`,
+			want: []*kvcache.KVCacheBackendConfig{
+				{Name: "cpu_pinned"},
+			},
+		},
+		{
+			name: "field_absent_keeps_defaults",
+			raw:  `{"indexerConfig":{"kvBlockIndexConfig":{"enableMetrics":true}}}`,
+			want: kvcache.DefaultKVCacheBackendConfig(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ConfigParser(plugin.StrictDecoder(json.RawMessage(tt.raw)), nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.(PluginConfig).IndexerConfig.BackendConfigs)
+		})
+	}
 }
 
 // Key built from string literals so an upstream rename trips the test.
@@ -1957,19 +2007,19 @@ func TestNewAcceptsRegisteredKVEventEngineType(t *testing.T) {
 }
 
 type fakeSubscriberManager struct {
-	ids             []string
-	sourceEndpoints []string
-	endpoints       []string
-	replayEndpoints []string
+	ids               []string
+	sourceEndpoints   []string
+	endpoints         []string
+	snapshotEndpoints []string
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
-	id, sourceEndpoint, endpoint, replayEndpoint, _, _ string,
+	id, sourceEndpoint, endpoint, snapshotEndpoint, _ string,
 	_ bool,
 ) error {
 	f.ids = append(f.ids, id)
-	f.replayEndpoints = append(f.replayEndpoints, replayEndpoint)
+	f.snapshotEndpoints = append(f.snapshotEndpoints, snapshotEndpoint)
 	f.sourceEndpoints = append(f.sourceEndpoints, sourceEndpoint)
 	f.endpoints = append(f.endpoints, endpoint)
 	return nil

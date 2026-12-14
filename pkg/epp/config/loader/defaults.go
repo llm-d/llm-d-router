@@ -181,11 +181,12 @@ func ensureSchedulingLayerWithRegistration(
 ) error {
 	if len(cfg.SchedulingProfiles) == 0 {
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
-		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
-		for name, p := range allPlugins {
-			switch p.(type) {
+		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins, in
+		// configuration order since filters run in profile order.
+		for _, spec := range cfg.Plugins {
+			switch allPlugins[spec.Name].(type) {
 			case fwksched.Filter, fwksched.Scorer, fwksched.Picker:
-				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: name})
+				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: spec.Name})
 			}
 		}
 		cfg.SchedulingProfiles = []configapiv1.SchedulingProfile{defaultProfile}
@@ -450,7 +451,7 @@ func registerDefaultPlugin(
 		return fmt.Errorf("plugin type '%s' not found in registry", pluginType)
 	}
 
-	plugin, err := factory(name, nil, handle) // default plugins have no parameters
+	plugin, err := factory(name, fwkplugin.StrictDecoder(nil), handle) // default plugins have no parameters
 	if err != nil {
 		return fmt.Errorf("failed to instantiate default plugin '%s': %w", name, err)
 	}

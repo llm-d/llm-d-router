@@ -181,7 +181,7 @@ func (s *EncodeStep) executeOne(
 ) (map[string]any, http.Header, error) {
 	logger = logger.WithValues("index", index)
 
-	bodyBytes, err := reqcommon.MarshalRequestBody(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		err = fmt.Errorf("encode[%d]: marshal: %w", index, err)
 		logger.Error(err, "encode fanout marshal")
@@ -195,7 +195,7 @@ func (s *EncodeStep) executeOne(
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
 		path:     path,
-		body:     bodyBytes,
+		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
 	})
 	if err != nil {
