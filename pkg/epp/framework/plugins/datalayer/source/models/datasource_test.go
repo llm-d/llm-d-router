@@ -122,7 +122,7 @@ func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 	src := p.(fwkdl.PollingDispatcher)
 	for i := range 2 {
 		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
-			ID:          types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", i)},
+			ID: types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", i)},
 			// Address:Port and MetricsHost both name the server, so the test
 			// holds whichever one the source dials.
 			Address:     host,
