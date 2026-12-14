@@ -262,7 +262,7 @@ type RequestContext struct {
 	// as the status on the end-of-stream response headers, so response
 	// plugins classify the request as they would a response with that status.
 	ResponseStreamErrorStatus int
-	requestRunning            bool
+	runningRequestsGauge      prometheus.Gauge
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -824,8 +824,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				span.SetStatus(otelcodes.Error, reqCtx.responseStatusCode)
 			}
 		}
-		if reqCtx.requestRunning {
-			metrics.DecRunningRequests(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+		if reqCtx.runningRequestsGauge != nil {
+			reqCtx.runningRequestsGauge.Dec()
 		}
 
 		// If we scheduled a pod (TargetPod != nil) but never marked the response  as complete (e.g. error, disconnect,
@@ -1567,8 +1567,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		logger.V(logutil.DEFAULT).Info("EPP sent request body response(s) to proxy", "modelName", r.IncomingModelName, "targetModelName", r.TargetModelName)
 		r.requestState = bodyRequestResponsesComplete
 		fairnessID, priority := extractFairnessAndPriority(r)
-		metrics.IncRunningRequests(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
-		r.requestRunning = true
+		r.runningRequestsGauge = metrics.TrackRunningRequest(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
 		// Dump the response so a new stream message can begin
 		r.reqBodyResp = nil
 		r.releaseRequestBody()
