@@ -20,6 +20,7 @@ package predictedlatency
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -28,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -141,6 +143,9 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 	completionOnly := response.EndOfStream &&
 		response.TerminationCause != "" &&
 		response.TerminationCause != fwkrh.TerminationCauseNatural
+	// A model server that rejects a request answers in milliseconds, so the
+	// response carries no TTFT or TPOT to learn from.
+	failed := responseFailed(response.Headers)
 	now := time.Now()
 	predictedLatencyCtx, err := pl.getPredictedLatencyContextForRequest(request)
 	if err != nil {
@@ -150,7 +155,7 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 	}
 
 	if predictedLatencyCtx.ttft == 0 {
-		if pl.config.StreamingMode && !response.EndOfStream {
+		if pl.config.StreamingMode && !response.EndOfStream && !failed {
 			processFirstTokenForLatencyPrediction(ctx, pl.latencypredictor, pl.config.StreamingMode, pl.config.EndpointRoleLabel, predictedLatencyCtx, now)
 		}
 	} else if !completionOnly {
@@ -158,7 +163,7 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 	}
 
 	if response.EndOfStream {
-		if !pl.config.StreamingMode && !completionOnly {
+		if !pl.config.StreamingMode && !completionOnly && !failed {
 			processFirstTokenForLatencyPrediction(ctx, pl.latencypredictor, pl.config.StreamingMode, pl.config.EndpointRoleLabel, predictedLatencyCtx, now)
 		}
 
@@ -342,4 +347,16 @@ func processTokenForLatencyPrediction(
 
 	predictedLatencyCtx.lastTokenTimestamp = now
 	refreshLastSeenMetrics(ctx, predictedLatencyCtx)
+}
+
+// responseFailed reports whether the response headers carry an error status.
+// A rejected request never ran on the model server, so the time to its first
+// byte measures the rejection path rather than the load of the target.
+func responseFailed(headers map[string]string) bool {
+	status := headers[reqcommon.PseudoHeaderStatus]
+	if status == "" {
+		status = headers[reqcommon.HeaderStatus]
+	}
+	code, err := strconv.Atoi(status)
+	return err == nil && code >= 400
 }
