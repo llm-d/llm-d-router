@@ -84,6 +84,7 @@ const (
 	prefillRetryBackoff       = "prefill-retry-backoff"
 	prefillTimeout            = "prefill-timeout"
 	decodeHeaderTimeout       = "decode-header-timeout"
+	prefillKeepaliveInterval  = "prefill-keepalive-interval"
 	prefillerPathRewrite      = "prefiller-path-rewrite"
 	decodeChunkSize           = "decode-chunk-size"
 	inlineConfiguration       = "configuration"
@@ -150,6 +151,7 @@ type yamlConfiguration struct {
 	PrefillRetryBackoff        string   `json:"prefill-retry-backoff,omitempty"`
 	PrefillTimeout             string   `json:"prefill-timeout,omitempty"`
 	DecodeHeaderTimeout        string   `json:"decode-header-timeout,omitempty"`
+	PrefillKeepaliveInterval   string   `json:"prefill-keepalive-interval,omitempty"`
 	DecodeChunkSize            int      `json:"decode-chunk-size,omitempty"`
 	Tracing                    *bool    `json:"tracing,omitempty"`
 	EnableToolCallingTelemetry *bool    `json:"enable-tool-calling-telemetry,omitempty"`
@@ -390,6 +392,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
 	fs.DurationVar(&opts.DecodeHeaderTimeout, decodeHeaderTimeout, opts.DecodeHeaderTimeout, "timeout for the decoder's response headers on a streaming HTTP nixlv2 decode request, sent after prefill completes; when it expires the sidecar cancels decode and answers 504; 0 means no timeout (default)")
+	fs.DurationVar(&opts.PrefillKeepaliveInterval, prefillKeepaliveInterval, opts.PrefillKeepaliveInterval, "nixlv2 only: interval of the SSE comment lines sent to a streaming client while prefill runs, for proxies that close a connection idle for longer; the first line commits a 200, so a later failure is sent as an SSE error event; 0 sends none (default)")
 	fs.StringArrayVar(&opts.prefillerPathRewrites, prefillerPathRewrite, opts.prefillerPathRewrites,
 		"rewrite the path of prefill requests, as <exact|prefix>:<from>=<to>; repeat for more rules. "+
 			"Rules apply in order and the first match wins, so list specific rules first. "+
@@ -715,6 +718,9 @@ func (opts *Options) Validate() error {
 	if opts.DecodeHeaderTimeout < 0 {
 		return fmt.Errorf("--decode-header-timeout must be non-negative (0 means no timeout), got %v", opts.DecodeHeaderTimeout)
 	}
+	if opts.PrefillKeepaliveInterval < 0 {
+		return fmt.Errorf("--%s must be non-negative (0 sends none), got %v", prefillKeepaliveInterval, opts.PrefillKeepaliveInterval)
+	}
 	if err := validatePathRewrites(opts.PrefillerPathRewrites); err != nil {
 		return fmt.Errorf("--%s: %w", prefillerPathRewrite, err)
 	}
@@ -966,6 +972,15 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 				decodeHeaderTimeout, cfg.DecodeHeaderTimeout, err, opts.DecodeHeaderTimeout)
 		} else {
 			opts.DecodeHeaderTimeout = d
+		}
+	}
+	if cfg.PrefillKeepaliveInterval != "" && !opts.isFlagSet(prefillKeepaliveInterval) {
+		d, err := time.ParseDuration(cfg.PrefillKeepaliveInterval)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
+				prefillKeepaliveInterval, cfg.PrefillKeepaliveInterval, err, opts.PrefillKeepaliveInterval)
+		} else {
+			opts.PrefillKeepaliveInterval = d
 		}
 	}
 	if cfg.DecodeChunkSize != 0 && !opts.isFlagSet(decodeChunkSize) {
