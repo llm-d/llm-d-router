@@ -1531,6 +1531,24 @@ func TestAudioEstimator_WAVDataURL(t *testing.T) {
 	assert.Equal(t, bare.Prompts[0].MultiModalFeatures[0].Length, dataURL.Prompts[0].MultiModalFeatures[0].Length)
 }
 
+// TestAudioEstimator_AudioURLDataURL asserts an audio_url carrying a data URL
+// takes its duration from the payload, as input_audio does, while a URL the
+// model server fetches still falls back to the default duration.
+func TestAudioEstimator_AudioURLDataURL(t *testing.T) {
+	clip := wavBase64(16000, 1, 48000) // 1.5s
+
+	inline, err := estimateBackend{}.produce(context.Background(), chatInputAudioBody(clip, "wav"))
+	require.NoError(t, err)
+	dataURL, err := estimateBackend{}.produce(context.Background(), chatAudioURLBody("data:audio/wav;base64,"+clip))
+	require.NoError(t, err)
+	remote, err := estimateBackend{}.produce(context.Background(), chatAudioURLBody("https://example.com/speech.wav"))
+	require.NoError(t, err)
+
+	assert.Equal(t, audioTokens(1.5), dataURL.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, inline.Prompts[0].MultiModalFeatures[0].Length, dataURL.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, audioTokens(defaultAudioDuration), remote.Prompts[0].MultiModalFeatures[0].Length)
+}
+
 // TestAudioEstimator_WAVByteRateFromHeader asserts the duration comes from the
 // byte rate the payload declares, not from an assumed one: the same 176400-byte
 // clip is 5.5125s as 16kHz mono and 1s as 44.1kHz 16-bit stereo.

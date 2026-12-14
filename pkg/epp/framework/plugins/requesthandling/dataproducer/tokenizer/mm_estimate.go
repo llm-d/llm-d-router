@@ -430,8 +430,9 @@ func newAudioEstimator(cfg *estimateConfig) audioEstimator {
 }
 
 // placeholderCount estimates placeholder tokens for audio content. data is the
-// inline base64 payload of an input_audio block and is empty for a clip carried
-// by URL. Always >= 1 so every clip carries weight.
+// inline base64 payload of an input_audio block or the data URL of an audio_url
+// block, and is empty for a clip the model server fetches. Always >= 1 so every
+// clip carries weight.
 func (e audioEstimator) placeholderCount(data string, meta audioMetadata) int {
 	return e.tokensForDuration(e.durationSeconds(data, meta))
 }
