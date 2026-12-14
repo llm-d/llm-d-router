@@ -45,9 +45,10 @@ const (
 	// server, less the DeferredQueueSize attribute when the extractor
 	// publishes one.
 	MetricWaitingQueue = "waiting-queue"
-	// MetricInFlightRequests is the sum of running count and waiting queue size reported
-	// by the model server.
-	MetricInFlightRequests = "in-flight-requests"
+	// MetricTotalRequests is the sum of the running request count and the raw
+	// waiting queue size reported by the model server, without subtracting
+	// DeferredQueueSize.
+	MetricTotalRequests = "total-requests"
 	// MetricKVCacheUtilization is the KV cache usage fraction (0 to 1) reported
 	// by the model server.
 	MetricKVCacheUtilization = "kv-cache-utilization"
@@ -106,10 +107,10 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 	}
 	for _, cond := range params.Conditions {
 		switch cond.Metric {
-		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricInFlightRequests, MetricKVCacheUtilization:
+		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests, MetricKVCacheUtilization:
 		default:
 			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, %q, got %q",
-				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricInFlightRequests,
+				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests,
 				MetricKVCacheUtilization, cond.Metric)
 		}
 		if cond.MaxValue == nil {
@@ -138,8 +139,8 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 // dropped when any condition's metric exceeds its maximum. The metrics are
 // the in-flight request count tracked by the EPP (produced by the
 // inflight-load-producer data producer) and the model-server-reported running
-// requests, waiting queue size, and KV cache utilization. Endpoints missing a
-// metric are treated as having a zero value for it.
+// requests, waiting queue size, their sum, and KV cache utilization. Endpoints
+// missing a metric are treated as having a zero value for it.
 type UtilizationFilter struct {
 	typedName           plugin.TypedName
 	inFlightLoadDataKey plugin.DataKey
@@ -217,7 +218,7 @@ func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling
 		return float64(metrics.RunningRequestsSize)
 	case MetricWaitingQueue:
 		return attrmetrics.EffectiveWaitingQueueSize(metrics.WaitingQueueSize, endpoint)
-	case MetricInFlightRequests:
+	case MetricTotalRequests:
 		return float64(metrics.WaitingQueueSize) + float64(metrics.RunningRequestsSize)
 	case MetricKVCacheUtilization:
 		return metrics.KVCacheUsagePercent
