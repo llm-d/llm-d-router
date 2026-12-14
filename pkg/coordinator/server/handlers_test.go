@@ -800,12 +800,16 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Set(reqcommon.PeerTopologyHeaderKey, "host=attacker,zone=evil")
 	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
 	req.Header.Set("Prefer", "if-available")
+	req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 	req.Header.Set("x-user-data", "keep-me")
 	rec := httptest.NewRecorder()
 	srv.handleInference(rec, req)
 
 	if step.captured == nil {
 		t.Fatal("pipeline step did not run")
+	}
+	if got := step.captured.OriginalHeaders.Values(reqcommon.RenderFingerprintHeaderKey); len(got) != 0 {
+		t.Fatalf("client-supplied x-render-fingerprint must be stripped, got %q", got)
 	}
 	if got := step.captured.OriginalHeaders.Get(reqcommon.PeerTopologyHeaderKey); got != "" {
 		t.Fatalf("client-supplied x-llm-d-peer-topology must be stripped, got %q", got)
