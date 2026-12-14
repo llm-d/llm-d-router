@@ -31,6 +31,7 @@ The mechanisms for acting on KV ahead of a request already exist:
 - **Blocks move between vLLM engines' CPU tiers, but only on a request.** vLLM's built-in P2P tier pulls blocks from a peer engine's CPU tier into the local one when a request that needs them arrives. In llm-d, the router's `p2p-source-producer` picks that peer and names it on the request.
 - **Out-of-band migration between vLLM engines' CPU tiers is proposed.** llm-d-router #2409 copies blocks from one vLLM engine's CPU tier to another's with no request in flight. It builds on that same P2P tier and on the connector control RPC.
 - **`kv.*` actions are for custom tiers.** vLLM does not act on them itself. A secondary tier is a KV store that a deployment adds behind the engine's CPU offload. vLLM forwards `kv.*` actions to it untouched (vLLM #53624). At least one such tier handles `kv.fetch` in the version vLLM CI pins today. On its main branch it implements the full set: `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain` and `kv.invalidate`.
+- **SGLang accepts the same envelope, with fewer actions.** It has no `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. The router can see SGLang's blocks through KV events. It cannot retain or release them with hints today.
 - **One KV policy plugin exists.** `selective-kv-policy` (llm-d-router #2833) switches KV loading and offloading for each request. It is one plugin with a fixed set of modes, and it acts only on the request path.
 - **Shared node pools are proposed.** llm-d #3047 adds them as another place blocks can land.
 
@@ -266,7 +267,7 @@ plugins:
     parameters:
       locations:                         # kinds of location it handles
         engine-cpu:
-          engine: vllm                   # or sglang
+          engine: vllm
           budget:                        # enforced per engine
             retainedBytes: 16Gi
             concurrentTransfers: 4
