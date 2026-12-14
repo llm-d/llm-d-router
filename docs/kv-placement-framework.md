@@ -31,6 +31,7 @@ The mechanisms for acting on KV ahead of a request already exist:
 - **Blocks move between vLLM engines' CPU tiers, but only on a request.** vLLM's built-in P2P tier pulls blocks from a peer engine's CPU tier into the local one when a request that needs them arrives. In llm-d, the router's `p2p-source-producer` picks that peer and names it on the request.
 - **Out-of-band migration between vLLM engines' CPU tiers is proposed.** llm-d-router #2409 copies blocks from one vLLM engine's CPU tier to another's with no request in flight. It builds on that same P2P tier and on the connector control RPC.
 - **`kv.*` actions are for custom tiers.** vLLM does not act on them itself. A secondary tier is a KV store that a deployment adds behind the engine's CPU offload. vLLM forwards `kv.*` actions to it untouched (vLLM #53624). At least one such tier handles `kv.fetch` in the version vLLM CI pins today. On its main branch it implements the full set: `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain` and `kv.invalidate`.
+- **Retention hints with a priority are proposed in vLLM.** vLLM #59714 defines `vllm.set_priority` and `vllm.clear_priority`. Each names blocks, a priority, a time to live and a tier: GPU, CPU or storage. vLLM #38514 implements them for GPU memory. Both are open.
 - **SGLang accepts the same envelope, with fewer actions.** It has no `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. The router can see SGLang's blocks through KV events. It cannot retain or release them with hints today.
 - **One KV policy plugin exists.** `selective-kv-policy` (llm-d-router #2833) switches KV loading and offloading for each request. It is one plugin with a fixed set of modes, and it acts only on the request path.
 - **Shared node pools are proposed.** llm-d #3047 adds them as another place blocks can land.
@@ -49,7 +50,7 @@ This doc draws on two earlier llm-d docs: [KV-Cache Orchestration for Agentic In
 
 The configured policies share one data layer. The executor is the only part that reaches a KV location. A badly behaved policy can spend its budget, but it cannot hoard memory or flood the network.
 
-Placement and retention actions manage the tiers outside accelerator memory: engine CPU offload, node pools and shared stores. Accelerator memory stays under the engine's control. The router only observes it, through KV events, for routing.
+Placement and retention actions manage the tiers outside accelerator memory: engine CPU offload, node pools and shared stores. Accelerator memory stays under the engine's control. The router only observes it, through KV events, for routing. If vLLM #59714 and #38514 land, a handler could also send retention hints for GPU memory.
 
 ### KV locations
 
@@ -225,7 +226,7 @@ Policies and the executor agree on these guarantees. Queueing, scheduling, retri
 
 1. **Residency is separate from readers.** A shared copy is resident once. It is credited to every engine that can read it, weighted by that location's tier.
 2. **A migrate is complete only when the destination confirms it.** Confirmation is a KV event or the location's completion report. Acceptance is never reported as completion.
-3. **Retention is a lease, and removal is explicit.** `retain` is a TTL that lapses unless renewed. It carries the priority of the request that set it, which EPP already resolves from the request's `InferenceObjective`. The executor uses that priority to choose which leases to renew first when it is over budget. vLLM's CPU tier applies only the TTL today, so ranking inside the engine needs a priority in its lease. `demote` clears the protection and removes nothing. `release` removes. It does not drop a block that another live lease still holds, so releasing one session keeps a prefix it shares with another. Clearing a lease, as `cpu.release` does, is not removal. Release never interrupts an active read. A retain is a preference, not a hard pin. Under memory pressure the tier can still evict, so no policy can starve engines of memory.
+3. **Retention is a lease, and removal is explicit.** `retain` is a TTL that lapses unless renewed. It carries the priority of the request that set it, which EPP already resolves from the request's `InferenceObjective`. The executor uses that priority to choose which leases to renew first when it is over budget. vLLM's CPU tier applies only the TTL today, so ranking inside the engine needs a priority in its lease. vLLM #59714 proposes one, as a `vllm.set_priority` hint. `demote` clears the protection and removes nothing. `release` removes. It does not drop a block that another live lease still holds, so releasing one session keeps a prefix it shares with another. Clearing a lease, as `cpu.release` does, is not removal. Release never interrupts an active read. A retain is a preference, not a hard pin. Under memory pressure the tier can still evict, so no policy can starve engines of memory.
 4. **Ordering is the executor's.** The executor decides the order in which pending intents run. Every intent names its session and, where llm-d #3175 provides it, the session's actor generation and revision. The executor rejects an intent from an older generation before it compares revisions. A late release for a deleted actor then cannot undo a retain for a new actor with the same name. Block hashes cannot stand in for the session, because sessions share prefixes. The executor derives engine lease keys from the session.
 5. **A location has a stable identity, and it reports when its contents are gone.** An engine restart is one case. The location's residency is then cleared, and operations against it are cancelled.
 6. **Intents are declarative and safe to repeat.** A policy states an outcome. The executor handles repeated equivalent intents idempotently. A repeated retain may renew its lease, and it creates nothing new. The executor removes duplicate pending operations. A superseded intent cannot override a newer decision.
@@ -323,6 +324,7 @@ Proposed sizing, to be confirmed with owners:
 * vLLM #70151 / #71189: CPU-tier retention leases and invalidate
 * vLLM #71018: lossless JSON forms (`payload_json`) for gRPC `Struct` fields, fixing 64-bit `block_hashes` (bug #68216)
 * vLLM #68331: generic control RPC channel (`POST /v1/kv_connector/rpc`)
+* vLLM #59714 / #38514: `vllm.set_priority` hint contract, and priority-based retention in GPU memory (open)
 * llm-d guide: tiered prefix cache
 * llm-d-router #1979: session-centric prefix-cache affinity and KV-lifecycle orchestration (RFC)
 * llm-d-router #2273: cost-aware P2P KV pulls and KV leases
