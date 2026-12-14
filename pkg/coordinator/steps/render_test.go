@@ -545,26 +545,14 @@ func TestRenderStep_RunsEvenWithNoMultimodal(t *testing.T) {
 	}
 }
 
-// renderStubCountingCalls answers every render request with one image feature
-// per hash and counts the requests it receives.
-func renderStubCountingCalls(t *testing.T, calls *atomic.Int32, hashes []string) *httptest.Server {
+// renderStubCountingCalls answers every render request with token_ids and no
+// features, and counts the requests it receives.
+func renderStubCountingCalls(t *testing.T, calls *atomic.Int32) *httptest.Server {
 	t.Helper()
-	placeholders := make([]any, len(hashes))
-	kwargs := make([]string, len(hashes))
-	for i := range hashes {
-		placeholders[i] = map[string]any{"offset": 1, "length": 2}
-		kwargs[i] = "dGVuc29y"
-	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"token_ids": []int{1, 32000, 32000, 2345},
-			"features": map[string]any{
-				"mm_hashes":       map[reqcommon.Modality][]string{reqcommon.ModalityImage: hashes},
-				"mm_placeholders": map[reqcommon.Modality][]any{reqcommon.ModalityImage: placeholders},
-				"kwargs_data":     map[reqcommon.Modality][]string{reqcommon.ModalityImage: kwargs},
-			},
-		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token_ids":[1,2,3]}`))
 	}))
 	t.Cleanup(server.Close)
 	return server
@@ -685,13 +673,46 @@ func TestRenderStep_MediaWithoutReplaceMediaURLs_FailsBeforeRender(t *testing.T)
 			wantCount:    1,
 			wantLocation: "message 0 content part 0",
 		},
+		{
+			name: "responses_input_image_raw_message",
+			path: reqcommon.PathResponses,
+			body: map[string]any{
+				"model": "test",
+				"input": json.RawMessage(`[{"role":"user","content":[{"type":"input_image","image_url":"` + dataURI + `"}]}]`),
+			},
+			payload:      dataURI,
+			wantCount:    1,
+			wantLocation: "input item 0 content part 0",
+		},
+		{
+			name: "messages_image_block_raw_message",
+			path: reqcommon.PathMessages,
+			body: map[string]any{
+				"model":    "test",
+				"messages": json.RawMessage(`[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAA"}}]}]`),
+			},
+			payload:      "iVBORw0KGgoAAAA",
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "chat_escaped_media_key_raw_message",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{
+				"model":    "test",
+				"messages": json.RawMessage(`[{"role":"user","content":[{"type":"image\u005furl","image\u005furl":{"url":"` + dataURI + `"}}]}]`),
+			},
+			payload:      dataURI,
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Answers as vLLM's renderer does for a request with one image.
 			// Without the guard this response becomes "returned 1 mm_hashes but
 			// expected 0".
 			var calls atomic.Int32
-			server := renderStubCountingCalls(t, &calls, []string{"vllm-hash-a"})
+			server := renderStubCountingCalls(t, &calls)
 
 			step, err := NewRenderStep(nil, map[string]any{})
 			if err != nil {
@@ -781,7 +802,7 @@ func TestRenderStep_NoMediaWithoutEntries_CallsRender(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			server := renderStubCountingCalls(t, &calls, []string{})
+			server := renderStubCountingCalls(t, &calls)
 
 			step, err := NewRenderStep(nil, map[string]any{})
 			if err != nil {
