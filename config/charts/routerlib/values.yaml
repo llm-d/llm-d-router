@@ -142,6 +142,10 @@ epp:
   watchConfigFile: false
   # Structured EPP configuration rendered into pluginsConfigFile. Maps merge
   # across values files; lists are replaced according to Helm's merge rules.
+  # A dataLayer.discovery.endpoints.pluginRef that names a Kubernetes-backed
+  # discovery plugin, such as endpointslice-discovery, changes the endpoint
+  # discovery the chart configures: see "Kubernetes-backed Endpoint Discovery"
+  # in config/charts/README.md.
   pluginsConfig: {}
   # Additional raw ConfigMap entries keyed by file name.
   pluginsCustomConfig: {}

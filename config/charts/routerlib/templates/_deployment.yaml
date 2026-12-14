@@ -102,11 +102,14 @@
           args:
           {{- /* 1. Determine Mode Logic */ -}}
           {{- $useInferencePool := ne .Values.router.inferencePool.create false }}
+          {{- $k8sDiscovery := include "llm-d-router.epp.endpointDiscovery.kubernetesPlugin" . | fromYaml }}
           {{- /* 2. Determine Model Server Type */ -}}
           {{- $modelServers := .Values.router.modelServers | default dict }}
           {{- $modelServerType := $modelServers.type | default "vllm" }}
           {{- /* 3. Mode Specific Flags */ -}}
-          {{- if not $useInferencePool }}
+          {{- if $k8sDiscovery.type }}
+          {{- /* The plugin supplies the endpoints; the EPP rejects the flags that select pods. */ -}}
+          {{- else if not $useInferencePool }}
               - --endpoint-selector
               {{- $selector := "" }}
               {{- if and .Values.router.modelServers .Values.router.modelServers.matchLabels }}
