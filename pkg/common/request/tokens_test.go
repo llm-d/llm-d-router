@@ -28,7 +28,16 @@ import (
 func TestCapSingleToken_LeavesTheCallersNestedMapIntact(t *testing.T) {
 	client := map[string]any{
 		"token_ids":         []any{1, 2, 3},
-		FieldSamplingParams: map[string]any{FieldMaxTokens: 200, FieldMinTokens: 10, FieldN: 3},
+		FieldReturnTokenIDs: true,
+		FieldSamplingParams: map[string]any{
+			FieldMaxTokens:             200,
+			FieldMinTokens:             10,
+			FieldN:                     3,
+			FieldPromptLogprobs:        1,
+			FieldLogprobs:              2,
+			FieldTopLogprobs:           3,
+			FieldPromptLogprobTokenIDs: []int{1, 2},
+		},
 	}
 
 	prefill := maps.Clone(client)
@@ -54,6 +63,17 @@ func TestCapSingleToken_LeavesTheCallersNestedMapIntact(t *testing.T) {
 	}
 	if _, ok := prefillLimits[FieldN]; ok {
 		t.Error("prefill request kept n")
+	}
+	if _, ok := prefill[FieldReturnTokenIDs]; ok || client[FieldReturnTokenIDs] != true {
+		t.Error("only decode should keep return_token_ids")
+	}
+	for _, field := range []string{FieldPromptLogprobs, FieldPromptLogprobTokenIDs, FieldLogprobs, FieldTopLogprobs} {
+		if _, ok := decodeLimits[field]; !ok {
+			t.Errorf("decode request lost %s", field)
+		}
+		if _, ok := prefillLimits[field]; ok {
+			t.Errorf("prefill request kept %s", field)
+		}
 	}
 }
 
@@ -124,9 +144,13 @@ func TestCapSingleToken(t *testing.T) {
 			},
 		},
 		{
-			name:    "chat completions strips n",
+			name:    "chat_completions_drops_synthetic_leg_options",
 			apiType: APITypeChatCompletions,
-			body:    map[string]any{"model": "m", "n": 4},
+			body: map[string]any{
+				"model": "m", "n": 4, FieldPromptLogprobs: 1,
+				FieldEcho: true, FieldReturnTokenIDs: true, FieldReturnPromptText: true,
+				FieldLogprobs: true, FieldTopLogprobs: 3,
+			},
 			want: map[string]any{
 				"model":                 "m",
 				"max_tokens":            1,

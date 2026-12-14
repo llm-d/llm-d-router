@@ -170,6 +170,11 @@ func InstantiateAndConfigure(
 	if err != nil {
 		return nil, fmt.Errorf("parser registry build failed: %w", err)
 	}
+	httpPaths, err := reqcommon.NewHTTPPathAllowlist(rawConfig.RequestHandler.HTTPAllowedPaths)
+	if err != nil {
+		return nil, fmt.Errorf("requestHandler.httpAllowedPaths: %w", err)
+	}
+	parserRegistry.SetHTTPPathAllowlist(httpPaths)
 	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(rawConfig.RequestHandler.GRPCAllowedMethods)
 	if err != nil {
 		return nil, fmt.Errorf("requestHandler.grpcAllowedMethods: %w", err)

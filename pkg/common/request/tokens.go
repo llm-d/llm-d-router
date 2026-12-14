@@ -41,6 +41,8 @@ import (
 // n is stripped so the leg runs one sequence: vLLM splits n > 1 into child
 // requests but returns kv_transfer_params for only one of them, and the other
 // children hold their KV blocks until the lease expires.
+// Only decode needs the client's response options. Echoed text, token IDs and
+// log probabilities can otherwise make prefill output grow with the prompt.
 //
 // A Messages body with thinking enabled loses its thinking object: the API
 // requires budget_tokens below max_tokens, so the budget cannot stand next to a
@@ -74,6 +76,13 @@ func CapSingleToken(body map[string]any, apiType APIType) map[string]any {
 	}
 	delete(limits, FieldMinTokens)
 	delete(limits, FieldN)
+	delete(limits, FieldPromptLogprobs)
+	delete(limits, FieldPromptLogprobTokenIDs)
+	delete(limits, FieldLogprobs)
+	delete(limits, FieldTopLogprobs)
+	delete(body, FieldEcho)
+	delete(body, FieldReturnPromptText)
+	delete(body, FieldReturnTokenIDs)
 	if apiType == APITypeMessages {
 		if thinking, _ := FieldValue(body, FieldThinking); thinkingType(thinking) == ThinkingTypeEnabled {
 			delete(body, FieldThinking)

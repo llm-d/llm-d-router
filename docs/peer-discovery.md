@@ -148,11 +148,14 @@ See the `PeerDiscovery.Ready` godoc for how complete the peer set is.
 The `k8s-peer-discovery` plugin
 (`pkg/epp/framework/plugins/datalayer/discovery/k8speer`) registers a Pod
 notification extractor with the datalayer runtime. The runtime owns the
-controller-runtime watch and runs it on every EPP replica. The plugin filters
-Pods by namespace, label selector, readiness, and self IP. Each ready,
-non-self Pod is upserted through the `PeerNotifier` passed to `Start`; Pods
-that become unready or are deleted are removed. `Start` applies all events
-from its own goroutine, so the notifier's single-goroutine contract holds.
+controller-runtime watch and runs it on every EPP replica while
+`haPopulateNonLeaderDatastore` is enabled (the default; see
+[discovery](discovery.md)). The plugin filters Pods by namespace, label
+selector, readiness (or running phase when `includeNotReady` is true), and self
+IP. Each matching, non-self Pod is upserted through the `PeerNotifier` passed
+to `Start`; Pods that stop matching or are deleted are removed. `Start` applies
+all events from its own goroutine, so the notifier's single-goroutine contract
+holds.
 
 The plugin closes `Ready()` when `Start` runs. Peers from the initial Pod
 list may arrive after that.
@@ -164,6 +167,7 @@ list may arrive after that.
 | `selector` | `string` | yes | Kubernetes label selector matching this EPP Deployment's pods (e.g. `app=my-epp`). |
 | `port` | `string` | yes | Port peer replicas listen on for state sync. Pods do not self-report a service port, so it comes from config. Values must be in the range 1 through 65535. |
 | `namespace` | `string` | yes | Namespace of this EPP Deployment's pods. It must match the pool namespace (`--pool-namespace`, else the `NAMESPACE` environment variable, else `default`) because the Pod cache is scoped to the pool namespace; the EPP fails at startup otherwise. When the `NAMESPACE` environment variable is set, the plugin also validates the value against it at startup. |
+| `includeNotReady` | `bool` | no | Defaults to `false`. When `true`, accepts Pods in `Running` phase with a `PodIP` and no `DeletionTimestamp` even if they are not `Ready`. Set this to `true` for leader-elected warm-standby deployments, where standby replicas fail readiness probes until promoted. Terminating, `Pending`, `Failed`, and `Succeeded` Pods are still excluded. |
 
 The plugin uses `POD_IP` to exclude this replica from the peer set. When it is
 unset, the plugin uses the Pod hostname instead. If `NAMESPACE` is unset, the
