@@ -1087,8 +1087,12 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	}
 
 	multiEndpointString := strings.Join(targetEndpoints, ",")
-	logger.V(logutil.VERBOSE).Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString,
-		"profileEndpoints", profileEndpointsForLog(result))
+	// Guarded because prepareRequest runs on every request, and
+	// profileEndpointsForLog allocates even when VERBOSE is off.
+	if verbose := logger.V(logutil.VERBOSE); verbose.Enabled() {
+		verbose.Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString,
+			"profileEndpoints", profileEndpointsForLog(result))
+	}
 
 	reqCtx.TargetPod = targets[0].GetMetadata()
 	reqCtx.TargetEndpoint = multiEndpointString
@@ -1676,10 +1680,10 @@ func (d *Director) processResponseBodyQueue(q *responseBodyQueue) {
 	}
 }
 
-// profileEndpointsForLog names the endpoints each profile sent the request to,
-// by endpoint ID rather than address. Data-parallel ranks behind one port share
-// an address, so the address alone does not tell which rank was picked; a rank
-// endpoint also carries the rank the EPP sends in the rank header.
+// profileEndpointsForLog names each profile's target endpoints by endpoint ID
+// rather than address. Data-parallel ranks behind one port share an address, so
+// the address alone does not tell which rank was picked; a rank endpoint also
+// shows its rank.
 func profileEndpointsForLog(result *fwksched.SchedulingResult) map[string][]string {
 	out := make(map[string][]string, len(result.ProfileResults))
 	for name, profileResult := range result.ProfileResults {
@@ -1688,6 +1692,9 @@ func profileEndpointsForLog(result *fwksched.SchedulingResult) map[string][]stri
 		}
 		names := make([]string, 0, len(profileResult.TargetEndpoints))
 		for _, endpoint := range profileResult.TargetEndpoints {
+			if endpoint == nil {
+				continue
+			}
 			md := endpoint.GetMetadata()
 			if md == nil {
 				continue
