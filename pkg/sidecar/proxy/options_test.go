@@ -67,6 +67,7 @@ max-idle-conns-per-host: 300
 prefill-max-retries: 3
 prefill-retry-backoff: "500ms"
 prefill-timeout: "5s"
+prefill-keepalive-interval: "20s"
 decode-chunk-size: 128
 mooncake-bootstrap-port: 9000
 tracing: true
@@ -112,6 +113,7 @@ func TestSidecarConfiguration(t *testing.T) {
 		prefill-max-retries: 2,
 		prefill-retry-backoff: '300ms',
 		prefill-timeout: '150ms',
+		prefill-keepalive-interval: '15s',
 		decode-chunk-size: 256,
 		mooncake-bootstrap-port: 9001,
 		tracing: true,
@@ -172,6 +174,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
 				o.PrefillTimeout = 150 * time.Millisecond
+				o.PrefillKeepaliveInterval = 15 * time.Second
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -223,6 +226,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
 				o.PrefillTimeout = 5 * time.Second
+				o.PrefillKeepaliveInterval = 20 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -288,6 +292,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
 				o.PrefillTimeout = 150 * time.Millisecond
+				o.PrefillKeepaliveInterval = 15 * time.Second
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -330,6 +335,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				configurationFile:         validYAMLPath,
 				maxIdleConnsPerHost:       400,
 				mooncakeBootstrapPortFlag: 9002,
+				prefillKeepaliveInterval:  "25s", // overrides prefill-keepalive-interval: 20s in the file YAML
 			},
 			expected: func(o *Options) {
 				o.Port = "8111"
@@ -367,6 +373,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
 				o.PrefillTimeout = 5 * time.Second
+				o.PrefillKeepaliveInterval = 25 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -556,6 +563,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 	assertEqual(prefillMaxRetries, expected.PrefillMaxRetries, actual.PrefillMaxRetries)
 	assertEqual(prefillRetryBackoff, expected.PrefillRetryBackoff, actual.PrefillRetryBackoff)
 	assertEqual(prefillTimeout, expected.PrefillTimeout, actual.PrefillTimeout)
+	assertEqual(prefillKeepaliveInterval, expected.PrefillKeepaliveInterval, actual.PrefillKeepaliveInterval)
 
 	assertEqual(decodeChunkSize, expected.DecodeChunkSize, actual.DecodeChunkSize)
 	assertEqual(tracingFlag, expected.Tracing, actual.Tracing)
@@ -906,6 +914,32 @@ func TestValidatePrefillTimeout(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
+		})
+	}
+}
+
+func TestValidatePrefillKeepaliveInterval(t *testing.T) {
+	tests := []struct {
+		name     string
+		interval time.Duration
+		wantErr  string
+	}{
+		{"zero_disables_it", 0, ""},
+		{"positive_valid", 20 * time.Second, ""},
+		{"negative_invalid", -time.Second, "--prefill-keepalive-interval must be non-negative (0 sends none), got -1s"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.PrefillKeepaliveInterval = tt.interval
+			require.NoError(t, opts.Complete())
+			err := opts.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
 		})
 	}
 }

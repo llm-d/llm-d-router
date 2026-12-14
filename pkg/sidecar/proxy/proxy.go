@@ -87,6 +87,11 @@ type Config struct {
 	// PrefillTimeout bounds the first prefill attempt and each retry
 	// separately. 0 means no timeout.
 	PrefillTimeout time.Duration
+	// PrefillKeepaliveInterval is the interval of the SSE comment lines the
+	// sidecar sends to a streaming client while the nixlv2 prefill runs, so a
+	// proxy with an idle timeout in front of the sidecar keeps the connection
+	// open. 0 sends none.
+	PrefillKeepaliveInterval time.Duration
 	// PrefillerPathRewrites rewrite the path of prefill requests, so the
 	// prefill leg can reach a proxy in front of the prefill engine that routes
 	// only its own paths. Rules apply in order and the first match wins; a

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/http"
@@ -46,13 +47,37 @@ const (
 	responseFormatText            = "text"
 )
 
-// vLLMError is the flat error shape older vLLM versions return, which a
-// chunked decode stream re-nests in the OpenAI error envelope.
+// vLLMError is the flat error shape older vLLM versions return, which an
+// error sent in a stream re-nests in the OpenAI error envelope.
 type vLLMError struct {
 	Object  string `json:"object"`
 	Message string `json:"message"`
 	Type    string `json:"type"`
 	Code    int    `json:"code"`
+}
+
+// writeStreamError sends errorBody, the body of an error response, to a stream
+// whose status already went out. It is sent the way vLLM reports a failure in a
+// stream: as a data event before [DONE]. It returns an error only when the
+// flat vLLM error cannot be re-nested.
+func writeStreamError(w io.Writer, errorBody []byte) error {
+	// The writer appends a newline to the JSON body, which would break the
+	// SSE event framing, so trim it.
+	errorBody = bytes.TrimSpace(errorBody)
+	var flatError vLLMError
+	if json.Unmarshal(errorBody, &flatError) == nil && flatError.Object == "error" {
+		var err error
+		errorBody, err = json.Marshal(reqcommon.OpenAIErrorResponse{Error: reqcommon.OpenAIError{
+			Message: flatError.Message,
+			Type:    flatError.Type,
+			Code:    flatError.Code,
+		}})
+		if err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(w, "%s%s\n\n%s\n\n", reqcommon.SSEDataPrefix, errorBody, reqcommon.SSEDone)
+	return nil
 }
 
 // dispatchDecode routes a fully-prepared decode request to either chunked
@@ -299,25 +324,10 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 			maps.Copy(w.Header(), bw.headers)
 			w.WriteHeader(bw.statusCode)
 			if streamingEnabled && chunkIndex > 0 {
-				// The status went out with the first chunk, so the error is sent the
-				// way vLLM reports a failure in a stream: as a data event before [DONE].
-				// The writer appends a newline to the JSON body, which would break the
-				// SSE event framing, so trim it.
-				errorBody := bytes.TrimSpace(bw.bodyBytes())
-				var flatError vLLMError
-				if json.Unmarshal(errorBody, &flatError) == nil && flatError.Object == "error" {
-					var err error
-					errorBody, err = json.Marshal(reqcommon.OpenAIErrorResponse{Error: reqcommon.OpenAIError{
-						Message: flatError.Message,
-						Type:    flatError.Type,
-						Code:    flatError.Code,
-					}})
-					if err != nil {
-						logger.Error(err, "failed to marshal SSE error")
-						return
-					}
+				// The status went out with the first chunk.
+				if err := writeStreamError(w, bw.bodyBytes()); err != nil {
+					logger.Error(err, "failed to marshal SSE error")
 				}
-				fmt.Fprintf(w, "%s%s\n\n%s\n\n", reqcommon.SSEDataPrefix, errorBody, reqcommon.SSEDone)
 				return
 			}
 			WriteAll(w, bw.bodyBytes())
