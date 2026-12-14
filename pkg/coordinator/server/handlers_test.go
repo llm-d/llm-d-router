@@ -945,8 +945,6 @@ func TestHandleInference_DropsClientKVTransferParams(t *testing.T) {
 }
 
 func TestRoutesRegistered(t *testing.T) {
-	// With the NotFound passthrough in place, an unregistered path no longer
-	// returns 404 — it reverse-proxies to the stub gateway and returns 502.
 	// Assert 200 to prove the path reaches its handler (stub step + handleHealth
 	// both leave the recorder at its default 200).
 	const inferenceBody = `{"model":"m","token_ids":[1,2,3]}`

@@ -509,6 +509,7 @@ Render the default standalone agentgateway proxy config template.
 {{- $servicePorts := splitList "," (include "llm-d-router.standaloneEndpointTargetPorts" .) -}}
 {{- $backendPort := index $servicePorts 0 -}}
 {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
+{{- $clientHTTPPaths := include "llm-d-router.clientHTTPMatches" . | fromYamlArray -}}
 config:
   statsAddr: "0.0.0.0:15020"
   readinessAddr: "0.0.0.0:15021"
@@ -517,11 +518,14 @@ binds:
   listeners:
   - name: default
     protocol: HTTP
+    {{- if $clientHTTPPaths }}
     routes:
     - name: standalone-epp
       matches:
+      {{- range $clientHTTPPaths }}
       - path:
-          pathPrefix: /
+          {{ ternary "exact" "pathPrefix" (eq .type "Exact") }}: {{ .value | quote }}
+      {{- end }}
       backends:
       - service:
           name: {{ printf "%s/%s" $serviceNamespace $serviceName | quote }}
@@ -531,6 +535,9 @@ binds:
             endpointPicker:
               host: {{ printf "%s:%v" (include "llm-d-router.proxy.extProcHost" .) (include "llm-d-router.epp.extProcPort" .) | quote }}
             destinationMode: passthrough
+    {{- else }}
+    routes: []
+    {{- end }}
 services:
 - name: {{ $serviceName | quote }}
   namespace: {{ $serviceNamespace | quote }}
@@ -766,6 +773,18 @@ that the chart does not write would ignore them.
 */}}
 {{- define "llm-d-router.validations.epp.requestHandler" -}}
 {{- $policy := .Values.router.epp.bodyFieldsSanitizationPolicy -}}
+{{- $paths := .Values.router.clientHTTPAdditionalPaths -}}
+{{- if not (or (kindIs "invalid" $paths) (kindIs "slice" $paths)) -}}
+  {{- fail "router.clientHTTPAdditionalPaths must be a list of exact URL paths" -}}
+{{- end -}}
+{{- range $index, $path := $paths -}}
+  {{- if not (kindIs "string" $path) -}}
+    {{- fail (printf "router.clientHTTPAdditionalPaths[%d] must be a string" $index) -}}
+  {{- end -}}
+  {{- if or (gt (len $path) 1024) (not (regexMatch `^(/|(/[A-Za-z0-9._~!$&'()+,;=:@-]+)+/?)$` $path)) (regexMatch `/\.{1,2}(/|$)` $path) -}}
+    {{- fail (printf "router.clientHTTPAdditionalPaths[%d] must be a literal URL path without encoding or dot segments" $index) -}}
+  {{- end -}}
+{{- end -}}
 {{- $methods := .Values.router.epp.grpcAllowedMethods -}}
 {{- $policySet := and (not (kindIs "invalid" $policy)) (or (not (kindIs "string" $policy)) (ne $policy "")) -}}
 {{- if and $policySet (not (and (kindIs "string" $policy) (has $policy (list "strip" "reject" "trustCaller")))) -}}
@@ -779,11 +798,11 @@ that the chart does not write would ignore them.
 {{- fail (printf ".Values.router.epp.grpcAllowedMethods entries must have the form /package.Service/Method, got %q" (toString .)) -}}
 {{- end -}}
 {{- end -}}
-{{- if or $policySet $methods -}}
+{{- if or $policySet $methods $paths -}}
 {{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
 {{- $custom := .Values.router.epp.pluginsCustomConfig | default dict -}}
 {{- if or (not (has $file (list "default-plugins.yaml" "payload-agnostic.yaml"))) .Values.router.epp.pluginsConfig (hasKey $custom $file) -}}
-{{- fail (printf "router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
+{{- fail (printf "router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.httpAllowedPaths, requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

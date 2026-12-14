@@ -404,7 +404,7 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		return pipeline.New([]pipeline.Step{cond, prefill, decode})
 	}
 
-	t.Run("cache hit short-circuits prefill and decode and strips media on probe", func(t *testing.T) {
+	t.Run("cache_hit_short_circuits_prefill_and_decode_and_sends_media_on_probe", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 		var (
 			prefillCalls, regularDecodeCalls atomic.Int32
@@ -459,7 +459,8 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		require.Zero(t, regularDecodeCalls.Load())
 		require.Equal(t, float64(1), probeCount(t, reg, coordmetrics.ProbeResultServed))
 		mu.Lock()
-		require.Empty(t, probeReq.GetMedia(), "conditional-decode probe must strip media")
+		require.Len(t, probeReq.GetMedia(), 1)
+		require.Equal(t, []byte("pixel-bytes"), probeReq.GetMedia()[0].GetRawBytes())
 		mu.Unlock()
 	})
 
@@ -700,7 +701,7 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 			require.Equal(t, "img-uri-2", prefillReq.GetMedia()[1].GetUuid())
 			require.Empty(t, prefillReq.GetMedia()[1].GetDataUri())
 
-			require.Empty(t, decodeReq.GetMedia(), "decode after prefill must receive MediaNone")
+			require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must receive MediaNone")
 
 			if ecName == ec.NIXL {
 				require.Equal(t, map[string]any{
@@ -1632,7 +1633,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, uint64(2), prefillReq.GetMedia()[0].GetFeatures().GetLength())
 		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
 		require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Empty(t, decodeReq.GetMedia(), "decode after prefill must strip all media")
+		require.Empty(t, decodeReq.GetMedia(), "decode after encode and prefill must strip all media")
 		mu.Unlock()
 
 		// 2. Streaming SSE POST /inference/v1/generate with include_usage=true.
@@ -1829,6 +1830,8 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	require.InDelta(t, 0.25, pbReq.GetDecoding().GetPresencePenalty(), 1e-5)
 	require.NotNil(t, pbReq.GetDecoding().FrequencyPenalty)
 	require.InDelta(t, 0.5, pbReq.GetDecoding().GetFrequencyPenalty(), 1e-5)
+	require.NotNil(t, pbReq.GetDecoding().RepetitionPenalty)
+	require.InDelta(t, 1.1, pbReq.GetDecoding().GetRepetitionPenalty(), 1e-5)
 	require.InDelta(t, 1.5, pbReq.GetDecoding().GetLogitBias()[10], 1e-5)
 	require.InDelta(t, -2.0, pbReq.GetDecoding().GetLogitBias()[20], 1e-5)
 	require.Equal(t, []uint32{99, 100}, pbReq.GetDecoding().GetAllowedTokenIds())
@@ -1932,6 +1935,16 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 				require.Zero(t, d.GetPresencePenalty())
 				require.NotNil(t, d.FrequencyPenalty)
 				require.Zero(t, d.GetFrequencyPenalty())
+				require.Nil(t, d.RepetitionPenalty)
+			},
+		},
+		{
+			name: "explicit_zero_repetition_penalty",
+			sp:   map[string]any{"repetition_penalty": 0.0},
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
+				require.NotNil(t, d)
+				require.NotNil(t, d.RepetitionPenalty)
+				require.Zero(t, d.GetRepetitionPenalty())
 			},
 		},
 	}

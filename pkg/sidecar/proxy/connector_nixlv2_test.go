@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1886,6 +1887,64 @@ func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
 				require.NotEmpty(t, sent[leg], "%s leg did not run", leg)
 				require.Equal(t, string(sent[leg]), string(replays[leg]), "%s GetBody must replay the dispatched body", leg)
 			}
+		})
+	}
+}
+
+func TestNIXLV2OversizedPrefill(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+		status   int
+	}{
+		{"serial_no_retry", false, http.StatusServiceUnavailable},
+		{"serial_success_status", false, http.StatusOK},
+		{"parallel_cancels_decode", true, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			decoderURL, err := url.Parse("http://127.0.0.1:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
+				PrefillMaxRetries: 2, MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
+				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: concurrentPDTestWait})
+			s.allowlistValidator = &AllowlistValidator{}
+			var attempts atomic.Int32
+			started := make(chan struct{})
+			s.prefillerProxies.Add("prefill:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				if tc.parallel {
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				w.Header().Set("X-Worker", "upstream")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(make([]byte, reqcommon.MaxPrefillResponseBytes+1))
+			}))
+			var canceled atomic.Bool
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				if !tc.parallel {
+					t.Error("serial decode ran after rejected prefill")
+					return
+				}
+				_, _ = io.WriteString(w, "uncommitted")
+				<-r.Context().Done()
+				canceled.Store(true)
+			})
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), attempts.Load())
+			require.Equal(t, tc.parallel, canceled.Load())
+			require.Equal(t, http.StatusBadGateway, rw.Code)
+			require.Empty(t, rw.Header().Get("X-Worker"))
+			require.NotContains(t, rw.Body.String(), "uncommitted")
 		})
 	}
 }

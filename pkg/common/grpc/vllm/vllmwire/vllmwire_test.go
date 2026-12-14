@@ -99,7 +99,7 @@ func sampleGenerateRequest(t testing.TB) *vllmpb.GenerateRequest {
 		Decoding: &vllmpb.DecodingParameters{
 			PresencePenalty:        proto.Float32(0.1),
 			FrequencyPenalty:       proto.Float32(0.2),
-			RepetitionPenalty:      1.05,
+			RepetitionPenalty:      proto.Float32(1.05),
 			AllowedTokenIds:        []uint32{1, 2, 3},
 			LegacyStructuredOutput: &vllmpb.DecodingParameters_JsonObject{JsonObject: true},
 		},
@@ -357,6 +357,7 @@ func TestScanGenerateRequestStripsClientTransferParams(t *testing.T) {
 func TestScanGenerateRequestMergedMessages(t *testing.T) {
 	part1 := mustMarshal(t, &vllmpb.GenerateRequest{
 		RequestId: "first",
+		Response:  &vllmpb.ResponseOptions{PromptTokenIds: true},
 		Model:     "m",
 		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
 		Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 50, MinNewTokens: 10, StopStrings: []string{"A"}},
@@ -368,6 +369,7 @@ func TestScanGenerateRequestMergedMessages(t *testing.T) {
 	})
 	part2 := mustMarshal(t, &vllmpb.GenerateRequest{
 		RequestId: "second",
+		Response:  &vllmpb.ResponseOptions{PromptLogprobs: true},
 		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{3, 4}}},
 		Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 80, StopStrings: []string{"B"}},
 		Kv: &vllmpb.KVCacheParameters{
@@ -410,6 +412,7 @@ func TestScanGenerateRequestMergedMessages(t *testing.T) {
 	prefill, err := req.Frame(LegOptions{CapSingleToken: true})
 	require.NoError(t, err)
 	got := decodeRequestFrame(t, prefill)
+	require.Nil(t, got.Response)
 	require.Equal(t, uint32(1), got.GetStopping().GetMaxNewTokens())
 	require.Zero(t, got.GetStopping().GetMinNewTokens())
 	require.Equal(t, []string{"A", "B"}, got.GetStopping().GetStopStrings())
@@ -577,6 +580,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 			want: func(r *vllmpb.GenerateRequest) {
 				r.Stopping.MaxNewTokens = 1
 				r.Stopping.MinNewTokens = 0
+				r.Response = nil
 				r.Kv.KvTransferParamsEncoding = nil
 				r.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: wantEC}
 			},
@@ -588,6 +592,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 			want: func(r *vllmpb.GenerateRequest) {
 				r.Stopping.MaxNewTokens = 1
 				r.Stopping.MinNewTokens = 0
+				r.Response = nil
 				r.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, nixlPrefillKV())}
 				r.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: wantEC}
 			},
@@ -599,6 +604,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 			want: func(r *vllmpb.GenerateRequest) {
 				r.Stopping.MaxNewTokens = 1
 				r.Stopping.MinNewTokens = 0
+				r.Response = nil
 				r.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, nixlPrefillKV())}
 				r.Kv.EcTransferParamsEncoding = nil
 				r.Media = metadataOnlyMedia(r.Media)
@@ -824,6 +830,7 @@ func TestEncoderSubFrame(t *testing.T) {
 	want.Media = []*vllmpb.MediaItem{item}
 	want.Stopping.MaxNewTokens = 1
 	want.Stopping.MinNewTokens = 0
+	want.Response = nil
 	want.Kv.KvTransferParamsEncoding = nil
 	want.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: mustStruct(t, map[string]any{"consumer": "zmq://x", "items": []any{map[string]any{"transfer_id": "t-1"}}})}
 	requireProtoEqual(t, want, decodeRequestFrame(t, frame))

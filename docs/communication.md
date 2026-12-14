@@ -49,7 +49,7 @@ Client Request (/v1/chat/completions, /v1/responses, /v1/messages, /v1/completio
     |         (skipped for /v1/completions with token array prompt)
     v
 [conditional-decode] - Attempts decode with token_ids;
-    |                     if 412, continues pipeline; otherwise returns response
+    |                     on a cache miss, continues pipeline; otherwise returns response
     |
     |--- /v1/completions, or /v1/chat/completions, /v1/responses, or /v1/messages without multi media content --> skip encode, go to [prefill]
     |
@@ -496,7 +496,7 @@ Identical to [2.A](#2a-v1chatcompletionsrender).
 
 The coordinator attempts an early decode immediately after rendering. This allows the decode worker to serve the request directly if it already has the KV cache available (e.g., from a previous prefill), skipping the encode and prefill stages entirely.
 
-The coordinator adds the `Prefer: if-available` HTTP header to signal that the decode worker should only proceed if the KV cache is already available. If it responds with 412 Precondition Failed, the pipeline continues as normal.
+The coordinator adds the `Prefer: if-available` HTTP header to signal that the decode worker should only proceed if the KV cache is already available. If the answer is a cache miss (see [Response Handling](#response-handling)), the pipeline continues as normal.
 
 The `prefix-based-pd-decider` plugin enforces the 412 when configured; deployments without a claiming gate plugin still get 412 by default (see [disaggregation.md](disaggregation.md#prefix-based-pd-decider)).
 
@@ -595,11 +595,12 @@ Like chat completions, the body is sent unchanged:
 | Status Code | Action |
 |-------------|--------|
 | 412 Precondition Failed | KV cache not available. Pipeline continues with encode/prefill/decode as normal. |
-| 2xx (success) | Response is propagated directly to the client. Pipeline processing stops. |
+| 204 No Content | Handled as 412. A router can answer a cache miss with 204 so that the miss is not counted as an error response. |
+| Other 2xx (success) | Response is propagated directly to the client. Pipeline processing stops. |
 | Any other error | Generic error response is propagated to the client. Pipeline processing stops. |
 
 > [!NOTE]
-> The coordinator captures the 412 response headers listed in `forward_response_headers` and sends them on the later phases. Hints in the 412 body are not consumed.
+> The coordinator captures the cache-miss response headers listed in `forward_response_headers` and sends them on the later phases. Hints in the cache-miss body are not consumed.
 
 ---
 
@@ -855,6 +856,7 @@ Sends a single prefill request combining the request body with either `ec_transf
 Two request formats are supported (see [Request Format Configuration](#request-format-configuration)).
 
 **Common notes:**
+- For HTTP JSON and vLLM gRPC, the coordinator limits each encode and prefill response to 8 MiB. Decode keeps the client's options for prompt text, token IDs, and log probabilities. Its responses are exempt from this limit.
 - `ec_transfer_params` is a flat map keyed by mm_hash (same format as the encode response), merging all per-image entries from the encode stage
 - `kv_transfer_params.do_remote_decode = true, do_remote_prefill = false` tells the prefill worker to store KV cache for remote decode
 - In the generate format, `mm_placeholders` use the original offsets from the render response (positions in the full token sequence)

@@ -1723,3 +1723,14 @@ func TestFlowControlReplicasGauges(t *testing.T) {
 		require.Equal(t, want, promtestutil.ToFloat64(gauge.WithLabelValues("60", "pool")))
 	}
 }
+
+func TestDeleteSchedulerAttemptsEndpoint_EmptyLabelsKeepSharedSeries(t *testing.T) {
+	Register()
+	Reset()
+	RecordSchedulerAttempt(errors.New("no endpoints"), "modelA", nil)
+	RecordSchedulerAttempt(nil, "modelB", nil)
+
+	DeleteSchedulerAttemptsEndpoint("", "", "")
+
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdSchedulerAttemptsTotal))
+}
