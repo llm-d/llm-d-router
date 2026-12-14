@@ -998,4 +998,4 @@ Before opening a PR, run:
 make presubmit
 ```
 
-This runs the same lint, vet, test, and review-playbook checks as the CI pipeline (`make verify-review-playbook` verifies `docs/review_playbook.md` against `docs/review/`). Fixing failures locally saves a round-trip through GitHub Actions.
+This runs the same lint, vet, and review-playbook checks as the CI pipeline (`make verify-review-playbook` verifies `docs/review_playbook.md` against `docs/review/`). Fixing failures locally saves a round-trip through GitHub Actions.
