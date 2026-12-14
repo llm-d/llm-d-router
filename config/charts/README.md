@@ -139,6 +139,36 @@ For a detailed list of all new configuration options, refer to the [Configuratio
 
 Since both charts use `routerlib` under the hood, all configurations and customizations are shared under the `router` values block. EPP and the llm-d Router can be customized by grouping configuration blocks in your `values.yaml` file. Below is the complete documentation and reference for each component.
 
+### Client-facing HTTP paths
+
+The EPP checks HTTP paths even when an operator supplies the `HTTPRoute`.
+It forwards [client APIs](../../docs/api-routing.md#client-http-paths) and paths
+claimed by active parsers. The generated Gateway and standalone Agentgateway
+routes use segment prefixes for resources such as `/v1/videos/{id}/content`.
+EPP checks the complete path. Standalone Envoy checks complete paths on both
+its scheduled and fail-open routes. Operator-defined `router.proxy.extraRoutes`
+take precedence.
+
+Set `router.clientHTTPAdditionalPaths` to add exact client-facing paths to the
+built-in EPP configs and the generated routes.
+
+```yaml
+router:
+  clientHTTPAdditionalPaths:
+    - /v1/example-extension
+```
+
+Entries are literal absolute paths of up to 1024 bytes. Queries, wildcards,
+percent escapes and dot segments are invalid. For a custom EPP config, set
+`requestHandler.httpAllowedPaths` in the selected file. If the Coordinator
+proxies the same path, include it in `server.http_allowed_paths` too.
+
+The generated `HTTPRoute` supports up to 64 matches per rule. The chart takes
+gRPC generation methods from the selected parsers and adds methods listed in
+`router.epp.grpcAllowedMethods`. To expose gRPC health streaming, include
+`/grpc.health.v1.Health/Watch` in that list. Keep operator APIs on a separate,
+authorized route.
+
 ---
 
 ### 1. EPP Core Configuration

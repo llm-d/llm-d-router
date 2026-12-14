@@ -6,6 +6,9 @@ clusterDomain: cluster.local
 # Secrets holding credentials for pulling images from private registries
 imagePullSecrets: []
 
+# Additional exact client-facing paths for built-in EPP configs and generated routes.
+clientHTTPAdditionalPaths: []
+
 epp:
   replicas: 1
   # Empty preserves automatic leader election for fixed replica counts > 1.

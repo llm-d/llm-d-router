@@ -406,6 +406,16 @@ func TestLoadEnvOverrideCipherSuites(t *testing.T) {
 	}
 }
 
+func TestLoadHTTPAllowedPaths(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "server:\n  http_allowed_paths:\n  - /v1/example\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Server.HTTPAllowedPaths, []string{"/v1/example"}) {
+		t.Errorf("server.http_allowed_paths = %v, want [/v1/example]", cfg.Server.HTTPAllowedPaths)
+	}
+}
+
 func TestLoadGRPCAllowedMethods(t *testing.T) {
 	cfg, err := Load(writeConfig(t, "log_level: 2\n"))
 	if err != nil {

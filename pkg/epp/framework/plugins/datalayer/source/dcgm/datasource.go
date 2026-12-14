@@ -38,6 +38,10 @@ const (
 	defaultDCGMInsecureSkipVerify = true
 )
 
+// maxResponseBytes caps the payload read from one scrape, so a hostile or broken
+// exporter cannot exhaust memory in the parser. It matches the metrics source cap.
+const maxResponseBytes = 8 << 20 // 8 MiB
+
 type dcgmDatasourceParams struct {
 	Scheme             string `json:"scheme"`
 	Path               string `json:"path"`
@@ -99,5 +103,5 @@ func defaultDCGMConfigParams() *dcgmDatasourceParams {
 
 func parsePrometheus(data io.Reader) (metrics.PrometheusMetricMap, error) {
 	parser := expfmt.NewTextParser(model.LegacyValidation)
-	return parser.TextToMetricFamilies(data)
+	return parser.TextToMetricFamilies(io.LimitReader(data, maxResponseBytes))
 }

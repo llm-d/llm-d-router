@@ -182,7 +182,7 @@ func TestNotificationSourceFactory(t *testing.T) {
 			name:          "nil params",
 			pluginName:    "test",
 			params:        nil,
-			expectedError: "requires parameters",
+			expectedError: "version and kind are required",
 		},
 	}
 
@@ -203,4 +203,11 @@ func TestNotificationSourceFactory(t *testing.T) {
 			verifyNotificationSource(t, plugin, tt.wantGVK, tt.wantName)
 		})
 	}
+}
+
+func TestNotificationSourceFactoryNilDecoder(t *testing.T) {
+	t.Parallel()
+	_, err := NotificationSourceFactory("test", nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires parameters")
 }

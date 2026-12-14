@@ -293,22 +293,11 @@ func (fc *FlowController) EnqueueAndWait(
 	flowKey, err := fc.withConnectionWithFallback(req, func(conn contracts.ActiveFlowConnection, effectiveReq flowcontrol.FlowControlRequest) error {
 		effectiveFlowKey := effectiveReq.FlowKey()
 		priority := strconv.Itoa(effectiveFlowKey.Priority)
-		metrics.IncFlowControlQueueSize(
-			effectiveFlowKey.ID, priority,
-			effectiveReq.InferencePoolName(),
-			effectiveReq.ModelName(), effectiveReq.TargetModelName())
-		defer metrics.DecFlowControlQueueSize(
-			effectiveFlowKey.ID, priority,
-			effectiveReq.InferencePoolName(),
-			effectiveReq.ModelName(), effectiveReq.TargetModelName())
-		metrics.AddFlowControlQueueBytes(
+		queue := metrics.TrackFlowControlQueue(
 			effectiveFlowKey.ID, priority,
 			effectiveReq.InferencePoolName(),
 			effectiveReq.ModelName(), effectiveReq.TargetModelName(), reqBytes)
-		defer metrics.SubFlowControlQueueBytes(
-			effectiveFlowKey.ID, priority,
-			effectiveReq.InferencePoolName(),
-			effectiveReq.ModelName(), effectiveReq.TargetModelName(), reqBytes)
+		defer queue.Stop()
 
 		bandDefaultRequestTTL, bandDefaultRequestTTLSet := conn.DefaultRequestTTL()
 		reqCtx, cancel, saturationTTL := fc.createRequestContext(
