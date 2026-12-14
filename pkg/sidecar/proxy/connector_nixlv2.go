@@ -114,10 +114,11 @@ type prefillResponse struct {
 }
 
 type httpNIXLSerialLeg struct {
-	s          *Server
-	body       map[string]any
-	apiType    reqcommon.APIType
-	toolFields *toolCallingRequest
+	s            *Server
+	body         map[string]any
+	apiType      reqcommon.APIType
+	toolFields   *toolCallingRequest
+	prefillUsage *prefillUsageHeaders
 }
 
 func (l *httpNIXLSerialLeg) report(ctx context.Context) {
@@ -226,6 +227,9 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		trace.Info("received prefiller response", fields...)
 	}
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	if l.streamingEnabled(r) && len(pKVParams) > 0 {
+		l.prefillUsage = prefillUsageForAPI(l.apiType, pUsage)
+	}
 	return pKVTransferParams, cachedTokens, createdCacheTokens, true
 }
 
@@ -270,7 +274,9 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 		return nil, nil, nil, 0, false
 	}
 	setRequestBody(dreq, dbody)
-	return decodeResponseWriter,
+	return func(w http.ResponseWriter, cached, created *int, streaming bool) (http.ResponseWriter, func() error) {
+			return decodeResponseWriter(l.prefillUsage.wrap(w), cached, created, streaming)
+		},
 		func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(dbody, span)
 		},
@@ -617,6 +623,7 @@ type httpNIXLParallelLeg struct {
 	pbody      []byte
 	dbody      []byte
 	streaming  bool
+	apiType    reqcommon.APIType
 	toolFields *toolCallingRequest
 }
 
@@ -648,7 +655,13 @@ func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Req
 	pUsage := prefillerResponse.Usage
 	pKVParams, _ := prefillerResponse.KVTransferParams.(map[string]any)
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
-	return decodeResponseWriter(w, cachedTokens, createdCacheTokens, l.streaming)
+	var prefillUsage *prefillUsageHeaders
+	// Parallel dispatch builds the handoff before prefill replies, so it
+	// does not need kv_transfer_params echoed in the prefill response.
+	if l.streaming {
+		prefillUsage = prefillUsageForAPI(l.apiType, pUsage)
+	}
+	return decodeResponseWriter(prefillUsage.wrap(w), cachedTokens, createdCacheTokens, l.streaming)
 }
 
 func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http.Request, uuidStr string, prefillResp *bufferedResponseWriter, prefillErr error) {
@@ -735,6 +748,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 		pbody:      pbody,
 		dbody:      dbody,
 		streaming:  streamingEnabled,
+		apiType:    apiType,
 		toolFields: toolFields,
 	})
 }
