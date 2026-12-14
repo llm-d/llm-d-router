@@ -813,7 +813,8 @@ func realignBySpan(engineFeatures []*kvblock.BlockExtraFeatures, engineBlockSize
 			for c := (blockStart + start) / canonicalBlockSize; start < end && c <= last; c++ {
 				if lastItem[c] != item {
 					lastItem[c] = item
-					featuresAt(canonical, c).MMHashes = append(canonical[c].MMHashes, hash)
+					features := featuresAt(canonical, c)
+					features.MMHashes = append(features.MMHashes, hash)
 				}
 			}
 		}
