@@ -14,7 +14,7 @@ How to support per-endpoint dynamic queue-depth and KV-cache thresholds without 
 
 # Context
 
-Utilization-based scheduling checks are consolidating onto `endpoint-attribute-filter` and `endpoint-attribute-scorer` (#2275, #2059, #3628).[^issue-4167-ic-7562197757] Today `endpoint-attribute-filter` implements only `scheduling.Filter` and its `threshold` algorithm compares a `ScalarMetricValue` attribute only against a static float `value`, whereas `utilization-detector` implements both `scheduling.Filter` and `flowcontrol.SaturationDetector` (`Saturation()`).[^issue-4167-ic-7562197757]
+Utilization-based scheduling checks are consolidating onto `endpoint-attribute-filter` and `endpoint-attribute-scorer` (#2275, #2059, #3628).[^issue-4167-ic-7562197757] `endpoint-attribute-filter` implements only `scheduling.Filter` and its `threshold` algorithm compares a `ScalarMetricValue` attribute only against a static float `value`, whereas `utilization-detector` implements both `scheduling.Filter` and `flowcontrol.SaturationDetector` (`Saturation()`).[^issue-4167-ic-7562197757]
 
 # Positions
 
