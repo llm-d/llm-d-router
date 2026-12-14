@@ -630,7 +630,7 @@ func TestBuildHTTPGenerateResponse_OutputMode(t *testing.T) {
 }
 
 func TestVLLMGRPC_ResponseHeadersFlowFromConditionalDecodeMiss(t *testing.T) {
-	for _, deferral := range []string{"http_412", "trailers_only_failed_precondition", "failed_precondition_trailer"} {
+	for _, deferral := range []string{"http_204", "http_412", "trailers_only_failed_precondition", "failed_precondition_trailer"} {
 		t.Run(deferral, func(t *testing.T) {
 			decodeFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{
 				Outputs: &vllmpb.SequenceOutput{
@@ -647,6 +647,8 @@ func TestVLLMGRPC_ResponseHeadersFlowFromConditionalDecodeMiss(t *testing.T) {
 				if r.Header.Get("Prefer") == "if-available" {
 					w.Header().Set("X-LLM-D-Disagg-Revision", "revision-b")
 					switch deferral {
+					case "http_204":
+						w.WriteHeader(http.StatusNoContent)
 					case "http_412":
 						w.WriteHeader(http.StatusPreconditionFailed)
 					case "trailers_only_failed_precondition":
