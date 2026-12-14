@@ -239,7 +239,7 @@ func TestKVReuseReplaysOnlyAnExtendedHistory(t *testing.T) {
 	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}}
 	echoWithExtraFields := map[string]any{
 		reqcommon.FieldRole: "assistant", reqcommon.FieldContent: "hi there",
-		"refusal": nil, "annotations": nil,
+		"refusal": nil, "annotations": nil, "name": nil,
 	}
 	msgs := func() []any {
 		return []any{chatMessage("user", "hello"), chatMessage("assistant", "hi there"), chatMessage("user", "more")}
@@ -254,6 +254,7 @@ func TestKVReuseReplaysOnlyAnExtendedHistory(t *testing.T) {
 		{"extends the turn", chatBody(chatMessage("user", "hello"), chatMessage("assistant", "hi there"), chatMessage("user", "more")), true},
 		{"the echoed reply carries null placeholders", chatBody(chatMessage("user", "hello"), echoWithExtraFields, chatMessage("user", "more")), true},
 		{"the echoed reply carries a non-null field", chatBody(chatMessage("user", "hello"), map[string]any{reqcommon.FieldRole: "assistant", reqcommon.FieldContent: "hi there", "annotations": []any{}}, chatMessage("user", "more")), false},
+		{"the echoed reply carries an empty name", chatBody(chatMessage("user", "hello"), map[string]any{reqcommon.FieldRole: "assistant", reqcommon.FieldContent: "hi there", "name": ""}, chatMessage("user", "more")), false},
 		{"a different tenant (cache_salt)", with(map[string]any{"cache_salt": "tenant-b"}), false},
 		{"a different model", with(map[string]any{"model": "other"}), false},
 		{"a different tool set", with(map[string]any{"tools": tools}), false},

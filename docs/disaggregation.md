@@ -850,6 +850,8 @@ produced it field for field. A message with a non-null field outside `role`,
 `name`, `content`, `tool_calls` and `tool_call_id` disables reuse for the
 request, because the engine may render that field into the prompt (an assistant
 `refusal` is rendered when `content` is empty); a `null` placeholder does not.
+A message with an empty `name` also disables reuse, because a template can tell
+an empty name from a missing one.
 A different conversation or tenant, an edited
 message or reply, or a changed tool set misses, and prefill recomputes as usual.
 An entry is used once, because the prefill engine's read releases the

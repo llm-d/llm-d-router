@@ -409,8 +409,9 @@ type canonicalToolCall struct {
 }
 
 // hashMessage writes the canonical form of one chat message to h. It reports
-// false for a message it cannot canonicalize, or for one with a non-null field
-// outside canonicalMessageFields. Either disables reuse for the request.
+// false for a message it cannot canonicalize: one with a non-null field outside
+// canonicalMessageFields, or one with an empty name. Either disables reuse for
+// the request.
 func hashMessage(h hash.Hash, raw any) bool {
 	m, ok := raw.(map[string]any)
 	if !ok {
@@ -422,6 +423,13 @@ func hashMessage(h hash.Hash, raw any) bool {
 	}
 	for field, v := range m {
 		if v != nil && !slices.Contains(canonicalMessageFields, field) {
+			return false
+		}
+	}
+	// A template that tests whether name is defined renders a missing name and an
+	// empty one differently, but both would canonicalize to "".
+	if v, present := m[messageFieldName]; present && v != nil {
+		if s, ok := v.(string); !ok || s == "" {
 			return false
 		}
 	}
