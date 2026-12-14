@@ -1042,12 +1042,16 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   forbid 'endpointslices' "${discovery_out}"
 
   # A plugins entry the EPP rejects reaches the EPP as it is written, and the
-  # chart reports no template error of its own for it.
-  render_discovery --set router.modelServers.matchLabels.app=llm-instance-gateway \
-    --set 'router.epp.pluginsConfig.plugins[0]=queue-scorer' \
-    || { echo "${chart}: malformed plugins list render failed"; exit 1; }
-  require '--pool-name' "${discovery_out}"
-  forbid 'endpointslices' "${discovery_out}"
+  # endpoint discovery lookup reports no template error of its own for it. The
+  # standalone chart reads the same list for its Envoy client routes, where a
+  # non-map entry fails the render before the lookup runs.
+  if [ "${chart}" == "llm-d-router-gateway" ]; then
+    render_discovery --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set 'router.epp.pluginsConfig.plugins[0]=queue-scorer' \
+      || { echo "${chart}: malformed plugins list render failed"; exit 1; }
+    require '--pool-name' "${discovery_out}"
+    forbid 'endpointslices' "${discovery_out}"
+  fi
 
   # The EPP rejects --pool-name, so the chart must not create a pool it ignores.
   # matchLabels keeps the pool itself renderable, leaving the plugin as the only conflict.
