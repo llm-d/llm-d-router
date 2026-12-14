@@ -11,7 +11,7 @@ Selects the endpoint(s) with the highest score calculated during the scoring pha
 
 1. Receives a list of `ScoredEndpoint` candidates.
 2. Sorts candidates by score in descending order, ordering equal scores by namespace/name.
-3. Rotates tied endpoints in round-robin order within each tier that contributes a result. Each picker instance tracks the 1,024 most recently used combinations of candidate pool, tied endpoints, and starting position. This lets two prefixes alternate between different pairs of top-scoring endpoints without advancing each other's rotation.
+3. Rotates tied endpoints in round-robin order within each tier that contributes a result. A new or evicted tie starts at the pool's round-robin position, which advances once per pick. Recurring ties advance independently. Each picker tracks up to 1,024 pools and 1,024 combinations of pool, tied endpoints, and starting position, evicting the least recently used entries.
 4. Returns the top `maxNumOfEndpoints` candidates.
 
 ## Behavioral Intent

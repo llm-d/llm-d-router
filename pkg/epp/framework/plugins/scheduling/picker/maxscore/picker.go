@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -43,7 +44,7 @@ const (
 	// MaxScorePickerType is the registered name of the max score picker plugin.
 	MaxScorePickerType = "max-score-picker"
 
-	// maxTieCounters bounds rotation state as pools and tied subsets change.
+	// maxTieCounters bounds each of the pool and tie rotation caches.
 	maxTieCounters = 1024
 )
 
@@ -80,6 +81,7 @@ type MaxScorePicker struct {
 	maxNumOfEndpoints int // maximum number of endpoints to pick
 
 	mu       sync.Mutex
+	pools    *simplelru.LRU[uint64, int]
 	counters *simplelru.LRU[tieKey, int]
 }
 
@@ -119,6 +121,7 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	})
 
 	pool := picker.PoolKey(scoredEndpoints)
+	initial := p.nextPoolCounter(pool)
 	for start := 0; start < len(scoredEndpoints) && start < p.maxNumOfEndpoints; {
 		end := start + 1
 		for end < len(scoredEndpoints) && scoredEndpoints[end].Score == scoredEndpoints[start].Score {
@@ -130,7 +133,7 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 			if len(tier) < len(scoredEndpoints) {
 				key.tier = picker.PoolKey(tier)
 			}
-			picker.RotateScoredEndpoints(tier, p.nextCounter(key, len(tier)))
+			picker.RotateScoredEndpoints(tier, p.nextCounter(key, len(tier), initial))
 		}
 		start = end
 	}
@@ -148,7 +151,20 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}
 }
 
-func (p *MaxScorePicker) nextCounter(key tieKey, size int) int {
+// Advance once per pick so new and evicted ties do not all start at the first name.
+func (p *MaxScorePicker) nextPoolCounter(pool uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.pools == nil {
+		p.pools, _ = simplelru.NewLRU[uint64, int](maxTieCounters, nil)
+	}
+	c, _ := p.pools.Peek(pool)
+	p.pools.Add(pool, (c+1)%math.MaxInt)
+	return c
+}
+
+func (p *MaxScorePicker) nextCounter(key tieKey, size, initial int) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -156,7 +172,10 @@ func (p *MaxScorePicker) nextCounter(key tieKey, size int) int {
 		// Evict cold ties without resetting the rotation of frequently used ones.
 		p.counters, _ = simplelru.NewLRU[tieKey, int](maxTieCounters, nil)
 	}
-	c, _ := p.counters.Peek(key)
+	c, ok := p.counters.Peek(key)
+	if !ok {
+		c = initial % size
+	}
 	p.counters.Add(key, (c+1)%size)
 	return c
 }
