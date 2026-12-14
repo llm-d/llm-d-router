@@ -493,9 +493,14 @@ func (ds *datastore) PodDelete(podName string) {
 }
 
 func (ds *datastore) EndpointUpsert(ctx context.Context, meta *fwkdl.EndpointMetadata) {
-	if _, err := ds.upsertEndpoint(ctx, meta); err != nil {
+	if err := ds.TryUpsertEndpoint(ctx, meta); err != nil {
 		log.FromContext(ctx).Error(err, "failed to register endpoint", "endpoint", meta.ID)
 	}
+}
+
+func (ds *datastore) TryUpsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMetadata) error {
+	_, err := ds.upsertEndpoint(ctx, meta)
+	return err
 }
 
 func (ds *datastore) EndpointDelete(id types.NamespacedName) {
