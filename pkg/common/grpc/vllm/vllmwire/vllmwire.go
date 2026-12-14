@@ -137,8 +137,7 @@ func clientTransferFieldIndex(num protowire.Number) int {
 }
 
 // inlineSpans is the number of byte spans a Request stores without a heap
-// allocation. A canonical GenerateRequest has at most four base spans
-// (between request_id, stopping, kv, and media) and few media items.
+// allocation for a typical GenerateRequest.
 const inlineSpans = 4
 
 // spanList stores byte slices that alias the scanned payload. The first
@@ -201,6 +200,8 @@ type Request struct {
 	priority        int32
 
 	perTokenExtras bool
+	responseFields []byte // complete response fields, retained only for decode
+	responseCopied bool
 
 	bypassPrefixCache bool
 	hasCacheSalt      bool
@@ -210,7 +211,7 @@ type Request struct {
 	clientKVMore      [][]byte
 	hadClientTransfer bool
 
-	// base holds every top-level field except request_id, stopping, kv, and
+	// base holds every top-level field except request_id, stopping, response, kv, and
 	// media. FrameSegments forwards these spans without a copy.
 	base spanList
 	// media holds one full field (tag, length, body) per media item.
@@ -426,6 +427,14 @@ func ScanGenerateRequest(payload []byte) (Request, error) {
 			if err := req.scanKV(value); err != nil {
 				return Request{}, err
 			}
+		case reqResponse:
+			if wt != protowire.BytesType {
+				return Request{}, ErrMalformed
+			}
+			carve = true
+			if err := req.scanResponse(field, value); err != nil {
+				return Request{}, err
+			}
 		case reqMedia:
 			if wt != protowire.BytesType {
 				return Request{}, ErrMalformed
@@ -495,16 +504,6 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		} else {
 			r.tokenIDsMore = append(r.tokenIDsMore, value)
 		}
-	case reqResponse:
-		if wt != protowire.BytesType {
-			return ErrMalformed
-		}
-		return protoscan.ForEachField(value, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
-			if slices.Contains(respPerTokenFields, num) {
-				r.perTokenExtras = true
-			}
-			return nil
-		})
 	case reqSampling:
 		if wt != protowire.BytesType {
 			return ErrMalformed
@@ -536,6 +535,20 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		r.truncatePromptTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
 	}
 	return nil
+}
+
+func (r *Request) scanResponse(field, body []byte) error {
+	if r.responseFields == nil {
+		r.responseFields = field
+	} else {
+		r.responseFields = appendDetached(r.responseFields, field, &r.responseCopied)
+	}
+	return protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
+		if slices.Contains(respPerTokenFields, num) {
+			r.perTokenExtras = true
+		}
+		return nil
+	})
 }
 
 func (r *Request) scanStopping(body []byte) error {

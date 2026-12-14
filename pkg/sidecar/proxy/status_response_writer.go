@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -33,11 +34,14 @@ import (
 
 const sseEventDelimiter = "\n\n"
 
-// bufferedResponseWriter receives responses from prefillers
+// bufferedResponseWriter holds an upstream response for inspection or relay.
 type bufferedResponseWriter struct {
-	headers    http.Header
-	buffer     bytes.Buffer
-	statusCode int
+	headers        http.Header
+	buffer         bytes.Buffer
+	statusCode     int
+	bodyLimit      int
+	overflowed     bool
+	discardSuccess bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -49,13 +53,34 @@ func (w *bufferedResponseWriter) Header() http.Header {
 
 func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overflowed {
+		return 0, errPrefillResponseTooLarge
+	}
+	if w.discardSuccess && !isHTTPError(w.statusCode) {
+		return len(b), nil
+	}
+	if w.bodyLimit > 0 && len(b) > w.bodyLimit-w.buffer.Len() {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+		return 0, errPrefillResponseTooLarge
 	}
 	return w.buffer.Write(b)
 }
 
 func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if isInformationalStatus(statusCode) {
+		return
+	}
 	w.statusCode = statusCode
+	if w.bodyLimit <= 0 || (w.discardSuccess && !isHTTPError(statusCode)) {
+		return
+	}
+	if n, err := strconv.ParseInt(w.headers.Get("Content-Length"), 10, 64); err == nil && n > int64(w.bodyLimit) {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+	}
 }
 
 // bodyBytes returns the buffered body without copying.

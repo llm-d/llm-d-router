@@ -169,6 +169,11 @@ func (c *Client) RequestSegments(ctx context.Context, method, path string, segme
 		return nil, fmt.Errorf("sending request to gateway: %w", err)
 	}
 
+	switch req.Header.Get(reqcommon.EPPProfileHeaderKey) {
+	case PhasePrefill, PhaseEncode:
+		resp.Body = http.MaxBytesReader(nil, resp.Body, reqcommon.MaxPrefillResponseBytes)
+	}
+
 	// Buffer the body only to log it at TRACE; otherwise hand the caller the
 	// unread stream so large prefill/encode responses are not held in memory.
 	if v := logger.V(logutil.TRACE); v.Enabled() {

@@ -821,6 +821,12 @@ func TestSidecarJSONErrorLogPrivacy(t *testing.T) {
 		for _, verbosity := range []int{logging.DEBUG, logging.TRACE} {
 			t.Run(fmt.Sprintf("%s/verbosity=%d", stage, verbosity), func(t *testing.T) {
 				badResponse := fmt.Sprintf(`{"0":{"engine_id":"engine","argument":%s}}`, numberSecret)
+				switch stage {
+				case "encoder":
+					badResponse = `{"ec_transfer_params":` + badResponse + "}"
+				case "parallel":
+					badResponse = `{"kv_transfer_params":` + badResponse + "}"
+				}
 				upstream := httptest.NewServer(statusHandler(http.StatusOK, badResponse))
 				defer upstream.Close()
 				upstreamURL, err := url.Parse(upstream.URL)

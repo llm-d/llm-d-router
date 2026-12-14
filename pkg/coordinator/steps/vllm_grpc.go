@@ -530,7 +530,7 @@ func readUnaryVLLMResponse(
 		return vllmUnaryResult{}, err
 	}
 
-	frames := grpcframe.NewReader(resp.Body, maxGRPCFrameBytes)
+	frames := grpcframe.NewReader(resp.Body, reqcommon.MaxPrefillResponseBytes-grpcframe.HeaderLen)
 	defer frames.Release()
 
 	frame, readErr := frames.Next()

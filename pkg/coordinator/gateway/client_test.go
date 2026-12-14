@@ -51,6 +51,43 @@ func TestClient_IgnoresProxyEnv(t *testing.T) {
 	}
 }
 
+func TestClient_RequestPhaseResponseLimit(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), reqcommon.MaxPrefillResponseBytes+1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	client := New(config.GatewayConfig{Address: server.URL})
+	for _, phase := range []string{PhasePrefill, PhaseEncode, PhaseDecode} {
+		for _, trace := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_trace_%t", phase, trace), func(t *testing.T) {
+				ctx := t.Context()
+				if trace {
+					ctx = log.IntoContext(ctx, funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logutil.TRACE}))
+				}
+				resp, err := client.Request(ctx, http.MethodPost, reqcommon.PathCompletions, nil, map[string]string{
+					reqcommon.EPPProfileHeaderKey: phase,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				n, err := io.Copy(io.Discard, resp.Body)
+				if phase == PhaseDecode {
+					if n != int64(len(payload)) || err != nil {
+						t.Errorf("decode read %d bytes, error %v", n, err)
+					}
+					return
+				}
+				var limit *http.MaxBytesError
+				if n != reqcommon.MaxPrefillResponseBytes || !errors.As(err, &limit) {
+					t.Errorf("expected response limit error after %d bytes, got %d bytes and %v", reqcommon.MaxPrefillResponseBytes, n, err)
+				}
+			})
+		}
+	}
+}
+
 // redactStrings is the log-redaction safety net: it keeps base64 blobs,
 // credential-bearing URLs, and oversized arrays out of trace logs. These cases
 // pin each branch.

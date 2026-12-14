@@ -213,7 +213,7 @@ func (s *EncodeStep) executeOne(
 	defer resp.Body.Close()
 
 	var encResp encodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&encResp); err != nil {
+	if err := decodeWorkerMetadata(resp.Body, &encResp); err != nil {
 		err = fmt.Errorf("encode[%d]: decode response: %w", index, err)
 		if !pipeline.IsClientCancellation(ctx, err) {
 			logger.Error(err, "encode fanout decode")
