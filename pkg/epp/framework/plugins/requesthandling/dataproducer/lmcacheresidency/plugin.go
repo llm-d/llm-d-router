@@ -301,9 +301,9 @@ func (p *Producer) serverFor(ep fwksched.Endpoint) string {
 
 // TierPrefixTokens implements preciseprefixcache.TierSource. For each
 // endpoint whose node has a known LMCache server, it returns the cached
-// prefix in tokens for each tier name of the index. A tier with no chunk has
-// the value 0, so the value of the server replaces an older value for that
-// tier. An endpoint with no server, or with a server that no snapshot of the last
+// prefix in tokens for each tier in which it can read a chunk. The host
+// keeps, for each tier, the larger of this value and the value that it
+// already has. An endpoint with no server, or with a server that no snapshot of the last
 // staleAfter has, is absent. The result is nil when the index lookup fails
 // or does not end within lookupTimeout.
 func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwkdl.ID]map[string]int {
@@ -353,8 +353,7 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 		}
 	}
 	// The lookup holds no lock of the index. It ends with the request or
-	// after lookupTimeout. A lookup that fails gives no data: a tier with the
-	// value 0 would replace the value that the host has for that tier.
+	// after lookupTimeout. A lookup that fails gives no data.
 	lookupCtx, cancel := context.WithTimeout(ctx, p.res.lookup)
 	matches, err := p.ix.LookupByTier(lookupCtx, index.Query{Keys: keys, Servers: servers, L2Order: p.cfg.L2Order, StaleAfter: p.res.stale})
 	cancel()
@@ -362,7 +361,6 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 		p.metrics.tierRequests.WithLabelValues("error").Inc()
 		return nil
 	}
-	names := p.ix.TierNames()
 	chunk := p.cfg.ChunkSize
 	out := make(map[fwkdl.ID]map[string]int, len(endpoints))
 	hit := false
@@ -381,10 +379,12 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 			p.metrics.unknownServer.Inc()
 			continue
 		}
-		tiers := map[string]int{names.L1: 0, names.L2: 0, names.SharedL2: 0}
+		tiers := make(map[string]int, len(m.Chunks))
 		longest := 0
 		for tier, n := range m.Chunks {
-			tiers[tier] = n * chunk
+			if n > 0 {
+				tiers[tier] = n * chunk
+			}
 			longest = max(longest, n)
 		}
 		if m.ReadOrder > 0 {

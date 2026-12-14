@@ -48,10 +48,19 @@ func TestMergeTierSource(t *testing.T) {
 			WithCachedBlockCount(4).
 			WithCachedBlocksByTier(map[string]int{"gpu": 4, "cpu": 90})
 	}
+	// the source has less in cpu than the producer: the larger value stays
 	got := mergeTierSource(base(), map[string]int{"cpu": 512, "shared_storage": 1024})
 	tiers := got.CachedBlocksByTier()
-	if tiers["gpu"] != 4 || tiers["cpu"] != 32 || tiers["shared_storage"] != 64 {
-		t.Errorf("tiers = %v, want gpu 4, cpu 32 (replaced), shared_storage 64", tiers)
+	if tiers["gpu"] != 4 || tiers["cpu"] != 90 || tiers["shared_storage"] != 64 {
+		t.Errorf("tiers = %v, want gpu 4, cpu 90 (kept), shared_storage 64", tiers)
+	}
+	// the source has more in cpu than the producer: the value increases
+	if tiers := mergeTierSource(base(), map[string]int{"cpu": 16 * 95}).CachedBlocksByTier(); tiers["cpu"] != 95 {
+		t.Errorf("cpu = %d, want 95", tiers["cpu"])
+	}
+	// a value 0 of the source does not erase the value of the producer
+	if tiers := mergeTierSource(base(), map[string]int{"cpu": 0}).CachedBlocksByTier(); tiers["cpu"] != 90 {
+		t.Errorf("cpu = %d after a value 0 of the source, want 90", tiers["cpu"])
 	}
 	if got.CachedBlockCount() != 64 || got.ConfirmedCachedBlockCount() != 64 {
 		t.Errorf("cached = %d, confirmed = %d, want 64", got.CachedBlockCount(), got.ConfirmedCachedBlockCount())
@@ -64,9 +73,9 @@ func TestMergeTierSource(t *testing.T) {
 	if tiers := mergeTierSource(base(), map[string]int{"cpu": 16 * 500}).CachedBlocksByTier(); tiers["cpu"] != 100 {
 		t.Errorf("cpu = %d, want 100", tiers["cpu"])
 	}
-	// tokens that do not fill a block give no block
-	if tiers := mergeTierSource(base(), map[string]int{"cpu": 15}).CachedBlocksByTier(); tiers["cpu"] != 0 {
-		t.Errorf("cpu = %d, want 0", tiers["cpu"])
+	// tokens that do not fill a block give no block and no tier
+	if tiers := mergeTierSource(base(), map[string]int{"object_store": 15}).CachedBlocksByTier(); len(tiers) != 2 {
+		t.Errorf("tiers = %v, want no object_store tier", tiers)
 	}
 	// no data from the source: nothing changes
 	b := base()
@@ -75,7 +84,7 @@ func TestMergeTierSource(t *testing.T) {
 	}
 	// the map of the input is not changed
 	in := base()
-	mergeTierSource(in, map[string]int{"cpu": 16})
+	mergeTierSource(in, map[string]int{"cpu": 16 * 95})
 	if in.CachedBlocksByTier()["cpu"] != 90 {
 		t.Error("merge changed the input map")
 	}

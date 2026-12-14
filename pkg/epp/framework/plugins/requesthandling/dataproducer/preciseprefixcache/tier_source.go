@@ -34,8 +34,9 @@ import (
 type TierSource interface {
 	// TierPrefixTokens returns, for each endpoint, the number of prompt
 	// tokens from the first token until the first token that the endpoint
-	// cannot read from the tier, for each tier that the source owns. An
-	// endpoint or a tier with no data is absent. The call is in the data
+	// cannot read from the tier, for each tier that the source reports. An
+	// endpoint or a tier with no data is absent. The producer keeps, for each
+	// tier, the larger of this value and the value that it already has. The call is in the data
 	// scope of the producer: on the endpoints, the source can read the
 	// attributes that the producer consumes, of which the Topology attribute
 	// (see TierSourceHost.TopologyDataKey).
@@ -111,10 +112,11 @@ func (p *Producer) applyTierSources(ctx context.Context, request *scheduling.Inf
 	}
 }
 
-// mergeTierSource writes the tiers of a source into info. The value of the
-// source replaces the value of a tier that info already has: the source owns
-// its tiers. The unweighted cached-block counts grow to the longest tier. The
-// weighted MatchBlocks does not change.
+// mergeTierSource writes the tiers of a source into info. A tier gets the
+// larger of the value that info already has and the value of the source, so
+// no source decreases or erases the value of another one: two caches can
+// report the same tier name for one endpoint. The unweighted cached-block
+// counts grow to the longest tier. The weighted MatchBlocks does not change.
 func mergeTierSource(info *attrprefix.PrefixCacheMatchInfo, tokens map[string]int) *attrprefix.PrefixCacheMatchInfo {
 	if info == nil || len(tokens) == 0 || info.BlockSizeTokens() <= 0 {
 		return info
@@ -126,7 +128,9 @@ func mergeTierSource(info *attrprefix.PrefixCacheMatchInfo, tokens map[string]in
 	longest := 0
 	for tier, n := range tokens {
 		blocks := min(n/info.BlockSizeTokens(), info.TotalBlocks())
-		tiers[tier] = blocks
+		if blocks > tiers[tier] {
+			tiers[tier] = blocks
+		}
 		longest = max(longest, blocks)
 	}
 	cached := max(info.CachedBlockCount(), longest)

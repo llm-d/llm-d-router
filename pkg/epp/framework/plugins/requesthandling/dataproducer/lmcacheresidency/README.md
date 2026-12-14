@@ -34,10 +34,10 @@ these steps:
 5. It returns the count of each tier in tokens. `precise-prefix-cache-producer` writes
    them into `PrefixCacheMatchInfo.CachedBlocksByTier`, in blocks of its own block size.
 
-The plugin owns its three tier names. Its value replaces the value that
-`precise-prefix-cache-producer` has for the same tier name of the same endpoint. An
-endpoint with no LMCache server, or with a server that is stale, gets no value from the
-plugin.
+`precise-prefix-cache-producer` can have a value for the same tier name of the same
+endpoint, from the KV events of the engine. It keeps the larger of the two values, so the
+plugin does not decrease or erase a value from a different source. An endpoint with no
+LMCache server, or with a server that is stale, gets no value from the plugin.
 
 The plugin makes one call of the index for each request, and it holds no lock during that
 call. A snapshot makes its calls of the index in batches of keys, and it does not stop the
