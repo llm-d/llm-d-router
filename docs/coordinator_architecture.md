@@ -141,7 +141,8 @@ phase via the [Endpoint Picker protocol](https://github.com/kubernetes-sigs/gate
 (`ext_proc`). `conditional-decode` tries decode first, optimistically, before running
 encode or prefill at all: if the chosen decode pod already has what it needs (e.g. the
 prompt is already cached), it serves the request directly and the full pipeline never
-runs. Only if the answer is a cache miss (`412 Precondition Failed`) does the Coordinator fall back
+runs. Only if the answer is a cache miss (see
+[communication.md](communication.md#response-handling)) does the Coordinator fall back
 to the full `encode → prefill → decode` cascade — which is also how a request with
 multiple multimedia entries fans encode out in parallel, one call per entry.
 
