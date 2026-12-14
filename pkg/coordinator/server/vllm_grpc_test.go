@@ -1934,6 +1934,16 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 				require.Zero(t, d.GetPresencePenalty())
 				require.NotNil(t, d.FrequencyPenalty)
 				require.Zero(t, d.GetFrequencyPenalty())
+				require.Nil(t, d.RepetitionPenalty)
+			},
+		},
+		{
+			name: "explicit_zero_repetition_penalty",
+			sp:   map[string]any{"repetition_penalty": 0.0},
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
+				require.NotNil(t, d)
+				require.NotNil(t, d.RepetitionPenalty)
+				require.Zero(t, d.GetRepetitionPenalty())
 			},
 		},
 	}
