@@ -99,7 +99,7 @@ func sampleGenerateRequest(t testing.TB) *vllmpb.GenerateRequest {
 		Decoding: &vllmpb.DecodingParameters{
 			PresencePenalty:        proto.Float32(0.1),
 			FrequencyPenalty:       proto.Float32(0.2),
-			RepetitionPenalty:      1.05,
+			RepetitionPenalty:      proto.Float32(1.05),
 			AllowedTokenIds:        []uint32{1, 2, 3},
 			LegacyStructuredOutput: &vllmpb.DecodingParameters_JsonObject{JsonObject: true},
 		},
