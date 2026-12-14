@@ -435,15 +435,8 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 		return err
 	}
 
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = id.PollingDispatcher
-		}
-		if s, ok := d.(fwkdl.StartablePollingSource); ok {
-			if err := s.Start(ctx); err != nil {
-				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
-			}
-		}
+	if err := r.StartPollingSources(ctx); err != nil {
+		return err
 	}
 
 	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())
@@ -469,6 +462,23 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 	r.notificationSyncMu.Lock()
 	r.notificationSyncs = notificationSyncs
 	r.notificationSyncMu.Unlock()
+	return nil
+}
+
+// StartPollingSources starts the background work, such as a client certificate watcher, of every
+// polling source that has any. Start calls it; file-discovery mode, which never calls Start, calls
+// it directly.
+func (r *Runtime) StartPollingSources(ctx context.Context) error {
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if err := s.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
+			}
+		}
+	}
 	return nil
 }
 

@@ -916,3 +916,70 @@ dataLayer:
 		t.Fatal("Run did not return after the context was canceled")
 	}
 }
+
+// failingStartSource is a polling source whose background work fails to start.
+type failingStartSource struct{ name string }
+
+func (s *failingStartSource) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "failing-start-source", Name: s.name}
+}
+func (*failingStartSource) Dispatch(context.Context, fwkdl.Endpoint) error { return nil }
+func (*failingStartSource) AppendExtractor(fwkplugin.Plugin) error         { return nil }
+func (*failingStartSource) Interval() time.Duration                        { return 0 }
+func (*failingStartSource) Start(context.Context) error {
+	return errors.New("certificate watcher failed")
+}
+
+// File-discovery mode starts the background work of polling sources, as Kubernetes mode does, so a
+// source that cannot start stops startup instead of running without it.
+func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	fwkplugin.Register("failing-start-source", fwkplugin.StabilityBeta, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return &failingStartSource{name: name}, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.SecureServing = false
+	opts.PoolName = testPoolName
+	opts.PoolNamespace = "test-ns"
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: %q
+      watchFile: false
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+  - name: failing-source
+    type: failing-start-source
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+  sources:
+    - pluginRef: failing-source
+`, endpointsPath)
+
+	r := NewRunner()
+	// Without the start the runner serves until ctx ends, so the timeout turns that into a failure.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+
+	err = r.runWithFileDiscovery(ctx, opts, rawConfig)
+	require.ErrorContains(t, err, "failed to start polling source")
+	require.ErrorContains(t, err, "certificate watcher failed")
+}

@@ -1562,6 +1562,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	if err != nil {
 		return err
 	}
+	if err := r.dlRuntime.StartPollingSources(r.servingCtx); err != nil {
+		return err
+	}
 
 	gknn := common.GKNN{
 		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
