@@ -127,13 +127,13 @@ func TestModelsDataSourceQueriesInferenceAddress(t *testing.T) {
 	factoryPlugin, err := ModelDataSourceFactory("models", fwkplugin.StrictDecoder(json.RawMessage(`{}`)), nil)
 	require.NoError(t, err)
 	factorySrc := factoryPlugin.(fwkdl.PollingDispatcher)
-	assert.NoError(t, factorySrc.Dispatch(context.Background(), ep))
+	assert.NoError(t, factorySrc.Dispatch(t.Context(), ep))
 
 	directSrc, err := NewHTTPModelsDataSource("http", "/v1/models", "models")
 	require.NoError(t, err)
-	assert.NoError(t, directSrc.Dispatch(context.Background(), ep))
+	assert.NoError(t, directSrc.Dispatch(t.Context(), ep))
 
 	defaultSrc, err := NewDefaultHTTPModelsDataSource("models")
 	require.NoError(t, err)
-	assert.NoError(t, defaultSrc.Dispatch(context.Background(), ep))
+	assert.NoError(t, defaultSrc.Dispatch(t.Context(), ep))
 }
