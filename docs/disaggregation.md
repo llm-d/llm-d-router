@@ -800,11 +800,10 @@ decode worker receives the client method path and streams or returns the
 response.
 
 For multimodal requests, the sidecar forwards full media items on encode
-requests and on prefill requests when encode does not run. After encode runs,
-the sidecar strips pixel bytes and preprocessed kwargs from media items on
-prefill requests and on decoder-only requests. Decode requests behind a
-prefiller carry no media items because the decode worker reads KV cache from the
-prefiller.
+requests, and on prefill and decode requests when encode does not run. After
+encode runs, the sidecar strips pixel bytes and preprocessed kwargs on prefill
+and decoder-only requests, and strips all media items on decode requests behind
+a prefiller.
 
 With `shared-storage` over gRPC, the sidecar always runs prefill before decode
 because `GenerateRequest` has no `cache_hit_threshold` field. For sequential
