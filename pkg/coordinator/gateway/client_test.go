@@ -582,3 +582,22 @@ func TestClient_PostSegments(t *testing.T) {
 		}
 	})
 }
+
+func TestClientReturnsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer source.Close()
+
+	client := NewWithTransport(nil, source.URL)
+	resp, err := client.Post(t.Context(), reqcommon.PathChatCompletions, []byte(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("got status %d, want temporary redirect", resp.StatusCode)
+	}
+}

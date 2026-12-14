@@ -1052,3 +1052,23 @@ func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
 	assert.Positive(t, transport.IdleConnTimeout)
 	assert.Less(t, transport.IdleConnTimeout, 5*time.Second)
 }
+
+func TestVLLMHTTPRendererRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer source.Close()
+
+	renderer := newHTTPRenderer(t, source)
+	_, _, err := renderer.RenderChat(t.Context(), fwkrequest.RawPayload(`{"model":"m","messages":[]}`))
+	var statusErr *renderStatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusTemporaryRedirect, statusErr.StatusCode)
+
+	probe := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer probe.Close()
+	_, err = readModelLimit(t.Context(), renderer.client, probe.URL, "m")
+	require.ErrorContains(t, err, "HTTP 302")
+}
