@@ -30,6 +30,7 @@ import (
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
@@ -388,10 +389,12 @@ func ensureSaturationDetectorWithRegistration(
 	return nil
 }
 
-// ensureInFlightLoadProducer registers the default inflight-load-producer when flow control gates on
-// a utilization-detector, directly or as a child of a composite detector, and the configuration has
-// no producer. utilization-detector corrects its scraped queue depth for scrape lag only with
-// InFlightLoad, which it consumes as optional, so no producer is created for it otherwise.
+// ensureInFlightLoadProducer makes sure that each utilization-detector flow control gates on,
+// directly or as a child of a composite detector, has a producer for the InFlightLoad key it reads.
+// The detector corrects its scraped queue depth for scrape lag only with InFlightLoad, which it
+// consumes as optional, so no producer is created for it otherwise. A detector that reads the
+// default key gets the default inflight-load-producer; one that names a producer the configuration
+// does not define fails the load.
 func ensureInFlightLoadProducer(
 	cfg *configapiv1.EndpointPickerConfig,
 	handle fwkplugin.Handle,
@@ -402,16 +405,25 @@ func ensureInFlightLoadProducer(
 	if err != nil {
 		return fmt.Errorf("failed to load feature gates: %w", err)
 	}
-	if sd, ok := allPlugins[detectorRef]; !ok || !featureGates[flowcontrol.FeatureGate] || !usesUtilizationDetector(sd) {
+	sd, ok := allPlugins[detectorRef]
+	if !ok || !featureGates[flowcontrol.FeatureGate] {
 		return nil
 	}
-	// A producer configured under any name is used, and a plugin of another type configured under
-	// the default name is kept rather than replaced.
-	if _, taken := allPlugins[inflightloadconstants.InFlightLoadProducerType]; taken ||
-		hasPluginOfType(allPlugins, inflightloadconstants.InFlightLoadProducerType) {
-		return nil
+	for _, detector := range utilizationDetectors(sd) {
+		key, ok := inFlightLoadKey(detector)
+		if !ok || isProduced(handle, key) {
+			continue
+		}
+		// Only the default key has a default producer, and a plugin of another type configured
+		// under the default name is kept rather than replaced.
+		if key != attrconcurrency.InFlightLoadDataKey || handle.Plugin(inflightloadconstants.InFlightLoadProducerType) != nil {
+			return fmt.Errorf("%s reads %s, which no configured plugin produces", detector.TypedName(), key)
+		}
+		if err := registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType); err != nil {
+			return err
+		}
 	}
-	return registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType)
+	return nil
 }
 
 // childDetectors is implemented by a composite saturation detector.
@@ -419,15 +431,40 @@ type childDetectors interface {
 	ChildDetectors() []fwkfc.SaturationDetector
 }
 
-// usesUtilizationDetector reports whether p is a utilization-detector or a composite detector with
-// one among its children, at any depth.
-func usesUtilizationDetector(p fwkplugin.Plugin) bool {
+// utilizationDetectors returns p when it is a utilization-detector, and the utilization-detectors
+// among its children, at any depth, when it is a composite detector.
+func utilizationDetectors(p fwkplugin.Plugin) []fwkplugin.Plugin {
 	if p.TypedName().Type == utilization.UtilizationDetectorType {
-		return true
+		return []fwkplugin.Plugin{p}
 	}
+	var detectors []fwkplugin.Plugin
 	if composite, ok := p.(childDetectors); ok {
 		for _, child := range composite.ChildDetectors() {
-			if usesUtilizationDetector(child) {
+			detectors = append(detectors, utilizationDetectors(child)...)
+		}
+	}
+	return detectors
+}
+
+// inFlightLoadKey returns the InFlightLoad key p consumes as optional, under whichever producer
+// name p is configured to read.
+func inFlightLoadKey(p fwkplugin.Plugin) (fwkplugin.DataKey, bool) {
+	consumer, ok := p.(fwkplugin.ConsumerPlugin)
+	if !ok {
+		return fwkplugin.DataKey{}, false
+	}
+	for key := range consumer.Consumes().Optional {
+		if key.WithNonEmptyProducerName(inflightloadconstants.InFlightLoadProducerType) == attrconcurrency.InFlightLoadDataKey {
+			return key, true
+		}
+	}
+	return fwkplugin.DataKey{}, false
+}
+
+func isProduced(handle fwkplugin.Handle, key fwkplugin.DataKey) bool {
+	for _, p := range handle.GetAllPlugins() {
+		if producer, ok := p.(fwkplugin.ProducerPlugin); ok {
+			if _, ok := producer.Produces()[key]; ok {
 				return true
 			}
 		}
@@ -483,15 +520,6 @@ func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Han
 	})
 
 	return nil
-}
-
-func hasPluginOfType(allPlugins map[string]fwkplugin.Plugin, pluginType string) bool {
-	for _, p := range allPlugins {
-		if p.TypedName().Type == pluginType {
-			return true
-		}
-	}
-	return false
 }
 
 func hasSourceOfType(dl *configapiv1.DataLayerConfig, handle fwkplugin.Handle, pluginType string) bool {
