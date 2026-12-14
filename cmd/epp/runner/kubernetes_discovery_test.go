@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -93,18 +94,62 @@ func TestKubernetesDiscoveryPlugin_InTreeTypes(t *testing.T) {
 	}
 }
 
-func TestEppDeploymentGKNN(t *testing.T) {
+func TestEppWorkloadGKNN(t *testing.T) {
+	deployment := schema.GroupKind{Group: "apps", Kind: "Deployment"}
+	statefulSet := schema.GroupKind{Group: "apps", Kind: "StatefulSet"}
+	tests := []struct {
+		name     string
+		podName  string
+		wantName string
+		wantKind schema.GroupKind
+		wantErr  string
+	}{
+		{name: "deployment", podName: "my-router-epp-7d9f8b6c5-x2k4p", wantName: "my-router-epp", wantKind: deployment},
+		// A Pod suffix of digits only is still a Deployment Pod.
+		{name: "deployment digit suffix", podName: "my-router-epp-7d9f8b6c5-24567", wantName: "my-router-epp", wantKind: deployment},
+		// Not truncated to "igw" as a Deployment name would be.
+		{name: "statefulset", podName: "igw-epp-0", wantName: "igw-epp", wantKind: statefulSet},
+		{name: "statefulset ordinal 12", podName: "igw-epp-12", wantName: "igw-epp", wantKind: statefulSet},
+		{name: "unparseable", podName: "epp", wantErr: "--pool-name"},
+		{name: "no POD_NAME", podName: "", wantErr: "POD_NAME"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("NAMESPACE", "")
+			t.Setenv("POD_NAME", tt.podName)
+			gknn, err := eppWorkloadGKNN("models")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.ErrorContains(t, err, "--pool-name")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "models", gknn.Namespace)
+			require.Equal(t, tt.wantName, gknn.Name)
+			require.Equal(t, tt.wantKind, gknn.GroupKind)
+		})
+	}
+}
+
+// --pool-name names the EPP when a discovery plugin supplies the endpoints, so
+// replicas of different workloads can share one name; otherwise the name of the
+// EPP workload is used.
+func TestPluginDiscoveryGKNN(t *testing.T) {
 	t.Setenv("NAMESPACE", "")
-	t.Setenv("POD_NAME", "my-router-epp-7d9f8b6c5-x2k4p")
-	gknn, err := eppDeploymentGKNN("models")
+	t.Setenv("POD_NAME", "igw-epp-blue-7d9f8b6c5-x2k4p")
+
+	gknn, err := pluginDiscoveryGKNN("igw-epp", "models")
 	require.NoError(t, err)
-	require.Equal(t, "models", gknn.Namespace)
-	require.Equal(t, "my-router-epp", gknn.Name)
-	require.Equal(t, schema.GroupKind{Group: "apps", Kind: "Deployment"}, gknn.GroupKind)
+	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp"}, gknn.NamespacedName)
+
+	gknn, err = pluginDiscoveryGKNN("", "models")
+	require.NoError(t, err)
+	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp-blue"}, gknn.NamespacedName)
 
 	t.Setenv("POD_NAME", "")
-	_, err = eppDeploymentGKNN("models")
-	require.ErrorContains(t, err, "POD_NAME")
+	gknn, err = pluginDiscoveryGKNN("igw-epp", "models")
+	require.NoError(t, err, "--pool-name needs no POD_NAME, as when running with --kubeconfig")
+	require.Equal(t, "igw-epp", gknn.Name)
 }
 
 func TestNotificationCacheOverride(t *testing.T) {

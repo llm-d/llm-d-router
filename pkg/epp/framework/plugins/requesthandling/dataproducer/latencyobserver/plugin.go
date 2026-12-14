@@ -55,9 +55,6 @@ const (
 	// inflightStateKey names the per-request in-flight readings Produce takes
 	// for every candidate, which PreRequest narrows to the winner.
 	inflightStateKey = fwkplugin.StateKey("inflight-at-dispatch")
-
-	// maxDebugDumpEndpoints bounds the DumpState payload on large deployments.
-	maxDebugDumpEndpoints = 100
 )
 
 var (
@@ -386,7 +383,7 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 	p.mu.RLock()
 	dump := observerDebugState{
 		Endpoints:    make([]endpointDebugState, 0, len(p.state)),
-		MaxEndpoints: maxDebugDumpEndpoints,
+		MaxEndpoints: fwkplugin.MaxDebugDumpEndpoints,
 	}
 	for id, state := range p.state {
 		state.mu.Lock()
@@ -417,8 +414,8 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 		}
 		return dump.Endpoints[i].Endpoint < dump.Endpoints[j].Endpoint
 	})
-	if len(dump.Endpoints) > maxDebugDumpEndpoints {
-		dump.Endpoints = dump.Endpoints[:maxDebugDumpEndpoints]
+	if len(dump.Endpoints) > fwkplugin.MaxDebugDumpEndpoints {
+		dump.Endpoints = dump.Endpoints[:fwkplugin.MaxDebugDumpEndpoints]
 		dump.Truncated = true
 	}
 	return dump

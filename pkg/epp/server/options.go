@@ -269,7 +269,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"Only `inference.networking.k8s.io` is currently supported.")
 	fs.StringVar(&opts.PoolNamespace, "pool-namespace", opts.PoolNamespace,
 		"Namespace of the InferencePool this Endpoint Picker is associated with.")
-	fs.StringVar(&opts.PoolName, "pool-name", opts.PoolName, "Name of the InferencePool this Endpoint Picker is associated with.")
+	fs.StringVar(&opts.PoolName, "pool-name", opts.PoolName, "Name of the InferencePool this Endpoint Picker is associated with. "+
+		"With file discovery or a Kubernetes-backed discovery plugin, a logical name for the lease, metrics and flow control scope; no InferencePool is read.")
 	fs.StringVar(&opts.endpointSelectorStr, "endpoint-selector", opts.endpointSelectorStr,
 		"Selector to filter model server pods on. "+
 			"Supports Kubernetes label selector syntax: equality-based (e.g., 'app=vllm,env=prod'), "+

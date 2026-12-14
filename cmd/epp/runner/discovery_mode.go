@@ -169,15 +169,10 @@ func kubernetesDiscoveryPlugin(rawConfig *configapiv1.EndpointPickerConfig) bool
 
 // validateKubernetesDiscoveryPluginFlags checks the flags when a configured
 // Kubernetes-backed discovery plugin supplies the endpoints. No InferencePool
-// is read, so the leader election lease, metrics and flow control scope use
-// the name of the EPP Deployment instead of --pool-name, which is rejected
-// together with the flags that select Pods or need file discovery.
+// is read: --pool-name, when set, is only a logical name for the leader
+// election lease, metrics and flow control scope (see pluginDiscoveryGKNN).
+// The flags that select Pods or need file discovery are rejected.
 func validateKubernetesDiscoveryPluginFlags(opts *runserver.Options) error {
-	if opts.PoolName != "" {
-		return errors.New("pool-name cannot be set when a discovery plugin supplies the endpoints: " +
-			"no InferencePool is read, so the leader election lease, metrics and flow control scope " +
-			"use the name of the EPP Deployment instead")
-	}
 	if opts.EndpointSelector != nil {
 		return errors.New("endpoint-selector cannot be set when a discovery plugin supplies the endpoints")
 	}
