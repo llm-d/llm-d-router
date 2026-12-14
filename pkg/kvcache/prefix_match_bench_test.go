@@ -82,7 +82,7 @@ func requireMatches(b *testing.B, matches map[string]kvcache.PodMatch, numPods i
 // BenchmarkMatchBlockKeys measures the matcher over the block keys a
 // 240K-token prompt produces, walking the index, across fleet sizes.
 func BenchmarkMatchBlockKeys(b *testing.B) {
-	for _, numPods := range []int{8, 96} {
+	for _, numPods := range []int{8, 96, 100} {
 		b.Run(fmt.Sprintf("keys=3750/pods=%d", numPods), func(b *testing.B) {
 			idx, keys := benchIndex(b, numPods)
 			indexer := benchMatcher(b, idx)
@@ -204,7 +204,7 @@ func BenchmarkMatchBlockKeysSharedPrefixHints(b *testing.B) {
 // BenchmarkMatchBlockKeysMaterialized measures the fallback for backends
 // without the walk capability: Lookup plus the same accumulator.
 func BenchmarkMatchBlockKeysMaterialized(b *testing.B) {
-	for _, numPods := range []int{8, 96} {
+	for _, numPods := range []int{8, 96, 100} {
 		b.Run(fmt.Sprintf("keys=3750/pods=%d", numPods), func(b *testing.B) {
 			idx, keys := benchIndex(b, numPods)
 			indexer := benchMatcher(b, nonWalkerIndex{idx})

@@ -17,7 +17,6 @@ limitations under the License.
 package kvcache_test
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -42,7 +41,7 @@ func warmMatcher(b *testing.B, p workload.Profile) (*kvcache.Indexer, []kvblock.
 	if err != nil {
 		b.Fatal(err)
 	}
-	ctx := context.Background()
+	ctx := benchContext()
 	var query []kvblock.BlockHash
 	g := workload.New(p)
 	for {
@@ -82,14 +81,14 @@ func warmMatcher(b *testing.B, p workload.Profile) (*kvcache.Indexer, []kvblock.
 // fleet sizes, against a workload-warmed index.
 func BenchmarkPrefixMatchDepths(b *testing.B) {
 	for _, depth := range []int{64, 512, 3750} {
-		for _, pods := range []int{8, 96} {
+		for _, pods := range []int{8, 96, 100} {
 			b.Run(fmt.Sprintf("depth=%d/pods=%d", depth, pods), func(b *testing.B) {
 				p := workload.Agentic(pods, 2, depth)
 				indexer, query := warmMatcher(b, p)
 				if len(query) < depth {
 					b.Fatalf("longest query %d shorter than depth %d", len(query), depth)
 				}
-				ctx := context.Background()
+				ctx := benchContext()
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
@@ -121,7 +120,7 @@ func BenchmarkClearAtScale(b *testing.B) {
 	}
 	populateScale(b, idx, numKeys, 1)
 	pod := workload.PodName(0)
-	ctx := context.Background()
+	ctx := benchContext()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -138,7 +137,7 @@ func BenchmarkClearAtScale(b *testing.B) {
 // podsPerKey pods on the gpu tier, in Add batches of one event's worth.
 func populateScale(b *testing.B, idx *kvblock.InMemoryIndex, numKeys, podsPerKey int) {
 	b.Helper()
-	ctx := context.Background()
+	ctx := benchContext()
 	entries := make([]kvblock.PodEntry, podsPerKey)
 	for p := range entries {
 		entries[p] = kvblock.PodEntry{PodIdentifier: workload.PodName(p), DeviceTier: "gpu"}
@@ -167,7 +166,7 @@ func BenchmarkIndexerContentionMatrix(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			indexer, query := warmMatcher(b, workload.Agentic(16, 2, depth))
-			ctx := context.Background()
+			ctx := benchContext()
 
 			stop := make(chan struct{})
 			var wg sync.WaitGroup
@@ -238,7 +237,7 @@ func BenchmarkIndexerOperatingPoints(b *testing.B) {
 			for i := range keys {
 				keys[i] = kvblock.BlockHash(uint64(i) + 1)
 			}
-			ctx := context.Background()
+			ctx := benchContext()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
