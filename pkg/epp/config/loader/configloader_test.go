@@ -778,6 +778,19 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "Success - httpAllowedPaths adds an exact path",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  httpAllowedPaths:\n  - /v1/custom\n",
+			validate: func(t *testing.T, _ fwkplugin.Handle, _ *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.True(t, cfg.ParserRegistry.AllowsHTTPPath("/v1/custom"))
+				require.False(t, cfg.ParserRegistry.AllowsHTTPPath("/v1/custom/other"))
+			},
+		},
+		{
+			name:       "Error - httpAllowedPaths contains a wildcard",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  httpAllowedPaths:\n  - /v1/*\n",
+			wantErr:    true,
+		},
+		{
 			name:       "Success - grpcAllowedMethods defaults to the health checks",
 			configText: successSchedulerConfigText,
 			wantErr:    false,

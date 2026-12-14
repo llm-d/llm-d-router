@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-logr/logr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -40,6 +41,7 @@ type ParserRegistry struct {
 	parsers        []fwkrh.Parser
 	// grpcMethods names the gRPC methods that the fallback parser may take.
 	grpcMethods reqcommon.GRPCMethodAllowlist
+	httpPaths   reqcommon.HTTPPathAllowlist
 }
 
 // NewParserRegistry builds a central resolution table from a list of active parsers.
@@ -119,21 +121,34 @@ func (pr *ParserRegistry) claiming(path string) fwkrh.Parser {
 	return longestMatched
 }
 
+// SetHTTPPathAllowlist replaces the extra paths the fallback parser may take.
+func (pr *ParserRegistry) SetHTTPPathAllowlist(paths reqcommon.HTTPPathAllowlist) {
+	pr.httpPaths = paths
+}
+
+// AllowsHTTPPath accepts client APIs and explicit parser claims. A fallback
+// parser has no claims and cannot authorize an arbitrary path.
+func (pr *ParserRegistry) AllowsHTTPPath(path string) bool {
+	if pr == nil {
+		return (reqcommon.HTTPPathAllowlist{}).Allows(path)
+	}
+	return pr.httpPaths.Allows(path) || (reqcommon.IsLiteralHTTPPath(path) && pr.claiming(path) != nil)
+}
+
 // SetGRPCMethodAllowlist replaces the gRPC methods that the fallback parser
 // may take. The default list holds the health checks.
 func (pr *ParserRegistry) SetGRPCMethodAllowlist(methods reqcommon.GRPCMethodAllowlist) {
 	pr.grpcMethods = methods
 }
 
-// AllowsGRPCMethod reports whether a client may call the gRPC method at path:
-// a parser claims it, or the allowlist names it. The fallback parser forwards
-// a request without inspection, and a model server serves admin RPCs on its
-// generation port, so the fallback takes a gRPC method only from the list.
+// AllowsGRPCMethod accepts exact allowlist entries and literal, package-qualified
+// method paths claimed by a parser. A fallback parser has no claims.
 func (pr *ParserRegistry) AllowsGRPCMethod(path string) bool {
 	if pr == nil {
 		return false
 	}
-	return pr.claiming(path) != nil || pr.grpcMethods.Allows(path)
+	return pr.grpcMethods.Allows(path) ||
+		(reqcommon.IsLiteralHTTPPath(path) && grpcframe.HasPackageQualifiedMethodPath(path) && pr.claiming(path) != nil)
 }
 
 // normalizeSuffix cleans up a suffix by removing leading and trailing slashes.

@@ -8,6 +8,8 @@ itself.
 
 1. The gateway HTTPRoute selects the backend, the coordinator or the
    InferencePool, before any llm-d code runs. It is deployment configuration.
+   [Chart-generated routes](../config/charts/README.md#client-facing-http-paths)
+   restrict requests to explicitly configured paths at the client ingress.
    [httproutes.yaml](../test/e2e/artifacts/components/inference-gateway/httproutes.yaml)
    sends every path to the InferencePool. The
    [coord-disaggregation guide](https://github.com/llm-d/llm-d/tree/main/guides/coord-disaggregation)
@@ -51,6 +53,23 @@ request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT
 for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
 404, `FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429,
 `INTERNAL` for 500, and `UNAVAILABLE` for 503.
+
+## Client HTTP paths
+
+The Coordinator passthrough and EPP accept the [built-in HTTP paths](../pkg/common/request/http_paths.go).
+Resource IDs occupy one path segment, including in `/v1/videos/{id}` and
+`/v1/videos/{id}/content`. The EPP also accepts literal paths claimed by its
+active parsers. A passthrough parser does not claim paths.
+
+A request outside this list gets HTTP 403 before either component forwards
+it. This applies to bodyless requests and WebSocket upgrades too. Standalone
+Envoy returns a local 404 when no route matches. Registered Coordinator
+routes and local EPP responders can answer requests without passthrough.
+
+To forward a custom client path, add the exact path to the Coordinator's
+`server.http_allowed_paths` and the EPP's `requestHandler.httpAllowedPaths`
+on the components that receive it. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
+for the generated routes.
 
 ## Path forms
 
@@ -127,7 +146,9 @@ table.
 | GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
-| any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
+| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings` | passthrough | passthrough | no route |
+| GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
+| any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
 1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
    request reaches a decode pod's sidecar, which serves it.
