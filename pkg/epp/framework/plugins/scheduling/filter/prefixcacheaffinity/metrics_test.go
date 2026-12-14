@@ -86,7 +86,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			outcome: outcomeLoadOverride,
 		},
 		{
-			name:   "cold target guard keeps the sticky set",
+			name:   "cold_target_guard_keeps_the_sticky_set",
 			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
 			input: []fwksched.Endpoint{
 				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
@@ -96,7 +96,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			outcome: outcomeColdTargetGuard,
 		},
 		{
-			name:   "congested cold targets within the penalty stay sticky",
+			name:   "congested_cold_targets_within_the_penalty_stay_sticky",
 			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
 			input: []fwksched.Endpoint{
 				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
@@ -105,7 +105,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			outcome: outcomeSticky,
 		},
 		{
-			name:   "congested cold targets without a signal stay sticky",
+			name:   "congested_cold_targets_without_a_signal_stay_sticky",
 			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
 			input: []fwksched.Endpoint{
 				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
