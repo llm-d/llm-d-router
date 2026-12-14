@@ -73,6 +73,15 @@ var (
 		[]string{"source", "inference_pool"},
 	)
 
+	llmdScalingRequestCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "scaling_request_total",
+			Help:      metricsutil.HelpMsgWithStability("Dispatched requests classified for scaling at response headers or termination.", compbasemetrics.ALPHA),
+		},
+		[]string{"classification"},
+	)
+
 	llmdRequestOutcomeCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
