@@ -441,6 +441,9 @@ func (r *RequestContext) ResponseCompleteTimestamp() time.Time { return r.respon
 // ModelServerStreaming reports whether the model server answered with an event stream.
 func (r *RequestContext) ModelServerStreaming() bool { return r.modelServerStreaming }
 
+// ResponseSize returns the number of response body bytes received from the model server so far.
+func (r *RequestContext) ResponseSize() int { return r.responseSize }
+
 // apiType classifies the request by its path. A request rejected before its
 // headers are copied has no path and classifies as chat completions.
 func (r *RequestContext) apiType() reqcommon.APIType {
