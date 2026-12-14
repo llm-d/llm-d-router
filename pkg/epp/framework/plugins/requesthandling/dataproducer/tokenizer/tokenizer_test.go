@@ -31,6 +31,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
@@ -685,4 +686,66 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 		require.NoError(t, p.Produce(ctx, req, nil))
 		assert.Nil(t, req.Body.TokenizedRequest)
 	})
+}
+
+func TestPluginFactory_ProduceAtRequestHeaderSelectsInterface(t *testing.T) {
+	handle := plugin.NewEppHandle(utils.NewTestContext(t), nil)
+
+	p, err := PluginFactory("test-tokenizer", plugin.StrictDecoder(json.RawMessage(`{}`)), handle)
+	require.NoError(t, err)
+	_, isHeader := p.(fwkrh.RequestHeaderProcessor)
+	assert.False(t, isHeader, "without produceAtRequestHeader the plugin must not implement RequestHeaderProcessor")
+
+	p, err = PluginFactory("test-tokenizer", plugin.StrictDecoder(json.RawMessage(`{"produceAtRequestHeader":true}`)), handle)
+	require.NoError(t, err)
+	_, isHeader = p.(fwkrh.RequestHeaderProcessor)
+	assert.True(t, isHeader, "with produceAtRequestHeader the plugin must implement RequestHeaderProcessor")
+}
+
+func TestRequestHeader_PopulatesTokensAndProduceSkips(t *testing.T) {
+	handle := plugin.NewEppHandle(utils.NewTestContext(t), nil)
+	p, err := PluginFactory("test-tokenizer", plugin.StrictDecoder(json.RawMessage(`{"produceAtRequestHeader":true,"backend":"estimate"}`)), handle)
+	require.NoError(t, err)
+	hp, ok := p.(fwkrh.RequestHeaderProcessor)
+	require.True(t, ok)
+
+	req := &scheduling.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
+			},
+			Payload: fwkrequest.PayloadMap{},
+		},
+	}
+	require.NoError(t, hp.RequestHeader(context.Background(), req))
+	require.NotNil(t, req.Body.TokenizedRequest)
+	assert.NotZero(t, req.Body.TokenizedRequest.TokenCount())
+
+	// Produce takes the skip path: the same TokenizedRequest, no second render.
+	before := req.Body.TokenizedRequest
+	dp, ok := p.(fwkrh.DataProducer)
+	require.True(t, ok)
+	require.NoError(t, dp.Produce(context.Background(), req, nil))
+	assert.Same(t, before, req.Body.TokenizedRequest)
+}
+
+func TestRequestHeader_FailsOpenOnRenderError(t *testing.T) {
+	tok := &mockTokenizer{
+		renderChatFunc: func(_ fwkrequest.RequestPayload) ([]uint32, *tokenization.MultiModalFeatures, error) {
+			return nil, nil, assert.AnError
+		},
+	}
+	hp := &headerTokenizer{newTestPlugin(tok)}
+	req := &scheduling.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
+			},
+			Payload: fwkrequest.PayloadMap{},
+		},
+	}
+	// The header hook swallows the render error; Produce reports it.
+	require.NoError(t, hp.RequestHeader(context.Background(), req))
+	assert.Nil(t, req.Body.TokenizedRequest)
+	require.Error(t, hp.Produce(context.Background(), req, nil))
 }

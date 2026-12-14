@@ -18,12 +18,14 @@ package runner
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -179,4 +181,162 @@ plugins:
 	require.True(t, ok)
 	require.Contains(t, producer.Produces(), agentidentity.AgentIdentityKey,
 		"the defaults config must keep producing the agent-identity attribute")
+}
+
+// loadAgentIdentityConfig loads configText through the production
+// configuration path.
+func loadAgentIdentityConfig(t *testing.T, configText string) (*Runner, error) {
+	t.Helper()
+	opts := runserver.NewOptions()
+	opts.ConfigText = configText
+	opts.PoolName = "agent-identity-implicit-pool"
+	opts.AllowExperimentalPlugins = true
+
+	r := NewRunner()
+	rawConfig, err := r.parseConfigurationPhaseOne(t.Context(), opts)
+	if err != nil {
+		return r, err
+	}
+	ds := datastore.NewDatastore(t.Context(), r.setupMetricsCollection(opts))
+	_, err = r.parseConfigurationPhaseTwo(t.Context(), rawConfig, ds, opts.RefreshMetricsInterval)
+	return r, err
+}
+
+// TestImplicitIdentityConfigOrdersTokenProducerFirst: with
+// produceAtRequestHeader the token producer runs before agent-identity, under
+// the default name or the name agent-identity is configured with.
+func TestImplicitIdentityConfigOrdersTokenProducerFirst(t *testing.T) {
+	tests := []struct {
+		name       string
+		configText string
+		tokenizer  string
+	}{
+		{
+			name: "default_name",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    backend: estimate
+    produceAtRequestHeader: true
+- type: agent-identity
+  parameters:
+    implicitIdentity: true
+`,
+			tokenizer: "token-producer/token-producer",
+		},
+		{
+			name: "configured_name",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  name: ztok
+  parameters:
+    backend: estimate
+    produceAtRequestHeader: true
+- type: agent-identity
+  parameters:
+    implicitIdentity: true
+    implicitIdentityConfig:
+      tokenizedPromptProducerName: ztok
+`,
+			tokenizer: "ztok/token-producer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := loadAgentIdentityConfig(t, tt.configText)
+			require.NoError(t, err)
+			order, err := datalayer.ValidateAndOrderDataDependencies(r.PluginHandle.GetAllPlugins())
+			require.NoError(t, err)
+			tokenizer, identity := slices.Index(order, tt.tokenizer), slices.Index(order, "agent-identity/agent-identity")
+			require.True(t, tokenizer >= 0 && tokenizer < identity, "order %v, want %s before agent-identity", order, tt.tokenizer)
+		})
+	}
+}
+
+func TestImplicitIdentityConfigRejected(t *testing.T) {
+	tests := []struct {
+		name       string
+		configText string
+		wantErr    string
+	}{
+		{
+			name: "token_producer_without_produce_at_request_header",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    backend: estimate
+- type: agent-identity
+  parameters:
+    implicitIdentity: true
+`,
+			wantErr: "needs to be executed before consumer agent-identity",
+		},
+		{
+			name: "auto_created_token_producer",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: approx-prefix-cache-producer
+- type: agent-identity
+  parameters:
+    implicitIdentity: true
+`,
+			wantErr: "needs to be executed before consumer agent-identity",
+		},
+		{
+			name: "render_load_balancer_on_agent_identity",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    modelName: m
+    produceAtRequestHeader: true
+    vllm:
+      endpointDiscovery:
+        loadBalancer:
+          type: session-affinity
+          sources:
+          - attribute: agent-identity
+- type: agent-identity
+  parameters:
+    implicitIdentity: true
+`,
+			wantErr: "cycle",
+		},
+		{
+			name: "render_load_balancer_on_data_producer_attribute",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: session-id-producer
+  parameters:
+    cookieName: llm-d-session
+- type: token-producer
+  parameters:
+    modelName: m
+    produceAtRequestHeader: true
+    vllm:
+      endpointDiscovery:
+        loadBalancer:
+          type: session-affinity
+          sources:
+          - attribute: SessionIDDataKey
+            producer: session-id-producer
+`,
+			wantErr: "needs to be executed before consumer token-producer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadAgentIdentityConfig(t, tt.configText)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
