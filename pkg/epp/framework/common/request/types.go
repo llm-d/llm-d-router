@@ -461,6 +461,9 @@ type ChatCompletionsRequest struct {
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
 	// JSON Schema is not decoded. A non-array tools value is rejected.
+	// Code that needs tool definitions as values should go through one shared
+	// method that decodes them once and caches the result, rather than each
+	// plugin decoding Tools on its own.
 	Tools []json.RawMessage `json:"tools,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
 	// Documents holds each document as raw JSON, for the same reason as Tools.
@@ -495,7 +498,9 @@ type ResponsesRequest struct {
 	// Tools holds the function calling tools as the raw JSON the client sent,
 	// so their nested JSON Schema is not decoded on every request. It may hold
 	// any JSON value, including a literal null; use HasTools to test for a
-	// non-empty tools array.
+	// non-empty tools array. Code that needs tool definitions as values should
+	// go through one shared method that decodes them once and caches the
+	// result, rather than each plugin decoding Tools on its own.
 	Tools json.RawMessage `json:"tools,omitempty"`
 	// CacheSalt isolates prefix caches for security
 	CacheSalt string `json:"cache_salt,omitempty"`
