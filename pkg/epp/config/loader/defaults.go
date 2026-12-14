@@ -302,9 +302,8 @@ func ensureFlowControlLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplu
 
 // ensureParsers guarantees that at least one parser is configured.
 // If no parsers are configured, the openAI, anthropic, vllmHTTP and systemone
-// parsers are configured by default, followed by the passthrough parser so a
-// path claimed by none of them is forwarded without interpretation instead of
-// rejected. The passthrough parser is last because the registry stops at the
+// parsers are configured by default, followed by the passthrough parser for
+// allowed paths none of them claims. The registry stops at the
 // first parser claiming no paths.
 func ensureParsers(
 	cfg *configapiv1.EndpointPickerConfig,
@@ -451,7 +450,7 @@ func registerDefaultPlugin(
 		return fmt.Errorf("plugin type '%s' not found in registry", pluginType)
 	}
 
-	plugin, err := factory(name, nil, handle) // default plugins have no parameters
+	plugin, err := factory(name, fwkplugin.StrictDecoder(nil), handle) // default plugins have no parameters
 	if err != nil {
 		return fmt.Errorf("failed to instantiate default plugin '%s': %w", name, err)
 	}

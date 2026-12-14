@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -57,7 +57,7 @@ type asyncSubmitter interface {
 // overflowing. Enqueue mode sets no MaxSeconds, so a client value above this
 // would wrap to a negative or tiny deadline that the producer rejects as a
 // transport failure.
-const maxTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
+const maxTimeoutSeconds = clamp.MaxDurationSeconds
 
 // waitPollInterval is the poll cadence when the multiplexed wake-up is
 // unavailable (Redis without keyspace notifications, or wakeup_mode: poll).
@@ -446,11 +446,9 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 	// deadline, 202 fallback at the cap.
 	waitCap := timeout
 	holdIsDeadline := true
-	if s.cfg.WaitCapSeconds > 0 {
-		if capDur := time.Duration(s.cfg.WaitCapSeconds) * time.Second; capDur < waitCap {
-			waitCap = capDur
-			holdIsDeadline = false
-		}
+	if capDur := s.cfg.waitCap(); capDur > 0 && capDur < waitCap {
+		waitCap = capDur
+		holdIsDeadline = false
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, waitCap)
 	defer cancel()

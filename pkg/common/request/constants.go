@@ -16,6 +16,10 @@ limitations under the License.
 
 package request
 
+// MaxPrefillResponseBytes bounds buffered prefill and encoder responses.
+// The response only needs enough room for handoff metadata and usage.
+const MaxPrefillResponseBytes = 8 << 20 // 8 MiB
+
 const (
 	RequestIDHeaderKey = "x-request-id"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
@@ -26,10 +30,9 @@ const (
 	// between phases of a disaggregated request.
 	DisaggregatedRevisionHeaderKey = "x-llm-d-disagg-revision"
 	// RevisionDecisionIDHeaderKey identifies requests that belong to the same
-	// rollout decision. This is needed only for roles such as encode that create
-	// several parallel subrequests from one user request (for example, one per
-	// image). The coordinator must give every subrequest the same value so they
-	// use the same revision.
+	// rollout decision. The coordinator gives every phase request of one user
+	// request the same value, including parallel subrequests such as one encode
+	// request per image.
 	RevisionDecisionIDHeaderKey = "x-llm-d-revision-decision-id"
 	// PeerTopologyHeaderKey carries the prefill endpoint's encoded topology
 	// from the prefill EPP's response, through the coordinator, to the decode
@@ -141,6 +144,7 @@ const (
 	FieldOutput                = "output"
 	FieldFunctions             = "functions"
 	FieldLogprobs              = "logprobs"
+	FieldTopLogprobs           = "top_logprobs"
 	FieldReturnTokenIDs        = "return_token_ids"
 	FieldUseBeamSearch         = "use_beam_search"
 	FieldReturnPromptText      = "return_prompt_text"
@@ -150,6 +154,7 @@ const (
 	FieldChatTemplateKwargs    = "chat_template_kwargs"
 	FieldEnableThinking        = "enable_thinking"
 	FieldThinking              = "thinking" // Anthropic Messages thinking config
+	FieldChatTemplateThinking  = "thinking" // chat_template_kwargs reasoning switch (DeepSeek, Granite templates)
 
 	// SGLang bootstrap coordination fields, carried inside kv_transfer_params.
 	// The prefill pod echoes them back so the decode pod can open the bootstrap

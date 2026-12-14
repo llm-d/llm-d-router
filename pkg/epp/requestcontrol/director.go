@@ -21,6 +21,8 @@ package requestcontrol
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -32,7 +34,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
@@ -65,6 +69,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -381,6 +386,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultFairnessID
 		source = tracing.AttributionSourceDefault
 	}
+	// Flow control keeps one flow, holding the ID, per distinct fairness ID
+	// until GC, so a client-chosen ID must not set the size of that state.
+	reqCtx.SchedulingRequest.FairnessID = boundFairnessID(reqCtx.SchedulingRequest.FairnessID)
 	tracing.SetRequestAttribution(ctx, reqCtx.SchedulingRequest.FairnessID, source)
 	tracing.AttributeRequest(ctx, span)
 	metrics.RecordFairnessIDResolution(d.poolName, reqCtx.SchedulingRequest.FairnessID, source)
@@ -869,6 +877,32 @@ func escapeFairnessTenant(id string) string {
 	return strings.ReplaceAll(id, metadata.FairnessIDTenantSeparator, "%2F")
 }
 
+// maxFairnessIDBytes is the longest fairness ID flow control keys a flow on.
+// It matches the metric label limit, so a bounded ID keeps its own label.
+const maxFairnessIDBytes = metricsutil.MaxLabelValueLength
+
+// fairnessIDDigestMarker joins the kept prefix of an over-long fairness ID to
+// the digest of the whole ID.
+const fairnessIDDigestMarker = "~sha256:"
+
+// boundFairnessID returns id unchanged when it is at most maxFairnessIDBytes
+// long. A longer ID is replaced by a prefix of it (cut on a rune boundary)
+// followed by the SHA-256 of the whole ID, so the result is at most
+// maxFairnessIDBytes long, distinct long IDs keep distinct flows, and the
+// tenant at the start of a composed ID stays readable.
+func boundFairnessID(id string) string {
+	if len(id) <= maxFairnessIDBytes {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	digest := hex.EncodeToString(sum[:])
+	keep := maxFairnessIDBytes - len(fairnessIDDigestMarker) - len(digest)
+	for keep > 0 && !utf8.RuneStart(id[keep]) {
+		keep--
+	}
+	return id[:keep] + fairnessIDDigestMarker + digest
+}
+
 // modelRewriteIfNeeded rewrites the model name in the payload when the resolved target
 // differs from the model the parser read out of the body, marking the body Mutated so
 // repackage can skip re-marshaling when nothing changed.
@@ -989,48 +1023,103 @@ func (d *Director) applyWeightedModelRewrite(ctx context.Context, reqCtx *handle
 	if rewriteRule == nil {
 		return
 	}
-	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets)
+	decisionID := reqCtx.Request.Headers[reqcommon.RevisionDecisionIDHeaderKey]
+	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets, decisionID)
 	metrics.RecordInferenceModelRewriteDecision(modelRewriteName, reqCtx.IncomingModelName, reqCtx.TargetModelName)
 }
 
-func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel) string {
-	if len(models) == 0 {
+var rewriteSharesPool = sync.Pool{New: func() any { return make(map[string]float64) }}
+
+func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel, decisionID string) string {
+	switch len(models) {
+	case 0:
 		return ""
+	case 1:
+		return models[0].ModelRewrite
 	}
 
-	var totalWeight int32
-	var weightedTargets int
+	var totalWeight, weightedTargets, targets int
 	for _, model := range models {
+		if model.ModelRewrite == "" {
+			continue
+		}
+		targets++
 		if model.Weight != nil {
 			weightedTargets++
-			totalWeight += *model.Weight
+			totalWeight += int(*model.Weight)
 		}
 	}
-	if weightedTargets > 0 && weightedTargets < len(models) {
+	if targets == 0 {
+		return ""
+	}
+	if weightedTargets > 0 && weightedTargets < targets {
 		log.FromContext(ctx).Info("Warning: model rewrite target weights are mixed; targets without weights will not be selected",
 			"weightedTargets", weightedTargets,
-			"unweightedTargets", len(models)-weightedTargets,
+			"unweightedTargets", targets-weightedTargets,
 		)
 	}
 
-	if totalWeight == 0 {
-		// If total weight is 0, distribute evenly
-		return models[rand.Intn(len(models))].ModelRewrite //#nosec G404 -- model traffic split, not security-sensitive
+	weight := func(model v1alpha2.TargetModel) int {
+		if totalWeight == 0 {
+			return 1
+		}
+		if model.Weight == nil {
+			return 0
+		}
+		return int(*model.Weight)
+	}
+	if decisionID == "" {
+		total := totalWeight
+		if total == 0 {
+			total = targets
+		}
+		draw := rand.Intn(total) //#nosec G404 -- model traffic split, not security-sensitive
+		for _, model := range models {
+			if model.ModelRewrite != "" {
+				draw -= weight(model)
+				if draw < 0 {
+					return model.ModelRewrite
+				}
+			}
+		}
+		return ""
 	}
 
-	randomNum := rand.Intn(int(totalWeight)) //#nosec G404 -- model traffic split, not security-sensitive
-	var currentWeight int32
-	for _, model := range models {
-		if model.Weight != nil {
-			currentWeight += *model.Weight
+	key := xxhash.Sum64String(decisionID)
+	// Bound the duplicate-name scan for large rules.
+	if len(models) > 8 {
+		shares := rewriteSharesPool.Get().(map[string]float64)
+		for _, model := range models {
+			if model.ModelRewrite != "" {
+				shares[model.ModelRewrite] += float64(weight(model))
+			}
 		}
-		if randomNum < int(currentWeight) {
-			return model.ModelRewrite
-		}
+		target := rendezvous.Pick(shares, key)
+		clear(shares)
+		rewriteSharesPool.Put(shares)
+		return target
 	}
 
-	// Should not happen
-	return models[len(models)-1].ModelRewrite
+	var best string
+	var bestScore float64
+	for i, model := range models {
+		name := model.ModelRewrite
+		share := weight(model)
+		if name == "" || share == 0 {
+			continue
+		}
+		// The last occurrence scores the combined weight and beats earlier occurrences.
+		for _, prev := range models[:i] {
+			if prev.ModelRewrite == name {
+				share += weight(prev)
+			}
+		}
+		score := rendezvous.Score(key, name, float64(share))
+		if best == "" || score < bestScore || (score == bestScore && name < best) {
+			best, bestScore = name, score
+		}
+	}
+	return best
 }
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
@@ -1092,7 +1181,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	reqCtx.TargetPod = targets[0].GetMetadata()
 	reqCtx.TargetEndpoint = multiEndpointString
 
-	if len(primaryResult.ScoredCandidates) > 0 {
+	if reqCtx.EmitEndpointScores && len(primaryResult.ScoredCandidates) > 0 {
 		scores := make(map[string]float64, len(primaryResult.ScoredCandidates))
 		for _, scoredEndpoint := range primaryResult.ScoredCandidates {
 			curMetadata := scoredEndpoint.GetMetadata()
@@ -1240,6 +1329,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	if endOfStream {
 		response.TerminationCause = cause
+		response.ResponseSizeBytes = reqCtx.ResponseSize()
 		response.Completion = reqCtx.Completion
 		response.ReceivedTimestamp = reqCtx.RequestReceivedTimestamp
 		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp()

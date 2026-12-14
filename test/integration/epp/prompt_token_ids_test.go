@@ -173,13 +173,7 @@ dataLayer:
 			// keys; nested objects keep their original bytes.
 			expectedBody, err := json.Marshal(tc.wantBody)
 			require.NoError(t, err)
-			wantResponses := fwkepp.NewRequestBufferedResponse("192.168.1.1:8000", expectedBody,
-				&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: ":path", RawValue: []byte("/v1/chat/completions")}},
-				&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-				&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-					Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
-				}},
-			)
+			wantResponses := fwkepp.NewRequestBufferedResponse("192.168.1.1:8000", expectedBody)
 			if diff := cmp.Diff(wantResponses, responses,
 				protocmp.Transform(),
 				protocmp.SortRepeated(func(a, b *envoyCorev3.HeaderValueOption) bool {

@@ -103,26 +103,39 @@ ALPHA. Labels are listed in each metric table.
 
 Client-derived label values are cardinality-bounded on EPP metrics that use them. `model_name` and
 `target_model_name` from the request body share a cap of 1000 distinct values. Model names configured
-through InferenceModelRewrite rules never fold to `other`.
+through InferenceModelRewrite rules are pinned and keep their own labels even when the
+individual or combination limit is full.
 
 The `fairness_id` label, populated from the `x-llm-d-inference-fairness-id` header, an agent
 identity, or their composition `<tenant>/<session>` when `requestHandler.composeFairnessIDs` is
 enabled and a request carries both, has a cap that defaults to 1000 distinct values. Configure it with
 `--fairness-id-metric-label-limit`; setting it to 0 collapses every `fairness_id` to `other`. Caps
 apply over the lifetime of the process. Once a cap is reached, new values are reported as `other`.
-A value longer than 256 bytes, or one that is not valid UTF-8, is always reported as `other`.
-`default-flow`, the ID given to requests that have none, keeps its own label unless the limit is 0.
-So does each fairness ID named in the `flowWeights` table of a configured
+A fairness ID longer than 256 bytes is replaced before flow control, metrics and tracing see it: it
+keeps a prefix of the ID followed by `~sha256:` and the SHA-256 of the whole ID, 256 bytes in all, and
+is then labeled like any other value. A value that is not valid UTF-8 is always reported as `other`.
+Unless the fairness ID limit is 0, pinned IDs keep their own label under both limits.
+These include `default-flow`, the ID given to requests that have none, and each fairness ID
+named in the `flowWeights` table of a configured
 `weighted-fair-share-fairness-policy`, except a key named `other` and a key the rule above always
-reports as `other` (longer than 256 bytes or not valid UTF-8). These IDs do not count against
+reports as `other` (not valid UTF-8). A key longer than 256 bytes never matches, since a longer
+request ID is replaced as described above. These IDs do not count against
 the cap: each one adds a label value on top of it. The table is matched on the whole fairness ID,
 so a tenant key does not cover composed `<tenant>/<session>` IDs. At startup the EPP logs the
 limit and the number of pinned IDs (`pinnedFairnessIDs`).
 These bounds apply whether or not the `flowControl` feature gate is enabled. When Flow Control is
-enabled, its series for a `fairness_id` are removed when the corresponding flow is garbage collected.
+enabled, it removes idle series for a `fairness_id` when the corresponding flow is garbage collected.
 Composed IDs make the label session-granular for tenant-stamped traffic, so a pool that enables
 `requestHandler.composeFairnessIDs` should size the cap for its session churn rather than its
 tenant count.
+
+EPP request metrics and the Flow Control queue size, queue bytes and queue duration metrics
+share a limit of 1,023 distinct combinations of `model_name`, `target_model_name` and
+`fairness_id` across all API surfaces. Enqueue duration uses only the fairness ID limit.
+Combinations containing only pinned, empty or `other` values take no slots. Once the limit
+fills, new combinations report each unpinned, nonempty model and fairness label as `other`.
+Queries that filter on those labels can omit some traffic. All other labels retain their values,
+including API surface, priority, outcome, reason and error code.
 
 ### Request and latency
 
@@ -1084,6 +1097,23 @@ This Alpha plugin records requests it serves decode-only for KV compatibility.
     selected decode endpoint, so remote prefill was declined.
 *   **Actionability:** A sustained rate means the prefill pool has no endpoint whose
     compatibility key the decode endpoints accept. Check the keys on both pools.
+
+#### `nixl-health-pd-decider`
+
+This Alpha plugin records requests it serves decode-only because NIXL transfers to the decode
+endpoint are failing.
+
+#### `llm_d_epp_nixl_health_prefill_declined_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `plugin_name`: the `nixl-health-pd-decider` plugin instance
+*   **Description:** Counts requests for which remote prefill was declined because the selected
+    decode endpoint was in a decline period after its engine reported failed NIXL transfers at or
+    above the configured threshold.
+*   **Actionability:** A sustained rate means KV transfers to one or more decode endpoints keep
+    failing. Compare `llm_d_epp_per_endpoint_nixl_failed_transfers_total` across decode endpoints
+    and check the NIXL path between the prefill and decode pools.
 
 #### `disaggregatedset-rollout-screener`
 

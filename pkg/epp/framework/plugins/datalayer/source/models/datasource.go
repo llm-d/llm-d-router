@@ -53,6 +53,10 @@ type modelsDatasourceParams struct {
 	// Interval is the scrape period (e.g. "5s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
+	// SharedScrapeTTL (e.g. "2s") lets endpoints that resolve to the same
+	// models URL, such as the data-parallel ranks of one model server, share one
+	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
+	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
 // NewHTTPModelsDataSource constructs a ModelsDataSource with the given scheme and path.
@@ -86,6 +90,11 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
+	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	if err != nil {
+		return nil, err
+	}
+
 	// Query the model server's inference address, not MetricsHost, which some
 	// discovery modes point at a separate metrics listener.
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
@@ -95,7 +104,7 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt)
+		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt, sharedOpt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP data source: %w", err)
 	}

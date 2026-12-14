@@ -56,6 +56,14 @@ func TestMultiClusterMetricsDataSourceFactoryRejectsPort(t *testing.T) {
 	require.ErrorContains(t, err, "metricsPort")
 }
 
+// The shared scrape does not apply to peer clusters, so setting it is rejected
+// rather than silently ignored.
+func TestMultiClusterMetricsDataSourceFactoryRejectsSharedScrapeTTL(t *testing.T) {
+	dec := json.NewDecoder(strings.NewReader(`{"interval":"1s","sharedScrapeTTL":"500ms"}`))
+	_, err := MultiClusterMetricsDataSourceFactory("multicluster-metrics", dec, nil)
+	require.ErrorContains(t, err, "sharedScrapeTTL")
+}
+
 // A valid interval is parsed and reaches the source.
 func TestMultiClusterMetricsDataSourceFactoryHonorsInterval(t *testing.T) {
 	dec := json.NewDecoder(strings.NewReader(`{"interval":"2s"}`))

@@ -187,6 +187,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 	"github.com/llm-d/llm-d-router/version"
@@ -229,6 +230,9 @@ type Runner struct {
 	startupSourceConfig *configapiv1.EndpointPickerConfig
 	startupConfigBytes  []byte
 	reloadableScheduler *scheduling.ReloadableScheduler
+	// decisionRecorder backs /debug/scheduling/recent. Nil unless
+	// --scheduling-decisions-history is set.
+	decisionRecorder *decisionhistory.Recorder
 	// endpointDiscovery is the Kubernetes discovery plugin setup() builds from
 	// the flags. parseConfigurationPhaseTwo adds it to the plugin handle.
 	endpointDiscovery kubernetesDiscovery
@@ -584,6 +588,14 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 
+	if opts.SchedulingDecisionsHistory > 0 {
+		r.decisionRecorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
+		if err = runserver.SetupSchedulingDecisionsDebugHandler(mgr, r.decisionRecorder); err != nil {
+			setupLog.Error(err, "Failed to setup scheduling decisions debug handler")
+			return nil, nil, err
+		}
+	}
+
 	// --- Initialize Core EPP Components ---
 	scheduler, err := r.configureServing(opts, eppConfig)
 	if err != nil {
@@ -658,7 +670,7 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 		return nil, errSchedulerConfigMissing
 	}
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig))
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig).WithDecisionRecorder(r.decisionRecorder))
 
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		return nil, fmt.Errorf("plugin stability validation failed: %w", err)
@@ -804,9 +816,9 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(bylabel.EncodeRoleType, fwkplugin.StabilityBeta, bylabel.EncodeRoleFactory)
 	fwkplugin.Register(bylabel.DecodeRoleType, fwkplugin.StabilityBeta, bylabel.DecodeRoleFactory)
 	fwkplugin.Register(bylabel.PrefillRoleType, fwkplugin.StabilityBeta, bylabel.PrefillRoleFactory)
+	fwkplugin.Register(endpointattributefilter.EndpointAttributeFilterType, fwkplugin.StabilityBeta, endpointattributefilter.EndpointAttributeFilterFactory)
 	// Alpha
 	fwkplugin.Register(sessionaffinityfilter.SessionAffinityType, fwkplugin.StabilityAlpha, sessionaffinityfilter.Factory)
-	fwkplugin.Register(endpointattributefilter.EndpointAttributeFilterType, fwkplugin.StabilityAlpha, endpointattributefilter.EndpointAttributeFilterFactory)
 	fwkplugin.Register(topologyaffinityfilter.FilterType, fwkplugin.StabilityAlpha, topologyaffinityfilter.Factory)
 	fwkplugin.Register(utilizationfilter.UtilizationFilterType, fwkplugin.StabilityAlpha, utilizationfilter.Factory)
 	fwkplugin.Register(endpointhealth.EndpointHealthFilterType, fwkplugin.StabilityAlpha, endpointhealth.Factory)
@@ -866,9 +878,10 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(activerequest.ActiveRequestType, fwkplugin.StabilityBeta, activerequest.Factory)
 	fwkplugin.Register(mmcacheaffinity.Type, fwkplugin.StabilityBeta, mmcacheaffinity.Factory)
 	fwkplugin.RegisterWithPluginDependencies(preciseproducer.PluginType, fwkplugin.StabilityBeta, preciseproducer.PluginFactory, preciseproducer.ConfigParser)
+	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityBeta, endpointattribute.EndpointAttributeScorerFactory)
 	// Alpha
 	fwkplugin.Register(headerprofile.HeaderProfileHandlerType, fwkplugin.StabilityAlpha, headerprofile.HeaderProfileHandlerFactory)
-	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityAlpha, endpointattribute.EndpointAttributeScorerFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.NixlHealthPDDeciderPluginType, fwkplugin.StabilityAlpha, disagg.NixlHealthPDDeciderPluginFactory, disagg.NixlHealthPDDeciderConfigParser)
 	fwkplugin.Register(latencyobservation.ScorerType, fwkplugin.StabilityAlpha, latencyobservation.ScorerFactory)
 	fwkplugin.Register(topologyaffinityscorer.ScorerType, fwkplugin.StabilityAlpha, topologyaffinityscorer.Factory)
 	fwkplugin.Register(burstprefix.PluginType, fwkplugin.StabilityAlpha, burstprefix.Factory)
@@ -1406,18 +1419,26 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, opts *ru
 	}
 	// Scraped sensors (utilization detector, or any custom detector, conservatively): the freed
 	// capacity is visible only after the engine reclaims it and the next non-stale scrape lands.
-	return opts.RefreshMetricsInterval + opts.MetricsStalenessThreshold + evictionEngineReclaimBudget
+	// The utilization detector's staleness window is its metricsStalenessThreshold parameter. For
+	// any other detector the window is unknown, so the grace falls back to
+	// --metrics-staleness-threshold. The grace takes the larger of the two, so raising the
+	// detector's threshold above the flag lengthens the grace and the default is unchanged.
+	staleness := opts.MetricsStalenessThreshold
+	if d, ok := detector.(*utilization.Detector); ok {
+		staleness = max(staleness, d.MetricsStalenessThreshold())
+	}
+	return opts.RefreshMetricsInterval + staleness + evictionEngineReclaimBudget
 }
 
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
 // together. See docs/flow-control-eviction.md.
 func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
-	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, nil, nil)
+	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, fwkplugin.StrictDecoder(nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction ordering policy: %w", err)
 	}
-	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, nil, nil)
+	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, fwkplugin.StrictDecoder(nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction filter policy: %w", err)
 	}
@@ -1495,6 +1516,16 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	defer r.cancelServing()
+
+	// The standalone metrics server serves its handlers without the
+	// metrics-endpoint authentication and authorization filters, and a
+	// scheduling decision exposes request IDs and model names, so decision
+	// history is refused here rather than served unauthenticated.
+	if opts.SchedulingDecisionsHistory > 0 {
+		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
+		setupLog.Error(err, "Failed to start EPP")
+		return err
+	}
 
 	epf := r.setupMetricsCollection(opts)
 
