@@ -258,10 +258,10 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusPreconditionFailed {
-		reqCtx.CaptureResponseHeaders(resp.Header)
-		coordmetrics.IncConditionalDecodeProbes(coordmetrics.ProbeResultDeferred)
-		logger.V(logutil.DEFAULT).Info("cache miss (HTTP 412), continuing pipeline")
+	// A gateway that does not translate the router's answer into a gRPC status
+	// relays the bare HTTP status.
+	if deferOnCacheMiss(reqCtx, resp) != nil {
+		logger.V(logutil.DEFAULT).Info("cache miss, continuing pipeline", "status", resp.StatusCode)
 		return nil
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
