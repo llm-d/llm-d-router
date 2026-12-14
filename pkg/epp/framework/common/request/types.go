@@ -163,6 +163,15 @@ type InferenceRequestBody struct {
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
 	Model string `json:"-"`
 
+	// ParsedPath holds the canonical inner inference API path when a parser
+	// unwraps an envelope protocol (such as Vertex AI gRPC PredictionService
+	// methods) onto a standard route (for example "/v1/chat/completions" or
+	// "/v1/responses"). Parsers must set this field only when a downstream proxy
+	// unwraps the envelope before P/D dispatch; otherwise disagg-profile-handler
+	// triggers prefill picks that pd-sidecar ignores. Empty when the wire :path
+	// header already names the inference route.
+	ParsedPath string `json:"-"`
+
 	// Mutated marks that Payload's content has changed since the parser produced it, so
 	// repackage knows it must re-serialize instead of forwarding the original bytes. Callers
 	// that replace or edit Payload after parsing (e.g. a model-name rewrite) must set this to
