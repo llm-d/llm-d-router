@@ -101,7 +101,7 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		rt = otelhttp.NewTransport(baseRT)
 	}
 	c := &Client{
-		httpClient: &http.Client{Transport: rt},
+		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
 	}
 	for _, opt := range opts {
