@@ -518,7 +518,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// without pick-time reservations keep the release after PreRequest,
 	// where the request's in-flight load is published.
 	if reservationPending {
-		if _, ok := d.scheduler.(pickReserver); ok {
+		if pr, ok := d.scheduler.(pickReserver); ok && pr.ReservesAtPick() {
 			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
 			reservationPending = false
 		}

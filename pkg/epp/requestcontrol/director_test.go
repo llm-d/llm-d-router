@@ -3811,6 +3811,84 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	require.True(t, released)
 }
 
+// pickReservingScheduler wraps mockScheduler with a configurable ReservesAtPick,
+// covering both values of the capability the director checks when handing the
+// flow-control dispatch reservation off to the pick-time reservation.
+type pickReservingScheduler struct {
+	*mockScheduler
+	reservesAtPick bool
+}
+
+func (m *pickReservingScheduler) ReservesAtPick() bool { return m.reservesAtPick }
+
+func TestDirector_DispatchReservationHandoff(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+
+	tests := []struct {
+		name           string
+		reservesAtPick bool
+	}{
+		{name: "scheduler reserves at pick, handoff fires before PreRequest", reservesAtPick: true},
+		{name: "scheduler does not reserve at pick, release stays after PreRequest", reservesAtPick: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, ctx := newSinglePodDirector(t, result)
+			dir.scheduler = &pickReservingScheduler{
+				mockScheduler:  dir.scheduler.(*mockScheduler),
+				reservesAtPick: tc.reservesAtPick,
+			}
+
+			released := false
+			dir.admissionController = &mockAdmissionController{releaseDispatch: func(requestID string) {
+				require.Equal(t, "test-reservation", requestID)
+				require.False(t, released, "reservation must be released exactly once")
+				released = true
+			}}
+			dir.requestControlPlugins = *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+				name: "observe-reservation",
+				modifyFn: func(*fwksched.InferenceRequest) {
+					// With the pick handoff, the release must already have happened
+					// when the first PreRequest hook runs; without it, the dispatch
+					// reservation must still cover the hooks.
+					require.Equal(t, tc.reservesAtPick, released,
+						"release state at PreRequest must match the scheduler's ReservesAtPick")
+				},
+			})
+
+			body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+			require.NoError(t, err)
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{
+					ID: "test-reservation",
+					Headers: map[string]string{
+						reqcommon.RequestIDHeaderKey: "test-reservation",
+						":path":                      "/v1/completions",
+					},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, err)
+
+			_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			require.NoError(t, err)
+			require.True(t, released, "reservation must be released by the end of the request")
+		})
+	}
+}
+
 func TestDirector_ForwardsRoutingHeadersAfterProducerTimeout(t *testing.T) {
 	for _, phase := range []fwkrh.DataProducerPhase{fwkrh.DataProducerPhaseRequestHandling, fwkrh.DataProducerPhaseScheduling} {
 		t.Run(string(phase), func(t *testing.T) {
