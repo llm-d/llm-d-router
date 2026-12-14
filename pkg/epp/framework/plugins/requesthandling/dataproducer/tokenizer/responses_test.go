@@ -338,21 +338,13 @@ func TestResponsesPayloadWire_ArrayContentNonTextPartsFailClosed(t *testing.T) {
 func TestResponsesPayloadWire_Tools(t *testing.T) {
 	r := &fwkrequest.ResponsesRequest{
 		Input: "hi",
-		Tools: []any{
-			map[string]any{
-				"type":        "function",
-				"name":        "get_weather",
-				"description": "look up the weather",
-				"parameters":  map[string]any{"type": "object"},
-			},
-			// already nested passes through unchanged
-			map[string]any{
-				"type":     "function",
-				"function": map[string]any{"name": "nested"},
-			},
-			// a non-function tool type passes through unchanged
-			map[string]any{"type": "web_search"},
-		},
+		// The second tool is already nested and the third is not a function
+		// tool; both pass through unchanged.
+		Tools: json.RawMessage(`[
+			{"type":"function","name":"get_weather","description":"look up the weather","parameters":{"type":"object"}},
+			{"type":"function","function":{"name":"nested"}},
+			{"type":"web_search"}
+		]`),
 	}
 	got, err := responsesPayload(r)
 	require.NoError(t, err)
@@ -366,6 +358,31 @@ func TestResponsesPayloadWire_Tools(t *testing.T) {
 			{"type":"web_search"}
 		]
 	}`, string(body))
+}
+
+// A tool schema number that does not fit a float64 is kept verbatim in the
+// render request instead of dropping the tools.
+func TestResponsesPayloadWire_ToolsKeepOutOfRangeNumbers(t *testing.T) {
+	r := &fwkrequest.ResponsesRequest{
+		Input: "hi",
+		Tools: json.RawMessage(`[{"type":"function","name":"f","parameters":{"type":"number","maximum":1e400}}]`),
+	}
+	got, err := responsesPayload(r)
+	require.NoError(t, err)
+	body, err := got.Marshal()
+	require.NoError(t, err)
+	// assert.JSONEq cannot parse 1e400 either; maps marshal with sorted keys.
+	assert.Contains(t, string(body),
+		`"tools":[{"function":{"name":"f","parameters":{"maximum":1e400,"type":"number"}},"type":"function"}]`)
+}
+
+// Tools that cannot be decoded fail the render request instead of being
+// dropped from it, which would undercount the prompt.
+func TestResponsesPayloadWire_UndecodableToolsError(t *testing.T) {
+	for _, tools := range []string{`[{"type":"function",}]`, `[] []`, `[] }`, `[] ]`} {
+		_, err := responsesPayload(&fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(tools)})
+		assert.ErrorContains(t, err, "responses tools", "tools %s", tools)
+	}
 }
 
 func TestResponsesPayloadWire_EmptyInputErrors(t *testing.T) {

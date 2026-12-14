@@ -135,6 +135,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -245,4 +246,19 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 		}
 	}
 	return released
+}
+
+// ReservationsBoundSaturation is true when at least one child is configured and every child's
+// reservations bound its Saturation, since the composite reports the largest child signal.
+func (d *detector) ReservationsBoundSaturation() bool {
+	if len(d.children) == 0 {
+		return false
+	}
+	for _, child := range d.children {
+		bounded, ok := child.(flowcontrol.ReservationBoundedDetector)
+		if !ok || !bounded.ReservationsBoundSaturation() {
+			return false
+		}
+	}
+	return true
 }

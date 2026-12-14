@@ -167,3 +167,90 @@ func TestValidatePluginStability(t *testing.T) {
 	err = ValidatePluginStability(handle, true)
 	assert.NoError(t, err)
 }
+
+func TestStrictDecoder_EmptyAndValid(t *testing.T) {
+	type sampleParams struct {
+		Name  string `json:"name"`
+		Count int    `json:"count"`
+	}
+
+	tests := []struct {
+		name string
+		raw  json.RawMessage
+		want sampleParams
+	}{
+		{
+			name: "nil_raw_decodes_empty_object",
+			raw:  nil,
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "empty_slice_decodes_empty_object",
+			raw:  json.RawMessage{},
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "whitespace_only_decodes_empty_object",
+			raw:  json.RawMessage(" \t\n "),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "json_null_preserves_defaults",
+			raw:  json.RawMessage("null"),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "padded_json_null_preserves_defaults",
+			raw:  json.RawMessage(" null "),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "valid_json_populates_fields",
+			raw:  json.RawMessage(`{"name":"custom","count":3}`),
+			want: sampleParams{Name: "custom", Count: 3},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := StrictDecoder(tt.raw)
+			if !assert.NotNil(t, dec) {
+				return
+			}
+			got := sampleParams{Name: "default", Count: 7}
+			assert.NoError(t, dec.Decode(&got))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestStrictDecoder_Errors(t *testing.T) {
+	type sampleParams struct {
+		Name string `json:"name"`
+	}
+
+	tests := []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{
+			name: "unknown_field_rejected",
+			raw:  json.RawMessage(`{"unknown":1}`),
+		},
+		{
+			name: "malformed_json_rejected",
+			raw:  json.RawMessage(`{bad`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := StrictDecoder(tt.raw)
+			if !assert.NotNil(t, dec) {
+				return
+			}
+			var got sampleParams
+			assert.Error(t, dec.Decode(&got))
+		})
+	}
+}

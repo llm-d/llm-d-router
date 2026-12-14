@@ -159,7 +159,11 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 		maxTotalTokens:            maxTokens,
 		maxTotalPlaceholderTokens: maxPlaceholders,
 		mmPayload:                 mmPayload,
-		client:                    &http.Client{Timeout: timeout, Transport: transport},
+		client: &http.Client{
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: reqcommon.RejectRedirect,
+		},
 	}, nil
 }
 

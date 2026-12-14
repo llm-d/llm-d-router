@@ -41,7 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// passthroughHandler is the chi NotFound catch-all: any path the coordinator
+// passthroughHandler is the chi NotFound handler. A client path the coordinator
 // does not register (e.g. /v1/models, /v1/messages/count_tokens, /v1/embeddings)
 // is reverse-proxied to the gateway with x-llm-d-epp-profile: decode, so EPP dispatches
 // it to a decode pod. Method, body, query, and forwarded headers are preserved;
@@ -57,6 +57,7 @@ type passthroughHandler struct {
 	// model server serves admin RPCs on its generation port, so every other
 	// gRPC method is answered with PERMISSION_DENIED.
 	grpcMethods reqcommon.GRPCMethodAllowlist
+	httpPaths   reqcommon.HTTPPathAllowlist
 }
 
 // newPassthroughHandler resolves and validates the gateway target once, at
@@ -64,7 +65,7 @@ type passthroughHandler struct {
 // than the first passthrough request. maxRequestBodySize is the same MB
 // bound New() applies to /v1/chat/completions et al; the passthrough enforces
 // it via http.MaxBytesReader so unregistered paths cannot bypass the cap.
-func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool, grpcMethods reqcommon.GRPCMethodAllowlist) (*passthroughHandler, error) {
+func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, markUnsanitizedBody bool, grpcMethods reqcommon.GRPCMethodAllowlist, httpPaths reqcommon.HTTPPathAllowlist) (*passthroughHandler, error) {
 	if gwClient == nil {
 		return nil, errors.New("server: gateway client is required")
 	}
@@ -81,6 +82,7 @@ func newPassthroughHandler(gwClient *gateway.Client, maxRequestBodySize int64, m
 		maxRequestBodySize:  maxRequestBodySize,
 		markUnsanitizedBody: markUnsanitizedBody,
 		grpcMethods:         grpcMethods,
+		httpPaths:           httpPaths,
 	}, nil
 }
 
@@ -100,15 +102,20 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
 
-	if isGRPCRequest(r) && !h.grpcMethods.Allows(r.URL.Path) {
-		logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
-		grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
+	if isGRPCRequest(r) {
+		if !h.grpcMethods.Allows(r.URL.Path) {
+			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
+			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
+			return
+		}
+	} else if !h.httpPaths.Allows(r.URL.EscapedPath()) {
+		http.Error(w, "HTTP path is not allowed", http.StatusForbidden)
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
-	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, h.markUnsanitizedBody)
+	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.URL.Path, h.markUnsanitizedBody)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
@@ -122,13 +129,15 @@ var forwardedHeaderKeys = []struct {
 }
 
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
-// The rewrite routes the outbound scheme/host to the gateway, strips the
+// The rewrite routes the outbound URL to the gateway address, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
 // request id. Transport errors return 502, as does an empty 5xx on a route
 // with an error envelope (see gateway.ErrEmptyServerError); a failure after
 // the upstream response has started can only surface through ErrorLog, so it
-// is wired to the request-scoped logger.
-func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID string, markUnsanitizedBody bool) *httputil.ReverseProxy {
+// is wired to the request-scoped logger. clientPath selects the error body
+// format because ModifyResponse and ErrorHandler see the outbound request,
+// whose path carries the gateway address path.
+func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http.RoundTripper, requestID, clientPath string, markUnsanitizedBody bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			nominated := pipeline.ConnectionTokens(pr.In.Header)
@@ -153,9 +162,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 				}
 			}
 
-			pr.Out.URL.Scheme = gatewayURL.Scheme
-			pr.Out.URL.Host = gatewayURL.Host
-			pr.Out.Host = gatewayURL.Host
+			// SetURL also prepends the path of the gateway address.
+			pr.SetURL(gatewayURL)
 
 			pipeline.StripInternalHeaders(pr.Out.Header)
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
@@ -170,7 +178,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
-			if isOpenAIPassthroughPath(resp.Request.URL.Path) {
+			if isOpenAIPassthroughPath(clientPath) {
 				return gateway.CheckServerErrorBody(resp)
 			}
 			return nil
@@ -186,8 +194,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 				switch {
 				case isGRPC:
 					grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
-				case isOpenAIPassthroughPath(req.URL.Path):
-					rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusRequestEntityTooLarge, "request body too large")
+				case isOpenAIPassthroughPath(clientPath):
+					rejectInference(logger, w, reqcommon.DetectAPIType(clientPath), http.StatusRequestEntityTooLarge, "request body too large")
 				default:
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 				}
@@ -208,8 +216,8 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			switch {
 			case isGRPC:
 				grpcframe.WriteError(w, codes.Unavailable, reqcommon.InternalErrorMessage(requestID))
-			case isOpenAIPassthroughPath(req.URL.Path):
-				rejectInference(logger, w, reqcommon.DetectAPIType(req.URL.Path), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+			case isOpenAIPassthroughPath(clientPath):
+				rejectInference(logger, w, reqcommon.DetectAPIType(clientPath), http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
 			default:
 				w.WriteHeader(http.StatusBadGateway)
 			}
