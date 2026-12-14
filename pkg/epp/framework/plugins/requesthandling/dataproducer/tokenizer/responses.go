@@ -17,7 +17,6 @@ limitations under the License.
 package tokenizer
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	tokenizerTypes "github.com/llm-d/llm-d-router/pkg/kvcache/tokenization/types"
 )
 
@@ -195,7 +195,7 @@ func prepareLegacyResponsesToolFields(body *fwkrequest.InferenceRequestBody) *re
 	if value, ok := envelope[string(toolcalling.FieldTools)]; ok {
 		var tools []any
 		switch {
-		case decodeJSONUseNumber(value, &tools) != nil:
+		case parserutil.Unmarshal(value, &tools) != nil:
 			expected[string(toolcalling.FieldTools)] = value
 		case tools != nil && len(tools) == 0:
 			expected[string(toolcalling.FieldTools)] = []any{}
@@ -519,24 +519,10 @@ func decodeResponsesTools(raw json.RawMessage) (any, error) {
 		return nil, nil //nolint:nilnil // No tools field means no tools to render, not an error.
 	}
 	var tools any
-	if err := decodeJSONUseNumber(raw, &tools); err != nil {
+	if err := parserutil.Unmarshal(raw, &tools); err != nil {
 		return nil, fmt.Errorf("responses tools: %w", err)
 	}
 	return tools, nil
-}
-
-// decodeJSONUseNumber decodes a single JSON value from raw, keeping numbers
-// as json.Number.
-func decodeJSONUseNumber(raw []byte, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(v); err != nil {
-		return err
-	}
-	if dec.More() {
-		return errors.New("unexpected data after the JSON value")
-	}
-	return nil
 }
 
 // convertResponsesTools reshapes the Responses API's flat tool shape

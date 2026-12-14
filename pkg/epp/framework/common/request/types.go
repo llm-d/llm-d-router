@@ -516,7 +516,7 @@ func (r *ResponsesRequest) HasTools() bool {
 // the elements.
 func isNonEmptyJSONArray(raw json.RawMessage) bool {
 	v := bytes.TrimSpace(raw)
-	if len(v) < 2 || v[0] != '[' {
+	if len(v) < 2 || v[0] != '[' || v[len(v)-1] != ']' {
 		return false
 	}
 	return len(bytes.TrimSpace(v[1:len(v)-1])) > 0

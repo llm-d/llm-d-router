@@ -905,6 +905,7 @@ func TestResponsesRequestHasTools(t *testing.T) {
 		{name: "object", tools: `{"type":"function"}`, want: false},
 		{name: "string", tools: `"tools"`, want: false},
 		{name: "number", tools: `123`, want: false},
+		{name: "truncated_array", tools: `[ab`, want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &ResponsesRequest{Tools: json.RawMessage(tt.tools)}

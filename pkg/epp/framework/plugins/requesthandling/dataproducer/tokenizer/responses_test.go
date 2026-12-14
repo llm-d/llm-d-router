@@ -379,7 +379,7 @@ func TestResponsesPayloadWire_ToolsKeepOutOfRangeNumbers(t *testing.T) {
 // Tools that cannot be decoded fail the render request instead of being
 // dropped from it, which would undercount the prompt.
 func TestResponsesPayloadWire_UndecodableToolsError(t *testing.T) {
-	for _, tools := range []string{`[{"type":"function",}]`, `[] []`} {
+	for _, tools := range []string{`[{"type":"function",}]`, `[] []`, `[] }`, `[] ]`} {
 		_, err := responsesPayload(&fwkrequest.ResponsesRequest{Input: "hi", Tools: json.RawMessage(tools)})
 		assert.ErrorContains(t, err, "responses tools", "tools %s", tools)
 	}

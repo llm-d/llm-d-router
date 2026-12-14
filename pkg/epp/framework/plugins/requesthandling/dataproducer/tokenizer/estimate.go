@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -568,7 +569,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 // is a string or an array of items (see appendResponsesItem for per-item
 // coverage).
 func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
-	if len(r.Tools) > 0 && string(r.Tools) != "null" {
+	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if raw, err := json.Marshal(r.Tools); err == nil {
 			p.WriteBytes(raw)
 		}

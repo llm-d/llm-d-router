@@ -970,6 +970,7 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 
 	none := produce("")
 	assert.Equal(t, none, produce(`null`), "null tools must not change the stream")
+	assert.Equal(t, none, produce(" null \n"), "null tools with whitespace must not change the stream")
 	compact := produce(`[{"type":"function","name":"get_weather"}]`)
 	assert.NotEqual(t, none, compact, "tools were ignored by the prefix estimator")
 	assert.Equal(t, compact, produce("[ {\"type\": \"function\",\n \"name\": \"get_weather\"} ]"),
