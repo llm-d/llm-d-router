@@ -231,13 +231,13 @@ func TestConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ChunkSize != 256 || c.HashAlgorithm != "blake3" || c.Topic != "lmcache-cache-events" || c.WorldSize != 1 || r.poll.Seconds() != 1 || r.stale.Seconds() != 3 {
+	if c.ChunkSize != 256 || c.HashAlgorithm != "blake3" || c.WorldSize != 1 || r.poll.Seconds() != 1 || r.stale.Seconds() != 3 {
 		t.Fatalf("defaults: cfg=%+v resolved=%+v", c, r)
 	}
-	k := Config{SharedIndexProducerRef: "prefix", CoordinatorURL: "http://c", KafkaBootstrapServers: "k1:9092, k2:9092"}
-	r, _ = k.resolve()
-	if len(r.kafka) != 2 || r.poll.Minutes() != 1 || r.stale.Seconds() != 30 {
-		t.Fatalf("kafka defaults: %+v", r)
+	once := Config{SharedIndexProducerRef: "prefix", CoordinatorURL: "http://c", PollInterval: "0"}
+	r, _ = once.resolve()
+	if r.poll != 0 || r.stale != 0 {
+		t.Fatalf("no polling: %+v, want no stale limit", r)
 	}
 	if _, err := (&Config{SharedIndexProducerRef: "prefix"}).resolve(); err == nil {
 		t.Fatal("coordinatorURL must be required")

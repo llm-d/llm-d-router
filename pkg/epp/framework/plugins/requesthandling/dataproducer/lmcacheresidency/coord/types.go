@@ -27,16 +27,6 @@ const (
 	TierL2 Tier = "l2"
 )
 
-// EventType is the kind of change a CacheEventBatch reports.
-type EventType string
-
-const (
-	EventStore  EventType = "store"
-	EventDelete EventType = "delete"
-	EventAccess EventType = "access"
-	EventConfig EventType = "config"
-)
-
 // ObjectKey is the JSON-safe form of an LMCache object key
 // (EncodedObjectKey). chunk_hash_hex is the chunk hash in hex. kv_rank packs
 // (world_size << 24) | (global_rank << 16) | (local_world_size << 8) |
@@ -71,31 +61,6 @@ type KeyPlacements struct {
 type KeysSnapshot struct {
 	Total int             `json:"total"`
 	Keys  []KeyPlacements `json:"keys"`
-}
-
-// EventEntry is one key in a CacheEventBatch.
-type EventEntry struct {
-	Key         ObjectKey `json:"key"`
-	SizeBytes   int64     `json:"size_bytes"`
-	TokenIDs    []uint32  `json:"token_ids,omitempty"`
-	TokenOffset int       `json:"token_offset"`
-}
-
-// EventBatch is one CacheEventBatch as an LMCache server emits it (HTTP POST
-// /events or one Kafka message). Per instance, seq increases by one for
-// each batch; incarnation changes when the server restarts.
-type EventBatch struct {
-	InstanceID       string       `json:"instance_id"`
-	Incarnation      int64        `json:"incarnation"`
-	Seq              int64        `json:"seq"`
-	EventType        EventType    `json:"event_type"`
-	Tier             Tier         `json:"tier"`
-	Backend          string       `json:"backend"`
-	Entries          []EventEntry `json:"entries"`
-	Shared           bool         `json:"shared"`
-	Ts               float64      `json:"ts"`
-	CapacityBytes    int64        `json:"capacity_bytes"`
-	CapacityRevision int64        `json:"capacity_revision"`
 }
 
 // Instance is one entry of GET /instances.

@@ -40,40 +40,21 @@ endpoint with no LMCache server, or with a server that is stale, gets no value f
 plugin.
 
 The plugin makes one call of the index for each request, and it holds no lock during that
-call. The feed makes its calls of the index in batches of keys, and it does not stop the
+call. A snapshot makes its calls of the index in batches of keys, and it does not stop the
 lookups of the requests.
 
 The lookup cost does not depend on the number of keys in the index. It depends on the
 number of chunks in the prompt and on the number of LMCache servers.
 
-## Feeds
+## Feed
 
-The index has two feeds.
+The index has one feed: the directory snapshot. `GET /directory/keys` and `GET /instances`
+on the coordinator give all keys and all registered servers. The plugin reads the first
+snapshot in the background at start, and then one snapshot at each `pollInterval`. Each
+snapshot replaces the placements of the index.
 
-- **Directory snapshot.** `GET /directory/keys` and `GET /instances` on the coordinator
-  give all keys and all registered servers. The plugin reads the first snapshot in the
-  background at start.
-- **Event topic.** The Kafka topic of LMCache cache events gives each store and each
-  delete. This is the default configuration. Set `kafkaBootstrapServers` to use it.
-
-With the event topic, the plugin reads the full directory only for one of these reasons,
-which it looks for at each `pollInterval`:
-
-- No snapshot was successful.
-- The event stream of a server has a sequence gap.
-- The key count of the directory and the key count of the index are different by more than
-  `keyCountTolerance`. The count comes from one page of one key.
-- The last snapshot is older than `resyncInterval`.
-
-Events that arrive during a snapshot are applied again after the snapshot replaces the
-index, so a delete that arrives during the read is not lost.
-
-Without `kafkaBootstrapServers`, the snapshot is the only feed and each `pollInterval` is a
-full read of the directory. The read time increases with the number of keys. Use this
-configuration only where no broker is available.
-
-If the coordinator or the broker is not available at start, the EPP starts. Until a
-snapshot is successful, the plugin gives no tier data.
+If the coordinator is not available at start, the EPP starts. Until a snapshot is
+successful, the plugin gives no tier data.
 
 ## Parameters
 
@@ -84,18 +65,8 @@ snapshot is successful, the plugin gives no tier data.
   `sharedL2: shared_storage`): Device tier names of the LMCache tiers in the index and in
   `CachedBlocksByTier`.
 - `coordinatorURL` (string, required): URL of the LMCache coordinator.
-- `kafkaBootstrapServers` (string, optional): Comma-separated Kafka brokers of the event
-  topic. Empty: snapshot polling only.
-- `topic` (string, optional, default: `lmcache-cache-events`): Event topic.
-- `consumerGroup` (string, optional, default: `llm-d-epp-<hostname>`): Kafka consumer
-  group. Each EPP replica must have its own group, because each replica keeps a full index.
-- `pollInterval` (duration, optional, default: `60s` with Kafka, `1s` without): Time
-  between checks with Kafka, or between snapshots without. `0` stops polling after the
-  first snapshot.
-- `resyncInterval` (duration, optional, default: `10m`): With Kafka only. Maximum age of
-  the last snapshot. `0` makes each `pollInterval` a full snapshot.
-- `keyCountTolerance` (float, optional, default: `0.01`): With Kafka only. Part of the key
-  count, from 0 to 1, by which the directory and the index can be different.
+- `pollInterval` (duration, optional, default: `1s`): Time between snapshots. `0` stops
+  polling after the first snapshot.
 - `chunkSize` (int, optional, default: `256`): Tokens per chunk. Must be equal to the
   chunk size of the LMCache servers.
 - `hashAlgorithm` (string, optional, default: `blake3`): Only `blake3` is accepted.
@@ -109,8 +80,9 @@ snapshot is successful, the plugin gives no tier data.
 - `l2Order` (list of strings, optional): L2 adapters in the order the LMCache server reads
   them. Empty accepts all L2 placements. A placement on an adapter that is not in the list
   is not counted.
-- `staleAfter` (duration, optional, default: `30s` with Kafka, three times `pollInterval`
-  without): Time without an event after which the placements of a server are not used.
+- `staleAfter` (duration, optional, default: three times `pollInterval`): Time without a
+  snapshot that has the server, after which the placements of the server are not used. `0`
+  sets no limit.
 - `lookupTimeout` (duration, optional, default: `50ms`): Time limit of the index lookup of
   one request. The lookup also ends when the request ends. After the limit, the plugin
   gives no tier data for that request.
@@ -133,7 +105,6 @@ plugins:
     parameters:
       sharedIndexProducerRef: prefix
       coordinatorURL: http://lmcache-coordinator.lmcache.svc.cluster.local:9300
-      kafkaBootstrapServers: kafka.lmcache.svc.cluster.local:9092
       modelNames:
         model-name: /models/model-name
       l2Order: [fs_native]
@@ -143,7 +114,7 @@ plugins:
 
 - `token-producer` must render tokens exactly as the serving model does. The plugin
   requires exact tokens and gives no result for an estimate.
-- The EPP must reach the coordinator and the brokers.
+- The EPP must reach the coordinator.
 - Each LMCache server must register the name of its node, or have an ID that ends with the
   node name, or have the node address as its IP.
 - `chunkSize` and the model names must be equal to the values of the LMCache servers. A
@@ -161,6 +132,9 @@ The plugin is `Alpha`.
   counter `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` counts the chunks
   that no tier prefix covers.
 - The memory of an LMCache server on a different node (P2P) is not a tier.
+- Each `pollInterval` is a full read of the directory. The read time increases with the
+  number of keys. The index can be older than the directory by one `pollInterval` plus the
+  read time. The plugin does not read the cache events of LMCache.
 
  The evidence for the plugin comes from a pool of 8 pods on 2 nodes with 2 LMCache
 servers and up to 50,000 keys.

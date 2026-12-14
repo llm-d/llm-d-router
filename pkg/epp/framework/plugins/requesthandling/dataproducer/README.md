@@ -47,7 +47,7 @@ The DAG order applies to every request-control hook (`PreRequest`, `ResponseBody
 | `session-id-producer` | [`sessionid`](sessionid/) | `SessionID` | Extracts a session identifier from a request header or cookie and publishes it for affinity-aware plugins. |
 | `mm-embeddings-cache-producer` | [`multimodal`](multimodal/) | `EncoderCacheMatchInfo` | Tracks which pods recently processed each multimodal input hash and scores encoder-cache affinity. |
 | `p2p-source-producer` | [`p2psource`](p2psource/) | `ReusablePrefixTokens` | Samples a P2P source, publishes a reusable-prefix floor for scheduling, and sets the source header after the computing pod is selected. |
-| `lmcache-residency-producer` | [`lmcacheresidency`](lmcacheresidency/) | _(none; adds tiers to `PrefixCacheMatchInfo`)_ | Keeps the LMCache chunk placements from the LMCache coordinator and its event topic in the KV-block index of a `precise-prefix-cache-producer`, which publishes the cached prefix of each LMCache tier in `CachedBlocksByTier`. |
+| `lmcache-residency-producer` | [`lmcacheresidency`](lmcacheresidency/) | _(none; adds tiers to `PrefixCacheMatchInfo`)_ | Keeps the LMCache chunk placements from the LMCache coordinator in the KV-block index of a `precise-prefix-cache-producer`, which publishes the cached prefix of each LMCache tier in `CachedBlocksByTier`. |
 
 ## Plugin ordering and dependencies
 

@@ -63,7 +63,7 @@ var (
 	skipsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_skips_total",
-		Help:      help("Lookups that gave no result, by reason: no_model (the target model has no LMCache model name), no_server (the node of the endpoint has no registered LMCache server) or unknown_server (the LMCache server sent no event for longer than staleAfter)."),
+		Help:      help("Lookups that gave no result, by reason: no_model (the target model has no LMCache model name), no_server (the node of the endpoint has no registered LMCache server) or unknown_server (no snapshot had the LMCache server for longer than staleAfter)."),
 	}, []string{pluginNameLabel, "reason"})
 
 	indexKeys = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -89,7 +89,7 @@ var (
 	tierRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_requests_total",
-		Help:      help("Requests by result: hit (an endpoint can read a chunk of the prompt), miss, no_data (no snapshot and no event yet) or error (the index lookup failed or did not end within lookupTimeout)."),
+		Help:      help("Requests by result: hit (an endpoint can read a chunk of the prompt), miss, no_data (no snapshot yet) or error (the index lookup failed or did not end within lookupTimeout)."),
 	}, []string{pluginNameLabel, "result"})
 
 	tierReadChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{

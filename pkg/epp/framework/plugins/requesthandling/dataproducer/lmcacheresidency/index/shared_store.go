@@ -90,11 +90,11 @@ func chunkKeyHash(k Key) kvblock.BlockHash {
 //	L2, shared, backend B           pool:B     names.SharedL2
 //
 // The store keeps only the set of its key hashes, for the key count and for
-// the difference with a snapshot. It does not keep incarnations.
+// the difference with a snapshot.
 type sharedStore struct {
 	kv    kvblock.Index
 	names TierNames
-	// ctx is the context of the calls that the feed makes. A lookup for a
+	// ctx is the context of the calls that a snapshot makes. A lookup for a
 	// request uses the context of the request.
 	ctx context.Context
 
@@ -187,69 +187,6 @@ func (s *sharedStore) lookupAll(ctx context.Context, hashes []kvblock.BlockHash)
 		rest = rest[next:]
 	}
 	return out, nil
-}
-
-// forget removes from the key set each key that has no entry of this store.
-func (s *sharedStore) forget(hashes []kvblock.BlockHash) {
-	found, err := s.lookupAll(s.ctx, hashes)
-	if err != nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, h := range hashes {
-		if len(s.own(found[h])) == 0 {
-			delete(s.known, h)
-		}
-	}
-}
-
-// storeMany adds one placement to each key, with one call of the index for
-// each storeBatch keys.
-func (s *sharedStore) storeMany(keys []Key, p Placement) {
-	entry := []kvblock.PodEntry{s.entryFor(p.Server, p.Tier, p.Backend, p.Shared)}
-	hashes := hashesOf(keys)
-	for rest := hashes; len(rest) > 0; {
-		n := min(len(rest), storeBatch)
-		if err := s.kv.Add(s.ctx, nil, rest[:n], entry); err == nil {
-			s.mu.Lock()
-			for _, h := range rest[:n] {
-				s.known[h] = struct{}{}
-			}
-			s.mu.Unlock()
-		}
-		rest = rest[n:]
-	}
-}
-
-// removeMany deletes the placement of one server on one tier and backend
-// from each key, with one call of the index for each storeBatch keys.
-func (s *sharedStore) removeMany(keys []Key, server string, tier coord.Tier, backend string) {
-	if len(keys) == 0 {
-		return
-	}
-	// A delete event does not say if the backend is shared. Remove the
-	// entry of the server and the entry of the pool for this backend.
-	victims := []kvblock.PodEntry{s.entryFor(server, tier, backend, false)}
-	if tier != coord.TierL1 {
-		victims = append(victims, s.entryFor(server, tier, backend, true))
-	}
-	hashes := hashesOf(keys)
-	for rest := hashes; len(rest) > 0; {
-		n := min(len(rest), storeBatch)
-		_ = s.kv.Evict(s.ctx, kvblock.RequestKey, rest[:n], victims)
-		rest = rest[n:]
-	}
-	s.forget(hashes)
-}
-
-// dropTier removes every L1 placement of one server. The L2 placements stay.
-// The key set keeps the keys: the next snapshot corrects it.
-func (s *sharedStore) dropTier(server string, tier coord.Tier) {
-	if tier != coord.TierL1 {
-		return
-	}
-	_ = s.kv.Clear(s.ctx, kvblock.ScopedIdentifier(kvblock.ScopeNode, server, ""))
 }
 
 // replaceAll makes the store equal to a directory snapshot. The keys that

@@ -16,10 +16,9 @@ limitations under the License.
 
 // Package index keeps the LMCache residency data: which server holds which
 // chunk on which tier. The placements are entries of a kvblock.Index that
-// other producers also use. The package keeps the state of the feed (servers,
-// sequences, snapshots). It is fed by coordinator cache event batches and by
-// directory snapshots, and it answers prefix lookups with one prefix for each
-// tier.
+// other producers also use. The package keeps the state of the LMCache
+// servers. It is fed by snapshots of the coordinator directory, and it answers
+// prefix lookups with one prefix for each tier.
 package index
 
 import (
@@ -59,41 +58,19 @@ func KeyFromWire(k coord.ObjectKey) (Key, bool) {
 
 // Placement is one copy of a key.
 type Placement struct {
-	Server      string
-	Incarnation int64
-	Tier        coord.Tier
-	Backend     string
-	Shared      bool
+	Server  string
+	Tier    coord.Tier
+	Backend string
+	Shared  bool
 }
 
 // ServerState is what the index knows about one LMCache server.
 type ServerState struct {
-	ID          string
-	Node        string
-	IP          string
-	P2P         bool
-	Incarnation int64
-	LastSeq     int64
-	Incomplete  bool
-	// IncompleteAt is the time of the last sequence gap. A snapshot whose read
-	// started at or after that time holds what the gap lost.
-	IncompleteAt time.Time
-	LastSeen     time.Time
-}
-
-// ApplyResult says what ApplyBatch did with a batch.
-type ApplyResult int
-
-const (
-	Applied ApplyResult = iota
-	AppliedWithGap
-	Duplicate
-	StaleIncarnation
-	Rejected
-)
-
-func (r ApplyResult) String() string {
-	return [...]string{"applied", "applied_with_gap", "duplicate", "stale_incarnation", "rejected"}[r]
+	ID       string
+	Node     string
+	IP       string
+	P2P      bool
+	LastSeen time.Time
 }
 
 // Query is one prefix lookup: the keys of each chunk (one per rank and
@@ -110,9 +87,8 @@ type Query struct {
 // the store (a network call, for an index in Redis) does not stop the
 // lookups of the requests.
 type Index struct {
-	// applyMu puts the writers in sequence: ApplyBatch and the snapshot
-	// calls. A writer holds it during its calls of the store. A lookup does
-	// not take it.
+	// applyMu puts the snapshots in sequence. ApplySnapshot holds it during
+	// its calls of the store. A lookup does not take it.
 	applyMu sync.Mutex
 	// mu guards the fields below st and names. No call of the store is made
 	// with mu held.
@@ -126,16 +102,7 @@ type Index struct {
 	// the last snapshot, for checking the configuration against the data.
 	models     map[string]struct{}
 	l2Backends map[string]struct{}
-	// recording is true while a directory snapshot is read. pending holds
-	// the batches that were applied in that time: the snapshot can be older
-	// than they are, so ApplySnapshotAt applies them again after the swap.
-	recording       bool
-	pending         []coord.EventBatch
-	pendingOverflow bool
 }
-
-// maxPendingBatches bounds the batches kept during one snapshot read.
-const maxPendingBatches = 65536
 
 // New returns an index that keeps its placements in kv, an index that other
 // producers also use. The chunk keys have their own key namespace, and each
@@ -229,155 +196,13 @@ func (ix *Index) ServerForIP(ip string) string {
 	return ""
 }
 
-// ApplyBatch applies one cache-event batch with the coordinator's gate
-// rules: discard an older incarnation; on a newer one drop the server's L1
-// placements, keep its L2 ones and clear the incomplete mark; discard a
-// duplicate seq; mark a skipped seq as incomplete but apply the batch. The
-// first batch seen from a server never counts as a gap, because the
-// snapshot covers what came before.
-func (ix *Index) ApplyBatch(b coord.EventBatch) ApplyResult {
-	ix.applyMu.Lock()
-	defer ix.applyMu.Unlock()
-	res, dropL1, apply := ix.gate(b)
-	if dropL1 {
-		ix.st.dropTier(b.InstanceID, coord.TierL1)
-	}
-	if apply {
-		ix.applyEffects(b)
-	}
-	return res
-}
-
-// gate applies the gate rules of ApplyBatch to the state of the server. It
-// makes no call of the store. dropL1 is true when the L1 placements of the
-// server must go. apply is true when the placements of the batch must be
-// applied.
-func (ix *Index) gate(b coord.EventBatch) (res ApplyResult, dropL1, apply bool) {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	s := ix.server(b.InstanceID)
-	res = Applied
-	switch {
-	case b.Incarnation < s.Incarnation:
-		return StaleIncarnation, false, false
-	case b.Incarnation > s.Incarnation:
-		dropL1 = s.Incarnation != 0
-		s.Incarnation = b.Incarnation
-		s.LastSeq = 0
-		s.Incomplete = false
-	}
-	if s.LastSeq > 0 {
-		if b.Seq <= s.LastSeq {
-			return Duplicate, dropL1, false
-		}
-		if b.Seq > s.LastSeq+1 {
-			s.Incomplete = true
-			s.IncompleteAt = ix.now()
-			res = AppliedWithGap
-		}
-	}
-	s.LastSeq = b.Seq
-	s.LastSeen = ix.now()
-	switch b.EventType {
-	case coord.EventStore, coord.EventDelete:
-		if ix.recording {
-			if len(ix.pending) < maxPendingBatches {
-				ix.pending = append(ix.pending, b)
-			} else {
-				ix.pendingOverflow = true
-			}
-		}
-	case coord.EventConfig, coord.EventAccess:
-		// capacity and recency only; placements do not change
-	default:
-		return Rejected, dropL1, false
-	}
-	return res, dropL1, true
-}
-
-// applyEffects applies the placements of one batch to the store, with one
-// call of the store for the batch. It has no gate rules, and a second call
-// with the same batch changes nothing. The caller holds applyMu and does not
-// hold mu.
-func (ix *Index) applyEffects(b coord.EventBatch) {
-	if b.EventType != coord.EventStore && b.EventType != coord.EventDelete {
-		return
-	}
-	keys := make([]Key, 0, len(b.Entries))
-	for _, e := range b.Entries {
-		if k, ok := KeyFromWire(e.Key); ok {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) == 0 {
-		return
-	}
-	if b.EventType == coord.EventStore {
-		ix.st.storeMany(keys, Placement{Server: b.InstanceID, Incarnation: b.Incarnation, Tier: b.Tier, Backend: b.Backend, Shared: b.Shared})
-		return
-	}
-	ix.st.removeMany(keys, b.InstanceID, b.Tier, b.Backend)
-}
-
-// BeginSnapshot marks the start of a directory read and returns its time
-// (the readAt of ApplySnapshotAt). From this call the index keeps the store
-// and delete batches that it applies, and ApplySnapshotAt applies them again
-// on top of the snapshot. Without this, the snapshot puts back a chunk that
-// was deleted during the read, and it loses a chunk that was stored during
-// the read. Call AbortSnapshot if the read fails.
-func (ix *Index) BeginSnapshot() time.Time {
-	// applyMu: a batch that is in its calls of the store is complete before
-	// the read starts.
-	ix.applyMu.Lock()
-	defer ix.applyMu.Unlock()
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.recording = true
-	ix.pending = nil
-	ix.pendingOverflow = false
-	return ix.now()
-}
-
-// AbortSnapshot ends a read that BeginSnapshot started and that gave no
-// snapshot. The index is not changed.
-func (ix *Index) AbortSnapshot() {
-	ix.applyMu.Lock()
-	defer ix.applyMu.Unlock()
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.recording = false
-	ix.pending = nil
-	ix.pendingOverflow = false
-}
-
-// ApplySnapshot is ApplySnapshotAt for a snapshot that was read now.
+// ApplySnapshot replaces the placements with a snapshot of the directory.
+// The servers that have a placement are marked as seen. The calls of the
+// store are made with applyMu held and mu not held, so a long write stops
+// the next snapshot and does not stop the lookups.
 func (ix *Index) ApplySnapshot(keys []coord.KeyPlacements) {
-	ix.ApplySnapshotAt(keys, ix.now())
-}
-
-// ApplySnapshotAt replaces the placements with a directory snapshot whose
-// read started at readAt. Servers with placements are marked as seen. A server whose placements carry a newer incarnation
-// restarts its sequence (as a newer incarnation on the stream does), so the
-// stream can continue after the snapshot. The snapshot holds every placement
-// of the directory, so it clears the incomplete mark of a server whose last
-// sequence gap is not later than readAt. A gap after readAt can be missing
-// from this snapshot: its mark stays until the next one. After the swap, the
-// batches that were applied since BeginSnapshot are applied again, in their
-// order, and only then are the marks cleared. The calls of the store are
-// made with applyMu held and mu not held, so a long write stops the other
-// writers and does not stop the lookups.
-//
-// A server can restart while the snapshot is read. The pages that were read
-// before the restart hold its L1 placements of the old incarnation, and the
-// new incarnation does not have them. After the swap, the L1 placements of
-// an incarnation older than the current one of the server are removed, as
-// ApplyBatch does on a newer incarnation. This step is O(keys), and it runs
-// only when the snapshot holds such a placement.
-func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 	fresh := make(map[Key][]Placement, len(keys))
 	seen := map[string]struct{}{}
-	maxInc := map[string]int64{}
-	minL1Inc := map[string]int64{}
 	models := map[string]struct{}{}
 	l2Backends := map[string]struct{}{}
 	for _, kp := range keys {
@@ -391,16 +216,8 @@ func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 			if p.Tier == coord.TierL2 {
 				l2Backends[p.Backend] = struct{}{}
 			}
-			ps = append(ps, Placement{Server: p.InstanceID, Incarnation: p.Incarnation, Tier: p.Tier, Backend: p.Backend, Shared: p.Shared})
+			ps = append(ps, Placement{Server: p.InstanceID, Tier: p.Tier, Backend: p.Backend, Shared: p.Shared})
 			seen[p.InstanceID] = struct{}{}
-			if p.Incarnation > maxInc[p.InstanceID] {
-				maxInc[p.InstanceID] = p.Incarnation
-			}
-			if p.Tier == coord.TierL1 {
-				if m, ok := minL1Inc[p.InstanceID]; !ok || p.Incarnation < m {
-					minL1Inc[p.InstanceID] = p.Incarnation
-				}
-			}
 		}
 		fresh[k] = ps
 	}
@@ -410,77 +227,12 @@ func (ix *Index) ApplySnapshotAt(keys []coord.KeyPlacements, readAt time.Time) {
 	ix.st.replaceAll(fresh)
 
 	ix.mu.Lock()
+	defer ix.mu.Unlock()
 	now := ix.now()
 	ix.models = models
 	ix.l2Backends = l2Backends
 	for id := range seen {
-		s := ix.server(id)
-		s.LastSeen = now
-		if inc := maxInc[id]; inc > s.Incarnation {
-			s.Incarnation = inc
-			s.LastSeq = 0
-			s.Incomplete = false
-		}
-	}
-	// older: the servers whose L1 placements in the snapshot are of an
-	// incarnation older than the current one.
-	older := map[string]int64{}
-	for id, inc := range minL1Inc {
-		if s := ix.server(id); inc < s.Incarnation {
-			older[id] = s.Incarnation
-		}
-	}
-	// The snapshot can be older than the batches that were applied during
-	// its read: they are applied again below. A batch of an incarnation
-	// older than the one in the snapshot is discarded, as ApplyBatch does.
-	pending := make([]coord.EventBatch, 0, len(ix.pending))
-	for _, b := range ix.pending {
-		if b.Incarnation >= ix.server(b.InstanceID).Incarnation {
-			pending = append(pending, b)
-		}
-	}
-	overflow := ix.pendingOverflow
-	ix.recording, ix.pending, ix.pendingOverflow = false, nil, false
-	ix.mu.Unlock()
-
-	ix.dropOlderL1(fresh, older)
-	for _, b := range pending {
-		ix.applyEffects(b)
-	}
-
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	for _, s := range ix.servers {
-		if overflow {
-			// some batches of the read were not kept: no server is known
-			// to be complete until the next snapshot
-			s.Incomplete, s.IncompleteAt = true, now
-			continue
-		}
-		if s.Incomplete && !s.IncompleteAt.After(readAt) {
-			s.Incomplete = false
-		}
-	}
-}
-
-// dropOlderL1 removes the L1 placements of a snapshot whose incarnation is
-// older than the current incarnation of their server. older gives that
-// current incarnation for each such server. The caller holds applyMu and does
-// not hold mu.
-func (ix *Index) dropOlderL1(snapshot map[Key][]Placement, older map[string]int64) {
-	if len(older) == 0 {
-		return
-	}
-	drop := map[string][]Key{}
-	for k, ps := range snapshot {
-		for _, p := range ps {
-			if inc, ok := older[p.Server]; ok && p.Tier == coord.TierL1 && p.Incarnation < inc {
-				drop[p.Server] = append(drop[p.Server], k)
-			}
-		}
-	}
-	for server, keys := range drop {
-		ix.st.removeMany(keys, server, coord.TierL1, "")
+		ix.server(id).LastSeen = now
 	}
 }
 
@@ -513,19 +265,6 @@ type Stats struct {
 	Servers int
 }
 
-// AnyIncomplete is true when a server has the incomplete mark: its event
-// stream had a sequence gap that no snapshot has repaired.
-func (ix *Index) AnyIncomplete() bool {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	for _, s := range ix.servers {
-		if s.Incomplete {
-			return true
-		}
-	}
-	return false
-}
-
 // Stats returns the current sizes.
 func (ix *Index) Stats() Stats {
 	ix.mu.RLock()
@@ -546,9 +285,8 @@ type TierMatch struct {
 	// chunk that the server can read from no tier. It is the prefix that
 	// LMCache loads. It is larger than each value of Chunks when the prefix
 	// changes tier in the middle.
-	ReadOrder  int
-	Unknown    bool // no event within StaleAfter: placements not trusted
-	Incomplete bool // events were lost: L1 placements may be missing
+	ReadOrder int
+	Unknown   bool // not seen within StaleAfter: placements not trusted
 }
 
 // LookupByTier answers the query for every server in Query.Servers, with one
@@ -561,13 +299,12 @@ type TierMatch struct {
 // of the store with ctx and with no lock held. It returns the error of that
 // call, which includes the end of ctx.
 func (ix *Index) LookupByTier(ctx context.Context, q Query) (map[string]TierMatch, error) {
-	type serverView struct{ incomplete bool }
 	ix.mu.RLock()
 	now := ix.now()
-	usable := make(map[string]serverView, len(q.Servers))
+	usable := make(map[string]struct{}, len(q.Servers))
 	for _, sid := range q.Servers {
 		if s, ok := ix.servers[sid]; ok && (q.StaleAfter <= 0 || now.Sub(s.LastSeen) <= q.StaleAfter) {
-			usable[sid] = serverView{incomplete: s.Incomplete}
+			usable[sid] = struct{}{}
 		}
 	}
 	ix.mu.RUnlock()
@@ -596,8 +333,7 @@ func (ix *Index) LookupByTier(ctx context.Context, q Query) (map[string]TierMatc
 		return false
 	}
 	for _, sid := range q.Servers {
-		s, ok := usable[sid]
-		if !ok {
+		if _, ok := usable[sid]; !ok {
 			out[sid] = TierMatch{Unknown: true}
 			continue
 		}
@@ -611,7 +347,7 @@ func (ix *Index) LookupByTier(ctx context.Context, q Query) (map[string]TierMatc
 		names := [3]string{ix.names.L1, ix.names.L2, ix.names.SharedL2}
 		open := [3]bool{true, true, true}
 		count := [3]int{}
-		m := TierMatch{Chunks: map[string]int{}, Incomplete: s.incomplete}
+		m := TierMatch{Chunks: map[string]int{}}
 		readOpen := true
 		pos := 0
 		for _, chunkKeys := range q.Keys {

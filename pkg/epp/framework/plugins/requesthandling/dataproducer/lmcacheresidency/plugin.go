@@ -21,13 +21,9 @@ limitations under the License.
 // can read through the LMCache server of its node, tier by tier, and writes
 // it into PrefixCacheMatchInfo.CachedBlocksByTier.
 //
-// The index has two feeds. A snapshot of the coordinator directory (GET
-// /directory/keys, GET /instances) gives the full state. A Kafka consumer of
-// the cache-event topic applies each store and eviction after the snapshot.
-// With Kafka, the producer reads the full directory again only for a
-// reason: a sequence gap in the events of a server, a key count that is
-// different from the directory, or a snapshot older than resyncInterval.
-// Without Kafka, the producer reads the directory at each pollInterval.
+// The index has one feed. A snapshot of the coordinator directory (GET
+// /directory/keys, GET /instances) gives the full state. The producer reads
+// the directory at each pollInterval.
 package lmcacheresidency
 
 import (
@@ -35,7 +31,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -73,29 +68,9 @@ type Config struct {
 	// CoordinatorURL is the LMCache coordinator, for the snapshot and the
 	// registry (GET /directory/keys, GET /instances).
 	CoordinatorURL string `json:"coordinatorURL"`
-	// KafkaBootstrapServers (comma separated) enables the stream. Empty
-	// means snapshot polling only.
-	KafkaBootstrapServers string `json:"kafkaBootstrapServers"`
-	// Topic is the cache-event topic. Default lmcache-cache-events.
-	Topic string `json:"topic"`
-	// ConsumerGroup for the stream. Default: llm-d-epp-<hostname>.
-	ConsumerGroup string `json:"consumerGroup"`
-	// PollInterval between directory snapshots. Default 1s without Kafka,
-	// 60s with Kafka. 0 disables polling after the first load. With Kafka and
-	// a ResyncInterval above 0, each interval is a check and not a snapshot:
-	// see ResyncInterval.
+	// PollInterval between directory snapshots. Default 1s. 0 disables
+	// polling after the first load.
 	PollInterval string `json:"pollInterval"`
-	// ResyncInterval applies with Kafka only. Above 0 (default 10m), the
-	// producer reads the full directory only for a reason: no snapshot yet, a
-	// sequence gap in the stream of a server, a key count of the directory
-	// that is different from the key count of the index, or a last snapshot
-	// that is older than ResyncInterval. It looks for a reason each
-	// PollInterval. 0: each PollInterval is a full snapshot.
-	ResyncInterval string `json:"resyncInterval"`
-	// KeyCountTolerance is the part of the key count (0 to 1) by which the
-	// directory and the index can be different without a full snapshot.
-	// Default 0.01.
-	KeyCountTolerance *float64 `json:"keyCountTolerance"`
 	// ChunkSize and HashAlgorithm must equal the LMCache server's. Default 256, blake3.
 	ChunkSize     int    `json:"chunkSize"`
 	HashAlgorithm string `json:"hashAlgorithm"`
@@ -114,8 +89,8 @@ type Config struct {
 	// order, e.g. ["fs_native"]. Empty accepts any L2 placement.
 	L2Order []string `json:"l2Order"`
 	// StaleAfter is the silence after which a server's placements are not
-	// trusted. Default 30s with Kafka, 3 x PollInterval without, and 0 (never)
-	// when there is neither a stream nor polling.
+	// trusted. Default 3 x PollInterval, and 0 (never) when there is no
+	// polling.
 	StaleAfter string `json:"staleAfter"`
 	// LookupTimeout is the time limit of the index lookup of one request.
 	// After it, the plugin gives no tier data for the request. Default 50ms.
@@ -125,11 +100,8 @@ type Config struct {
 }
 
 type resolved struct {
-	poll, stale       time.Duration
-	lookup            time.Duration
-	resync            time.Duration // 0: each poll is a full snapshot
-	keyCountTolerance float64
-	kafka             []string
+	poll, stale time.Duration
+	lookup      time.Duration
 }
 
 func (c *Config) resolve() (resolved, error) {
@@ -149,20 +121,6 @@ func (c *Config) resolve() (resolved, error) {
 	if c.HashAlgorithm != "blake3" {
 		return r, fmt.Errorf("hashAlgorithm %q: only blake3 is implemented", c.HashAlgorithm)
 	}
-	if c.Topic == "" {
-		c.Topic = "lmcache-cache-events"
-	}
-	if c.KafkaBootstrapServers != "" {
-		for _, s := range strings.Split(c.KafkaBootstrapServers, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				r.kafka = append(r.kafka, s)
-			}
-		}
-	}
-	if c.ConsumerGroup == "" {
-		h, _ := os.Hostname()
-		c.ConsumerGroup = "llm-d-epp-" + h
-	}
 	if c.WorldSize == 0 {
 		c.WorldSize = 1
 	}
@@ -175,35 +133,12 @@ func (c *Config) resolve() (resolved, error) {
 	var err error
 	if c.PollInterval == "" {
 		r.poll = time.Second
-		if len(r.kafka) > 0 {
-			r.poll = time.Minute
-		}
 	} else if r.poll, err = time.ParseDuration(c.PollInterval); err != nil {
 		return r, fmt.Errorf("pollInterval: %w", err)
 	}
-	if len(r.kafka) > 0 {
-		if c.ResyncInterval == "" {
-			r.resync = 10 * time.Minute
-		} else if r.resync, err = time.ParseDuration(c.ResyncInterval); err != nil {
-			return r, fmt.Errorf("resyncInterval: %w", err)
-		}
-	}
-	r.keyCountTolerance = 0.01
-	if c.KeyCountTolerance != nil {
-		r.keyCountTolerance = *c.KeyCountTolerance
-	}
-	if r.keyCountTolerance < 0 || r.keyCountTolerance > 1 {
-		return r, errors.New("keyCountTolerance must be in 0..1")
-	}
 	if c.StaleAfter == "" {
-		switch {
-		case len(r.kafka) > 0:
-			r.stale = 30 * time.Second
-		case r.poll > 0:
-			r.stale = 3 * r.poll
-		default:
-			r.stale = 0 // one snapshot and no stream: nothing refreshes LastSeen, so nothing goes stale
-		}
+		// With no polling nothing refreshes LastSeen, so nothing goes stale.
+		r.stale = 3 * r.poll
 	} else if r.stale, err = time.ParseDuration(c.StaleAfter); err != nil {
 		return r, fmt.Errorf("staleAfter: %w", err)
 	}
@@ -229,7 +164,6 @@ type Producer struct {
 	// topoKey is the key of the Topology attribute that the host consumes.
 	topoKey plugin.DataKey
 	poller  *feed.Poller
-	kafka   *feed.KafkaConsumer
 	log     logr.Logger
 	kvRanks []int
 	metrics *metrics
@@ -321,29 +255,16 @@ func New(ctx context.Context, name string, cfg Config, reg prometheus.Registerer
 	client := coord.NewClient(cfg.CoordinatorURL, 10*time.Second)
 	p.poller = feed.NewPoller(client, p.ix, res.poll, p.log)
 	p.poller.OnLoad = p.checkConfig
-	if res.resync > 0 {
-		p.poller.SetOnDemand(res.resync, res.keyCountTolerance)
-	}
-	if len(res.kafka) > 0 {
-		k, err := feed.NewKafkaConsumer(feed.KafkaConfig{BootstrapServers: res.kafka, Topic: cfg.Topic, Group: cfg.ConsumerGroup}, p.ix, p.log)
-		if err != nil {
-			return nil, err
-		}
-		p.kafka = k
-	}
 	host.AddTierSource(p)
-	p.log.Info("LMCache residency producer configured", "prefixProducer", cfg.SharedIndexProducerRef, "coordinator", cfg.CoordinatorURL, "kafka", res.kafka, "pollInterval", res.poll.String(), "resyncInterval", res.resync.String(), "staleAfter", res.stale.String(), "lookupTimeout", res.lookup.String(), "chunkSize", cfg.ChunkSize, "worldSize", cfg.WorldSize, "l2Order", cfg.L2Order)
+	p.log.Info("LMCache residency producer configured", "prefixProducer", cfg.SharedIndexProducerRef, "coordinator", cfg.CoordinatorURL, "pollInterval", res.poll.String(), "staleAfter", res.stale.String(), "lookupTimeout", res.lookup.String(), "chunkSize", cfg.ChunkSize, "worldSize", cfg.WorldSize, "l2Order", cfg.L2Order)
 	return p, nil
 }
 
-// Start runs the feeds: the snapshot first, then the stream.
+// Start runs the feed: the first snapshot, then one snapshot each interval.
 func (p *Producer) Start(ctx context.Context) {
 	go func() {
 		if err := p.poller.LoadOnce(ctx); err != nil {
 			p.log.Error(err, "first coordinator snapshot failed; the plugin gives no tier data until one succeeds")
-		}
-		if p.kafka != nil {
-			go p.kafka.Run(ctx)
 		}
 		p.poller.Tick(ctx) // the first snapshot was taken above; Run would take it again
 	}()
@@ -382,14 +303,14 @@ func (p *Producer) serverFor(ep fwksched.Endpoint) string {
 // endpoint whose node has a known LMCache server, it returns the cached
 // prefix in tokens for each tier name of the index. A tier with no chunk has
 // the value 0, so the value of the server replaces an older value for that
-// tier. An endpoint with no server, or with a server that sent no event
-// within staleAfter, is absent. The result is nil when the index lookup fails
+// tier. An endpoint with no server, or with a server that no snapshot of the last
+// staleAfter has, is absent. The result is nil when the index lookup fails
 // or does not end within lookupTimeout.
 func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwkdl.ID]map[string]int {
 	start := time.Now()
 	defer func() { p.metrics.produce.Observe(time.Since(start).Seconds()) }()
 
-	noData := p.poller.Loads() == 0 && (p.kafka == nil || p.kafka.LastReceived().IsZero())
+	noData := p.poller.Loads() == 0
 	var tokens []uint32
 	var salt string
 	if request != nil && request.Body != nil && request.Body.TokenizedRequest != nil && len(request.Body.TokenizedRequest.Prompts) > 0 {
@@ -563,7 +484,7 @@ func (p *Producer) configMismatch() configCheck {
 // maxDumpServers caps the LMCache servers that DumpState lists.
 const maxDumpServers = 64
 
-// DumpState reports the index totals, the feed counters and the state of at
+// DumpState reports the index totals, the poller counters and the state of at
 // most maxDumpServers LMCache servers, in the order of their IDs.
 func (p *Producer) DumpState() (json.RawMessage, error) {
 	st := p.ix.Stats()
@@ -579,8 +500,7 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		"servers":        map[string]any{},
 		"totalServers":   total,
 		"maxServers":     maxDumpServers,
-		"poller":         map[string]any{"loads": p.poller.Loads(), "failures": p.poller.Failures(), "lastOK": p.poller.LastOK(), "onDemand": p.poller.OnDemand(), "resyncs": p.poller.Resyncs(), "skipped": p.poller.Skipped(), "checkFailures": p.poller.CheckFailures()},
-		"kafka":          p.kafka != nil,
+		"poller":         map[string]any{"loads": p.poller.Loads(), "failures": p.poller.Failures(), "lastOK": p.poller.LastOK()},
 		"prefixProducer": p.cfg.SharedIndexProducerRef,
 		"tierNames":      p.ix.TierNames(),
 		"kvRanks":        p.kvRanks,
@@ -590,12 +510,8 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 	servers := out["servers"].(map[string]any)
 	for _, id := range ids {
 		if s := p.ix.Server(id); s != nil {
-			servers[id] = map[string]any{"node": s.Node, "p2p": s.P2P, "incarnation": s.Incarnation, "lastSeq": s.LastSeq, "incomplete": s.Incomplete, "lastSeen": s.LastSeen}
+			servers[id] = map[string]any{"node": s.Node, "p2p": s.P2P, "lastSeen": s.LastSeen}
 		}
-	}
-	if p.kafka != nil {
-		rec, bat, bad, res := p.kafka.Counters()
-		out["kafkaCounters"] = map[string]any{"records": rec, "batches": bat, "bad": bad, "results": res, "lastReceived": p.kafka.LastReceived()}
 	}
 	return json.Marshal(out)
 }

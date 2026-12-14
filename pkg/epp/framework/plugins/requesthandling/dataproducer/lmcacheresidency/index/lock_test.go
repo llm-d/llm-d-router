@@ -111,25 +111,25 @@ func within(t *testing.T, what string, f func()) {
 	}
 }
 
-// keysOf returns n keys and their store entries.
-func keysOf(n int) ([]Key, []coord.EventEntry) {
+// keysOf returns n keys and a snapshot that has each key in the L1 of server.
+func keysOf(n int, server string) ([]Key, []coord.KeyPlacements) {
 	keys := make([]Key, n)
-	entries := make([]coord.EventEntry, n)
+	snap := make([]coord.KeyPlacements, n)
 	for i := range n {
 		var d [32]byte
 		d[0], d[1], d[2] = byte(i), byte(i>>8), 1
 		keys[i] = Key{ModelName: model, KVRank: rank1, Hash: d}
-		entries[i] = coord.EventEntry{Key: coord.ObjectKey{ChunkHashHex: keys[i].Hash.Hex(), ModelName: model, KVRank: rank1}, SizeBytes: 1}
+		snap[i] = coord.KeyPlacements{Key: coord.ObjectKey{ChunkHashHex: keys[i].Hash.Hex(), ModelName: model, KVRank: rank1}, Placements: []coord.Placement{onL1(server)}}
 	}
-	return keys, entries
+	return keys, snap
 }
 
-// A lookup that waits in the store does not stop the feed or other readers
-// of the server state, and it ends with its context.
+// A lookup that waits in the store does not stop the snapshots or other
+// readers of the server state, and it ends with its context.
 func TestLookupHoldsNoLockDuringTheStoreCall(t *testing.T) {
 	ix, kv := newSlowIndex(t)
 	a := "ns:e:a"
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 1)))
+	ix.ApplySnapshot([]coord.KeyPlacements{held(1, onL1(a))})
 	kv.holdLookup = make(chan struct{})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -141,10 +141,8 @@ func TestLookupHoldsNoLockDuringTheStoreCall(t *testing.T) {
 	<-kv.entered // the lookup waits in the store
 
 	within(t, "SetInstances", func() { ix.SetInstances([]coord.Instance{{InstanceID: a, IP: "10.0.0.1"}}) })
-	within(t, "ApplyBatch", func() {
-		ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL1, "", false, entry(2, 1)))
-	})
 	within(t, "Server", func() { _ = ix.Server(a) })
+	within(t, "Stats", func() { _ = ix.Stats() })
 
 	cancel()
 	select {
@@ -157,18 +155,19 @@ func TestLookupHoldsNoLockDuringTheStoreCall(t *testing.T) {
 	}
 }
 
-// A batch that waits in the store does not stop the lookups.
+// A snapshot that waits in the store does not stop the lookups.
 func TestWriteHoldsNoLockThatALookupTakes(t *testing.T) {
 	ix, kv := newSlowIndex(t)
 	a := "ns:e:a"
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 1)))
+	ix.ApplySnapshot([]coord.KeyPlacements{held(1, onL1(a))})
 	kv.holdAdd = make(chan struct{})
 
-	applied := make(chan ApplyResult, 1)
+	applied := make(chan struct{})
 	go func() {
-		applied <- ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL1, "", false, entry(2, 1)))
+		ix.ApplySnapshot([]coord.KeyPlacements{held(1, onL1(a)), held(2, onL1(a))})
+		close(applied)
 	}()
-	<-kv.entered // the batch waits in the store
+	<-kv.entered // the snapshot waits in the store
 
 	within(t, "LookupByTier", func() {
 		m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}})
@@ -178,9 +177,7 @@ func TestWriteHoldsNoLockThatALookupTakes(t *testing.T) {
 	})
 
 	close(kv.holdAdd)
-	if r := <-applied; r != Applied {
-		t.Fatalf("batch = %s", r)
-	}
+	<-applied
 	if m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}}); m[a].Chunks["cpu"] != 2 {
 		t.Errorf("lookup after the write = %+v, want 2 chunks in cpu", m[a])
 	}
@@ -191,11 +188,11 @@ func TestStoreCallsAreBatched(t *testing.T) {
 	ix, kv := newSlowIndex(t)
 	a := "ns:e:a"
 	const n = 2500
-	keys, entries := keysOf(n)
+	keys, snap := keysOf(n, a)
 
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entries...))
+	ix.ApplySnapshot(snap)
 	if adds, total := kv.adds.Load(), kv.addKeys.Load(); adds != 3 || total != n {
-		t.Fatalf("a store batch of %d keys: %d Add calls with %d keys, want 3 calls", n, adds, total)
+		t.Fatalf("a snapshot of %d keys: %d Add calls with %d keys, want 3 calls", n, adds, total)
 	}
 	if kv.longestBatch.Load() > storeBatch {
 		t.Fatalf("longest call = %d keys, want at most %d", kv.longestBatch.Load(), storeBatch)
@@ -214,12 +211,8 @@ func TestStoreCallsAreBatched(t *testing.T) {
 		t.Fatalf("a request made %d Lookup calls, want 1", got)
 	}
 
-	// a snapshot with the same keys: the Add calls are in batches, and the
-	// check of the old keys is in batches
-	snap := make([]coord.KeyPlacements, n)
-	for i := range snap {
-		snap[i] = coord.KeyPlacements{Key: entries[i].Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1}}}
-	}
+	// a second snapshot with the same keys: the Add calls are in batches, and
+	// the check of the old keys is in batches
 	kv.adds.Store(0)
 	kv.lookups.Store(0)
 	ix.ApplySnapshot(snap)
@@ -230,14 +223,13 @@ func TestStoreCallsAreBatched(t *testing.T) {
 		t.Fatalf("keys = %d, want %d", st.Keys, n)
 	}
 
-	// a delete batch: one Evict call for each batch of keys
-	kv.evicts.Store(0)
-	ix.ApplyBatch(batch(a, 1, 2, coord.EventDelete, coord.TierL1, "", false, entries[:1000]...))
-	if got := kv.evicts.Load(); got != 1 {
-		t.Fatalf("a delete batch of 1000 keys made %d Evict calls, want 1", got)
-	}
+	// a snapshot without the first 1000 keys removes them
+	ix.ApplySnapshot(snap[1000:])
 	if st := ix.Stats(); st.Keys != n-1000 {
-		t.Fatalf("keys = %d after the delete, want %d", st.Keys, n-1000)
+		t.Fatalf("keys = %d after the smaller snapshot, want %d", st.Keys, n-1000)
+	}
+	if m := ix.tiers(t, Query{Keys: [][]Key{{keys[0]}}, Servers: []string{a}}); m[a].Chunks["cpu"] != 0 {
+		t.Fatalf("a key that the snapshot does not have stays: %+v", m[a])
 	}
 }
 

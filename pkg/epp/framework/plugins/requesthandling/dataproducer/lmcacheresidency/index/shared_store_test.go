@@ -39,11 +39,12 @@ func newKV(t *testing.T) kvblock.Index {
 func TestSharedStore(t *testing.T) {
 	kv := newKV(t)
 	s := newSharedStore(kv, TierNames{})
-	s.store(key(1), Placement{Server: "ns:e:a", Tier: coord.TierL1})
-	s.store(key(1), Placement{Server: "ns:e:a", Tier: coord.TierL2, Backend: "fs_native", Shared: true})
-	s.store(key(2), Placement{Server: "ns:e:a", Tier: coord.TierL1})
-	s.store(key(2), Placement{Server: "ns:e:b", Tier: coord.TierL1})
-	s.store(key(3), Placement{Server: "ns:e:b", Tier: coord.TierL2, Backend: "disk"})
+	s.replaceAll(map[Key][]Placement{
+		key(1): {{Server: "ns:e:a", Tier: coord.TierL1}, {Server: "ns:e:a", Tier: coord.TierL2, Backend: "fs_native", Shared: true}},
+		key(2): {{Server: "ns:e:a", Tier: coord.TierL1}, {Server: "ns:e:b", Tier: coord.TierL1}},
+		key(3): {{Server: "ns:e:b", Tier: coord.TierL2, Backend: "disk"}},
+		key(5): {},
+	})
 	if s.len() != 3 {
 		t.Fatalf("len = %d, want 3", s.len())
 	}
@@ -82,41 +83,28 @@ func TestSharedStore(t *testing.T) {
 		t.Errorf("index entries = %v", ids)
 	}
 
-	s.remove(key(1), "ns:e:a", coord.TierL1, "")
-	s.remove(key(1), "ns:e:a", coord.TierL1, "") // a second remove changes nothing
-	if s.len() != 3 {
-		t.Errorf("len = %d after the remove of one of two placements, want 3", s.len())
-	}
-	if got := s.getMany([]Key{key(1)})[0]; len(got) != 1 || !got[0].Shared {
-		t.Errorf("after the remove of L1: %+v", got)
-	}
-	// another server removes the shared L2 placement
-	s.remove(key(1), "ns:e:b", coord.TierL2, "fs_native")
-	if s.len() != 2 {
-		t.Errorf("len = %d after the last placement of a key went, want 2", s.len())
-	}
-
-	s.dropTier("ns:e:a", coord.TierL1)
-	if got := s.getMany([]Key{key(2)})[0]; len(got) != 1 || got[0].Server != "ns:e:b" {
-		t.Errorf("after dropTier of server a: %+v", got)
-	}
-
+	// the next snapshot: key 1 loses its L1 placement, key 2 goes, key 3
+	// changes tier, key 4 is new
 	s.replaceAll(map[Key][]Placement{
+		key(1): {{Server: "ns:e:a", Tier: coord.TierL2, Backend: "fs_native", Shared: true}},
 		key(3): {{Server: "ns:e:b", Tier: coord.TierL1}},
 		key(4): {{Server: "ns:e:a", Tier: coord.TierL1}},
 	})
-	got = s.getMany([]Key{key(2), key(3), key(4)})
-	if got[0] != nil {
-		t.Errorf("key 2 is not in the snapshot but stays: %+v", got[0])
+	got = s.getMany([]Key{key(1), key(2), key(3), key(4)})
+	if len(got[0]) != 1 || !got[0][0].Shared {
+		t.Errorf("key 1 after the snapshot: %+v", got[0])
 	}
-	if len(got[1]) != 1 || got[1][0].Tier != coord.TierL1 {
-		t.Errorf("key 3 after the snapshot: %+v", got[1])
+	if got[1] != nil {
+		t.Errorf("key 2 is not in the snapshot but stays: %+v", got[1])
 	}
-	if len(got[2]) != 1 {
-		t.Errorf("key 4 after the snapshot: %+v", got[2])
+	if len(got[2]) != 1 || got[2][0].Tier != coord.TierL1 {
+		t.Errorf("key 3 after the snapshot: %+v", got[2])
 	}
-	if s.len() != 2 {
-		t.Errorf("len = %d after the snapshot, want 2", s.len())
+	if len(got[3]) != 1 {
+		t.Errorf("key 4 after the snapshot: %+v", got[3])
+	}
+	if s.len() != 3 {
+		t.Errorf("len = %d after the snapshot, want 3", s.len())
 	}
 }
 
@@ -128,7 +116,7 @@ func TestSharedStoreNoCollisionWithBlockKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSharedStore(kv, TierNames{})
-	s.store(key(1), Placement{Server: "ns:e:a", Tier: coord.TierL1})
+	s.replaceAll(map[Key][]Placement{key(1): {{Server: "ns:e:a", Tier: coord.TierL1}}})
 	found, err := kv.Lookup(ctx, []kvblock.BlockHash{22}, sets.New("10.0.0.5:8000"))
 	if err != nil {
 		t.Fatal(err)
@@ -153,69 +141,17 @@ func TestSharedStoreNoCollisionWithBlockKeys(t *testing.T) {
 	}
 }
 
-func TestGateRulesKeepL2OnRestart(t *testing.T) {
-	ix, _ := newTestIndex(t)
-	a := "ns:e:a"
-	if r := ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10))); r != Applied {
-		t.Fatalf("first batch: %s", r)
-	}
-	if r := ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(3, 10))); r != Duplicate {
-		t.Fatalf("same seq: %s", r)
-	}
-	if r := ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10))); r != Applied {
-		t.Fatalf("L2 store: %s", r)
-	}
-	if r := ix.ApplyBatch(batch(a, 1, 3, coord.EventDelete, coord.TierL1, "", false, entry(2, 10))); r != Applied {
-		t.Fatalf("delete: %s", r)
-	}
-	if st := ix.Stats(); st.Keys != 1 {
-		t.Fatalf("keys = %d, want 1", st.Keys)
-	}
-	// a new incarnation drops L1 and keeps L2
-	if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
-		t.Fatalf("new incarnation: %s", r)
-	}
-	m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})[a]
-	if m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 || m.ReadOrder != 1 {
-		t.Errorf("after the restart: %+v", m)
-	}
-}
-
-func TestSnapshotWithEventsOfItsRead(t *testing.T) {
-	ix, _ := newTestIndex(t)
-	a := "ns:e:a"
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
-	readAt := ix.BeginSnapshot()
-	// stored during the read: the snapshot does not have it
-	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL1, "", false, entry(7, 10)))
-	// deleted during the read: the snapshot still has it
-	ix.ApplyBatch(batch(a, 1, 3, coord.EventDelete, coord.TierL1, "", false, entry(2, 10)))
-	snap := []coord.KeyPlacements{
-		{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
-		{Key: entry(3, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
-	}
-	ix.ApplySnapshotAt(snap, readAt)
-	for i, want := range map[byte]bool{1: false, 2: false, 3: true, 7: true} {
-		_, ok := ix.placements(key(i))
-		if ok != want {
-			t.Errorf("key %d present = %v, want %v", i, ok, want)
-		}
-	}
-	if st := ix.Stats(); st.Keys != 2 {
-		t.Errorf("keys = %d, want 2", st.Keys)
-	}
-}
-
 func TestLookupByTier(t *testing.T) {
 	ix, _ := newTestIndex(t)
 	a, b := "ns:e:a", "ns:e:b"
-	// prompt 1: chunks 1,2,3 in L1 of a and in the shared L2
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 1), entry(2, 1), entry(3, 1)))
-	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 1), entry(2, 1), entry(3, 1)))
-	// prompt 2: chunks 11,12 only in L1 of a; chunks 13,14 only in the shared L2
-	ix.ApplyBatch(batch(a, 1, 3, coord.EventStore, coord.TierL1, "", false, entry(11, 1), entry(12, 1)))
-	ix.ApplyBatch(batch(a, 1, 4, coord.EventStore, coord.TierL2, "fs_native", true, entry(13, 1), entry(14, 1)))
-	ix.ApplyBatch(batch(b, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(99, 1)))
+	shared := onL2(a, "fs_native", true)
+	ix.ApplySnapshot([]coord.KeyPlacements{
+		// prompt 1: chunks 1,2,3 in L1 of a and in the shared L2
+		held(1, onL1(a), shared), held(2, onL1(a), shared), held(3, onL1(a), shared),
+		// prompt 2: chunks 11,12 only in L1 of a; chunks 13,14 only in the shared L2
+		held(11, onL1(a)), held(12, onL1(a)), held(13, shared), held(14, shared),
+		held(99, onL1(b)),
+	})
 
 	q := Query{Keys: [][]Key{{key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
 	got := ix.tiers(t, q)
@@ -242,7 +178,7 @@ func TestLookupByTier(t *testing.T) {
 		t.Errorf("backend not in L2Order: %+v", m)
 	}
 
-	// a server with no event within StaleAfter is unknown
+	// a server that no snapshot had within StaleAfter is unknown
 	q.L2Order = nil
 	q.StaleAfter = time.Second
 	ix.now = func() time.Time { return time.Unix(2000, 0) }
@@ -251,44 +187,5 @@ func TestLookupByTier(t *testing.T) {
 	}
 	if m := ix.tiers(t, Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
 		t.Errorf("server that is not known: %+v", m)
-	}
-}
-
-// A server restarts while a snapshot is read. The pages were read before the
-// restart, so they hold the L1 placements of the old incarnation. The first
-// batch of the new incarnation arrives before the snapshot is applied.
-func TestSnapshotDropsL1OfAnOlderIncarnation(t *testing.T) {
-	ix, _ := newTestIndex(t)
-	a := "ns:e:a"
-	ix.ApplyBatch(batch(a, 1, 1, coord.EventStore, coord.TierL1, "", false, entry(1, 10), entry(2, 10)))
-	ix.ApplyBatch(batch(a, 1, 2, coord.EventStore, coord.TierL2, "fs_native", true, entry(1, 10)))
-	readAt := ix.BeginSnapshot()
-	// the pages are read here, before the restart
-	snap := []coord.KeyPlacements{
-		{Key: entry(1, 0).Key, Placements: []coord.Placement{
-			{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10},
-			{InstanceID: a, Incarnation: 1, Tier: coord.TierL2, Backend: "fs_native", Shared: true, SizeBytes: 10},
-		}},
-		{Key: entry(2, 0).Key, Placements: []coord.Placement{{InstanceID: a, Incarnation: 1, Tier: coord.TierL1, SizeBytes: 10}}},
-	}
-	// the restart: the first batch of incarnation 2
-	if r := ix.ApplyBatch(batch(a, 2, 1, coord.EventStore, coord.TierL1, "", false, entry(5, 10))); r != Applied {
-		t.Fatalf("new incarnation: %s", r)
-	}
-	ix.ApplySnapshotAt(snap, readAt)
-
-	if _, ok := ix.placements(key(2)); ok {
-		t.Error("an L1 chunk of the old incarnation must not come back")
-	}
-	if _, ok := ix.placements(key(5)); !ok {
-		t.Error("a chunk stored by the new incarnation must stay")
-	}
-	q := Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}, L2Order: []string{"fs_native"}}
-	if m := ix.tiers(t, q)[a]; m.Chunks["cpu"] != 0 || m.Chunks["shared_storage"] != 1 {
-		t.Errorf("chunk 1 must be in L2 only: %+v", m)
-	}
-	s := ix.Server(a)
-	if s.Incarnation != 2 {
-		t.Errorf("incarnation = %d, want 2", s.Incarnation)
 	}
 }

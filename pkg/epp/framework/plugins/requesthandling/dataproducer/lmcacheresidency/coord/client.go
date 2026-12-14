@@ -105,17 +105,6 @@ func (c *Client) readKeys(ctx context.Context) (*KeysSnapshot, bool, error) {
 	}
 }
 
-// KeyCount returns the number of keys in the directory. It reads one page of
-// one key from GET /directory/keys and returns the total of that page, so
-// its cost does not increase with the size of the directory.
-func (c *Client) KeyCount(ctx context.Context) (int, error) {
-	var page KeysSnapshot
-	if err := c.get(ctx, "/directory/keys?limit=1&offset=0", &page); err != nil {
-		return 0, err
-	}
-	return page.Total, nil
-}
-
 // Instances returns the server registry (GET /instances).
 func (c *Client) Instances(ctx context.Context) ([]Instance, error) {
 	var s Instances
