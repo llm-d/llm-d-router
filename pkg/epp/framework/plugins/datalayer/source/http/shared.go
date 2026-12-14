@@ -60,7 +60,8 @@ func newSharedScrape(ttl time.Duration) *sharedScrape {
 // runs fetch once for all concurrent callers. fetch runs detached from the
 // caller that started it, bounded by defaultStepTimeout, so one endpoint's
 // cancelled poll does not fail the endpoints waiting on the same request. Each
-// caller still stops waiting when its own ctx is done.
+// caller still stops waiting when its own ctx is done. A fetch in flight at
+// shutdown can therefore run for up to defaultStepTimeout after it.
 func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.Context) (any, error)) (any, error) {
 	if e, ok := s.lookup(key); ok {
 		return e.value, e.err

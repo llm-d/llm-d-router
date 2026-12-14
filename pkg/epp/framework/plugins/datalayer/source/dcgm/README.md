@@ -36,8 +36,8 @@ server port via `HTTPDataSource` options.
 - `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same DCGM URL
   share one scrape per TTL (e.g. `"500ms"`): the data-parallel ranks of one model server,
   or, with `useNodeAddress`, the pods on one node. Each endpoint still filters the shared
-  payload to its own pod. Must be shorter than `interval`. Omit to scrape every endpoint
-  separately.
+  payload to its own pod. Requires `interval` and must be shorter than it; `interval` is
+  rounded to the base tick, so leave headroom. Omit to scrape every endpoint separately.
 
 DaemonSet deployments require `DCGM_EXPORTER_KUBERNETES=true` on the exporter
 so metrics include a `pod` label (GPU Operator sets this by default).

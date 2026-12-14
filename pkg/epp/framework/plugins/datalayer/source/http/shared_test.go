@@ -190,9 +190,14 @@ func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 	ds, clock := newSharedDS(cl, 500*time.Millisecond)
 	eps := rankEndpoints("10.0.0.1:9080", 8)
 
-	for _, ep := range eps {
+	for i, ep := range eps {
 		_, err := ds.Poll(context.Background(), ep)
 		require.ErrorContains(t, err, "503")
+		// Each rank names itself, not the rank whose poll fetched the error.
+		require.ErrorContains(t, err, ep.GetMetadata().GetID().String())
+		if i > 0 {
+			assert.NotContains(t, err.Error(), eps[0].GetMetadata().GetID().String())
+		}
 	}
 	assert.Equal(t, 1, cl.count(sharedTestURL), "a failing server is not fetched once per rank")
 
@@ -292,8 +297,9 @@ func TestNewHTTPDataSource_SharedScrapeValidation(t *testing.T) {
 		return err
 	}
 	require.NoError(t, newDS(WithInterval(time.Second), WithSharedScrape(500*time.Millisecond)))
-	require.NoError(t, newDS(WithSharedScrape(500*time.Millisecond)))
+	require.ErrorContains(t, newDS(WithSharedScrape(500*time.Millisecond)), "requires an explicit interval")
 	require.Error(t, newDS(WithInterval(time.Second), WithSharedScrape(time.Second)))
+	require.Error(t, newDS(WithInterval(time.Second), WithSharedScrape(2*time.Second)))
 	require.Error(t, newDS(WithSharedScrape(-time.Second)))
 
 	_, err := ParseSharedScrapeOption("bogus")

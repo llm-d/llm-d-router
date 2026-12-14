@@ -45,8 +45,9 @@ The plugin config supports:
     Use it on a data-parallel pool with several ranks behind one port (see
     [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)),
     so the model server is scraped once per TTL instead of once per rank; each rank still
-    reads its own series from the shared payload. Must be shorter than `interval`. Omit to
-    scrape every endpoint separately.
+    reads its own series from the shared payload. Requires `interval` and must be shorter
+    than it; `interval` is rounded to the base tick, so leave headroom. Omit to scrape every
+    endpoint separately.
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far

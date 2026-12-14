@@ -225,9 +225,11 @@ func ParseIntervalOption(raw string) (Option, error) {
 // within ttl, and concurrent requests for it are coalesced. Use it when one
 // model server is split into several endpoints behind one address, such as one
 // endpoint per data-parallel rank, so the server is fetched once per ttl rather
-// than once per endpoint. ttl must be shorter than the source's interval, or
-// an endpoint would reuse its own previous result. Extractors bound to the
-// source must treat the payload as read-only. Zero disables sharing.
+// than once per endpoint. The source must set an explicit interval, and ttl
+// must be shorter than it, or an endpoint would reuse its own previous result.
+// Extractors bound to the source, and a WithEndpointPaths merge function, must
+// treat the payloads as read-only: the cache holds each path's payload before
+// merge. Zero disables sharing.
 func WithSharedScrape(ttl time.Duration) Option {
 	return func(o *options) { o.sharedScrapeTTL = ttl }
 }
@@ -277,8 +279,16 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if cfg.sharedScrapeTTL < 0 {
 		return nil, fmt.Errorf("sharedScrapeTTL must be non-negative, got %s", cfg.sharedScrapeTTL)
 	}
-	if cfg.sharedScrapeTTL > 0 && cfg.interval > 0 && cfg.sharedScrapeTTL >= cfg.interval {
-		return nil, fmt.Errorf("sharedScrapeTTL %s must be shorter than interval %s", cfg.sharedScrapeTTL, cfg.interval)
+	if cfg.sharedScrapeTTL > 0 {
+		// Without an explicit interval the source runs every base tick (as
+		// short as 50ms), so a longer ttl would silently stretch each
+		// endpoint's refresh period to the ttl.
+		if cfg.interval == 0 {
+			return nil, fmt.Errorf("sharedScrapeTTL %s requires an explicit interval", cfg.sharedScrapeTTL)
+		}
+		if cfg.sharedScrapeTTL >= cfg.interval {
+			return nil, fmt.Errorf("sharedScrapeTTL %s must be shorter than interval %s", cfg.sharedScrapeTTL, cfg.interval)
+		}
 	}
 	target, err := parsePath(path)
 	if err != nil {
@@ -504,8 +514,10 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		}()
 	}
 	wg.Wait()
+	// The client's errors name the URL, not the endpoint, because endpoints
+	// that share a scrape also share its error.
 	if err := errors.Join(errs...); err != nil {
-		return zero, err
+		return zero, fmt.Errorf("%s: %w", ep.GetMetadata().GetID(), err)
 	}
 	raw := results[0]
 	if len(paths) > 1 {
