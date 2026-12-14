@@ -101,7 +101,7 @@ describe('evaluateAndEnqueue', () => {
             pullRequest: makePr({
               labels: { nodes: [{ name: 're-approve' }] },
               latestOpinionatedReviews: {
-                nodes: [{ state: 'APPROVED', commit: { oid: 'deadbeef' } }],
+                nodes: [{ state: 'APPROVED', author: { __typename: 'User' }, commit: { oid: 'deadbeef' } }],
               },
             }),
           },
@@ -129,9 +129,10 @@ describe('evaluateAndEnqueue', () => {
     assert.equal(res.enqueued, true);
   });
 
-  for (const [name, labels, reviewOid] of [
-    ['approval_on_older_commit', ['re-approve'], 'oldsha'],
-    ['other_blocking_label', ['re-approve', 'hold'], 'deadbeef'],
+  for (const [name, labels, reviewOid, authorType] of [
+    ['approval_on_older_commit', ['re-approve'], 'oldsha', 'User'],
+    ['other_blocking_label', ['re-approve', 'hold'], 'deadbeef', 'User'],
+    ['approval_by_bot', ['re-approve'], 'deadbeef', 'Bot'],
   ]) {
     it(`keeps re-approve when ${name}`, async () => {
       const github = {
@@ -140,7 +141,7 @@ describe('evaluateAndEnqueue', () => {
             pullRequest: makePr({
               labels: { nodes: labels.map((l) => ({ name: l })) },
               latestOpinionatedReviews: {
-                nodes: [{ state: 'APPROVED', commit: { oid: reviewOid } }],
+                nodes: [{ state: 'APPROVED', author: { __typename: authorType }, commit: { oid: reviewOid } }],
               },
             }),
           },
@@ -369,12 +370,12 @@ describe('listApprovedCandidatePullRequestNumbers', () => {
               {
                 number: 21, isDraft: false, reviewDecision: 'APPROVED', mergeQueueEntry: null, headRefOid: 'head21',
                 labels: { nodes: [{ name: 're-approve' }] },
-                latestOpinionatedReviews: { nodes: [{ state: 'APPROVED', commit: { oid: 'head21' } }] },
+                latestOpinionatedReviews: { nodes: [{ state: 'APPROVED', author: { __typename: 'User' }, commit: { oid: 'head21' } }] },
               },
               {
                 number: 22, isDraft: false, reviewDecision: 'APPROVED', mergeQueueEntry: null, headRefOid: 'head22',
                 labels: { nodes: [{ name: 're-approve' }] },
-                latestOpinionatedReviews: { nodes: [{ state: 'APPROVED', commit: { oid: 'old22' } }] },
+                latestOpinionatedReviews: { nodes: [{ state: 'APPROVED', author: { __typename: 'User' }, commit: { oid: 'old22' } }] },
               },
             ],
           },

@@ -44,6 +44,9 @@ const PR_STATUS_QUERY = `
         latestOpinionatedReviews(first: 100, writersOnly: true) {
           nodes {
             state
+            author {
+              __typename
+            }
             commit {
               oid
             }
@@ -78,6 +81,9 @@ const OPEN_APPROVED_PRS_QUERY = `
           latestOpinionatedReviews(first: 100, writersOnly: true) {
             nodes {
               state
+              author {
+                __typename
+              }
               commit {
                 oid
               }
@@ -257,11 +263,14 @@ async function resolvePullRequestNumbers({ github, context }) {
   return [];
 }
 
-// An approving review on the head commit satisfies `re-approve`. `PR Needs Rebase` cannot
-// remove the label on a fork PR review (read-only token), so the merge queue does.
+// A human approving review on the head commit satisfies `re-approve`. `PR Needs Rebase`
+// cannot remove the label on a fork PR review (read-only token), so the merge queue does.
 function isApprovedOnHead(pr) {
   return (pr.latestOpinionatedReviews?.nodes || []).some(
-    (r) => r.state === 'APPROVED' && r.commit?.oid === pr.headRefOid
+    (r) =>
+      r.state === 'APPROVED' &&
+      r.author?.__typename === 'User' &&
+      r.commit?.oid === pr.headRefOid
   );
 }
 
