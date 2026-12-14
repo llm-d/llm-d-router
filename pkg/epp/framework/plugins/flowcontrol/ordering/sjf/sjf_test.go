@@ -33,16 +33,15 @@ var testFlowKey = flowcontrol.FlowKey{ID: "test-flow", Priority: 0}
 
 func TestSJFPolicy_Name(t *testing.T) {
 	t.Parallel()
-	policy := newSJFPolicy()
+	policy := newSJFPolicy(defaultConfig())
 	assert.Equal(t, SJFOrderingPolicyType, policy.Name())
-	assert.Equal(t, "custom", newSJFPolicy().withName("custom").Name())
+	assert.Equal(t, "custom", newSJFPolicy(defaultConfig()).withName("custom").Name())
 }
 
 func TestSJF_Less(t *testing.T) {
 	t.Parallel()
 	// The delay far exceeds the arrival gaps below, so requests under referenceBytes are ordered by size.
-	policy := newSJFPolicy()
-	policy.cfg = Config{MaxDelaySeconds: 3600, ReferenceBytes: 10_000}
+	policy := newSJFPolicy(Config{MaxDelaySeconds: 3600, ReferenceBytes: 10_000})
 
 	now := time.Now()
 
@@ -139,8 +138,7 @@ func TestSJFOrderingPolicyFactory(t *testing.T) {
 func TestSJF_Less_MaxDelay(t *testing.T) {
 	t.Parallel()
 	// A request at referenceBytes or larger is delayed by the full 2s; smaller ones proportionally.
-	policy := newSJFPolicy()
-	policy.cfg = Config{MaxDelaySeconds: 2, ReferenceBytes: 1000}
+	policy := newSJFPolicy(Config{MaxDelaySeconds: 2, ReferenceBytes: 1000})
 
 	now := time.Now()
 	item := func(size uint64, enqueue time.Time) flowcontrol.QueueItemAccessor {
@@ -154,6 +152,7 @@ func TestSJF_Less_MaxDelay(t *testing.T) {
 	largeWaitedLong := item(1000, now.Add(-3*time.Second)) // key: now - 1s
 	oversized := item(5000, now)                           // clamped to referenceBytes: key now + 2s
 	atReference := item(1000, now)                         // key: now + 2s
+	halfSizeLate := item(500, now.Add(time.Second))        // key: now + 2s
 
 	testCases := []struct {
 		name     string
@@ -167,6 +166,8 @@ func TestSJF_Less_MaxDelay(t *testing.T) {
 		{"small after large that waited past the size delay", small, largeWaitedLong, false},
 		{"delay is capped at referenceBytes", oversized, atReference, false},
 		{"delay is capped at referenceBytes (reverse)", atReference, oversized, false},
+		{"equal delayed arrival breaks ties by earlier enqueue time", atReference, halfSizeLate, true},
+		{"equal delayed arrival breaks ties by earlier enqueue time (reverse)", halfSizeLate, atReference, false},
 	}
 
 	for _, tc := range testCases {
@@ -179,8 +180,7 @@ func TestSJF_Less_MaxDelay(t *testing.T) {
 
 func TestSJF_Less_ZeroMaxDelayIsFCFS(t *testing.T) {
 	t.Parallel()
-	policy := newSJFPolicy()
-	policy.cfg = Config{MaxDelaySeconds: 0, ReferenceBytes: 1000}
+	policy := newSJFPolicy(Config{MaxDelaySeconds: 0, ReferenceBytes: 1000})
 
 	now := time.Now()
 	large := mocks.NewMockQueueItemAccessor(10_000, "large", testFlowKey)

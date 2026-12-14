@@ -77,9 +77,7 @@ func SJFOrderingPolicyFactory(name string, parameters *json.Decoder, _ plugin.Ha
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", SJFOrderingPolicyType, name, err)
 	}
-	p := newSJFPolicy().withName(name)
-	p.cfg = cfg
-	return p, nil
+	return newSJFPolicy(cfg).withName(name), nil
 }
 
 // SJFPolicy favors requests with smaller byte sizes.
@@ -87,13 +85,20 @@ func SJFOrderingPolicyFactory(name string, parameters *json.Decoder, _ plugin.Ha
 type SJFPolicy struct {
 	name string
 	cfg  Config
+	// maxDelay and nsPerByte are derived from cfg once because Less runs on every heap comparison.
+	maxDelay  time.Duration
+	nsPerByte float64
 }
 
 var _ flowcontrol.OrderingPolicy = &SJFPolicy{}
 
-func newSJFPolicy() *SJFPolicy {
+func newSJFPolicy(cfg Config) *SJFPolicy {
+	maxDelayNs := cfg.MaxDelaySeconds * float64(time.Second)
 	return &SJFPolicy{
-		name: SJFOrderingPolicyType,
+		name:      SJFOrderingPolicyType,
+		cfg:       cfg,
+		maxDelay:  time.Duration(maxDelayNs),
+		nsPerByte: maxDelayNs / float64(cfg.ReferenceBytes),
 	}
 }
 
@@ -129,8 +134,11 @@ func cost(item flowcontrol.QueueItemAccessor) uint64 {
 // delayedArrival is the enqueue time shifted by the size delay. The shift depends only on the item,
 // so the order it produces does not change while items wait in the heap.
 func (p *SJFPolicy) delayedArrival(item flowcontrol.QueueItemAccessor) time.Time {
-	fraction := float64(min(cost(item), p.cfg.ReferenceBytes)) / float64(p.cfg.ReferenceBytes)
-	return item.EnqueueTime().Add(time.Duration(fraction * p.cfg.MaxDelaySeconds * float64(time.Second)))
+	c := cost(item)
+	if c >= p.cfg.ReferenceBytes {
+		return item.EnqueueTime().Add(p.maxDelay)
+	}
+	return item.EnqueueTime().Add(time.Duration(float64(c) * p.nsPerByte))
 }
 
 // Less returns true if item 'a' should be dispatched before item 'b'.
@@ -144,6 +152,9 @@ func (p *SJFPolicy) Less(a, b flowcontrol.QueueItemAccessor) bool {
 	}
 	if b == nil { // Treat non-nil 'a' as higher priority than nil 'b'
 		return true
+	}
+	if p.maxDelay == 0 {
+		return a.EnqueueTime().Before(b.EnqueueTime())
 	}
 	arrivalA, arrivalB := p.delayedArrival(a), p.delayedArrival(b)
 	if !arrivalA.Equal(arrivalB) {

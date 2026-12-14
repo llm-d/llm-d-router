@@ -73,6 +73,7 @@ flowControl:
 
 - **Added Wait for Large Requests:** A large request can be passed by smaller requests that arrive within `maxDelaySeconds` after it: from any flow in the band under `global-strict-fairness-policy`, or from its own flow under a per-flow fairness policy. A large `maxDelaySeconds` can let that wait exceed the queue TTL (`EffectiveTTL`), and the request is then rejected. An explicit TTL of zero disables eviction, so the request waits until it is dispatched.
 - **Size Is an Estimate:** Byte size ranks prompt length. It does not see output length, which usually dominates service time, or prefix-cache hits. The ordering helps only when larger requests take longer to serve.
+- **Computational Overhead:** Maintaining a priority heap incurs $O(\log n)$ cost for insertions and deletions.
 
 ## Workload Fit
 
@@ -81,7 +82,6 @@ flowControl:
 - **Not suited to:** workloads where output length varies more than prompt size, since a short prompt can request a long generation.
 
 Uncached prefill tokens would rank cost better than bytes, but that count depends on the endpoint, which flow control has not chosen yet, and it changes while the request waits.
-- **Computational Overhead:** Maintaining a priority heap incurs $O(\log n)$ cost for insertions and deletions.
 
 ## Related Documentation
 *   [Ordering Overview](../README.md)
