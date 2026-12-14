@@ -504,12 +504,12 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	configuredDiscovery := kubernetesDiscoveryPlugin(rawConfig)
 	var gknn common.GKNN
 	if configuredDiscovery {
-		deploymentGKNN, err := eppDeploymentGKNN(opts.PoolNamespace)
+		pluginGKNN, err := pluginDiscoveryGKNN(opts.PoolName, opts.PoolNamespace)
 		if err != nil {
 			setupLog.Error(err, "Failed to extract GKNN")
 			return nil, nil, err
 		}
-		gknn = *deploymentGKNN
+		gknn = *pluginGKNN
 	} else {
 		flagDiscovery, err := newKubernetesDiscovery(opts)
 		if err != nil {
@@ -1280,14 +1280,30 @@ func pluginReadinessCheckers(plugins []fwkplugin.Plugin) []fwkplugin.ReadinessCh
 	return checkers
 }
 
-func extractDeploymentName(podName string) (string, error) {
-	regex := regexp.MustCompile(`^(.+)-[a-z0-9]+-[a-z0-9]+$`)
+// podNameAlphabet is the alphabet of the generated parts of a Deployment Pod
+// name: the pod-template-hash of its ReplicaSet and the Pod's own suffix
+// (k8s.io/apimachinery/pkg/util/rand). It has no vowels and no 0, 1 or 3.
+const podNameAlphabet = "bcdfghjklmnpqrstvwxz2456789"
 
-	matches := regex.FindStringSubmatch(podName)
-	if len(matches) == 2 {
-		return matches[1], nil
+var (
+	// deploymentPodNameRE matches <deployment>-<pod-template-hash>-<5 chars>.
+	deploymentPodNameRE = regexp.MustCompile(`^(.+)-[` + podNameAlphabet + `]{1,10}-[` + podNameAlphabet + `]{5}$`)
+	// statefulSetPodNameRE matches <statefulset>-<ordinal>.
+	statefulSetPodNameRE = regexp.MustCompile(`^(.+)-(0|[1-9][0-9]*)$`)
+)
+
+// extractWorkloadName returns the name and kind of the Deployment or
+// StatefulSet that owns the Pod named podName. A Deployment name is tried
+// first: its generated suffixes use podNameAlphabet, which a StatefulSet
+// ordinal such as "0" never matches.
+func extractWorkloadName(podName string) (string, schema.GroupKind, error) {
+	if m := deploymentPodNameRE.FindStringSubmatch(podName); m != nil {
+		return m[1], schema.GroupKind{Group: "apps", Kind: "Deployment"}, nil
 	}
-	return "", fmt.Errorf("failed to parse deployment name from pod name %s", podName)
+	if m := statefulSetPodNameRE.FindStringSubmatch(podName); m != nil {
+		return m[1], schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, nil
+	}
+	return "", schema.GroupKind{}, fmt.Errorf("failed to parse a Deployment or StatefulSet name from pod name %s", podName)
 }
 
 // validateKubernetesDiscoveryFlags checks the flags the Kubernetes discovery path
@@ -1323,28 +1339,42 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 	}
 
 	if endpointSelector != nil {
-		return eppDeploymentGKNN(poolNamespace)
+		return eppWorkloadGKNN(poolNamespace)
 	}
 	return nil, errors.New("can't construct gknn as both pool-name and endpoint-selector are missing")
 }
 
-// eppDeploymentGKNN identifies the EPP by its own Deployment, whose name is
-// derived from the POD_NAME environment variable. Discovery that serves no
-// InferencePool uses it, so the leader election lease, metrics and flow
-// control scope use the name of the EPP Deployment.
-func eppDeploymentGKNN(poolNamespace string) (*common.GKNN, error) {
+// eppWorkloadGKNN identifies the EPP by its own Deployment or StatefulSet,
+// whose name is derived from the POD_NAME environment variable. Discovery that
+// serves no InferencePool uses it, so the leader election lease, metrics and
+// flow control scope use the name of the EPP workload.
+func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
 	eppPodNameEnv := os.Getenv("POD_NAME")
 	if eppPodNameEnv == "" {
-		return nil, errors.New("failed to get environment variable POD_NAME")
+		return nil, errors.New("failed to get environment variable POD_NAME; set --pool-name to name the EPP")
 	}
-	eppName, err := extractDeploymentName(eppPodNameEnv)
+	eppName, kind, err := extractWorkloadName(eppPodNameEnv)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
 	}
 	return &common.GKNN{
 		NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppName},
-		GroupKind:      schema.GroupKind{Kind: "Deployment", Group: "apps"},
+		GroupKind:      kind,
 	}, nil
+}
+
+// pluginDiscoveryGKNN identifies the EPP when a configured discovery plugin
+// supplies the endpoints. No InferencePool is read: --pool-name, when set, is a
+// logical name, as in file-discovery mode, so that replicas of different
+// workloads (such as a blue-green pair) share one name. Otherwise the name of
+// the EPP's Deployment or StatefulSet is derived from POD_NAME.
+func pluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
+	if poolName != "" {
+		return &common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: poolName},
+		}, nil
+	}
+	return eppWorkloadGKNN(poolNamespace)
 }
 
 func resolvePoolNamespace(poolNamespace string) string {

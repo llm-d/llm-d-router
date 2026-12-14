@@ -185,12 +185,13 @@ func TestSelectDiscovery_KubernetesBackedPlugin(t *testing.T) {
 	assert.Equal(t, discoverySourceConfig, source)
 	assert.Equal(t, runModeK8s, mode)
 
+	// --pool-name is a logical name here; it does not select Pod discovery.
 	opts := runserver.NewOptions()
 	opts.PoolName = "pool"
 	source, mode, err = selectDiscovery(opts, cfg)
-	require.ErrorContains(t, err, "pool-name cannot be set")
-	assert.Equal(t, discoverySourceUnknown, source)
-	assert.Equal(t, runModeUnknown, mode)
+	require.NoError(t, err)
+	assert.Equal(t, discoverySourceConfig, source)
+	assert.Equal(t, runModeK8s, mode)
 }
 
 func TestSelectDiscovery_RejectsUnselectedKubernetesBackedPlugin(t *testing.T) {
@@ -222,7 +223,7 @@ func TestValidateKubernetesDiscoveryPluginFlags(t *testing.T) {
 
 	opts = runserver.NewOptions()
 	opts.PoolName = "pool"
-	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(opts), "pool-name cannot be set")
+	require.NoError(t, validateKubernetesDiscoveryPluginFlags(opts), "pool-name is a logical name")
 
 	selector, err := labels.Parse("app=vllm")
 	require.NoError(t, err)

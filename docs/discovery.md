@@ -281,11 +281,15 @@ plus a notification extractor:
    config (`--kubeconfig`, `$KUBECONFIG`, in-cluster), without the built-in
    Kubernetes discovery plugins and with the `InferenceObjective` and
    `InferenceModelRewrite` reconcilers off. No `InferencePool` or Pod is
-   read, so the leader election lease, metrics and flow control scope use the
-   name of the EPP Deployment, derived from the `POD_NAME` environment
-   variable as with `--endpoint-selector`. Each EPP Deployment therefore gets
-   its own lease. `--pool-name`, `--endpoint-selector` and `--objectives-file`
-   are rejected.
+   read. The leader election lease, metrics and flow control scope use
+   `--pool-name` when it is set, as a logical name only, as in file discovery
+   mode. Otherwise they use the name of the EPP's Deployment or StatefulSet,
+   derived from the `POD_NAME` environment variable: `<deployment>-<hash>-<id>`
+   or `<statefulset>-<ordinal>`. Each EPP workload therefore gets its own lease.
+   Set `--pool-name` when `POD_NAME` is unset (for example with `--kubeconfig`
+   outside the cluster), or to keep one name across workloads, such as a
+   blue-green pair (give each its own `--ha-lease-name`).
+   `--endpoint-selector` and `--objectives-file` are rejected.
 3. The manager cache holds each scoped source's GVK restricted to its
    namespace and selector. The datalayer runtime binds each source to the
    manager and delivers deep-copied events to the extractors. The plugin's
