@@ -48,6 +48,7 @@ const RequestHandlingDataProducerExtensionPoint = "RequestHandlingDataProducer"
 // that no plugin claimed is rejected with 412 so misconfigurations (gate
 // plugin forgotten) surface as a fast fallback rather than a silent forward.
 // A claimed request is forwarded unless the value is ConditionalDecodeMiss.
+// Plugins write the decision with PutConditionalDecodeDecision.
 var ConditionalDecodeHandledAttributeKey = plugin.NewDataKey("conditional-decode.handled", "")
 
 // ConditionalDecodeDecision is the value of ConditionalDecodeHandledAttributeKey.
@@ -61,6 +62,18 @@ const (
 	// nothing.
 	ConditionalDecodeMiss ConditionalDecodeDecision = "miss"
 )
+
+// PutConditionalDecodeDecision records a plugin's decision under
+// ConditionalDecodeHandledAttributeKey. It keeps a ConditionalDecodeMiss that
+// an earlier plugin recorded, so one miss among several deciding plugins is
+// enough for the director to answer 204. The plugin declares the key in
+// Produces(), which also lets it read the earlier decision.
+func PutConditionalDecodeDecision(request *fwksched.InferenceRequest, decision ConditionalDecodeDecision) {
+	if prior, _ := request.GetAttribute(ConditionalDecodeHandledAttributeKey); prior == ConditionalDecodeMiss {
+		return
+	}
+	request.PutAttribute(ConditionalDecodeHandledAttributeKey, decision)
+}
 
 // Screener performs preliminary filtering of located endpoints after
 // DataProducerPhaseRequestHandling producers and before DataProducerPhaseScheduling

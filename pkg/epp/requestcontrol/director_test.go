@@ -4636,7 +4636,7 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 		return &mockPreRequestPlugin{
 			name: "gate",
 			modifyFn: func(r *fwksched.InferenceRequest) {
-				r.PutAttribute(fwkrh.ConditionalDecodeHandledAttributeKey, decision)
+				fwkrh.PutConditionalDecodeDecision(r, decision)
 			},
 			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
 		}
@@ -4659,6 +4659,18 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 			name:    "conditional-decode with a plugin that decides to forward → forward",
 			headers: map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
 			plugins: []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeForward)},
+		},
+		{
+			name:       "a later forward decision does not replace a miss → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss), gatePlugin(fwkrh.ConditionalDecodeForward)},
+			wantAnswer: true,
+		},
+		{
+			name:       "a miss decision replaces an earlier forward → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeForward), gatePlugin(fwkrh.ConditionalDecodeMiss)},
+			wantAnswer: true,
 		},
 		{
 			name:    "a miss decision without the Prefer header is ignored",

@@ -185,7 +185,7 @@ func (d *PrefixBasedPDDecider) PreRequest(ctx context.Context, request *scheduli
 	if request == nil || !routing.IsConditionalDecode(request.Headers) {
 		return nil
 	}
-	request.PutAttribute(fwkrh.ConditionalDecodeHandledAttributeKey, d.conditionalDecodeDecision(ctx, request, schedulingResult))
+	fwkrh.PutConditionalDecodeDecision(request, d.conditionalDecodeDecision(ctx, request, schedulingResult))
 	return nil
 }
 
