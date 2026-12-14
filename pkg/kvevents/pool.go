@@ -659,7 +659,10 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	applied := true
 	if p.consumer != nil {
-		source := EventSource{Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence, Resync: msg.resync}
+		source := EventSource{
+			Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence,
+			Resync: msg.resync, Replayed: msg.replayed,
+		}
 		if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
 			logger.Error(err, "Failed to consume KV events", "endpoint", podID)
 			p.clearPod(ctx, podID, false)

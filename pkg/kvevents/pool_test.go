@@ -3923,6 +3923,49 @@ func TestProcessRawMessage_ReplayedBatchRecordsNoFreshness(t *testing.T) {
 	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
 }
 
+// A kv-events source subscribes with its own pool and hands each batch to the
+// consumers bound to it, so the consumer, not the subscribing pool, is what
+// holds the index these events land in and the freshness that describes it.
+func TestIndexConsumer_RecordsFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model"}
+	batch := EventBatch{
+		Timestamp: float64(time.Now().Add(-4*time.Second).UnixNano()) / 1e9,
+		Events:    []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}},
+	}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
+
+	obs := freshness.Observe([]string{"pod-a"})
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
+}
+
+// A replayed batch carries the original engine timestamp, so recording it
+// would describe the age of the snapshot rather than of the live index.
+func TestIndexConsumer_ReplayedBatchRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model", Replayed: true}
+	batch := EventBatch{
+		Timestamp: float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9,
+		Events:    []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}},
+	}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
+
+	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
+}
+
 // The pod's blocks leave the index when it is cleared, so an entry left
 // behind would report an age that only grows for blocks nothing can match.
 func TestClearPod_ForgetsFreshness(t *testing.T) {

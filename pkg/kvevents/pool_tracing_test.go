@@ -416,6 +416,35 @@ func TestProcessRawMessage_ApplyLagAttributeAbsentWithoutTimestamp(t *testing.T)
 	assert.NotContains(t, attrs, semconv.LLMDKVCacheEventsApplyLagSecondsKey)
 }
 
+// A consumer records freshness for its own index, and the span that applied
+// the batch belongs to the subscribing pool, so the link comes from the
+// caller's span rather than one the consumer opens.
+func TestIndexConsumer_LinksCallerSpan(t *testing.T) {
+	// The recorder installs a sampling provider, and only a sampled span can
+	// be linked to.
+	setupEventSpanRecorder(t)
+	ctx, caller := otel.Tracer("test").Start(
+		logging.NewTestLoggerIntoContext(context.Background()), "events_process")
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model"}
+	batch := EventBatch{
+		Timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9,
+		Events:    []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}},
+	}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
+	caller.End()
+
+	obs := freshness.Observe([]string{"pod-a"})
+	assert.Equal(t, 1, obs.Known)
+	require.Len(t, obs.Links, 1)
+	assert.Equal(t, caller.SpanContext().SpanID(), obs.Links[0].SpanContext.SpanID())
+}
+
 // Scoring links to the span that applied the batch, so the pool records the
 // span context it was processed under.
 func TestProcessRawMessage_RecordsFreshnessSpanContext(t *testing.T) {
