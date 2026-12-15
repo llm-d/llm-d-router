@@ -31,7 +31,9 @@ itself.
   disaggregated encode when EPP set `x-llm-d-encoder-hosts-ports` and an
   encoder connector is configured. Without either, the sidecar may forward the
   body to its decoder unread; it always reads a Responses body for the check.
-  The coordinator parses the body and runs its pipeline.
+  The coordinator parses the body and runs its pipeline. An optional
+  [pod-local vLLM frontend](coordinator_architecture.md#pod-local-vllm-frontend)
+  handles text requests and calls the pipeline for generation.
 - **passthrough**: the request is forwarded with its body unread. The sidecar
   forwards to its decoder. The coordinator forwards to the gateway with
   `x-llm-d-epp-profile: decode`, so the request reaches a decode pod's sidecar,

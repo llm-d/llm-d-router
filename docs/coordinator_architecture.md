@@ -234,11 +234,30 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
-With `server.vllm_frontend` enabled, the coordinator forwards chat completions,
-completions, Responses, and native vLLM inference requests to a [pod-local vLLM
-frontend](../test/e2e/artifacts/coordinator/patch-vllm-frontend.yaml). The frontend
-handles tokenization and response formatting. It sends token IDs back to the
-coordinator over a Unix socket so the pipeline can route generation through the gateway.
+### Pod-local vLLM frontend
+
+With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
+the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
+to the [vLLM Rust frontend](../test/e2e/artifacts/coordinator/patch-vllm-frontend.yaml)
+at `frontend_addr`. The frontend tokenizes the prompt
+and formats the HTTP response. Media requests, token-array completions,
+`/inference/v1/generate` and native gRPC requests enter the pipeline directly.
+
+Both addresses use distinct ports on `127.0.0.1`. Set the frontend's
+`--remote-generation-url` to `http://<callback_addr>`. This private listener
+runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
+Only the public request contributes to request metrics.
+
+The gateway must route both methods to the workers over HTTP/2 gRPC.
+Point the `InferencePool` at the workers' gRPC listener. For prefix-aware
+scheduling, the EPP needs `vllminference-parser` to extract token IDs from
+generation requests. Allowlisting the methods alone permits passthrough
+without parsing the payload.
+
+Use the frontend's `/health_generate` as its readiness probe. It watches
+`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
+until public requests finish draining.
 
 ## Request lifecycle
 
