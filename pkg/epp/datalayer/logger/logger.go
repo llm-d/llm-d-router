@@ -38,23 +38,23 @@ const debugPrintInterval = 5 * time.Second
 // 1. Refreshing Prometheus metrics periodically
 // 2. Debug logging (if DEBUG level enabled)
 func StartMetricsLogger(ctx context.Context, datastore datalayer.PoolInfo, refreshInterval, stalenessThreshold time.Duration) {
-	StartMetricsLoggerWithPoolLabel(ctx, datastore, "", refreshInterval, stalenessThreshold)
+	StartMetricsLoggerWithPoolName(ctx, datastore, "", refreshInterval, stalenessThreshold)
 }
 
-// StartMetricsLoggerWithPoolLabel is StartMetricsLogger with the pool label of
-// the recorded pool-level metrics set to poolLabel. When poolLabel is empty, the
-// name of the pool in datastore is used.
-func StartMetricsLoggerWithPoolLabel(ctx context.Context, datastore datalayer.PoolInfo, poolLabel string, refreshInterval, stalenessThreshold time.Duration) {
+// StartMetricsLoggerWithPoolName is StartMetricsLogger with the recorded
+// pool-level metrics labeled with poolName instead of the name of the pool in
+// datastore. When poolName is empty, the name of the pool in datastore is used.
+func StartMetricsLoggerWithPoolName(ctx context.Context, datastore datalayer.PoolInfo, poolName string, refreshInterval, stalenessThreshold time.Duration) {
 	logger := log.FromContext(ctx)
 
-	go runPrometheusRefresher(ctx, logger, datastore, poolLabel, refreshInterval, stalenessThreshold)
+	go runPrometheusRefresher(ctx, logger, datastore, poolName, refreshInterval, stalenessThreshold)
 
 	if logger.V(logutil.DEBUG).Enabled() {
 		go runDebugLogger(ctx, logger, datastore, stalenessThreshold)
 	}
 }
 
-func runPrometheusRefresher(ctx context.Context, logger logr.Logger, datastore datalayer.PoolInfo, poolLabel string, interval, stalenessThreshold time.Duration) {
+func runPrometheusRefresher(ctx context.Context, logger logr.Logger, datastore datalayer.PoolInfo, poolName string, interval, stalenessThreshold time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -64,7 +64,7 @@ func runPrometheusRefresher(ctx context.Context, logger logr.Logger, datastore d
 			logger.V(logutil.DEFAULT).Info("Shutting down prometheus metrics thread")
 			return
 		case <-ticker.C:
-			refreshPrometheusMetrics(logger, datastore, poolLabel, stalenessThreshold)
+			refreshPrometheusMetrics(logger, datastore, poolName, stalenessThreshold)
 		}
 	}
 }
@@ -110,20 +110,20 @@ func printDebugMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalene
 		"Fresh metrics", fmt.Sprintf("%+v", freshPods), "Stale metrics", fmt.Sprintf("%+v", stalePods))
 }
 
-func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, poolLabel string, stalenessThreshold time.Duration) {
+func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, poolName string, stalenessThreshold time.Duration) {
 	pool, err := datastore.PoolGet()
 	if err != nil {
 		logger.V(logutil.DEFAULT).Info("Pool is not initialized, skipping refreshing metrics")
 		return
 	}
-	if poolLabel == "" {
-		poolLabel = pool.Name
+	if poolName == "" {
+		poolName = pool.Name
 	}
 
 	podMetrics := datastore.PodList(podsWithFreshMetrics(stalenessThreshold))
 	logger.V(logutil.TRACE).Info("Refreshing Prometheus Metrics", "ReadyPods", len(podMetrics))
 	podCount := len(podMetrics)
-	metrics.RecordInferencePoolReadyPods(poolLabel, float64(podCount))
+	metrics.RecordInferencePoolReadyPods(poolName, float64(podCount))
 
 	if podCount == 0 {
 		return
@@ -131,12 +131,12 @@ func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, 
 
 	summary := calculateSummary(podMetrics)
 
-	metrics.RecordInferencePoolAvgKVCache(poolLabel, summary.kvCache.mean)
-	metrics.RecordInferencePoolAvgQueueSize(poolLabel, summary.queueSize.mean)
-	metrics.RecordInferencePoolAvgRunningRequests(poolLabel, summary.runningRequests.mean)
-	metrics.RecordInferencePoolStdDevKVCache(poolLabel, summary.kvCache.stdv)
-	metrics.RecordInferencePoolStdDevQueueSize(poolLabel, summary.queueSize.stdv)
-	metrics.RecordInferencePoolStdDevRunningRequests(poolLabel, summary.runningRequests.stdv)
+	metrics.RecordInferencePoolAvgKVCache(poolName, summary.kvCache.mean)
+	metrics.RecordInferencePoolAvgQueueSize(poolName, summary.queueSize.mean)
+	metrics.RecordInferencePoolAvgRunningRequests(poolName, summary.runningRequests.mean)
+	metrics.RecordInferencePoolStdDevKVCache(poolName, summary.kvCache.stdv)
+	metrics.RecordInferencePoolStdDevQueueSize(poolName, summary.queueSize.stdv)
+	metrics.RecordInferencePoolStdDevRunningRequests(poolName, summary.runningRequests.stdv)
 }
 
 // stats holds aggregated metric values

@@ -211,9 +211,9 @@ func TestRefreshPrometheusMetricsAvgValues(t *testing.T) {
 	assert.InDelta(t, 1.5, avgQueue, 0.001, "average queue size should be 1.5, not truncated to 1")
 }
 
-// TestRefreshPrometheusMetricsPoolLabel verifies that the pool-level metrics
-// carry the given pool label instead of the name of the pool in the datastore.
-func TestRefreshPrometheusMetricsPoolLabel(t *testing.T) {
+// TestRefreshPrometheusMetricsPoolName verifies that the pool-level metrics
+// carry the given pool name instead of the name of the pool in the datastore.
+func TestRefreshPrometheusMetricsPoolName(t *testing.T) {
 	metrics.Register()
 	metrics.Reset()
 

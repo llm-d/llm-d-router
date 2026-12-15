@@ -88,10 +88,9 @@ type ExtProcServerRunner struct {
 	TraceBaggageKeys                 []string
 	EnableToolCallingTelemetry       bool
 
-	// MetricsPoolLabel is the pool label of the pool-level metrics the
-	// datastore metrics logger records. When empty, the name of the pool in
-	// Datastore is used.
-	MetricsPoolLabel string
+	// MetricsPoolName labels the pool-level metrics the datastore metrics
+	// logger records. When empty, the name of the pool in Datastore is used.
+	MetricsPoolName string
 
 	// EvictChannelLookup, when set, enables the ext_proc server to terminate in-flight requests
 	// selected for eviction by flow control. See docs/flow-control-eviction.md.
@@ -253,7 +252,7 @@ func (r *ExtProcServerRunner) Serving() bool { return r.serving.Load() }
 // The runnable implements LeaderElectionRunnable with leader election disabled.
 func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 	return runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
-		datalayerlogger.StartMetricsLoggerWithPoolLabel(ctx, r.Datastore, r.MetricsPoolLabel, r.RefreshPrometheusMetricsInterval, r.MetricsStalenessThreshold)
+		datalayerlogger.StartMetricsLoggerWithPoolName(ctx, r.Datastore, r.MetricsPoolName, r.RefreshPrometheusMetricsInterval, r.MetricsStalenessThreshold)
 
 		var srv *grpc.Server
 		var creds credentials.TransportCredentials

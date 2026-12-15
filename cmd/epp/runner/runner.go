@@ -766,7 +766,7 @@ func (d discoveryReadiness) CheckReady() error {
 func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
 	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
 	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
-	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollectorWithPoolLabel(ds, poolName))
+	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollectorWithPoolName(ds, poolName))
 	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
 	metrics.InitFairnessIDResolutionMetrics(poolName)
 	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
@@ -811,7 +811,7 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
 		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
-	serverRunner.MetricsPoolLabel = identity.Name
+	serverRunner.MetricsPoolName = identity.Name
 	serverRunner.Responders = r.requestControlConfig.Responders()
 	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
 	if requestEvictor != nil {
