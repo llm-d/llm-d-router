@@ -641,3 +641,31 @@ func TestSpeculativeIndexReleasePodAndTrackedRequests(t *testing.T) {
 	assert.Equal(t, 0, s.TrackedRequests())
 	assert.Nil(t, s.Match(keys, nil))
 }
+
+func TestSpeculativeIndexRelease_ExpiredEntryInPreviousReturnsFalse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{11, 12, 13}
+		// Add at t=10ms (expires at 210ms); first rotation at t=200ms moves it to previous.
+		time.Sleep(10 * time.Millisecond)
+		s.AddForRequest("req-exp", keys, hintPodA)
+		s.AddForRequest("req-exp-pod", keys, hintPodB)
+
+		// At t=250ms, both entries are still in reqPrevious (until t=400ms),
+		// but their TTL has already elapsed, so Release/ReleasePod must report false.
+		time.Sleep(240 * time.Millisecond)
+		synctest.Wait()
+		assert.Nil(t, s.Match(keys, nil))
+		assert.False(t, s.ReleasePod("req-exp-pod", hintPodB))
+		assert.False(t, s.Release("req-exp"))
+	})
+}

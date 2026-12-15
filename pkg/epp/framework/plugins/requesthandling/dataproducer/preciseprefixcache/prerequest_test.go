@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1708,23 +1709,25 @@ func TestProduceThenPreRequest_AllocationCeiling(t *testing.T) {
 
 func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T) {
 	cases := []struct {
-		name             string
-		seedDecode       bool
-		disaggregated    bool
-		headers          map[string]string
-		cause            fwkrh.TerminationCause
-		wantPrefillAfter int
-		wantDecodeAfter  int
+		name              string
+		seedDecode        bool
+		disaggregated     bool
+		omitPrefillHeader bool
+		encoderOnlyHeader bool
+		headers           map[string]string
+		cause             fwkrh.TerminationCause
+		wantPrefillAfter  int
+		wantDecodeAfter   int
 	}{
 		{
-			name:          "decode_http_500_preserves_prefill",
+			name:          "decode_abort_releases_prefill",
 			disaggregated: true,
 			headers: map[string]string{
 				reqcommon.PseudoHeaderStatus: "500",
 				routing.FailedStageHeader:    routing.StageDecode,
 			},
 			cause:            fwkrh.TerminationCauseNatural,
-			wantPrefillAfter: 8,
+			wantPrefillAfter: 0,
 			wantDecodeAfter:  0,
 		},
 		{
@@ -1739,13 +1742,13 @@ func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T)
 			wantDecodeAfter:  0,
 		},
 		{
-			name:          "decode_pre_first_token_disconnect_preserves_prefill",
+			name:          "decode_pre_first_token_disconnect_releases_prefill",
 			disaggregated: true,
 			headers: map[string]string{
 				routing.FailedStageHeader: routing.StageDecode,
 			},
 			cause:            fwkrh.TerminationCauseClientDisconnect,
-			wantPrefillAfter: 8,
+			wantPrefillAfter: 0,
 			wantDecodeAfter:  0,
 		},
 		{
@@ -1770,7 +1773,19 @@ func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T)
 			wantDecodeAfter:  0,
 		},
 		{
-			name:          "seedDecode_true_decode_http_500_releases_only_decode",
+			name:          "seedDecode_true_none_prefilled_http_500_releases_only_decode",
+			seedDecode:    true,
+			disaggregated: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageNonePrefilled,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 8,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:          "seedDecode_true_decode_abort_releases_both",
 			seedDecode:    true,
 			disaggregated: true,
 			headers: map[string]string{
@@ -1778,7 +1793,31 @@ func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T)
 				routing.FailedStageHeader:    routing.StageDecode,
 			},
 			cause:            fwkrh.TerminationCauseNatural,
-			wantPrefillAfter: 8,
+			wantPrefillAfter: 0,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:              "prefill_profile_without_prefill_header_releases_all",
+			disaggregated:     true,
+			omitPrefillHeader: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageNonePrefilled,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 0,
+			wantDecodeAfter:  0,
+		},
+		{
+			name:              "encoder_only_epd_releases_all",
+			disaggregated:     false,
+			encoderOnlyHeader: true,
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "500",
+				routing.FailedStageHeader:    routing.StageNonePrefilled,
+			},
+			cause:            fwkrh.TerminationCauseNatural,
+			wantPrefillAfter: 0,
 			wantDecodeAfter:  0,
 		},
 		{
@@ -1786,7 +1825,7 @@ func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T)
 			disaggregated: false,
 			headers: map[string]string{
 				reqcommon.PseudoHeaderStatus: "500",
-				routing.FailedStageHeader:    routing.StageDecode,
+				routing.FailedStageHeader:    routing.StageNonePrefilled,
 			},
 			cause:            fwkrh.TerminationCauseNatural,
 			wantPrefillAfter: 0,
@@ -1823,7 +1862,9 @@ func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T)
 				})
 				var schedRes *scheduling.SchedulingResult
 				if tc.disaggregated {
-					req.Headers = map[string]string{routing.PrefillEndpointHeader: prefillID}
+					if !tc.omitPrefillHeader {
+						req.Headers = map[string]string{routing.PrefillEndpointHeader: prefillID}
+					}
 					schedRes = &scheduling.SchedulingResult{
 						PrimaryProfileName: "decode",
 						PrefillProfileName: "prefill",
@@ -1833,6 +1874,9 @@ func TestSpeculativeLifecycleRelease_DisaggregatedStageAttribution(t *testing.T)
 						},
 					}
 				} else {
+					if tc.encoderOnlyHeader {
+						req.Headers = map[string]string{routing.EncoderEndpointsHeader: prefillID}
+					}
 					schedRes = primaryOnly("default", decodeEp)
 				}
 				req.SchedulingResult = schedRes
@@ -1977,7 +2021,7 @@ func TestSpeculativeLifecycleRelease_DumpStateAndMetrics(t *testing.T) {
 	r := &speculativeLifecycleReleaser{Producer: p}
 	pod := testEndpoints[0]
 	podB := testEndpoints[1]
-	podBID := p.indexPodIdentifier(podB.GetMetadata())
+	podBServed := net.JoinHostPort(podB.GetMetadata().GetIPAddress(), podB.GetMetadata().GetPort())
 
 	seedSpeculativeHint(ctx, t, p, "req-obs-abandoned", keyRange(1, 8), pod)
 	seedSpeculativeHint(ctx, t, p, "req-obs-failover", keyRange(20, 4), pod)
@@ -2010,7 +2054,7 @@ func TestSpeculativeLifecycleRelease_DumpStateAndMetrics(t *testing.T) {
 		Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "200"},
 		ReqMetadata: map[string]any{
 			metadata.DestinationEndpointNamespace: map[string]any{
-				metadata.DestinationEndpointServedKey: podBID,
+				metadata.DestinationEndpointServedKey: podBServed,
 			},
 		},
 	}, pod.GetMetadata())

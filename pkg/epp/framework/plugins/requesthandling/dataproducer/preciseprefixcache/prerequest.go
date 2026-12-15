@@ -370,9 +370,11 @@ type speculativeLifecycleReleaser struct {
 //   - An HTTP 4xx/5xx or non-zero gRPC error status, or a pre-first-token
 //     abnormal termination (ClientDisconnect, Error, Evicted), releases this
 //     request's speculative hints immediately instead of waiting for
-//     speculativeTTL. For disaggregated requests, x-llm-d-failed-stage values
-//     decode and none-prefilled preserve the prefill endpoint's hints and
-//     release only the decode endpoint when seeded.
+//     speculativeTTL. For prefill-disaggregated requests,
+//     x-llm-d-failed-stage: none-prefilled confirms prefill completed and
+//     preserves the prefill endpoint's hints (releasing only the decode
+//     endpoint when seeded); decode, prefill, or unmarked failures release all
+//     hints for the request.
 //   - When the proxy reports via metadata.ServedEndpoint that another endpoint
 //     served the request, the primary endpoint's phantom hints are released.
 //   - Otherwise (successful natural completions on the primary endpoint and
@@ -414,16 +416,13 @@ func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *
 		reason = prefixmetrics.SpeculativeReleaseFailedResponse
 	}
 
-	if isDisaggregatedRequest(request) {
-		switch response.Headers[routing.FailedStageHeader] {
-		case routing.StageDecode, routing.StageNonePrefilled:
-			if r.seedDecode && targetEndpoint != nil {
-				if r.speculative.ReleasePod(requestID, r.indexPodIdentifier(targetEndpoint)) {
-					prefixmetrics.RecordSpeculativeRelease(r.typedName.Name, r.typedName.Type, reason)
-				}
+	if isPrefillDisaggregated(request) && response.Headers[routing.FailedStageHeader] == routing.StageNonePrefilled {
+		if r.seedDecode && targetEndpoint != nil {
+			if r.speculative.ReleasePod(requestID, r.indexPodIdentifier(targetEndpoint)) {
+				prefixmetrics.RecordSpeculativeRelease(r.typedName.Name, r.typedName.Type, reason)
 			}
-			return
 		}
+		return
 	}
 
 	if r.speculative.Release(requestID) {
@@ -440,15 +439,12 @@ func isPreFirstTokenAbort(response *fwkrh.Response) bool {
 	}
 }
 
-func isDisaggregatedRequest(request *scheduling.InferenceRequest) bool {
+func isPrefillDisaggregated(request *scheduling.InferenceRequest) bool {
 	if request == nil {
 		return false
 	}
-	if request.SchedulingResult.PrefillProfile().FirstEndpoint() != nil {
-		return true
-	}
-	return request.Headers[routing.PrefillEndpointHeader] != "" ||
-		request.Headers[routing.EncoderEndpointsHeader] != ""
+	return request.SchedulingResult.PrefillProfile().FirstEndpoint() != nil &&
+		request.Headers[routing.PrefillEndpointHeader] != ""
 }
 
 func servedElsewhere(response *fwkrh.Response, target *datalayer.EndpointMetadata) bool {

@@ -167,22 +167,22 @@ func (s *SpeculativeIndex) release(requestID, pod string) bool {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	released := releaseFromGeneration(s.current, s.reqCurrent, requestID, pod)
-	if releaseFromGeneration(s.previous, s.reqPrevious, requestID, pod) {
+	now := time.Now()
+	released := releaseFromGeneration(s.current, s.reqCurrent, requestID, pod, now)
+	if releaseFromGeneration(s.previous, s.reqPrevious, requestID, pod, now) {
 		released = true
 	}
 	return released
 }
 
-func releaseFromGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqMap map[string][]speculativeRequest, requestID, pod string) bool {
+func releaseFromGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqMap map[string][]speculativeRequest, requestID, pod string, now time.Time) bool {
 	reqs, ok := reqMap[requestID]
 	if !ok {
 		return false
 	}
 	if pod == "" {
 		delete(reqMap, requestID)
-		releaseGeneration(gen, reqs)
-		return len(reqs) > 0
+		return releaseGeneration(gen, reqs, now)
 	}
 	found := false
 	for _, req := range reqs {
@@ -207,17 +207,20 @@ func releaseFromGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqMap m
 	} else {
 		reqMap[requestID] = keep
 	}
-	releaseGeneration(gen, toRelease)
-	return true
+	return releaseGeneration(gen, toRelease, now)
 }
 
-func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []speculativeRequest) {
+func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []speculativeRequest, now time.Time) bool {
+	releasedLive := false
 	for _, req := range reqs {
 		for _, key := range req.keys {
 			hints := gen[key]
 			for i := range hints {
 				if hints[i].pod != req.pod {
 					continue
+				}
+				if hints[i].expiresAt.After(now) {
+					releasedLive = true
 				}
 				if hints[i].leases > 1 {
 					hints[i].leases--
@@ -236,6 +239,7 @@ func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []specu
 			}
 		}
 	}
+	return releasedLive
 }
 
 // Match returns, per pod, the number of leading keys it is hinted for.
@@ -339,7 +343,8 @@ func (s *SpeculativeIndex) Len() int {
 }
 
 // TrackedRequests reports the number of distinct request IDs currently tracked
-// across both generations for lifecycle release.
+// across both generations for lifecycle release. Expired entries remain counted
+// until their generation is dropped.
 func (s *SpeculativeIndex) TrackedRequests() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
