@@ -176,26 +176,35 @@ func TestLoopbackIngress(t *testing.T) {
 }
 
 func TestLoopbackFrontendErrors(t *testing.T) {
-	reg := newMetricsRegistry(t)
-	frontend, _ := newCapturingUpstream(t, http.StatusTooManyRequests, `{"error":"busy"}`)
-	srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()))
-	post := func() *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, reqcommon.PathCompletions, strings.NewReader(`{"model":"m","prompt":"hi"}`))
-		req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
-		srv.httpServer.Handler.ServeHTTP(rec, req)
-		return rec
-	}
-	rec := post()
-	require.Equal(t, http.StatusTooManyRequests, rec.Code)
-	require.JSONEq(t, `{"error":"busy"}`, rec.Body.String())
-	frontend.Close()
-	rec = post()
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
-	for _, code := range []string{coordmetrics.ErrorCodeUpstream4xx, coordmetrics.ErrorCodeUpstreamTransport} {
-		labels := map[string]string{"model_name": "m", "error_code": code}
-		require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", labels)))
+	const frontendBody = `{"error":"busy"}`
+	for _, tc := range []struct {
+		name     string
+		status   int
+		closed   bool
+		wantBody string
+		wantCode string
+	}{
+		{"frontend_429", http.StatusTooManyRequests, false, frontendBody, coordmetrics.ErrorCodeUpstream4xx},
+		{"frontend_502", http.StatusBadGateway, false, frontendBody, coordmetrics.ErrorCodeUpstream5xx},
+		{"transport_failure", http.StatusBadGateway, true, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, coordmetrics.ErrorCodeUpstreamTransport},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			frontend, _ := newCapturingUpstream(t, tc.status, frontendBody)
+			srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()))
+			if tc.closed {
+				frontend.Close()
+			}
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathCompletions, strings.NewReader(`{"model":"m","prompt":"hi"}`))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+			srv.httpServer.Handler.ServeHTTP(rec, req)
+			require.Equal(t, tc.status, rec.Code)
+			require.JSONEq(t, tc.wantBody, rec.Body.String())
+			labels := map[string]string{"model_name": "m", "error_code": tc.wantCode}
+			require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", labels)))
+			require.Equal(t, 1, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+		})
 	}
 }
 
