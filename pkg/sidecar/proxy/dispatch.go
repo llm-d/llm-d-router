@@ -43,7 +43,10 @@ import (
 // contextKey is a custom type for context keys to avoid collisions
 type contextKey string
 
-const requestStartTimeKey contextKey = "request_start_time"
+const (
+	requestStartTimeKey   contextKey = "request_start_time"
+	pdExecutionReceiptKey contextKey = "pd_execution_receipt"
+)
 
 // prefillDPRankKey holds the data-parallel rank the EPP picked on the prefill worker.
 const prefillDPRankKey contextKey = "prefill_dp_rank"
@@ -90,6 +93,9 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			openAIAPIAttr(apiType),
 		)
 
+		if routing.TakeRoutingHeaderValue(r.Header, routing.PDExecutionHeader) == routing.PDExecutionRequested {
+			r = r.WithContext(context.WithValue(r.Context(), pdExecutionReceiptKey, true))
+		}
 		prefillHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.PrefillEndpointHeader)
 
 		if len(prefillHostPorts) == 1 {
