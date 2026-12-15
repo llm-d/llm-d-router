@@ -43,7 +43,12 @@ decodes messages only: events arrive over the ZMQ subscriber, and the pool
 recomputes block keys from each event's token IDs, so the engine must publish
 the token IDs the router's tokenizer produces for the same prompt.
 
+An engine can instead publish its events in vLLM's format, which the EPP decodes
+without a new adapter; the [KV-Events Protocol](../../../docs/kv-events-protocol.md)
+is the contract for that stream.
+
 ## Related Documentation
 
 - [KV-Events](../README.md) -- consumes the decoded events
 - [KV-Block Index](../../kvcache/kvblock/README.md) -- where the events land
+- [KV-Events Protocol](../../../docs/kv-events-protocol.md) -- publishing events in vLLM's format
