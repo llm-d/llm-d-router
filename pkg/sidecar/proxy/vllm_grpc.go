@@ -197,28 +197,19 @@ func (s *Server) buildLegSegmentsOrWriteError(
 	return segs, true
 }
 
-func (s *Server) buildLegFrameOrWriteError(
-	w http.ResponseWriter,
-	r *http.Request,
-	req *vllmwire.Request,
-	opts vllmwire.LegOptions,
-) ([]byte, bool) {
-	frame, err := req.Frame(opts)
-	if err != nil {
-		log.FromContext(r.Context()).Error(err, "failed to build vllm.Inference leg frame")
-		code := grpccodes.Internal
-		if errors.Is(err, grpcframe.ErrTooLarge) {
-			code = grpccodes.ResourceExhausted
-		}
-		grpcframe.WriteError(w, code, err.Error())
-		return nil, false
-	}
-	return frame, true
-}
-
 func mediaMode(p2p p2pRouting) vllmwire.MediaMode {
 	if p2p.encodeRan {
 		return vllmwire.MediaMetadataOnly
+	}
+	return vllmwire.MediaAll
+}
+
+// decodeAfterPrefillMediaMode returns MediaAll when no encode step ran: the
+// decode worker expands media placeholders in token_ids and derives M-RoPE
+// positions from the media to rebuild the prompt whose KV it pulls.
+func decodeAfterPrefillMediaMode(p2p p2pRouting) vllmwire.MediaMode {
+	if p2p.encodeRan {
+		return vllmwire.MediaNone
 	}
 	return vllmwire.MediaAll
 }
@@ -568,7 +559,7 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaNone,
+		Media:            decodeAfterPrefillMediaMode(l.p2p),
 		KVTransferParams: kvParams,
 	})
 	if !ok {
@@ -675,7 +666,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   false,
-			Media:            vllmwire.MediaNone,
+			Media:            decodeAfterPrefillMediaMode(p2p),
 			KVTransferParams: decodeKV,
 		})
 		if !dok {
@@ -712,7 +703,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	prefillBody, pok := s.buildLegFrameOrWriteError(w, r, scanned, vllmwire.LegOptions{
+	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   true,
 		Media:            mediaMode(p2p),
 		KVTransferParams: prefillKV,
@@ -721,9 +712,9 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 	if !pok {
 		return
 	}
-	decodeBody, dok := s.buildLegFrameOrWriteError(w, r, scanned, vllmwire.LegOptions{
+	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaNone,
+		Media:            decodeAfterPrefillMediaMode(p2p),
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -732,9 +723,11 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
-	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, isVLLMGenerateStream(r), func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(writer, r, nil, nil, prefillPodHostPort, constants.KVConnectorMooncake, isVLLMGenerateStream(r), func(prefillReq, decodeReq *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
+		reqcommon.SetSegmentedBody(prefillReq, psegs)
+		reqcommon.SetSegmentedBody(decodeReq, dsegs)
 	}, nil)
 }
 
@@ -839,7 +832,7 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaNone,
+		Media:            decodeAfterPrefillMediaMode(p2p),
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -908,7 +901,7 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:      reqIDOverride,
 		CapSingleToken: false,
-		Media:          vllmwire.MediaNone,
+		Media:          decodeAfterPrefillMediaMode(p2p),
 	})
 	if !dok {
 		return
