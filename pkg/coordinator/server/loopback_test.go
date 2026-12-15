@@ -1,0 +1,305 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
+)
+
+func TestGenerationCallbackMetrics(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	step := &capturingStep{}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+	handler := srv.VLLMGenerationHandler()
+	for _, path := range []string{vllmpb.Inference_Generate_FullMethodName, vllmpb.Inference_GenerateStream_FullMethodName} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(grpctest.Frame(t, &vllmpb.GenerateRequest{Model: "m"})))
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		require.NotNil(t, step.captured)
+		require.Equal(t, path, step.captured.OriginalPath)
+	}
+	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_duration_seconds"))
+}
+
+func loopbackConfig(frontend string) config.ServerConfig {
+	return config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+		Engine: "vllm", FrontendAddr: frontend, CallbackAddr: "127.0.0.1:8081",
+	}}
+}
+
+func newLoopbackServer(t *testing.T, cfg config.ServerConfig, steps ...pipeline.Step) *Server {
+	t.Helper()
+	srv, err := New(cfg, pipeline.New(steps), gateway.NewWithTransport(nil, stubGatewayURL), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = srv.httpServer.Close()
+		_ = srv.callbackServer.Close()
+	})
+	return srv
+}
+
+func TestNew_RejectsInvalidLoopback(t *testing.T) {
+	gw := gateway.NewWithTransport(nil, stubGatewayURL)
+	for _, tc := range []struct {
+		name, engine, frontend, callback, protocol string
+	}{
+		{"missing_callback", "vllm", "127.0.0.1:8000", "", "grpc"},
+		{"missing_engine", "", "127.0.0.1:8000", "127.0.0.1:8081", "grpc"},
+		{"unknown_engine", "unknown", "127.0.0.1:8000", "127.0.0.1:8081", "grpc"},
+		{"remote_frontend", "vllm", "192.0.2.1:8000", "127.0.0.1:8081", "grpc"},
+		{"public_callback", "vllm", "127.0.0.1:8000", "0.0.0.0:8081", "grpc"},
+		{"same_port", "vllm", "127.0.0.1:8000", "127.0.0.1:8000", "grpc"},
+		{"http_workers", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "http"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.ServerConfig{
+				Loopback: config.FrontendLoopbackConfig{Engine: tc.engine, FrontendAddr: tc.frontend, CallbackAddr: tc.callback},
+			}
+			_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(tc.protocol))
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoopbackDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		forward          bool
+	}{
+		{"chat", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":"hi"}]}`, true},
+		{"messages_text_named_image", reqcommon.PathMessages, `{"messages":[{"role":"user","content":[{"type":"text","text":"image"}]}]}`, true},
+		{"responses", reqcommon.PathResponses, `{"input":"hi"}`, true},
+		{"text", reqcommon.PathCompletions, `{"prompt":"hi"}`, true},
+		{"batch", reqcommon.PathCompletions, `{"prompt":["hi","hello"]}`, true},
+		{"tokens", reqcommon.PathCompletions, `{"prompt":[1,2]}`, false},
+		{"generate", reqcommon.PathVLLMGenerate, `{"model":"m","token_ids":[1,2]}`, false},
+		{"chat_image", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":[{"image_url":"https://example.org/i"}]}]}`, false},
+		{"messages_image", reqcommon.PathMessages, `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.org/i"}}]}]}`, false},
+		{"responses_audio", reqcommon.PathResponses, `{"input":[{"role":"user","content":[{"type":"input_audio"}]}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frontend, capture := newCapturingUpstream(t, http.StatusCreated, "frontend")
+			step := &capturingStep{}
+			srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()), step)
+			rec := httptest.NewRecorder()
+			srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path+"?a=1", strings.NewReader(tc.body)))
+			method, path, query, _, body := capture.get()
+			if !tc.forward {
+				require.Empty(t, method)
+				require.NotNil(t, step.captured)
+				require.Equal(t, tc.path, step.captured.OriginalPath)
+				return
+			}
+			require.Nil(t, step.captured)
+			require.Equal(t, http.StatusCreated, rec.Code)
+			require.Equal(t, "frontend", rec.Body.String())
+			require.Equal(t, tc.path, path)
+			require.Equal(t, "a=1", query)
+			require.Equal(t, tc.body, string(body))
+		})
+	}
+}
+
+func TestLoopbackIngress(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		policy           reqcommon.BodyFieldsSanitizationPolicy
+		path, body, want string
+	}{
+		{"strip", reqcommon.BodyFieldsSanitizationPolicyStrip, reqcommon.PathChatCompletions, `{"model":"m","prompt_token_ids":[1],"kv_transfer_params":{}}`, `{"model":"m"}`},
+		{"trust", reqcommon.BodyFieldsSanitizationPolicyTrustCaller, reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, `{"prompt_token_ids":[1]}`},
+		{"reject", reqcommon.BodyFieldsSanitizationPolicyReject, reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, ""},
+		{"stateful", reqcommon.BodyFieldsSanitizationPolicyTrustCaller, reqcommon.PathResponses, `{"previous_response_id":"resp_1"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frontend, capture := newCapturingUpstream(t, http.StatusOK, "")
+			cfg := loopbackConfig(frontend.Listener.Addr().String())
+			cfg.BodyFieldsSanitizationPolicy = tc.policy
+			srv := newLoopbackServer(t, cfg)
+			req := httptest.NewRequest(http.MethodPost, tc.path+"/", strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "bad id")
+			req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
+			req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
+			req.Header.Set("Connection", "X-Private")
+			req.Header.Set("X-Private", "secret")
+			rec := httptest.NewRecorder()
+			srv.httpServer.Handler.ServeHTTP(rec, req)
+			method, _, _, headers, body := capture.get()
+			if tc.want == "" {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Empty(t, method)
+				return
+			}
+			require.JSONEq(t, tc.want, string(body))
+			require.True(t, reqcommon.ValidRequestID(headers.Get(reqcommon.RequestIDHeaderKey)))
+			require.Empty(t, headers.Get(reqcommon.EPPProfileHeaderKey))
+			require.Empty(t, headers.Get("X-Private"))
+			require.Empty(t, headers.Get(reqcommon.RenderFingerprintHeaderKey))
+		})
+	}
+}
+
+func TestLoopbackClientDisconnect(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cancelled := make(chan struct{})
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(reqcommon.HeaderContentType, "text/event-stream")
+		_, _ = io.WriteString(w, "data: start\n\n")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+			close(cancelled)
+		case <-ctx.Done():
+		}
+	}))
+	t.Cleanup(frontend.Close)
+	srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()))
+	public := httptest.NewServer(srv.httpServer.Handler)
+	t.Cleanup(public.Close)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, public.URL+reqcommon.PathCompletions, strings.NewReader(`{"prompt":"hi","stream":true}`))
+	require.NoError(t, err)
+	resp, err := public.Client().Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	select {
+	case <-cancelled:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	public.Close()
+	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+}
+
+func TestLoopbackCallbackFailure(t *testing.T) {
+	public, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	callback, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, callback.Close())
+	srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"))
+	done := make(chan error, 1)
+	go func() { done <- srv.serveWithCallback(t.Context(), public, callback) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("public listener stayed open after callback failure")
+	}
+}
+
+func TestLoopbackDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	public, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	callback, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := callback.Addr().String()
+	conn := grpctest.Dial(t, addr)
+	client := vllmpb.NewInferenceClient(conn)
+	proceed := make(chan struct{})
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(reqcommon.HeaderContentType, "text/event-stream")
+		w.Header().Set(reqcommon.EPPProfileHeaderKey, "decode")
+		_, _ = io.WriteString(w, "data: start\n\n")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-proceed:
+		case <-r.Context().Done():
+			return
+		}
+		result, err := client.Generate(r.Context(), &vllmpb.GenerateRequest{
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{11, 22}}},
+		})
+		if err != nil {
+			t.Errorf("generation callback during shutdown: %v", err)
+			return
+		}
+		_, _ = io.WriteString(w, "data: "+result.GetOutputs().GetText()+"\n\n")
+	}))
+	t.Cleanup(frontend.Close)
+	cfg := loopbackConfig(frontend.Listener.Addr().String())
+	cfg.Loopback.CallbackAddr = addr
+	worker := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	decode, err := steps.NewDecodeStep(gateway.New(config.GatewayConfig{Address: worker.URL()}), nil)
+	require.NoError(t, err)
+	srv := newLoopbackServer(t, cfg, decode)
+	done := make(chan error, 1)
+	go func() { done <- srv.serveWithCallback(ctx, public, callback) }()
+	watch, err := grpc_health_v1.NewHealthClient(conn).Watch(ctx, &grpc_health_v1.HealthCheckRequest{Service: vllmpb.Inference_ServiceDesc.ServiceName})
+	require.NoError(t, err)
+	_, err = watch.Recv()
+	require.NoError(t, err)
+	watchDone := make(chan error, 1)
+	go func() {
+		_, err := watch.Recv()
+		watchDone <- err
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+public.Addr().String()+reqcommon.PathCompletions, strings.NewReader(`{"prompt":"hi","stream":true}`))
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Empty(t, resp.Header.Get(reqcommon.EPPProfileHeaderKey))
+	first := make([]byte, len("data: start\n\n"))
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+	shutdown := make(chan error, 1)
+	stopped := make(chan struct{})
+	srv.httpServer.RegisterOnShutdown(func() { close(stopped) })
+	go func() { shutdown <- srv.Shutdown(ctx) }()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-watchDone:
+		t.Fatalf("health watch ended before the public request drained: %v", err)
+	default:
+	}
+	close(proceed)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "data: ok\n\n", string(body))
+	require.NoError(t, <-shutdown)
+	require.ErrorIs(t, <-done, http.ErrServerClosed)
+	require.Error(t, <-watchDone)
+	require.NoError(t, ctx.Err())
+}
