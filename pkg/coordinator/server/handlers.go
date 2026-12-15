@@ -272,6 +272,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	if s.frontend != nil && textRoute && !steps.HasMedia(reqCtx) {
 		s.frontend.forward(ctx, r, reqCtx)
+		if cw.transportErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Error(cw.transportErr, "frontend request failed")
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
+			rejectInference(logger, cw, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+		} else if cw.status >= http.StatusBadRequest {
+			err := &pipeline.UpstreamError{StatusCode: cw.status}
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		}
 		return
 	}
 
