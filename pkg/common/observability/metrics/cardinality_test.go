@@ -107,6 +107,7 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 		in       string
 		want     string
 		overflow bool
+		pinned   bool
 	}
 	tests := []struct {
 		name  string
@@ -119,7 +120,7 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 			{in: "b", want: OverflowValue, overflow: true},
 			{in: "a", want: "a"},
 			{in: OverflowValue, want: OverflowValue},
-			{in: "pinned", want: "pinned"},
+			{in: "pinned", want: "pinned", pinned: true},
 		}},
 		{name: "literal overflow value after the cap fills", steps: []step{
 			{in: "a", want: "a"},
@@ -135,6 +136,9 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 				got, overflow := b.BoundWithOverflow(s.in)
 				require.Equal(t, s.want, got, "value %q", s.in)
 				require.Equal(t, s.overflow, overflow, "overflow for %q", s.in)
+				got, pinned := b.BoundWithPinned(s.in)
+				require.Equal(t, s.want, got, "value %q", s.in)
+				require.Equal(t, s.pinned, pinned, "pin for %q", s.in)
 			}
 		})
 	}

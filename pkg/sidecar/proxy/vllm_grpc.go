@@ -237,6 +237,10 @@ type vllmPrefillOutcome struct {
 // extractVLLMPrefillFinishInfo validates a buffered gRPC response from prefill
 // or encoder and scans FinishInfo from the terminal GenerateResponse frame.
 func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error) (vllmPrefillOutcome, error) {
+	// Overflow clears the body, so even an upstream error cannot be relayed.
+	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+		return vllmPrefillOutcome{}, prefillErr
+	}
 	if pw == nil {
 		if prefillErr != nil {
 			return vllmPrefillOutcome{}, prefillErr

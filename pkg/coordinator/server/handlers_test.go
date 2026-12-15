@@ -800,12 +800,16 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req.Header.Set(reqcommon.PeerTopologyHeaderKey, "host=attacker,zone=evil")
 	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
 	req.Header.Set("Prefer", "if-available")
+	req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 	req.Header.Set("x-user-data", "keep-me")
 	rec := httptest.NewRecorder()
 	srv.handleInference(rec, req)
 
 	if step.captured == nil {
 		t.Fatal("pipeline step did not run")
+	}
+	if got := step.captured.OriginalHeaders.Values(reqcommon.RenderFingerprintHeaderKey); len(got) != 0 {
+		t.Fatalf("client-supplied x-render-fingerprint must be stripped, got %q", got)
 	}
 	if got := step.captured.OriginalHeaders.Get(reqcommon.PeerTopologyHeaderKey); got != "" {
 		t.Fatalf("client-supplied x-llm-d-peer-topology must be stripped, got %q", got)
@@ -945,8 +949,6 @@ func TestHandleInference_DropsClientKVTransferParams(t *testing.T) {
 }
 
 func TestRoutesRegistered(t *testing.T) {
-	// With the NotFound passthrough in place, an unregistered path no longer
-	// returns 404 — it reverse-proxies to the stub gateway and returns 502.
 	// Assert 200 to prove the path reaches its handler (stub step + handleHealth
 	// both leave the recorder at its default 200).
 	const inferenceBody = `{"model":"m","token_ids":[1,2,3]}`

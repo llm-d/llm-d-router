@@ -234,8 +234,8 @@ func TestEndToEndExtractionParityAndFilteringWithoutCustomMetrics(t *testing.T) 
 	require.NoError(t, err)
 
 	runningFilterCfg, err := json.Marshal(map[string]any{
-		"attribute": extractormetrics.RunningRequestsSizeKey,
-		"onMissing": "Fail",
+		"attributeKey": extractormetrics.RunningRequestsSizeKey,
+		"onMissing":    "Fail",
 		"algorithm": map[string]any{
 			"type": "threshold",
 			"threshold": map[string]any{

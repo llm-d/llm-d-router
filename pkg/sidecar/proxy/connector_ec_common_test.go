@@ -526,3 +526,17 @@ func TestExtractMMItemsConvertsAnthropicImages(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, extractMMItems(log.Log, map[string]any{"messages": json.RawMessage(chat)}, reqcommon.APITypeChatCompletions))
 }
+
+func TestFanoutEncoderBoundsResponse(t *testing.T) {
+	decoderURL, err := url.Parse("http://decoder:8000")
+	require.NoError(t, err)
+	s := NewProxy(Config{DecoderURL: decoderURL})
+	s.allowlistValidator = &AllowlistValidator{}
+	s.encoderProxies.Add("encoder:8000", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, reqcommon.MaxPrefillResponseBytes+1))
+	}))
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
+	items := []map[string]any{imageURLItem("https://example.com/image.jpg")}
+	err = s.fanoutEncoder(t.Context(), req, map[string]any{"model": "test"}, items, []string{"encoder:8000"}, "req", reqcommon.APITypeChatCompletions, nil, nil)
+	require.ErrorIs(t, err, errPrefillResponseTooLarge)
+}

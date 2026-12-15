@@ -71,6 +71,7 @@ type ServerConfig struct {
 	DrainTimeout                 time.Duration                        `mapstructure:"drain_timeout"`
 	MaxRequestBodySize           int64                                `mapstructure:"max_request_body_size"`
 	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
+	HTTPAllowedPaths             []string                             `mapstructure:"http_allowed_paths"`
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
@@ -196,6 +197,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.drain_timeout", 0)
 	v.SetDefault("server.max_request_body_size", DefaultMaxRequestBodySize)
 	v.SetDefault("server.body_fields_sanitization_policy", string(request.BodyFieldsSanitizationPolicyStrip))
+	v.SetDefault("server.http_allowed_paths", []string{})
 	v.SetDefault("server.grpc_allowed_methods", []string{})
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)

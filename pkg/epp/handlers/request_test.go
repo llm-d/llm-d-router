@@ -1319,12 +1319,62 @@ func TestHandleRequestHeadersRejectsNonGetWebSocketUpgrade(t *testing.T) {
 func grpcTestRegistry(t *testing.T) *ParserRegistry {
 	t.Helper()
 	registry := NewParserRegistry([]fwkrh.Parser{
-		vllminference.NewVllmInferenceParser(), passthrough.NewPassthroughParser(),
+		vllminference.NewVllmInferenceParser(), anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 	}, logr.Discard())
 	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{"/vllm.Control/GetModelInfo"})
 	require.NoError(t, err)
 	registry.SetGRPCMethodAllowlist(methods)
 	return registry
+}
+
+func TestHandleRequestHeadersAcceptsClientHTTPPaths(t *testing.T) {
+	registry := NewParserRegistry([]fwkrh.Parser{
+		anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+	paths, err := reqcommon.NewHTTPPathAllowlist([]string{"/v1/example"})
+	require.NoError(t, err)
+	registry.SetHTTPPathAllowlist(paths)
+	server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
+	for _, path := range []string{"/provider/v1/messages", "/v1/videos/job/content", "/v1/example?model=m"} {
+		reqCtx := &RequestContext{Request: &Request{}, Response: &Response{}}
+		req := headersFrame(map[string]string{":method": http.MethodPost, ":path": path})
+		require.NoError(t, server.HandleRequestHeaders(t.Context(), reqCtx, req), "path %q", path)
+	}
+}
+
+func TestHandleRequestHeadersRejectsDisallowedHTTPPath(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		path        string
+		endOfStream bool
+		upgrade     bool
+	}{
+		{name: "unknown", path: "/v1/unknown"},
+		{name: "bodyless", path: "/health_generate", endOfStream: true},
+		{name: "non_client", path: "/metrics"},
+		{name: "upgrade", path: "/operator", upgrade: true},
+		{name: "invalid_prefix", path: "/../v1/messages"},
+		{name: "extra_video_segment", path: "/v1/videos/job/other"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := NewParserRegistry([]fwkrh.Parser{
+				anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
+			}, logr.Discard())
+			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
+			reqCtx := &RequestContext{Request: &Request{}, Response: &Response{}}
+			headers := map[string]string{":method": http.MethodGet, ":path": tt.path}
+			if tt.upgrade {
+				headers["connection"] = "upgrade"
+				headers["upgrade"] = "websocket"
+			}
+			req := headersFrame(headers)
+			req.RequestHeaders.EndOfStream = tt.endOfStream
+			err := server.HandleRequestHeaders(t.Context(), reqCtx, req)
+			require.Equal(t, errcommon.Forbidden, errcommon.CanonicalCode(err))
+			require.Empty(t, reqCtx.TargetEndpoint)
+		})
+	}
 }
 
 func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
@@ -1350,6 +1400,9 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		{name: "te_trailers_with_query", path: "/vllm.Control/Shutdown?x=1", te: "trailers"},
 		{name: "prefixed_control_method_with_te_trailers", path: "/openai/vllm.Control/Shutdown", contentType: "text/plain", te: "trailers"},
 		{name: "unqualified_path_with_grpc_content_type", path: "/v1/models", contentType: "application/grpc"},
+		{name: "http_parser_claim_with_grpc_content_type", path: "/v1/messages", contentType: "application/grpc"},
+		{name: "non_literal_path_with_grpc_content_type", path: "/../v1/messages", contentType: "application/grpc", endOfStream: true},
+		{name: "non_literal_path_with_te_trailers", path: "/../a.v1/messages", te: "trailers", endOfStream: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1465,6 +1518,7 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 		te          string
 	}{
 		{name: "method_that_a_parser_claims", path: "/vllm.Inference/GenerateStream", contentType: "application/grpc"},
+		{name: "prefixed_method_with_te_trailers", path: "/proxy/vllm.Inference/GenerateStream", te: "trailers"},
 		{name: "health_check", path: "/grpc.health.v1.Health/Check", contentType: "application/grpc"},
 		{name: "health_check_with_te_trailers_only", path: "/grpc.health.v1.Health/Check", te: "trailers"},
 		{name: "configured_method", path: "/vllm.Control/GetModelInfo", contentType: "application/grpc"},
@@ -1474,7 +1528,7 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 		{name: "prefixed_http_models_with_te_trailers", path: "/openai/v1/models", te: "trailers"},
 		{name: "http_model_id_with_dot_and_te_trailers", path: "/v1/models/gpt-4.1", te: "trailers"},
 		{name: "http_embeddings_with_te_trailers", path: "/v1/embeddings", contentType: "application/json", te: "trailers"},
-		{name: "http_request_without_a_content_type", path: "/metrics", contentType: ""},
+		{name: "http_request_without_a_content_type", path: "/health", contentType: ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

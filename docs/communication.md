@@ -856,6 +856,7 @@ Sends a single prefill request combining the request body with either `ec_transf
 Two request formats are supported (see [Request Format Configuration](#request-format-configuration)).
 
 **Common notes:**
+- For HTTP JSON and vLLM gRPC, the coordinator limits each encode and prefill response to 8 MiB. Decode keeps the client's options for prompt text, token IDs, and log probabilities. Its responses are exempt from this limit.
 - `ec_transfer_params` is a flat map keyed by mm_hash (same format as the encode response), merging all per-image entries from the encode stage
 - `kv_transfer_params.do_remote_decode = true, do_remote_prefill = false` tells the prefill worker to store KV cache for remote decode
 - In the generate format, `mm_placeholders` use the original offsets from the render response (positions in the full token sequence)

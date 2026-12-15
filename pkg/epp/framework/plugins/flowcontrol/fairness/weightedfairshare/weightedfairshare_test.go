@@ -67,10 +67,14 @@ func queue(id string, priority int, enqueued time.Time, headers map[string]strin
 	}
 }
 
-// band is a priority band holding queues. Pass the same state to keep it across picks.
-func band(state *minVirtualService, queues ...flowcontrol.FlowQueueAccessor) *fwkfcmocks.MockPriorityBandAccessor {
+// band is the priority band of its queues (priority 0 when there are none), holding them.
+func band(queues ...flowcontrol.FlowQueueAccessor) *fwkfcmocks.MockPriorityBandAccessor {
+	priority := 0
+	if len(queues) > 0 {
+		priority = queues[0].FlowKey().Priority
+	}
 	return &fwkfcmocks.MockPriorityBandAccessor{
-		PolicyStateV: state,
+		PriorityV: priority,
 		IterateQueuesFunc: func(cb func(flowcontrol.FlowQueueAccessor) bool) {
 			for _, q := range queues {
 				if !cb(q) {
@@ -362,7 +366,7 @@ func TestWeight_FromConfigOnly(t *testing.T) {
 	assert.Equal(t, 7.0, p.weightFor(flowcontrol.FlowKey{ID: "team-a", Priority: -10}), "weight does not depend on priority")
 
 	forged := map[string]string{"x-llm-d-inference-fairness-weight": "999"}
-	_, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("team-a", 0, time.Now(), forged)))
+	_, err := p.Pick(context.Background(), band(queue("team-a", 0, time.Now(), forged)))
 	require.NoError(t, err)
 	assert.Equal(t, 7.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("team-a", "0")))
 }
@@ -385,7 +389,7 @@ func TestPick_SmallestVirtualServiceWins(t *testing.T) {
 	complete(p, "beta", 0, 150, 0)
 	now := time.Now()
 
-	got, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("alpha", 0, now, nil), queue("beta", 0, now, nil)))
+	got, err := p.Pick(context.Background(), band(queue("alpha", 0, now, nil), queue("beta", 0, now, nil)))
 
 	require.NoError(t, err)
 	assert.Equal(t, "alpha", got.FlowKey().ID)
@@ -400,7 +404,7 @@ func TestPick_HeadWaitOnlyBreaksTies(t *testing.T) {
 	complete(p, "tied-old", 0, 100, 0)
 	now := time.Now()
 
-	got, err := p.Pick(context.Background(), band(&minVirtualService{},
+	got, err := p.Pick(context.Background(), band(
 		queue("ahead", 0, now.Add(-time.Hour), nil),
 		queue("tied-new", 0, now, nil),
 		queue("tied-old", 0, now.Add(-time.Minute), nil)))
@@ -413,7 +417,7 @@ func TestPick_HeadWaitOnlyBreaksTies(t *testing.T) {
 func TestPick_ConvergesToWeightRatio(t *testing.T) {
 	p := newPolicy(t, `{"flowWeights":{"big":4,"mid":2,"small":1}}`)
 	now := time.Now()
-	b := band(&minVirtualService{}, queue("big", 0, now, nil), queue("mid", 0, now, nil), queue("small", 0, now, nil))
+	b := band(queue("big", 0, now, nil), queue("mid", 0, now, nil), queue("small", 0, now, nil))
 
 	served := pickAndComplete(t, p, b, 700)
 
@@ -429,7 +433,7 @@ func TestPick_PassthroughFlowSharesBandWithParsedFlow(t *testing.T) {
 	const rounds, promptTokens, completionTokens = 50, 100, 20
 	p := newPolicy(t, "")
 	now := time.Now()
-	b := band(&minVirtualService{},
+	b := band(
 		queue("passthrough", 0, now.Add(-2*time.Second), nil),
 		queue("parsed", 0, now.Add(-time.Second), nil))
 
@@ -464,17 +468,46 @@ func TestPick_JoiningFlowDoesNotBurst(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newPolicy(t, "")
 			now := time.Now()
-			state := &minVirtualService{}
 			if idleEarlier {
 				complete(p, "joiner", 0, 100, 0)
 			}
-			pickAndComplete(t, p, band(state, queue("busy", 0, now, nil)), 100)
+			pickAndComplete(t, p, band(queue("busy", 0, now, nil)), 100)
 
-			served := pickAndComplete(t, p, band(state, queue("busy", 0, now, nil), queue("joiner", 0, now, nil)), 20)
+			served := pickAndComplete(t, p, band(queue("busy", 0, now, nil), queue("joiner", 0, now, nil)), 20)
 
 			assert.InDelta(t, 10, served["joiner"], 1, "served: %v", served)
 		})
 	}
+}
+
+// The registry calls NewState each time it provisions a band, and a band that was removed while
+// idle is provisioned again when its priority comes back. Flows keep their virtual service until
+// the idle TTL, so the floor must survive too: a flow that joins the re-provisioned band starts
+// level with "busy" instead of taking every pick until it catches up.
+func TestPick_JoiningFlowDoesNotBurstAfterBandReprovisioned(t *testing.T) {
+	p := newPolicy(t, "")
+	now := time.Now()
+	first := band(queue("busy", 0, now, nil))
+	first.PolicyStateV = p.NewState(context.Background())
+	pickAndComplete(t, p, first, 100)
+
+	reprovisioned := band(queue("busy", 0, now, nil), queue("joiner", 0, now, nil))
+	reprovisioned.PolicyStateV = p.NewState(context.Background())
+	served := pickAndComplete(t, p, reprovisioned, 20)
+
+	assert.InDelta(t, 10, served["joiner"], 1, "served: %v", served)
+}
+
+// Each priority has its own floor, so serving band 0 does not raise a new flow in band 10.
+func TestPick_FloorIsPerPriority(t *testing.T) {
+	p := newPolicy(t, "")
+	now := time.Now()
+	pickAndComplete(t, p, band(queue("busy", 0, now, nil)), 100)
+
+	_, err := p.Pick(context.Background(), band(queue("joiner", 10, now, nil)))
+
+	require.NoError(t, err)
+	assert.Zero(t, p.stateFor(flowcontrol.FlowKey{ID: "joiner", Priority: 10}).virtualService)
 }
 
 // When Pick raises a joining flow, the gauge shows the raised value before any of the
@@ -482,14 +515,14 @@ func TestPick_JoiningFlowDoesNotBurst(t *testing.T) {
 func TestPick_PublishesRaise(t *testing.T) {
 	p := newPolicy(t, "")
 	now := time.Now()
-	state := &minVirtualService{}
-	pickAndComplete(t, p, band(state, queue("busy", 0, now, nil)), 10)
+	pickAndComplete(t, p, band(queue("busy", 0, now, nil)), 10)
 
-	_, err := p.Pick(context.Background(), band(state, queue("busy", 0, now, nil), queue("joiner", 0, now, nil)))
+	_, err := p.Pick(context.Background(), band(queue("busy", 0, now, nil), queue("joiner", 0, now, nil)))
 
 	require.NoError(t, err)
-	assert.InDelta(t, state.virtualService, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("joiner", "0")), 1e-9)
-	assert.Positive(t, state.virtualService)
+	floor := p.floorFor(0).virtualService
+	assert.InDelta(t, floor, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("joiner", "0")), 1e-9)
+	assert.Positive(t, floor)
 }
 
 // Raising a flow to the minimum never lowers one that is ahead of it.
@@ -510,7 +543,7 @@ func TestPick_BandsAreSeparate(t *testing.T) {
 	complete(p, "other", 10, 100, 0)
 	now := time.Now()
 
-	got, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("tenant", 10, now, nil), queue("other", 10, now, nil)))
+	got, err := p.Pick(context.Background(), band(queue("tenant", 10, now, nil), queue("other", 10, now, nil)))
 
 	require.NoError(t, err)
 	assert.Equal(t, "tenant", got.FlowKey().ID)
@@ -524,12 +557,9 @@ func TestPick_NoCandidates(t *testing.T) {
 	assert.Nil(t, got, "nil band")
 
 	empty := &fwkfcmocks.MockFlowQueueAccessor{LenV: 0, FlowKeyV: flowcontrol.FlowKey{ID: "drained"}}
-	got, err = p.Pick(context.Background(), band(&minVirtualService{}, empty))
+	got, err = p.Pick(context.Background(), band(empty))
 	require.NoError(t, err)
 	assert.Nil(t, got, "empty queue")
-
-	_, err = p.Pick(context.Background(), band(nil, queue("alpha", 0, time.Now(), nil)))
-	require.Error(t, err, "band without policy state")
 }
 
 // Flows untouched for longer than idleTtlSeconds are dropped.

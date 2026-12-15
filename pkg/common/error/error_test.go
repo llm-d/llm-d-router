@@ -311,3 +311,15 @@ func TestFormatError_UnrecognizedCode(t *testing.T) {
 		t.Errorf("error = %v, want ErrNoHTTPStatus", err)
 	}
 }
+
+func TestFormatError_HeadersAreCopied(t *testing.T) {
+	failure := Error{Code: ResourceExhausted, Msg: "no capacity", Headers: map[string]string{RetryAfterHeaderKey: "5"}}
+	got, err := FormatError(failure, reqcommon.APITypeCompletions, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got.Headers[reqcommon.HeaderContentType] = reqcommon.ContentTypeJSON
+	if want := map[string]string{RetryAfterHeaderKey: "5"}; !maps.Equal(failure.Headers, want) {
+		t.Errorf("error headers = %v, want %v", failure.Headers, want)
+	}
+}

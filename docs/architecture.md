@@ -403,9 +403,9 @@ Scheduling:
 
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
-  `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
-  none of them claims without interpreting their payloads. On such a path, a gRPC call is
-  forwarded only for a health check or a method in `requestHandler.grpcAllowedMethods`.
+  `systemone-parser` are used, followed by `passthrough-parser`. The fallback parser forwards
+  [client HTTP paths](api-routing.md#client-http-paths), gRPC health checks and methods in
+  `requestHandler.grpcAllowedMethods` without interpreting the payload.
 
 FlowControl:
 - The flow control admission layer itself is off by default; enable it with
@@ -553,6 +553,11 @@ Chunked decode is enabled with the deprecated pd-sidecar flag:
 An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
+Requests that carry the same `x-llm-d-revision-decision-id` get the same weighted
+target, so every coordinator phase of one request uses the same model. Requests
+without the header get a random target in proportion to the weights. Without the
+coordinator, a client that sets the header chooses its target among the rule's
+targets.
 
 ### Current Assumptions
 
