@@ -101,6 +101,9 @@ type FlowRegistry struct {
 	flowStates sync.Map // FlowKey -> *flowState
 
 	// priorityBandStates tracks dynamically provisioned bands, keyed by priority (int)
+	// sync.Map: one entry per priority, loaded by every new flow's band pin. GC or
+	// ApplyDesiredPriorities can delete an entry, and a later pin stores it again. The pin itself never
+	// takes fr.mu.
 	priorityBandStates sync.Map // stores `int` -> *priorityBandState
 
 	// totals aggregates occupancy across all priority bands, updated lock-free by every managedQueue.
@@ -583,5 +586,6 @@ func (fr *FlowRegistry) buildFlowComponents(
 	if !ok {
 		return nil, nil, fmt.Errorf("priority band %d not found: %w", key.Priority, contracts.ErrPriorityBandNotFound)
 	}
-	return bandConfig.OrderingPolicy, queue.New(bandConfig.OrderingPolicy), nil
+	policy := queue.NewOrderingPolicy(bandConfig.OrderingPolicy)
+	return policy, queue.New(policy), nil
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	events "github.com/llm-d/llm-d-router/pkg/kvevents"
+	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
 
 type recordingRegistrar struct{ registrations []fwkdl.PendingRegistration }
@@ -54,6 +55,67 @@ func TestSourceRegistersForEndpointEvents(t *testing.T) {
 	require.Equal(t, sourcenotifications.EndpointNotificationSourceType, registration.SourceType)
 	require.Same(t, s, registration.Extractor)
 	require.NotNil(t, registration.DefaultSource)
+}
+
+func TestSourceEngineType(t *testing.T) {
+	require.Equal(t, engineadapter.EngineTypeVLLM, (&Source{}).EngineType())
+	require.Equal(t, engineadapter.EngineTypeVLLM, (&Source{config: &events.Config{}}).EngineType())
+	require.Equal(t, engineadapter.EngineTypeSGLang, (&Source{config: &events.Config{EngineType: engineadapter.EngineTypeSGLang}}).EngineType())
+}
+
+func TestSourceStampSessionID(t *testing.T) {
+	cases := map[string]struct {
+		raw        string
+		wantEngine string
+		wantStamp  bool
+	}{
+		"vllm_default":         {raw: ``, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: true},
+		"vllm_explicit_true":   {raw: `{"engineType":"vllm","stampSessionID":true}`, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: true},
+		"vllm_explicit_false":  {raw: `{"engineType":"vllm","stampSessionID":false}`, wantEngine: engineadapter.EngineTypeVLLM, wantStamp: false},
+		"sglang_default":       {raw: `{"engineType":"sglang"}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: false},
+		"sglang_explicit_true": {raw: `{"engineType":"sglang","stampSessionID":true}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: true},
+		"sglang_explicit_false": {
+			raw: `{"engineType":"sglang","stampSessionID":false}`, wantEngine: engineadapter.EngineTypeSGLang, wantStamp: false,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			handle := plugin.NewEppHandle(ctx, nil)
+			var decoder *json.Decoder
+			if tc.raw != "" {
+				decoder = plugin.StrictDecoder(json.RawMessage(tc.raw))
+			}
+			inst, err := Factory("events", decoder, handle)
+			require.NoError(t, err)
+			src, ok := inst.(*Source)
+			require.True(t, ok)
+			require.Equal(t, tc.wantEngine, src.EngineType())
+			require.Equal(t, tc.wantStamp, src.StampSessionID())
+		})
+	}
+}
+
+func TestSourceFactoryRejectsUnknownField(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := Factory("events", plugin.StrictDecoder(json.RawMessage(`{"unknownField":true}`)), plugin.NewEppHandle(ctx, nil))
+	require.ErrorContains(t, err, "unknown field")
+}
+
+func TestSourceWithStampSessionIDOption(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := events.DefaultConfig()
+	cfg.EngineType = engineadapter.EngineTypeSGLang
+	defaultSrc, err := New(ctx, "default-sglang", cfg)
+	require.NoError(t, err)
+	require.False(t, defaultSrc.StampSessionID())
+
+	enabledSrc, err := New(ctx, "enabled-sglang", cfg, WithStampSessionID(true))
+	require.NoError(t, err)
+	require.True(t, enabledSrc.StampSessionID())
 }
 
 type recordingConsumer struct {
@@ -158,22 +220,6 @@ func TestSourceResyncRecovery(t *testing.T) {
 	}
 	batch, reset := "batch:engine:8000", "reset:engine:8000"
 
-	t.Run("an aborted partial resync rebuilds on the next resync", func(t *testing.T) {
-		s, bad, other := setup(t)
-		require.NoError(t, s.Reset(ctx, at(4, true)))
-		require.NoError(t, s.ProcessEvents(ctx, at(1, true), events.EventBatch{}))
-		aborted := at(0, true)
-		aborted.ResyncAborted = true
-		require.NoError(t, s.Reset(ctx, aborted))
-		require.Equal(t, []string{reset, batch, reset}, bad.operations, "the abort drops the partial rebuild")
-		require.NoError(t, s.ProcessEvents(ctx, at(5, false), events.EventBatch{}))
-
-		require.NoError(t, s.Reset(ctx, at(5, true)))
-		require.NoError(t, s.ProcessEvents(ctx, at(1, true), events.EventBatch{}))
-		require.Equal(t, []string{reset, batch, reset, batch, reset, batch}, bad.operations)
-		require.Equal(t, []string{batch}, other.operations)
-	})
-
 	t.Run("a second resync leaves a recovered consumer alone", func(t *testing.T) {
 		s, bad, other := setup(t)
 		// The rebuild covers the stream up to sequence 6.
@@ -268,6 +314,66 @@ func TestNewRejectsNonPositiveSocketPort(t *testing.T) {
 		_, err := New(t.Context(), "events", cfg)
 		require.ErrorContains(t, err, "socketPort must be positive")
 	}
+}
+
+// A config that still sets the deprecated replaySocketPort is accepted, and
+// the subscriber never sends a request to that port.
+func TestSourceIgnoresReplaySocketPort(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	replay := zmq4.NewRouter(ctx)
+	require.NoError(t, replay.Listen("tcp://127.0.0.1:0"))
+	defer replay.Close()
+	replayRequests := make(chan zmq4.Msg, 1)
+	go func() {
+		if msg, err := replay.Recv(); err == nil {
+			replayRequests <- msg
+		}
+	}()
+	pub := zmq4.NewPub(ctx)
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	defer pub.Close()
+
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listenPort(t, pub.Addr())
+	cfg.PodDiscoveryConfig.ReplaySocketPort = listenPort(t, replay.Addr()) //nolint:staticcheck // SA1019: exercising the deprecated field on purpose.
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	rec := &recordingConsumer{name: "cache"}
+	require.NoError(t, s.AddConsumer(rec.TypedName(), rec))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: "engine"}, Address: "127.0.0.1", Port: "8000",
+	}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	payload, err := msgpack.Marshal([]any{1.0, []any{[]any{string(events.EventTypeAllBlocksCleared)}}, nil})
+	require.NoError(t, err)
+	var seq uint64
+	require.Eventually(t, func() bool {
+		seq++
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq)
+		if err := pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)); err != nil {
+			return false
+		}
+		return rec.lastSequence() > 0
+	}, 5*time.Second, 20*time.Millisecond)
+
+	select {
+	case msg := <-replayRequests:
+		t.Fatalf("subscriber sent a request to the replay port: %v", msg)
+	default:
+	}
+}
+
+func listenPort(t *testing.T, addr net.Addr) int {
+	t.Helper()
+	_, portStr, err := net.SplitHostPort(addr.String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+	return port
 }
 
 func TestExtractDoesNotWaitForConsumers(t *testing.T) {

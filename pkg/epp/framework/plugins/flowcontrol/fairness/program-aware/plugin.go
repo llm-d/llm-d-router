@@ -73,18 +73,7 @@ func DefaultConfig() Config {
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
 // turns eviction off.
 func (c Config) evictionDurations() (ttl, sweep time.Duration, err error) {
-	if c.EvictionTTLSeconds < 0 {
-		return 0, 0, fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", c.EvictionTTLSeconds)
-	}
-	if c.EvictionTTLSeconds > 0 {
-		if ttl, err = duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
-			return 0, 0, err
-		}
-	}
-	if sweep, err = duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds); err != nil {
-		return 0, 0, err
-	}
-	return ttl, sweep, nil
+	return duration.TTLAndSweep("evictionTtlSeconds", c.EvictionTTLSeconds, "evictionSweepSeconds", c.EvictionSweepSeconds)
 }
 
 func (c Config) validate() error {

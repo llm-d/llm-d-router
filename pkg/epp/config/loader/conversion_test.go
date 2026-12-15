@@ -254,6 +254,8 @@ func fullyPopulatedV1alpha1() *configapiv1alpha1.EndpointPickerConfig {
 				SecretFile:   "/etc/secrets/caller-auth",
 				MaxClockSkew: &metav1.Duration{Duration: 45 * time.Second},
 			},
+			HTTPAllowedPaths:   []string{"/v1/custom"},
+			GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo"},
 		},
 	}
 }

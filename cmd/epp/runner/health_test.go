@@ -39,6 +39,10 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -620,12 +624,29 @@ func healthStatus(ctx context.Context, addr, service string) (healthPb.HealthChe
 }
 
 // TestSetup_ReadinessWaitsForExtProc checks that the health server built by
-// setup() reports NOT_SERVING until the ext_proc server is serving.
+// setup() reports NOT_SERVING until the ext_proc server is serving. The
+// manager runs on a fake informer cache that reports synced, so the discovery
+// plugin's notification sources complete their initial sync without an API
+// server and ext_proc is the remaining readiness condition.
 func TestSetup_ReadinessWaitsForExtProc(t *testing.T) {
 	ctx := t.Context()
 	modelServer, _ := newDrainTestBackend(t, &atomic.Bool{})
 	opts := newDrainTestOptions(modelServer)
-	r, _ := setupDrainTestRunner(ctx, t, opts)
+	r, mgr, _ := setupDrainTestRunnerWithManager(ctx, t, opts, func(o *ctrl.Options) {
+		o.NewCache = func(*rest.Config, cache.Options) (cache.Cache, error) {
+			return &informertest.FakeInformers{}, nil
+		}
+	})
+	mgrCtx, cancelMgr := context.WithCancel(ctx)
+	mgrDone := make(chan error, 1)
+	go func() { mgrDone <- mgr.Start(mgrCtx) }()
+	t.Cleanup(func() {
+		cancelMgr()
+		<-mgrDone
+	})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, r.dlRuntime.CheckReady())
+	}, 10*time.Second, 20*time.Millisecond, "notification sources never completed their initial sync")
 
 	healthListener, err := fwknet.ReserveListener()
 	require.NoError(t, err)

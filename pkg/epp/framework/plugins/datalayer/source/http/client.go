@@ -77,7 +77,7 @@ type client struct {
 	http.Client
 }
 
-func (cl *client) Get(ctx context.Context, target *url.URL, ep Addressable,
+func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
 	parser func(io.Reader) (any, error)) (any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
@@ -85,14 +85,14 @@ func (cl *client) Get(ctx context.Context, target *url.URL, ep Addressable,
 	}
 	resp, err := cl.Do(req) //#nosec -- target URL is constructed from operator endpoint metadata
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch data from %s: %w", ep.GetID(), err)
+		return nil, fmt.Errorf("failed to fetch data: %w", err)
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code from %s: %v", ep.GetID(), resp.StatusCode)
+		return nil, fmt.Errorf("unexpected status code %d from %s", resp.StatusCode, target.Redacted())
 	}
 
 	return parser(resp.Body)

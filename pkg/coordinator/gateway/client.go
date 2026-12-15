@@ -101,7 +101,7 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		rt = otelhttp.NewTransport(baseRT)
 	}
 	c := &Client{
-		httpClient: &http.Client{Transport: rt},
+		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
 	}
 	for _, opt := range opts {
@@ -169,6 +169,11 @@ func (c *Client) RequestSegments(ctx context.Context, method, path string, segme
 		return nil, fmt.Errorf("sending request to gateway: %w", err)
 	}
 
+	switch req.Header.Get(reqcommon.EPPProfileHeaderKey) {
+	case PhasePrefill, PhaseEncode:
+		resp.Body = http.MaxBytesReader(nil, resp.Body, reqcommon.MaxPrefillResponseBytes)
+	}
+
 	// Buffer the body only to log it at TRACE; otherwise hand the caller the
 	// unread stream so large prefill/encode responses are not held in memory.
 	if v := logger.V(logutil.TRACE); v.Enabled() {
@@ -215,10 +220,7 @@ func (c *Client) PostSegments(ctx context.Context, path string, segments [][]byt
 // StreamGRPC sends a signed gRPC POST request to the gateway and returns the
 // streaming response without buffering the body, regardless of log verbosity.
 // The body is sent as the concatenation of segments, which are not joined, so
-// a large segment can be shared between requests. Signing native gRPC legs is
-// forward-looking: EPP does not inspect or verify native gRPC bodies yet, and
-// signing prepares Coordinator rollouts ahead of EPP gRPC transfer-field
-// sanitization.
+// a large segment can be shared between requests.
 func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, true, segments...)
 }

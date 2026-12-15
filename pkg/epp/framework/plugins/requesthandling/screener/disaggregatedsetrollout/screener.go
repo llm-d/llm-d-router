@@ -21,6 +21,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sort"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -63,6 +64,13 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	seenRevisions := uniqueRevisions(endpoints, c.revisionLabelKey)
 	distribution := c.distributionSnapshot()
+	missing := distribution.missingRoles
+	// Readiness waits for the initial Pod list, so endpoints with no tracked
+	// Pod mean no Pod in scope carries both label keys.
+	if len(distribution.roleCounts) == 0 && len(endpoints) > 0 {
+		missing = c.config.RevisionGating.RequiredRoles
+	}
+	c.logMissingRoles(ctx, distribution.generation, missing)
 	shares := make(map[string]float64, len(seenRevisions))
 	allowedRevisions := make(map[string]struct{}, len(seenRevisions))
 	for revision := range seenRevisions {
@@ -115,6 +123,32 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 		recordStrictRevisionNoMatch(c.typedName.Name)
 	}
 	return result
+}
+
+// logMissingRoles logs once per change of the missing role set. A required
+// role absent from every revision usually means scope.labelSelector excludes
+// its Pods or they lack roleLabelKey or revisionLabelKey, and no revision can
+// be selected until that is fixed. A snapshot older than the last recorded one
+// is dropped, so a delayed request cannot restore a resolved warning.
+func (c *Screener) logMissingRoles(ctx context.Context, generation uint64, missing []string) {
+	key := strings.Join(missing, ",")
+	next := &loggedMissingRoles{generation: generation, key: key}
+	for {
+		current := c.loggedMissingRoles.Load()
+		if current != nil && (current.key == key || current.generation > generation) {
+			return
+		}
+		if c.loggedMissingRoles.CompareAndSwap(current, next) {
+			break
+		}
+	}
+	if key == "" {
+		return
+	}
+	log.FromContext(ctx).Info("Required roles have no Ready Pod in scope; requests without a revision header fail closed. "+
+		"Check that scope.labelSelector matches the Pods of every required role, that they carry roleLabelKey and revisionLabelKey, and that they are Ready",
+		"plugin", c.typedName.Name, "missingRoles", missing, "requiredRoles", c.config.RevisionGating.RequiredRoles,
+		"scope", c.config.Scope.LabelSelector, "roleLabelKey", c.roleLabelKey, "revisionLabelKey", c.revisionLabelKey)
 }
 
 // recordSelection is called only for a selection that kept endpoints, so the

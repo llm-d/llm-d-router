@@ -157,15 +157,17 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	scrapeTime := time.Now()
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
+	dedupShardLabel := mapping.dedupShardLabel()
+
 	if spec := mapping.TotalQueuedRequests; spec != nil { // extract queued requests
-		if value, err := spec.aggregateMetric(families, aggregateSum, rank); err != nil {
+		if value, err := spec.aggregateSeries(families, aggregateSum, rank, dedupShardLabel); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.WaitingQueueSize = int(value)
 			putBuiltinScalarAttribute(ep, mapping, WaitingQueueSizeKey, value)
 			samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, value)
 			if deferred := mapping.DeferredQueuedRequests; deferred != nil {
-				deferredValue, err := deferred.aggregateMetric(families, aggregateSum, rank)
+				deferredValue, err := deferred.aggregateSeries(families, aggregateSum, rank, dedupShardLabel)
 				if err != nil {
 					deferredValue = 0
 					if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
@@ -179,7 +181,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	}
 
 	if spec := mapping.TotalRunningRequests; spec != nil { // extract running requests
-		if value, err := spec.aggregateMetric(families, aggregateSum, rank); err != nil {
+		if value, err := spec.aggregateSeries(families, aggregateSum, rank, dedupShardLabel); err != nil {
 			errs = append(errs, err)
 		} else {
 			clone.RunningRequestsSize = int(value)
@@ -283,7 +285,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			}
 			continue
 		}
-		ep.GetAttributes().Put(attrmetrics.ScalarMetricDataKey(custom.AttributeKey), attrmetrics.ScalarMetricValue(value))
+		slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(custom.AttributeKey))
+		slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
 		samples.ObserveCustom(custom.AttributeKey, value)
 		updated = true
 	}
@@ -322,7 +325,8 @@ func putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, 
 	if mapping.hasCustomMetric(key) {
 		return
 	}
-	ep.GetAttributes().Put(attrmetrics.ScalarMetricDataKey(key), attrmetrics.ScalarMetricValue(value))
+	slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key))
+	slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
 }
 
 // getEngineTypeFromEndpoint extracts the engine type from endpoint metadata labels.

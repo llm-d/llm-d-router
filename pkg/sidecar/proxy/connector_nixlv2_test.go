@@ -27,11 +27,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/llm-d/llm-d-router/test/sidecar/mock"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
+	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -1827,4 +1831,120 @@ func dpRankHeader(h *mock.ChatCompletionHandler, i int) string { //nolint:unpara
 	hdrs := h.GetCompletionHeaders()
 	ExpectWithOffset(1, len(hdrs)).To(BeNumerically(">", i))
 	return hdrs[i].Get(routing.DataParallelRankHeader)
+}
+
+// Each NIXLv2 leg's GetBody returns the body that leg sent, not the client body.
+func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+	}{
+		{name: "serial"},
+		{name: "parallel", parallel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu      sync.Mutex
+				sent    = map[string][]byte{}
+				replays = map[string][]byte{}
+			)
+			capture := func(leg, reply string) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					var replay []byte
+					if r.GetBody != nil {
+						if rc, err := r.GetBody(); err == nil {
+							replay, _ = io.ReadAll(rc)
+						}
+					}
+					mu.Lock()
+					sent[leg], replays[leg] = body, replay
+					mu.Unlock()
+					statusHandler(http.StatusOK, reply).ServeHTTP(w, r)
+				})
+			}
+			decoderURL, err := url.Parse("http://127.0.0.1:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
+				MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
+				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: time.Second})
+			s.allowlistValidator = &AllowlistValidator{}
+			s.prefillerProxies.Add("prefill:8000", capture("prefill", `{"kv_transfer_params":{}}`))
+			s.decoderProxy = capture("decode", `{"choices":[]}`)
+
+			// The KV-cache-source path hands the connector a request whose
+			// GetBody replays the client body.
+			client := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+			inbound := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
+			r := cloneRequestWithBody(t.Context(), inbound, client)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+			require.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, leg := range []string{"prefill", "decode"} {
+				require.NotEmpty(t, sent[leg], "%s leg did not run", leg)
+				require.Equal(t, string(sent[leg]), string(replays[leg]), "%s GetBody must replay the dispatched body", leg)
+			}
+		})
+	}
+}
+
+func TestNIXLV2OversizedPrefill(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+		status   int
+	}{
+		{"serial_no_retry", false, http.StatusServiceUnavailable},
+		{"serial_success_status", false, http.StatusOK},
+		{"parallel_cancels_decode", true, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			decoderURL, err := url.Parse("http://127.0.0.1:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
+				PrefillMaxRetries: 2, MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
+				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: concurrentPDTestWait})
+			s.allowlistValidator = &AllowlistValidator{}
+			var attempts atomic.Int32
+			started := make(chan struct{})
+			s.prefillerProxies.Add("prefill:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				if tc.parallel {
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				w.Header().Set("X-Worker", "upstream")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(make([]byte, reqcommon.MaxPrefillResponseBytes+1))
+			}))
+			var canceled atomic.Bool
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				if !tc.parallel {
+					t.Error("serial decode ran after rejected prefill")
+					return
+				}
+				_, _ = io.WriteString(w, "uncommitted")
+				<-r.Context().Done()
+				canceled.Store(true)
+			})
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), attempts.Load())
+			require.Equal(t, tc.parallel, canceled.Load())
+			require.Equal(t, http.StatusBadGateway, rw.Code)
+			require.Empty(t, rw.Header().Get("X-Worker"))
+			require.NotContains(t, rw.Body.String(), "uncommitted")
+		})
+	}
 }

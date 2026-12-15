@@ -69,11 +69,13 @@ This preserves cache-tier weights and exact cached-token counts across page size
 Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
-KV-event pipeline (`events_receive`, `events_process`, `events_decode`). It
-defaults to `false`: KV events arrive at many times the inference request rate,
+KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
+the index writes the events cause (`index_add`, `index_evict`). It defaults to
+`false`: KV events arrive at many times the inference request rate,
 so with a shared head sampler always-on event spans crowd request traces out of
-the exported volume. The EPP `--tracing` flag gates tracing as a whole, so this
-field has no effect while that is off.
+the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
+`kv-events-source` decides instead. The EPP `--tracing` flag gates tracing as a
+whole, so this field has no effect while that is off.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
@@ -90,21 +92,21 @@ ranks of one pod are scored separately. Without pod discovery, the index learns
 a pod's identity from the event topic, and all ranks of a pod share one score.
 
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
-data-parallel rank, as vLLM offsets each engine's publisher, replay and snapshot
-ports.
+data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
 
-A subscriber that joins mid-stream, or sees the engine restart, loads the
-snapshot instead of replaying buffered events, then follows live events after
-the snapshot's sequence number. A restart shows as a sequence that moves
-backwards or as a new publisher identity, which vLLM sends with every batch
-and snapshot. Without `replaySocketPort`, a gap in the event sequence reloads
-the snapshot as well. While the snapshot fails, is unavailable or comes from
-another publisher identity, the pod is indexed from live events alone, as it
-is with neither port set, and the load is retried after the replay cooldown.
-A snapshot that loads replaces that state.
+A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
+the event sequence loads the snapshot, then follows live events after the
+snapshot's sequence number. A restart shows as a sequence that moves backwards
+or as a new publisher identity, which vLLM sends with every batch and snapshot.
+While the snapshot fails, is unavailable or comes from another publisher
+identity, the pod is indexed from live events alone and the load is retried
+after a 30-second cooldown. A sequence gap clears the pod's indexed state
+before the load, so a failed load after a gap leaves the pod to rebuild from
+live events. A snapshot that loads replaces that state. `replaySocketPort` is
+deprecated and ignored.
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
-the snapshot loads and replays in flight across all pods. Pods beyond it wait
+the snapshot loads in flight across all pods. Pods beyond it wait
 for a slot, and a snapshot's timeout starts once it holds one.
 
 See [llm-d-kv-cache/docs/configuration.md](https://github.com/llm-d/llm-d-kv-cache/blob/main/docs/configuration.md)
@@ -221,3 +223,25 @@ Set `kvEventsSourceRef` to the name of a
 decoded batches it shares with other consumers. The source owns the subscriptions
 and their recovery. Startup fails when the name matches no plugin, when the named
 plugin is of another type, or when `kvEventsConfig` is set alongside the reference.
+
+### SGLang disaggregated decode
+
+An SGLang decode worker (`--disaggregation-mode decode`) disables its radix
+cache by default and publishes no KV events. Start decode workers with
+`--disaggregation-decode-enable-radix-cache` and
+`--kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:<socketPort>","topic":"kv@<model-name>"}'`
+(using `kv@<pod-id>@<model-name>` for `zmqEndpoint`) so transferred prefixes
+enter the decode radix tree and emit `BlockStored` and `BlockRemoved` events,
+and set `engineType: sglang` on the `kv-events-source` (or
+`kvEventsConfig.engineType: sglang` when the producer manages its own
+subscriptions). See the
+[SGLang server arguments reference](https://docs.sglang.io/docs/advanced_features/server_arguments)
+for current `--disaggregation-decode-enable-radix-cache` compatibility limits
+and `--kv-events-config` options.
+
+Decode radix caching lets a matched decode worker skip re-transferring cached
+prefix pages from prefill, while SGLang decode workers reject requests that
+carry no bootstrap room id with HTTP 400. Keep `always-disagg-pd-decider` for
+SGLang P/D pools (see
+[disaggregation.md](../../../../../../../docs/disaggregation.md#prefix-based-pd-decider))
+and leave `seedDecodeWhenDisaggregated` at `false`.

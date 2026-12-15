@@ -39,7 +39,15 @@ func TestConfigParser(t *testing.T) {
 				assert.Equal(t, 0.85, c.ShedThreshold)
 				assert.Equal(t, 0.6, c.MinHitRatio)
 				assert.Equal(t, int64(0), c.MinUncachedTokens)
+				assert.Equal(t, 0, c.SheddablePriorityBelow)
 				assert.Equal(t, 429, c.ShedStatusCode)
+			},
+		},
+		{
+			name: "sheddable priority cutoff",
+			json: `{"saturationDetectorRef":"det","shedThreshold":0.85,"minHitRatio":0.6,"sheddablePriorityBelow":61}`,
+			check: func(t *testing.T, c *Config) {
+				assert.Equal(t, 61, c.SheddablePriorityBelow)
 			},
 		},
 		{

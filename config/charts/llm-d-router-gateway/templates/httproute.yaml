@@ -1,4 +1,22 @@
 {{- if .Values.httpRoute.create }}
+{{- $clientHTTPPaths := include "llm-d-router.clientHTTPMatches" . | fromYamlArray }}
+{{- if not $clientHTTPPaths }}
+{{- fail "httpRoute.create requires at least one client HTTP path" }}
+{{- end }}
+{{- if gt (len $clientHTTPPaths) 64 }}
+{{- fail "HTTPRoute supports at most 64 client HTTP paths in a rule" }}
+{{- end }}
+{{- $route := .Values.httpRoute }}
+{{- $headerMatches := deepCopy ($route.headerMatches | default dict) }}
+{{- if $route.baseModel }}
+  {{- $baseModelHeader := "X-Gateway-Base-Model-Name" }}
+  {{- range $name := keys $headerMatches }}
+    {{- if eq (lower $name) (lower $baseModelHeader) }}
+      {{- $_ := unset $headerMatches $name }}
+    {{- end }}
+  {{- end }}
+  {{- $_ := set $headerMatches $baseModelHeader $route.baseModel }}
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -18,23 +36,19 @@ spec:
       kind: InferencePool
       name: {{ .Release.Name }}
     matches:
+    {{- range $clientHTTPPaths }}
     - path:
-        type: PathPrefix
-        value: /
-      {{- if or .Values.httpRoute.baseModel .Values.httpRoute.headerMatches }}
+        type: {{ .type }}
+        value: {{ .value | quote }}
+      {{- if $headerMatches }}
       headers:
-      {{- $headerMatches := deepCopy (.Values.httpRoute.headerMatches | default dict) }}
-      {{- if .Values.httpRoute.baseModel }}
+      {{- range $name, $value := $headerMatches }}
         - type: Exact
-          name: X-Gateway-Base-Model-Name
-          value: {{ .Values.httpRoute.baseModel }}
-      {{- end }}
-      {{- range $key, $value := $headerMatches }}
-        - type: Exact
-          name: {{ $key }}
-          value: {{ $value }}
+          name: {{ $name | quote }}
+          value: {{ $value | quote }}
       {{- end }}
       {{- end }}
+    {{- end }}
     {{- if ne (lower .Values.provider.name) "gke" }}
     timeouts:
       request: {{ .Values.httpRoute.requestTimeout }}

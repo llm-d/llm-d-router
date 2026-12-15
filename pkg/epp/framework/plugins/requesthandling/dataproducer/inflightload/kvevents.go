@@ -27,12 +27,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
+	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 )
 
 const (
@@ -41,9 +43,11 @@ const (
 	// blocks the request stores.
 	sessionIDHeader = "x-session-id"
 	// sessionIDField and extraArgsField are the body locations vLLM reads for
-	// the session id ahead of the header.
-	sessionIDField = "session_id"
-	extraArgsField = "vllm_xargs"
+	// the session id ahead of the header. SGLang reads sessionIDField only and
+	// rejects requests that set both sessionIDField and sessionParamsField.
+	sessionIDField     = "session_id"
+	sessionParamsField = "session_params"
+	extraArgsField     = "vllm_xargs"
 
 	signalKVEvent   = "kv_event"
 	signalFirstByte = "first_byte"
@@ -68,6 +72,12 @@ type pendingPrefill struct {
 	// ownStamp is set when the producer chose the stamp (the request id), so
 	// no other request's blocks carry it.
 	ownStamp bool
+	// disaggregated is set when a separate prefill endpoint handed off to the
+	// watched decode endpoint(s). In disaggregated serving the decode engine
+	// emits its store events after KV transfer completes; a single engine
+	// running chunked prefill stores per chunk without token offsets, where
+	// blockSize == 1 cannot disambiguate repeated tokens or bigrams.
+	disaggregated bool
 
 	mu      sync.Mutex
 	prompts [][]uint32
@@ -88,24 +98,39 @@ type pendingPrefill struct {
 // past the prompt's first token: such an event stores a longer prompt that
 // ends in the same tokens. Prompts shorter than the
 // engine block store no prompt block; a request made only of such prompts
-// never completes from events.
-func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, complete bool) {
+// never completes from events. With a lookahead token (SGLang bigram
+// events), a block of blockSize cached positions spans blockSize+1 tokens
+// ending at *lookahead. Single-engine requests ignore events at blockSize 1 and
+// complete at StartOfStream, since per-chunk stores carry no token offset to
+// disambiguate repeated single-token or bigram pages.
+func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *uint32) (matched, complete bool) {
 	if blockSize <= 0 || len(tokens) < blockSize {
 		return false, false
 	}
+	if blockSize == 1 && !p.disaggregated {
+		return false, false
+	}
 	tail := tokens[len(tokens)-blockSize:]
+	minTokens := blockSize
+	if lookahead != nil {
+		minTokens = blockSize + 1
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	complete, hasFullBlock := true, false
 	for i, prompt := range p.prompts {
-		if len(prompt) < blockSize {
+		if len(prompt) < minTokens {
 			continue
 		}
 		hasFullBlock = true
 		if !p.done[i] {
 			end := len(prompt) / blockSize * blockSize
+			if lookahead != nil {
+				end = (len(prompt) - 1) / blockSize * blockSize
+			}
 			n := min(len(tokens), end)
-			p.done[i] = (p.ownStamp || len(tokens) <= end) && eventTokensMatch(prompt[end-n:end], tokens[len(tokens)-n:])
+			p.done[i] = (p.ownStamp || len(tokens) <= end) && eventTokensMatch(prompt[end-n:end], tokens[len(tokens)-n:]) &&
+				(lookahead == nil || eventTokensMatch(prompt[end:end+1], []uint32{*lookahead}))
 			matched = matched || p.done[i]
 		}
 		if !p.done[i] {
@@ -118,7 +143,7 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int) (matched, co
 	if complete || !p.ownStamp {
 		return matched, complete
 	}
-	return matched, !p.promptBlock(tail, blockSize)
+	return matched, !p.promptBlock(tail, blockSize, lookahead)
 }
 
 // eventTokensMatch reports whether a store event's tokens match the prompt's,
@@ -138,9 +163,18 @@ func eventTokensMatch(prompt, event []uint32) bool {
 	return true
 }
 
-// promptBlock reports whether tail is one of the prompts' full blocks.
-func (p *pendingPrefill) promptBlock(tail []uint32, blockSize int) bool {
+// promptBlock reports whether tail (and lookahead, when set) is one of the
+// prompts' full blocks.
+func (p *pendingPrefill) promptBlock(tail []uint32, blockSize int, lookahead *uint32) bool {
 	for _, prompt := range p.prompts {
+		if lookahead != nil {
+			for start := 0; start+blockSize < len(prompt); start += blockSize {
+				if slices.Equal(prompt[start:start+blockSize], tail) && prompt[start+blockSize] == *lookahead {
+					return true
+				}
+			}
+			continue
+		}
 		for start := 0; start+blockSize <= len(prompt); start += blockSize {
 			if slices.Equal(prompt[start:start+blockSize], tail) {
 				return true
@@ -245,12 +279,23 @@ func (w *prefillWatch) reset(endpoint string) int {
 	return dropped
 }
 
-// sessionStamp returns the session id the engine will echo for the request,
-// following vLLM's precedence: body session_id, then the session header,
-// then vllm_xargs.session_id. With none present it sets the header to the
-// request id and reports own. ok is false when the request carries no headers
-// to stamp.
-func sessionStamp(request *fwksched.InferenceRequest) (stamp string, own, ok bool) {
+// sessionStamp returns the session id the engine will echo for the request.
+//
+// For SGLang, the engine reads only the top-level body session_id field and
+// rejects requests that also set session_params. When the body carries a
+// client session_id without session_params, sessionStamp returns it without
+// mutating. When allowStamp is true and the body is a JSON object carrying
+// neither a non-null session_id nor a non-null session_params, sessionStamp
+// writes the request id into body session_id, marks the body mutated, and
+// reports own.
+//
+// For vLLM, sessionStamp follows vLLM's precedence: body session_id, then the
+// session header, then vllm_xargs.session_id. With none present and allowStamp
+// true, it sets the header to the request id and reports own.
+func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowStamp bool) (stamp string, own, ok bool) {
+	if engineType == engineadapter.EngineTypeSGLang {
+		return sglangSessionStamp(request, allowStamp)
+	}
 	var payload fwkrequest.PayloadMap
 	if request.Body != nil {
 		payload, _ = request.Body.Payload.(fwkrequest.PayloadMap)
@@ -268,10 +313,39 @@ func sessionStamp(request *fwksched.InferenceRequest) (stamp string, own, ok boo
 			return s, false, true
 		}
 	}
-	if request.Headers == nil {
+	if !allowStamp || request.Headers == nil || request.RequestID == "" {
 		return "", false, false
 	}
 	request.Headers[sessionIDHeader] = request.RequestID
+	return request.RequestID, true, true
+}
+
+func sglangSessionStamp(request *fwksched.InferenceRequest, allowStamp bool) (stamp string, own, ok bool) {
+	if request.Body == nil {
+		return "", false, false
+	}
+	payload, isMap := request.Body.Payload.(fwkrequest.PayloadMap)
+	if !isMap || payload == nil {
+		return "", false, false
+	}
+	// SGLang raises ValueError when both session_id and session_params are
+	// non-null, and session_params requests do not echo a session_id on
+	// BlockStored, so leave the body untouched and fall back to first byte.
+	if _, set := reqcommon.FieldValue(payload, sessionParamsField); set {
+		return "", false, false
+	}
+	if v, set := reqcommon.FieldValue(payload, sessionIDField); set {
+		if s, isStr := v.(string); isStr && s != "" {
+			return s, false, true
+		}
+		return "", false, false
+	}
+	if !allowStamp || request.RequestID == "" {
+		return "", false, false
+	}
+	request.Body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+		m[sessionIDField] = request.RequestID
+	})
 	return request.RequestID, true, true
 }
 
@@ -311,20 +385,25 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 		pending.prompts = append(pending.prompts, prompt.TokenIDs)
 	}
 	prefillProfile := result.PrefillProfileName
+	var prefillAddr string
+	if prefillProfile != "" {
+		if endpoint, ok := targets[prefillProfile]; ok {
+			prefillAddr = eventEndpoint(endpoint)
+		}
+	}
 	for profileName, endpoint := range targets {
 		if profileName == prefillProfile {
 			continue
 		}
 		if addr := eventEndpoint(endpoint); addr != "" {
 			pending.endpoints = append(pending.endpoints, addr)
-		}
-	}
-	if len(pending.endpoints) == 0 {
-		if endpoint, ok := targets[prefillProfile]; ok {
-			if addr := eventEndpoint(endpoint); addr != "" {
-				pending.endpoints = append(pending.endpoints, addr)
+			if prefillAddr != "" && addr != prefillAddr {
+				pending.disaggregated = true
 			}
 		}
+	}
+	if len(pending.endpoints) == 0 && prefillAddr != "" {
+		pending.endpoints = append(pending.endpoints, prefillAddr)
 	}
 	if len(pending.endpoints) == 0 {
 		return
@@ -348,7 +427,7 @@ func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevent
 			continue
 		}
 		for _, pending := range p.watch.lookup(source.Endpoint, *stored.SessionID) {
-			matched, complete := pending.markStored(stored.Tokens, stored.BlockSize)
+			matched, complete := pending.markStored(stored.Tokens, stored.BlockSize, stored.LookaheadToken)
 			if complete {
 				p.onPrefillComplete(ctx, pending.requestID, pending.result, signalKVEvent)
 			}
