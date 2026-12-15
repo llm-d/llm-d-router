@@ -293,6 +293,9 @@ func TestServableBlockKeys(t *testing.T) {
 		{"bigram: 66 tokens keep all 4 keys", 4, 66, kvblock.CacheFormat{BlockSize: 16, Bigram: true}, 4},
 		{"bigram: 64 tokens give 3 keys and all stay", 3, 64, kvblock.CacheFormat{BlockSize: 16, Bigram: true}, 3},
 		{"bigram at page size 1 loses the last key of every full hit", 7, 8, kvblock.CacheFormat{BlockSize: 1, Bigram: true}, 6},
+		{"vllm lookahead: 65 tokens keep all 4 keys, the match is capped at 64 raw tokens", 4, 65, kvblock.CacheFormat{BlockSize: 16, Bigram: true, LookaheadHashed: true}, 4},
+		{"vllm lookahead: 64 tokens give 3 keys and all stay", 3, 64, kvblock.CacheFormat{BlockSize: 16, Bigram: true, LookaheadHashed: true}, 3},
+		{"vllm lookahead at page size 1 keeps every key", 7, 8, kvblock.CacheFormat{BlockSize: 1, Bigram: true, LookaheadHashed: true}, 7},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

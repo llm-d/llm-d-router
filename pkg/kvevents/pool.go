@@ -159,6 +159,9 @@ func coveredEngineKeys(ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 }
 
 func blockStoredEventDigestible(ev *BlockStoredEvent, specKind KVCacheSpecKind, canonicalBlockSize int) (bool, string) {
+	if ev.UnsupportedLookahead {
+		return false, "unsupported_lookahead"
+	}
 	if ev.LookaheadToken != nil {
 		if ev.BlockSize <= 0 {
 			return false, "invalid_block_size"
@@ -810,6 +813,45 @@ func dropOffsetsUnlessDense(ev *BlockStoredEvent, features []*kvblock.BlockExtra
 	}
 }
 
+// dropLookaheadWindowItems removes the MM items that start at or past the end of their block. vLLM's
+// lookahead hashing lists an item on every block whose hash window, the block and the token after it,
+// overlaps the item, so an item that starts right at a block boundary is also listed on the block
+// before it, at offset block_size. Bigram keys taint a page with the items over its own positions, as
+// request-side features do, and the next page carries the item. Items without usable offsets are kept.
+func dropLookaheadWindowItems(features []*kvblock.BlockExtraFeatures, blockSize int) {
+	if blockSize <= 0 {
+		return
+	}
+	for i, f := range features {
+		if f == nil || len(f.MMOffsets) != len(f.MMHashes) {
+			continue
+		}
+		keep := 0
+		for k, offset := range f.MMOffsets {
+			if offset >= blockSize {
+				continue
+			}
+			f.MMHashes[keep] = f.MMHashes[k]
+			f.MMOffsets[keep] = offset
+			if len(f.MMLengths) == len(f.MMOffsets) {
+				f.MMLengths[keep] = f.MMLengths[k]
+			}
+			keep++
+		}
+		if keep == len(f.MMHashes) {
+			continue
+		}
+		f.MMHashes = f.MMHashes[:keep]
+		f.MMOffsets = f.MMOffsets[:keep]
+		if len(f.MMLengths) > keep {
+			f.MMLengths = f.MMLengths[:keep]
+		}
+		if keep == 0 && f.CacheSalt == "" {
+			features[i] = nil
+		}
+	}
+}
+
 // subBlockFeatures returns the features of engine block ef that apply to its tokens [start, start+size).
 // Without usable event offsets every item is kept, since the block doesn't say where an item lies.
 func subBlockFeatures(ef *kvblock.BlockExtraFeatures, start, size, engineBlockSize int) *kvblock.BlockExtraFeatures {
@@ -1214,6 +1256,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if ev.LookaheadToken != nil {
 				format.Bigram = true
 				format.BlockSize = ev.BlockSize
+				format.LookaheadHashed = ev.LookaheadHashed
 			}
 
 			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
@@ -1272,6 +1315,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					continue
 				}
 				dropOffsetsUnlessDense(ev, extraFeatures)
+				if ev.LookaheadHashed {
+					dropLookaheadWindowItems(extraFeatures, ev.BlockSize)
+				}
 			}
 
 			// Realign extraFeatures from engine-block granularity to canonical-block

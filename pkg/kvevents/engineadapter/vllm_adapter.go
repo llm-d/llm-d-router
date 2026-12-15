@@ -31,7 +31,7 @@ var vllmWireSchema = eventWireSchema{
 	minimumRemovedFields: 2,
 	storedFields:         vllmBlockStoredFieldDecoders,
 	removedFields:        vllmBlockRemovedFieldDecoders,
-	storedEvent:          (*typedEventFields).blockStoredEvent,
+	storedEvent:          (*typedEventFields).vllmBlockStoredEvent,
 	skipUnknownTags:      true,
 }
 
@@ -76,4 +76,65 @@ func (v *VLLMAdapter) decodeVLLMEvent(payload []byte) (kvevents.GenericEvent, er
 		return nil, fmt.Errorf("unmarshal event payload: %w", err)
 	}
 	return event, nil
+}
+
+// vllmBlockStoredEvent builds a BlockStored event and applies vLLM's
+// lookahead hashing. With EAGLE or MTP and prefix caching, vLLM hashes each
+// block over its tokens and the token after it, and reports that token in
+// lookahead_token_ids. Such a block is the same window as an SGLang bigram
+// page, so the event carries the token after the last block as its
+// LookaheadToken and is indexed under bigram keys. Lookahead the router cannot
+// model marks the event unsupported, so it is skipped instead of indexed under
+// plain keys that alias blocks with different next tokens.
+func (f *typedEventFields) vllmBlockStoredEvent() *kvevents.BlockStoredEvent {
+	event := f.blockStoredEvent()
+	if f.lookaheadTokenIDs == nil {
+		return event
+	}
+	token, ok := vllmLookaheadToken(f.lookaheadTokenIDs, event.Tokens, event.BlockSize, len(event.BlockHashes))
+	switch {
+	case !ok:
+		event.UnsupportedLookahead = true
+	case token != nil:
+		event.LookaheadToken = token
+		event.LookaheadHashed = true
+	}
+	return event
+}
+
+// vllmLookaheadToken returns the token after the last block when every block
+// was hashed over exactly one lookahead token, or nil when none was. It
+// reports false for lookahead it cannot represent: a list count that differs
+// from the block count, more than one token per block, a mix of lengths, or,
+// on a dense event, a lookahead token that is not the first token of the next
+// block.
+func vllmLookaheadToken(lists [][]uint32, tokens []uint32, blockSize, numBlocks int) (*uint32, bool) {
+	if len(lists) != numBlocks {
+		return nil, false
+	}
+	empty := 0
+	for _, l := range lists {
+		switch len(l) {
+		case 0:
+			empty++
+		case 1:
+		default:
+			return nil, false
+		}
+	}
+	if empty == len(lists) {
+		return nil, true
+	}
+	if empty > 0 {
+		return nil, false
+	}
+	if blockSize > 0 && len(tokens) == numBlocks*blockSize {
+		for i := range numBlocks - 1 {
+			if lists[i][0] != tokens[(i+1)*blockSize] {
+				return nil, false
+			}
+		}
+	}
+	token := lists[numBlocks-1][0]
+	return &token, true
 }
