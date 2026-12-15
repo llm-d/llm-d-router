@@ -119,3 +119,24 @@ func TestSetEngineMappingsIndependentOfCallerBuffer(t *testing.T) {
 		require.Equal(t, wantRks, gotRks, "caller buffer rewrite reached a stored mapping")
 	}
 }
+
+// TestSetEngineMappingsRunsDoNotShareCapacity requires each stored run to be
+// capped at its length, so an append on a run returned to a caller allocates
+// instead of writing the next engine key's run.
+func TestSetEngineMappingsRunsDoNotShareCapacity(t *testing.T) {
+	engineKeys := []BlockHash{101, 102}
+	requestKeys := []BlockHash{1, 2, 3, 4, 5, 6, 7, 8}
+
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
+	require.NoError(t, err)
+	idx.setEngineMappings(engineKeys, requestKeys)
+
+	first, ok := idx.engineToRequestKeys.Peek(engineKeys[0])
+	require.True(t, ok, "engine key %s missing", engineKeys[0])
+	_ = append(first, 999)
+
+	second, ok := idx.engineToRequestKeys.Peek(engineKeys[1])
+	require.True(t, ok, "engine key %s missing", engineKeys[1])
+	require.Equal(t, []BlockHash{5, 6, 7, 8}, second,
+		"append on the first run reached the second engine key's run")
+}
