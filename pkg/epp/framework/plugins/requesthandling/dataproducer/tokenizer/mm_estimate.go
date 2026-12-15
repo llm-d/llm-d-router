@@ -597,13 +597,42 @@ func wavDurationFromHead(head []byte, total int64) (seconds float64, ok bool) {
 }
 
 // audioBase64Payload strips a "data:...;base64," prefix when present, so a bare
-// input_audio payload and a data URL resolve to the same bytes.
+// input_audio payload and a data URL resolve to the same bytes. A data URL that
+// is not base64 encoded, or is malformed, yields no payload, so the clip falls
+// back to the configured duration instead of being sized from the URL text.
 func audioBase64Payload(data string) string {
-	if !strings.HasPrefix(data, "data:") {
+	if !hasDataURLScheme(data) {
 		return data
 	}
-	if idx := strings.Index(data, "base64,"); idx > 0 {
-		return data[idx+len("base64,"):]
+	payload, _ := dataURLBase64Payload(data)
+	return payload
+}
+
+// hasDataURLScheme reports whether s starts with the "data:" scheme, which URL
+// schemes allow in any case.
+func hasDataURLScheme(s string) bool {
+	return len(s) >= len("data:") && strings.EqualFold(s[:len("data:")], "data:")
+}
+
+// dataURLBase64Payload returns the payload of a base64 data URL. It reports
+// false when s is not a data URL, has no "," after its metadata, or does not
+// declare the base64 parameter, which is matched case-insensitively.
+func dataURLBase64Payload(s string) (string, bool) {
+	if !hasDataURLScheme(s) {
+		return "", false
 	}
-	return data
+	meta, payload, ok := strings.Cut(s[len("data:"):], ",")
+	if !ok {
+		return "", false
+	}
+	_, params, ok := strings.Cut(meta, ";")
+	if !ok {
+		return "", false
+	}
+	for _, p := range strings.Split(params, ";") {
+		if strings.EqualFold(strings.TrimSpace(p), "base64") {
+			return payload, true
+		}
+	}
+	return "", false
 }
