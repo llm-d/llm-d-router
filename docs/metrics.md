@@ -102,9 +102,10 @@ Names below include the full subsystem prefix. EPP metrics use `llm_d_epp_` and 
 ALPHA. Labels are listed in each metric table.
 
 Client-derived label values are cardinality-bounded on EPP metrics that use them. `model_name` and
-`target_model_name` from the request body share a cap of 1000 distinct values. Model names configured
-through InferenceModelRewrite rules are pinned and keep their own labels even when the
-individual or combination limit is full.
+`target_model_name` from the request body share a cap of 1000 distinct values. Valid UTF-8 model
+names up to 256 bytes configured through InferenceModelRewrite rules are pinned and keep their own
+labels even when the individual or combination limit is full; longer or invalid UTF-8 values fold to
+`other`.
 
 The `fairness_id` label, populated from the `x-llm-d-inference-fairness-id` header, an agent
 identity, or their composition `<tenant>/<session>` when `requestHandler.composeFairnessIDs` is
@@ -927,7 +928,9 @@ counts distinct composed IDs, which are sessions rather than tenants,
 because those requests resolve with `source="header"` or `source="tenant_key"`.
 
 The `fairness_id` label uses the shared cap described in [Metrics catalog](#metrics-catalog).
-Scheduling and Flow Control always use the original ID; only the label is folded. Per replica:
+Scheduling and Flow Control use the resolved ID (values longer than 256 bytes are compacted to
+`<prefix>~sha256:<digest>` first); only the metric label is folded to `other` by the cap. Per
+replica:
 
 - `fairness_id` takes at most cap + 2 values (`default-flow` and `other` on top of the cap), plus
   at most one for each distinct fairness ID named in a `flowWeights` table.
@@ -1391,8 +1394,9 @@ These metrics are owned by the EPP ext_proc server.
 
 *   **Type:** Gauge
 *   **Description:** Number of ext_proc gRPC streams currently open.
-*   **Usage:** Sized at one stream per Envoy worker per EPP backend. A persistent increase under
-    steady load indicates streams are being opened faster than they close.
+*   **Usage:** Tracks concurrent open `ExternalProcessor.Process` streams (one stream per active
+    HTTP request processed by the EPP; duplicate `RequestHeaders` on a stream return `BadRequest`). A
+    persistent increase under steady load indicates streams are being opened faster than they close.
 
 #### `llm_d_epp_extproc_stream_duration_seconds`
 
