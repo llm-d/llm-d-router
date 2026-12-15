@@ -2218,3 +2218,20 @@ func TestPluginFactory_SpeculativeLifecycleReleaseResponseBodyProcessor(t *testi
 		})
 	}
 }
+
+func TestWindowMatchConfig(t *testing.T) {
+	cfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	events := kvevents.DefaultConfig()
+	events.IndexSlidingWindowGroups = true
+	config := PluginConfig{IndexerConfig: cfg, KVEventsConfig: events, RequiredKVCacheGroups: 26}
+	_, err = New(t.Context(), "undersized", config)
+	require.Error(t, err)
+	cfg.KVBlockIndexConfig.InMemoryConfig.PodCacheSize = 1024
+	events.WindowIndexConfig = nil
+	_, err = New(t.Context(), "hybrid", config)
+	require.NoError(t, err)
+	config.SpeculativeIndexing = true
+	_, err = New(t.Context(), "speculative", config)
+	require.Error(t, err)
+}

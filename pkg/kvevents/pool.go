@@ -485,6 +485,44 @@ func (p *Pool) WindowIndex() kvblock.Index {
 	return p.windowIndex
 }
 
+// A short convolution needs only the final engine block at a canonical
+// boundary. The full-attention mapping selects precisely those hashes.
+func (p *Pool) singleBlockTail(pod string, group int, size int) bool {
+	meta, ok := p.groupCatalog.Get(pod, kvblock.GroupID(group))
+	return ok && size > 0 && p.tokenProcessor.BlockSize()%size == 0 &&
+		meta.SlidingWindowSize != nil && *meta.SlidingWindowSize > 1 && *meta.SlidingWindowSize-1 <= size
+}
+
+// WindowLayout gives the required trailing blocks per group, zero for
+// full attention. An unsupported layout earns no prefix credit.
+func (p *Pool) WindowLayout(pod string) []int {
+	groups := p.groupCatalog.Groups(pod)
+	layout := make([]int, len(groups))
+	size := p.tokenProcessor.BlockSize()
+	for id, meta := range groups {
+		if id < 0 || int(id) >= len(groups) {
+			return nil
+		}
+		switch KVCacheSpecKind(meta.Kind) {
+		case KVCacheSpecKindFullAttention:
+			if meta.BlockSize != size {
+				return nil
+			}
+		case KVCacheSpecKindSlidingWindow:
+			if meta.SlidingWindowSize == nil || *meta.SlidingWindowSize <= 1 || meta.BlockSize <= 0 || size%meta.BlockSize != 0 {
+				return nil
+			}
+			layout[id] = 1 + (*meta.SlidingWindowSize-2)/meta.BlockSize
+			if meta.BlockSize < size && layout[id] != 1 {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return layout
+}
+
 // windowStoreBlockSize is the engine block size of a sliding-window store. A
 // CPU-tier store comes as a placeholder with block_size 0 and no tokens; it
 // copies GPU blocks, so it takes the size the group's GPU stores reported.
@@ -1284,11 +1322,24 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					})
 				}
 			}
+			// A snapshot can report residency before the first live store
+			// supplies the group's block size. Keep mapped hashes so they
+			// survive warmup. WindowLayout refuses credit until the size
+			// is known, and removals need the group kind in the meantime.
+			if windowed && ev.GroupIdx != nil && len(ev.Tokens) == 0 && ev.BlockSize == 0 &&
+				ev.KVCacheSpecSlidingWindowSize != nil && *ev.KVCacheSpecSlidingWindowSize > 1 {
+				g := kvblock.GroupID(*ev.GroupIdx)
+				if _, found := p.groupCatalog.Get(podIdentifier, g); !found {
+					p.groupCatalog.Learn(podIdentifier, g, kvblock.GroupMetadata{
+						Kind: string(specKind), SlidingWindowSize: ev.KVCacheSpecSlidingWindowSize,
+					})
+				}
+			}
 			if windowed && reason == "unsupported_cache_kind" {
 				switch size := p.windowStoreBlockSize(podIdentifier, ev); {
 				case !p.slidingWindowGroup(podIdentifier, ev.GroupIdx):
 					reason = "unknown_sliding_window"
-				case size > 0 && size < p.tokenProcessor.BlockSize():
+				case size != 0 && size < p.tokenProcessor.BlockSize() && !p.singleBlockTail(podIdentifier, *ev.GroupIdx, size):
 					reason = "incomplete_canonical_block"
 				case size > p.tokenProcessor.BlockSize():
 					// GetRequestKey resolves an engine block to the last of the
