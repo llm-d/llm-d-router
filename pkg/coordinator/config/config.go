@@ -19,6 +19,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"time"
@@ -79,6 +80,8 @@ type ServerConfig struct {
 
 const LoopbackEngineVLLM = "vllm"
 
+const loopbackHost = "127.0.0.1"
+
 // FrontendLoopbackConfig connects a pod-local frontend to the generation pipeline.
 // The zero value disables forwarding.
 type FrontendLoopbackConfig struct {
@@ -110,13 +113,19 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	if frontend == callback {
 		return errors.New("server.loopback requires distinct frontend and callback ports")
 	}
+	// The coordinator dials the frontend, so a self-forwarding loop would not fail at bind time.
+	if public, err := net.ResolveTCPAddr("tcp", s.ListenAddr); err == nil && public.Port == frontend {
+		if public.IP == nil || public.IP.IsUnspecified() || public.IP.String() == loopbackHost {
+			return errors.New("server.loopback.frontend_addr must not point to server.listen_addr")
+		}
+	}
 	return nil
 }
 
 func loopbackPort(addr string) (int, error) {
 	ap, err := netip.ParseAddrPort(addr)
-	if err != nil || ap.Addr().String() != "127.0.0.1" || ap.Port() == 0 {
-		return 0, fmt.Errorf("expected 127.0.0.1 with a nonzero TCP port, got %q", addr)
+	if err != nil || ap.Addr().String() != loopbackHost || ap.Port() == 0 {
+		return 0, fmt.Errorf("expected %s with a nonzero TCP port, got %q", loopbackHost, addr)
 	}
 	return int(ap.Port()), nil
 }

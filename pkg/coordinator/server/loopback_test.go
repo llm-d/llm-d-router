@@ -97,6 +97,31 @@ func TestNew_RejectsInvalidLoopback(t *testing.T) {
 	}
 }
 
+func TestNew_LoopbackPublicListener(t *testing.T) {
+	gw := gateway.NewWithTransport(nil, stubGatewayURL)
+	for _, tc := range []struct {
+		name, listenAddr string
+		conflict         bool
+	}{
+		{"wildcard", ":8080", true},
+		{"ipv4_wildcard", "0.0.0.0:8080", true},
+		{"same_loopback_address", "127.0.0.1:8080", true},
+		{"other_interface", "192.0.2.1:8080", false},
+		{"other_port", ":8082", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := loopbackConfig("127.0.0.1:8080")
+			cfg.ListenAddr = tc.listenAddr
+			_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+			if tc.conflict {
+				require.ErrorContains(t, err, "server.listen_addr")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestLoopbackDispatch(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, body string
