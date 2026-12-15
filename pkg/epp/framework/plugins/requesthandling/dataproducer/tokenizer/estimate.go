@@ -443,7 +443,7 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 			// Only a base64 data URL carries the clip; a URL the model server
 			// fetches, or a data URL that is not base64, has no payload to read a
 			// duration from and falls back to the default.
-			data, _ := dataURLBase64Payload(block.AudioURL.URL)
+			data := dataURLBase64Payload(block.AudioURL.URL)
 			features = appendMMAsset(p, features, reqcommon.ModalityAudio, block.AudioURL.URL, b.aud.placeholderCount(data, meta.audio))
 		case "input_audio":
 			data := block.InputAudio.Data + block.InputAudio.Format
