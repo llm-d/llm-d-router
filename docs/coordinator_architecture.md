@@ -249,6 +249,11 @@ Both addresses use distinct ports on `127.0.0.1`. Set the frontend's
 runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
 Only the public request contributes to request metrics.
 
+The coordinator does not associate the callback with the original HTTP
+request. Callers cannot rely on the client request ID, fairness and priority
+headers, or trace context reaching the worker. See
+[#4829](https://github.com/llm-d/llm-d-router/issues/4829).
+
 The gateway must route both methods to the workers over HTTP/2 gRPC.
 Point the `InferencePool` at the workers' gRPC listener. For prefix-aware
 scheduling, the EPP needs `vllminference-parser` to extract token IDs from
@@ -1082,10 +1087,14 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 `grpc`, the coordinator translates HTTP `/inference/v1/generate` JSON and SSE streams
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
-`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`. The
-coordinator still requires a `render` step when `worker_format` is `tokens`, because
-OpenAI text routes continue to call HTTP workers. Native gRPC routes always call
-upstream gRPC methods regardless of `worker_protocol`.
+`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
+
+With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
+the frontend's gRPC generation callback. Media requests on the text routes and
+`/v1/completions` requests with token-array prompts bypass the frontend and
+still require an HTTP route to the workers. The coordinator requires a `render`
+step when `worker_format` is `tokens`.
 
 ### Step re-runs
 
