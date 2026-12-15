@@ -50,6 +50,10 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
+	// RenderFingerprintHeaderKey carries the render-input digest that a
+	// Loopback frontend sidecar sends on its callback calls. Workers and EPP
+	// read it, so the coordinator drops a client copy on public ingress.
+	RenderFingerprintHeaderKey = "x-render-fingerprint"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
