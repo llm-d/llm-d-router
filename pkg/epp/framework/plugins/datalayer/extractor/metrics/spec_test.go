@@ -57,10 +57,11 @@ func makeMetricFamily(name string, metrics ...*dto.Metric) *dto.MetricFamily {
 // TestStringToMetricSpec determines parsing of metric's specification.
 func TestStringToMetricSpec(t *testing.T) {
 	tests := []struct {
-		name    string
-		input   string
-		want    *Spec
-		wantErr bool
+		name            string
+		input           string
+		want            *Spec
+		wantErr         bool
+		wantErrContains string
 	}{
 		{
 			name:    "empty string",
@@ -120,14 +121,14 @@ func TestStringToMetricSpec(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "distinct_exclusions_for_same_label",
-			input:   `queued{state!="deferred",state!="paused"}`,
-			wantErr: true,
+			name:            "distinct_exclusions_for_same_label",
+			input:           `queued{state!="deferred",state!="paused"}`,
+			wantErrContains: `multiple excluded values for label "state"`,
 		},
 		{
-			name:    "empty_and_nonempty_exclusions_for_same_label",
-			input:   `queued{state!="",state!=paused}`,
-			wantErr: true,
+			name:            "empty_and_nonempty_exclusions_for_same_label",
+			input:           `queued{state!="",state!=paused}`,
+			wantErrContains: `multiple excluded values for label "state"`,
 		},
 		{
 			name:  "repeated_exclusion_with_another_label",
@@ -136,6 +137,33 @@ func TestStringToMetricSpec(t *testing.T) {
 				Name:      "queued",
 				Labels:    map[string]string{},
 				NotLabels: map[string]string{"state": "paused", "pool": "b"},
+			},
+		},
+		{
+			name:            "distinct_exact_matches_for_same_label",
+			input:           `queued{state="deferred",state="waiting"}`,
+			wantErrContains: `multiple required values for label "state"`,
+		},
+		{
+			name:            "empty_and_nonempty_exact_matches_for_same_label",
+			input:           `queued{state="",state=waiting}`,
+			wantErrContains: `multiple required values for label "state"`,
+		},
+		{
+			name:  "repeated_exact_match_with_another_label",
+			input: `queued{state="waiting",pool="a",state=waiting}`,
+			want: &Spec{
+				Name:   "queued",
+				Labels: map[string]string{"state": "waiting", "pool": "a"},
+			},
+		},
+		{
+			name:  "exact_match_and_exclusion_for_same_label",
+			input: `queued{state="waiting",state!="paused"}`,
+			want: &Spec{
+				Name:      "queued",
+				Labels:    map[string]string{"state": "waiting"},
+				NotLabels: map[string]string{"state": "paused"},
 			},
 		},
 		{
@@ -233,9 +261,13 @@ func TestStringToMetricSpec(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := parseStringToSpec(tt.input)
 
-			if tt.wantErr {
+			switch {
+			case tt.wantErrContains != "":
+				require.ErrorContains(t, err, tt.wantErrContains)
+				assert.ErrorContains(t, err, strconv.Quote(tt.input))
+			case tt.wantErr:
 				assert.Error(t, err, "expected error but got none")
-			} else {
+			default:
 				assert.NoError(t, err, "unexpected error from parseStringToSpec")
 				if tt.want != nil && got != nil {
 					assert.Equal(t, tt.want, got)

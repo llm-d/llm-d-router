@@ -84,6 +84,9 @@ func parseStringToSpec(spec string) (*Spec, error) {
 				}
 				metricNotLabels[lm[1]] = lm[3]
 			} else {
+				if prev, ok := metricLabels[lm[1]]; ok && prev != lm[3] {
+					return nil, fmt.Errorf("multiple required values for label %q in specification: %q", lm[1], spec)
+				}
 				metricLabels[lm[1]] = lm[3]
 			}
 		}
