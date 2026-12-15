@@ -155,6 +155,9 @@ func TestPluginDiscoveryGKNN(t *testing.T) {
 	gknn, err = pluginDiscoveryGKNN("", "models", "llama-blue")
 	require.NoError(t, err, "--epp-identity needs no POD_NAME, as when running with --kubeconfig")
 	require.Equal(t, "llama-blue", gknn.Name)
+	gknn, err = pluginDiscoveryGKNN("igw-epp", "models", "llama-blue")
+	require.NoError(t, err)
+	require.Equal(t, "llama-blue", gknn.Name, "--epp-identity takes precedence over --pool-name")
 }
 
 func TestNotificationCacheOverride(t *testing.T) {

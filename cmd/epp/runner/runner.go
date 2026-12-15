@@ -1387,18 +1387,22 @@ func eppWorkloadGKNN(poolNamespace, eppIdentity string) (*common.GKNN, error) {
 }
 
 // pluginDiscoveryGKNN identifies the EPP when a configured discovery plugin
-// supplies the endpoints. No InferencePool is read: --pool-name, when set, is a
-// logical name, as in file-discovery mode, so that replicas of different
-// workloads (such as a blue-green pair) share one name. Otherwise the name of
-// the EPP's Deployment or StatefulSet is derived from POD_NAME, unless
-// eppIdentity is set.
+// supplies the endpoints. No InferencePool is read. The name is the first one
+// set of: --epp-identity; --pool-name, a logical name as in file-discovery
+// mode, so that replicas of different workloads (such as a blue-green pair)
+// share one name; and the name of the EPP's Deployment or StatefulSet, derived
+// from POD_NAME.
 func pluginDiscoveryGKNN(poolName, poolNamespace, eppIdentity string) (*common.GKNN, error) {
-	if poolName != "" {
+	name := eppIdentity
+	if name == "" {
+		name = poolName
+	}
+	if name != "" {
 		return &common.GKNN{
-			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: poolName},
+			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: name},
 		}, nil
 	}
-	return eppWorkloadGKNN(poolNamespace, eppIdentity)
+	return eppWorkloadGKNN(poolNamespace, "")
 }
 
 // fileDiscoveryPoolName names the EPP in file discovery mode: --pool-name, a
