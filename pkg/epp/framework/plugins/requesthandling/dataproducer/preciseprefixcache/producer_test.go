@@ -224,6 +224,37 @@ func TestProducePublishesPromptBlocksOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestProducePublishesPromptBlocksForMixedFormats(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	idx := &fakeKVCacheIndexer{
+		computeFromTokens: func(context.Context, []uint32, string, []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			return []kvblock.BlockHash{11, 22}, nil
+		},
+		cacheFormat: func(pod string) kvblock.CacheFormat {
+			return kvblock.CacheFormat{BlockSize: testBlockSize, Bigram: pod == "10.0.0.2:8080"}
+		},
+	}
+	p := newProducerWithIndexer(ctx, idx)
+	p.publishBlockKeys = true
+	endpoints := freshEndpoints()
+	req := &scheduling.InferenceRequest{RequestID: "mixed", TargetModel: "model", Body: &fwkrequest.InferenceRequestBody{
+		TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 33)}}},
+	}}
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+
+	raw, ok := endpoints[0].Get(p.dk)
+	require.True(t, ok)
+	info := raw.(*attrprefix.PrefixCacheMatchInfo)
+	require.Equal(t, []kvblock.BlockHash{11, 22}, info.PromptBlocks().Keys)
+	require.Empty(t, info.PromptBlocks().Reason)
+
+	raw, ok = endpoints[1].Get(p.dk)
+	require.True(t, ok)
+	info = raw.(*attrprefix.PrefixCacheMatchInfo)
+	require.Equal(t, "unsupported_prompt_format", info.PromptBlocks().Reason)
+	require.Empty(t, info.PromptBlocks().Keys)
+}
+
 func TestPromptBlockPublicationRejectsUnsupportedMatches(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -259,7 +290,7 @@ func TestPromptBlockPublicationRejectsUnsupportedMatches(t *testing.T) {
 			}}
 			results, err := p.matchEndpointBlockKeys(ctx, trace.SpanFromContext(ctx), req,
 				[]endpointWithPodID{{endpoint: freshEndpoints()[0], podID: pod}},
-				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil},
+				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil}, []int{2},
 				kvblock.CacheFormat{BlockSize: 16, Bigram: test.bigram})
 			require.NoError(t, err)
 			require.Len(t, results, 1)
