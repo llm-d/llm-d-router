@@ -197,25 +197,6 @@ func (s *Server) buildLegSegmentsOrWriteError(
 	return segs, true
 }
 
-func (s *Server) buildLegFrameOrWriteError(
-	w http.ResponseWriter,
-	r *http.Request,
-	req *vllmwire.Request,
-	opts vllmwire.LegOptions,
-) ([]byte, bool) {
-	frame, err := req.Frame(opts)
-	if err != nil {
-		log.FromContext(r.Context()).Error(err, "failed to build vllm.Inference leg frame")
-		code := grpccodes.Internal
-		if errors.Is(err, grpcframe.ErrTooLarge) {
-			code = grpccodes.ResourceExhausted
-		}
-		grpcframe.WriteError(w, code, err.Error())
-		return nil, false
-	}
-	return frame, true
-}
-
 func mediaMode(p2p p2pRouting) vllmwire.MediaMode {
 	if p2p.encodeRan {
 		return vllmwire.MediaMetadataOnly
@@ -722,7 +703,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	prefillBody, pok := s.buildLegFrameOrWriteError(w, r, scanned, vllmwire.LegOptions{
+	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   true,
 		Media:            mediaMode(p2p),
 		KVTransferParams: prefillKV,
@@ -731,7 +712,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 	if !pok {
 		return
 	}
-	decodeBody, dok := s.buildLegFrameOrWriteError(w, r, scanned, vllmwire.LegOptions{
+	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
 		Media:            decodeAfterPrefillMediaMode(p2p),
 		KVTransferParams: decodeKV,
@@ -742,9 +723,11 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
-	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, isVLLMGenerateStream(r), func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(writer, r, nil, nil, prefillPodHostPort, constants.KVConnectorMooncake, isVLLMGenerateStream(r), func(prefillReq, decodeReq *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
+		reqcommon.SetSegmentedBody(prefillReq, psegs)
+		reqcommon.SetSegmentedBody(decodeReq, dsegs)
 	}, nil)
 }
 
