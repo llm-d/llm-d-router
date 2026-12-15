@@ -48,9 +48,7 @@ var envoyDependents = []string{
 	"pkg/epp/handlers",
 	"pkg/epp/server",
 
-	// Not transports. They depend on Envoy through pkg/epp/handlers (#5196).
-	"pkg/epp/config",
-	"pkg/epp/config/loader",
+	// Not a transport. It depends on Envoy through pkg/epp/handlers (#5196).
 	"pkg/epp/requestcontrol",
 }
 

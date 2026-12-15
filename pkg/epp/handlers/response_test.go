@@ -74,6 +74,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -242,7 +243,7 @@ func TestHandleResponseBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 			}
 			server.director = &mockDirector{}
 			reqCtx := test.reqCtx
@@ -436,7 +437,7 @@ func TestProcessRetainsToolCallingTelemetryOnResponseTermination(t *testing.T) {
 						ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{}},
 					}})
 				}
-				registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+				registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 				server := NewStreamingServer(nil, &mockDirector{stream: tt.streamRequest}, registry, 0)
 				server.SetToolCallingTelemetryEnabled(!tt.telemetryDisabled)
 				if tt.evicted {
@@ -736,7 +737,7 @@ func TestHandleStreamedResponseBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 			}
 			server.director = &mockDirector{}
 			reqCtx := &RequestContext{
@@ -763,7 +764,7 @@ func TestHandleResponseBodyWithoutSchedulingRequest(t *testing.T) {
 	t.Cleanup(eppmetrics.Reset)
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 	}
 	server.director = &mockDirector{}
 	timeBaseline := time.Now()
@@ -873,7 +874,7 @@ func TestHandleResponseMetricsByAPISurface(t *testing.T) {
 						}
 					}
 				}
-				server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{
+				server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{
 					openai.NewOpenAIParser(), anthropic.NewAnthropicParser(),
 				}, logr.Discard()), 0)
 				reqCtx := &RequestContext{
@@ -1021,7 +1022,7 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -1091,7 +1092,7 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			director := &recordingDirector{}
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       director,
 			}
 			reqCtx := &RequestContext{
@@ -1227,7 +1228,7 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 		for _, layout := range layouts {
 			t.Run(tc.name+"/"+layout.name, func(t *testing.T) {
 				server := &StreamingServer{
-					parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+					parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 					director:       &mockDirector{},
 				}
 				reqCtx := &RequestContext{
@@ -1346,7 +1347,7 @@ func TestHandleResponseBodySGLangParallelSamplingAcrossChunks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -1377,7 +1378,7 @@ func TestHandleResponseBodyModelStreaming_LargeResponsesCompletedSplit(t *testin
 	for _, chunkSize := range []int{len(stream), 65536, 16384, 1000} {
 		t.Run(strconv.Itoa(chunkSize), func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -1609,7 +1610,7 @@ func TestHandleResponseBodyModelStreaming_AnthropicUsageAccumulation(t *testing.
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -1680,7 +1681,7 @@ func TestHandleResponseBodyModelStreaming_AnthropicCumulativeUsage(t *testing.T)
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -1746,7 +1747,7 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -1870,7 +1871,7 @@ func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
 			ctx, span := provider.Tracer("test").Start(context.Background(), "request")
 
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			contentType := "application/json"
@@ -2395,7 +2396,7 @@ func TestProcessRewritesModelNameAcrossChunks(t *testing.T) {
 				incomingModel: tc.incomingModel,
 				targetModel:   tc.targetModel,
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
 
 			var forwarded []byte
@@ -2500,7 +2501,7 @@ func TestResponseSizeAccumulation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -2562,7 +2563,7 @@ func TestStreamedEventAccumulation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -2743,7 +2744,7 @@ func TestUsageFinalEventWins(t *testing.T) {
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -2831,7 +2832,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 
 	t.Run("frames split across header and payload boundaries", func(t *testing.T) {
 		server := &StreamingServer{
-			parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
 			director:       &mockDirector{},
 		}
 		combined := append(append([]byte{}, frame1...), frame2...)
@@ -2864,7 +2865,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 
 	t.Run("oversized frame skipped without buffering while preserving subsequent terminal frame", func(t *testing.T) {
 		server := &StreamingServer{
-			parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
 			director:       &mockDirector{},
 		}
 		reqCtx := &RequestContext{
@@ -2922,7 +2923,7 @@ func TestHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
 	})
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	combined := slices.Concat(startFrame, deltaFrame, endFrame)
@@ -3011,7 +3012,7 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -3042,7 +3043,7 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
 	ctx := log.IntoContext(context.Background(), logger)
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqHeaders := map[string]string{":path": reqcommon.PathChatCompletions}
@@ -3107,7 +3108,7 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	chunks := [][]byte{
@@ -3222,7 +3223,7 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 	// third-party logger implementation details.
 	ctx := log.IntoContext(t.Context(), logr.Discard())
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	chunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
