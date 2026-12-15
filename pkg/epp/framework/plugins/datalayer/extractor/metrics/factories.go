@@ -51,7 +51,9 @@ type (
 		// LoRASpec defines the metric specification string for retrieving LoRA availability.
 		LoRASpec string `json:"loraSpec"`
 		// CacheInfoSpec defines the metric specification string for retrieving KV cache configuration
-		// from an info-style gauge where block_size and num_gpu_blocks are label values.
+		// from an info-style gauge where block_size and num_gpu_blocks are label values. Optional:
+		// an absent family leaves cache config fields unchanged without emitting an extraction error
+		// (logged once at default verbosity).
 		CacheInfoSpec string `json:"cacheInfoSpec"`
 		// CacheBlockSizeLabelName overrides the label name used to extract block size from CacheInfoSpec.
 		// Defaults to "block_size" if empty.
@@ -61,11 +63,11 @@ type (
 		CacheNumBlocksLabelName string `json:"cacheNumBlocksLabelName,omitempty"`
 		// CacheBlockSizeSpec defines the metric specification string for retrieving block size directly
 		// as a gauge value (alternative to CacheInfoSpec labels). Optional: an absent family leaves
-		// CacheBlockSize unchanged and logs no error.
+		// CacheBlockSize unchanged without emitting an extraction error (logged once at default verbosity).
 		CacheBlockSizeSpec string `json:"cacheBlockSizeSpec,omitempty"`
 		// CacheNumBlocksSpec defines the metric specification string for retrieving num GPU blocks directly
 		// as a gauge value (alternative to CacheInfoSpec labels). Optional: an absent family leaves
-		// CacheNumBlocks unchanged and logs no error.
+		// CacheNumBlocks unchanged without emitting an extraction error (logged once at default verbosity).
 		CacheNumBlocksSpec string `json:"cacheNumBlocksSpec,omitempty"`
 		// CacheTotalTokensSpec defines the metric specification string for the KV cache capacity in
 		// tokens of the engine's offload-extended cache (e.g. SGLang's HiCache host pool). Optional:
