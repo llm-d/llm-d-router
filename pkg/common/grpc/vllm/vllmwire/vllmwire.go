@@ -123,6 +123,10 @@ var (
 	}
 )
 
+// kvHintsName is the canonical name of GenerateRequest.kv_hints, whose
+// actions name a peer the engine connects to.
+const kvHintsName = "kv_hints"
+
 type clientTransferField struct {
 	num  protowire.Number
 	name string

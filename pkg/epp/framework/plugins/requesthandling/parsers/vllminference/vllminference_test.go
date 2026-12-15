@@ -30,7 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/testing/protocmp"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -712,43 +711,6 @@ func TestVllmInferenceParser_RewritePriority(t *testing.T) {
 	})
 }
 
-func TestVllmInferenceParser_ClientKVHints(t *testing.T) {
-	parser := NewVllmInferenceParser()
-	headers := map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
-	base := &vllmpb.GenerateRequest{
-		Model:  "llama",
-		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
-	}
-	withClientHints := proto.Clone(base).(*vllmpb.GenerateRequest)
-	withClientHints.KvHints = &vllmpb.KVHintsEnvelope{
-		MessageId: "client",
-		Actions:   []*vllmpb.KVHintAction{{ActionType: "kv.fetch"}},
-	}
-
-	t.Run("dropped from the forwarded body", func(t *testing.T) {
-		res, err := parser.ParseRequest(context.Background(), grpctest.Frame(t, withClientHints), headers)
-		require.NoError(t, err)
-		require.True(t, res.Body.Mutated)
-		wire, ok := res.Body.WirePayload().(fwkrequest.PayloadBytes)
-		require.True(t, ok)
-		var forwarded vllmpb.GenerateRequest
-		grpctest.Unmarshal(t, wire, &forwarded)
-		if diff := cmp.Diff(base, &forwarded, protocmp.Transform()); diff != "" {
-			t.Fatalf("forwarded request mismatch (-want +got):\n%s", diff)
-		}
-	})
-
-	t.Run("request without hints is forwarded as received", func(t *testing.T) {
-		in := grpctest.Frame(t, base)
-		res, err := parser.ParseRequest(context.Background(), in, headers)
-		require.NoError(t, err)
-		require.False(t, res.Body.Mutated)
-		out, ok := res.Body.Payload.(fwkrequest.PayloadBytes)
-		require.True(t, ok)
-		require.Same(t, &in[0], &out[0])
-	})
-}
-
 func TestVllmInferenceParser_RewriteModelName(t *testing.T) {
 	parser := NewVllmInferenceParser()
 
@@ -838,6 +800,28 @@ func TestVllmInferenceParser_DropTransferFields(t *testing.T) {
 		grpctest.Unmarshal(t, rewritten.(fwkrequest.PayloadBytes), &out)
 		require.Nil(t, out.GetKv().GetKvTransferParamsEncoding())
 		require.Equal(t, "tenant-a", out.GetKv().GetCacheSalt())
+	})
+
+	t.Run("drops_client_kv_hints", func(t *testing.T) {
+		in := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "llama",
+			Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				MessageId: "client",
+				Actions:   []*vllmpb.KVHintAction{{ActionType: "kv.fetch"}},
+			},
+		})
+		parsed, err := parser.ParseRequest(context.Background(), in, map[string]string{":path": vllmpb.Inference_Generate_FullMethodName})
+		require.NoError(t, err)
+		require.False(t, parsed.Body.Mutated, "the director drops kv_hints under the sanitization policy")
+
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadBytes(in))
+		require.NoError(t, err)
+		require.Equal(t, []string{"kv_hints"}, dropped)
+		var out vllmpb.GenerateRequest
+		grpctest.Unmarshal(t, rewritten.(fwkrequest.PayloadBytes), &out)
+		require.Nil(t, out.GetKvHints())
+		require.Equal(t, "hello", out.GetText())
 	})
 }
 
