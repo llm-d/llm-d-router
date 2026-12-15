@@ -22,11 +22,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -52,6 +54,8 @@ type frontendProxy struct {
 	transport *http.Transport
 }
 
+type frontendRequestKey struct{}
+
 func newFrontendProxy(frontendAddr string, transport *http.Transport) *frontendProxy {
 	target := &url.URL{Scheme: "http", Host: frontendAddr}
 	transport.DisableCompression = true
@@ -64,21 +68,29 @@ func newFrontendProxy(frontendAddr string, transport *http.Transport) *frontendP
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			if resp.StatusCode >= http.StatusBadRequest {
+				req := resp.Request.Context().Value(frontendRequestKey{}).(*pipeline.RequestContext)
+				err := &pipeline.UpstreamError{StatusCode: resp.StatusCode}
+				coordmetrics.IncRequestErrorTotal(req.Model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return
 			}
-			log.FromContext(r.Context()).Error(err, "frontend request failed")
-			w.WriteHeader(http.StatusBadGateway)
+			req := r.Context().Value(frontendRequestKey{}).(*pipeline.RequestContext)
+			logger := log.FromContext(r.Context())
+			logger.Error(err, "frontend request failed")
+			coordmetrics.IncRequestErrorTotal(req.Model, coordmetrics.ErrorCodeUpstreamTransport)
+			rejectInference(logger, w, reqcommon.DetectAPIType(req.OriginalPath), http.StatusBadGateway, reqcommon.InternalErrorMessage(req.RequestID))
 		},
 	}
 	return &frontendProxy{proxy: proxy, transport: transport}
 }
 
 func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipeline.RequestContext) {
-	out := r.WithContext(ctx)
+	out := r.WithContext(context.WithValue(ctx, frontendRequestKey{}, req))
 	out.Header = req.OriginalHeaders
 	out.Header.Set(reqcommon.RequestIDHeaderKey, req.RequestID)
 	// Sanitization may have changed the body length.
@@ -86,7 +98,9 @@ func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipel
 	reqcommon.SetSegmentedBody(out, [][]byte{req.OriginalBody})
 	out.TransferEncoding = nil
 	out.Trailer = nil
+	start := time.Now()
 	defer func() {
+		req.StepDuration += time.Since(start)
 		// ReverseProxy aborts the copy when a streaming client disconnects.
 		if rec := recover(); rec != nil && (rec != http.ErrAbortHandler || ctx.Err() == nil) {
 			panic(rec)

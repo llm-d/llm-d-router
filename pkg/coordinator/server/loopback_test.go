@@ -25,8 +25,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
@@ -35,6 +37,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
@@ -170,6 +173,47 @@ func TestLoopbackIngress(t *testing.T) {
 			require.Empty(t, headers.Get(reqcommon.RenderFingerprintHeaderKey))
 		})
 	}
+}
+
+func TestLoopbackFrontendErrors(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	frontend, _ := newCapturingUpstream(t, http.StatusTooManyRequests, `{"error":"busy"}`)
+	srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()))
+	post := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathCompletions, strings.NewReader(`{"model":"m","prompt":"hi"}`))
+		req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+		srv.httpServer.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := post()
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.JSONEq(t, `{"error":"busy"}`, rec.Body.String())
+	frontend.Close()
+	rec = post()
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
+	for _, code := range []string{coordmetrics.ErrorCodeUpstream4xx, coordmetrics.ErrorCodeUpstreamTransport} {
+		labels := map[string]string{"model_name": "m", "error_code": code}
+		require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", labels)))
+	}
+}
+
+func TestLoopbackExcludesFrontendTimeFromOverhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := newMetricsRegistry(t)
+		srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"))
+		srv.frontend.transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			time.Sleep(time.Second)
+			return nil, net.ErrClosed
+		}
+
+		require.Equal(t, http.StatusBadGateway, postInference(t, srv).Code)
+		require.Equal(t, 1.0, histogramSum(t, reg, "llm_d_coordinator_request_duration_seconds", map[string]string{"model_name": "m"}))
+		labels := map[string]string{"route": coordmetrics.RouteChatCompletions}
+		require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_orchestration_overhead_seconds", labels))
+		require.Zero(t, histogramSum(t, reg, "llm_d_coordinator_orchestration_overhead_seconds", labels))
+	})
 }
 
 func TestLoopbackClientDisconnect(t *testing.T) {
