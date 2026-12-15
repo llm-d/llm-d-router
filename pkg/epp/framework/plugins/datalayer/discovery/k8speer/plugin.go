@@ -48,6 +48,10 @@ type params struct {
 	Port string `json:"port"`
 	// Namespace is the namespace of this EPP deployment's pods. Required.
 	Namespace string `json:"namespace"`
+	// IncludeNotReady includes Running non-terminating Pods that have not
+	// passed readiness probes, such as leader-elected standby replicas.
+	// Defaults to false.
+	IncludeNotReady bool `json:"includeNotReady,omitempty"`
 }
 
 // peerEvent is one change to the peer set, produced by the Pod extractor and
@@ -64,12 +68,13 @@ type peerEvent struct {
 // notification extractor and are applied to the PeerNotifier from Start's
 // goroutine, which keeps the notifier's single-goroutine contract.
 type Plugin struct {
-	typedName   fwkplugin.TypedName
-	selector    labels.Selector
-	port        string
-	namespace   string
-	selfAddress string
-	selfName    string
+	typedName       fwkplugin.TypedName
+	selector        labels.Selector
+	port            string
+	namespace       string
+	selfAddress     string
+	selfName        string
+	includeNotReady bool
 
 	// events carries peer set changes from the extractor to Start.
 	events chan peerEvent
@@ -124,14 +129,15 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		name = PluginType
 	}
 	return &Plugin{
-		typedName:   fwkplugin.TypedName{Type: PluginType, Name: name},
-		selector:    selector,
-		port:        p.Port,
-		namespace:   p.Namespace,
-		selfAddress: selfAddress,
-		selfName:    selfName,
-		events:      make(chan peerEvent),
-		ready:       make(chan struct{}),
+		typedName:       fwkplugin.TypedName{Type: PluginType, Name: name},
+		selector:        selector,
+		port:            p.Port,
+		namespace:       p.Namespace,
+		selfAddress:     selfAddress,
+		selfName:        selfName,
+		includeNotReady: p.IncludeNotReady,
+		events:          make(chan peerEvent),
+		ready:           make(chan struct{}),
 	}, nil
 }
 
@@ -199,9 +205,14 @@ func (p *Plugin) emit(ctx context.Context, ev peerEvent) error {
 }
 
 func (p *Plugin) acceptsPod(pod *corev1.Pod) bool {
-	return p.selector.Matches(labels.Set(pod.Labels)) &&
-		pod.Status.PodIP != "" &&
-		pod.Status.PodIP != p.selfAddress &&
-		pod.Name != p.selfName &&
-		podutil.IsPodReady(pod)
+	if !p.selector.Matches(labels.Set(pod.Labels)) ||
+		pod.Status.PodIP == "" ||
+		pod.Status.PodIP == p.selfAddress ||
+		pod.Name == p.selfName {
+		return false
+	}
+	if p.includeNotReady {
+		return pod.DeletionTimestamp.IsZero() && pod.Status.Phase == corev1.PodRunning
+	}
+	return podutil.IsPodReady(pod)
 }

@@ -23,14 +23,17 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -770,5 +773,86 @@ func TestResponseHeaderStampsRevisionWithGatingDisabled(t *testing.T) {
 	screener.ResponseHeader(context.Background(), nil, response, &fwkdl.EndpointMetadata{Labels: revLabels("v1")})
 	if response.Headers["x-llm-d-disagg-revision"] != "v1" {
 		t.Fatalf("revision header not stamped with gating disabled: %#v", response.Headers)
+	}
+}
+
+const missingRoleLog = "Required roles have no Ready Pod in scope"
+
+func missingRoleLogContext(logged *int) context.Context {
+	return log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+		if strings.Contains(args, missingRoleLog) {
+			*logged++
+		}
+	}, funcr.Options{}))
+}
+
+func screenCountingMissingRoleLogs(t *testing.T, screener *Screener, candidates []fwksched.Endpoint) int {
+	t.Helper()
+	logged := 0
+	ctx := missingRoleLogContext(&logged)
+	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+	// Three requests: the log must appear once, not once per request.
+	for range 3 {
+		screener.Screen(ctx, request, candidates)
+	}
+	return logged
+}
+
+// A scope that matches only the decode pool hides every prefill Pod, so no
+// revision is ever covered and every request without a revision header fails
+// closed.
+func TestScreenerLogsRequiredRoleMissingFromScopeOnce(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"decode": 2}, "v2": {"decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}); got != 1 {
+		t.Fatalf("want one log for the missing prefill role, got %d", got)
+	}
+}
+
+// During a rollout step a new revision lacks a role while the old one is
+// covered. Every required role has a Ready Pod in scope, so nothing is logged.
+func TestScreenerDoesNotLogUncoveredRevisionDuringRollout(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"prefill": 1, "decode": 1}, "v2": {"decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}); got != 0 {
+		t.Fatalf("want no missing-role log during a rollout step, got %d", got)
+	}
+}
+
+// A roleLabelKey the Pods do not carry leaves the Screener tracking no Pod,
+// so every required role is missing while the pool has endpoints.
+func TestScreenerLogsRequiredRolesWhenNoPodIsTracked(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.RoleLabelKey = "llm-d.ai/role"
+	screener := newTestScreener(config)
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"prefill": 1, "decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}); got != 1 {
+		t.Fatalf("want one log for the untracked required roles, got %d", got)
+	}
+}
+
+func TestScreenerDoesNotLogMissingRolesForEmptyPool(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	if got := screenCountingMissingRoleLogs(t, screener, nil); got != 0 {
+		t.Fatalf("want no missing-role log without Pods or endpoints, got %d", got)
+	}
+}
+
+// A request that took its snapshot before recovery and logs after a newer
+// request must not restore the resolved warning.
+func TestScreenerIgnoresStaleMissingRoleSnapshot(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"decode": 1}})
+	stale := screener.distributionSnapshot()
+	seedPods(t, screener, readyPod("v1-p", "v1", "prefill"))
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+	logged := 0
+	ctx := missingRoleLogContext(&logged)
+	screener.Screen(ctx, request, candidates)
+	screener.logMissingRoles(ctx, stale.generation, stale.missingRoles)
+	screener.Screen(ctx, request, candidates)
+	if logged != 0 {
+		t.Fatalf("want no missing-role log from a stale snapshot, got %d", logged)
 	}
 }

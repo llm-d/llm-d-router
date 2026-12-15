@@ -7,7 +7,7 @@ Derives the program root of a request — the session ID of the root request of 
 
 ## What It Does
 
-The plugin runs after request assembly and before admission control. It resolves the request's own session ID and its parent ID (one hop up) from lineage headers, records a per-session node — the parent link and the resolved band — plus a live-child count per parent in a per-replica, tenant-scoped map, and publishes the root reached by walking that map together with the resolved band. The Director reads `"derived-root"` when deriving `FairnessID` (preferred over `"agent-identity"`) and applies `"resolved-band"` as the request's priority before admission. A priority an earlier RequestHeader processor declared through `request-priority` is a ceiling on that band: the Director applies the lower of the two, so inheritance can lower a declared priority but never raise it.
+The plugin runs after request assembly and before admission control. It resolves the request's own session ID and its parent ID (one hop up) from lineage headers, records a per-session node — the parent link and the resolved band — plus a live-child count per parent in a per-replica, tenant-scoped map, and publishes the root reached by walking that map together with the resolved band. The Director reads `"derived-root"` when deriving `FairnessID` (preferred over `"agent-identity"`) and applies `"resolved-band"` as the request's priority before admission, capped by a declared priority as described in [How It Works](#how-it-works).
 
 ## How It Works
 
@@ -60,7 +60,7 @@ The tenant part is percent-encoded (`%` becomes `%25`, `/` becomes `%2F`) so the
 ## Outputs Produced
 
 - `scheduling.InferenceRequest` attribute `"derived-root"` (`string`) — set when the request carries a session or parent header.
-- `scheduling.InferenceRequest` attribute `"resolved-band"` (`int`) — set when lineage resolves a band different from the seeded priority; the Director applies it as the request's priority before admission, lowered to a `request-priority` an earlier processor declared when that is lower.
+- `scheduling.InferenceRequest` attribute `"resolved-band"` (`int`) — set when lineage resolves a band different from the seeded priority; the Director applies it as the request's priority before admission, capped by a declared priority as described in [How It Works](#how-it-works).
 
 The plugin does not read or write the `"agent-identity"` attribute: for opencode that attribute carries the parent one hop up (the cache-affinity value), which is not the session's own ID and would corrupt the parent map's child keys.
 

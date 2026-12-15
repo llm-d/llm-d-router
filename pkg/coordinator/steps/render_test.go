@@ -1555,3 +1555,27 @@ func TestRenderStep_RetriesLargeSegmentedBody(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderStepRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer source.Close()
+
+	step, err := NewRenderStep(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RenderStep).SetServiceAddress(source.URL)
+	err = step.Execute(t.Context(), &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Model:        "m",
+		Body:         map[string]any{"model": "m", "messages": []any{}},
+	})
+	var upstream *pipeline.UpstreamError
+	if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("expected upstream redirect error, got %v", err)
+	}
+}

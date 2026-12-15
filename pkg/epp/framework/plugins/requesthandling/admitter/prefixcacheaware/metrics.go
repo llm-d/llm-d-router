@@ -28,7 +28,7 @@ import (
 )
 
 // Decision outcome labels. Each sheddable Admit call records exactly one of
-// these. Priority >= 0 and a nil request do not.
+// these. A request that is not sheddable and a nil request do not.
 const (
 	// outcomeAdmittedBelowThreshold: the pool is below T; the request is admitted.
 	outcomeAdmittedBelowThreshold = "admitted_below_threshold"

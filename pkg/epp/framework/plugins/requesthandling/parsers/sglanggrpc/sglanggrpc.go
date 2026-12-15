@@ -48,8 +48,9 @@ const (
 var sglangGeneratePath = strings.TrimPrefix(sglangapiv1.SglangService_Generate_FullMethodName, "/")
 
 var (
-	_ fwkrh.Parser           = &SGLangGRPCParser{}
-	_ fwkrh.PriorityRewriter = &SGLangGRPCParser{}
+	_ fwkrh.Parser                = &SGLangGRPCParser{}
+	_ fwkrh.PriorityRewriter      = &SGLangGRPCParser{}
+	_ fwkrh.TransferFieldsDropper = &SGLangGRPCParser{}
 )
 
 // SGLangGRPCParser implements fwkrh.Parser for SGLang's native gRPC Generate RPC.
@@ -251,14 +252,33 @@ func (p *SGLangGRPCParser) RewritePriority(_ fwkrh.PriorityRewriteContext, paylo
 	return fwkrequest.PayloadBytes(framed), true, nil
 }
 
+// DropTransferFields removes the client's bootstrap_host, bootstrap_port,
+// bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank fields, which
+// name the prefill worker or pin a data-parallel rank.
+func (p *SGLangGRPCParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error) {
+	raw, ok := payload.(fwkrequest.PayloadBytes)
+	if !ok {
+		return nil, nil, fmt.Errorf("dropping transfer fields: unexpected payload type %T", payload)
+	}
+	framed, dropped, err := sglangwire.DropBootstrap(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dropping transfer fields: %w", err)
+	}
+	if len(dropped) == 0 {
+		return payload, nil, nil
+	}
+	return fwkrequest.PayloadBytes(framed), dropped, nil
+}
+
 // ParseResponse counts streamed frames and reads token usage from terminal
 // GenerateStreamItem frames. It scans each frame at the wire level and never
 // decodes a message, so a token frame costs no allocation beyond the result.
 //
 // A request with sampling_params.n > 1 ends with one terminal frame per
-// index. The usage reported here is that of the last terminal frame in the
-// chunk. The handler merges chunks with last-wins semantics, so output tokens
-// of the other indexes are not counted.
+// index, each carrying only that index's completion count. Usage is that of
+// the last terminal frame in the chunk, and every terminal frame is also
+// listed in SampleCompletionTokens so the handler sums the indexes across
+// chunks.
 func (p *SGLangGRPCParser) ParseResponse(_ context.Context, body []byte, _ map[string]string, _ bool) (*fwkrh.ParsedResponse, error) {
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
@@ -286,6 +306,12 @@ func (p *SGLangGRPCParser) ParseResponse(_ context.Context, body []byte, _ map[s
 		completionTokens := parsers.ClampToInt(item.CompletionTokens)
 		if promptTokens > 0 || completionTokens > 0 {
 			result.Usage = parsers.NewUsage(promptTokens, completionTokens, parsers.ClampToInt(item.CachedTokens))
+		}
+		if completionTokens > 0 {
+			if result.SampleCompletionTokens == nil {
+				result.SampleCompletionTokens = make(map[int]int, 1)
+			}
+			result.SampleCompletionTokens[int(item.Index)] = completionTokens
 		}
 	}); err != nil {
 		errs = append(errs, fmt.Errorf("parsing gRPC response payload: %w", err))

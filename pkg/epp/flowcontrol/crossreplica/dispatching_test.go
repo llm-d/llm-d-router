@@ -58,7 +58,7 @@ func TestDispatching_IgnoresAnEmptyRequestID(t *testing.T) {
 func TestPublisher_PublishesDispatchingWithTheQueue(t *testing.T) {
 	t.Parallel()
 	syncer := newFakeDemandSyncer()
-	p := NewPublisher(syncer, twoBands(), "ns/pool", time.Hour, time.Second, clock.RealClock{})
+	p := NewPublisher(syncer, twoBands(), "ns/pool", "pool", time.Hour, time.Second, clock.RealClock{})
 	p.Dispatching().Add("r1", 100)
 	p.Dispatching().Add("r2", 0)
 

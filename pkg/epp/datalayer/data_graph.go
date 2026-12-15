@@ -102,7 +102,7 @@ func ValidateAndOrderDataDependencies(plugins []plugin.Plugin, opts ...ValidateO
 
 // CreateMissingDataProducers inspects the configured plugins, finds data keys
 // that are consumed (Required) but not produced, and auto-instantiates the
-// default DataProducer for each using nil parameters. Resolution is transitive:
+// default DataProducer for each with empty parameters. Resolution is transitive:
 // a producer created here may itself consume keys with registered defaults, so
 // creation repeats until no required key is missing.
 //
@@ -163,8 +163,8 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 			if !ok {
 				return fmt.Errorf("factory not found for default producer: %v, this is required by datakey: %v, which is consumed by: %v", defaultProducerNameOrType, key, consumerName)
 			}
-			// pass nil params as this is default instantiation.
-			plg, err := factory(defaultProducerNameOrType, nil, handle)
+			// Pass an empty-object decoder for default instantiation.
+			plg, err := factory(defaultProducerNameOrType, plugin.StrictDecoder(nil), handle)
 			if err != nil {
 				return fmt.Errorf("failed to instantiate data producer %q: %w, this is required by datakey: %v, which is consumed by: %v", defaultProducerNameOrType, err, key, consumerName)
 			}
@@ -198,8 +198,13 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		if consumer, ok := p.(plugin.ConsumerPlugin); ok {
 			for key := range consumer.Consumes().Optional {
 				if !producedKeys[key.String()] {
-					logger.Info("Warning: optional data key has no producer, plugin will use fallback",
-						"plugin", p.TypedName().Name, "dataKey", key.String())
+					kv := []any{"plugin", p.TypedName().Name, "dataKey", key.String()}
+					// A producer of the same data type under another name usually means the
+					// consumer's producer name parameter is unset or names the wrong plugin.
+					if producers := producersOfDataType(handle, key); len(producers) > 0 {
+						kv = append(kv, "producersOfDataType", producers)
+					}
+					logger.Info("Warning: optional data key has no producer, plugin will use fallback", kv...)
 				}
 			}
 		}
@@ -254,6 +259,23 @@ func consumedByOther(handle plugin.Handle, p plugin.Plugin, key plugin.DataKey) 
 		}
 	}
 	return false
+}
+
+// producersOfDataType returns, sorted, the registered producers that publish key's data
+// type under their own plugin name.
+func producersOfDataType(handle plugin.Handle, key plugin.DataKey) []string {
+	var producers []string
+	for _, p := range handle.GetAllPlugins() {
+		producer, ok := p.(plugin.ProducerPlugin)
+		if !ok {
+			continue
+		}
+		if _, ok := producer.Produces()[key.WithNonEmptyProducerName(p.TypedName().Name)]; ok {
+			producers = append(producers, p.TypedName().String())
+		}
+	}
+	slices.Sort(producers)
+	return producers
 }
 
 // producedKeySet returns the set of data-key strings produced by the plugins

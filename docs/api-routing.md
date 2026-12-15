@@ -8,6 +8,8 @@ itself.
 
 1. The gateway HTTPRoute selects the backend, the coordinator or the
    InferencePool, before any llm-d code runs. It is deployment configuration.
+   [Chart-generated routes](../config/charts/README.md#client-facing-http-paths)
+   restrict requests to explicitly configured paths at the client ingress.
    [httproutes.yaml](../test/e2e/artifacts/components/inference-gateway/httproutes.yaml)
    sends every path to the InferencePool. The
    [coord-disaggregation guide](https://github.com/llm-d/llm-d/tree/main/guides/coord-disaggregation)
@@ -51,6 +53,23 @@ request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT
 for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
 404, `FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429,
 `INTERNAL` for 500, and `UNAVAILABLE` for 503.
+
+## Client HTTP paths
+
+The Coordinator passthrough and EPP accept the [built-in HTTP paths](../pkg/common/request/http_paths.go).
+Resource IDs occupy one path segment, including in `/v1/videos/{id}` and
+`/v1/videos/{id}/content`. The EPP also accepts literal paths claimed by its
+active parsers. A passthrough parser does not claim paths.
+
+A request outside this list gets HTTP 403 before either component forwards
+it. This applies to bodyless requests and WebSocket upgrades too. Standalone
+Envoy returns a local 404 when no route matches. Registered Coordinator
+routes and local EPP responders can answer requests without passthrough.
+
+To forward a custom client path, add the exact path to the Coordinator's
+`server.http_allowed_paths` and the EPP's `requestHandler.httpAllowedPaths`
+on the components that receive it. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
+for the generated routes.
 
 ## Path forms
 
@@ -106,9 +125,9 @@ table.
 | POST | `/v1/messages` | served | served | forwards |
 | POST | `/generate` | served | passthrough [1] | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
-| POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough | no route |
+| POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough [6] | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
-| POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough | no route |
+| POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough [6] | no route |
 | not POST | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | passthrough [3] | 405 | terminates `GET /v1/responses` (WebSocket) |
 | not POST | `/generate` | passthrough [3] | passthrough [3] | no route |
 | POST | `/v1/messages/count_tokens` | passthrough | passthrough | forwards |
@@ -124,10 +143,12 @@ table.
 | POST | `/v1/chat/completions/render`, `/v1/completions/render` | passthrough | passthrough | no route |
 | GET, POST, DELETE | `/v1/chat/completions/{id}`, `/v1/chat/completions/{id}/messages` | passthrough [2] | passthrough [2] | no route |
 | GET, POST, DELETE | `/v1/messages/batches` and its sub-paths | passthrough [2] | passthrough [2] | no route |
-| GET, HEAD | `/health` | answered | passthrough | terminates |
+| GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
-| any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
+| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings` | passthrough | passthrough | no route |
+| GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
+| any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
 1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
    request reaches a decode pod's sidecar, which serves it.
@@ -142,3 +163,10 @@ table.
 5. When `pipeline.worker_protocol` is `grpc`, the coordinator translates HTTP
    `POST /inference/v1/generate` requests and responses to `vllm.Inference` gRPC
    calls. The default `http` protocol forwards HTTP JSON to workers.
+6. The coordinator forwards a gRPC call only for a health check
+   (`/grpc.health.v1.Health/Check`, `/grpc.health.v1.Health/Watch`,
+   `/sglang.api.v1.SglangService/HealthCheck`,
+   `/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in
+   `server.grpc_allowed_methods`, and answers every other gRPC method with
+   `PERMISSION_DENIED`. EPP applies the same rule to a method that no parser
+   claims, with `requestHandler.grpcAllowedMethods`.

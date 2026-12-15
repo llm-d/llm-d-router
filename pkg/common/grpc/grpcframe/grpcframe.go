@@ -48,6 +48,8 @@ const (
 	HeaderStatusDetailsBin = "grpc-status-details-bin"
 	// HeaderEncoding names the gRPC message compression header.
 	HeaderEncoding = "grpc-encoding"
+	// HeaderTE names the HTTP TE header; gRPC over HTTP/2 requires "te: trailers".
+	HeaderTE = "te"
 	// StatusOK is the wire representation of codes.OK ("0").
 	StatusOK = "0"
 	// MaxPayloadLen is the largest payload a frame can carry: the 4-byte length
@@ -99,6 +101,41 @@ func IsContentType(contentType string) bool {
 	mediaType, _, _ := strings.Cut(contentType, ";")
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 	return mediaType == MediaType || strings.HasPrefix(mediaType, MediaType+"+")
+}
+
+// HasTETrailers reports whether value contains the "trailers" TE coding
+// (case-insensitively, ignoring optional parameters). Python grpcio drops
+// content-type without validating it and keys only on te: trailers.
+func HasTETrailers(value string) bool {
+	for token := range strings.SplitSeq(value, ",") {
+		name, _, _ := strings.Cut(token, ";")
+		if strings.EqualFold(strings.TrimSpace(name), "trailers") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasPackageQualifiedMethodPath reports whether path ends with a
+// package-qualified gRPC full method suffix "/package.Service/Method" (two
+// non-empty trailing segments, with "." inside the service segment). Checking
+// the last two segments covers routes where a gateway strips a path prefix
+// after ext_proc runs, while keeping HTTP paths such as /v1/models or
+// /v1/embeddings with "te: trailers" out of the gRPC allowlist.
+func HasPackageQualifiedMethodPath(path string) bool {
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	lastSlash := strings.LastIndexByte(path, '/')
+	if lastSlash <= 0 || lastSlash == len(path)-1 {
+		return false
+	}
+	prevSlash := strings.LastIndexByte(path[:lastSlash], '/')
+	if prevSlash < 0 {
+		return false
+	}
+	service := path[prevSlash+1 : lastSlash]
+	return len(service) >= 3 && service[0] != '.' && service[len(service)-1] != '.' && strings.Contains(service, ".")
 }
 
 // Status extracts the gRPC status code string from an HTTP header or trailer

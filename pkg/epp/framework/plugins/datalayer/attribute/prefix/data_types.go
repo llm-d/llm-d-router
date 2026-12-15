@@ -20,14 +20,16 @@ package prefix
 import (
 	"encoding/binary"
 	"maps"
+	"math"
 
 	"github.com/cespare/xxhash/v2"
-	"k8s.io/utils/ptr"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	approxprefixconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/constants"
 	p2psourceconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/constants"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
 
 var PrefixCacheMatchInfoDataKey = plugin.NewDataKey("PrefixCacheMatchInfoDataKey", approxprefixconstants.ApproxPrefixCachePluginType)
@@ -133,6 +135,14 @@ type P2PSourceDecision struct {
 // entries, which carry no engine-reported device tier.
 const SpeculativeTierKey = "speculative"
 
+const (
+	tierDataPresent uint8 = 1 << iota
+	tierHasGPU
+	tierHasCPU
+	tierHasSpec
+	tierOverflow
+)
+
 type PrefixCacheMatchInfo struct {
 	// matched prefix length in blocks. For the precise prefix cache this is the
 	// device-tier-weighted longest-prefix score (e.g. RAM-tier blocks count as
@@ -153,14 +163,17 @@ type PrefixCacheMatchInfo struct {
 	// can move between device tiers across the prefix. Defaults to
 	// cachedBlockCount when not set.
 	confirmedCachedBlockCount int
-	// per device tier, the unweighted count of contiguous cached prefix blocks
-	// the endpoint holds in that tier, from the first block until the first
-	// block missing from that tier. A block held in several tiers counts once
-	// per tier. Speculative index entries count under SpeculativeTierKey.
-	// Nil when the producer supplies no tier data.
+	// Inline counts for the standard device tiers avoid a per-endpoint map
+	// allocation in Clone(). Custom tier names or counts outside int32 range
+	// overflow into cachedBlocksByTier.
+	gpuBlocks          int32
+	cpuBlocks          int32
+	specBlocks         int32
+	tierMask           uint8
+	hasMM              bool
 	cachedBlocksByTier map[string]int
 	// optional multimodal block-match attribution
-	mm *MMMatchInfo
+	mmVal MMMatchInfo
 }
 
 type MMMatchInfo struct {
@@ -182,6 +195,20 @@ func NewPrefixCacheMatchInfo(matchBlocks, totalBlocks, blockSizeTokens int) *Pre
 	}
 }
 
+// Reset replaces all fields of p with a fresh match info and clears any tier
+// counts and multimodal attribution. Callers passing p to AttributeMap.Put
+// (which clones before storing) can reuse one scratch struct across endpoints.
+func (p *PrefixCacheMatchInfo) Reset(matchBlocks, totalBlocks, blockSizeTokens int) *PrefixCacheMatchInfo {
+	*p = PrefixCacheMatchInfo{
+		matchBlocks:               matchBlocks,
+		totalBlocks:               totalBlocks,
+		blockSizeTokens:           blockSizeTokens,
+		cachedBlockCount:          matchBlocks,
+		confirmedCachedBlockCount: matchBlocks,
+	}
+	return p
+}
+
 // WithCachedBlockCount sets the unweighted contiguous cached-block count and
 // returns the receiver for chaining.
 func (p *PrefixCacheMatchInfo) WithCachedBlockCount(cachedBlockCount int) *PrefixCacheMatchInfo {
@@ -194,14 +221,21 @@ func (p *PrefixCacheMatchInfo) WithCachedBlockCount(cachedBlockCount int) *Prefi
 // (MatchBlocks may be 0 on a miss); leave unset for text-only so MM() stays nil
 // and consumers can tell "no MM" from "MM, zero match".
 func (p *PrefixCacheMatchInfo) WithMM(mm MMMatchInfo) *PrefixCacheMatchInfo {
-	p.mm = &mm
+	p.hasMM = true
+	p.mmVal = mm
 	return p
 }
 
 func (p *PrefixCacheMatchInfo) MatchBlocks() int     { return p.matchBlocks }
 func (p *PrefixCacheMatchInfo) TotalBlocks() int     { return p.totalBlocks }
 func (p *PrefixCacheMatchInfo) BlockSizeTokens() int { return p.blockSizeTokens }
-func (p *PrefixCacheMatchInfo) MM() *MMMatchInfo     { return p.mm }
+
+func (p *PrefixCacheMatchInfo) MM() *MMMatchInfo {
+	if !p.hasMM {
+		return nil
+	}
+	return &p.mmVal
+}
 
 // CachedBlockCount returns the unweighted count of contiguous cached prefix
 // blocks on the endpoint.
@@ -227,31 +261,164 @@ func (p *PrefixCacheMatchInfo) ConfirmedCachedBlockCount() int {
 // counts and returns the receiver for chaining. Takes ownership of the map;
 // the caller must not mutate it after the call.
 func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[string]int) *PrefixCacheMatchInfo {
-	p.cachedBlocksByTier = cachedBlocksByTier
+	p.gpuBlocks = 0
+	p.cpuBlocks = 0
+	p.specBlocks = 0
+	p.tierMask = 0
+	p.cachedBlocksByTier = nil
+	if cachedBlocksByTier == nil {
+		return p
+	}
+	mask := tierDataPresent
+	var gpu, cpu, spec int32
+	for tier, count := range cachedBlocksByTier {
+		if count < math.MinInt32 || count > math.MaxInt32 {
+			p.tierMask = tierDataPresent | tierOverflow
+			p.cachedBlocksByTier = cachedBlocksByTier
+			return p
+		}
+		switch tier {
+		case kvcache.GPUTier:
+			mask |= tierHasGPU
+			gpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+		case kvcache.CPUTier:
+			mask |= tierHasCPU
+			cpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+		case kvcache.SpeculativeTier:
+			mask |= tierHasSpec
+			spec = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+		default:
+			p.tierMask = tierDataPresent | tierOverflow
+			p.cachedBlocksByTier = cachedBlocksByTier
+			return p
+		}
+	}
+	p.tierMask = mask
+	p.gpuBlocks = gpu
+	p.cpuBlocks = cpu
+	p.specBlocks = spec
 	return p
+}
+
+// HasTierData reports whether the producer supplied per-device-tier block
+// counts, distinguishing empty tier data from absent tier data without
+// allocating a map.
+func (p *PrefixCacheMatchInfo) HasTierData() bool {
+	return p.tierMask&tierDataPresent != 0
+}
+
+// RangeCachedBlocksByTier calls fn for each device tier present on p without
+// allocating a map for standard tiers.
+func (p *PrefixCacheMatchInfo) RangeCachedBlocksByTier(fn func(tier string, blocks int)) {
+	if p.tierMask&tierDataPresent == 0 {
+		return
+	}
+	if p.tierMask&tierOverflow != 0 {
+		for tier, count := range p.cachedBlocksByTier {
+			fn(tier, count)
+		}
+		return
+	}
+	if p.tierMask&tierHasGPU != 0 {
+		fn(kvcache.GPUTier, int(p.gpuBlocks))
+	}
+	if p.tierMask&tierHasCPU != 0 {
+		fn(kvcache.CPUTier, int(p.cpuBlocks))
+	}
+	if p.tierMask&tierHasSpec != 0 {
+		fn(kvcache.SpeculativeTier, int(p.specBlocks))
+	}
+}
+
+// CachedBlocksForTier returns the contiguous cached-block count for tier and
+// reports whether the tier is present. Standard tiers are read inline without
+// allocating a map.
+func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
+	if p.tierMask&tierDataPresent == 0 {
+		return 0, false
+	}
+	if p.tierMask&tierOverflow != 0 {
+		v, ok := p.cachedBlocksByTier[tier]
+		return v, ok
+	}
+	switch tier {
+	case kvcache.GPUTier:
+		if p.tierMask&tierHasGPU != 0 {
+			return int(p.gpuBlocks), true
+		}
+	case kvcache.CPUTier:
+		if p.tierMask&tierHasCPU != 0 {
+			return int(p.cpuBlocks), true
+		}
+	case kvcache.SpeculativeTier:
+		if p.tierMask&tierHasSpec != 0 {
+			return int(p.specBlocks), true
+		}
+	}
+	return 0, false
 }
 
 // CachedBlocksByTier returns, per device tier, the unweighted count of
 // contiguous cached prefix blocks the endpoint holds in that tier. Nil means
 // the producer supplies no tier data. Callers must not mutate the map.
+// This method allocates a map when tier counts are stored inline. Hot-path
+// callers should use CachedBlocksForTier or RangeCachedBlocksByTier.
 func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
-	return p.cachedBlocksByTier
+	if p.tierMask&tierDataPresent == 0 {
+		return nil
+	}
+	if p.tierMask&tierOverflow != 0 {
+		return p.cachedBlocksByTier
+	}
+	n := 0
+	if p.tierMask&tierHasGPU != 0 {
+		n++
+	}
+	if p.tierMask&tierHasCPU != 0 {
+		n++
+	}
+	if p.tierMask&tierHasSpec != 0 {
+		n++
+	}
+	out := make(map[string]int, n)
+	if p.tierMask&tierHasGPU != 0 {
+		out[kvcache.GPUTier] = int(p.gpuBlocks)
+	}
+	if p.tierMask&tierHasCPU != 0 {
+		out[kvcache.CPUTier] = int(p.cpuBlocks)
+	}
+	if p.tierMask&tierHasSpec != 0 {
+		out[kvcache.SpeculativeTier] = int(p.specBlocks)
+	}
+	return out
+}
+
+// PeekAttribute reads key from endpoint without cloning when endpoint (or the
+// endpoint wrapped inside a ScoredEndpoint) supports Peek, falling back to Get
+// otherwise. Callers must not mutate the returned value.
+func PeekAttribute(endpoint fwksched.Endpoint, key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	if endpoint == nil {
+		return nil, false
+	}
+	if se, ok := endpoint.(*fwksched.ScoredEndpoint); ok && se != nil && se.Endpoint != nil {
+		endpoint = se.Endpoint
+	}
+	type peeker interface {
+		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if pk, ok := endpoint.(peeker); ok {
+		return pk.Peek(key)
+	}
+	return endpoint.Get(key)
 }
 
 func (p *PrefixCacheMatchInfo) Clone() fwkdl.Cloneable {
 	if p == nil {
 		return nil
 	}
-	clone := &PrefixCacheMatchInfo{
-		matchBlocks:               p.matchBlocks,
-		totalBlocks:               p.totalBlocks,
-		blockSizeTokens:           p.blockSizeTokens,
-		cachedBlockCount:          p.cachedBlockCount,
-		confirmedCachedBlockCount: p.confirmedCachedBlockCount,
-		cachedBlocksByTier:        maps.Clone(p.cachedBlocksByTier),
+	clone := *p
+	if p.cachedBlocksByTier != nil {
+		clone.cachedBlocksByTier = maps.Clone(p.cachedBlocksByTier)
 	}
-	if p.mm != nil {
-		clone.mm = ptr.To(*p.mm)
-	}
-	return clone
+	return &clone
 }

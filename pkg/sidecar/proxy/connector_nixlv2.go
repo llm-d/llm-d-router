@@ -17,12 +17,10 @@ limitations under the License.
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -82,6 +80,11 @@ type nixlSerialLeg interface {
 	)
 }
 
+type prefillResponse struct {
+	KVTransferParams any `json:"kv_transfer_params"`
+	Usage            any `json:"usage"`
+}
+
 type httpNIXLSerialLeg struct {
 	s          *Server
 	body       map[string]any
@@ -110,8 +113,7 @@ func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Reques
 		return nil, 0, nil, false
 	}
 	return func(preq *http.Request) {
-			preq.Body = io.NopCloser(bytes.NewReader(pbody))
-			preq.ContentLength = int64(len(pbody))
+			setRequestBody(preq, pbody)
 		}, len(pbody), func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(pbody, span)
 		}, true
@@ -143,7 +145,7 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		return nil, nil, nil, false
 	}
 
-	var prefillerResponse map[string]any
+	var prefillerResponse prefillResponse
 	if prefillErr == nil {
 		if err := json.Unmarshal(pw.bodyBytes(), &prefillerResponse); err != nil {
 			prefillErr = fmt.Errorf("invalid prefill response: %w", err)
@@ -164,8 +166,8 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 	}
 	prefillSpan.End()
 
-	pKVTransferParams, ok := prefillerResponse[reqcommon.FieldKVTransferParams]
-	if !ok {
+	pKVTransferParams := prefillerResponse.KVTransferParams
+	if pKVTransferParams == nil {
 		logger.Info("warning: missing 'kv_transfer_params' field in prefiller response")
 	}
 	// The prefill counts correct the ones decode reports only when prefill
@@ -175,7 +177,7 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 	// details carry no number measured nothing: vLLM without
 	// --enable-prompt-tokens-details sends no details however many tokens were
 	// cached, so the decode response keeps the usage its worker sent.
-	pUsage := prefillerResponse[reqcommon.FieldUsage]
+	pUsage := prefillerResponse.Usage
 	pKVParams, _ := pKVTransferParams.(map[string]any)
 
 	if trace := logger.V(logging.TRACE); trace.Enabled() {
@@ -239,8 +241,7 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 		}
 		return nil, nil, nil, 0, false
 	}
-	dreq.Body = io.NopCloser(bytes.NewReader(dbody))
-	dreq.ContentLength = int64(len(dbody))
+	setRequestBody(dreq, dbody)
 	return decodeResponseWriter,
 		func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(dbody, span)
@@ -377,7 +378,8 @@ retryLoop:
 		// 502, or gRPC Unavailable, so it is retried like one.
 		prefillTimedOut, prefillErr = s.servePrefillAttempt(prefillHandler, pw, preq, setPrefillReq)
 		clientGone = preq.Context().Err() != nil
-		if clientGone || !leg.shouldRetryPrefill(pw) || attempt >= s.config.PrefillMaxRetries {
+		if clientGone || errors.Is(prefillErr, errPrefillResponseTooLarge) ||
+			!leg.shouldRetryPrefill(pw) || attempt >= s.config.PrefillMaxRetries {
 			break
 		}
 		logger.Info("retrying prefill request",
@@ -500,17 +502,20 @@ retryLoop:
 	recordSequentialPDTimingAttrs(ctx, decodeSpan, prefillStart, prefillDuration, decodeStart, decodeDuration)
 }
 
-// servePrefill buffers the prefill response into pw. It returns
-// errPrefillAborted in place of the http.ErrAbortHandler panic the reverse
-// proxy raises when the body copy fails, which net/http would answer by
-// resetting the client connection.
+// servePrefill bounds HTTP and gRPC prefill and encoder responses.
+// It returns the body-copy failure in place of the reverse proxy's
+// http.ErrAbortHandler panic.
 func servePrefill(h http.Handler, pw *bufferedResponseWriter, r *http.Request) (err error) {
+	pw.bodyLimit = reqcommon.MaxPrefillResponseBytes
 	defer func() {
 		if rec := recover(); rec != nil {
 			if rec != http.ErrAbortHandler {
 				panic(rec)
 			}
 			err = errPrefillAborted
+		}
+		if pw.overflowed {
+			err = errPrefillResponseTooLarge
 		}
 	}()
 	h.ServeHTTP(pw, r)
@@ -591,15 +596,13 @@ type httpNIXLParallelLeg struct {
 }
 
 func (l *httpNIXLParallelLeg) preparePrefill(preq *http.Request, span trace.Span) int {
-	preq.Body = io.NopCloser(bytes.NewReader(l.pbody))
-	preq.ContentLength = int64(len(l.pbody))
+	setRequestBody(preq, l.pbody)
 	l.toolFields.compareValidatedDispatchedForSpan(l.pbody, span)
 	return len(l.pbody)
 }
 
 func (l *httpNIXLParallelLeg) prepareDecode(dreq *http.Request) int {
-	dreq.Body = io.NopCloser(bytes.NewReader(l.dbody))
-	dreq.ContentLength = int64(len(l.dbody))
+	setRequestBody(dreq, l.dbody)
 	return len(l.dbody)
 }
 
@@ -613,18 +616,24 @@ func (l *httpNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, er
 
 func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, uuidStr string, prefillResp *bufferedResponseWriter) (http.ResponseWriter, func() error) {
 	// Rewrite decode's usage with the prefill cache counts, as in serial dispatch.
-	var prefillerResponse map[string]any
+	var prefillerResponse prefillResponse
 	if err := json.Unmarshal(prefillResp.bodyBytes(), &prefillerResponse); err != nil {
 		log.FromContext(dreq.Context()).Error(jsonErrorForLog(err), "concurrent-dispatch: failed to parse prefill response", "request_id", uuidStr)
 	}
-	pUsage := prefillerResponse[reqcommon.FieldUsage]
-	pKVParams, _ := prefillerResponse[reqcommon.FieldKVTransferParams].(map[string]any)
+	pUsage := prefillerResponse.Usage
+	pKVParams, _ := prefillerResponse.KVTransferParams.(map[string]any)
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
 	return decodeResponseWriter(w, cachedTokens, createdCacheTokens, l.streaming)
 }
 
-func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http.Request, uuidStr string, prefillResp *bufferedResponseWriter, _ error) {
+func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http.Request, uuidStr string, prefillResp *bufferedResponseWriter, prefillErr error) {
 	logger := log.FromContext(r.Context())
+	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+		if err := errorBadGateway(w, r); err != nil {
+			logger.Error(err, "failed to send prefill error to client (concurrent-dispatch)")
+		}
+		return
+	}
 	status := http.StatusBadGateway
 	if prefillResp != nil {
 		status = prefillResp.statusCode
@@ -790,25 +799,21 @@ func (s *Server) executeNIXLV2WriteParallel(
 	go func() {
 		defer close(prefillDone)
 		defer prefillSpan.End()
-		// ErrAbortHandler is only recovered on the request goroutine.
-		defer func() {
-			if rec := recover(); rec != nil {
-				if rec != http.ErrAbortHandler {
-					panic(rec)
-				}
-				if pCtx.Err() != nil {
-					return
-				}
+		pw := &bufferedResponseWriter{}
+		prefillErr = servePrefill(prefillHandler, pw, preq)
+		if errors.Is(prefillErr, errPrefillAborted) {
+			if pCtx.Err() == nil {
 				prefillSpan.SetStatus(codes.Error, "prefill handler aborted")
 				cancel()
-				log.FromContext(pCtx).Error(nil, "concurrent-dispatch prefill handler aborted",
-					"request_id", uuidStr)
+				log.FromContext(pCtx).Error(nil, "concurrent-dispatch prefill handler aborted", "request_id", uuidStr)
 			}
-		}()
-		pw := &bufferedResponseWriter{}
-		prefillHandler.ServeHTTP(pw, preq)
-		prefillResp = pw
-		prefillFailed, prefillErr = leg.checkPrefill(pw)
+			return
+		}
+		prefillFailed = prefillErr != nil
+		if !prefillFailed {
+			prefillResp = pw
+			prefillFailed, prefillErr = leg.checkPrefill(pw)
+		}
 		prefillDuration := time.Since(prefillStartedAt)
 		observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
 		prefillSpan.SetAttributes(
@@ -818,6 +823,11 @@ func (s *Server) executeNIXLV2WriteParallel(
 		if prefillFailed && pCtx.Err() == nil {
 			prefillSpan.SetStatus(codes.Error, "prefill request failed")
 			cancel() // KV will never arrive -> abort decode instead of hanging
+			if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+				log.FromContext(pCtx).Error(prefillErr, "concurrent-dispatch prefill response rejected",
+					"request_id", uuidStr)
+				return
+			}
 			log.FromContext(pCtx).Error(prefillErr, "concurrent-dispatch prefill returned error status",
 				"status", pw.statusCode, "request_id", uuidStr, logBodyBytesKey, pw.buffer.Len())
 		}

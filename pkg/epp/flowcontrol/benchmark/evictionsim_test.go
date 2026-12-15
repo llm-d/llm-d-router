@@ -340,6 +340,7 @@ type hpBenchRequest struct {
 func (r *hpBenchRequest) FlowKey() flowcontrol.FlowKey                 { return r.key }
 func (r *hpBenchRequest) ByteSize() uint64                             { return 1024 }
 func (r *hpBenchRequest) InitialEffectiveTTL() time.Duration           { return 5 * time.Minute }
+func (r *hpBenchRequest) Resumed() bool                                { return false }
 func (r *hpBenchRequest) ID() string                                   { return r.id }
 func (r *hpBenchRequest) GetMetadata() map[string]any                  { return nil }
 func (r *hpBenchRequest) InferencePoolName() string                    { return "bench-pool" }

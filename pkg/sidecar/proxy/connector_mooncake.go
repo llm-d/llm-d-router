@@ -43,6 +43,8 @@ const (
 	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
 )
 
+var mooncakeBootstrapClient = &http.Client{CheckRedirect: reqcommon.RejectRedirect}
+
 func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running Mooncake protocol", "url", prefillPodHostPort)
@@ -55,10 +57,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 
 	dpRank, prefillKV, decodeKV, err := s.prepareMooncakeKVParams(r.Context(), prefillPodHostPort)
 	if err != nil {
-		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
-		if err := errorBadGateway(w, r); err != nil {
-			logger.Error(err, "failed to send error response to client")
-		}
+		failMooncakeBootstrap(w, r, prefillPodHostPort, err)
 		return
 	}
 
@@ -111,6 +110,23 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 		// KV it produces lands on the engine decode pulls from. No-op for a single rank.
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, toolFields)
+}
+
+// failMooncakeBootstrap answers a request whose engine_id lookup on the prefill
+// bootstrap server failed. The bootstrap server runs inside the prefill engine,
+// so the failure is marked as a prefill failure before the 502 is written,
+// unless the client disconnected and cancelled the lookup itself.
+func failMooncakeBootstrap(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, err error) {
+	logger := log.FromContext(r.Context())
+	if r.Context().Err() != nil {
+		logger.V(logging.DEFAULT).Info("client disconnected during mooncake bootstrap query", "prefill", prefillPodHostPort)
+	} else {
+		observeStageError(r.Context(), routing.StagePrefill)
+		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
+	}
+	if err := errorBadGateway(w, r); err != nil {
+		logger.Error(err, "failed to send error response to client")
+	}
 }
 
 // trackMooncakeEngineMap wraps w so a response that shows the prefill backend
@@ -270,7 +286,7 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 	if err != nil {
 		return nil, fmt.Errorf("failed to get mooncake bootstrap request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := mooncakeBootstrapClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query bootstrap endpoint: %w", err)
 	}

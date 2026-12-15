@@ -17,6 +17,8 @@ limitations under the License.
 package loader
 
 import (
+	"slices"
+
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -206,6 +208,8 @@ func convertRequestHandler(in *configapiv1alpha1.RequestHandlerConfig) *configap
 		ForwardInputControlHeaders:   in.ForwardInputControlHeaders,
 		BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicy(in.BodyFieldsSanitizationPolicy),
 		TrustedCallerAuth:            convertTrustedCallerAuth(in.TrustedCallerAuth),
+		HTTPAllowedPaths:             slices.Clone(in.HTTPAllowedPaths),
+		GRPCAllowedMethods:           slices.Clone(in.GRPCAllowedMethods),
 	}
 	if in.Parsers != nil {
 		out.Parsers = make([]configapiv1.ParserConfig, len(in.Parsers))

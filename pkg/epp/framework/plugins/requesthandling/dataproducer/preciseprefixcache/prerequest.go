@@ -87,21 +87,26 @@ func (s *blockKeysState) Clone() plugin.StateData {
 	return &blockKeysState{perFormatKeys: cp, maskMM: s.maskMM}
 }
 
+// endpointPrediction holds the cached-token predictions captured for one
+// candidate endpoint during Produce.
+type endpointPrediction struct {
+	predicted int
+	gpu       int
+}
+
 // bestAvailableState carries candidate predictions and their maxima from
 // Produce to PreRequest, before the scheduler's filters narrow the candidates.
 type bestAvailableState struct {
-	cachedTokens          int
-	predictedCachedTokens map[datalayer.ID]int
-	gpuCachedTokens       map[datalayer.ID]int
-	maxGPUCachedTokens    int
-	maxConfirmedTokens    int
+	cachedTokens       int
+	predictions        map[datalayer.ID]endpointPrediction
+	maxGPUCachedTokens int
+	maxConfirmedTokens int
 }
 
 // Clone implements plugin.StateData.
 func (s *bestAvailableState) Clone() plugin.StateData {
 	cp := *s
-	cp.predictedCachedTokens = maps.Clone(s.predictedCachedTokens)
-	cp.gpuCachedTokens = maps.Clone(s.gpuCachedTokens)
+	cp.predictions = maps.Clone(s.predictions)
 	return &cp
 }
 
@@ -119,7 +124,8 @@ func predictedCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
 // gpuCachedTokens converts a match into the contiguous prompt tokens the index
 // holds in the endpoint's GPU memory.
 func gpuCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
-	return info.CachedBlocksByTier()[kvcache.GPUTier] * info.BlockSizeTokens()
+	blocks, _ := info.CachedBlocksForTier(kvcache.GPUTier)
+	return blocks * info.BlockSizeTokens()
 }
 
 // confirmedCachedTokens converts a match into the contiguous prompt tokens the
@@ -128,9 +134,10 @@ func confirmedCachedTokens(info *attrprefix.PrefixCacheMatchInfo) int {
 	return info.ConfirmedCachedBlockCount() * info.BlockSizeTokens()
 }
 
-// matchInfo reads the match the producer attached to an endpoint.
+// matchInfo reads the match the producer attached to an endpoint without
+// cloning when the endpoint supports Peek. Callers must not mutate the result.
 func (p *Producer) matchInfo(endpoint scheduling.Endpoint) (*attrprefix.PrefixCacheMatchInfo, bool) {
-	raw, ok := endpoint.Get(p.dk)
+	raw, ok := attrprefix.PeekAttribute(endpoint, p.dk)
 	if !ok {
 		return nil, false
 	}
@@ -161,20 +168,25 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 	// histograms on the same requests, at the cost of reading as a perfect
 	// routing decision.
 	bestPredicted, bestAvailable := selected, selected
+	var state *bestAvailableState
 	if len(profile.ScoredCandidates) > 0 {
-		state, err := plugin.ReadPluginStateKey[*bestAvailableState](
+		var err error
+		state, err = plugin.ReadPluginStateKey[*bestAvailableState](
 			p.pluginState, request.RequestID, bestAvailableStateKey)
+		if err != nil {
+			state = nil
+		}
 		for _, candidate := range profile.ScoredCandidates {
-			if err == nil {
+			if state != nil {
 				if md := candidate.GetMetadata(); md != nil {
-					bestPredicted = max(bestPredicted, state.predictedCachedTokens[md.ID])
+					bestPredicted = max(bestPredicted, state.predictions[md.ID].predicted)
 				}
 			} else if candidateInfo, ok := p.matchInfo(candidate.Endpoint); ok {
 				bestPredicted = max(bestPredicted, predictedCachedTokens(candidateInfo))
 			}
 		}
 		bestAvailable = bestPredicted
-		if err == nil {
+		if state != nil {
 			bestAvailable = max(bestAvailable, state.cachedTokens)
 		}
 	}
@@ -186,7 +198,7 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 		BestAvailable: bestAvailable,
 		PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
 	})
-	p.recordGPUMiss(request, profile, role, info)
+	p.recordGPUMiss(request, profile, role, info, state)
 	p.recordMMPrediction(ctx, request, role, info)
 }
 
@@ -194,7 +206,7 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 // memory to where the index holds them. Without scored candidates or Produce
 // state the chosen endpoint stands in for the maxima, as in recordPrediction.
 func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *scheduling.ProfileRunResult,
-	role string, info *attrprefix.PrefixCacheMatchInfo,
+	role string, info *attrprefix.PrefixCacheMatchInfo, state *bestAvailableState,
 ) {
 	selected, confirmed := gpuCachedTokens(info), confirmedCachedTokens(info)
 	miss := prefixmetrics.GPUMiss{
@@ -205,12 +217,10 @@ func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *
 		BestAvailableConfirmed: confirmed,
 		PromptTokens:           request.Body.TokenizedRequest.TokenCount(),
 	}
-	state, err := plugin.ReadPluginStateKey[*bestAvailableState](
-		p.pluginState, request.RequestID, bestAvailableStateKey)
-	if err == nil && len(profile.ScoredCandidates) > 0 {
+	if state != nil && len(profile.ScoredCandidates) > 0 {
 		for _, candidate := range profile.ScoredCandidates {
 			if md := candidate.GetMetadata(); md != nil {
-				miss.BestPredicted = max(miss.BestPredicted, state.gpuCachedTokens[md.ID])
+				miss.BestPredicted = max(miss.BestPredicted, state.predictions[md.ID].gpu)
 			}
 		}
 		miss.BestAvailable = max(miss.BestPredicted, state.maxGPUCachedTokens)
@@ -262,9 +272,7 @@ func (p *Producer) PreRequest(ctx context.Context,
 	// the speculative-indexing gate.
 	defer p.pluginState.Delete(request.RequestID)
 
-	ctx, span := tracing.Tracer(rhplugins.TracerScope).Start(ctx, "pre_request_precise_prefix_cache",
-		trace.WithSpanKind(trace.SpanKindInternal),
-	)
+	ctx, span := tracing.Tracer(rhplugins.TracerScope).Start(ctx, "pre_request_precise_prefix_cache", internalSpanOpts...)
 	defer span.End()
 
 	p.recordPrediction(ctx, request, schedulingResult)
