@@ -149,9 +149,6 @@ const (
 	MirrorStoreSuccess       = "success"
 	MirrorStoreUpstreamError = "upstream_error"
 	MirrorStoreError         = "store_error"
-
-	MirrorWaitCompleted = "completed"
-	MirrorWaitTimeout   = "timeout"
 )
 
 var (
@@ -222,7 +219,6 @@ func allCollectors() []resettableCollector {
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,
-		mirrorWaitOutcomesTotal,
 		mirrorEvalEvictedTotal,
 		mirrorInflight,
 	}

@@ -114,14 +114,9 @@ type asyncMirroringConfig struct {
 	// TrafficFraction in [0.0, 1.0] controls the fraction of eligible traffic
 	// mirrored to this shadow pool. Defaults to 1.0.
 	TrafficFraction *float64 `json:"traffic_fraction,omitempty"`
-	// WaitForResponse, when true and x-llm-d-async-mode is "wait", holds the
-	// request (up to the async-broker wait timeout) until this shadow's
-	// response lands before returning the primary response.
-	WaitForResponse bool `json:"wait_for_response,omitempty"`
 	// TimeoutSeconds sets the deadline (in seconds) for mirrored shadow copies.
-	// When unset and wait_for_response is false, defaults to 3600s so shadow
-	// pools scaled to zero have time to scale up before copies expire. When
-	// unset and wait_for_response is true, inherits the primary wait timeout.
+	// Defaults to 3600s so shadow pools scaled to zero have time to scale up
+	// before copies expire.
 	TimeoutSeconds int64 `json:"timeout_seconds,omitempty"`
 }
 
@@ -165,12 +160,9 @@ func (m *asyncMirroringConfig) targetModel(incomingModel string) string {
 	return incomingModel
 }
 
-func (m *asyncMirroringConfig) copyDeadline(primaryWaitTimeout time.Duration) time.Duration {
+func (m *asyncMirroringConfig) copyDeadline() time.Duration {
 	if m.TimeoutSeconds > 0 {
 		return time.Duration(m.TimeoutSeconds) * time.Second
-	}
-	if m.WaitForResponse && primaryWaitTimeout > 0 {
-		return primaryWaitTimeout
 	}
 	return defaultShadowTimeoutSecs * time.Second
 }

@@ -281,7 +281,7 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 	}
 	reqCtx.OriginalHeaders.Set(s.cfg.FairnessHeader, tenant)
 
-	if _, reqPayload, mirrored := s.mirrorRequest(reqCtx, asyncModePassthrough, tenant, 0, false); mirrored {
+	if reqPayload, mirrored := s.mirrorRequest(reqCtx, asyncModePassthrough, tenant, 0, false); mirrored {
 		rec := newPassthroughResponseRecorder(reqCtx.ResponseWriter)
 		reqCtx.ResponseWriter = rec
 		reqID := reqCtx.RequestID
@@ -406,14 +406,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		return responded(http.StatusServiceUnavailable, &pipeline.UpstreamError{Step: StepName, StatusCode: 0})
 	}
 
-	var preparedWait *preparedShadowWait
-	if mode == asyncModeWait && s.mirrors != nil && s.mirrors.hasWaitTargets() {
-		preparedWait = s.mirrors.prepareShadowWait(envelopeID(tenant, reqCtx.RequestID))
-		defer preparedWait.cleanup()
-	}
-
-	sampled, reqPayload, mirrored := s.mirrorRequest(reqCtx, mode, tenant, timeout, mode == asyncModeEnqueue)
-	waitShadowFn := preparedWait.waitFunc(sampled)
+	reqPayload, mirrored := s.mirrorRequest(reqCtx, mode, tenant, timeout, mode == asyncModeEnqueue)
 
 	if mode == asyncModeEnqueue {
 		if ctx.Err() != nil {
@@ -425,7 +418,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		writePending(w, reqCtx.RequestID)
 		return pipeline.ErrPipelineDone
 	}
-	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, true, mirrored, reqPayload, waitShadowFn)
+	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, true, mirrored, reqPayload)
 }
 
 // cancelAbandoned cancels, pre-dispatch and best effort, a request whose
@@ -524,7 +517,7 @@ func (s *Step) expireDelivered(ctx context.Context, key string, pipelineResult e
 }
 
 func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContext, tenant string, timeout time.Duration, cancelOnDisconnect bool) error {
-	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, cancelOnDisconnect, false, "", nil)
+	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, cancelOnDisconnect, false, "")
 }
 
 func (s *Step) waitForResultWithMirror(
@@ -535,7 +528,6 @@ func (s *Step) waitForResultWithMirror(
 	cancelOnDisconnect bool,
 	mirrored bool,
 	requestPayload string,
-	waitShadowFn func(context.Context) bool,
 ) error {
 	logger := log.FromContext(ctx).WithName(StepName)
 	w := reqCtx.ResponseWriter
@@ -571,14 +563,6 @@ func (s *Step) waitForResultWithMirror(
 	}
 
 	deliverPrimary := func(res *api.ResultMessage) error {
-		if waitShadowFn != nil {
-			if waitShadowFn(waitCtx) {
-				coordmetrics.IncMirrorWaitOutcomes(coordmetrics.MirrorWaitCompleted)
-			} else if ctx.Err() == nil {
-				logger.Info("shadow wait timed out before shadow response arrived, returning primary response", "id", id)
-				coordmetrics.IncMirrorWaitOutcomes(coordmetrics.MirrorWaitTimeout)
-			}
-		}
 		pipelineResult, writeErr := writeResult(w, res)
 		if mirrored {
 			s.enqueuePrimaryEvalFromResult(id, tenant, reqCtx.Model, requestPayload, asyncModeWait, res)
@@ -633,9 +617,6 @@ func (s *Step) waitForResultWithMirror(
 					logger.Error(err, "final result lookup failed, answering 504", "id", id)
 				}
 				if err == nil && state == asyncStateReady {
-					if waitShadowFn != nil {
-						coordmetrics.IncMirrorWaitOutcomes(coordmetrics.MirrorWaitTimeout)
-					}
 					pipelineResult, writeErr := writeResult(w, res)
 					if mirrored {
 						s.enqueuePrimaryEvalFromResult(id, tenant, reqCtx.Model, requestPayload, asyncModeWait, res)

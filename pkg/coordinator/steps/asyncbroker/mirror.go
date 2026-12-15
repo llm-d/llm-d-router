@@ -104,9 +104,6 @@ type mirrorTarget struct {
 	rdb           *redis.Client
 	prod          shadowBrokerProducer
 	logger        logr.Logger
-
-	mu      sync.Mutex
-	waiters map[string][]chan struct{}
 }
 
 func (t *mirrorTarget) shouldSample() bool {
@@ -120,84 +117,11 @@ func (t *mirrorTarget) shouldSample() bool {
 	return rand.Float64() < frac //#nosec G404 -- traffic sampling, not security-sensitive
 }
 
-func (t *mirrorTarget) registerWaiter(entryKey string) (<-chan struct{}, func()) {
-	ch := make(chan struct{}, 1)
-	t.mu.Lock()
-	t.waiters[entryKey] = append(t.waiters[entryKey], ch)
-	t.mu.Unlock()
-	cleanup := func() {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		list := t.waiters[entryKey]
-		for i, c := range list {
-			if c == ch {
-				list = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		if len(list) == 0 {
-			delete(t.waiters, entryKey)
-		} else {
-			t.waiters[entryKey] = list
-		}
-	}
-	return ch, cleanup
-}
-
-func (t *mirrorTarget) notifyWaiters(entryKey string) {
-	t.mu.Lock()
-	list := append([]chan struct{}(nil), t.waiters[entryKey]...)
-	t.mu.Unlock()
-	for _, ch := range list {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (t *mirrorTarget) waitForShadow(waitCtx context.Context, entryKey string, wakeCh <-chan struct{}) bool {
-	ticker := time.NewTicker(waitPollInterval)
-	defer ticker.Stop()
-	lookupUnsupported := false
-	for {
-		if !lookupUnsupported {
-			exists, err := t.evalTransport.exists(waitCtx, t.cfg.EvalQueue, entryKey)
-			if err == nil && exists {
-				return true
-			}
-			if errors.Is(err, errEvalLookupUnsupported) {
-				lookupUnsupported = true
-			}
-		}
-		select {
-		case <-waitCtx.Done():
-			if lookupUnsupported {
-				select {
-				case <-wakeCh:
-					return true
-				default:
-					return false
-				}
-			}
-			checkCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			exists, err := t.evalTransport.exists(checkCtx, t.cfg.EvalQueue, entryKey)
-			cancel()
-			return err == nil && exists
-		case <-wakeCh:
-			if lookupUnsupported {
-				return true
-			}
-		case <-ticker.C:
-		}
-	}
-}
-
 // collectShadowResults continuously claims completed shadow responses from
 // this target's llm-d-async result queue via ReceiveResult, enriches them with
 // shared Redis metadata (without deleting the metadata before ack so retries
-// preserve prompt/model/mode), stores them via evalTransport, acknowledges the
-// delivery, and wakes any wait_for_response caller.
+// preserve model and mode), stores them via evalTransport, and acknowledges
+// the delivery.
 func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
 	backoff := 100 * time.Millisecond
 	for {
@@ -278,8 +202,6 @@ func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
 			t.logger.Error(err, "failed to acknowledge shadow result delivery", "id", reqID)
 		}
 		ackCancel()
-
-		t.notifyWaiters(entryKey)
 	}
 }
 
@@ -374,7 +296,6 @@ func newMirrorManager(
 			rdb:           shadowRdb,
 			prod:          prod,
 			logger:        logger.WithName("mirror").WithValues("mirror", i, "eval_queue", cfg.EvalQueue),
-			waiters:       make(map[string][]chan struct{}),
 		})
 	}
 
@@ -461,15 +382,6 @@ func (m *mirrorManager) close() error {
 	return errors.Join(errs...)
 }
 
-func (m *mirrorManager) hasWaitTargets() bool {
-	for _, t := range m.targets {
-		if t.cfg.WaitForResponse {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *mirrorManager) runSubmitWorker(ctx context.Context) {
 	for {
 		select {
@@ -502,7 +414,7 @@ func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJo
 
 	maxDeadline := job.primaryWaitTimeout
 	for _, t := range job.targets {
-		if d := t.cfg.copyDeadline(job.primaryWaitTimeout); d > maxDeadline {
+		if d := t.cfg.copyDeadline(); d > maxDeadline {
 			maxDeadline = d
 		}
 	}
@@ -545,7 +457,7 @@ func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJo
 		for k, v := range t.cfg.Headers {
 			headers[k] = v
 		}
-		deadline := t.cfg.copyDeadline(job.primaryWaitTimeout)
+		deadline := t.cfg.copyDeadline()
 		msg := &api.RedisRequest{
 			RequestMessage: api.RequestMessage{
 				ID:       job.entryKey,
@@ -835,75 +747,18 @@ func cloneRawPayload(reqCtx *pipeline.RequestContext) (json.RawMessage, error) {
 	return json.RawMessage(raw), nil
 }
 
-// preparedShadowWait holds pre-registered wake channels for every
-// wait_for_response target so no arriving shadow result can be missed between
-// mirroring and waiting.
-type preparedShadowWait struct {
-	entryKey string
-	chans    map[*mirrorTarget]<-chan struct{}
-	cleanups []func()
-}
-
-func (m *mirrorManager) prepareShadowWait(entryKey string) *preparedShadowWait {
-	pw := &preparedShadowWait{
-		entryKey: entryKey,
-		chans:    make(map[*mirrorTarget]<-chan struct{}),
-	}
-	for _, t := range m.targets {
-		if t.cfg.WaitForResponse {
-			ch, cleanup := t.registerWaiter(entryKey)
-			pw.chans[t] = ch
-			pw.cleanups = append(pw.cleanups, cleanup)
-		}
-	}
-	return pw
-}
-
-func (pw *preparedShadowWait) cleanup() {
-	if pw == nil {
-		return
-	}
-	for _, fn := range pw.cleanups {
-		fn()
-	}
-}
-
-func (pw *preparedShadowWait) waitFunc(sampled []*mirrorTarget) func(context.Context) bool {
-	if pw == nil || len(sampled) == 0 {
-		return nil
-	}
-	var waitTargets []*mirrorTarget
-	for _, t := range sampled {
-		if t.cfg.WaitForResponse {
-			waitTargets = append(waitTargets, t)
-		}
-	}
-	if len(waitTargets) == 0 {
-		return nil
-	}
-	return func(waitCtx context.Context) bool {
-		allOK := true
-		for _, t := range waitTargets {
-			if !t.waitForShadow(waitCtx, pw.entryKey, pw.chans[t]) {
-				allOK = false
-			}
-		}
-		return allOK
-	}
-}
-
 // mirrorRequest samples configured shadow targets and enqueues an asynchronous
-// submit job without blocking the client path. It returns the sampled targets,
-// cloned raw request payload, and whether at least one target was sampled.
+// submit job without blocking the client path. It returns the cloned raw
+// request payload and whether at least one target was sampled.
 func (s *Step) mirrorRequest(
 	reqCtx *pipeline.RequestContext,
 	mode asyncMode,
 	tenant string,
 	timeout time.Duration,
 	trackPrimaryPending bool,
-) ([]*mirrorTarget, string, bool) {
+) (string, bool) {
 	if s.mirrors == nil {
-		return nil, "", false
+		return "", false
 	}
 	if mode == asyncModePassthrough && reqCtx.Stream {
 		for _, t := range s.mirrors.targets {
@@ -911,7 +766,7 @@ func (s *Step) mirrorRequest(
 				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusSkippedStreaming)
 			}
 		}
-		return nil, "", false
+		return "", false
 	}
 
 	sampled := make([]*mirrorTarget, 0, len(s.mirrors.targets))
@@ -926,7 +781,7 @@ func (s *Step) mirrorRequest(
 		}
 	}
 	if len(sampled) == 0 {
-		return nil, "", false
+		return "", false
 	}
 
 	payload, err := cloneRawPayload(reqCtx)
@@ -935,7 +790,7 @@ func (s *Step) mirrorRequest(
 		for range sampled {
 			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
 		}
-		return nil, "", false
+		return "", false
 	}
 
 	now := time.Now()
@@ -977,14 +832,14 @@ func (s *Step) mirrorRequest(
 	}
 	select {
 	case s.mirrors.submitCh <- job:
-		return sampled, string(payload), true
+		return string(payload), true
 	default:
 		for range sampled {
 			coordmetrics.DecMirrorInflight()
 			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
 		}
 		s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
-		return nil, "", false
+		return "", false
 	}
 }
 

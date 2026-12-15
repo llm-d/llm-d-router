@@ -354,15 +354,6 @@ var (
 		modelLabel,
 	)
 
-	mirrorWaitOutcomesTotal = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Subsystem: LLMDRouterCoordinatorSubsystem,
-			Name:      "mirror_wait_outcomes_total",
-			Help:      metricsutil.HelpMsgWithStability("Total number of wait-mode shadow waits (when wait_for_response is enabled) by outcome (completed, timeout).", compbasemetrics.ALPHA),
-		},
-		[]string{"outcome"},
-	)
-
 	mirrorEvalEvictedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,

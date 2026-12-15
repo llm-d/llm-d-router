@@ -218,11 +218,6 @@ func RecordMirrorShadowDuration(modelName string, d time.Duration) {
 	mirrorShadowDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
-// IncMirrorWaitOutcomes increments mirror_wait_outcomes_total for wait_for_response waits.
-func IncMirrorWaitOutcomes(outcome string) {
-	mirrorWaitOutcomesTotal.WithLabelValues(outcome).Inc()
-}
-
 // AddMirrorEvalEvicted adds evicted unread evaluation records to mirror_eval_evicted_total.
 func AddMirrorEvalEvicted(pool string, count int64) {
 	if count > 0 {

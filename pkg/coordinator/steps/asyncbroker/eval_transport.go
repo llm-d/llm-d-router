@@ -18,7 +18,6 @@ package asyncbroker
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -31,11 +30,6 @@ import (
 // evalTransportTypeRedis is the built-in Redis evaluation queue transport name.
 const evalTransportTypeRedis = "redis"
 
-// errEvalLookupUnsupported may be returned by evalTransport.exists on
-// write-only/append-only transports that cannot query whether an entry key has
-// already been stored.
-var errEvalLookupUnsupported = errors.New("eval transport does not support entry lookup")
-
 // evalTransport is the internal pluggable storage/queue transport backing
 // durable evaluation queues (eval:primary and eval:shadow*). Implementations
 // must be safe for concurrent use by multiple goroutines.
@@ -43,9 +37,6 @@ type evalTransport interface {
 	// store persists rec to the named evaluation queue under entryKey
 	// (tenant-scoped "<tenant>:<request_id>").
 	store(ctx context.Context, queue, entryKey string, rec EvalRecord) error
-	// exists reports whether entryKey has been recorded in queue. Write-only
-	// transports may return false, errEvalLookupUnsupported.
-	exists(ctx context.Context, queue, entryKey string) (bool, error)
 	// close releases resources owned by the transport.
 	close() error
 }

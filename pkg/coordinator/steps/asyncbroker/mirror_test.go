@@ -168,7 +168,6 @@ pipeline:
           - redis_url: "redis://` + shadowMR.Addr() + `"
             eval_queue: "eval:shadow-v2"
             traffic_fraction: 0.5
-            wait_for_response: true
             timeout_seconds: 120
             routes:
               - model: "qwen"
@@ -197,7 +196,6 @@ pipeline:
 	assert.Equal(t, "eval:primary-v1", step.cfg.EvalQueue)
 	assert.Equal(t, "eval:shadow-v2", m.EvalQueue)
 	assert.InDelta(t, 0.5, m.trafficFraction(), 1e-9)
-	assert.True(t, m.WaitForResponse)
 	assert.Equal(t, int64(120), m.TimeoutSeconds)
 	assert.Equal(t, "shadow", m.Headers["x-llm-d-pool"])
 	assert.Equal(t, "qwen-v2", m.targetModel("qwen"))
@@ -419,110 +417,39 @@ func TestMirroringEnqueueAndFetchNoDoubleCount(t *testing.T) {
 	}), 1e-9)
 }
 
-func TestMirroringWaitWithAndWithoutWaitForResponse(t *testing.T) {
-	t.Run("wait_for_response=false returns immediately on primary completion", func(t *testing.T) {
-		step, primaryRDB, shadowRDB := newMirrorTestStep(t, map[string]any{"wait_for_response": false}, nil)
-		reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"wait-fast"}`, map[string]string{
-			defaultModeHeader:   "wait",
-			defaultTenantHeader: "team-a",
-		})
-		reqCtx.RequestID = "req-wait-nowait"
-
-		// Pre-populate primary result; shadow has NOT completed yet.
-		pRes, err := json.Marshal(api.ResultMessage{StatusCode: 200, Payload: `{"choices":[{"text":"primary-fast"}]}`})
-		require.NoError(t, err)
-		require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", "req-wait-nowait"), string(pRes)).Err())
-
-		start := time.Now()
-		err = step.Execute(t.Context(), reqCtx)
-		require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
-		assert.Less(t, time.Since(start), 500*time.Millisecond)
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Contains(t, rec.Body.String(), "primary-fast")
-
-		// Wait for async submit worker to write metadata before shadow finishes.
-		require.Eventually(t, func() bool {
-			n, err := primaryRDB.Exists(t.Context(), mirrorMetaKey(envelopeID("team-a", "req-wait-nowait"))).Result()
-			return err == nil && n == 1
-		}, 2*time.Second, 20*time.Millisecond)
-
-		pushShadowResultFor(t, shadowRDB, "team-a", "req-wait-nowait", `{"choices":[{"text":"shadow-later"}]}`)
-		pEval := readEvalRecord(t, primaryRDB, defaultPrimaryEvalQueue, "team-a", "req-wait-nowait")
-		sEval := readEvalRecord(t, primaryRDB, defaultShadowEvalQueue, "team-a", "req-wait-nowait")
-		assert.JSONEq(t, `{"model":"test-model","prompt":"wait-fast"}`, pEval.RequestPayload)
-		assert.Contains(t, pEval.Payload, "primary-fast")
-		assert.JSONEq(t, `{"model":"test-model","prompt":"wait-fast"}`, sEval.RequestPayload)
-		assert.Contains(t, sEval.Payload, "shadow-later")
+func TestMirroringWaitModeReturnsOnPrimaryCompletion(t *testing.T) {
+	step, primaryRDB, shadowRDB := newMirrorTestStep(t, nil, nil)
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"wait-fast"}`, map[string]string{
+		defaultModeHeader:   "wait",
+		defaultTenantHeader: "team-a",
 	})
+	reqCtx.RequestID = "req-wait-nowait"
 
-	t.Run("wait_for_response=true holds until shadow result arrives then returns primary response", func(t *testing.T) {
-		coordmetrics.Reset()
-		reg := prometheus.NewRegistry()
-		require.NoError(t, coordmetrics.Register(reg))
+	// Pre-populate primary result; shadow has NOT completed yet.
+	pRes, err := json.Marshal(api.ResultMessage{StatusCode: 200, Payload: `{"choices":[{"text":"primary-fast"}]}`})
+	require.NoError(t, err)
+	require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", "req-wait-nowait"), string(pRes)).Err())
 
-		step, primaryRDB, shadowRDB := newMirrorTestStep(t, map[string]any{"wait_for_response": true}, nil)
-		reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"wait-both"}`, map[string]string{
-			defaultModeHeader:   "wait",
-			defaultTenantHeader: "team-a",
-		})
-		reqCtx.RequestID = "req-wait-both"
+	start := time.Now()
+	err = step.Execute(t.Context(), reqCtx)
+	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "primary-fast")
 
-		pRes, err := json.Marshal(api.ResultMessage{StatusCode: 200, Payload: `{"choices":[{"text":"primary-held"}]}`})
-		require.NoError(t, err)
-		require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", "req-wait-both"), string(pRes)).Err())
+	// Wait for async submit worker to write metadata before shadow finishes.
+	require.Eventually(t, func() bool {
+		n, err := primaryRDB.Exists(t.Context(), mirrorMetaKey(envelopeID("team-a", "req-wait-nowait"))).Result()
+		return err == nil && n == 1
+	}, 2*time.Second, 20*time.Millisecond)
 
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			pushShadowResultFor(t, shadowRDB, "team-a", "req-wait-both", `{"choices":[{"text":"shadow-held"}]}`)
-		}()
-
-		start := time.Now()
-		err = step.Execute(t.Context(), reqCtx)
-		elapsed := time.Since(start)
-		require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
-		assert.GreaterOrEqual(t, elapsed, 250*time.Millisecond)
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Contains(t, rec.Body.String(), "primary-held")
-		assert.NotContains(t, rec.Body.String(), "shadow-held")
-
-		pEval := readEvalRecord(t, primaryRDB, defaultPrimaryEvalQueue, "team-a", "req-wait-both")
-		sEval := readEvalRecord(t, primaryRDB, defaultShadowEvalQueue, "team-a", "req-wait-both")
-		assert.JSONEq(t, `{"model":"test-model","prompt":"wait-both"}`, pEval.RequestPayload)
-		assert.JSONEq(t, `{"model":"test-model","prompt":"wait-both"}`, sEval.RequestPayload)
-		assert.Contains(t, sEval.Payload, "shadow-held")
-		assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_wait_outcomes_total", map[string]string{
-			"outcome": "completed",
-		}), 1e-9)
-	})
-
-	t.Run("wait_for_response=true still returns primary response when shadow times out", func(t *testing.T) {
-		coordmetrics.Reset()
-		reg := prometheus.NewRegistry()
-		require.NoError(t, coordmetrics.Register(reg))
-
-		step, primaryRDB, _ := newMirrorTestStep(
-			t,
-			map[string]any{"wait_for_response": true},
-			map[string]any{"timeouts": map[string]any{"wait": map[string]any{"default_seconds": 1}}},
-		)
-		reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"wait-shadow-timeout"}`, map[string]string{
-			defaultModeHeader:   "wait",
-			defaultTenantHeader: "team-a",
-		})
-		reqCtx.RequestID = "req-wait-timeout"
-
-		pRes, err := json.Marshal(api.ResultMessage{StatusCode: 200, Payload: `{"choices":[{"text":"primary-survived-shadow-timeout"}]}`})
-		require.NoError(t, err)
-		require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", "req-wait-timeout"), string(pRes)).Err())
-
-		err = step.Execute(t.Context(), reqCtx)
-		require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Contains(t, rec.Body.String(), "primary-survived-shadow-timeout")
-		assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_wait_outcomes_total", map[string]string{
-			"outcome": "timeout",
-		}), 1e-9)
-	})
+	pushShadowResultFor(t, shadowRDB, "team-a", "req-wait-nowait", `{"choices":[{"text":"shadow-later"}]}`)
+	pEval := readEvalRecord(t, primaryRDB, defaultPrimaryEvalQueue, "team-a", "req-wait-nowait")
+	sEval := readEvalRecord(t, primaryRDB, defaultShadowEvalQueue, "team-a", "req-wait-nowait")
+	assert.JSONEq(t, `{"model":"test-model","prompt":"wait-fast"}`, pEval.RequestPayload)
+	assert.Contains(t, pEval.Payload, "primary-fast")
+	assert.JSONEq(t, `{"model":"test-model","prompt":"wait-fast"}`, sEval.RequestPayload)
+	assert.Contains(t, sEval.Payload, "shadow-later")
 }
 
 func TestMirroringTrafficFractionZeroSkipsAll(t *testing.T) {
@@ -698,16 +625,14 @@ func TestMirroringCrossReplicaMetadataRecovery(t *testing.T) {
 }
 
 type memoryEvalTransport struct {
-	mu                sync.Mutex
-	records           map[string]map[string]EvalRecord
-	lookupUnsupported bool
-	closed            atomic.Bool
+	mu      sync.Mutex
+	records map[string]map[string]EvalRecord
+	closed  atomic.Bool
 }
 
-func newMemoryEvalTransport(lookupUnsupported bool) *memoryEvalTransport {
+func newMemoryEvalTransport() *memoryEvalTransport {
 	return &memoryEvalTransport{
-		records:           make(map[string]map[string]EvalRecord),
-		lookupUnsupported: lookupUnsupported,
+		records: make(map[string]map[string]EvalRecord),
 	}
 }
 
@@ -721,25 +646,15 @@ func (m *memoryEvalTransport) store(_ context.Context, queue, entryKey string, r
 	return nil
 }
 
-func (m *memoryEvalTransport) exists(_ context.Context, queue, entryKey string) (bool, error) {
-	if m.lookupUnsupported {
-		return false, errEvalLookupUnsupported
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.records[queue][entryKey]
-	return ok, nil
-}
-
 func (m *memoryEvalTransport) close() error {
 	m.closed.Store(true)
 	return nil
 }
 
-func (m *memoryEvalTransport) get(queue, tenant, requestID string) (EvalRecord, bool) {
+func (m *memoryEvalTransport) get(queue, entryKey string) (EvalRecord, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rec, ok := m.records[queue][envelopeID(tenant, requestID)]
+	rec, ok := m.records[queue][entryKey]
 	return rec, ok
 }
 
@@ -810,7 +725,7 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 		assert.False(t, existsInPrimary)
 	})
 
-	t.Run("custom registered evalTransport replaces Redis and supports write-only wait_for_response", func(t *testing.T) {
+	t.Run("custom registered evalTransport replaces Redis", func(t *testing.T) {
 		const transportName = "test-custom-memory-writeonly"
 		var created *memoryEvalTransport
 		var gotTag string
@@ -818,7 +733,7 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 			if tag, ok := params["tag"].(string); ok {
 				gotTag = tag
 			}
-			created = newMemoryEvalTransport(true)
+			created = newMemoryEvalTransport()
 			return created, nil
 		})
 		t.Cleanup(func() {
@@ -829,7 +744,7 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 
 		step, primaryRDB, shadowRDB := newMirrorTestStep(
 			t,
-			map[string]any{"wait_for_response": true},
+			nil,
 			map[string]any{
 				"eval_transport": map[string]any{
 					"type":   transportName,
@@ -850,27 +765,30 @@ func TestEvalTransportPluggableCustomAndDedicatedRedis(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", "req-custom-1"), string(pRes)).Err())
 
-		go func() {
-			time.Sleep(150 * time.Millisecond)
-			pushShadowResultFor(t, shadowRDB, "team-a", "req-custom-1", `{"choices":[{"text":"shadow-custom"}]}`)
-		}()
-
 		err = step.Execute(t.Context(), reqCtx)
 		require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Contains(t, rec.Body.String(), "primary-custom")
 
 		require.Eventually(t, func() bool {
-			pEval, ok := created.get(defaultPrimaryEvalQueue, "team-a", "req-custom-1")
-			return ok && pEval.RequestPayload != ""
+			n, err := primaryRDB.Exists(t.Context(), mirrorMetaKey(envelopeID("team-a", "req-custom-1"))).Result()
+			return err == nil && n == 1
+		}, 2*time.Second, 20*time.Millisecond)
+		pushShadowResultFor(t, shadowRDB, "team-a", "req-custom-1", `{"choices":[{"text":"shadow-custom"}]}`)
+
+		entryKey := envelopeID("team-a", "req-custom-1")
+		require.Eventually(t, func() bool {
+			_, pOK := created.get(defaultPrimaryEvalQueue, entryKey)
+			_, sOK := created.get(defaultShadowEvalQueue, entryKey)
+			return pOK && sOK
 		}, 2*time.Second, 20*time.Millisecond)
 
-		pEval, ok := created.get(defaultPrimaryEvalQueue, "team-a", "req-custom-1")
+		pEval, ok := created.get(defaultPrimaryEvalQueue, entryKey)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"model":"test-model","prompt":"custom-transport"}`, pEval.RequestPayload)
 		assert.Contains(t, pEval.Payload, "primary-custom")
 
-		sEval, ok := created.get(defaultShadowEvalQueue, "team-a", "req-custom-1")
+		sEval, ok := created.get(defaultShadowEvalQueue, entryKey)
 		require.True(t, ok)
 		assert.JSONEq(t, `{"model":"test-model","prompt":"custom-transport"}`, sEval.RequestPayload)
 		assert.Contains(t, sEval.Payload, "shadow-custom")

@@ -156,10 +156,6 @@ func (t *redisEvalTransport) store(ctx context.Context, queue, entryKey string, 
 	return nil
 }
 
-func (t *redisEvalTransport) exists(ctx context.Context, queue, entryKey string) (bool, error) {
-	return t.rdb.HExists(ctx, queue, entryKey).Result()
-}
-
 func (t *redisEvalTransport) close() error {
 	if t.owned && t.rdb != nil {
 		return t.rdb.Close()
