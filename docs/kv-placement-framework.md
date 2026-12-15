@@ -31,7 +31,7 @@ vLLM accepts KV hints on a request. The hints travel in the KV hint envelope, th
 | Prefix | Handled by | Actions | Status |
 | :---- | :---- | :---- | :---- |
 | `cpu.*` | vLLM's CPU offload tier | `cpu.retain`, `cpu.release`, `cpu.invalidate` | Merged (vLLM #70151, #71189) |
-| `kv.*` | A secondary tier. vLLM forwards these untouched (vLLM #53624). | `kv.fetch`, `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain`, `kv.invalidate` | At least one secondary tier handles `kv.fetch` in the version vLLM CI pins today. Its main branch implements the rest. |
+| `kv.*` | A secondary tier. vLLM forwards these untouched (vLLM #53624). | `kv.fetch`, `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain`, `kv.invalidate` | Implemented by at least one secondary tier. vLLM needs no change for them, since it only forwards. |
 | `vllm.*` | vLLM's own tiers: GPU, CPU or storage | `vllm.set_priority`, `vllm.clear_priority` | Open (vLLM #59714). vLLM #38514 implements them for GPU memory, and it is open too. |
 
 - **A CPU-tier lease protects blocks from eviction for a time to live.** It carries no priority. `cpu.retain` grants a lease. `cpu.release` clears the lease and leaves the blocks to normal eviction. `cpu.invalidate` drops the blocks.
