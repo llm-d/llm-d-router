@@ -81,3 +81,52 @@ plugins:
 		})
 	}
 }
+
+func TestKVEventsSourceStampSessionIDConfigLoad(t *testing.T) {
+	for name, tc := range map[string]struct {
+		params    string
+		wantStamp bool
+	}{
+		"sglang_default_off": {
+			params:    "engineType: sglang",
+			wantStamp: false,
+		},
+		"sglang_opt_in": {
+			params:    "engineType: sglang\n      stampSessionID: true",
+			wantStamp: true,
+		},
+		"vllm_opt_out": {
+			params:    "stampSessionID: false",
+			wantStamp: false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opts := runserver.NewOptions()
+			opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - type: %s
+    name: events
+    parameters:
+      %s
+  - type: max-score-picker
+  - type: single-profile-handler
+`, srckvevents.PluginType, tc.params)
+			opts.PoolName = "kv-events-pool"
+			opts.AllowExperimentalPlugins = true
+
+			r := NewRunner()
+			rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+			require.NoError(t, err)
+			ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
+			_, err = r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
+			require.NoError(t, err)
+
+			source, ok := r.PluginHandle.Plugin("events").(*srckvevents.Source)
+			require.True(t, ok, "plugin events must be a %s", srckvevents.PluginType)
+			require.Equal(t, tc.wantStamp, source.StampSessionID())
+		})
+	}
+}

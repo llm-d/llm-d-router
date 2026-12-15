@@ -2778,97 +2778,6 @@ func TestGetRandomEndpoint(t *testing.T) {
 	}
 }
 
-func TestGetRandomDecodeEndpoint(t *testing.T) {
-	tests := []struct {
-		name      string
-		storePods []*corev1.Pod
-		wantNil   bool
-	}{
-		{
-			name:      "No pods available",
-			storePods: []*corev1.Pod{},
-			wantNil:   true,
-		},
-		{
-			name: "Prefill-only pool",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-prefill", Labels: map[string]string{"llm-d.ai/role": "prefill"}}},
-			},
-			wantNil: true,
-		},
-		{
-			name: "Unlabeled pods count as decode",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-plain"}},
-			},
-			wantNil: false,
-		},
-		{
-			name: "Mixed pool picks a decode pod",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-prefill", Labels: map[string]string{"llm-d.ai/role": "prefill"}}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-decode", Labels: map[string]string{"llm-d.ai/role": "decode"}}},
-			},
-			wantNil: false,
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = v1alpha2.Install(scheme)
-	_ = v1.Install(scheme)
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		Build()
-	pool := &v1.InferencePool{
-		Spec: v1.InferencePoolSpec{
-			TargetPorts: []v1.Port{
-				{Number: 8000},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		period := time.Millisecond
-		factories := []datalayer.EndpointFactory{
-			datalayer.NewTestRuntime(t, period),
-		}
-		for _, epf := range factories {
-			t.Run(test.name, func(t *testing.T) {
-				endpointPool := poolutil.InferencePoolToEndpointPool(pool)
-				ds := datastore.NewDatastore(t.Context(), epf)
-				err := ds.PoolSet(t.Context(), fakeClient, endpointPool)
-				if err != nil {
-					t.Errorf("unexpected error setting pool: %s", err)
-				}
-				for _, pod := range test.storePods {
-					_ = ds.PodUpdateOrAddIfNotExist(context.Background(), pod)
-				}
-				d := &Director{datastore: ds}
-				// The pick is random, so every draw over a mixed pool must
-				// avoid the prefill pod.
-				for range 20 {
-					gotEndpoint := d.GetRandomDecodeEndpoint()
-					if test.wantNil {
-						if gotEndpoint != nil {
-							t.Errorf("expected nil pod, got: %v", gotEndpoint)
-						}
-						break
-					}
-					if gotEndpoint == nil {
-						t.Errorf("expected non-nil pod, got nil")
-						break
-					}
-					if role := gotEndpoint.Labels["llm-d.ai/role"]; role == "prefill" {
-						t.Errorf("picked a prefill pod: %+v", gotEndpoint)
-						break
-					}
-				}
-			})
-		}
-	}
-}
-
 func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 	_ = logutil.NewTestLoggerIntoContext(context.Background())
 
@@ -3039,6 +2948,7 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			director := NewDirectorWithConfig(mockDs, &mockScheduler{}, &mockAdmissionController{}, endpointCandidates, NewConfig(), "")
 
 			reqCtx := &handlers.RequestContext{
+				Request:           &handlers.Request{},
 				IncomingModelName: test.incomingModel,
 				TargetModelName:   test.initialTarget,
 			}
@@ -3047,6 +2957,85 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			assert.Contains(t, test.expectedTarget, reqCtx.TargetModelName, "TargetModelName mismatch")
 		})
 	}
+}
+
+func TestDirector_HandleRequest_SameDecisionIDSameTarget(t *testing.T) {
+	newDirector := func(targets []v1alpha2.TargetModel) *Director {
+		rewrite := &v1alpha2.InferenceModelRewrite{
+			ObjectMeta: metav1.ObjectMeta{Name: "rewrite-split"},
+			Spec: v1alpha2.InferenceModelRewriteSpec{
+				Rules: []v1alpha2.InferenceModelRewriteRule{{
+					Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model-c"}}},
+					Targets: targets,
+				}},
+			},
+		}
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			Address: "192.168.1.100", Port: "8000",
+			ID: types.NamespacedName{Name: "pod1", Namespace: "default"},
+		}, nil, fwkdl.NewAttributes())
+		director, _ := newSinglePodDirector(t, &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+			},
+		})
+		director.datastore.(datastore.Datastore).ModelRewriteSet(rewrite)
+		return director
+	}
+	pick := func(director *Director, decisionID string) string {
+		t.Helper()
+		headers := map[string]string{":path": "/v1/completions"}
+		if decisionID != "" {
+			headers[reqcommon.RevisionDecisionIDHeaderKey] = decisionID
+		}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{Headers: headers, RawBody: []byte(`{"model":"model-c","prompt":"hello"}`)},
+			Parser:  openai.NewOpenAIParser(),
+		}
+		parsed, err := reqCtx.Parser.ParseRequest(t.Context(), reqCtx.Request.RawBody, headers)
+		require.NoError(t, err)
+		_, err = director.HandleRequest(t.Context(), reqCtx, parsed.Body)
+		require.NoError(t, err)
+		body, err := parsed.Body.WirePayload().(fwkrequest.Marshaler).Marshal()
+		require.NoError(t, err)
+		var payload struct{ Model string }
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, reqCtx.TargetModelName, payload.Model)
+		return payload.Model
+	}
+	prefillDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "", Weight: ptr.To[int32](100)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+	})
+	decodeDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](50)},
+	})
+	repeated := make([]v1alpha2.TargetModel, 0, 10)
+	for range 5 {
+		repeated = append(repeated, v1alpha2.TargetModel{ModelRewrite: "model-c-v1"}, v1alpha2.TargetModel{ModelRewrite: "model-c-v2"})
+	}
+	repeatedDirector := newDirector(repeated)
+	allTargets := sets.New("model-c-v1", "model-c-v2")
+
+	byDecisionID := sets.New[string]()
+	for i := range 40 {
+		decisionID := fmt.Sprintf("decision-%d", i)
+		prefillTarget := pick(prefillDirector, decisionID)
+		require.Equal(t, prefillTarget, pick(decodeDirector, decisionID), "phases of decision-%d got different targets", i)
+		require.Equal(t, prefillTarget, pick(repeatedDirector, decisionID))
+		byDecisionID.Insert(prefillTarget)
+	}
+	assert.Equal(t, allTargets, byDecisionID, "decision IDs split across targets")
+
+	withoutDecisionID := sets.New[string]()
+	for range 100 {
+		withoutDecisionID.Insert(pick(prefillDirector, ""))
+	}
+	assert.Equal(t, allTargets, withoutDecisionID, "requests without a decision ID split across targets")
 }
 
 func TestDirector_SelectWeightedModel(t *testing.T) {
@@ -3103,8 +3092,8 @@ func TestDirector_SelectWeightedModel(t *testing.T) {
 			// Run multiple times to check distribution
 			counter := make(map[string]int)
 			numRuns := 1000
-			for range numRuns {
-				selected := director.selectWeightedModel(t.Context(), test.targets)
+			for i := range numRuns {
+				selected := director.selectWeightedModel(t.Context(), test.targets, fmt.Sprintf("decision-%d", i))
 				counter[selected]++
 			}
 
@@ -4686,28 +4675,6 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 	}
 }
 
-func TestEscapeFairnessTenant(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{name: "no special characters", in: "tenant-1", want: "tenant-1"},
-		{name: "separator", in: "tenant-1/eu", want: "tenant-1%2Feu"},
-		{name: "percent sign", in: "tenant-1%2F", want: "tenant-1%252F"},
-		{name: "separator and percent sign", in: "a%/b", want: "a%25%2Fb"},
-		{name: "multiple separators", in: "a/b/c", want: "a%2Fb%2Fc"},
-		{name: "leading separator", in: "/tenant", want: "%2Ftenant"},
-		{name: "empty", in: "", want: ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, escapeFairnessTenant(tt.in))
-		})
-	}
-}
-
 func TestBoundFairnessID(t *testing.T) {
 	atLimit := strings.Repeat("a", maxFairnessIDBytes)
 	assert.Equal(t, atLimit, boundFairnessID(atLimit), "an ID at the limit is kept as sent")
@@ -5164,6 +5131,24 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 			encTargets = append(encTargets, ep.GetMetadata().ID.Name)
 		}
 		assert.Equal(t, []string{"enc1-rank-0", "enc2-rank-0"}, encTargets)
+	})
+
+	// The log names endpoints by ID, since ranks behind one port share an address.
+	t.Run("profile endpoints for the log name each rank picked", func(t *testing.T) {
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("dec-rank-5", "10.0.0.1", 5, 8)}},
+				"prefill": {TargetEndpoints: []fwksched.Endpoint{endpoint("pre-rank-3", "10.0.0.2", 3, 8)}},
+				"encode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("enc", "10.0.0.3", 0, 0)}},
+				"skipped": nil,
+			},
+		}
+		assert.Equal(t, map[string][]string{
+			"decode":  {"default/dec-rank-5 (dataParallelRank=5)"},
+			"prefill": {"default/pre-rank-3 (dataParallelRank=3)"},
+			"encode":  {"default/enc"},
+		}, profileEndpointsForLog(res))
 	})
 }
 

@@ -30,22 +30,49 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
+// RequestHeader marks the request as pending for its session before flow
+// control, so Pick does not pause or sweep the session while a turn waits in
+// any queue or priority band.
+func (a *ThunderAgent) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
+	id := sessionID(request)
+	if id == "" || request.RequestID == "" {
+		return nil
+	}
+	a.mgr.recordPending(id, request.RequestID)
+	return nil
+}
+
+// RequestAbandoned ends the pending state of a request that leaves before
+// PreRequest, such as a flow-control rejection or cancellation.
+func (a *ThunderAgent) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" {
+		return
+	}
+	a.mgr.releasePending(request.RequestID)
+}
+
 // PreRequest adds the request's estimated prompt tokens to its session's
 // in-flight tokens, binds the session to the picked endpoint, and stashes the
 // estimate on the request for ResponseBody to remove. A session can have
 // several turns in flight at once (parallel sub-agents), so each turn charges
 // and later removes only its own estimate.
 func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error {
+	if request == nil {
+		return nil
+	}
 	id := sessionID(request)
 	if id == "" {
+		a.mgr.releasePending(request.RequestID)
 		return nil
 	}
 	endpoint := pickedEndpoint(schedulingResult)
 	if endpoint == nil {
+		a.mgr.releasePending(request.RequestID)
 		return nil
 	}
 	md := endpoint.GetMetadata()
 	if md == nil {
+		a.mgr.releasePending(request.RequestID)
 		return nil
 	}
 	capacity := a.endpointCapacity(endpoint.GetMetrics())
@@ -53,6 +80,7 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 	now := time.Now()
 	m := a.mgr
 	m.mu.Lock()
+	m.releasePendingLocked(request.RequestID)
 	movedFrom := ""
 	if prev, ok := m.sessions[id]; ok && prev.class() == classAdmitted && prev.endpoint.id != md.ID.String() {
 		movedFrom = prev.endpoint.id

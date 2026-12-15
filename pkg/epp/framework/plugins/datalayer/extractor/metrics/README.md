@@ -26,11 +26,12 @@ The Core Metrics Extractor is a data layer plugin responsible for extracting mod
 
 A model server that runs several engines in one Pod exposes one series per engine, distinguished by a label such as `engine`. vLLM data parallelism with internal load balancing is one example. The pod-level attributes cover every series that matches the metric spec:
 
--   `WaitingQueueSize` and `RunningRequestsSize` are the sum over the matching series, so both count requests for the whole Pod. The utilization detector's scrape-lag credit compares their sum with the Pod's in-flight request count, and queue-depth thresholds apply to the Pod total.
+-   `WaitingQueueSize` and `RunningRequestsSize` are the sum over the matching series, so both count requests for the whole Pod. The utilization detector's scrape-lag credit compares their sum with the Pod's in-flight request count, and queue-depth thresholds apply to the Pod total. For the built-in `sglang` config, when matching series carry `dp_rank` alongside intra-shard parallelism labels (`pp_rank`, `tp_rank`, `moe_ep_rank`, such as with `--enable-metrics-for-all-schedulers`), summing collapses replicas sharing all other labels to the lowest `(pp_rank, tp_rank, moe_ep_rank)` tuple so each logical data-parallel shard is counted once while preserving distinct shards on Attention-DP builds that omit `dp_rank`.
 -   `KVCacheUsagePercent` is the maximum over the matching series: the engine closest to its limit describes the Pod, and the value stays a fraction.
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
 -   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
+-   The SGLang decode prealloc queue attribute (`sglang_decode_prealloc_queue_reqs`) is the sum over the matching series, so it covers every engine rank of the Pod.
 
 An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
 
@@ -88,6 +89,8 @@ No built-in plugin reads these attributes by default. `endpoint-attribute-scorer
 
 The built-in `vllm` config stores the number of open WebSocket connections as the `ActiveWebSockets` scalar attribute, read from `vllm:websocket_connections_active`. vLLM reports this metric only when the served model supports the realtime endpoint (`/v1/realtime`). An endpoint that has never reported it has no `ActiveWebSockets` attribute. To drop endpoints above a connection limit, use the [endpoint attribute filter](../../../scheduling/filter/endpointattribute/README.md) with `attributeKey: ActiveWebSockets`.
 
+The built-in `sglang` config stores the number of decode requests waiting on KV preallocation as the `sglang_decode_prealloc_queue_reqs` scalar attribute (`SGLangDecodePreallocQueueReqsDataKey`), read from `sglang:num_decode_prealloc_queue_reqs{priority=""}` with `aggregation: sum` and `optional: true`. SGLang reports this metric only on disaggregated decode workers; unified and prefill-only workers omit it without an extraction error, and an endpoint that has never reported it has no `sglang_decode_prealloc_queue_reqs` attribute. Consumers can read it via `endpoint-attribute-scorer` (`attributeKey: sglang_decode_prealloc_queue_reqs`) or `endpoint-attribute-filter` (`attribute: sglang_decode_prealloc_queue_reqs`).
+
 ## Configuration
 
 The plugin config supports:
@@ -106,7 +109,9 @@ The plugin config supports:
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
-    A selector supports exact label matching (`label="value"`) and excluding one label value (`label!="value"`). As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
+    A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    Configuration fails to load if a selector repeats the same label and operator with different values.
+    As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.
     With `aggregation: sum`, the extractor adds the values of every Prometheus series that matches metricSpec.
     An engineConfig named after a built-in engine replaces that built-in config, including its `customMetrics`.
