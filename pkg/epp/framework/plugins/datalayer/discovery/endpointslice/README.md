@@ -97,7 +97,7 @@ the EPP's `--kubeconfig` flag, then `$KUBECONFIG`, then the in-cluster config.
   (`<statefulset>-<ordinal>`) name for the leader election lease, metrics and
   flow-control scope. Set `--epp-identity` or `--pool-name` to run without `POD_NAME`, such as with
   `--kubeconfig` outside the cluster, or to keep one name across workloads.
-  `--validate-config` runs offline without either.
+  `--validate-config` runs offline without any of them.
 
 ### Examples
 
