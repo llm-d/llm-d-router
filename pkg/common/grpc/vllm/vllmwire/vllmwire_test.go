@@ -687,9 +687,6 @@ func TestScanGenerateRequestMalformed(t *testing.T) {
 		"kv transfer body":        wrapKV(protowire.AppendBytes(protowire.AppendTag(nil, kvTransferParams, protowire.BytesType), []byte{0x80})),
 		"token_ids body":          protowire.AppendBytes(protowire.AppendTag(nil, reqTokenIDs, protowire.BytesType), []byte{0x80}),
 		"media body":              protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType), []byte{0x80}),
-		// A malformed features body is rejected at scan time, so the
-		// MediaMetadataOnly rewrite, which re-encodes features, never
-		// meets one.
 		"media features body": protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType),
 			protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType), []byte{0x80})),
 		"num_sequences bytes": protowire.AppendBytes(protowire.AppendTag(nil, reqSampling, protowire.BytesType), protowire.AppendString(protowire.AppendTag(nil, samplingNumSequences, protowire.BytesType), "x")),
@@ -736,20 +733,6 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 	wantEC := mustStruct(t, map[string]any{
 		"ec_connector_extra": map[string]any{"keys": []any{"mm-hash-1", "mm-hash-2"}},
 	})
-	metadataOnlyMedia := func(items []*vllmpb.MediaItem) []*vllmpb.MediaItem {
-		out := make([]*vllmpb.MediaItem, len(items))
-		for i, item := range items {
-			cp := proto.Clone(item).(*vllmpb.MediaItem)
-			switch src := cp.Source.(type) {
-			case *vllmpb.MediaItem_Features:
-				src.Features.Kwargs = nil
-			default:
-				cp.Source = nil
-			}
-			out[i] = cp
-		}
-		return out
-	}
 
 	tests := []struct {
 		name string
@@ -779,19 +762,6 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 				r.Response = nil
 				r.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, nixlPrefillKV())}
 				r.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: wantEC}
-			},
-		},
-		{
-			name: "prefill after encode keeps media metadata only",
-			base: orig,
-			opts: LegOptions{CapSingleToken: true, Media: MediaMetadataOnly, KVTransferParams: nixlPrefillKV()},
-			want: func(r *vllmpb.GenerateRequest) {
-				r.Stopping.MaxNewTokens = 1
-				r.Stopping.MinNewTokens = 0
-				r.Response = nil
-				r.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: mustStruct(t, nixlPrefillKV())}
-				r.Kv.EcTransferParamsEncoding = nil
-				r.Media = metadataOnlyMedia(r.Media)
 			},
 		},
 		{
@@ -869,7 +839,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 		payload = protowire.AppendFixed64(protowire.AppendTag(payload, 101, protowire.Fixed64Type), 42)
 		scanned, err := ScanGenerateRequest(payload)
 		require.NoError(t, err)
-		for _, mode := range []MediaMode{MediaAll, MediaMetadataOnly, MediaNone} {
+		for _, mode := range []MediaMode{MediaAll, MediaNone} {
 			framed, err := scanned.Frame(LegOptions{Media: mode, CapSingleToken: true, RequestID: "x"})
 			require.NoError(t, err)
 			got := decodeRequestFrame(t, framed)
@@ -888,7 +858,7 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 	t.Run("unknown media mode", func(t *testing.T) {
 		scanned, err := ScanGenerateRequest(mustMarshal(t, orig))
 		require.NoError(t, err)
-		_, err = scanned.FrameSegments(LegOptions{Media: MediaMode(9)})
+		_, err = scanned.FrameSegments(LegOptions{Media: MediaMode(2)})
 		require.Error(t, err)
 	})
 
@@ -1076,19 +1046,6 @@ func TestFrameSegmentsMediaOverride(t *testing.T) {
 	require.Equal(t, "content-0", items[0].UUID)
 	require.Equal(t, "content-1", items[1].UUID)
 
-	// MediaMetadataOnly applies on top of the overrides.
-	metaFramed, err := scanned.Frame(LegOptions{Media: MediaMetadataOnly})
-	require.NoError(t, err)
-	got := decodeRequestFrame(t, metaFramed)
-	require.Len(t, got.Media, 3)
-	require.Equal(t, "content-0", got.Media[0].GetUuid())
-	require.Nil(t, got.Media[0].Source)
-	require.Equal(t, "image/png", got.Media[0].GetMimeType())
-	require.Nil(t, got.Media[1].Source)
-	require.Nil(t, got.Media[2].GetFeatures().Kwargs)
-	require.Equal(t, "hash-vid", got.Media[2].GetFeatures().GetMmHash())
-	require.Equal(t, uint64(1), got.Media[2].GetFeatures().GetOffset())
-
 	// Restore client bytes.
 	require.NoError(t, scanned.SetMediaBodies(nil))
 	framed, err = scanned.Frame(LegOptions{})
@@ -1114,18 +1071,21 @@ func TestFrameSegmentsAllocations(t *testing.T) {
 		_, _ = req.FrameSegments(LegOptions{Media: MediaNone, RequestID: "override"})
 	}), 2.0, "MediaNone with request id override")
 
-	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
-		_, _ = req.FrameSegments(LegOptions{Media: MediaMetadataOnly, CapSingleToken: true})
-	}), 2.0, "MediaMetadataOnly: the media segment is counted in the segments slice")
-
 	prepared := &PreparedPrompt{TokenIDsPacked: []byte{1, 2}, MediaBodies: [][]byte{mustMarshal(t, promptMediaItems()[0])}}
+	preparedKV := LegOptions{PreparedPrompt: prepared, CapSingleToken: true, KVTransferParams: kv}
+	_, err = req.FrameSegments(preparedKV)
+	require.NoError(t, err)
+	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+		_, _ = req.FrameSegments(preparedKV)
+	}), 2.0, "prepared prompt with NIXL KV")
+
 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
 		_, _ = req.FrameSegments(LegOptions{PreparedPrompt: prepared, CapSingleToken: true})
 	}), 2.0, "prepared prompt: segments slice plus scratch buffer")
 
 	// Every scratch-buffer segment is capped so a caller append cannot write
 	// into the next segment.
-	segs, err := req.FrameSegments(LegOptions{Media: MediaMetadataOnly, RequestID: "override", CapSingleToken: true})
+	segs, err := req.FrameSegments(LegOptions{PreparedPrompt: prepared, RequestID: "override", CapSingleToken: true})
 	require.NoError(t, err)
 	for i, seg := range segs {
 		if len(seg) > 0 && bytes.Contains(payload, seg) {
@@ -2034,13 +1994,14 @@ func BenchmarkFrameSegments(b *testing.B) {
 		"remote_host":       "10.0.0.8",
 		"remote_port":       json.Number("5557"),
 	}
+	prepared := &PreparedPrompt{TokenIDsPacked: []byte{1, 2}, MediaBodies: [][]byte{mustMarshal(b, promptMediaItems()[0])}}
 	cases := []struct {
 		name string
 		opts LegOptions
 	}{
 		{"decode/MediaNone/NoKV", LegOptions{Media: MediaNone}},
 		{"encode/MediaAll/EC", LegOptions{CapSingleToken: true, ECTransferParams: map[string]any{"ec": map[string]any{"keys": []string{"a", "b"}}}}},
-		{"prefill/MediaMetadataOnly/NIXL", LegOptions{CapSingleToken: true, Media: MediaMetadataOnly, KVTransferParams: nixlPrefillKV()}},
+		{"prefill/PreparedPrompt/NIXL", LegOptions{CapSingleToken: true, PreparedPrompt: prepared, KVTransferParams: nixlPrefillKV()}},
 		{"decode/MediaNone/NIXL", LegOptions{Media: MediaNone, KVTransferParams: nixlDecodeKV}},
 		{"passthrough/MediaAll/RequestID", LegOptions{RequestID: "sidecar-uuid"}},
 	}

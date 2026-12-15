@@ -34,10 +34,6 @@ const (
 	MediaAll MediaMode = iota
 	// MediaNone drops every media item.
 	MediaNone
-	// MediaMetadataOnly keeps uuid, modality, mime_type, and features
-	// {identifier, offset, length, mm_hash, is_embed} and drops raw_bytes,
-	// data_uri, url, and features.kwargs.
-	MediaMetadataOnly
 )
 
 // LegOptions configures per-stage overrides when framing a GenerateRequest.
@@ -78,8 +74,7 @@ type legPlan struct {
 	kvStructLen     int
 	ecStructLen     int
 	emitKV          bool
-	mediaCopy       bool // media bytes are written into the scratch buffer
-	mediaLen        int  // total media bytes in the payload
+	mediaLen        int // total media bytes in the payload
 	tailLen         int
 	payloadLen      int
 }
@@ -143,21 +138,15 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 	}
 	switch {
 	case opts.Media == MediaNone:
-	case opts.Media != MediaAll && opts.Media != MediaMetadataOnly:
+	case opts.Media != MediaAll:
 		return legPlan{}, fmt.Errorf("vllmwire: unknown MediaMode %d", opts.Media)
 	case len(p.mediaBodies) > 0:
-		p.mediaCopy = true
 		for _, body := range p.mediaBodies {
 			n := mediaFieldSize(len(body))
 			if p.mediaLen > grpcframe.MaxPayloadLen-n {
 				return legPlan{}, fmt.Errorf("vllmwire: GenerateRequest: %w", grpcframe.ErrTooLarge)
 			}
 			p.mediaLen += n
-		}
-	case opts.Media == MediaMetadataOnly:
-		p.mediaCopy = true
-		for i := 0; i < r.media.count; i++ {
-			p.mediaLen += mediaFieldSize(mediaMetadataSize(r.mediaBody(i)))
 		}
 	default:
 		p.mediaLen = r.media.bytes
@@ -259,7 +248,7 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 	}
 
 	scratchLen := grpcframe.HeaderLen + p.requestIDLen + p.tailLen
-	if p.mediaCopy {
+	if len(p.mediaBodies) > 0 {
 		scratchLen += p.mediaLen
 	}
 	buf := make([]byte, grpcframe.HeaderLen, scratchLen)
@@ -277,7 +266,7 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 	if !opts.CapSingleToken && len(r.responseFields) != 0 {
 		segCap++
 	}
-	if p.mediaCopy {
+	if len(p.mediaBodies) > 0 {
 		segCap++
 	} else {
 		segCap += r.media.count
@@ -303,16 +292,14 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 
 	switch {
 	case opts.Media == MediaNone:
-	case !p.mediaCopy:
+	case len(p.mediaBodies) == 0:
 		for i := 0; i < r.media.count; i++ {
 			segs = append(segs, r.media.at(i))
 		}
 	default:
 		mark := len(buf)
-		buf = r.appendMedia(buf, p.mediaBodies)
-		if len(buf) > mark {
-			segs = append(segs, buf[mark:len(buf):len(buf)])
-		}
+		buf = appendMedia(buf, p.mediaBodies)
+		segs = append(segs, buf[mark:len(buf):len(buf)])
 	}
 
 	mark := len(buf)
@@ -342,19 +329,10 @@ func (r *Request) Frame(opts LegOptions) ([]byte, error) {
 	return out, nil
 }
 
-func (r *Request) appendMedia(dst []byte, bodies [][]byte) []byte {
-	if len(bodies) > 0 {
-		for _, body := range bodies {
-			dst = protowire.AppendTag(dst, reqMedia, protowire.BytesType)
-			dst = protowire.AppendBytes(dst, body)
-		}
-		return dst
-	}
-	for i := 0; i < r.media.count; i++ {
-		body := r.mediaBody(i)
+func appendMedia(dst []byte, bodies [][]byte) []byte {
+	for _, body := range bodies {
 		dst = protowire.AppendTag(dst, reqMedia, protowire.BytesType)
-		dst = protoscan.AppendLen(dst, mediaMetadataSize(body))
-		dst = appendMediaMetadata(dst, body)
+		dst = protowire.AppendBytes(dst, body)
 	}
 	return dst
 }
