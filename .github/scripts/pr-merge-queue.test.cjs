@@ -129,22 +129,40 @@ describe('evaluateAndEnqueue', () => {
     assert.equal(res.enqueued, true);
   });
 
-  for (const [name, labels, reviewOid, authorType] of [
-    ['approval_on_older_commit', ['re-approve'], 'oldsha', 'User'],
-    ['other_blocking_label', ['re-approve', 'hold'], 'deadbeef', 'User'],
-    ['approval_by_bot', ['re-approve'], 'deadbeef', 'Bot'],
+  const reApprove = { labels: { nodes: [{ name: 're-approve' }] } };
+  const approval = (oid, type = 'User') => ({
+    latestOpinionatedReviews: {
+      nodes: [{ state: 'APPROVED', author: { __typename: type }, commit: oid && { oid } }],
+    },
+  });
+  for (const [name, overrides, wantReason] of [
+    ['approval_on_older_commit', { ...reApprove, ...approval('oldsha') }, 'blocking_label'],
+    [
+      'other_blocking_label',
+      { labels: { nodes: [{ name: 're-approve' }, { name: 'hold' }] }, ...approval('deadbeef') },
+      'blocking_label',
+    ],
+    ['approval_by_bot', { ...reApprove, ...approval('deadbeef', 'Bot') }, 'blocking_label'],
+    [
+      'review_decision_not_approved',
+      { ...reApprove, ...approval('deadbeef'), reviewDecision: 'REVIEW_REQUIRED' },
+      'not_approved',
+    ],
+    [
+      'missing_head_oid_and_review_commit',
+      { ...reApprove, ...approval(null), headRefOid: undefined },
+      'blocking_label',
+    ],
+    [
+      'null_review_node',
+      { ...reApprove, latestOpinionatedReviews: { nodes: [null] } },
+      'blocking_label',
+    ],
   ]) {
     it(`keeps re-approve when ${name}`, async () => {
       const github = {
         graphql: async () => ({
-          repository: {
-            pullRequest: makePr({
-              labels: { nodes: labels.map((l) => ({ name: l })) },
-              latestOpinionatedReviews: {
-                nodes: [{ state: 'APPROVED', author: { __typename: authorType }, commit: { oid: reviewOid } }],
-              },
-            }),
-          },
+          repository: { pullRequest: makePr(overrides) },
         }),
         rest: {
           issues: {
@@ -164,7 +182,7 @@ describe('evaluateAndEnqueue', () => {
       });
 
       assert.equal(res.enqueued, false);
-      assert.equal(res.reason, 'blocking_label');
+      assert.equal(res.reason, wantReason);
     });
   }
 

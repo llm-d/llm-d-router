@@ -266,9 +266,10 @@ async function resolvePullRequestNumbers({ github, context }) {
 // A human approving review on the head commit satisfies `re-approve`. `PR Needs Rebase`
 // cannot remove the label on a fork PR review (read-only token), so the merge queue does.
 function isApprovedOnHead(pr) {
+  if (!pr.headRefOid) return false;
   return (pr.latestOpinionatedReviews?.nodes || []).some(
     (r) =>
-      r.state === 'APPROVED' &&
+      r?.state === 'APPROVED' &&
       r.author?.__typename === 'User' &&
       r.commit?.oid === pr.headRefOid
   );
@@ -348,16 +349,16 @@ async function evaluateAndEnqueue({
     return { enqueued: false, reason: 'blocking_label' };
   }
 
-  if ((pr.labels?.nodes || []).some((l) => l.name === RE_APPROVE_LABEL)) {
-    await removeLabelIfPresent(github, owner, repo, pull_number, RE_APPROVE_LABEL);
-    console.log(`Removed ${RE_APPROVE_LABEL} from PR #${pull_number}: approved on head commit.`);
-  }
-
   if (pr.reviewDecision !== 'APPROVED') {
     console.log(
       `PR #${pull_number} reviewDecision is ${pr.reviewDecision || 'NONE'}; skipping.`
     );
     return { enqueued: false, reason: 'not_approved' };
+  }
+
+  if ((pr.labels?.nodes || []).some((l) => l.name === RE_APPROVE_LABEL)) {
+    await removeLabelIfPresent(github, owner, repo, pull_number, RE_APPROVE_LABEL);
+    console.log(`Removed ${RE_APPROVE_LABEL} from PR #${pull_number}: approved on head commit.`);
   }
 
   if (pr.mergeable !== 'MERGEABLE') {
