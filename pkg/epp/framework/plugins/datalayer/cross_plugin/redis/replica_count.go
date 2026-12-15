@@ -1,0 +1,94 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package redis
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// replicaObservation is the live replica count one hash held when it was last
+// read, and when that read happened.
+type replicaObservation struct {
+	count int64
+	at    time.Time
+}
+
+// replicaCounts tracks the live replica count across the hashes this replica
+// reads. See observeReplicas.
+type replicaCounts struct {
+	// active is the count ActiveReplicas reports.
+	active atomic.Int64
+
+	mu sync.Mutex
+	// seen is the last observation of each hash, keyed by hash key.
+	seen map[string]replicaObservation
+	// computed is when active was last derived from seen.
+	computed time.Time
+}
+
+// observeReplicas records how many replicas a successful HGETALL of one hash
+// found, this replica included. Every field holds one replica's value and
+// expires stateTTL after that replica last published it, so the fields that
+// remain are the live replicas.
+//
+// The reported count is the largest across the hashes read within stateTTL: a
+// read can see a peer's field expire in one hash before another, and the
+// largest count keeps the divisor from dropping before the rest agree. An
+// observation older than stateTTL is dropped the next time the count is
+// derived, so a hash this replica no longer publishes does not keep its peers
+// counted.
+func (s *RedisSyncer) observeReplicas(hashKey string, raw map[string]string) {
+	count := int64(len(raw))
+	if _, ok := raw[s.replicaID]; !ok {
+		count++
+	}
+	now := time.Now()
+
+	s.replicas.mu.Lock()
+	defer s.replicas.mu.Unlock()
+	if s.replicas.seen == nil {
+		s.replicas.seen = map[string]replicaObservation{}
+	}
+	previous, seen := s.replicas.seen[hashKey]
+	s.replicas.seen[hashKey] = replicaObservation{count: count, at: now}
+	if seen && previous.count == count && now.Sub(s.replicas.computed) <= s.stateTTL {
+		// Rescanning every hash on each publication is quadratic in the number of
+		// hashes, so an unchanged count reuses a derivation made within stateTTL.
+		return
+	}
+	live := int64(0)
+	for key, observation := range s.replicas.seen {
+		if now.Sub(observation.at) > s.stateTTL {
+			delete(s.replicas.seen, key)
+			continue
+		}
+		live = max(live, observation.count)
+	}
+	s.replicas.computed = now
+	s.replicas.active.Store(live)
+}
+
+// ActiveReplicas implements fwkdl.ReplicaCounter.
+func (s *RedisSyncer) ActiveReplicas() (int, bool) {
+	live := s.replicas.active.Load()
+	if live <= 0 {
+		return 0, false
+	}
+	return int(live), true
+}
