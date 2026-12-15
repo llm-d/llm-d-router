@@ -146,9 +146,10 @@ const (
 	MirrorPoolPrimary = "primary"
 	MirrorPoolShadow  = "shadow"
 
-	MirrorStoreSuccess       = "success"
-	MirrorStoreUpstreamError = "upstream_error"
-	MirrorStoreError         = "store_error"
+	MirrorStoreSuccess         = "success"
+	MirrorStoreUpstreamError   = "upstream_error"
+	MirrorStoreError           = "store_error"
+	MirrorStoreSkippedOversize = "skipped_oversize"
 )
 
 var (

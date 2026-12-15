@@ -339,7 +339,7 @@ var (
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
 			Name:      "mirror_results_stored_total",
-			Help:      metricsutil.HelpMsgWithStability("Total number of primary and shadow responses stored into durable evaluation queues by pool and status.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Total number of primary and shadow responses stored into durable evaluation queues by pool and status (success, upstream_error, store_error, skipped_oversize).", compbasemetrics.ALPHA),
 		},
 		[]string{"pool", "status"},
 	)

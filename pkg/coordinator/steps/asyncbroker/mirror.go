@@ -34,6 +34,7 @@ import (
 	"github.com/llm-d/llm-d-async/producer"
 	"github.com/redis/go-redis/v9"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -48,11 +49,13 @@ const (
 	evalWriteQueueSize         = 1024
 	evalWriteWorkers           = 2
 	evalWriteMaxAttempts       = 3
-	primarySweepInterval       = 250 * time.Millisecond
+	primarySweepInterval       = 5 * time.Second
 	primarySweepBatchSize      = 100
-	primarySweepMaxPages       = 100
+	primaryPendingGrace        = 10 * time.Second
 	mirrorMetaGrace            = 10 * time.Minute
+	maxMirrorPayloadBytes      = 1 << 20 // 1 MiB cap for buffered passthrough responses and temporary enqueue prompts
 	mirrorMetaKeyPrefix        = "mirror:meta:"
+	mirrorPrimaryReqKeyPrefix  = "mirror:primary:req:"
 	mirrorPrimaryPendingKey    = "mirror:primary:pending"
 )
 
@@ -75,17 +78,24 @@ type EvalRecord struct {
 
 // mirroredReqMeta is stored in primary Redis under mirror:meta:<tenant>:<id>
 // with a TTL so any coordinator replica claiming a shadow result or sweeping
-// a pending primary enqueue result can recover request_payload, model, and mode.
+// a pending primary enqueue result can recover model, mode, and enqueue time.
+// Request payloads are omitted here to keep primary Redis memory bounded;
+// primary passthrough/wait records carry the prompt in-process, while enqueue
+// mode stores a size-capped temporary copy in mirror:primary:req:<tenant>:<id>
+// that is deleted on completion, cancellation, or expiry.
 type mirroredReqMeta struct {
-	Tenant         string    `json:"tenant,omitempty"`
-	Model          string    `json:"model,omitempty"`
-	Mode           asyncMode `json:"mode,omitempty"`
-	RequestPayload string    `json:"request_payload,omitempty"`
-	EnqueuedAtUnix int64     `json:"enqueued_at_unix,omitempty"`
+	Tenant           string    `json:"tenant,omitempty"`
+	Model            string    `json:"model,omitempty"`
+	Mode             asyncMode `json:"mode,omitempty"`
+	EnqueuedAtUnixMs int64     `json:"enqueued_at_ms,omitempty"`
 }
 
 func mirrorMetaKey(entryKey string) string {
 	return mirrorMetaKeyPrefix + entryKey
+}
+
+func mirrorPrimaryReqKey(entryKey string) string {
+	return mirrorPrimaryReqKeyPrefix + entryKey
 }
 
 // shadowBrokerProducer combines enqueue submission with durable result popping
@@ -159,25 +169,24 @@ func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
 			if tenant == "" {
 				tenant = meta.Tenant
 			}
-			if meta.EnqueuedAtUnix > 0 {
-				coordmetrics.RecordMirrorShadowDuration(meta.Model, time.Since(time.Unix(meta.EnqueuedAtUnix, 0)))
+			if meta.EnqueuedAtUnixMs > 0 {
+				coordmetrics.RecordMirrorShadowDuration(meta.Model, time.Since(time.UnixMilli(meta.EnqueuedAtUnixMs)))
 			}
 		}
 		metaCancel()
 
 		rec := EvalRecord{
-			RequestID:      reqID,
-			Tenant:         tenant,
-			Model:          meta.Model,
-			TargetModel:    t.cfg.targetModel(meta.Model),
-			Mode:           string(meta.Mode),
-			Pool:           coordmetrics.MirrorPoolShadow,
-			RequestPayload: meta.RequestPayload,
-			StatusCode:     res.StatusCode,
-			Payload:        res.Payload,
-			ErrorCode:      res.ErrorCode,
-			ErrorMessage:   res.ErrorMessage,
-			RecordedAt:     time.Now().Unix(),
+			RequestID:    reqID,
+			Tenant:       tenant,
+			Model:        meta.Model,
+			TargetModel:  t.cfg.targetModel(meta.Model),
+			Mode:         string(meta.Mode),
+			Pool:         coordmetrics.MirrorPoolShadow,
+			StatusCode:   res.StatusCode,
+			Payload:      res.Payload,
+			ErrorCode:    res.ErrorCode,
+			ErrorMessage: res.ErrorMessage,
+			RecordedAt:   time.Now().Unix(),
 		}
 
 		storeCtx, storeCancel := context.WithTimeout(context.Background(), evalStoreTimeout)
@@ -206,30 +215,28 @@ func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
 }
 
 type mirrorSubmitJob struct {
-	entryKey            string
-	reqID               string
-	tenant              string
-	model               string
-	mode                asyncMode
-	endpoint            string
-	payload             json.RawMessage
-	baseHeaders         map[string]string
-	metaMap             map[string]string
-	primaryWaitTimeout  time.Duration
-	trackPrimaryPending bool
-	primaryPendingUntil int64
-	targets             []*mirrorTarget
-	enqueuedAt          time.Time
+	entryKey       string
+	reqID          string
+	tenant         string
+	model          string
+	mode           asyncMode
+	endpoint       string
+	payload        json.RawMessage
+	baseHeaders    map[string]string
+	metaMap        map[string]string
+	primaryTimeout time.Duration
+	metaWritten    bool
+	targets        []*mirrorTarget
+	enqueuedAt     time.Time
 }
 
 type evalWriteJob struct {
-	entryKey          string
-	reqID             string
-	tenant            string
-	claimPending      bool
-	trackPendingUntil int64
-	rec               EvalRecord
-	fetchResult       *api.ResultMessage
+	entryKey     string
+	reqID        string
+	tenant       string
+	claimPending bool
+	rec          EvalRecord
+	fetchResult  *api.ResultMessage
 }
 
 // mirrorManager coordinates asynchronous shadow submission, background shadow
@@ -245,13 +252,16 @@ type mirrorManager struct {
 	submitCh    chan mirrorSubmitJob
 	evalWriteCh chan evalWriteJob
 
-	stopOnce     sync.Once
-	bgCancel     context.CancelFunc
-	bgWG         sync.WaitGroup
-	draining     chan struct{}
-	workerCancel context.CancelFunc
-	workerWG     sync.WaitGroup
-	drainTimeout time.Duration
+	stopOnce      sync.Once
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
+	draining      chan struct{}
+	workerCancel  context.CancelFunc
+	workerWG      sync.WaitGroup
+	drainTimeout  time.Duration
+	sweepInterval time.Duration
+	sweepMu       sync.Mutex
+	sweepOffset   int64
 }
 
 func newMirrorManager(
@@ -313,6 +323,7 @@ func newMirrorManager(
 		draining:         make(chan struct{}),
 		workerCancel:     workerCancel,
 		drainTimeout:     mirrorDrainTimeout,
+		sweepInterval:    primarySweepInterval,
 	}
 
 	for _, t := range targets {
@@ -405,15 +416,9 @@ func (m *mirrorManager) runSubmitWorker(ctx context.Context) {
 	}
 }
 
-func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJob) {
-	defer func() {
-		for range job.targets {
-			coordmetrics.DecMirrorInflight()
-		}
-	}()
-
-	maxDeadline := job.primaryWaitTimeout
-	for _, t := range job.targets {
+func (m *mirrorManager) maxMetaDeadline(primaryTimeout time.Duration, targets []*mirrorTarget) time.Duration {
+	maxDeadline := primaryTimeout
+	for _, t := range targets {
 		if d := t.cfg.copyDeadline(); d > maxDeadline {
 			maxDeadline = d
 		}
@@ -421,31 +426,34 @@ func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJo
 	if maxDeadline <= 0 {
 		maxDeadline = defaultShadowTimeoutSecs * time.Second
 	}
+	return maxDeadline
+}
 
-	// Persist shared request metadata in primary Redis BEFORE submitting to
-	// shadow brokers so any coordinator replica claiming a shadow result (or
-	// sweeping a primary enqueue result) sees the full prompt, model, and mode.
-	meta := mirroredReqMeta{
-		Tenant:         job.tenant,
-		Model:          job.model,
-		Mode:           job.mode,
-		RequestPayload: string(job.payload),
-		EnqueuedAtUnix: job.enqueuedAt.Unix(),
-	}
-	if rawMeta, err := json.Marshal(meta); err == nil {
-		metaCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
-		pipe := m.primaryRDB.Pipeline()
-		pipe.Set(metaCtx, mirrorMetaKey(job.entryKey), rawMeta, maxDeadline+mirrorMetaGrace)
-		if job.trackPrimaryPending {
-			pipe.ZAdd(metaCtx, mirrorPrimaryPendingKey, redis.Z{
-				Score:  float64(job.primaryPendingUntil),
-				Member: job.entryKey,
-			})
+func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJob) {
+	defer func() {
+		for range job.targets {
+			coordmetrics.DecMirrorInflight()
 		}
-		if _, err := pipe.Exec(metaCtx); err != nil && ctx.Err() == nil {
-			m.logger.Error(err, "failed to store mirror request metadata", "id", job.reqID)
+	}()
+
+	if !job.metaWritten {
+		maxDeadline := m.maxMetaDeadline(job.primaryTimeout, job.targets)
+		// Persist shared request metadata in primary Redis before submitting to
+		// shadow brokers so any coordinator replica claiming a shadow result
+		// recovers model, mode, and enqueue timestamp.
+		meta := mirroredReqMeta{
+			Tenant:           job.tenant,
+			Model:            job.model,
+			Mode:             job.mode,
+			EnqueuedAtUnixMs: job.enqueuedAt.UnixMilli(),
 		}
-		cancel()
+		if rawMeta, err := json.Marshal(meta); err == nil {
+			metaCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+			if err := m.primaryRDB.Set(metaCtx, mirrorMetaKey(job.entryKey), rawMeta, maxDeadline+mirrorMetaGrace).Err(); err != nil && ctx.Err() == nil {
+				m.logger.Error(err, "failed to store mirror request metadata", "id", job.reqID)
+			}
+			cancel()
+		}
 	}
 
 	for _, t := range job.targets {
@@ -510,15 +518,6 @@ func (m *mirrorManager) runEvalWriteWorker(ctx context.Context) {
 }
 
 func (m *mirrorManager) executeEvalWriteJob(ctx context.Context, job evalWriteJob) {
-	if job.trackPendingUntil > 0 {
-		zCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
-		_ = m.primaryRDB.ZAdd(zCtx, mirrorPrimaryPendingKey, redis.Z{
-			Score:  float64(job.trackPendingUntil),
-			Member: job.entryKey,
-		}).Err()
-		cancel()
-		return
-	}
 	rec := job.rec
 	if job.claimPending {
 		// Atomic claim against mirror:primary:pending guarantees exactly-once
@@ -530,7 +529,7 @@ func (m *mirrorManager) executeEvalWriteJob(ctx context.Context, job evalWriteJo
 			return
 		}
 		metaCtx, metaCancel := context.WithTimeout(ctx, evalStoreTimeout)
-		meta, _ := loadMirrorMeta(metaCtx, m.primaryRDB, job.entryKey)
+		meta, reqPayload := loadPrimaryPendingContext(metaCtx, m.primaryRDB, job.entryKey)
 		metaCancel()
 		if job.fetchResult == nil {
 			return
@@ -542,7 +541,7 @@ func (m *mirrorManager) executeEvalWriteJob(ctx context.Context, job evalWriteJo
 			TargetModel:    meta.Model,
 			Mode:           string(meta.Mode),
 			Pool:           coordmetrics.MirrorPoolPrimary,
-			RequestPayload: meta.RequestPayload,
+			RequestPayload: reqPayload,
 			StatusCode:     job.fetchResult.StatusCode,
 			Payload:        job.fetchResult.Payload,
 			ErrorCode:      job.fetchResult.ErrorCode,
@@ -561,7 +560,7 @@ func (m *mirrorManager) executeEvalWriteJob(ctx context.Context, job evalWriteJo
 			case <-time.After(d):
 			}
 		}
-		storeCtx, cancel := context.WithTimeout(context.Background(), evalStoreTimeout)
+		storeCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
 		storeErr = m.evalTransport.store(storeCtx, m.primaryEvalQueue, job.entryKey, rec)
 		cancel()
 		if storeErr == nil {
@@ -570,6 +569,9 @@ func (m *mirrorManager) executeEvalWriteJob(ctx context.Context, job evalWriteJo
 			} else {
 				coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreUpstreamError)
 			}
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 	}
@@ -605,116 +607,199 @@ func (m *mirrorManager) enqueuePrimaryFetchClaim(tenant, reqID string, res *api.
 	}
 }
 
-// trackPendingPrimary registers an existing mirrored request (e.g., a wait-mode
-// request that hit wait_cap_seconds and fell back to 202) in the shared Redis
-// pending set so sweepPrimaryPending records its result once ready.
-func (m *mirrorManager) trackPendingPrimary(entryKey string, deadlineUnix int64) {
-	select {
-	case m.evalWriteCh <- evalWriteJob{entryKey: entryKey, trackPendingUntil: deadlineUnix}:
-	default:
-		m.logger.Error(errors.New("eval write queue full"), "dropped primary pending tracking", "entry_key", entryKey)
-		coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreError)
+// trackPendingPrimary synchronously registers an existing mirrored request
+// (a wait-mode request that hit wait_cap_seconds and fell back to 202) in the
+// shared Redis pending set and stores a bounded temporary prompt copy before
+// the 202 response is written to the client.
+func (m *mirrorManager) trackPendingPrimary(ctx context.Context, entryKey, tenant, model string, timeout time.Duration, requestPayload string) {
+	ttl := timeout + primaryPendingGrace
+	deadlineUnix := time.Now().Add(ttl).Unix()
+	pCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+	defer cancel()
+	pipe := m.primaryRDB.Pipeline()
+	pipe.ZAdd(pCtx, mirrorPrimaryPendingKey, redis.Z{
+		Score:  float64(deadlineUnix),
+		Member: entryKey,
+	})
+	if len(requestPayload) > 0 && len(requestPayload) <= maxMirrorPayloadBytes {
+		pipe.Set(pCtx, mirrorPrimaryReqKey(entryKey), requestPayload, ttl)
+	} else if len(requestPayload) > maxMirrorPayloadBytes {
+		m.logger.V(logutil.DEFAULT).Info("skipping primary enqueue prompt storage: payload exceeded cap",
+			"entry_key", entryKey, "bytes", len(requestPayload), "max_bytes", maxMirrorPayloadBytes)
+	}
+	if rawMeta, err := json.Marshal(mirroredReqMeta{
+		Tenant:           tenant,
+		Model:            model,
+		Mode:             asyncModeWait,
+		EnqueuedAtUnixMs: time.Now().UnixMilli(),
+	}); err == nil {
+		maxDeadline := m.maxMetaDeadline(timeout, m.targets)
+		pipe.SetNX(pCtx, mirrorMetaKey(entryKey), rawMeta, maxDeadline+mirrorMetaGrace)
+	}
+	if _, err := pipe.Exec(pCtx); err != nil && ctx.Err() == nil {
+		m.logger.Error(err, "failed to track pending primary request", "entry_key", entryKey)
 	}
 }
 
 // removePendingPrimary removes a cancelled or deleted request from
-// mirror:primary:pending so it does not linger in the pending set until its
-// deadline expires.
+// mirror:primary:pending and deletes any temporary enqueue prompt key.
 func (m *mirrorManager) removePendingPrimary(ctx context.Context, entryKey string) {
 	remCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
 	defer cancel()
-	if err := m.primaryRDB.ZRem(remCtx, mirrorPrimaryPendingKey, entryKey).Err(); err != nil && ctx.Err() == nil {
+	pipe := m.primaryRDB.Pipeline()
+	pipe.ZRem(remCtx, mirrorPrimaryPendingKey, entryKey)
+	pipe.Del(remCtx, mirrorPrimaryReqKey(entryKey))
+	if _, err := pipe.Exec(remCtx); err != nil && ctx.Err() == nil {
 		m.logger.Error(err, "failed to remove cancelled request from primary pending set", "entry_key", entryKey)
 	}
 }
 
+func jitteredSweepDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		base = primarySweepInterval
+	}
+	jitter := base / 5
+	if jitter <= 0 {
+		return base
+	}
+	return base - jitter + time.Duration(rand.Int64N(int64(2*jitter))) //#nosec G404 -- sweep jitter, not security-sensitive
+}
+
 // sweepPrimaryPending runs a single batched sweeper per coordinator replica to
 // detect completed mirrored enqueue-mode primary results in Redis without
-// spawning a goroutine per request. Because state lives in Redis, pending
-// records survive coordinator restarts and are claimed atomically via ZREM.
+// spawning a goroutine per request. Each tick sweeps one bounded batch using a
+// rolling cursor with randomized jitter so replicas do not synchronize on Redis
+// and deep queues cannot starve.
 func (m *mirrorManager) sweepPrimaryPending(ctx context.Context) {
-	ticker := time.NewTicker(primarySweepInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(jitteredSweepDelay(m.sweepInterval))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			m.sweepPrimaryPendingOnce(ctx)
+			timer.Reset(jitteredSweepDelay(m.sweepInterval))
 		}
 	}
 }
 
 func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
+	m.sweepMu.Lock()
+	defer m.sweepMu.Unlock()
+
 	sweepCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
 	defer cancel()
 
 	now := time.Now().Unix()
-	_ = m.primaryRDB.ZRemRangeByScore(sweepCtx, mirrorPrimaryPendingKey, "-inf", strconv.FormatInt(now, 10)).Err()
+	if expired, err := m.primaryRDB.ZRangeArgs(sweepCtx, redis.ZRangeArgs{
+		Key:     mirrorPrimaryPendingKey,
+		Start:   "-inf",
+		Stop:    strconv.FormatInt(now, 10),
+		ByScore: true,
+		Count:   primarySweepBatchSize,
+	}).Result(); err == nil && len(expired) > 0 {
+		members := make([]any, len(expired))
+		reqKeys := make([]string, len(expired))
+		for i, eid := range expired {
+			members[i] = eid
+			reqKeys[i] = mirrorPrimaryReqKey(eid)
+		}
+		pipe := m.primaryRDB.Pipeline()
+		remCmd := pipe.ZRem(sweepCtx, mirrorPrimaryPendingKey, members...)
+		pipe.Del(sweepCtx, reqKeys...)
+		_, _ = pipe.Exec(sweepCtx)
+		if removed, err := remCmd.Result(); err == nil && removed > 0 {
+			m.sweepOffset = max(0, m.sweepOffset-removed)
+		}
+	}
 
-	var offset int64
-	for range primarySweepMaxPages {
-		if sweepCtx.Err() != nil {
+	if sweepCtx.Err() != nil {
+		return
+	}
+	entries, err := m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, m.sweepOffset, m.sweepOffset+primarySweepBatchSize-1).Result()
+	if err != nil {
+		return
+	}
+	if len(entries) == 0 {
+		if m.sweepOffset == 0 {
 			return
 		}
-		entries, err := m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, offset, offset+primarySweepBatchSize-1).Result()
+		m.sweepOffset = 0
+		entries, err = m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, 0, primarySweepBatchSize-1).Result()
 		if err != nil || len(entries) == 0 {
 			return
 		}
-
-		pipe := m.primaryRDB.Pipeline()
-		cmds := make([]*redis.StringCmd, len(entries))
-		for i, eid := range entries {
-			cmds[i] = pipe.LIndex(sweepCtx, resultKeyPrefix+eid, 0)
-		}
-		_, _ = pipe.Exec(sweepCtx)
-
-		var claimed int64
-		for i, eid := range entries {
-			raw, err := cmds[i].Result()
-			if err != nil || raw == "" {
-				continue
-			}
-			var res api.ResultMessage
-			if err := json.Unmarshal([]byte(raw), &res); err != nil {
-				continue
-			}
-			// Atomically claim the pending entry so only one replica (or
-			// handleFetch) records it, preventing duplicate metric counts.
-			removed, err := m.primaryRDB.ZRem(sweepCtx, mirrorPrimaryPendingKey, eid).Result()
-			if err != nil || removed == 0 {
-				continue
-			}
-			claimed++
-			tenant, reqID := parseEnvelopeID(eid)
-			meta, _ := loadMirrorMeta(sweepCtx, m.primaryRDB, eid)
-			if tenant == "" {
-				tenant = meta.Tenant
-			}
-			rec := EvalRecord{
-				RequestID:      reqID,
-				Tenant:         tenant,
-				Model:          meta.Model,
-				TargetModel:    meta.Model,
-				Mode:           string(meta.Mode),
-				Pool:           coordmetrics.MirrorPoolPrimary,
-				RequestPayload: meta.RequestPayload,
-				StatusCode:     res.StatusCode,
-				Payload:        res.Payload,
-				ErrorCode:      res.ErrorCode,
-				ErrorMessage:   res.ErrorMessage,
-				RecordedAt:     time.Now().Unix(),
-			}
-			m.enqueuePrimaryEval(eid, rec)
-		}
-
-		if len(entries) < primarySweepBatchSize {
-			return
-		}
-		// Advance past unready entries only; claimed entries were removed from
-		// this slice, shifting subsequent entries left by `claimed`.
-		offset += int64(len(entries)) - claimed
 	}
+
+	pipe := m.primaryRDB.Pipeline()
+	cmds := make([]*redis.StringCmd, len(entries))
+	for i, eid := range entries {
+		cmds[i] = pipe.LIndex(sweepCtx, resultKeyPrefix+eid, 0)
+	}
+	_, _ = pipe.Exec(sweepCtx)
+
+	var claimed int64
+	for i, eid := range entries {
+		raw, err := cmds[i].Result()
+		if err != nil || raw == "" {
+			continue
+		}
+		var res api.ResultMessage
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			continue
+		}
+		// Atomically claim the pending entry so only one replica (or
+		// handleFetch) records it, preventing duplicate metric counts.
+		removed, err := m.primaryRDB.ZRem(sweepCtx, mirrorPrimaryPendingKey, eid).Result()
+		if err != nil || removed == 0 {
+			continue
+		}
+		claimed++
+		tenant, reqID := parseEnvelopeID(eid)
+		meta, reqPayload := loadPrimaryPendingContext(sweepCtx, m.primaryRDB, eid)
+		if tenant == "" {
+			tenant = meta.Tenant
+		}
+		rec := EvalRecord{
+			RequestID:      reqID,
+			Tenant:         tenant,
+			Model:          meta.Model,
+			TargetModel:    meta.Model,
+			Mode:           string(meta.Mode),
+			Pool:           coordmetrics.MirrorPoolPrimary,
+			RequestPayload: reqPayload,
+			StatusCode:     res.StatusCode,
+			Payload:        res.Payload,
+			ErrorCode:      res.ErrorCode,
+			ErrorMessage:   res.ErrorMessage,
+			RecordedAt:     time.Now().Unix(),
+		}
+		m.enqueuePrimaryEval(eid, rec)
+	}
+
+	if len(entries) < primarySweepBatchSize {
+		m.sweepOffset = 0
+	} else {
+		m.sweepOffset += int64(len(entries)) - claimed
+	}
+}
+
+// loadPrimaryPendingContext loads mirror metadata and atomically reads and
+// deletes the temporary primary enqueue prompt key in a single pipeline.
+func loadPrimaryPendingContext(ctx context.Context, rdb *redis.Client, entryKey string) (mirroredReqMeta, string) {
+	pipe := rdb.Pipeline()
+	metaCmd := pipe.Get(ctx, mirrorMetaKey(entryKey))
+	reqCmd := pipe.Get(ctx, mirrorPrimaryReqKey(entryKey))
+	pipe.Del(ctx, mirrorPrimaryReqKey(entryKey))
+	_, _ = pipe.Exec(ctx)
+
+	var meta mirroredReqMeta
+	if raw, err := metaCmd.Result(); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &meta)
+	}
+	reqPayload, _ := reqCmd.Result()
+	return meta, reqPayload
 }
 
 func loadMirrorMeta(ctx context.Context, rdb *redis.Client, entryKey string) (mirroredReqMeta, bool) {
@@ -748,14 +833,18 @@ func cloneRawPayload(reqCtx *pipeline.RequestContext) (json.RawMessage, error) {
 }
 
 // mirrorRequest samples configured shadow targets and enqueues an asynchronous
-// submit job without blocking the client path. It returns the cloned raw
-// request payload and whether at least one target was sampled.
+// submit job without blocking on shadow Redis. When preEncodedPayload is
+// provided, it is reused directly instead of cloning reqCtx.OriginalBody. For
+// enqueue mode, primary pending state is registered in primary Redis before
+// returning so fetch/delete/cancel cannot race ZRem ahead of ZAdd, and
+// string(payload) allocation is skipped.
 func (s *Step) mirrorRequest(
+	ctx context.Context,
 	reqCtx *pipeline.RequestContext,
 	mode asyncMode,
 	tenant string,
 	timeout time.Duration,
-	trackPrimaryPending bool,
+	preEncodedPayload []byte,
 ) (string, bool) {
 	if s.mirrors == nil {
 		return "", false
@@ -784,13 +873,19 @@ func (s *Step) mirrorRequest(
 		return "", false
 	}
 
-	payload, err := cloneRawPayload(reqCtx)
-	if err != nil {
-		s.mirrors.logger.Error(err, "failed to encode shadow payload", "id", reqCtx.RequestID)
-		for range sampled {
-			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+	var payload json.RawMessage
+	if len(preEncodedPayload) > 0 {
+		payload = json.RawMessage(preEncodedPayload)
+	} else {
+		var err error
+		payload, err = cloneRawPayload(reqCtx)
+		if err != nil {
+			s.mirrors.logger.Error(err, "failed to encode shadow payload", "id", reqCtx.RequestID)
+			for range sampled {
+				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+			}
+			return "", false
 		}
-		return "", false
 	}
 
 	now := time.Now()
@@ -809,22 +904,57 @@ func (s *Step) mirrorRequest(
 	baseHeaders[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
 
 	entryKey := envelopeID(tenant, reqCtx.RequestID)
-	pendingUntil := now.Add(timeout + 10*time.Second).Unix()
+	metaWritten := false
+	if mode == asyncModeEnqueue {
+		maxDeadline := s.mirrors.maxMetaDeadline(timeout, sampled)
+		pendingTTL := timeout + primaryPendingGrace
+		meta := mirroredReqMeta{
+			Tenant:           tenant,
+			Model:            reqCtx.Model,
+			Mode:             mode,
+			EnqueuedAtUnixMs: now.UnixMilli(),
+		}
+		metaCtx, cancel := context.WithTimeout(ctx, evalStoreTimeout)
+		pipe := s.mirrors.primaryRDB.Pipeline()
+		if rawMeta, err := json.Marshal(meta); err == nil {
+			pipe.Set(metaCtx, mirrorMetaKey(entryKey), rawMeta, maxDeadline+mirrorMetaGrace)
+		}
+		pipe.ZAdd(metaCtx, mirrorPrimaryPendingKey, redis.Z{
+			Score:  float64(now.Add(pendingTTL).Unix()),
+			Member: entryKey,
+		})
+		if len(payload) <= maxMirrorPayloadBytes {
+			pipe.Set(metaCtx, mirrorPrimaryReqKey(entryKey), []byte(payload), pendingTTL)
+		} else {
+			s.mirrors.logger.V(logutil.DEFAULT).Info("skipping primary enqueue prompt storage: payload exceeded cap",
+				"id", reqCtx.RequestID, "bytes", len(payload), "max_bytes", maxMirrorPayloadBytes)
+		}
+		_, err := pipe.Exec(metaCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", false
+			}
+			s.mirrors.logger.Error(err, "failed to register pending primary mirror state", "id", reqCtx.RequestID)
+		} else {
+			metaWritten = true
+		}
+	}
+
 	job := mirrorSubmitJob{
-		entryKey:            entryKey,
-		reqID:               reqCtx.RequestID,
-		tenant:              tenant,
-		model:               reqCtx.Model,
-		mode:                mode,
-		endpoint:            reqCtx.OriginalPath,
-		payload:             payload,
-		baseHeaders:         baseHeaders,
-		metaMap:             metaMap,
-		primaryWaitTimeout:  timeout,
-		trackPrimaryPending: trackPrimaryPending,
-		primaryPendingUntil: pendingUntil,
-		targets:             sampled,
-		enqueuedAt:          now,
+		entryKey:       entryKey,
+		reqID:          reqCtx.RequestID,
+		tenant:         tenant,
+		model:          reqCtx.Model,
+		mode:           mode,
+		endpoint:       reqCtx.OriginalPath,
+		payload:        payload,
+		baseHeaders:    baseHeaders,
+		metaMap:        metaMap,
+		primaryTimeout: timeout,
+		metaWritten:    metaWritten,
+		targets:        sampled,
+		enqueuedAt:     now,
 	}
 
 	for range sampled {
@@ -832,8 +962,14 @@ func (s *Step) mirrorRequest(
 	}
 	select {
 	case s.mirrors.submitCh <- job:
+		if mode == asyncModeEnqueue {
+			return "", true
+		}
 		return string(payload), true
 	default:
+		if metaWritten {
+			s.mirrors.removePendingPrimary(context.Background(), entryKey)
+		}
 		for range sampled {
 			coordmetrics.DecMirrorInflight()
 			coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
@@ -869,17 +1005,21 @@ func resStatusIsSuccess(code int) bool {
 }
 
 // passthroughResponseRecorder wraps an http.ResponseWriter to capture the
-// non-streaming primary response body and status code for durable evaluation
-// storage while forwarding all writes transparently to the client.
+// non-streaming primary response body (up to maxBytes) and status code for
+// durable evaluation storage while forwarding all writes transparently to the
+// client. Once maxBytes is exceeded, buffered bytes are released and eval
+// recording is skipped while the live response continues uninterrupted.
 type passthroughResponseRecorder struct {
 	http.ResponseWriter
 	statusCode int
 	wroteHdr   bool
+	maxBytes   int
+	overflowed bool
 	body       bytes.Buffer
 }
 
-func newPassthroughResponseRecorder(w http.ResponseWriter) *passthroughResponseRecorder {
-	return &passthroughResponseRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+func newPassthroughResponseRecorder(w http.ResponseWriter, maxBytes int) *passthroughResponseRecorder {
+	return &passthroughResponseRecorder{ResponseWriter: w, statusCode: http.StatusOK, maxBytes: maxBytes}
 }
 
 func (r *passthroughResponseRecorder) WriteHeader(code int) {
@@ -894,7 +1034,14 @@ func (r *passthroughResponseRecorder) Write(p []byte) (int, error) {
 	if !r.wroteHdr {
 		r.wroteHdr = true
 	}
-	r.body.Write(p)
+	if !r.overflowed {
+		if r.maxBytes > 0 && r.body.Len()+len(p) > r.maxBytes {
+			r.overflowed = true
+			r.body = bytes.Buffer{}
+		} else {
+			r.body.Write(p)
+		}
+	}
 	return r.ResponseWriter.Write(p)
 }
 

@@ -30,10 +30,6 @@ import (
 
 const defaultEvalMaxEntries int64 = 10000
 
-func init() {
-	registerEvalTransport(evalTransportTypeRedis, newRedisEvalTransport)
-}
-
 // storeEvalScript atomically writes an EvalRecord into the durable evaluation
 // hash keyed by entryKey (KEYS[1]), pushes entryKey onto the companion ready
 // list (KEYS[2]) on first insertion, bounds both structures to maxEntries

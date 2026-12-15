@@ -19,9 +19,7 @@ package asyncbroker
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
-	"sync"
 
 	"github.com/go-logr/logr"
 	"github.com/redis/go-redis/v9"
@@ -30,9 +28,9 @@ import (
 // evalTransportTypeRedis is the built-in Redis evaluation queue transport name.
 const evalTransportTypeRedis = "redis"
 
-// evalTransport is the internal pluggable storage/queue transport backing
-// durable evaluation queues (eval:primary and eval:shadow*). Implementations
-// must be safe for concurrent use by multiple goroutines.
+// evalTransport is the internal storage/queue transport backing durable
+// evaluation queues (eval:primary and eval:shadow*). Implementations must be
+// safe for concurrent use by multiple goroutines.
 type evalTransport interface {
 	// store persists rec to the named evaluation queue under entryKey
 	// (tenant-scoped "<tenant>:<request_id>").
@@ -46,8 +44,6 @@ type evalTransportDeps struct {
 	logger       logr.Logger
 }
 
-type evalTransportFactory func(params map[string]any, deps evalTransportDeps) (evalTransport, error)
-
 // evalTransportConfig selects and configures the internal evalTransport used
 // for durable primary and shadow evaluation queues.
 type evalTransportConfig struct {
@@ -55,55 +51,34 @@ type evalTransportConfig struct {
 	Params map[string]any `json:"params,omitempty"`
 }
 
-var (
-	evalTransportMu       sync.RWMutex
-	evalTransportRegistry = map[string]evalTransportFactory{}
-)
-
-func registerEvalTransport(name string, factory evalTransportFactory) {
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" {
-		panic("asyncbroker: eval transport name must not be empty")
+func normalizeEvalTransportType(transportType string) string {
+	t := strings.ToLower(strings.TrimSpace(transportType))
+	if t == "" {
+		return evalTransportTypeRedis
 	}
-	if factory == nil {
-		panic(fmt.Sprintf("asyncbroker: eval transport %q factory must not be nil", key))
-	}
-	evalTransportMu.Lock()
-	defer evalTransportMu.Unlock()
-	evalTransportRegistry[key] = factory
+	return t
 }
 
-func registeredEvalTransports() []string {
-	evalTransportMu.RLock()
-	defer evalTransportMu.RUnlock()
-	names := make([]string, 0, len(evalTransportRegistry))
-	for k := range evalTransportRegistry {
-		names = append(names, k)
+func validateEvalTransportType(transportType string) error {
+	switch normalizeEvalTransportType(transportType) {
+	case evalTransportTypeRedis:
+		return nil
+	default:
+		return fmt.Errorf("unknown eval_transport.type %q (supported: %s)", transportType, evalTransportTypeRedis)
 	}
-	slices.Sort(names)
-	return names
-}
-
-func lookupEvalTransportFactory(name string) (evalTransportFactory, bool) {
-	evalTransportMu.RLock()
-	defer evalTransportMu.RUnlock()
-	f, ok := evalTransportRegistry[strings.ToLower(strings.TrimSpace(name))]
-	return f, ok
 }
 
 func newEvalTransport(cfg *evalTransportConfig, deps evalTransportDeps) (evalTransport, error) {
-	transportType := evalTransportTypeRedis
+	var rawType string
 	var params map[string]any
 	if cfg != nil {
-		if cfg.Type != "" {
-			transportType = cfg.Type
-		}
+		rawType = cfg.Type
 		params = cfg.Params
 	}
-	factory, ok := lookupEvalTransportFactory(transportType)
-	if !ok {
-		return nil, fmt.Errorf("unknown eval_transport.type %q (supported: %s)",
-			transportType, strings.Join(registeredEvalTransports(), ", "))
+	switch normalizeEvalTransportType(rawType) {
+	case evalTransportTypeRedis:
+		return newRedisEvalTransport(params, deps)
+	default:
+		return nil, fmt.Errorf("unknown eval_transport.type %q (supported: %s)", rawType, evalTransportTypeRedis)
 	}
-	return factory(params, deps)
 }

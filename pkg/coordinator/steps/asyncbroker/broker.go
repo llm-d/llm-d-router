@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -281,14 +282,20 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 	}
 	reqCtx.OriginalHeaders.Set(s.cfg.FairnessHeader, tenant)
 
-	if reqPayload, mirrored := s.mirrorRequest(reqCtx, asyncModePassthrough, tenant, 0, false); mirrored {
-		rec := newPassthroughResponseRecorder(reqCtx.ResponseWriter)
+	if reqPayload, mirrored := s.mirrorRequest(ctx, reqCtx, asyncModePassthrough, tenant, 0, nil); mirrored {
+		rec := newPassthroughResponseRecorder(reqCtx.ResponseWriter, maxMirrorPayloadBytes)
 		reqCtx.ResponseWriter = rec
 		reqID := reqCtx.RequestID
 		model := reqCtx.Model
 		entryKey := envelopeID(tenant, reqID)
 		reqCtx.Defer(func() {
 			if !rec.wroteHdr {
+				return
+			}
+			if rec.overflowed {
+				s.logger.V(logutil.DEFAULT).Info("skipping primary eval record: response exceeded buffer cap",
+					"id", reqID, "max_bytes", rec.maxBytes)
+				coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreSkippedOversize)
 				return
 			}
 			s.mirrors.enqueuePrimaryEval(entryKey, EvalRecord{
@@ -406,8 +413,6 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		return responded(http.StatusServiceUnavailable, &pipeline.UpstreamError{Step: StepName, StatusCode: 0})
 	}
 
-	reqPayload, mirrored := s.mirrorRequest(reqCtx, mode, tenant, timeout, mode == asyncModeEnqueue)
-
 	if mode == asyncModeEnqueue {
 		if ctx.Err() != nil {
 			// The client left before the 202, so it may not hold the id: a
@@ -415,9 +420,16 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 			s.cancelAbandoned(ctx, tenant, reqCtx.RequestID)
 			return fmt.Errorf("%s: enqueue: %w", StepName, ctx.Err())
 		}
+		_, _ = s.mirrorRequest(ctx, reqCtx, mode, tenant, timeout, payload)
+		if ctx.Err() != nil {
+			s.cancelAbandoned(ctx, tenant, reqCtx.RequestID)
+			return fmt.Errorf("%s: enqueue: %w", StepName, ctx.Err())
+		}
 		writePending(w, reqCtx.RequestID)
 		return pipeline.ErrPipelineDone
 	}
+
+	reqPayload, mirrored := s.mirrorRequest(ctx, reqCtx, mode, tenant, timeout, payload)
 	return s.waitForResultWithMirror(ctx, reqCtx, tenant, timeout, true, mirrored, reqPayload)
 }
 
@@ -635,7 +647,7 @@ func (s *Step) waitForResultWithMirror(
 			// Cap reached: fall back to the enqueue response, the request
 			// stays queued and fetchable.
 			if mirrored && s.mirrors != nil {
-				s.mirrors.trackPendingPrimary(envelopeID(tenant, id), time.Now().Add(timeout+10*time.Second).Unix())
+				s.mirrors.trackPendingPrimary(ctx, envelopeID(tenant, id), tenant, reqCtx.Model, timeout, requestPayload)
 			}
 			writePending(w, id)
 			return pipeline.ErrPipelineDone

@@ -387,10 +387,9 @@ func (c *asyncBrokerConfig) validate() error {
 		}
 	}
 	if len(c.MirroringConfig) > 0 {
-		if c.EvalTransport != nil && c.EvalTransport.Type != "" {
-			if _, ok := lookupEvalTransportFactory(c.EvalTransport.Type); !ok {
-				return fmt.Errorf("unknown eval_transport.type %q (supported: %s)",
-					c.EvalTransport.Type, strings.Join(registeredEvalTransports(), ", "))
+		if c.EvalTransport != nil {
+			if err := validateEvalTransportType(c.EvalTransport.Type); err != nil {
+				return err
 			}
 		}
 		primaryEndpoint, err := redisEndpointKey(c.RedisURL)
