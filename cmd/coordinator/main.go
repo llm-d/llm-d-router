@@ -193,7 +193,7 @@ func main() {
 		}
 	}
 
-	if cfg.Server.VLLMFrontend {
+	if cfg.Server.Loopback.Engine == config.LoopbackEngineVLLM {
 		err = runWithFrontend(ctx, srv, cfg.Server, nil, nil)
 	} else {
 		err = run(ctx, srv, cfg.Server, nil)

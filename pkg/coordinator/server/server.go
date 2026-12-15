@@ -268,8 +268,11 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		s.workerProtocol = config.WorkerProtocolHTTP
 	}
 
-	if cfg.VLLMFrontend {
-		s.frontend = &frontendProxy{proxy: frontendproxy.NewHTTP("/run/llm-d/frontend-http.sock", maxBodySize*config.BytesPerMB)}
+	if err := cfg.ValidateLoopback(s.workerProtocol); err != nil {
+		return nil, err
+	}
+	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+		s.frontend = &frontendProxy{proxy: frontendproxy.NewHTTP(cfg.Loopback.FrontendAddr, maxBodySize*config.BytesPerMB)}
 	}
 
 	r := chi.NewRouter()

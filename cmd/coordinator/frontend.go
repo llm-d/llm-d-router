@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 
 	"golang.org/x/sync/errgroup"
 
@@ -30,32 +29,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
 )
 
-func listenGenerationSocket(path string) (net.Listener, error) {
-	// The Pod volume retains the socket after an unclean container exit.
-	info, err := os.Lstat(path)
-	switch {
-	case err == nil && info.Mode()&os.ModeSocket != 0:
-		if err := os.Remove(path); err != nil {
-			return nil, err
-		}
-	case err != nil && !errors.Is(err, os.ErrNotExist):
-		return nil, err
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o660); err != nil { //#nosec G302 -- the frontend connects through the Pod's shared volume group.
-		_ = ln.Close()
-		return nil, err
-	}
-	return ln, nil
-}
-
 func runWithFrontend(ctx context.Context, srv *server.Server, cfg config.ServerConfig, publicListener, callbackListener net.Listener) error {
 	if callbackListener == nil {
 		var err error
-		callbackListener, err = listenGenerationSocket("/run/llm-d/generation.sock")
+		callbackListener, err = (&net.ListenConfig{}).Listen(ctx, "tcp4", cfg.Loopback.CallbackAddr)
 		if err != nil {
 			return fmt.Errorf("generation listener: %w", err)
 		}

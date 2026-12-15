@@ -18,9 +18,7 @@ limitations under the License.
 package frontendproxy
 
 import (
-	"context"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -30,17 +28,13 @@ import (
 )
 
 // NewHTTP forwards HTTP requests with bodies up to maxBytes.
-func NewHTTP(socketPath string, maxBytes int64) http.Handler {
+func NewHTTP(frontendAddr string, maxBytes int64) http.Handler {
 	rejectTooLarge := func(w http.ResponseWriter) {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 	}
-	target := &url.URL{Scheme: "http", Host: "localhost"}
-	var dialer net.Dialer
+	target := &url.URL{Scheme: "http", Host: frontendAddr}
 	proxy := httputil.ReverseProxy{
 		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return dialer.DialContext(ctx, "unix", socketPath)
-			},
 			DisableCompression: true,
 			IdleConnTimeout:    90 * time.Second,
 		},
