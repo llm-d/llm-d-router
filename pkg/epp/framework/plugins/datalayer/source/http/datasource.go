@@ -53,6 +53,11 @@ var ErrExtractorTypeMismatch = errors.New("extractor type mismatch")
 // extractor cannot starve sibling extractors of their tick budget.
 const defaultStepTimeout = time.Second
 
+// filterFallbackReprobeInterval is how long a base scrape URL stays on
+// unfiltered fallback after returning an empty 200 payload for a filtered
+// query, before re-probing with extra query parameters.
+const filterFallbackReprobeInterval = 5 * time.Minute
+
 // HTTPDataSource is a typed polling dispatcher. T is the data type the source
 // produces; bound extractors must implement Extractor[PollInput[T]].
 type HTTPDataSource[T any] struct {
@@ -86,11 +91,12 @@ type HTTPDataSource[T any] struct {
 	// retryUnfilteredOnEmpty, when set alongside rawQueryProvider, retries a
 	// filtered scrape once without extra query parameters if the response
 	// parses as empty (e.g. legacy multiprocess Prometheus endpoints that return
-	// an empty 200 body for ?name[]=) and memoizes the fallback per endpoint
-	// for filterFallbackReprobeInterval so subsequent ticks do not double-fetch.
+	// an empty 200 body for ?name[]=) and memoizes the fallback per base scrape
+	// URL for filterFallbackReprobeInterval so subsequent ticks do not double-fetch.
 	retryUnfilteredOnEmpty func(any) bool
-	filterFallbackMu       sync.Mutex
+	filterFallbackMu       sync.RWMutex
 	filterFallbackUntil    map[string]time.Time
+	filterFallbackSweepAt  time.Time
 
 	client Client
 	// parser converts the response body to T. MUST NOT return (zero, nil) for nilable T;
@@ -519,16 +525,12 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	if err != nil {
 		return zero, err
 	}
-	const filterFallbackReprobeInterval = 5 * time.Minute
 	var extraRawQuery string
-	var epFallbackKey string
+	var fallbackNow time.Time
 	if s.rawQueryProvider != nil {
 		extraRawQuery = s.rawQueryProvider()
 		if extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil {
-			epFallbackKey = endpointKey(ep)
-			if s.isFilterFallbackActive(epFallbackKey, time.Now()) {
-				extraRawQuery = ""
-			}
+			fallbackNow = time.Now()
 		}
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
@@ -542,6 +544,18 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			if p != nil {
 				u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
 			}
+			var baseURLKey string
+			origRawQuery := u.RawQuery
+			applyFilter := extraRawQuery != ""
+			if applyFilter && s.retryUnfilteredOnEmpty != nil {
+				baseURLKey = u.String()
+				if s.isFilterFallbackActive(baseURLKey, fallbackNow) {
+					applyFilter = false
+				}
+			}
+			if applyFilter {
+				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
+			}
 			fetch := func(reqURL url.URL) (any, error) {
 				reqCopy := reqURL
 				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parse) }
@@ -550,16 +564,12 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				}
 				return get(ctx)
 			}
-			origRawQuery := u.RawQuery
-			if extraRawQuery != "" {
-				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
-			}
 			res, err := fetch(u)
-			if err == nil && extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil && s.retryUnfilteredOnEmpty(res) {
+			if err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil && s.retryUnfilteredOnEmpty(res) {
 				// Endpoint returned an empty 200 payload for filtered query (e.g.
 				// multiprocess Prometheus without support_collectors_without_names);
-				// fall back to an unfiltered scrape and memoize per endpoint.
-				s.recordFilterFallback(epFallbackKey, time.Now().Add(filterFallbackReprobeInterval))
+				// fall back to an unfiltered scrape and memoize per base scrape URL.
+				s.recordFilterFallback(baseURLKey, time.Now())
 				u.RawQuery = origRawQuery
 				res, err = fetch(u)
 			}
@@ -681,38 +691,28 @@ func appendRawQuery(existing, extra string) string {
 	return existing + "&" + extra
 }
 
-func endpointKey(ep fwkdl.Endpoint) string {
-	if ep == nil {
-		return ""
-	}
-	meta := ep.GetMetadata()
-	if meta == nil {
-		return ""
-	}
-	if meta.ID.Name != "" || meta.ID.Namespace != "" {
-		return meta.ID.String()
-	}
-	return meta.MetricsHost
-}
-
 func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bool {
 	if key == "" {
 		return false
 	}
-	s.filterFallbackMu.Lock()
-	defer s.filterFallbackMu.Unlock()
+	s.filterFallbackMu.RLock()
 	until, ok := s.filterFallbackUntil[key]
+	s.filterFallbackMu.RUnlock()
 	if !ok {
 		return false
 	}
 	if now.Before(until) {
 		return true
 	}
-	delete(s.filterFallbackUntil, key)
+	s.filterFallbackMu.Lock()
+	if cur, exists := s.filterFallbackUntil[key]; exists && !now.Before(cur) {
+		delete(s.filterFallbackUntil, key)
+	}
+	s.filterFallbackMu.Unlock()
 	return false
 }
 
-func (s *HTTPDataSource[T]) recordFilterFallback(key string, until time.Time) {
+func (s *HTTPDataSource[T]) recordFilterFallback(key string, now time.Time) {
 	if key == "" {
 		return
 	}
@@ -720,13 +720,15 @@ func (s *HTTPDataSource[T]) recordFilterFallback(key string, until time.Time) {
 	defer s.filterFallbackMu.Unlock()
 	if s.filterFallbackUntil == nil {
 		s.filterFallbackUntil = make(map[string]time.Time)
-	} else if len(s.filterFallbackUntil) >= 64 {
-		now := time.Now()
-		for k, exp := range s.filterFallbackUntil {
-			if !now.Before(exp) {
-				delete(s.filterFallbackUntil, k)
-			}
+	}
+	s.filterFallbackUntil[key] = now.Add(filterFallbackReprobeInterval)
+	if now.Before(s.filterFallbackSweepAt) {
+		return
+	}
+	for k, exp := range s.filterFallbackUntil {
+		if !now.Before(exp) {
+			delete(s.filterFallbackUntil, k)
 		}
 	}
-	s.filterFallbackUntil[key] = until
+	s.filterFallbackSweepAt = now.Add(filterFallbackReprobeInterval)
 }

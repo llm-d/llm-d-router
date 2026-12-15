@@ -34,25 +34,16 @@ import (
 	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
 
-func TestMetricsDataSourceFactory_QueryFilterValidation(t *testing.T) {
+func TestMetricsDataSourceFactory_FilterByQueryParamConfig(t *testing.T) {
 	valid := []string{
-		`{"metricNames":["sglang:num_queue_reqs","sglang:token_usage"]}`,
+		`{"filterByQueryParam":false}`,
 		`{"filterByQueryParam":true}`,
-		`{"metricNames":["sglang:num_queue_reqs"],"filterByQueryParam":true}`,
+		`{"families":["sglang:num_queue_reqs"],"filterByQueryParam":true}`,
 	}
 	for _, params := range valid {
 		ds, err := MetricsDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
 		assert.NoError(t, err, params)
 		assert.NotNil(t, ds, params)
-	}
-
-	invalid := []string{
-		`{"metricNames":[""]}`,
-		`{"metricNames":["   "]}`,
-	}
-	for _, params := range invalid {
-		_, err := MetricsDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
-		assert.Error(t, err, params)
 	}
 }
 
@@ -62,7 +53,7 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 		"sglang:num_running_reqs":               "# TYPE sglang:num_running_reqs gauge\nsglang:num_running_reqs 7\n",
 		"sglang:token_usage":                    "# TYPE sglang:token_usage gauge\nsglang:token_usage 0.5\n",
 		"sglang:num_decode_prealloc_queue_reqs": "# TYPE sglang:num_decode_prealloc_queue_reqs gauge\nsglang:num_decode_prealloc_queue_reqs 2\n",
-		"sglang:unused_heavy_histogram":         "# TYPE sglang:unused_heavy_histogram gauge\nsglang:unused_heavy_histogram 999\n",
+		"sglang:unused_extra_gauge":             "# TYPE sglang:unused_extra_gauge gauge\nsglang:unused_extra_gauge 999\n",
 	}
 
 	var gotQuery url.Values
@@ -96,8 +87,8 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 		wantParsedNames []string
 	}{
 		{
-			name:   "explicit metricNames sends deduplicated sorted name[] query params",
-			params: `{"path":"/metrics?format=prom","metricNames":["sglang:token_usage","sglang:num_queue_reqs","sglang:token_usage"]}`,
+			name:   "filterByQueryParam with families sends deduplicated sorted name[] query params",
+			params: `{"path":"/metrics?format=prom","families":["sglang:token_usage","sglang:num_queue_reqs","sglang:token_usage"],"filterByQueryParam":true}`,
 			wantNameParams: []string{
 				"sglang:num_queue_reqs",
 				"sglang:token_usage",
@@ -139,7 +130,51 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 				"sglang:num_queue_reqs",
 				"sglang:num_running_reqs",
 				"sglang:token_usage",
-				"sglang:unused_heavy_histogram",
+				"sglang:unused_extra_gauge",
+			},
+		},
+		{
+			name:   "filterByQueryParam stays unfiltered when opaque extractor binds before FamilyReader",
+			params: `{"filterByQueryParam":true}`,
+			extractors: []fwkplugin.Plugin{
+				noopExtractor{},
+				familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}},
+			},
+			wantNameParams: nil,
+			wantParsedNames: []string{
+				"sglang:num_decode_prealloc_queue_reqs",
+				"sglang:num_queue_reqs",
+				"sglang:num_running_reqs",
+				"sglang:token_usage",
+				"sglang:unused_extra_gauge",
+			},
+		},
+		{
+			name:   "filterByQueryParam with families covers opaque extractor and unions with FamilyReader",
+			params: `{"families":["sglang:token_usage"],"filterByQueryParam":true}`,
+			extractors: []fwkplugin.Plugin{
+				familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}},
+				noopExtractor{},
+			},
+			wantNameParams: []string{
+				"sglang:num_queue_reqs",
+				"sglang:token_usage",
+			},
+			wantParsedNames: []string{
+				"sglang:num_queue_reqs",
+				"sglang:token_usage",
+			},
+		},
+		{
+			name:   "families alone with filterByQueryParam false sends no name[] query params",
+			params: `{"families":["sglang:token_usage"]}`,
+			extractors: []fwkplugin.Plugin{
+				familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}},
+			},
+			wantNameParams: nil,
+			wantParsedNames: []string{
+				"sglang:num_queue_reqs",
+				"sglang:token_usage",
 			},
 		},
 		{
@@ -200,9 +235,9 @@ sglang:num_decode_prealloc_queue_reqs{priority=""} 2
 	require.NoError(t, err)
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, nil)
 
-	// metricNames unions with bound FamilyReader extractor families and preserves existing path query verbatim.
+	// filterByQueryParam unions configured families with bound FamilyReader extractors and preserves path query verbatim.
 	p, err := MetricsDataSourceFactory("metrics", json.NewDecoder(strings.NewReader(
-		`{"path":"/metrics?z=1&a=x%20y","metricNames":["sglang:num_decode_prealloc_queue_reqs"]}`,
+		`{"path":"/metrics?z=1&a=x%20y","families":["sglang:num_decode_prealloc_queue_reqs"],"filterByQueryParam":true}`,
 	)), nil)
 	require.NoError(t, err)
 	src := p.(*sourcehttp.HTTPDataSource[PrometheusMetricMap])
@@ -215,12 +250,12 @@ sglang:num_decode_prealloc_queue_reqs{priority=""} 2
 	require.NoError(t, err)
 	require.Len(t, seenQueries, 2, "expected filtered attempt followed by unfiltered fallback")
 	assert.True(t, strings.HasPrefix(seenQueries[0], "z=1&a=x%20y&"), "existing path query must be preserved verbatim: %q", seenQueries[0])
-	assert.Contains(t, seenQueries[0], "sglang%3Anum_queue_reqs", "bound extractor families must be unioned with metricNames")
+	assert.Contains(t, seenQueries[0], "sglang%3Anum_queue_reqs", "bound extractor families must be unioned with families")
 	assert.Contains(t, seenQueries[0], "sglang%3Anum_decode_prealloc_queue_reqs")
 	assert.Equal(t, "z=1&a=x%20y", seenQueries[1], "fallback request must drop name[] while keeping original query")
 	assert.Equal(t, []string{"sglang:num_decode_prealloc_queue_reqs", "sglang:num_queue_reqs"}, sortedKeys(got))
 
-	// Subsequent polls memoize the per-endpoint fallback and send only 1 unfiltered GET each.
+	// Subsequent polls memoize the per-URL fallback and send only 1 unfiltered GET each.
 	for range 4 {
 		got, err = src.Poll(context.Background(), ep)
 		require.NoError(t, err)

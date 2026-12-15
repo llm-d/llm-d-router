@@ -87,18 +87,11 @@ type metricsDatasourceParams struct {
 	// must cover the families of extractors that do not declare theirs; when it is empty and
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
-	// MetricNames lists additional Prometheus metric sample names to request
-	// server-side via repeated `name[]` query parameters (e.g.
-	// `/metrics?name[]=sglang:num_queue_reqs&...`), always unioned with families
-	// declared by bound FamilyReader extractors so core extractors are never
-	// starved. Falls back to unfiltered scrape if an endpoint returns an empty
-	// filtered payload. Entries are also kept by the client-side family filter.
-	MetricNames []string `json:"metricNames,omitempty"`
-	// FilterByQueryParam, when true, appends `name[]` query parameters derived from
-	// bound FamilyReader extractors (plus Families and MetricNames) to each scrape URL.
-	// Falls back to no query filter if an opaque extractor without FamilyReader is bound
-	// and neither MetricNames nor Families is set, and falls back to an unfiltered scrape
-	// if the endpoint returns an empty body for filtered requests.
+	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters derived from
+	// bound FamilyReader extractors (unioned with Families) to each scrape URL.
+	// Falls back to no query filter when an opaque extractor without FamilyReader is bound
+	// and Families is empty, and falls back to an unfiltered scrape per base URL for 5 minutes
+	// if an endpoint returns an empty payload for filtered requests.
 	FilterByQueryParam bool `json:"filterByQueryParam,omitempty"`
 }
 
@@ -125,11 +118,6 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 	if cfg.Port != nil && (*cfg.Port < 1 || *cfg.Port > 65535) {
 		return nil, fmt.Errorf("invalid port %d: must be between 1 and 65535", *cfg.Port)
 	}
-	for _, metricName := range cfg.MetricNames {
-		if strings.TrimSpace(metricName) == "" {
-			return nil, errors.New("metricNames entries cannot be empty")
-		}
-	}
 
 	intervalOpt, err := http.ParseIntervalOption(cfg.Interval)
 	if err != nil {
@@ -151,7 +139,7 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.MetricNames, cfg.FilterByQueryParam)
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam)
 	opts = append(opts, observer)
 	opts = append(opts, queryOpts...)
 
@@ -188,23 +176,20 @@ type FamilyReader interface {
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
-	parser, observer, _ := newMetricsPipeline(families, nil, false)
+	parser, observer, _ := newMetricsPipeline(families, false)
 	return parser, observer
 }
 
 // newMetricsPipeline constructs the streaming family parser, extractor observer,
 // and optional Prometheus `name[]` query parameter options.
-func newMetricsPipeline(families, metricNames []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
+func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
-		filter        atomic.Pointer[familyFilter]
-		encodedQuery  atomic.Pointer[string]
-		explicitNames = cleanMetricNames(metricNames)
-		// Parser keeps both configured families and explicitly requested metricNames.
-		configuredFamilies = append(slices.Clone(families), explicitNames...)
-		declared           = slices.Clone(configuredFamilies)
-		opaque             bool
-		cache              = newFamilyCache()
-		whole              = newFamilyFilter(nil)
+		filter       atomic.Pointer[familyFilter]
+		encodedQuery atomic.Pointer[string]
+		declared     = slices.Clone(families)
+		opaque       bool
+		cache        = newFamilyCache()
+		whole        = newFamilyFilter(nil)
 	)
 	whole.all, whole.cache = true, cache
 	newFilter := func(names []string) *familyFilter {
@@ -214,10 +199,8 @@ func newMetricsPipeline(families, metricNames []string, filterByQueryParam bool)
 	}
 	updateQueryParams := func() {
 		var names []string
-		if filterByQueryParam || len(explicitNames) > 0 {
-			if !opaque || len(configuredFamilies) > 0 {
-				names = declared
-			}
+		if filterByQueryParam && !opaque {
+			names = declared
 		}
 		if vals := buildNameQueryValues(names); len(vals) > 0 {
 			enc := vals.Encode()
@@ -242,7 +225,7 @@ func newMetricsPipeline(families, metricNames []string, filterByQueryParam bool)
 	observer := func(ext fwkplugin.Plugin) {
 		reader, ok := ext.(FamilyReader)
 		if !ok {
-			if len(configuredFamilies) == 0 {
+			if len(families) == 0 {
 				opaque = true
 				filter.Store(nil)
 			}
@@ -257,7 +240,7 @@ func newMetricsPipeline(families, metricNames []string, filterByQueryParam bool)
 	}
 
 	var queryOpts []http.Option
-	if filterByQueryParam || len(explicitNames) > 0 {
+	if filterByQueryParam {
 		queryOpts = append(queryOpts,
 			http.WithRawQueryProvider(func() string {
 				if v := encodedQuery.Load(); v != nil {
@@ -272,19 +255,6 @@ func newMetricsPipeline(families, metricNames []string, filterByQueryParam bool)
 		)
 	}
 	return parser, http.WithExtractorObserver(observer), queryOpts
-}
-
-func cleanMetricNames(names []string) []string {
-	if len(names) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(names))
-	for _, n := range names {
-		if trimmed := strings.TrimSpace(n); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
 }
 
 func buildNameQueryValues(names []string) url.Values {
