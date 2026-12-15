@@ -28,28 +28,21 @@ The mechanisms for acting on KV ahead of a request already exist, under several 
 
 vLLM accepts KV hints on a request. The hints travel in the KV hint envelope, the `kv_hints` field that holds a list of actions (vLLM #53423). vLLM reads only the envelope. Each action's name starts with a prefix, and the prefix says which tier handles the action (vLLM #69888).
 
-| Prefix | Handled by | Actions | Status |
-| :---- | :---- | :---- | :---- |
-| `cpu.*` | vLLM's CPU offload tier | `cpu.retain`, `cpu.release`, `cpu.invalidate` | Merged (vLLM #70151, #71189) |
-| `kv.*` | A secondary tier. vLLM forwards these untouched (vLLM #53624). | `kv.fetch`, `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain`, `kv.invalidate` | Implemented by at least one secondary tier. vLLM needs no change for them, since it only forwards. |
-| `vllm.*` | vLLM's own tiers: GPU, CPU or storage | `vllm.set_priority`, `vllm.clear_priority` | Open (vLLM #59714). vLLM #38514 implements them for GPU memory, and it is open too. |
+| Tier | Hints it accepts | Status |
+| :---- | :---- | :---- |
+| vLLM CPU offload tier | `cpu.retain`, `cpu.release`, `cpu.invalidate` | Merged (vLLM #70151, #71189) |
+| vLLM storage tiers (file system, object store) | None. The engine moves blocks to and from storage on its own. | |
+| A secondary tier behind vLLM | `kv.fetch`, `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain`, `kv.invalidate`. vLLM forwards these untouched (vLLM #53624). | Implemented by at least one secondary tier. vLLM needs no change for them, since it only forwards. |
+| vLLM GPU memory | `vllm.set_priority`, `vllm.clear_priority`. The contract also allows CPU and storage. | Open (vLLM #59714). vLLM #38514 implements them for GPU memory, and it is open too. |
+| SGLang | No `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. | |
+| Shared node pool (llm-d #3047) | None. The pool is another place blocks can land. | Proposed |
+
+Every tier above that exists today reports its blocks through KV events. So the router can see SGLang's blocks, but it cannot retain or release them with hints today.
 
 - **A CPU-tier lease protects blocks from eviction for a time to live.** It carries no priority. `cpu.retain` grants a lease. `cpu.release` clears the lease and leaves the blocks to normal eviction. `cpu.invalidate` drops the blocks.
 - **A secondary tier is a KV store that a deployment adds behind the engine's CPU offload.** vLLM does not act on `kv.*` actions itself.
 - **Each `vllm.*` hint names blocks, a priority, a time to live and a tier.**
 - **Two names need care.** On a secondary tier, `kv.prefetch` sends blocks to another location. An open vLLM PR (#70499) uses the same name for loading an engine's own blocks from its CPU tier into its GPU. Retention exists as `cpu.retain` today and as the proposed `vllm.set_priority`.
-
-What each tier accepts today:
-
-| Tier | Hints it accepts | Reports KV events |
-| :---- | :---- | :---- |
-| vLLM CPU offload tier | `cpu.*` | Yes |
-| vLLM storage tiers (file system, object store) | None. The engine moves blocks to and from storage on its own. | Yes |
-| A secondary tier behind vLLM | The `kv.*` actions it implements | Yes |
-| SGLang | No `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. | Yes |
-| Shared node pool (llm-d #3047) | None. The pool is proposed, as another place blocks can land. | In its design |
-
-The router can see SGLang's blocks through KV events. It cannot retain or release them with hints today.
 
 Hints arrive only on a request today. Nothing on llm-d-router main writes `kv_hints` yet. llm-d-router #4303 is open and would be the first.
 
