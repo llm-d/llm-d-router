@@ -442,7 +442,8 @@ func TestConditionalDecodeStep_CacheMiss(t *testing.T) {
 			if tc.wantWarning {
 				wantWarnings = 1
 			}
-			require.Equal(t, 1, countRecords(records(), "cache miss"), "one log line for a miss: %v", records())
+			require.Equal(t, 1, countRecords(records(), "cache miss", fmt.Sprintf(`"status"=%d`, tc.status)),
+				"one log line for a miss, with the status as a field: %v", records())
 			require.Equal(t, wantWarnings, countRecords(records(), "cache miss", "warning: "), "log lines: %v", records())
 			require.InDelta(t, 1.0, probeCount(t, reg, coordmetrics.ProbeResultDeferred), 1e-9)
 			for _, other := range []string{coordmetrics.ProbeResultServed, coordmetrics.ProbeResultError} {

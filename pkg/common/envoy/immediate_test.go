@@ -35,11 +35,11 @@ func TestBuildImmediateResponse(t *testing.T) {
 		body       []byte
 		grpcStatus *extProcPb.GrpcStatus
 	}{
-		{name: "status only", status: envoyTypePb.StatusCode_NoContent},
-		{name: "empty header list", status: envoyTypePb.StatusCode_NoContent, setHeaders: []*corev3.HeaderValueOption{}},
+		{name: "status_only", status: envoyTypePb.StatusCode_NoContent},
+		{name: "empty_header_list", status: envoyTypePb.StatusCode_NoContent, setHeaders: []*corev3.HeaderValueOption{}},
 		{name: "headers", status: envoyTypePb.StatusCode_NoContent, setHeaders: []*corev3.HeaderValueOption{header}},
-		{name: "headers and body", status: envoyTypePb.StatusCode_BadRequest, setHeaders: []*corev3.HeaderValueOption{header}, body: []byte(`{"error":{}}`)},
-		{name: "grpc status", status: envoyTypePb.StatusCode_PreconditionFailed, grpcStatus: &extProcPb.GrpcStatus{Status: 9}},
+		{name: "headers_and_body", status: envoyTypePb.StatusCode_BadRequest, setHeaders: []*corev3.HeaderValueOption{header}, body: []byte(`{"error":{}}`)},
+		{name: "grpc_status", status: envoyTypePb.StatusCode_PreconditionFailed, grpcStatus: &extProcPb.GrpcStatus{Status: 9}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

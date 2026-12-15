@@ -3827,6 +3827,54 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	require.True(t, released)
 }
 
+// TestDirector_AnsweredRequestKeepsBody covers the HandleRequest return for an
+// answered request: with priority propagation enabled, the body of a
+// conditional-decode cache miss is not rewritten.
+func TestDirector_AnsweredRequestKeepsBody(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+	dir, ctx := newSinglePodDirector(t, result)
+	dir.requestControlPlugins = *NewConfig().WithPropagatePriority(true).WithPreRequestPlugins(&mockPreRequestPlugin{
+		name: "gate",
+		modifyFn: func(r *fwksched.InferenceRequest) {
+			fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeMiss)
+		},
+		produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+	})
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p", "priority": 100})
+	require.NoError(t, err)
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{
+			ID: "test-answered",
+			Headers: map[string]string{
+				reqcommon.RequestIDHeaderKey: "test-answered",
+				":path":                      "/v1/completions",
+				routing.PreferHeader:         routing.PreferIfAvailable,
+			},
+			RawBody: body,
+		},
+		Parser: newOpenAIParserWithPriorityPropagation(t),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+
+	got, err := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+	assert.Equal(t, envoyTypePb.StatusCode_NoContent, got.AnswerStatus)
+	assert.False(t, parseResult.Body.Mutated, "the body of an answered request must not be rewritten")
+	assert.JSONEq(t, string(body), string(got.Request.RawBody))
+}
+
 func TestDirector_ForwardsRoutingHeadersAfterProducerTimeout(t *testing.T) {
 	for _, phase := range []fwkrh.DataProducerPhase{fwkrh.DataProducerPhaseRequestHandling, fwkrh.DataProducerPhaseScheduling} {
 		t.Run(string(phase), func(t *testing.T) {

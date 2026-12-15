@@ -198,6 +198,10 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 type RequestContext struct {
 	// AnswerStatus, when set after HandleRequest, is the status of a bodiless
 	// immediate response sent to the caller in place of forwarding the request.
+	// The handler sends each answer with the conditional-decode contract: gRPC
+	// status FAILED_PRECONDITION and outcome "deferred" on
+	// llm_d_epp_request_outcome_total. A second use of AnswerStatus must first
+	// carry these two values with the answer.
 	AnswerStatus envoyTypePb.StatusCode
 	// AnswerReason says why the EPP answers. It is the reason label of the
 	// deferred outcome on llm_d_epp_request_outcome_total.

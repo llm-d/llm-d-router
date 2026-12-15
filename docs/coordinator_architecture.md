@@ -539,7 +539,8 @@ pipeline instead of a silent forward, and it logs a warning for each such probe.
 
 **Upgrade the coordinator before the router.** A coordinator whose `conditional-decode`
 step accepts only 412 as a cache miss handles the 204 as a served response: it returns an
-empty response to the client and does not run the full pipeline.
+empty response to the client and does not run the full pipeline. Coordinator releases up
+to and including v1.1.0 accept only 412.
 
 `conditional-decode` is not supported with `kv-sglang`. The step sends the decode
 request without bootstrap fields, and an SGLang decode server rejects such a request

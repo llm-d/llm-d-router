@@ -201,11 +201,11 @@ func deferOnCacheMiss(reqCtx *pipeline.RequestContext, resp *http.Response) erro
 // gate plugin configured.
 func logCacheMiss(logger logr.Logger, status int) {
 	if status == http.StatusPreconditionFailed {
-		logger.V(logutil.DEFAULT).Info("warning: cache miss answered with 412, continuing pipeline: " +
-			"the router answers 412 when it has no conditional-decode gate plugin configured")
+		logger.V(logutil.DEFAULT).Info("warning: cache miss from a router with no conditional-decode gate plugin configured, "+
+			"continuing pipeline", "status", status)
 		return
 	}
-	logger.V(logutil.DEFAULT).Info("cache miss, continuing pipeline")
+	logger.V(logutil.DEFAULT).Info("cache miss, continuing pipeline", "status", status)
 }
 
 // probeResult is the probe result for a status other than a cache miss: a worker

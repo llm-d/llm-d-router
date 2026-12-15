@@ -49,7 +49,7 @@ Client Request (/v1/chat/completions, /v1/responses, /v1/messages, /v1/completio
     |         (skipped for /v1/completions with token array prompt)
     v
 [conditional-decode] - Attempts decode with token_ids;
-    |                     if 204, continues pipeline; otherwise returns response
+    |                     on a cache miss (204 or 412), continues pipeline; otherwise returns response
     |
     |--- /v1/completions, or /v1/chat/completions, /v1/responses, or /v1/messages without multi media content --> skip encode, go to [prefill]
     |
