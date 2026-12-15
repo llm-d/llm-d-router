@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -31,6 +32,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	otelsemconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/llm-d/llm-d-router/internal/frontendproxy"
@@ -198,6 +200,7 @@ func WithWorkerProtocol(protocol string) Option {
 type Server struct {
 	frontend                     *frontendProxy
 	httpServer                   *http.Server
+	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
 	workerProtocol               string
 	maxRequestBodySize           int64
@@ -272,6 +275,14 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		s.callbackServer = &http.Server{
+			Addr:        cfg.Loopback.CallbackAddr,
+			Handler:     s.VLLMGenerationHandler(),
+			ReadTimeout: cfg.ReadTimeout,
+			Protocols:   protocols,
+		}
 		s.frontend = &frontendProxy{proxy: frontendproxy.NewHTTP(cfg.Loopback.FrontendAddr, maxBodySize*config.BytesPerMB)}
 	}
 
@@ -339,6 +350,42 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // cfg.ListenAddr itself. With secure serving enabled the listener speaks
 // TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	if s.callbackServer == nil {
+		return s.servePublic(ctx, l)
+	}
+	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+	if err != nil {
+		_ = l.Close()
+		return fmt.Errorf("bind generation callback: %w", err)
+	}
+	return s.serveWithCallback(ctx, l, callback)
+}
+
+func (s *Server) serveWithCallback(ctx context.Context, public, callback net.Listener) error {
+	var group errgroup.Group
+	group.Go(func() error {
+		err := s.callbackServer.Serve(callback)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.httpServer.Close()
+		return fmt.Errorf("generation callback: %w", err)
+	})
+	group.Go(func() error {
+		err := s.servePublic(ctx, public)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.callbackServer.Close()
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return http.ErrServerClosed
+}
+
+func (s *Server) servePublic(ctx context.Context, l net.Listener) error {
 	if !s.secureServing {
 		return s.httpServer.Serve(l)
 	}
@@ -408,5 +455,10 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	if s.callbackServer != nil {
+		// Close also releases the long-lived health watch.
+		return errors.Join(err, s.callbackServer.Close())
+	}
+	return err
 }

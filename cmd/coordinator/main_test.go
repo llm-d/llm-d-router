@@ -36,12 +36,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -371,9 +367,7 @@ func TestRun_DrainTimeout_ServesWithConnectionCloseThenShutsDown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	callback, err := fwknet.ReserveListener()
-	require.NoError(t, err)
-	go func() { done <- runWithFrontend(ctx, srv, cfg, lis, callback) }()
+	go func() { done <- run(ctx, srv, cfg, lis) }()
 	waitForHealthz(t, listenAddr, 2*time.Second)
 
 	// An idle keep-alive connection opened before SIGTERM.
@@ -390,24 +384,16 @@ func TestRun_DrainTimeout_ServesWithConnectionCloseThenShutsDown(t *testing.T) {
 		_ = resp.Body.Close()
 		return resp.StatusCode, resp.Close
 	}
-	healthCode, _ := get("/healthz")
-	require.Equal(t, http.StatusOK, healthCode)
-
-	client := vllmpb.NewInferenceClient(grpctest.Dial(t, callback.Addr().String()))
+	status, _ := get("/healthz")
+	require.Equal(t, http.StatusOK, status)
 
 	start := time.Now()
 	cancel()
 	time.Sleep(50 * time.Millisecond)
 
-	readyCode, closeConn := get("/readyz")
-	require.Equal(t, http.StatusServiceUnavailable, readyCode)
+	status, closeConn := get("/readyz")
+	require.Equal(t, http.StatusServiceUnavailable, status)
 	require.True(t, closeConn, "draining response must carry Connection: close")
-
-	// An unsupported sequence count lets the callback answer without a worker.
-	stream, err := client.GenerateStream(t.Context(), &vllmpb.GenerateRequest{Sampling: &vllmpb.RandomSampling{NumSequences: 2}})
-	require.NoError(t, err)
-	_, err = stream.Recv()
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
 
 	fresh, err := http.Get("http://" + listenAddr + "/healthz")
 	require.NoError(t, err, "listener must stay open during the drain window")

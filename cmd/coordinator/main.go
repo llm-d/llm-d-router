@@ -193,11 +193,7 @@ func main() {
 		}
 	}
 
-	if cfg.Server.Loopback.Engine == config.LoopbackEngineVLLM {
-		err = runWithFrontend(ctx, srv, cfg.Server, nil, nil)
-	} else {
-		err = run(ctx, srv, cfg.Server, nil)
-	}
+	err = run(ctx, srv, cfg.Server, nil)
 	stop()
 	if shutdownTracing != nil {
 		flushCtx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)
