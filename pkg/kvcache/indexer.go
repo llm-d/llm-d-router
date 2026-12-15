@@ -49,7 +49,8 @@ func NewDefaultConfig() (*Config, error) {
 
 // Indexer is a concrete implementation of the KVCacheIndex interface.
 type Indexer struct {
-	config *Config
+	windows *windowMatcher
+	config  *Config
 
 	tokenProcessor kvblock.TokenProcessor // turns tokens to kv block keys
 	kvBlockIndex   kvblock.Index          // looks up pods for block keys

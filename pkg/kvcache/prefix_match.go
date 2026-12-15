@@ -101,9 +101,12 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 
 	var matches map[string]PodMatch
 	var err error
-	if k.keyWalker != nil {
+	switch {
+	case k.windows != nil:
+		matches, err = k.matchWindows(ctx, keys, podFilter)
+	case k.keyWalker != nil:
 		matches, err = matchWalk(ctx, k.keyWalker, keys, k.tierScoring, podFilter, hints)
-	} else {
+	default:
 		matches, err = matchLookup(ctx, k.kvBlockIndex, keys, k.tierScoring, podFilter, hints)
 	}
 	if err != nil {
