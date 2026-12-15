@@ -109,7 +109,9 @@ The plugin config supports:
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
-    A selector supports exact label matching (`label="value"`) and excluding one label value (`label!="value"`). As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
+    A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    Configuration fails to load if a selector repeats the same label and operator with different values.
+    As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.
     With `aggregation: sum`, the extractor adds the values of every Prometheus series that matches metricSpec.
     An engineConfig named after a built-in engine replaces that built-in config, including its `customMetrics`.
