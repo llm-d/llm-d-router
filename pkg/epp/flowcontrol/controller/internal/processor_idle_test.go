@@ -260,6 +260,11 @@ func TestProcessor_SubmitTransitionsCadence(t *testing.T) {
 	h.processor.clock = mc
 	key := testFlow
 	q := h.addQueue(key)
+	var saturation atomic.Int64
+	saturation.Store(1)
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		return float64(saturation.Load())
+	}
 
 	h.Start()
 	h.Go()
@@ -271,8 +276,10 @@ func TestProcessor_SubmitTransitionsCadence(t *testing.T) {
 	require.NoError(t, h.processor.Submit(h.newTestItem("req-submit", key, testTTL)))
 	waitForReset(t, timer, before, h.ctx.Done())
 	assert.Equal(t, time.Millisecond, timer.intervalNow(), "an arrival must restore the fast cadence")
+	assert.Equal(t, 1, q.Len())
 
-	// Dispatch the item; queue occupancy falls back to zero and the timer idles.
+	// Unblock the band; the item dispatches and queue occupancy falls back to zero.
+	saturation.Store(0)
 	tickAndWait(t, timer, h.ctx.Done())
 	require.Zero(t, q.Len())
 	assert.Equal(t, idleDispatchInterval, timer.intervalNow())
@@ -290,7 +297,7 @@ func TestProcessor_NilPickKeepsFastCadence(t *testing.T) {
 	key := testFlow
 	q := h.addQueue(key)
 	h.fairnessPolicyPick = func(context.Context, flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
-		return nil, nil
+		return nil, nil //nolint:nilnil
 	}
 	require.NoError(t, q.Add(h.newTestItem("req-held", key, testTTL)))
 
