@@ -692,10 +692,10 @@ func TestCoalescer_StopUnblocksWaiter(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32
+		var ctxCancelled, rtDone atomic.Bool
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
-		defer unblock()
 
 		cfg := testConfig("http://predictor.local", "http://predictor.local")
 		cfg.CoalesceWindow = 10 * time.Second
@@ -705,13 +705,17 @@ func TestCoalescer_StopUnblocksWaiter(t *testing.T) {
 		p := newBubblePredictor(cfg, echoRoundTrip(0, func(r *http.Request, _ []PredictionRequest) error {
 			calls.Add(1)
 			select {
+			case <-r.Context().Done():
+				ctxCancelled.Store(true)
 			case <-release:
 				return nil
-			case <-r.Context().Done():
-				return r.Context().Err()
 			}
+			<-release
+			rtDone.Store(true)
+			return r.Context().Err()
 		}))
 		defer p.Stop(context.Background())
+		defer unblock()
 
 		firstErr := make(chan error, 1)
 		go func() {
@@ -733,9 +737,26 @@ func TestCoalescer_StopUnblocksWaiter(t *testing.T) {
 		synctest.Wait()
 
 		// Stop cancels the in-flight dispatch, rejects the waiter, and joins all goroutines.
-		p.Stop(t.Context())
+		stopDone := make(chan struct{})
+		go func() {
+			p.Stop(t.Context())
+			close(stopDone)
+		}()
+		synctest.Wait()
 
+		require.True(t, ctxCancelled.Load())
 		require.ErrorIs(t, <-secondErr, errPredictorShuttingDown)
+		select {
+		case <-stopDone:
+			t.Fatal("Stop returned before in-flight dispatch finished")
+		default:
+		}
+
+		unblock()
+		<-stopDone
+
+		assert.True(t, rtDone.Load())
+		assert.Len(t, p.dispatchSem, 1)
 		require.ErrorIs(t, <-firstErr, errPredictorShuttingDown)
 		assert.Equal(t, int32(1), calls.Load())
 	})

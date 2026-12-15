@@ -60,7 +60,6 @@ type batchResult struct {
 // MaxConcurrentDispatches via a semaphore.
 func (p *Predictor) coalesceDispatcher(stopCtx context.Context) {
 	defer p.wg.Done()
-	defer p.stopCancel()
 
 	var pending []*batchSubmission
 	var totalRows int
