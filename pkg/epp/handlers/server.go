@@ -245,11 +245,14 @@ type RequestContext struct {
 	// Lifecycle bookkeeping.
 	apiSurface reqcommon.APISurface
 	// FirstTokenTimestamp is when the first response body bytes were received; zero if none were.
+	// The handler sets it.
 	FirstTokenTimestamp        time.Time
 	lastChunkReceivedTimestamp time.Time
-	// ResponseCompleteTimestamp is when the response completed; zero until it does.
+	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
+	// sets it.
 	ResponseCompleteTimestamp time.Time
 	// ResponseSize is the number of response body bytes received from the model server so far.
+	// The handler sets it.
 	ResponseSize       int
 	responseComplete   bool
 	responseStatusCode string
@@ -333,7 +336,8 @@ type RequestContext struct {
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
-	// ModelServerStreaming reports whether the model server answered with an event stream.
+	// ModelServerStreaming reports whether the model server answered with an event stream. The
+	// handler sets it.
 	ModelServerStreaming bool
 	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
 	opaqueResponse bool
