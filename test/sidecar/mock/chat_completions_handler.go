@@ -91,15 +91,6 @@ func (cc *ChatCompletionHandler) GetCompletionHeaders() []http.Header {
 func (cc *ChatCompletionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	count := cc.RequestCount.Add(1)
 
-	if cc.FailForFirstN > 0 && count <= cc.FailForFirstN {
-		code := cc.FailStatusCode
-		if code == 0 {
-			code = http.StatusBadGateway
-		}
-		w.WriteHeader(code)
-		return
-	}
-
 	defer r.Body.Close()
 	b, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -120,6 +111,15 @@ func (cc *ChatCompletionHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	cc.CompletionRawBodies = append(cc.CompletionRawBodies, b)
 	cc.CompletionHeaders = append(cc.CompletionHeaders, r.Header.Clone())
 	cc.mu.Unlock()
+
+	if cc.FailForFirstN > 0 && count <= cc.FailForFirstN {
+		code := cc.FailStatusCode
+		if code == 0 {
+			code = http.StatusBadGateway
+		}
+		w.WriteHeader(code)
+		return
+	}
 
 	var rawResponse string
 

@@ -1856,18 +1856,53 @@ func TestNIXLV2SerialTransferID(t *testing.T) {
 	require.Len(t, decodeRequests, 2)
 	var transferIDs [2]string
 	for i, prefillRequest := range prefillRequests {
-		pkv, ok := prefillRequest[reqcommon.FieldKVTransferParams].(map[string]any)
-		require.True(t, ok)
-		transferID, ok := pkv[requestFieldTransferID].(string)
-		require.True(t, ok)
-		require.NotEmpty(t, transferID)
+		transferID := completionTransferID(t, prefillRequest)
 		require.NotEqual(t, requestID, transferID)
-		dkv, ok := decodeRequests[i][reqcommon.FieldKVTransferParams].(map[string]any)
-		require.True(t, ok)
-		require.Equal(t, transferID, dkv[requestFieldTransferID])
+		require.Equal(t, transferID, completionTransferID(t, decodeRequests[i]))
 		transferIDs[i] = transferID
 	}
 	require.NotEqual(t, transferIDs[0], transferIDs[1])
+}
+
+func TestNIXLV2SerialTransferIDChangesPerPrefillAttempt(t *testing.T) {
+	const requestID = "reused-request-id"
+	prefill := &mock.ChatCompletionHandler{
+		Connector: constants.KVConnectorNIXLV2, Role: mock.RolePrefill,
+		FailForFirstN: 1, FailStatusCode: http.StatusServiceUnavailable,
+	}
+	decode := &mock.ChatCompletionHandler{Connector: constants.KVConnectorNIXLV2, Role: mock.RoleDecode}
+	s := NewProxy(Config{KVConnector: constants.KVConnectorNIXLV2})
+	s.config.PrefillMaxRetries = 1
+	s.config.PrefillRetryBackoff = time.Millisecond
+	s.prefillerProxies.Add("prefill:8000", prefill)
+	s.decoderProxy = decode
+	s.nixlRequestIDFn = func() (string, error) { return requestID, nil }
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(chatCompletionsRequestBody))
+	req.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+	rec := httptest.NewRecorder()
+	s.handleNIXLV2(rec, req, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	prefillRequests := prefill.GetCompletionRequests()
+	require.Len(t, prefillRequests, 2)
+	firstAttempt := completionTransferID(t, prefillRequests[0])
+	secondAttempt := completionTransferID(t, prefillRequests[1])
+	require.NotEqual(t, firstAttempt, secondAttempt)
+
+	decodeRequests := decode.GetCompletionRequests()
+	require.Len(t, decodeRequests, 1)
+	require.Equal(t, secondAttempt, completionTransferID(t, decodeRequests[0]))
+}
+
+func completionTransferID(t *testing.T, request map[string]any) string {
+	t.Helper()
+	kv, ok := request[reqcommon.FieldKVTransferParams].(map[string]any)
+	require.True(t, ok)
+	transferID, ok := kv[requestFieldTransferID].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, transferID)
+	return transferID
 }
 
 // Each NIXLv2 leg's GetBody returns the body that leg sent, not the client body.

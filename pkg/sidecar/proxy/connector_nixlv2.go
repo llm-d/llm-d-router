@@ -335,7 +335,7 @@ func (s *Server) runNIXLV2Serial(
 	var transferID string
 	if !s.config.MoRIIOWriteMode {
 		// Clients can reuse a request ID across independent transfers.
-		transferID = newUUID()
+		transferID = newTransferID()
 		prefillKV[requestFieldTransferID] = transferID
 	}
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
@@ -393,6 +393,16 @@ retryLoop:
 		case <-preq.Context().Done():
 			break retryLoop
 		}
+		if transferID != "" {
+			// A failed attempt can still finish on P, so each attempt gets its
+			// own transfer_id and decode pairs only with the one that succeeded.
+			transferID = newTransferID()
+			prefillKV[requestFieldTransferID] = transferID
+			if setPrefillReq, _, _, ok = leg.preparePrefill(w, r, uuidStr, prefillKV); !ok {
+				prefillSpan.End()
+				return
+			}
+		}
 	}
 
 	prefillDuration := time.Since(prefillStart)
@@ -429,7 +439,7 @@ retryLoop:
 		return
 	}
 
-	// The vLLM NIXL push connector omits transfer_id from the prefill response.
+	// Push-mode prefill does not echo transfer_id in its response params.
 	if decodeKV, ok := pKVTransferParams.(map[string]any); ok && transferID != "" {
 		decodeKV[requestFieldTransferID] = transferID
 	}
@@ -991,6 +1001,11 @@ func (s *Server) executeNIXLV2WriteParallel(
 			logger.Error(err, "failed to send decode abort error to client (concurrent-dispatch)")
 		}
 	}
+}
+
+// newTransferID returns the ID that pairs one prefill-to-decode KV transfer.
+func newTransferID() string {
+	return "xfer-" + newUUID()
 }
 
 func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, uuidStr string, globalDPRank int, source *kvSource) map[string]any {
