@@ -1790,6 +1790,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			extProcReadiness{serverRunner}),
 	})
 
+	// Before discovery adds endpoints, as dlRuntime.Start does in Kubernetes mode.
+	if err := r.dlRuntime.StartPollingSources(r.servingCtx); err != nil {
+		return err
+	}
+
 	g := newRunnableGroup()
 	if opts.WatchConfigFile {
 		g.Add("config-watcher", func(ctx context.Context) error {

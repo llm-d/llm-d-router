@@ -47,6 +47,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	datasourcemocks "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -950,5 +951,78 @@ dataLayer:
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return after the context was canceled")
+	}
+}
+
+// startableSource records that the runner called its Start.
+type startableSource struct {
+	*datasourcemocks.MetricsDataSource
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *startableSource) Start(context.Context) error {
+	s.once.Do(func() { close(s.started) })
+	return nil
+}
+
+// File-discovery mode must start polling sources (e.g. HTTP cert reload) like Kubernetes mode does.
+func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	const srcType = "startable-polling-source"
+	src := &startableSource{
+		MetricsDataSource: datasourcemocks.NewDataSource(fwkplugin.TypedName{Type: srcType, Name: "src"}),
+		started:           make(chan struct{}),
+	}
+	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return src, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - {name: file-discovery, type: file-discovery, parameters: {path: %q, watchFile: false}}
+  - {name: src, type: %s}
+  - {name: extractor, type: core-metrics-extractor}
+dataLayer:
+  injectDefaults: false
+  discovery: {endpoints: {pluginRef: file-discovery}}
+  sources: [{pluginRef: src, extractors: [{pluginRef: extractor}]}]
+`, endpointsPath, srcType)
+
+	r := NewRunner()
+	var err error
+	r.grpcListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.grpcListener.Close()
+	r.healthListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.healthListener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	select {
+	case <-src.started:
+	case err := <-runErr:
+		t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("polling source was not started")
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runWithFileDiscovery did not return after context cancel")
 	}
 }
