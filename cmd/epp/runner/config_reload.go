@@ -78,7 +78,7 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 			return
 		}
 
-		generation := reloadable.Replace(candidate)
+		generation := reloadable.Replace(candidate.WithDecisionRecorder(r.decisionRecorder))
 		metrics.RecordConfigReload("success")
 		metrics.RecordConfigReloadSuccess(generation)
 		logger.Info("config reload completed", "result", "success", "generation", generation,

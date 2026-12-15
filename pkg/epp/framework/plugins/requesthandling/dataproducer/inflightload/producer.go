@@ -53,7 +53,6 @@ import (
 
 const (
 	InFlightLoadProducerType = inflightloadconstants.InFlightLoadProducerType
-	maxDebugDumpEndpoints    = 100
 )
 
 // Config controls optional behaviors of InFlightLoadProducer.
@@ -361,7 +360,7 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 	state := inFlightLoadState{
 		Endpoints:      make([]endpointInFlightLoadState, 0, len(endpointIDs)),
 		TotalEndpoints: len(endpointIDs),
-		MaxEndpoints:   maxDebugDumpEndpoints,
+		MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 	}
 	for _, endpointID := range endpointIDs {
 		state.Endpoints = append(state.Endpoints, endpointInFlightLoadState{
@@ -380,8 +379,8 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		}
 		return state.Endpoints[i].Endpoint < state.Endpoints[j].Endpoint
 	})
-	if len(state.Endpoints) > maxDebugDumpEndpoints {
-		state.Endpoints = state.Endpoints[:maxDebugDumpEndpoints]
+	if len(state.Endpoints) > fwkplugin.MaxDebugDumpEndpoints {
+		state.Endpoints = state.Endpoints[:fwkplugin.MaxDebugDumpEndpoints]
 		state.Truncated = true
 	}
 

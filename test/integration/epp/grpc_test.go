@@ -622,6 +622,7 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 				"hi":                         "mom",
 				reqcommon.RequestIDHeaderKey: "test-request-id",
 				":path":                      sglangapiv1.SglangService_HealthCheck_FullMethodName,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
 			},
 			string(healthPayload),
 		)

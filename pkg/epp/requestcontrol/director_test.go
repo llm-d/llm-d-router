@@ -84,6 +84,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
@@ -3038,6 +3039,7 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			director := NewDirectorWithConfig(mockDs, &mockScheduler{}, &mockAdmissionController{}, endpointCandidates, NewConfig(), "")
 
 			reqCtx := &handlers.RequestContext{
+				Request:           &handlers.Request{},
 				IncomingModelName: test.incomingModel,
 				TargetModelName:   test.initialTarget,
 			}
@@ -3046,6 +3048,85 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			assert.Contains(t, test.expectedTarget, reqCtx.TargetModelName, "TargetModelName mismatch")
 		})
 	}
+}
+
+func TestDirector_HandleRequest_SameDecisionIDSameTarget(t *testing.T) {
+	newDirector := func(targets []v1alpha2.TargetModel) *Director {
+		rewrite := &v1alpha2.InferenceModelRewrite{
+			ObjectMeta: metav1.ObjectMeta{Name: "rewrite-split"},
+			Spec: v1alpha2.InferenceModelRewriteSpec{
+				Rules: []v1alpha2.InferenceModelRewriteRule{{
+					Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model-c"}}},
+					Targets: targets,
+				}},
+			},
+		}
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			Address: "192.168.1.100", Port: "8000",
+			ID: types.NamespacedName{Name: "pod1", Namespace: "default"},
+		}, nil, fwkdl.NewAttributes())
+		director, _ := newSinglePodDirector(t, &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+			},
+		})
+		director.datastore.(datastore.Datastore).ModelRewriteSet(rewrite)
+		return director
+	}
+	pick := func(director *Director, decisionID string) string {
+		t.Helper()
+		headers := map[string]string{":path": "/v1/completions"}
+		if decisionID != "" {
+			headers[reqcommon.RevisionDecisionIDHeaderKey] = decisionID
+		}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{Headers: headers, RawBody: []byte(`{"model":"model-c","prompt":"hello"}`)},
+			Parser:  openai.NewOpenAIParser(),
+		}
+		parsed, err := reqCtx.Parser.ParseRequest(t.Context(), reqCtx.Request.RawBody, headers)
+		require.NoError(t, err)
+		_, err = director.HandleRequest(t.Context(), reqCtx, parsed.Body)
+		require.NoError(t, err)
+		body, err := parsed.Body.WirePayload().(fwkrequest.Marshaler).Marshal()
+		require.NoError(t, err)
+		var payload struct{ Model string }
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, reqCtx.TargetModelName, payload.Model)
+		return payload.Model
+	}
+	prefillDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "", Weight: ptr.To[int32](100)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+	})
+	decodeDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](50)},
+	})
+	repeated := make([]v1alpha2.TargetModel, 0, 10)
+	for range 5 {
+		repeated = append(repeated, v1alpha2.TargetModel{ModelRewrite: "model-c-v1"}, v1alpha2.TargetModel{ModelRewrite: "model-c-v2"})
+	}
+	repeatedDirector := newDirector(repeated)
+	allTargets := sets.New("model-c-v1", "model-c-v2")
+
+	byDecisionID := sets.New[string]()
+	for i := range 40 {
+		decisionID := fmt.Sprintf("decision-%d", i)
+		prefillTarget := pick(prefillDirector, decisionID)
+		require.Equal(t, prefillTarget, pick(decodeDirector, decisionID), "phases of decision-%d got different targets", i)
+		require.Equal(t, prefillTarget, pick(repeatedDirector, decisionID))
+		byDecisionID.Insert(prefillTarget)
+	}
+	assert.Equal(t, allTargets, byDecisionID, "decision IDs split across targets")
+
+	withoutDecisionID := sets.New[string]()
+	for range 100 {
+		withoutDecisionID.Insert(pick(prefillDirector, ""))
+	}
+	assert.Equal(t, allTargets, withoutDecisionID, "requests without a decision ID split across targets")
 }
 
 func TestDirector_SelectWeightedModel(t *testing.T) {
@@ -3102,8 +3183,8 @@ func TestDirector_SelectWeightedModel(t *testing.T) {
 			// Run multiple times to check distribution
 			counter := make(map[string]int)
 			numRuns := 1000
-			for range numRuns {
-				selected := director.selectWeightedModel(t.Context(), test.targets)
+			for i := range numRuns {
+				selected := director.selectWeightedModel(t.Context(), test.targets, fmt.Sprintf("decision-%d", i))
 				counter[selected]++
 			}
 
@@ -3437,6 +3518,31 @@ func TestDirector_HandleResponseBody_PublishesStreamErrorStatus(t *testing.T) {
 	defer snapshot.mu.Unlock()
 	require.Equal(t, []string{"200", "500"}, snapshot.statuses)
 	require.Equal(t, "200", reqCtx.Response.Headers[reqcommon.PseudoHeaderStatus])
+}
+
+// The response size is set only on the final response, and it is the total of the chunks the
+// handlers received.
+func TestDirector_HandleResponseBody_ResponseSizeBytes(t *testing.T) {
+	ps := newTestResponseStreaming("ps")
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, nil, NewConfig().WithResponseStreamingPlugins(ps), "")
+	server := handlers.NewStreamingServer(nil, director, nil, 0)
+	reqCtx := newResponseBodyTestRequestContext("response-size-request")
+	reqCtx.Parser = passthrough.NewPassthroughParser()
+
+	server.HandleResponseBody(ctx, reqCtx, []byte("12345"), false)
+	server.HandleResponseBody(ctx, reqCtx, []byte("678"), false)
+	server.HandleResponseBody(ctx, reqCtx, []byte("90"), true)
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	sizes := make([]int, 0, len(ps.respsOnStreaming))
+	for _, resp := range ps.respsOnStreaming {
+		sizes = append(sizes, resp.ResponseSizeBytes)
+	}
+	assert.Equal(t, []int{0, 0, 10}, sizes)
+	assert.Equal(t, 10, reqCtx.ResponseSize())
 }
 
 func TestDirector_HandleResponseBody_ChunkOrdering(t *testing.T) {

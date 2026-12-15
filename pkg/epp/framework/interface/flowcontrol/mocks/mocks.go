@@ -35,6 +35,7 @@ type MockFlowControlRequest struct {
 	InferenceRequestV    *scheduling.InferenceRequest
 	ReceivedTimestampV   time.Time
 	InitialEffectiveTTLV time.Duration
+	ResumedV             bool
 	IDV                  string
 	MetadataV            map[string]any
 	InferencePoolNameV   string
@@ -73,6 +74,7 @@ func (m *MockFlowControlRequest) InferenceRequest() *scheduling.InferenceRequest
 }
 func (m *MockFlowControlRequest) ReceivedTimestamp() time.Time       { return m.ReceivedTimestampV }
 func (m *MockFlowControlRequest) InitialEffectiveTTL() time.Duration { return m.InitialEffectiveTTLV }
+func (m *MockFlowControlRequest) Resumed() bool                      { return m.ResumedV }
 func (m *MockFlowControlRequest) ID() string                         { return m.IDV }
 func (m *MockFlowControlRequest) GetMetadata() map[string]any        { return m.MetadataV }
 func (m *MockFlowControlRequest) InferencePoolName() string          { return m.InferencePoolNameV }

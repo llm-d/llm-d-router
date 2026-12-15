@@ -101,7 +101,7 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		rt = otelhttp.NewTransport(baseRT)
 	}
 	c := &Client{
-		httpClient: &http.Client{Transport: rt},
+		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
 	}
 	for _, opt := range opts {
@@ -167,6 +167,11 @@ func (c *Client) RequestSegments(ctx context.Context, method, path string, segme
 	resp, err := c.httpClient.Do(req) //#nosec -- baseURL is operator-configured (cfg.Address); path is a fixed APIType constant, never request-derived
 	if err != nil {
 		return nil, fmt.Errorf("sending request to gateway: %w", err)
+	}
+
+	switch req.Header.Get(reqcommon.EPPProfileHeaderKey) {
+	case PhasePrefill, PhaseEncode:
+		resp.Body = http.MaxBytesReader(nil, resp.Body, reqcommon.MaxPrefillResponseBytes)
 	}
 
 	// Buffer the body only to log it at TRACE; otherwise hand the caller the

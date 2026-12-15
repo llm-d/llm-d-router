@@ -101,7 +101,7 @@ runner.
 
 ### Registration functions
 
-`pkg/epp/framework/interface/plugin/registry.go` provides four functions. Each
+`pkg/epp/framework/interface/plugin/registry.go` provides five functions. Each
 takes a plugin type name, a stability level, and a `FactoryFunc`.
 
 | Function | Use it when |
@@ -110,6 +110,11 @@ takes a plugin type name, a stability level, and a `FactoryFunc`.
 | `RegisterAsDefaultProducer` | The plugin produces a `DataKey`. The EPP creates an instance automatically when a configured plugin consumes that key and no producer for it is configured. |
 | `RegisterWithPluginDependencies` | The plugin's parameters name other plugin instances. The `ConfigParserFunc` returns the parsed parameters, and the loader instantiates the referenced plugins first. |
 | `RegisterDeprecated` | The plugin type is scheduled for removal. The loader logs a deprecation warning for each configured instance. |
+| `RegisterKubernetesDiscovery` | The plugin is an endpoint discovery plugin whose endpoints come from Kubernetes objects, watched through datalayer notification sources it registers in `RegisterDependencies`. When it is the configured discovery plugin, the EPP runs under a Kubernetes controller manager, which binds those sources. See [Discovery](discovery.md). |
+
+The helpers can be combined for one type, in any order: a later registration
+keeps the metadata an earlier one recorded, such as the Kubernetes discovery
+mark or a deprecation.
 
 Use a type name that no in-tree plugin uses, because a later registration of
 the same type name replaces the earlier factory.

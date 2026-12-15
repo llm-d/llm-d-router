@@ -103,7 +103,8 @@ ALPHA. Labels are listed in each metric table.
 
 Client-derived label values are cardinality-bounded on EPP metrics that use them. `model_name` and
 `target_model_name` from the request body share a cap of 1000 distinct values. Model names configured
-through InferenceModelRewrite rules never fold to `other`.
+through InferenceModelRewrite rules are pinned and keep their own labels even when the
+individual or combination limit is full.
 
 The `fairness_id` label, populated from the `x-llm-d-inference-fairness-id` header, an agent
 identity, or their composition `<tenant>/<session>` when `requestHandler.composeFairnessIDs` is
@@ -113,8 +114,9 @@ apply over the lifetime of the process. Once a cap is reached, new values are re
 A fairness ID longer than 256 bytes is replaced before flow control, metrics and tracing see it: it
 keeps a prefix of the ID followed by `~sha256:` and the SHA-256 of the whole ID, 256 bytes in all, and
 is then labeled like any other value. A value that is not valid UTF-8 is always reported as `other`.
-`default-flow`, the ID given to requests that have none, keeps its own label unless the limit is 0.
-So does each fairness ID named in the `flowWeights` table of a configured
+Unless the fairness ID limit is 0, pinned IDs keep their own label under both limits.
+These include `default-flow`, the ID given to requests that have none, and each fairness ID
+named in the `flowWeights` table of a configured
 `weighted-fair-share-fairness-policy`, except a key named `other` and a key the rule above always
 reports as `other` (not valid UTF-8). A key longer than 256 bytes never matches, since a longer
 request ID is replaced as described above. These IDs do not count against
@@ -122,10 +124,18 @@ the cap: each one adds a label value on top of it. The table is matched on the w
 so a tenant key does not cover composed `<tenant>/<session>` IDs. At startup the EPP logs the
 limit and the number of pinned IDs (`pinnedFairnessIDs`).
 These bounds apply whether or not the `flowControl` feature gate is enabled. When Flow Control is
-enabled, its series for a `fairness_id` are removed when the corresponding flow is garbage collected.
+enabled, it removes idle series for a `fairness_id` when the corresponding flow is garbage collected.
 Composed IDs make the label session-granular for tenant-stamped traffic, so a pool that enables
 `requestHandler.composeFairnessIDs` should size the cap for its session churn rather than its
 tenant count.
+
+EPP request metrics and the Flow Control queue size, queue bytes and queue duration metrics
+share a limit of 1,023 distinct combinations of `model_name`, `target_model_name` and
+`fairness_id` across all API surfaces. Enqueue duration uses only the fairness ID limit.
+Combinations containing only pinned, empty or `other` values take no slots. Once the limit
+fills, new combinations report each unpinned, nonempty model and fairness label as `other`.
+Queries that filter on those labels can omit some traffic. All other labels retain their values,
+including API surface, priority, outcome, reason and error code.
 
 ### Request and latency
 
@@ -1171,6 +1181,9 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
+| `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
@@ -1337,6 +1350,35 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_resumed_queue_size`
+
+*   **Type:** Gauge
+*   **Labels:** `priority`, `inference_pool`
+*   **Description:** Current number of resumed requests actively held in the Flow Control queue.
+*   **Usage:** Tracks backlog in the resumed tier per priority band. Compare against
+    `llm_d_epp_flow_control_queue_size` to see how much queued work is waiting to resume.
+
+#### `llm_d_epp_flow_control_resumed_requests_total`
+
+*   **Type:** Counter
+*   **Labels:** `outcome` (same values as `llm_d_epp_flow_control_requests_total`), `priority`,
+    `inference_pool`
+*   **Description:** Total resumed requests processed by the Flow Control layer, incremented once per
+    resumed request after its terminal outcome is determined.
+*   **Usage:** Measures resume dispatch rate vs. capacity rejections and TTL expiries. Rising
+    `outcome="RejectedCapacity"` or `outcome="EvictedTTL"` indicates resumed traffic is saturating
+    its band before capacity reopens.
+
+#### `llm_d_epp_flow_control_resumed_request_queue_duration_seconds`
+
+*   **Type:** Histogram
+*   **Labels:** `priority`, `outcome`, `inference_pool`
+*   **Description:** Total time a resumed request spends in the Flow Control layer, from enqueue to
+    final outcome. Carries a trace exemplar when the request span is sampled.
+*   **Usage:** Compare against `llm_d_epp_flow_control_request_queue_duration_seconds` to verify
+    resumed requests drain faster than fresh arrivals and stay within KV prefix-cache residency
+    windows.
 
 ### EPP ext_proc streams
 

@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	tokenizerTypes "github.com/llm-d/llm-d-router/pkg/kvcache/tokenization/types"
 )
 
@@ -194,7 +195,7 @@ func prepareLegacyResponsesToolFields(body *fwkrequest.InferenceRequestBody) *re
 	if value, ok := envelope[string(toolcalling.FieldTools)]; ok {
 		var tools []any
 		switch {
-		case json.Unmarshal(value, &tools) != nil:
+		case parserutil.Unmarshal(value, &tools) != nil:
 			expected[string(toolcalling.FieldTools)] = value
 		case tools != nil && len(tools) == 0:
 			expected[string(toolcalling.FieldTools)] = []any{}
@@ -226,9 +227,13 @@ func responsesPayload(r *fwkrequest.ResponsesRequest) (fwkrequest.PayloadMap, er
 	if len(conversation) == 0 {
 		return nil, errors.New("responses request has no renderable input")
 	}
+	tools, err := decodeResponsesTools(r.Tools)
+	if err != nil {
+		return nil, err
+	}
 	rr := buildChatRenderRequest(&tokenizerTypes.RenderChatRequest{
 		Conversation: conversation,
-		Tools:        convertResponsesTools(r.Tools),
+		Tools:        convertResponsesTools(tools),
 	})
 	pm := fwkrequest.PayloadMap{"messages": rr.Messages}
 	if len(rr.Tools) > 0 {
@@ -500,6 +505,24 @@ func responsesContentPart(p map[string]any) (tokenizerTypes.ContentBlock, error)
 	default:
 		return tokenizerTypes.ContentBlock{}, fmt.Errorf("responses content part type %q is not supported by legacy translation", partType)
 	}
+}
+
+// decodeResponsesTools decodes the raw Responses tools field for the render
+// request, which is the only path that needs the tool definitions as values.
+// Numbers decode as json.Number, so a value float64 cannot hold (such as
+// "maximum": 1e400 in a tool schema) is kept verbatim instead of failing. A
+// missing field yields nil; anything that still fails to decode is an error,
+// because silently dropping the tools would render a prompt, and a token
+// count, without them.
+func decodeResponsesTools(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil //nolint:nilnil // No tools field means no tools to render, not an error.
+	}
+	var tools any
+	if err := parserutil.Unmarshal(raw, &tools); err != nil {
+		return nil, fmt.Errorf("responses tools: %w", err)
+	}
+	return tools, nil
 }
 
 // convertResponsesTools reshapes the Responses API's flat tool shape
