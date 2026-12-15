@@ -22,8 +22,8 @@ A **plugin** is a component that:
 ### Examples of plugins
 
 - **Scheduling filters**: `label-selector-filter`, `encode-filter`, `prefill-filter`, `decode-filter`, etc.
-- **Scheduling scorers**: `prefix`, `sessionaffinity`, `loadaware`, `loraaffinity`, etc.
-- **Profile handlers**: `SingleProfileHandler`, `DisaggProfileHandler`, etc.
+- **Scheduling scorers**: `prefix-cache-scorer`, `session-affinity-scorer`, `load-aware-scorer`, `lora-affinity-scorer`, etc.
+- **Profile handlers**: `single-profile-handler`, `disagg-profile-handler`, etc.
 - **Eviction policies**: `EvictionOrderingPolicy` (e.g. `priority-then-time-eviction-order-policy`),
   `EvictionFilterPolicy` (e.g. `sheddable-eviction-filter`).
 
@@ -50,7 +50,8 @@ A **builtin** is a component that:
 
 - **RequestEvictor** (`pkg/epp/flowcontrol/eviction/`): tracks in-flight
   requests and executes eviction decisions. It accepts pluggable **policies**
-  (ordering, filtering) but the evictor runtime itself is always present.
+  (ordering, filtering); the evictor runtime itself is built when both the
+  `flowControl` feature gate and `flowControl.enableEviction` are enabled.
 - **Admission control** wiring in `pkg/epp/requestcontrol/`.
 - **Flow control** infrastructure in `pkg/epp/flowcontrol/`.
 
@@ -107,7 +108,7 @@ takes a plugin type name, a stability level, and a `FactoryFunc`.
 | Function | Use it when |
 |---|---|
 | `Register` | The plugin needs no extra wiring. |
-| `RegisterAsDefaultProducer` | The plugin produces a `DataKey`. The EPP creates an instance automatically when a configured plugin consumes that key and no producer for it is configured. |
+| `RegisterAsDefaultProducer` | The plugin produces a `DataKey`. The EPP creates an instance automatically when a configured plugin declares that key as `Required` in `Consumes()` and no producer for it is configured (`Optional` keys without a producer log a warning). |
 | `RegisterWithPluginDependencies` | The plugin's parameters name other plugin instances. The `ConfigParserFunc` returns the parsed parameters, and the loader instantiates the referenced plugins first. |
 | `RegisterDeprecated` | The plugin type is scheduled for removal. The loader logs a deprecation warning for each configured instance. |
 | `RegisterKubernetesDiscovery` | The plugin is an endpoint discovery plugin whose endpoints come from Kubernetes objects, watched through datalayer notification sources it registers in `RegisterDependencies`. When it is the configured discovery plugin, the EPP runs under a Kubernetes controller manager, which binds those sources. See [Discovery](discovery.md). |
