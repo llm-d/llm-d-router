@@ -583,7 +583,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 
 	// --- Setup Metrics Server ---
-	r.registerMetrics(opts, rawConfig, ds, gknn.Name)
+	identity := eppIdentity(opts, gknn.NamespacedName)
+	r.registerMetrics(opts, rawConfig, ds, identity.Name)
 	// Register metrics handler.
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
 	// More info:
@@ -667,7 +668,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
+	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, identity, controllerCfg, nil)
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -790,17 +791,19 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 }
 
 // newServerRunner builds admission control, the director and the ext_proc
-// server runner for the pool identified by gknn. objectivePriorities are
-// provisioned as flow control priority bands before the server runner is
-// returned.
+// server runner for the pool identified by gknn. Admission control and the
+// director are scoped to identity, the EPP's name (see eppIdentity).
+// objectivePriorities are provisioned as flow control priority bands before the
+// server runner is returned.
 func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
-	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
+	scheduler requestcontrol.Scheduler, gknn common.GKNN, identity types.NamespacedName, controllerCfg runserver.ControllerConfig,
+	objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
+	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, identity.Name, identity.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 
-	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
+	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, identity.Name)
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
 	}
@@ -1389,6 +1392,18 @@ func pluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
 	return eppWorkloadGKNN(poolNamespace)
 }
 
+// eppIdentity returns the name of this EPP, used for the leader election
+// lease, metrics and flow control scope: --epp-identity when set, otherwise
+// resolved, the name the discovery mode derives (the InferencePool, --pool-name
+// in file discovery mode, or the EPP's Deployment or StatefulSet). It never
+// changes what the discovery mode watches, such as the InferencePool.
+func eppIdentity(opts *runserver.Options, resolved types.NamespacedName) types.NamespacedName {
+	if opts.EPPIdentity == "" {
+		return resolved
+	}
+	return types.NamespacedName{Namespace: resolved.Namespace, Name: opts.EPPIdentity}
+}
+
 func resolvePoolNamespace(poolNamespace string) string {
 	if poolNamespace != "" {
 		return poolNamespace
@@ -1762,13 +1777,14 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// runner's band control plane is read only by SetupWithManager, which this
 	// mode never calls, and NewControllerConfig(false) starts no
 	// InferenceObjective reconciler, so nothing updates the bands at runtime.
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+	identity := eppIdentity(opts, gknn.NamespacedName)
+	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn, identity,
 		runserver.NewControllerConfig(false), objectivePriorities)
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
 
-	r.registerMetrics(opts, rawConfig, ds, poolName)
+	r.registerMetrics(opts, rawConfig, ds, identity.Name)
 
 	setupLog.Info("EPP starting (file discovery mode)",
 		"grpcPort", opts.GRPCPort,

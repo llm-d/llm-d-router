@@ -5,6 +5,7 @@
 - [Overview](#overview)
 - [Pod readiness in Kubernetes discovery](#pod-readiness-in-kubernetes-discovery)
 - [Kubernetes discovery plugins](#kubernetes-discovery-plugins)
+- [EPP identity](#epp-identity)
 - [Architecture](#architecture)
 - [The EndpointDiscovery Interface](#the-endpointdiscovery-interface)
   - [EndpointDiscovery](#endpointdiscovery)
@@ -126,6 +127,34 @@ With leader election, the `haPopulateNonLeaderDatastore` feature gate
 non-leader keeps its datastore populated. This applies to every
 `k8s-notification-source`, including the one `k8s-peer-discovery` registers.
 With the gate disabled, notification sources run only on the leader.
+
+---
+
+## EPP identity
+
+The EPP's identity names its leader election Lease
+(`epp-<pool-namespace>-<identity>.llm-d.ai`, unless `--ha-lease-name` is set),
+the `name` and `inference_pool` metric labels, and the flow control and
+admission scope. Set it with `--epp-identity`, a DNS label. Without it, each
+discovery mode derives the identity as it always has:
+
+| Discovery | Identity without `--epp-identity` |
+| --- | --- |
+| `--pool-name` (InferencePool) | The InferencePool name |
+| `--endpoint-selector` | The EPP's Deployment or StatefulSet name, derived from `POD_NAME` |
+| Kubernetes-backed discovery plugin | `--pool-name` when set, otherwise the EPP's Deployment or StatefulSet name, derived from `POD_NAME` |
+| File discovery | `--pool-name` when set, otherwise `epp` |
+
+`--epp-identity` changes only the name. It never changes what the EPP watches:
+in InferencePool mode the EPP still watches the pool named by `--pool-name`.
+Set it to:
+
+- name the EPP when `POD_NAME` is unset, such as with `--kubeconfig` outside
+  the cluster;
+- keep one metric series across two workloads, such as a blue-green pair, while
+  each keeps its own lease with `--ha-lease-name`;
+- give two EPPs that serve the same InferencePool, such as during a rollout,
+  their own leases and metric labels.
 
 ---
 
@@ -286,9 +315,7 @@ plus a notification extractor:
    mode. Otherwise they use the name of the EPP's Deployment or StatefulSet,
    derived from the `POD_NAME` environment variable: `<deployment>-<hash>-<id>`
    or `<statefulset>-<ordinal>`. Each EPP workload therefore gets its own lease.
-   Set `--pool-name` when `POD_NAME` is unset (for example with `--kubeconfig`
-   outside the cluster), or to keep one name across workloads, such as a
-   blue-green pair (give each its own `--ha-lease-name`).
+   `--epp-identity` overrides either name (see [EPP identity](#epp-identity)).
    `--endpoint-selector` and `--objectives-file` are rejected.
 3. The manager cache holds each scoped source's GVK restricted to its
    namespace and selector. The datalayer runtime binds each source to the

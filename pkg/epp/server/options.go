@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/leaderelection"
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -81,7 +82,7 @@ type Options struct {
 	//
 	GRPCPort                  uint16        // gRPC port used for communicating with Envoy proxy.
 	EnableLeaderElection      bool          // Enables leader election for high availability
-	LeaseName                 string        // Leader election Lease name; empty derives epp-<pool-namespace>-<pool-name>.llm-d.ai.
+	LeaseName                 string        // Leader election Lease name; empty derives epp-<pool-namespace>-<epp-identity>.llm-d.ai.
 	LeaseDuration             time.Duration // How long a standby waits after the last renewal before it takes the lease.
 	RenewDeadline             time.Duration // How long the leader retries a failed renewal before it gives up leadership.
 	RetryPeriod               time.Duration // Wait between attempts to acquire or renew the lease.
@@ -101,6 +102,7 @@ type Options struct {
 	PoolGroup     string // Kubernetes resource group of the InferencePool this Endpoint Picker is associated with.
 	PoolNamespace string // Namespace of the InferencePool this Endpoint Picker is associated with.
 	PoolName      string // Name of the InferencePool this Endpoint Picker is associated with.
+	EPPIdentity   string // Name of this EPP for the lease, metrics and flow control scope; empty uses the name the discovery mode derives.
 	//
 	// Endpoints (in lieu of using an InferencePool for service discovery).
 	//
@@ -248,7 +250,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&opts.EnableLeaderElection, "ha-enable-leader-election", opts.EnableLeaderElection,
 		"Enables leader election for high availability. When enabled, readiness probes will only pass on the leader.")
 	fs.StringVar(&opts.LeaseName, "ha-lease-name", opts.LeaseName,
-		"Leader election: name of the Lease in the pool namespace. Defaults to epp-<pool-namespace>-<pool-name>.llm-d.ai. "+
+		"Leader election: name of the Lease in the pool namespace. Defaults to epp-<pool-namespace>-<epp-identity>.llm-d.ai. "+
 			"A second EPP deployment for the same pool with its own lease can hold leadership while traffic moves to it.")
 	fs.DurationVar(&opts.LeaseDuration, "ha-lease-duration", opts.LeaseDuration,
 		"Leader election: how long a standby waits after the leader's last renewal before it takes the lease.")
@@ -279,6 +281,10 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Namespace of the InferencePool this Endpoint Picker is associated with.")
 	fs.StringVar(&opts.PoolName, "pool-name", opts.PoolName, "Name of the InferencePool this Endpoint Picker is associated with. "+
 		"With file discovery or a Kubernetes-backed discovery plugin, a logical name for the lease, metrics and flow control scope; no InferencePool is read.")
+	fs.StringVar(&opts.EPPIdentity, "epp-identity", opts.EPPIdentity,
+		"Name of this EPP for the leader election lease, metrics and flow control scope. "+
+			"Defaults to the name the discovery mode derives: the InferencePool, --pool-name in file discovery mode, "+
+			"or the EPP's Deployment or StatefulSet. It does not change which endpoints are discovered.")
 	fs.StringVar(&opts.endpointSelectorStr, "endpoint-selector", opts.endpointSelectorStr,
 		"Selector to filter model server pods on. "+
 			"Supports Kubernetes label selector syntax: equality-based (e.g., 'app=vllm,env=prod'), "+
@@ -560,6 +566,13 @@ func (opts *Options) Validate() error {
 		}
 	}
 
+	// The identity names the lease and labels metrics, so it must be a DNS label.
+	if opts.EPPIdentity != "" {
+		if errs := validation.IsDNS1123Label(opts.EPPIdentity); len(errs) > 0 {
+			return fmt.Errorf("invalid %q %q: %s", "epp-identity", opts.EPPIdentity, strings.Join(errs, "; "))
+		}
+	}
+
 	if opts.ConfigText != "" && opts.ConfigFile != "" {
 		return fmt.Errorf("both the %q and %q flags cannot be set at the same time", "config-file", "config-text")
 	}
@@ -694,8 +707,11 @@ func (opts *Options) LeaderElectionOverride() func(*ctrl.Options) {
 		if !o.LeaderElection {
 			return
 		}
-		if opts.LeaseName != "" {
+		switch {
+		case opts.LeaseName != "":
 			o.LeaderElectionID = opts.LeaseName
+		case opts.EPPIdentity != "":
+			o.LeaderElectionID = LeaseName(o.LeaderElectionNamespace, opts.EPPIdentity)
 		}
 		leaseDuration, renewDeadline, retryPeriod := opts.LeaseDuration, opts.RenewDeadline, opts.RetryPeriod
 		o.LeaseDuration, o.RenewDeadline, o.RetryPeriod = &leaseDuration, &renewDeadline, &retryPeriod

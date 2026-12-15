@@ -287,3 +287,16 @@ dataLayer:
 	require.NoError(t, err)
 	require.ErrorContains(t, r.validateConfig(t.Context(), opts, rawConfig), "registers no notification source")
 }
+
+// Without --epp-identity the EPP keeps the name its discovery mode derives, so
+// the lease, metrics and flow control scope are unchanged; with it, only the
+// name changes, not the namespace.
+func TestEPPIdentity(t *testing.T) {
+	resolved := types.NamespacedName{Namespace: "models", Name: "vllm-llama"}
+
+	opts := runserver.NewOptions()
+	require.Equal(t, resolved, eppIdentity(opts, resolved))
+
+	opts.EPPIdentity = "llama-blue"
+	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "llama-blue"}, eppIdentity(opts, resolved))
+}

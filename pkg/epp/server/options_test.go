@@ -1121,3 +1121,44 @@ func TestLeaderElectionOverride(t *testing.T) {
 		t.Errorf("override changed manager options with leader election disabled: %+v", disabled)
 	}
 }
+
+// --epp-identity names the default lease; --ha-lease-name still wins.
+func TestLeaderElectionOverrideEPPIdentity(t *testing.T) {
+	opts := NewOptions()
+	opts.EPPIdentity = "llama-blue"
+	fromIdentity := ctrl.Options{LeaderElection: true, LeaderElectionNamespace: "ns", LeaderElectionID: LeaseName("ns", "pool")}
+	opts.LeaderElectionOverride()(&fromIdentity)
+	if want := "epp-ns-llama-blue.llm-d.ai"; fromIdentity.LeaderElectionID != want {
+		t.Errorf("LeaderElectionID = %q, want %q", fromIdentity.LeaderElectionID, want)
+	}
+
+	opts.LeaseName = "epp-replacement"
+	explicit := ctrl.Options{LeaderElection: true, LeaderElectionNamespace: "ns", LeaderElectionID: LeaseName("ns", "pool")}
+	opts.LeaderElectionOverride()(&explicit)
+	if explicit.LeaderElectionID != "epp-replacement" {
+		t.Errorf("LeaderElectionID = %q, want --ha-lease-name %q", explicit.LeaderElectionID, "epp-replacement")
+	}
+}
+
+func TestValidateEPPIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		identity string
+		wantErr  bool
+	}{
+		{identity: ""},
+		{identity: "llama-blue"},
+		{identity: "Llama", wantErr: true},
+		{identity: "llama/blue", wantErr: true},
+		{identity: "llama.blue", wantErr: true},
+		{identity: strings.Repeat("a", 64), wantErr: true},
+	} {
+		opts := NewOptions()
+		opts.AddFlags(pflag.NewFlagSet("test", pflag.ContinueOnError))
+		opts.PoolName = testPoolName
+		opts.EPPIdentity = tt.identity
+		err := opts.Validate()
+		if (err != nil) != tt.wantErr {
+			t.Errorf("Validate() with epp-identity %q: err = %v, wantErr %v", tt.identity, err, tt.wantErr)
+		}
+	}
+}

@@ -20,7 +20,9 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
@@ -95,5 +97,33 @@ func TestObjectiveSchemeAndCacheFollowPrimary(t *testing.T) {
 				t.Errorf("cache watches llm-d.ai/v1alpha2 = %v, want %v", hasAlpha, tt.wantAlpha)
 			}
 		})
+	}
+}
+
+// In InferencePool mode, --epp-identity renames the lease but the cache still
+// watches the InferencePool named by --pool-name.
+func TestEPPIdentityKeepsInferencePoolWatch(t *testing.T) {
+	gknn := common.GKNN{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "vllm-llama"}}
+	cfg := ControllerConfig{startCrdReconcilers: true}
+
+	opts := NewOptions()
+	opt := managerOptions(cfg, gknn, metricsserver.Options{}, true, opts.LeaderElectionOverride())
+	if want := "epp-ns-vllm-llama.llm-d.ai"; opt.LeaderElectionID != want {
+		t.Errorf("without --epp-identity, LeaderElectionID = %q, want %q", opt.LeaderElectionID, want)
+	}
+
+	opts.EPPIdentity = "llama-blue"
+	opt = managerOptions(cfg, gknn, metricsserver.Options{}, true, opts.LeaderElectionOverride())
+	if want := "epp-ns-llama-blue.llm-d.ai"; opt.LeaderElectionID != want {
+		t.Errorf("LeaderElectionID = %q, want %q", opt.LeaderElectionID, want)
+	}
+	var poolSelector string
+	for obj, byObject := range opt.Cache.ByObject {
+		if _, ok := obj.(*v1.InferencePool); ok {
+			poolSelector = byObject.Namespaces["ns"].FieldSelector.String()
+		}
+	}
+	if want := "metadata.name=vllm-llama"; poolSelector != want {
+		t.Errorf("InferencePool cache field selector = %q, want %q", poolSelector, want)
 	}
 }

@@ -135,24 +135,35 @@ func defaultManagerOptions(cfg ControllerConfig, gknn common.GKNN, metricsServer
 	return opt
 }
 
-// NewDefaultManager creates a new controller manager with default configuration.
-// Optional override functions can be passed to customize the manager options (e.g., for testing).
-func NewDefaultManager(controllerCfg ControllerConfig, gknn common.GKNN, restConfig *rest.Config, metricsServerOptions metricsserver.Options, leaderElectionEnabled bool, overrides ...func(*ctrl.Options)) (ctrl.Manager, error) {
-	scheme := NewScheme(controllerCfg)
-	opt := defaultManagerOptions(controllerCfg, gknn, metricsServerOptions, scheme)
+// managerOptions returns the controller manager options NewDefaultManager
+// uses: the cache scoped to gknn, the default lease derived from gknn, then the
+// overrides (such as Options.LeaderElectionOverride) applied in order.
+func managerOptions(controllerCfg ControllerConfig, gknn common.GKNN, metricsServerOptions metricsserver.Options, leaderElectionEnabled bool, overrides ...func(*ctrl.Options)) ctrl.Options {
+	opt := defaultManagerOptions(controllerCfg, gknn, metricsServerOptions, NewScheme(controllerCfg))
 	if leaderElectionEnabled {
 		opt.LeaderElection = true
 		opt.LeaderElectionResourceLock = "leases"
 		// The lease name needs to be unique per EPP deployment.
-		opt.LeaderElectionID = fmt.Sprintf("epp-%s-%s.llm-d.ai", gknn.Namespace, gknn.Name)
+		opt.LeaderElectionID = LeaseName(gknn.Namespace, gknn.Name)
 		opt.LeaderElectionNamespace = gknn.Namespace
 		opt.LeaderElectionReleaseOnCancel = true
 	}
-
 	for _, override := range overrides {
 		override(&opt)
 	}
+	return opt
+}
 
+// LeaseName returns the default leader election Lease name of the EPP named
+// name in namespace.
+func LeaseName(namespace, name string) string {
+	return fmt.Sprintf("epp-%s-%s.llm-d.ai", namespace, name)
+}
+
+// NewDefaultManager creates a new controller manager with default configuration.
+// Optional override functions can be passed to customize the manager options (e.g., for testing).
+func NewDefaultManager(controllerCfg ControllerConfig, gknn common.GKNN, restConfig *rest.Config, metricsServerOptions metricsserver.Options, leaderElectionEnabled bool, overrides ...func(*ctrl.Options)) (ctrl.Manager, error) {
+	opt := managerOptions(controllerCfg, gknn, metricsServerOptions, leaderElectionEnabled, overrides...)
 	manager, err := ctrl.NewManager(restConfig, opt)
 
 	if err != nil {
