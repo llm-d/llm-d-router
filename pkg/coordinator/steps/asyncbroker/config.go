@@ -357,7 +357,9 @@ func parseAsyncBrokerConfig(params map[string]any) (*asyncBrokerConfig, error) {
 // lowerKeys returns m with lowercased keys. config.Load reads the file through
 // viper, which lowercases every map key, so tenant and tier names would
 // otherwise only match when written in lowercase. Two keys that differ only in
-// case are rejected.
+// case are rejected. That check only fires for params passed in directly: viper
+// has already merged such keys in a file loaded by config.Load, keeping one of
+// the values.
 func lowerKeys[V any](field string, m map[string]V) (map[string]V, error) {
 	out := make(map[string]V, len(m))
 	seen := make(map[string]string, len(m))
