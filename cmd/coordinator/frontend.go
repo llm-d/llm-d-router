@@ -27,7 +27,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/llm-d/llm-d-router/internal/frontendproxy"
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
@@ -40,14 +39,10 @@ func withFrontendIngress(cfg config.ServerConfig) server.Option {
 	}
 	maxBytes := maxBodyMB * config.BytesPerMB
 	httpProxy := frontendproxy.NewHTTP("/run/llm-d/frontend-http.sock", maxBytes)
-	grpcProxy := frontendproxy.NewGRPC("/run/llm-d/frontend-grpc.sock", maxBytes)
 	postRoutes := map[string]http.Handler{
 		reqcommon.PathChatCompletions: httpProxy,
 		reqcommon.PathCompletions:     httpProxy,
 		reqcommon.PathResponses:       httpProxy,
-
-		vllmpb.Inference_Generate_FullMethodName:       grpcProxy,
-		vllmpb.Inference_GenerateStream_FullMethodName: grpcProxy,
 	}
 	return server.WithIngress(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

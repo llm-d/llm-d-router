@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package frontendproxy streams HTTP and gRPC requests to the model frontend.
+// Package frontendproxy streams HTTP requests to the model frontend.
 package frontendproxy
 
 import (
@@ -26,39 +26,21 @@ import (
 	"net/url"
 	"time"
 
-	"google.golang.org/grpc/codes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 )
 
 // NewHTTP forwards HTTP requests with bodies up to maxBytes.
 func NewHTTP(socketPath string, maxBytes int64) http.Handler {
-	return newProxy(socketPath, maxBytes, nil, func(w http.ResponseWriter) {
+	rejectTooLarge := func(w http.ResponseWriter) {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-	})
-}
-
-// NewGRPC forwards inference RPCs over cleartext HTTP/2.
-func NewGRPC(socketPath string, maxMessageBytes int64) http.Handler {
-	protocols := new(http.Protocols)
-	protocols.SetUnencryptedHTTP2(true)
-	// Each inference request carries one length-prefixed message.
-	return newProxy(socketPath, maxMessageBytes+grpcframe.HeaderLen, protocols, func(w http.ResponseWriter) {
-		grpcframe.WriteError(w, codes.ResourceExhausted, "request body too large")
-	})
-}
-
-func newProxy(socketPath string, maxBytes int64, protocols *http.Protocols, rejectTooLarge func(http.ResponseWriter)) http.Handler {
+	}
 	target := &url.URL{Scheme: "http", Host: "localhost"}
 	var dialer net.Dialer
-	// The default flush policy streams SSE and preserves trailers-only gRPC errors.
 	proxy := httputil.ReverseProxy{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "unix", socketPath)
 			},
-			Protocols:          protocols,
 			DisableCompression: true,
 			IdleConnTimeout:    90 * time.Second,
 		},
