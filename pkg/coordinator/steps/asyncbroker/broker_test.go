@@ -812,8 +812,8 @@ func TestAsyncBrokerPassthroughNamesFromConfigFile(t *testing.T) {
 		tier   string
 		tenant string
 	}{
-		{name: "lowercase names", tier: "gold", tenant: "teama"},
-		{name: "mixed-case names", tier: "Gold", tenant: "TeamA"},
+		{name: "lowercase_names", tier: "gold", tenant: "teama"},
+		{name: "mixed_case_names", tier: "Gold", tenant: "TeamA"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
