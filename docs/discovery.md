@@ -134,8 +134,8 @@ With the gate disabled, notification sources run only on the leader.
 
 The EPP's identity names its leader election Lease
 (`epp-<pool-namespace>-<identity>.llm-d.ai`, unless `--ha-lease-name` is set),
-the `name` and `inference_pool` metric labels, and the flow control and
-admission scope. Set it with `--epp-identity`, a DNS label. Without it, each
+the pool label (`name` or `inference_pool`) of every EPP metric, including the
+per-endpoint metrics, and the flow control and admission scope. Set it with `--epp-identity`, a DNS label. Without it, each
 discovery mode derives the identity as it always has:
 
 | Discovery | Identity without `--epp-identity` |

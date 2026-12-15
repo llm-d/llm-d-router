@@ -180,3 +180,33 @@ func TestNixlFailureCountersCollected(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestPoolLabel verifies that the collector labels its metrics with the given
+// pool label instead of the name of the pool in the datastore.
+func TestPoolLabel(t *testing.T) {
+	inferencePool := &v1.InferencePool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-pool",
+		},
+		Spec: v1.InferencePoolSpec{
+			TargetPorts: []v1.Port{{Number: v1.PortNumber(int32(8000))}},
+		},
+	}
+	ds := datastore.NewDatastore(context.Background(), datalayer.NewTestRuntime(t, time.Second))
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(runtime.NewScheme()).
+		Build()
+
+	_ = ds.PoolSet(context.Background(), fakeClient, poolutil.InferencePoolToEndpointPool(inferencePool))
+	_ = ds.PodUpdateOrAddIfNotExist(context.Background(), pod1)
+
+	collector := NewInferencePoolMetricsCollector(ds, "my-epp")
+	err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
+		# HELP llm_d_epp_per_endpoint_queue_size [ALPHA] The total number of requests pending in the model server queue for each underlying endpoint.
+		# TYPE llm_d_epp_per_endpoint_queue_size gauge
+		llm_d_epp_per_endpoint_queue_size{model_server_endpoint="pod1-rank-0",name="my-epp"} 0
+`), "llm_d_epp_per_endpoint_queue_size")
+	if err != nil {
+		t.Fatal(err)
+	}
+}

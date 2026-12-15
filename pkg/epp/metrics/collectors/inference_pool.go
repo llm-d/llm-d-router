@@ -39,16 +39,21 @@ var nixlFailureCounters = []struct {
 
 type inferencePoolMetricsCollector struct {
 	ds datastore.Datastore
+	// poolLabel is the value of the pool name label. When empty, the name of
+	// the pool in ds is used.
+	poolLabel string
 }
 
 // Check if inferencePoolMetricsCollector implements necessary interface
 var _ prometheus.Collector = &inferencePoolMetricsCollector{}
 
 // NewInferencePoolMetricsCollector implements the prometheus.Collector interface and
-// exposes metrics about inference pool.
-func NewInferencePoolMetricsCollector(ds datastore.Datastore) prometheus.Collector {
+// exposes metrics about inference pool. The metrics are labeled with poolLabel,
+// or with the name of the pool in ds when poolLabel is empty.
+func NewInferencePoolMetricsCollector(ds datastore.Datastore, poolLabel string) prometheus.Collector {
 	return &inferencePoolMetricsCollector{
-		ds: ds,
+		ds:        ds,
+		poolLabel: poolLabel,
 	}
 }
 
@@ -72,12 +77,17 @@ func (c *inferencePoolMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
+	poolLabel := c.poolLabel
+	if poolLabel == "" {
+		poolLabel = pool.Name
+	}
+
 	for _, pod := range podMetrics {
 		ch <- prometheus.MustNewConstMetric(
 			eppmetrics.DescInferencePoolPerEndpointQueueSize,
 			prometheus.GaugeValue,
 			float64(pod.GetMetrics().WaitingQueueSize),
-			pool.Name,
+			poolLabel,
 			pod.GetMetadata().ID.Name,
 		)
 		// An endpoint carries these attributes once its model server has reported the counters.
@@ -90,7 +100,7 @@ func (c *inferencePoolMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 				counter.desc,
 				prometheus.CounterValue,
 				float64(value),
-				pool.Name,
+				poolLabel,
 				pod.GetMetadata().ID.Name,
 			)
 		}
