@@ -134,7 +134,7 @@ func (p *Responder) Screen(ctx context.Context, request *fwksched.InferenceReque
 	unlisted := make([]fwksched.Endpoint, 0, len(endpoints))
 	adapterListed := false
 	for _, endpoint := range endpoints {
-		models, ok := fwkdl.ReadAttribute[attrmodels.ModelDataCollection](endpoint, attrmodels.ModelsAttributeKey)
+		models, ok := peekModels(endpoint)
 		if !ok {
 			unlisted = append(unlisted, endpoint)
 			continue
@@ -178,6 +178,20 @@ func (p *Responder) Screen(ctx context.Context, request *fwksched.InferenceReque
 			"endpointsTotal", len(endpoints))
 		return endpoints
 	}
+}
+
+// peekModels returns a read-only view for the duration of Screen.
+func peekModels(endpoint fwksched.Endpoint) (attrmodels.ModelDataCollection, bool) {
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	p, ok := endpoint.(peeker)
+	if !ok {
+		return fwkdl.ReadAttribute[attrmodels.ModelDataCollection](endpoint, attrmodels.ModelsAttributeKey)
+	}
+	raw, found := p.Peek(attrmodels.ModelsAttributeKey)
+	models, ok := raw.(attrmodels.ModelDataCollection)
+	return models, found && ok
 }
 
 // Respond answers GET /v1/models and declines everything else.

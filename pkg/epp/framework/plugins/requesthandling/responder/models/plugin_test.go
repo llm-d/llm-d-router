@@ -523,3 +523,24 @@ func (f *fakeRegistrar) Register(reg fwkdl.PendingRegistration) error {
 	f.registered = append(f.registered, reg)
 	return nil
 }
+
+func BenchmarkScreen(b *testing.B) {
+	for _, count := range []int{1, 64} {
+		b.Run(fmt.Sprintf("models_%d", count), func(b *testing.B) {
+			models := make([]attrmodels.ModelData, count)
+			for i := range models {
+				models[i].ID = fmt.Sprintf("model-%d", i)
+			}
+			endpoints := make([]fwksched.Endpoint, 512)
+			for i := range endpoints {
+				endpoints[i] = scheduledEndpoint(fmt.Sprintf("pod-%d", i), models...)
+			}
+			screener := New()
+			request := &fwksched.InferenceRequest{TargetModel: models[count-1].ID}
+			b.ReportAllocs()
+			for b.Loop() {
+				screener.Screen(b.Context(), request, endpoints)
+			}
+		})
+	}
+}
