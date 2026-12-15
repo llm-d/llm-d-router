@@ -725,6 +725,13 @@ func TestEmbeddingsRequest_IsEmpty(t *testing.T) {
 	assert.False(t, EmbeddingsRequest{Messages: EmbeddingsMessages{{{Role: "user"}}}}.IsEmpty())
 }
 
+func TestEmbeddingsRequest_String(t *testing.T) {
+	assert.Equal(t, nilStr, (*EmbeddingsRequest)(nil).String())
+	assert.Equal(t, "{InputType: request.EmbeddingsInput}", (&EmbeddingsRequest{Input: EmbeddingsInput{Raw: "hello"}}).String())
+	assert.Equal(t, "{ConversationsCount: 1}", (&EmbeddingsRequest{Messages: EmbeddingsMessages{{{Role: "user"}}}}).String())
+	assert.Equal(t, "{ConversationsCount: 2}", (&EmbeddingsRequest{Messages: EmbeddingsMessages{{{Role: "user"}}, {{Role: "query"}}}}).String())
+}
+
 func TestPrompt_PlainText(t *testing.T) {
 	tests := []struct {
 		name string

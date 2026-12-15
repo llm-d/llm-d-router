@@ -807,6 +807,9 @@ func (e *EmbeddingsRequest) String() string {
 	if e == nil {
 		return nilStr
 	}
+	if len(e.Messages) > 0 {
+		return fmt.Sprintf("{ConversationsCount: %d}", len(e.Messages))
+	}
 	return fmt.Sprintf("{InputType: %T}", e.Input)
 }
 
