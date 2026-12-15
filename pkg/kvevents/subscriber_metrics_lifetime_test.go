@@ -54,8 +54,7 @@ func TestSubscriberMetricsQueuedMessages(t *testing.T) {
 					require.True(t, manager.RemoveSubscriber(t.Context(), pod))
 				}
 				synctest.Wait()
-				require.Equal(t, map[string]float64{"llm_d_epp_kv_cache_events_messages_received_total": 2},
-					queuedSubscriberMetrics(t, pod), "queued writes still own the metrics")
+				require.Empty(t, queuedSubscriberMetrics(t, pod), "queued messages must not delay subscriber cleanup")
 
 				if scenario != "discarded_at_shutdown" {
 					workerCtx := t.Context()
@@ -64,7 +63,11 @@ func TestSubscriberMetricsQueuedMessages(t *testing.T) {
 					}
 					pool.Start(workerCtx)
 					synctest.Wait()
+					if scenario == "canceled_worker" {
+						require.Equal(t, 1, pool.queues[0].Len(), "cancellation leaves a queued message without requiring Shutdown")
+					}
 				}
+				require.Empty(t, queuedSubscriberMetrics(t, pod), "late decode errors must not recreate removed metrics")
 				pool.Shutdown(t.Context())
 				synctest.Wait()
 				require.Empty(t, queuedSubscriberMetrics(t, pod), "processed or discarded messages must release their metrics")
@@ -93,6 +96,40 @@ func TestSubscriberMetricsEnqueueAfterPoolShutdown(t *testing.T) {
 		require.True(t, manager.RemoveSubscriber(t.Context(), pod))
 		synctest.Wait()
 		require.Empty(t, queuedSubscriberMetrics(t, pod), "a rejected task must not retain metrics")
+	})
+}
+
+func TestSubscriberMetricsLateDecodeIgnoresReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Concurrency = 1
+		pool, err := NewConsumerPool(cfg, &undecodableAdapter{}, &recordingConsumer{})
+		require.NoError(t, err)
+		defer pool.Shutdown(t.Context())
+		manager := NewSubscriberManager(pool)
+		defer manager.Shutdown(t.Context())
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		pod := t.Name()
+		require.NoError(t, manager.EnsureSubscriber(ctx, pod, "", "old", "", "", true))
+		synctest.Wait()
+		manager.subscribers[pod].subscriber.addTask(t.Context(), "kv@", 1, []byte{1})
+		require.True(t, manager.RemoveSubscriber(t.Context(), pod))
+		synctest.Wait()
+		require.NoError(t, manager.EnsureSubscriber(ctx, pod, "", "new", "", "", true))
+		synctest.Wait()
+		manager.subscribers[pod].subscriber.addTask(t.Context(), "kv@", 2, []byte{2})
+		for _, want := range []float64{0, 1} {
+			msg, shutdown := pool.queues[0].Get()
+			require.False(t, shutdown)
+			pool.processRawMessage(t.Context(), msg)
+			pool.queues[0].Done(msg)
+			value := queuedSubscriberMetrics(t, pod)["llm_d_epp_kv_cache_events_dropped_total"]
+			require.Equal(t, want, value, "only the replacement's decode failure belongs to its metrics")
+		}
+		require.True(t, manager.RemoveSubscriber(t.Context(), pod))
+		synctest.Wait()
+		require.Empty(t, queuedSubscriberMetrics(t, pod))
 	})
 }
 

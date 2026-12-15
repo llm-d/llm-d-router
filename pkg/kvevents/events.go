@@ -15,9 +15,9 @@
 package kvevents
 
 import (
-	"sync"
-
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // KVCacheSpecKind identifies vLLM KV cache group semantics.
@@ -77,9 +77,8 @@ type RawMessage struct {
 	SourceEndpoint string
 	// PodIdentifier is the subscriber key passed to EnsureSubscriber and CleanupSubscriber.
 	PodIdentifier string
-	// pendingMetrics holds the receiver's metric reference until this message
-	// is processed or discarded.
-	pendingMetrics *sync.WaitGroup
+	// subscriberMetrics guards decode-error writes after the receiver exits.
+	subscriberMetrics *metrics.SubscriberMetrics
 	// reset clears the message's pod before later messages on the same queue.
 	reset bool
 	// retire marks a final reset: the source endpoint has no subscribers left.
@@ -96,13 +95,6 @@ type RawMessage struct {
 	// A pointer keeps the 64-byte span context off messages the default
 	// configuration never traces. Nil when Config.Tracing is unset.
 	SpanContext *trace.SpanContext
-}
-
-func (m *RawMessage) finishMetrics() {
-	if m.pendingMetrics != nil {
-		m.pendingMetrics.Done()
-		m.pendingMetrics = nil
-	}
 }
 
 // EngineAdapter defines the interface for engine-specific message parsers.

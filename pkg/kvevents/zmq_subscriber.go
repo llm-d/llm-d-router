@@ -62,13 +62,13 @@ type zmqSubscriber struct {
 	sourceEndpoint string
 	endpoint       string
 	// snapshotEndpoint serves the publisher's current cache state.
-	snapshotEndpoint string
-	remote           bool
-	topicFilter      string
-	replayTimers     replayTimers
-	queueMu          sync.Mutex
-	retired          bool
-	pendingMetrics   sync.WaitGroup
+	snapshotEndpoint  string
+	remote            bool
+	topicFilter       string
+	replayTimers      replayTimers
+	queueMu           sync.Mutex
+	retired           bool
+	subscriberMetrics *metrics.SubscriberMetrics
 
 	// Stream state persists across reconnections within subscriber lifetime.
 	lastSeq           uint64
@@ -381,10 +381,7 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 	if z.retired {
 		return
 	}
-	if msg.PodIdentifier != "" {
-		z.pendingMetrics.Add(1)
-		msg.pendingMetrics = &z.pendingMetrics
-	}
+	msg.subscriberMetrics = z.subscriberMetrics
 	z.pool.AddTask(msg)
 }
 

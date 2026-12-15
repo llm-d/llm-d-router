@@ -308,29 +308,52 @@ var subscriberMetricRefs = struct {
 	refs map[string]int
 }{refs: make(map[string]int)}
 
+// SubscriberMetrics owns one receiver's registration. Its mutable state is
+// guarded by subscriberMetricRefs.
+type SubscriberMetrics struct {
+	podIdentifier string
+	released      bool
+}
+
 // RetainSubscriberMetrics retains shared series for one registered receiver.
-// Its release must run after removal, receiver exit, and queued metric writes.
-// Receiver exit alone does not release an active registration. Release
-// is idempotent; the final release deletes the series.
-func RetainSubscriberMetrics(podIdentifier string) func() {
+// Release runs after removal and receiver exit. Queued decode failures use
+// the handle to avoid recreating series after release.
+func RetainSubscriberMetrics(podIdentifier string) *SubscriberMetrics {
 	subscriberMetricRefs.Lock()
 	subscriberMetricRefs.refs[podIdentifier]++
 	subscriberMetricRefs.Unlock()
-	return sync.OnceFunc(func() {
-		subscriberMetricRefs.Lock()
-		defer subscriberMetricRefs.Unlock()
-		subscriberMetricRefs.refs[podIdentifier]--
-		if subscriberMetricRefs.refs[podIdentifier] == 0 {
-			delete(subscriberMetricRefs.refs, podIdentifier)
-			CleanupSubscriber(podIdentifier)
-		}
-	})
+	return &SubscriberMetrics{podIdentifier: podIdentifier}
+}
+
+// Release is idempotent; the final registration deletes the shared series.
+func (m *SubscriberMetrics) Release() {
+	subscriberMetricRefs.Lock()
+	defer subscriberMetricRefs.Unlock()
+	if m.released {
+		return
+	}
+	m.released = true
+	subscriberMetricRefs.refs[m.podIdentifier]--
+	if subscriberMetricRefs.refs[m.podIdentifier] == 0 {
+		delete(subscriberMetricRefs.refs, m.podIdentifier)
+		CleanupSubscriber(m.podIdentifier)
+	}
+}
+
+// RecordEventDropped ignores queued writes from a released receiver, including
+// when another receiver has registered the same pod identifier.
+func (m *SubscriberMetrics) RecordEventDropped(reason string) {
+	subscriberMetricRefs.Lock()
+	defer subscriberMetricRefs.Unlock()
+	if !m.released && subscriberMetricRefs.refs[m.podIdentifier] > 0 {
+		EventsDropped.WithLabelValues(m.podIdentifier, reason).Inc()
+	}
 }
 
 // CleanupSubscriber drops every per-pod kvevents series for podIdentifier so
 // stale time series do not linger after a subscriber is removed. Callers must
 // exclude all receivers using that identifier and wait for their metric writes
-// to finish. Managed subscribers use RetainSubscriberMetrics to coordinate this.
+// to finish. Managed subscribers use SubscriberMetrics to coordinate this.
 func CleanupSubscriber(podIdentifier string) {
 	SubscriberReconnections.DeleteLabelValues(podIdentifier)
 	MessagesReceived.DeleteLabelValues(podIdentifier)

@@ -104,7 +104,8 @@ func (sm *SubscriberManager) EnsureSubscriber(
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	releaseMetrics := metrics.RetainSubscriberMetrics(podIdentifier)
+	subscriberMetrics := metrics.RetainSubscriberMetrics(podIdentifier)
+	subscriber.subscriberMetrics = subscriberMetrics
 	if sm.pool.consumer != nil && sourceEndpoint != "" {
 		sm.pool.AddTask(&RawMessage{SourceEndpoint: sourceEndpoint, reset: true})
 	}
@@ -120,7 +121,7 @@ func (sm *SubscriberManager) EnsureSubscriber(
 		endpoint:         endpoint,
 		sourceEndpoint:   sourceEndpoint,
 		snapshotEndpoint: snapshotEndpoint,
-		releaseMetrics:   releaseMetrics,
+		releaseMetrics:   subscriberMetrics.Release,
 		done:             done,
 	}
 	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
@@ -182,11 +183,10 @@ func (sm *SubscriberManager) retireSubscriber(entry *subscriberEntry) {
 }
 
 // cleanupSubscriberMetrics releases a removed receiver's registration after its
-// receive loop and queued metric writes finish.
+// receive loop exits. Queued decode errors are guarded by the released handle.
 func cleanupSubscriberMetrics(entry *subscriberEntry) {
 	go func() {
 		<-entry.done
-		entry.subscriber.pendingMetrics.Wait()
 		entry.releaseMetrics()
 	}()
 }
