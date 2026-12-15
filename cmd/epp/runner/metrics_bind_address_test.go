@@ -110,7 +110,7 @@ func TestRunWithFileDiscovery_MetricsServerUsesBindAddress(t *testing.T) {
 	opts.HealthChecking = true
 	opts.PoolName = testPoolName
 	opts.PoolNamespace = "test-ns"
-	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - name: file-discovery
@@ -126,7 +126,8 @@ schedulingProfiles:
       - pluginRef: random-picker
 dataLayer:
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
 `, endpointsPath)
 
 	r := NewRunner()
