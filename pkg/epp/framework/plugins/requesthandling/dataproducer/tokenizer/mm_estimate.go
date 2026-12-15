@@ -604,8 +604,7 @@ func audioBase64Payload(data string) string {
 	if !hasDataURLScheme(data) {
 		return data
 	}
-	payload, _ := dataURLBase64Payload(data)
-	return payload
+	return dataURLBase64Payload(data)
 }
 
 // hasDataURLScheme reports whether s starts with the "data:" scheme, which URL
@@ -614,25 +613,25 @@ func hasDataURLScheme(s string) bool {
 	return len(s) >= len("data:") && strings.EqualFold(s[:len("data:")], "data:")
 }
 
-// dataURLBase64Payload returns the payload of a base64 data URL. It reports
-// false when s is not a data URL, has no "," after its metadata, or does not
-// declare the base64 parameter, which is matched case-insensitively.
-func dataURLBase64Payload(s string) (string, bool) {
+// dataURLBase64Payload returns the payload of a base64 data URL. It returns ""
+// when s is not a data URL, has no "," after its metadata, or does not declare
+// the base64 parameter, which is matched case-insensitively.
+func dataURLBase64Payload(s string) string {
 	if !hasDataURLScheme(s) {
-		return "", false
+		return ""
 	}
 	meta, payload, ok := strings.Cut(s[len("data:"):], ",")
 	if !ok {
-		return "", false
+		return ""
 	}
 	_, params, ok := strings.Cut(meta, ";")
 	if !ok {
-		return "", false
+		return ""
 	}
 	for _, p := range strings.Split(params, ";") {
 		if strings.EqualFold(strings.TrimSpace(p), "base64") {
-			return payload, true
+			return payload
 		}
 	}
-	return "", false
+	return ""
 }
