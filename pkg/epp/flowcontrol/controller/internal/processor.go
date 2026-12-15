@@ -431,6 +431,10 @@ func (p *Processor) enqueue(item *FlowItem) {
 		return
 	}
 	queued = true
+	// Bound speculative preparation to one drain burst across the pool.
+	if item.check != nil && !regime.empty && stats.Global.Len < maxDispatchesPerTick {
+		item.check.Prepare()
+	}
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -662,6 +666,11 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 			continue // Continue to the next band to maximize work conservation.
 		}
 		if item == nil {
+			continue
+		}
+
+		// Keep the original queue position and deadline while the request cannot fit.
+		if pending, ok := item.(*FlowItem); ok && pending.check != nil && pending.FinalState() == nil && !pending.check.TryDispatch(pool, ceilings[i]) {
 			continue
 		}
 

@@ -419,7 +419,17 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 
 	admitting = true
 	// Admit may block until flow control admits the request.
-	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+	admissionCtx := ctx
+	var plan *projectedDispatch
+	if guard := d.requestControlPlugins.projection; guard != nil {
+		plan = &projectedDispatch{ctx: ctx, d: d, req: reqCtx, guard: guard}
+		admissionCtx = contracts.WithDispatchCheck(ctx, plan)
+	}
+	err = d.admissionController.Admit(admissionCtx, reqCtx, priority)
+	if plan != nil {
+		plan.finish()
+	}
+	if err != nil {
 		return reqCtx, err
 	}
 	// IsRecording guards keep the tracing-disabled path allocation-free.
@@ -438,37 +448,20 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}()
 	}
 
-	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
-	if len(endpointCandidates) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "failed to find endpoint candidates for serving the request",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+	var snapshotOfCandidatePods []fwksched.Endpoint
+	if plan != nil {
+		if ctx.Err() != nil {
+			return reqCtx, ctx.Err()
 		}
-	}
-
-	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
-	// A producer whose RequestHandling run fails leaves its keys missing for the
-	// Scheduling phase too, so producers requiring them are skipped there.
-	missingKeys := map[string]struct{}{}
-	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare request handling data")
-	}
-	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if len(snapshotOfCandidatePods) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "screeners eliminated all endpoint candidates",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+		if plan.err == nil && len(plan.candidates) == 0 {
+			return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: "projected admission bypassed flow control"}
 		}
+		snapshotOfCandidatePods, err = plan.candidates, plan.err
+	} else {
+		snapshotOfCandidatePods, err = d.prepareCandidates(ctx, reqCtx)
 	}
-	// Prepare per request data by running DataProducer plugins.
-	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare per request data")
+	if err != nil {
+		return reqCtx, err
 	}
 
 	// A producer timeout can detach the scheduling headers and body. Keep
@@ -1764,4 +1757,46 @@ func profileEndpointsForLog(result *fwksched.SchedulingResult) map[string][]stri
 		out[name] = names
 	}
 	return out
+}
+
+func (d *Director) prepareCandidates(ctx context.Context, reqCtx *handlers.RequestContext) ([]fwksched.Endpoint, error) {
+	logger := log.FromContext(ctx)
+	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
+	if len(endpointCandidates) == 0 {
+		return nil, errcommon.Error{
+			Code:    errcommon.ServiceUnavailable,
+			Msg:     "failed to find endpoint candidates for serving the request",
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+		}
+	}
+
+	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
+	// A producer whose RequestHandling run fails leaves its keys missing for the
+	// Scheduling phase too, so producers requiring them are skipped there.
+	missingKeys := map[string]struct{}{}
+	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
+		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+		if d.requestControlPlugins.projection != nil {
+			return nil, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "cannot estimate request cost"}
+		}
+		logger.Error(err, "failed to prepare request handling data")
+	}
+	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+	if len(snapshotOfCandidatePods) == 0 {
+		return nil, errcommon.Error{
+			Code:    errcommon.ServiceUnavailable,
+			Msg:     "screeners eliminated all endpoint candidates",
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+		}
+	}
+	// Prepare per request data by running DataProducer plugins.
+	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
+		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+		if d.requestControlPlugins.projection != nil {
+			return nil, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "cannot estimate request cost"}
+		}
+		logger.Error(err, "failed to prepare per request data")
+	}
+
+	return snapshotOfCandidatePods, nil
 }

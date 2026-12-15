@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -54,6 +55,7 @@ type FinalState struct {
 //   - finalState (atomic.Pointer): Safely publishes the outcome.
 //   - handle (atomic.Pointer): Safely publishes the queue admission status.
 type FlowItem struct {
+	check contracts.DispatchCheck
 	// --- Immutable fields during a single lifecycle ---
 
 	enqueueTime        time.Time
@@ -107,6 +109,7 @@ func NewItem(
 		clk = clock.RealClock{}
 	}
 	return &FlowItem{
+		check:              contracts.DispatchCheckFrom(ctx),
 		enqueueTime:        enqueueTime,
 		effectiveTTL:       effectiveTTL,
 		resumed:            req != nil && req.Resumed(),
