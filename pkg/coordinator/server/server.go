@@ -294,7 +294,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	for _, gr := range grpcRoutes {
 		scan := gr.scan
 		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
-			s.serveGRPC(w, req, scan)
+			s.serveGRPC(w, req, scan, true)
 		})
 	}
 	r.Get(pathHealthz, s.handleHealth)
