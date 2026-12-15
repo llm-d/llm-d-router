@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/llm-d/llm-d-router/internal/frontendproxy"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -194,13 +195,8 @@ func WithWorkerProtocol(protocol string) Option {
 	}
 }
 
-// WithIngress installs a public ingress handler after path canonicalization.
-func WithIngress(wrap func(http.Handler) http.Handler) Option {
-	return func(s *Server) { s.ingress = wrap }
-}
-
 type Server struct {
-	ingress                      func(http.Handler) http.Handler
+	frontend                     *frontendProxy
 	httpServer                   *http.Server
 	pipeline                     *pipeline.Pipeline
 	workerProtocol               string
@@ -272,6 +268,10 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		s.workerProtocol = config.WorkerProtocolHTTP
 	}
 
+	if cfg.VLLMFrontend {
+		s.frontend = &frontendProxy{proxy: frontendproxy.NewHTTP("/run/llm-d/frontend-http.sock", maxBodySize*config.BytesPerMB)}
+	}
+
 	r := chi.NewRouter()
 	// Outside Recoverer, so a request whose handler panicked is still renamed.
 	r.Use(routeSpanName)
@@ -281,9 +281,6 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	r.Use(logRequestResponse)
 	// After logRequestResponse, so the log keeps the path the client sent.
 	r.Use(canonicalizeInferencePath(r))
-	if s.ingress != nil {
-		r.Use(s.ingress)
-	}
 
 	r.Post(reqcommon.PathChatCompletions, s.handleInference)
 	r.Post(reqcommon.PathCompletions, s.handleInference)

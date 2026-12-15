@@ -26,34 +26,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/llm-d/llm-d-router/internal/frontendproxy"
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
 )
-
-func withFrontendIngress(cfg config.ServerConfig) server.Option {
-	maxBodyMB := cfg.MaxRequestBodySize
-	if maxBodyMB == 0 {
-		maxBodyMB = config.DefaultMaxRequestBodySize
-	}
-	maxBytes := maxBodyMB * config.BytesPerMB
-	httpProxy := frontendproxy.NewHTTP("/run/llm-d/frontend-http.sock", maxBytes)
-	postRoutes := map[string]http.Handler{
-		reqcommon.PathChatCompletions: httpProxy,
-		reqcommon.PathCompletions:     httpProxy,
-		reqcommon.PathResponses:       httpProxy,
-	}
-	return server.WithIngress(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if proxy := postRoutes[r.URL.Path]; r.Method == http.MethodPost && proxy != nil {
-				proxy.ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	})
-}
 
 func listenGenerationSocket(path string) (net.Listener, error) {
 	// The Pod volume retains the socket after an unclean container exit.

@@ -162,11 +162,7 @@ func main() {
 		log.Error(err, "failed to build pipeline")
 		os.Exit(1)
 	}
-	opts := []server.Option{server.WithWorkerProtocol(cfg.Pipeline.WorkerProtocol)}
-	if cfg.Server.VLLMFrontend {
-		opts = append(opts, withFrontendIngress(cfg.Server))
-	}
-	srv, err := server.New(cfg.Server, p, gwClient, opts...)
+	srv, err := server.New(cfg.Server, p, gwClient, server.WithWorkerProtocol(cfg.Pipeline.WorkerProtocol))
 	if err != nil {
 		log.Error(err, "failed to create server")
 		os.Exit(1)

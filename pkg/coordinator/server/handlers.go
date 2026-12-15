@@ -38,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
@@ -147,9 +148,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	// Not every step rebuilds the body, so client copies of router-owned
 	// fields are dropped once here unless the coordinator trusts its caller.
+	textRoute := reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt])
 	var droppedFields []string
 	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
-		if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
+		if textRoute {
 			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
 				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
@@ -267,6 +269,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
+
+	if s.frontend != nil && textRoute && !steps.HasMedia(reqCtx) {
+		s.frontend.forward(ctx, r, reqCtx)
+		return
+	}
 
 	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
