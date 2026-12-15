@@ -1351,7 +1351,14 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 	}
 
 	if endpointSelector != nil {
-		return eppWorkloadGKNN(poolNamespace)
+		// --pool-name cannot be combined with --endpoint-selector, so POD_NAME
+		// is the only way to name the EPP.
+		gknn, err := eppWorkloadGKNN(poolNamespace)
+		if err != nil {
+			return nil, fmt.Errorf("%w; with --endpoint-selector the EPP is named after its Deployment or StatefulSet: "+
+				"run it as one and set POD_NAME from metadata.name with the Downward API", err)
+		}
+		return gknn, nil
 	}
 	return nil, errors.New("can't construct gknn as both pool-name and endpoint-selector are missing")
 }
@@ -1359,15 +1366,16 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 // eppWorkloadGKNN identifies the EPP by its own Deployment or StatefulSet,
 // whose name is derived from the POD_NAME environment variable. Discovery that
 // serves no InferencePool uses it, so the leader election lease, metrics and
-// flow control scope use the name of the EPP workload.
+// flow control scope use the name of the EPP workload. Callers add the hint
+// that fits their discovery mode to its errors.
 func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
 	eppPodNameEnv := os.Getenv("POD_NAME")
 	if eppPodNameEnv == "" {
-		return nil, errors.New("failed to get environment variable POD_NAME; set --pool-name to name the EPP")
+		return nil, errors.New("failed to get environment variable POD_NAME")
 	}
 	eppName, kind, err := extractWorkloadName(eppPodNameEnv)
 	if err != nil {
-		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
+		return nil, err
 	}
 	return &common.GKNN{
 		NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppName},
@@ -1386,7 +1394,11 @@ func pluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
 			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: poolName},
 		}, nil
 	}
-	return eppWorkloadGKNN(poolNamespace)
+	gknn, err := eppWorkloadGKNN(poolNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
+	}
+	return gknn, nil
 }
 
 func resolvePoolNamespace(poolNamespace string) string {
