@@ -136,8 +136,15 @@ func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
 	var mm *mmPromptContent
 	if len(mmFeatures) > 0 {
 		mmHashes, mmPlaceholders := tokenizer.ConvertMMFeaturesFromUpstream(mmFeatures)
-		extraFeatures = kvblock.ComputeBlockExtraFeatures(
-			mmHashes, mmPlaceholders, blockSizeTokens, cachedPositions)
+		// vLLM lookahead hashing covers the token after each block, so an item
+		// starting at a block boundary taints the block before it too. SGLang
+		// bigram pages keep the plain per-block window.
+		lookahead := 0
+		if format.LookaheadHashed {
+			lookahead = 1
+		}
+		extraFeatures = kvblock.ComputeBlockExtraFeaturesWithLookahead(
+			mmHashes, mmPlaceholders, blockSizeTokens, cachedPositions, lookahead)
 		if blockIndices := multimodalBlockIndices(mmFeatures, blockSizeTokens, len(tokens)); len(blockIndices) > 0 {
 			mm = &mmPromptContent{blockIndices: blockIndices, features: mmFeatures}
 		}
