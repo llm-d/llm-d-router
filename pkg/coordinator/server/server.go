@@ -35,7 +35,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	"github.com/llm-d/llm-d-router/internal/frontendproxy"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -283,7 +282,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}
-		s.frontend = &frontendProxy{proxy: frontendproxy.NewHTTP(cfg.Loopback.FrontendAddr, maxBodySize*config.BytesPerMB)}
+		s.frontend = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.CloneTransport())
 	}
 
 	r := chi.NewRouter()
@@ -455,6 +454,9 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.frontend != nil {
+		defer s.frontend.transport.CloseIdleConnections()
+	}
 	err := s.httpServer.Shutdown(ctx)
 	if s.callbackServer != nil {
 		// Close also releases the long-lived health watch.

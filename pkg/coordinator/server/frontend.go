@@ -19,13 +19,62 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sync"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
+const frontendBufferSize = 32 * 1024
+
+type frontendBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *frontendBufferPool) Get() []byte {
+	if buf, ok := p.pool.Get().(*[]byte); ok {
+		return *buf
+	}
+	return make([]byte, frontendBufferSize)
+}
+
+func (p *frontendBufferPool) Put(buf []byte) {
+	p.pool.Put(&buf)
+}
+
 type frontendProxy struct {
-	proxy http.Handler
+	proxy     *httputil.ReverseProxy
+	transport *http.Transport
+}
+
+func newFrontendProxy(frontendAddr string, transport *http.Transport) *frontendProxy {
+	target := &url.URL{Scheme: "http", Host: frontendAddr}
+	transport.DisableCompression = true
+	proxy := &httputil.ReverseProxy{
+		Transport:  otelhttp.NewTransport(transport),
+		BufferPool: &frontendBufferPool{},
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			pipeline.StripInternalHeaders(resp.Header)
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() != nil {
+				return
+			}
+			log.FromContext(r.Context()).Error(err, "frontend request failed")
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+	return &frontendProxy{proxy: proxy, transport: transport}
 }
 
 func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipeline.RequestContext) {
@@ -37,5 +86,11 @@ func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipel
 	reqcommon.SetSegmentedBody(out, [][]byte{req.OriginalBody})
 	out.TransferEncoding = nil
 	out.Trailer = nil
-	f.proxy.ServeHTTP(req.ResponseWriter, out)
+	defer func() {
+		// ReverseProxy aborts the copy when a streaming client disconnects.
+		if rec := recover(); rec != nil && (rec != http.ErrAbortHandler || ctx.Err() == nil) {
+			panic(rec)
+		}
+	}()
+	f.proxy.ServeHTTP(req.ResponseWriter, out) //#nosec G704 -- the target is a validated loopback address.
 }
