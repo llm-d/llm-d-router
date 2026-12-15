@@ -24,17 +24,40 @@ The framework is accelerator-independent at the policy and intent layers. Engine
 
 ## Context
 
-The mechanisms for acting on KV ahead of a request already exist:
+The mechanisms for acting on KV ahead of a request already exist, under several names.
 
-- **vLLM accepts KV hints on a request.** The hints travel in the KV hint envelope, the `kv_hints` field that holds a list of actions (vLLM #53423).
-- **vLLM's CPU offload tier handles retention leases.** A lease protects blocks from eviction for a time to live. It carries no priority. `cpu.retain` grants a lease. `cpu.release` clears the lease and leaves the blocks to normal eviction. `cpu.invalidate` drops the blocks (vLLM #70151, #71189).
+vLLM accepts KV hints on a request. The hints travel in the KV hint envelope, the `kv_hints` field that holds a list of actions (vLLM #53423). vLLM reads only the envelope. Each action's name starts with a prefix, and the prefix says which tier handles the action (vLLM #69888).
+
+| Prefix | Handled by | Actions | Status |
+| :---- | :---- | :---- | :---- |
+| `cpu.*` | vLLM's CPU offload tier | `cpu.retain`, `cpu.release`, `cpu.invalidate` | Merged (vLLM #70151, #71189) |
+| `kv.*` | A secondary tier. vLLM forwards these untouched (vLLM #53624). | `kv.fetch`, `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain`, `kv.invalidate` | At least one secondary tier handles `kv.fetch` in the version vLLM CI pins today. Its main branch implements the rest. |
+| `vllm.*` | vLLM's own tiers: GPU, CPU or storage | `vllm.set_priority`, `vllm.clear_priority` | Open (vLLM #59714). vLLM #38514 implements them for GPU memory, and it is open too. |
+
+- **A CPU-tier lease protects blocks from eviction for a time to live.** It carries no priority. `cpu.retain` grants a lease. `cpu.release` clears the lease and leaves the blocks to normal eviction. `cpu.invalidate` drops the blocks.
+- **A secondary tier is a KV store that a deployment adds behind the engine's CPU offload.** vLLM does not act on `kv.*` actions itself.
+- **Each `vllm.*` hint names blocks, a priority, a time to live and a tier.**
+- **Two names need care.** On a secondary tier, `kv.prefetch` sends blocks to another location. An open vLLM PR (#70499) uses the same name for loading an engine's own blocks from its CPU tier into its GPU. Retention exists as `cpu.retain` today and as the proposed `vllm.set_priority`.
+
+What each tier accepts today:
+
+| Tier | Hints it accepts | Reports KV events |
+| :---- | :---- | :---- |
+| vLLM CPU offload tier | `cpu.*` | Yes |
+| vLLM storage tiers (file system, object store) | None. The engine moves blocks to and from storage on its own. | Yes |
+| A secondary tier behind vLLM | The `kv.*` actions it implements | Yes |
+| SGLang | No `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. | Yes |
+| Shared node pool (llm-d #3047) | None. The pool is proposed, as another place blocks can land. | In its design |
+
+The router can see SGLang's blocks through KV events. It cannot retain or release them with hints today.
+
+Hints arrive only on a request today. Nothing on llm-d-router main writes `kv_hints` yet. llm-d-router #4303 is open and would be the first.
+
+Three more things exist or are proposed outside the hints:
+
 - **Blocks move between vLLM engines' CPU tiers, but only on a request.** vLLM's built-in P2P tier pulls blocks from a peer engine's CPU tier into the local one when a request that needs them arrives. In llm-d, the router's `p2p-source-producer` picks that peer and names it on the request.
 - **Out-of-band migration between vLLM engines' CPU tiers is proposed.** llm-d-router #2409 copies blocks from one vLLM engine's CPU tier to another's with no request in flight. It builds on that same P2P tier and on the connector control RPC.
-- **`kv.*` actions are for custom tiers.** vLLM does not act on them itself. A secondary tier is a KV store that a deployment adds behind the engine's CPU offload. vLLM forwards `kv.*` actions to it untouched (vLLM #53624). At least one such tier handles `kv.fetch` in the version vLLM CI pins today. On its main branch it implements the full set: `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain` and `kv.invalidate`.
-- **Retention hints with a priority are proposed in vLLM.** vLLM #59714 defines `vllm.set_priority` and `vllm.clear_priority`. Each names blocks, a priority, a time to live and a tier: GPU, CPU or storage. vLLM #38514 implements them for GPU memory. Both are open.
-- **SGLang accepts the same envelope, with fewer actions.** It has no `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. The router can see SGLang's blocks through KV events. It cannot retain or release them with hints today.
 - **One KV policy plugin exists.** `selective-kv-policy` (llm-d-router #2833) switches KV loading and offloading for each request. It is one plugin with a fixed set of modes, and it acts only on the request path.
-- **Shared node pools are proposed.** llm-d #3047 adds them as another place blocks can land.
 
 The missing layer is the one that decides when to use those actions. It must say where policies run, what they see, and how their decisions reach a tier safely. Different workloads want different policies, so that layer has to let anyone plug in their own. That layer is this doc.
 
@@ -124,6 +147,15 @@ Policies express outcomes. The executor chooses the operations.
 | `migrate` | Establish residency at another location. The source keeps its copy. |
 | `cancel` | Withdraw a pending intent. An operation already running is stopped where the location supports cancellation. |
 
+Each intent becomes a different action on each tier. The executor's handler for the tier does the translation:
+
+| Intent | vLLM CPU offload tier | Secondary tier |
+| :---- | :---- | :---- |
+| `retain` | `cpu.retain` | None today |
+| `demote` | `cpu.release` | `kv.no_retain` |
+| `release` | `cpu.invalidate` | `kv.invalidate` |
+| `migrate` | None today. Proposed in llm-d-router #2409. | `kv.prefetch` |
+
 `migrate` works across pods and nodes, and between tiers. Examples are staging from a shared store into an engine's CPU tier, and flushing a CPU tier to a store. A `migrate` may carry an initial `retain` at the destination, so prefetched blocks survive until the next turn.
 
 Request-time fetch is not a policy intent. It stays with routing, in the existing `p2p-source-producer`. A request has one `kv_hints` envelope. The producer hands its fetch action to the executor, and the executor builds that one envelope with the fetch and retention actions together. Two writers would overwrite each other.
@@ -169,7 +201,7 @@ type KVExecutor interface {
 }
 ```
 
-The executor's config lists the kinds of location it handles. Each kind is a handler inside the executor, behind an internal interface. The interface covers which actions the handler supports, how it encodes an intent as envelope actions, and how it executes, polls and cancels. For engine CPU on vLLM, `retain` becomes `cpu.retain`, `demote` becomes `cpu.release` and `release` becomes `cpu.invalidate`. Adding node pools or stores later means adding a handler, not a new plugin type.
+The executor's config lists the kinds of location it handles. Each kind is a handler inside the executor, behind an internal interface. The interface covers which actions the handler supports, how it encodes an intent as envelope actions, and how it executes, polls and cancels. The table under Intents shows the encoding for two kinds. Adding node pools or stores later means adding a handler, not a new plugin type.
 
 The executor carries out intents in two ways:
 
@@ -321,7 +353,9 @@ Proposed sizing, to be confirmed with owners:
 * llm-d-router #4329: Send real KV block hashes in `kv.fetch` hints
 * vLLM #53421 / #53423: KV hint envelope RFC and implementation
 * vLLM #53624: secondary-tier KV hint envelope adapter
+* vLLM #69888: CPU offloading tier, best-effort KV hint retention (RFC)
 * vLLM #70151 / #71189: CPU-tier retention leases and invalidate
+* vLLM #70499: `kv.prefetch` from an engine's CPU tier into its GPU (open)
 * vLLM #71018: lossless JSON forms (`payload_json`) for gRPC `Struct` fields, fixing 64-bit `block_hashes` (bug #68216)
 * vLLM #68331: generic control RPC channel (`POST /v1/kv_connector/rpc`)
 * vLLM #59714 / #38514: `vllm.set_priority` hint contract, and priority-based retention in GPU memory (open)
