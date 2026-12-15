@@ -351,14 +351,16 @@ var llmdInferenceExtensionInfo = prometheus.NewGaugeVec(
 
 // --- llm-d Flow Control Metrics ---
 var (
+	flowControlQueueDurationBuckets = []float64{
+		0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+	}
+
 	llmdFlowControlRequestQueueDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_request_queue_duration_seconds",
 			Help:      metricsutil.HelpMsgWithStability("Distribution of total time requests spend in the Flow Control layer (from enqueue to final outcome).", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
-			},
+			Buckets:   flowControlQueueDurationBuckets,
 		},
 		append([]string{"fairness_id", "priority", "outcome", "inference_pool"}, modelLabels...),
 	)
@@ -571,6 +573,34 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Total number of requests processed by the Flow Control layer.", compbasemetrics.ALPHA),
 		},
 		[]string{"outcome", "priority", "inference_pool"},
+	)
+
+	llmdFlowControlResumedQueueSize = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_resumed_queue_size",
+			Help:      metricsutil.HelpMsgWithStability("Current number of resumed requests actively held in the Flow Control queue.", compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
+	llmdFlowControlResumedRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_resumed_requests_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of resumed requests processed by the Flow Control layer.", compbasemetrics.ALPHA),
+		},
+		[]string{"outcome", "priority", "inference_pool"},
+	)
+
+	llmdFlowControlResumedRequestQueueDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_resumed_request_queue_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Distribution of total time resumed requests spend in the Flow Control layer (from enqueue to final outcome).", compbasemetrics.ALPHA),
+			Buckets:   flowControlQueueDurationBuckets,
+		},
+		[]string{"priority", "outcome", "inference_pool"},
 	)
 
 	llmdFlowControlRevocationsIssuedTotal = prometheus.NewCounterVec(
