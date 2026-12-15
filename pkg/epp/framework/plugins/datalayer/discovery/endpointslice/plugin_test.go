@@ -539,7 +539,7 @@ func TestDumpStateOmitsAddresses(t *testing.T) {
 func TestDataParallelRanks(t *testing.T) {
 	h := start(t, testParams)
 	s := slice("model-server-d0", "d0", "2001:db8::20", true, map[string]string{"llm-d.ai/role": "decode"})
-	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	s.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
 	h.apply(s)
 
 	if got := h.n.len(); got != 4 {
@@ -576,7 +576,7 @@ func TestDataParallelRanks(t *testing.T) {
 func TestDataParallelRanksSizeOne(t *testing.T) {
 	h := start(t, testParams)
 	s := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
-	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: " 1 "}
+	s.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: " 1 "}
 	h.apply(s)
 
 	if got := h.n.len(); got != 1 {
@@ -592,8 +592,18 @@ func TestDataParallelRanksSizeOne(t *testing.T) {
 }
 
 func TestDataParallelRanksInvalidAnnotationSkipsSlice(t *testing.T) {
-	for _, bad := range []string{"", "0", "-1", "65", "abc"} {
-		t.Run("value="+bad, func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "empty", value: ""},
+		{name: "zero", value: "0"},
+		{name: "negative", value: "-1"},
+		{name: "above_max", value: "65"},
+		{name: "non_int", value: "abc"},
+	} {
+		bad := tc.value
+		t.Run(tc.name, func(t *testing.T) {
 			h := start(t, testParams)
 			// Start with a valid slice so we also verify an invalid update removes it.
 			good := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
@@ -603,7 +613,7 @@ func TestDataParallelRanksInvalidAnnotationSkipsSlice(t *testing.T) {
 			}
 
 			updated := good.DeepCopy()
-			updated.Annotations = map[string]string{dataParallelSizeLocalAnnotation: bad}
+			updated.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: bad}
 			h.apply(updated)
 			if got := h.n.len(); got != 0 {
 				t.Fatalf("annotation %q: endpoints = %d, want 0", bad, got)
@@ -622,7 +632,7 @@ func TestDataParallelRanksLiveTransitions(t *testing.T) {
 
 	// Expand 1 -> 4 ranks: original unranked ID is deleted, 4 rank IDs added.
 	s4 := s.DeepCopy()
-	s4.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	s4.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
 	h.apply(s4)
 	if h.n.len() != 4 || h.n.get(d0ID) != nil {
 		t.Fatalf("after 1->4: len=%d d0=%+v", h.n.len(), h.n.get(d0ID))
@@ -630,7 +640,7 @@ func TestDataParallelRanksLiveTransitions(t *testing.T) {
 
 	// Shrink 4 -> 2 ranks: ranks 2 and 3 are deleted, ranks 0 and 1 remain.
 	s2 := s.DeepCopy()
-	s2.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "2"}
+	s2.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
 	h.apply(s2)
 	if h.n.len() != 2 {
 		t.Fatalf("after 4->2: len=%d, want 2", h.n.len())
@@ -650,7 +660,7 @@ func TestDataParallelRanksLiveTransitions(t *testing.T) {
 
 	// Collapse 2 -> 1: rank IDs deleted, original unranked ID restored.
 	s1 := s.DeepCopy()
-	s1.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "1"}
+	s1.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "1"}
 	h.apply(s1)
 	if h.n.len() != 1 || h.n.get(d0ID) == nil || h.n.get(d0ID).RankByHeader {
 		t.Fatalf("after 2->1: len=%d d0=%+v", h.n.len(), h.n.get(d0ID))
@@ -665,7 +675,7 @@ func TestDataParallelStartRankLabel(t *testing.T) {
 	s := slice("model-server-d1", "d1", "2001:db8::21", true, map[string]string{
 		"leaderworkerset.sigs.k8s.io/worker-index": "1",
 	})
-	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	s.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
 	h.apply(s)
 
 	if got := h.n.len(); got != 4 {
@@ -705,7 +715,7 @@ func TestDataParallelStartRankLabel(t *testing.T) {
 
 	// A slice with size 1 does not require the start-rank label.
 	s1 := slice("model-server-d0", "d0", "2001:db8::20", true, nil)
-	s1.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "1"}
+	s1.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "1"}
 	h.apply(s1)
 	if h.n.get(d0ID) == nil {
 		t.Fatal("size-1 slice without start-rank label was skipped")
@@ -718,13 +728,13 @@ func TestDataParallelStartRankLabel(t *testing.T) {
 	}{
 		{name: "missing", labels: nil},
 		{name: "negative", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "-1"}},
-		{name: "non-int", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "two"}},
+		{name: "non_int", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "two"}},
 		{name: "overflow", labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "9223372036854775807"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hb := start(t, p)
 			sb := slice("model-server-bad", "bad", "2001:db8::99", true, tc.labels)
-			sb.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+			sb.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
 			hb.apply(sb)
 			if got := hb.n.len(); got != 0 {
 				t.Fatalf("%s: endpoints = %d, want 0", tc.name, got)
@@ -741,7 +751,7 @@ func TestDataParallelStartRankLabelSkipsMultiEndpointSlice(t *testing.T) {
 	s := slice("model-server-multi", "d0", "2001:db8::20", true, map[string]string{
 		"leaderworkerset.sigs.k8s.io/worker-index": "1",
 	})
-	s.Annotations = map[string]string{dataParallelSizeLocalAnnotation: "4"}
+	s.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}
 	s.Endpoints = append(s.Endpoints, discoveryv1.Endpoint{
 		Addresses:  []string{"2001:db8::21"},
 		Hostname:   ptr.To("d1"),
@@ -770,19 +780,19 @@ func TestDataParallelRanksDuplicateEndpointDifferentSizes(t *testing.T) {
 		wantCount int
 		wantRank0 bool
 	}{
-		{name: "unranked wins over ranked", sizeA: "", sizeB: "4", wantCount: 1, wantRank0: false},
-		{name: "ranked wins over unranked", sizeA: "4", sizeB: "", wantCount: 4, wantRank0: true},
-		{name: "smaller ranked wins over larger ranked", sizeA: "2", sizeB: "4", wantCount: 2, wantRank0: true},
+		{name: "unranked_wins_over_ranked", sizeA: "", sizeB: "4", wantCount: 1, wantRank0: false},
+		{name: "ranked_wins_over_unranked", sizeA: "4", sizeB: "", wantCount: 4, wantRank0: true},
+		{name: "smaller_ranked_wins_over_larger_ranked", sizeA: "2", sizeB: "4", wantCount: 2, wantRank0: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := start(t, testParams)
 			sA := slice("model-server-a", "d0", "2001:db8::20", true, nil)
 			if tc.sizeA != "" {
-				sA.Annotations = map[string]string{dataParallelSizeLocalAnnotation: tc.sizeA}
+				sA.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: tc.sizeA}
 			}
 			sB := slice("model-server-b", "d0", "2001:db8::20", true, nil)
 			if tc.sizeB != "" {
-				sB.Annotations = map[string]string{dataParallelSizeLocalAnnotation: tc.sizeB}
+				sB.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: tc.sizeB}
 			}
 			// Apply in reverse order to confirm deterministic sort-order precedence.
 			h.apply(sB, sA)

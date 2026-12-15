@@ -51,17 +51,6 @@ import (
 
 const (
 	PluginType = "endpointslice-discovery"
-
-	// dataParallelSizeLocalAnnotation sets the number of data-parallel ranks
-	// each endpoint in the slice serves behind the selected port. When above 1,
-	// each usable endpoint becomes one EPP endpoint per rank with RankIndex set
-	// and RankByHeader enabled.
-	dataParallelSizeLocalAnnotation = "llm-d.ai/data-parallel-size-local"
-
-	// maxDataParallelSizeLocal is the largest rank count of an endpoint. Each
-	// rank is an endpoint with its own metrics collector, so a mistyped value
-	// must not create thousands of them.
-	maxDataParallelSizeLocal = 64
 )
 
 // params is the user-facing configuration, unmarshalled from the plugin's
@@ -445,18 +434,18 @@ func (d *EndpointSliceDiscovery) pickPort(s *discoveryv1.EndpointSlice) (string,
 }
 
 // sliceRanks returns the number of data-parallel ranks each endpoint in s
-// serves behind the selected port, from dataParallelSizeLocalAnnotation, and
+// serves behind the selected port, from fwkdl.DataParallelSizeLocalAnnotation, and
 // the global data-parallel rank of its first rank. A slice without the
 // annotation has one rank starting at 0.
 func (d *EndpointSliceDiscovery) sliceRanks(s *discoveryv1.EndpointSlice) (ranksPerPort, startRank int, err error) {
-	value, ok := s.Annotations[dataParallelSizeLocalAnnotation]
+	value, ok := s.Annotations[fwkdl.DataParallelSizeLocalAnnotation]
 	if !ok {
 		return 1, 0, nil
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || n < 1 || n > maxDataParallelSizeLocal {
+	if err != nil || n < 1 || n > fwkdl.MaxDataParallelSizeLocal {
 		return 0, 0, fmt.Errorf("slice annotation %q is %q, not an integer from 1 to %d",
-			dataParallelSizeLocalAnnotation, value, maxDataParallelSizeLocal)
+			fwkdl.DataParallelSizeLocalAnnotation, value, fwkdl.MaxDataParallelSizeLocal)
 	}
 	if n == 1 {
 		return 1, 0, nil
