@@ -214,6 +214,134 @@ describe('evaluateAndEnqueue', () => {
     assert.equal(res.reason, 'checks_incomplete');
   });
 
+  // UNSTABLE means only non-required checks are off (e.g. fork workflow runs
+  // held for approval, which add no context); enqueue when every head-commit
+  // context is done and ok.
+  function rollup(nodes, hasNextPage = false) {
+    return {
+      nodes: [
+        {
+          commit: {
+            statusCheckRollup: { contexts: { pageInfo: { hasNextPage }, nodes } },
+          },
+        },
+      ],
+    };
+  }
+  const checkRun = (name, status, conclusion) => ({
+    __typename: 'CheckRun',
+    name,
+    status,
+    conclusion,
+  });
+  const statusContext = (context, state) => ({ __typename: 'StatusContext', context, state });
+  const okNodes = [
+    checkRun('build', 'COMPLETED', 'SUCCESS'),
+    checkRun('lint', 'COMPLETED', 'SKIPPED'),
+    checkRun('docs', 'COMPLETED', 'NEUTRAL'),
+    statusContext('dco', 'SUCCESS'),
+  ];
+
+  for (const tc of [
+    { name: 'every context succeeded, was neutral or skipped', commits: rollup(okNodes), enqueued: true },
+    {
+      name: 'a check run concluded ACTION_REQUIRED',
+      commits: rollup([...okNodes, checkRun('dco-app', 'COMPLETED', 'ACTION_REQUIRED')]),
+      enqueued: false,
+    },
+    {
+      name: 'all contexts ok on the hourly sweep (retryBlocked false)',
+      commits: rollup(okNodes),
+      retryBlocked: false,
+      enqueued: true,
+    },
+    {
+      name: 'a check run failed',
+      commits: rollup([...okNodes, checkRun('e2e', 'COMPLETED', 'FAILURE')]),
+      enqueued: false,
+    },
+    {
+      name: 'a check run was cancelled',
+      commits: rollup([...okNodes, checkRun('e2e', 'COMPLETED', 'CANCELLED')]),
+      enqueued: false,
+    },
+    {
+      name: 'a completed check run has no conclusion',
+      commits: rollup([...okNodes, checkRun('e2e', 'COMPLETED', null)]),
+      enqueued: false,
+    },
+    { name: 'the rollup has no contexts', commits: rollup([]), enqueued: false },
+    { name: 'a context node is null', commits: rollup([...okNodes, null]), enqueued: false },
+    {
+      name: 'a check run is still in progress',
+      commits: rollup([...okNodes, checkRun('e2e', 'IN_PROGRESS', null)]),
+      enqueued: false,
+    },
+    {
+      name: 'a status context is pending',
+      commits: rollup([...okNodes, statusContext('ci/ext', 'PENDING')]),
+      enqueued: false,
+    },
+    { name: 'there is no commit rollup data', commits: undefined, enqueued: false },
+    {
+      name: 'the head commit has a null rollup',
+      commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
+      enqueued: false,
+    },
+    { name: 'contexts are paginated (hasNextPage)', commits: rollup(okNodes, true), enqueued: false },
+  ]) {
+    it(`UNSTABLE: ${tc.enqueued ? 'enqueues' : 'does not enqueue'} when ${tc.name}`, async () => {
+      let fetchCount = 0;
+      let sleeps = 0;
+      const mutations = [];
+      const github = {
+        graphql: async (query, vars) => {
+          if (query.includes('enqueuePullRequest')) {
+            mutations.push(vars);
+            return {
+              enqueuePullRequest: {
+                mergeQueueEntry: { id: 'MQE_U', position: 1, state: 'QUEUED' },
+              },
+            };
+          }
+          fetchCount++;
+          return {
+            repository: {
+              pullRequest: makePr({
+                mergeStateStatus: 'UNSTABLE',
+                // Rollup data only comes back when the status query asks for it.
+                commits: query.includes('statusCheckRollup') ? tc.commits : undefined,
+              }),
+            },
+          };
+        },
+      };
+
+      const res = await evaluateAndEnqueue({
+        github,
+        owner: 'llm-d',
+        repo: 'llm-d-router',
+        pull_number: 42,
+        ...(tc.retryBlocked === undefined ? {} : { retryBlocked: tc.retryBlocked }),
+        sleep: async () => {
+          sleeps++;
+        },
+      });
+
+      if (tc.enqueued) {
+        assert.equal(res.enqueued, true);
+        assert.deepEqual(mutations, [{ pullRequestId: 'PR_node_123' }]);
+        // An eligible UNSTABLE PR is final: no BLOCKED-style retry loop.
+        assert.equal(fetchCount, 1);
+        assert.equal(sleeps, 0);
+      } else {
+        assert.equal(res.enqueued, false);
+        assert.equal(res.reason, 'checks_incomplete');
+        assert.equal(mutations.length, 0);
+      }
+    });
+  }
+
   it('still retries UNKNOWN mergeable state when retryBlocked is false', async () => {
     let fetchCount = 0;
     const github = {

@@ -40,6 +40,31 @@ const PR_STATUS_QUERY = `
             name
           }
         }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                contexts(first: 100) {
+                  pageInfo {
+                    hasNextPage
+                  }
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      status
+                      conclusion
+                    }
+                    ... on StatusContext {
+                      context
+                      state
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -244,6 +269,28 @@ function getBlockingLabels(pr) {
   return names.filter((name) => BLOCKING_LABELS.includes(name));
 }
 
+const OK_CHECK_RUN_CONCLUSIONS = ['SUCCESS', 'NEUTRAL', 'SKIPPED'];
+
+// UNSTABLE means every required check passed and some other check is not
+// green. A first-time contributor's fork PR stays UNSTABLE after approval
+// because GitHub holds its pull_request_review runs for approval. Those held
+// runs leave no context in the rollup, so UNSTABLE is ready when no check on
+// the head commit failed or is pending.
+function isReadyToEnqueue(pr) {
+  if (pr.mergeStateStatus === 'CLEAN') return true;
+  if (pr.mergeStateStatus !== 'UNSTABLE') return false;
+  const contexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+  if (!contexts || contexts.pageInfo?.hasNextPage) return false;
+  const nodes = contexts.nodes || [];
+  // An UNSTABLE PR with no contexts at all is unexplained; leave it alone.
+  if (nodes.length === 0) return false;
+  return nodes.every((c) =>
+    c?.__typename === 'StatusContext'
+      ? c.state === 'SUCCESS'
+      : c?.status === 'COMPLETED' && OK_CHECK_RUN_CONCLUSIONS.includes(c.conclusion)
+  );
+}
+
 async function evaluateAndEnqueue({
   github,
   owner,
@@ -276,7 +323,7 @@ async function evaluateAndEnqueue({
     if (
       !potentiallyReady ||
       (pr.mergeable !== 'UNKNOWN' &&
-        (!retryBlocked || pr.mergeStateStatus === 'CLEAN'))
+        (!retryBlocked || isReadyToEnqueue(pr)))
     ) {
       break;
     }
@@ -321,9 +368,11 @@ async function evaluateAndEnqueue({
     return { enqueued: false, reason: 'not_mergeable' };
   }
 
-  if (pr.mergeStateStatus !== 'CLEAN') {
+  if (!isReadyToEnqueue(pr)) {
     console.log(
-      `PR #${pull_number} mergeStateStatus is ${pr.mergeStateStatus}; waiting for all required checks.`
+      pr.mergeStateStatus === 'UNSTABLE'
+        ? `PR #${pull_number} is UNSTABLE; a head-commit check failed or is pending, or the check list is missing or truncated.`
+        : `PR #${pull_number} mergeStateStatus is ${pr.mergeStateStatus}; waiting for all required checks.`
     );
     return { enqueued: false, reason: 'checks_incomplete' };
   }
