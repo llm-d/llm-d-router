@@ -37,6 +37,9 @@ Also:
 - The scrape interval (default 50 ms) must stay well below `maxWaitSeconds`.
 - `maxWaitSeconds` must stay below the spokes' flow control queue TTL.
   An expired request counts as a wait of about its TTL, so with a lower TTL the mean wait never goes above `maxWaitSeconds`.
+- A request cancelled while queued counts with the time it waited, however short. Many quick cancels can pull
+  the mean wait under `maxWaitSeconds` while other requests in the band wait longer. The predicted wait's rate
+  counts only dispatches, and a cancel is not progress for the no-dispatch check.
 - A cluster EPP with several replicas behind one Service is read one replica at a time. When the scrape
   connection moves to another replica, the predicted wait can read low for up to 30 s.
 - `multicluster-metrics-extractor` is required, or the config fails at startup.
