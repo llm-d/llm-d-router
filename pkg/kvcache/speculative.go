@@ -136,10 +136,25 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string) {
 // Release withdraws the speculative hints recorded for requestID before their
 // TTL elapses. Hints shared with another live request in the same generation
 // stay active until all their leases are released or the TTL expires. Release
-// is idempotent and safe for unknown or already-expired requestIDs.
-func (s *SpeculativeIndex) Release(requestID string) {
+// is idempotent and safe for unknown or already-expired requestIDs. It reports
+// whether any tracked hints were withdrawn.
+func (s *SpeculativeIndex) Release(requestID string) bool {
+	return s.release(requestID, "")
+}
+
+// ReleasePod withdraws the speculative hints recorded for requestID on pod
+// before their TTL elapses, leaving any hints recorded for requestID on other
+// pods intact. It reports whether any tracked hints were withdrawn.
+func (s *SpeculativeIndex) ReleasePod(requestID, pod string) bool {
+	if pod == "" {
+		return false
+	}
+	return s.release(requestID, pod)
+}
+
+func (s *SpeculativeIndex) release(requestID, pod string) bool {
 	if requestID == "" {
-		return
+		return false
 	}
 
 	s.mu.RLock()
@@ -147,28 +162,65 @@ func (s *SpeculativeIndex) Release(requestID string) {
 	_, inPrevious := s.reqPrevious[requestID]
 	s.mu.RUnlock()
 	if !inCurrent && !inPrevious {
-		return
+		return false
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if reqs, ok := s.reqCurrent[requestID]; ok {
-		delete(s.reqCurrent, requestID)
-		releaseGeneration(s.current, reqs)
+	now := time.Now()
+	released := releaseFromGeneration(s.current, s.reqCurrent, requestID, pod, now)
+	if releaseFromGeneration(s.previous, s.reqPrevious, requestID, pod, now) {
+		released = true
 	}
-	if reqs, ok := s.reqPrevious[requestID]; ok {
-		delete(s.reqPrevious, requestID)
-		releaseGeneration(s.previous, reqs)
-	}
+	return released
 }
 
-func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []speculativeRequest) {
+func releaseFromGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqMap map[string][]speculativeRequest, requestID, pod string, now time.Time) bool {
+	reqs, ok := reqMap[requestID]
+	if !ok {
+		return false
+	}
+	if pod == "" {
+		delete(reqMap, requestID)
+		return releaseGeneration(gen, reqs, now)
+	}
+	found := false
+	for _, req := range reqs {
+		if req.pod == pod {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	var toRelease, keep []speculativeRequest
+	for _, req := range reqs {
+		if req.pod == pod {
+			toRelease = append(toRelease, req)
+		} else {
+			keep = append(keep, req)
+		}
+	}
+	if len(keep) == 0 {
+		delete(reqMap, requestID)
+	} else {
+		reqMap[requestID] = keep
+	}
+	return releaseGeneration(gen, toRelease, now)
+}
+
+func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []speculativeRequest, now time.Time) bool {
+	releasedLive := false
 	for _, req := range reqs {
 		for _, key := range req.keys {
 			hints := gen[key]
 			for i := range hints {
 				if hints[i].pod != req.pod {
 					continue
+				}
+				if hints[i].expiresAt.After(now) {
+					releasedLive = true
 				}
 				if hints[i].leases > 1 {
 					hints[i].leases--
@@ -187,6 +239,7 @@ func releaseGeneration(gen map[kvblock.BlockHash][]speculativeHint, reqs []specu
 			}
 		}
 	}
+	return releasedLive
 }
 
 // Match returns, per pod, the number of leading keys it is hinted for.
@@ -287,4 +340,19 @@ func (s *SpeculativeIndex) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.current) + len(s.previous)
+}
+
+// TrackedRequests reports the number of distinct request IDs currently tracked
+// across both generations for lifecycle release. Expired entries remain counted
+// until their generation is dropped.
+func (s *SpeculativeIndex) TrackedRequests() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := len(s.reqCurrent)
+	for id := range s.reqPrevious {
+		if _, inCurrent := s.reqCurrent[id]; !inCurrent {
+			n++
+		}
+	}
+	return n
 }

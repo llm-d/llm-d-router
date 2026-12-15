@@ -141,6 +141,33 @@ var mmPromptTokens = prometheus.NewHistogramVec(
 	[]string{"plugin_name", "plugin_type", "endpoint_role"},
 )
 
+// Values of the reason label on llm_d_epp_prefix_speculative_releases_total:
+// why speculative hints were released before speculativeTTL elapsed.
+const (
+	// SpeculativeReleaseAbandoned is a request abandoned before dispatch.
+	SpeculativeReleaseAbandoned = "abandoned"
+	// SpeculativeReleaseFailedResponse is a response carrying an HTTP 4xx/5xx
+	// or non-zero gRPC error status attributed to a seeded endpoint.
+	SpeculativeReleaseFailedResponse = "failed_response"
+	// SpeculativeReleasePreFirstTokenAbort is a response that terminated
+	// abnormally before delivering a first token.
+	SpeculativeReleasePreFirstTokenAbort = "pre_first_token_abort"
+	// SpeculativeReleaseServedElsewhere is a response the proxy served from
+	// another endpoint than the primary target seeded at PreRequest.
+	SpeculativeReleaseServedElsewhere = "served_elsewhere"
+)
+
+var speculativeReleasesTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+		Name:      "prefix_speculative_releases_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of requests whose speculative prefix-cache hints were released early before speculativeTTL elapsed, by reason.",
+			compbasemetrics.ALPHA),
+	},
+	[]string{"plugin_name", "plugin_type", "reason"},
+)
+
 var registerOnce sync.Once
 
 // Register makes the shared prefix metrics collectable. Every prefix producer
@@ -148,7 +175,8 @@ var registerOnce sync.Once
 func Register() {
 	registerOnce.Do(func() {
 		metrics.Registry.MustRegister(predictedCachedTokens, bestPredictedCachedTokens,
-			bestAvailableCachedTokens, promptTokens, gpuMissTokens, mmPredictedCachedTokens, mmPromptTokens)
+			bestAvailableCachedTokens, promptTokens, gpuMissTokens, mmPredictedCachedTokens, mmPromptTokens,
+			speculativeReleasesTotal)
 	})
 }
 
@@ -233,6 +261,12 @@ func RecordGPUMiss(pluginName, pluginType, role string, m GPUMiss) {
 func RecordMMPrediction(pluginName, pluginType, role string, mmPredictedCached, mmPrompt int) {
 	mmPredictedCachedTokens.WithLabelValues(pluginName, pluginType, role).Observe(float64(mmPredictedCached))
 	mmPromptTokens.WithLabelValues(pluginName, pluginType, role).Observe(float64(mmPrompt))
+}
+
+// RecordSpeculativeRelease records an early lifecycle release of a request's
+// speculative prefix-cache hints under reason.
+func RecordSpeculativeRelease(pluginName, pluginType, reason string) {
+	speculativeReleasesTotal.WithLabelValues(pluginName, pluginType, reason).Inc()
 }
 
 // PredictionTarget returns the profile result whose first target endpoint the

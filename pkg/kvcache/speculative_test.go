@@ -619,3 +619,53 @@ func TestRedisSpeculativeRowDoesNotOutliveTTL(t *testing.T) {
 		assert.Equal(c, want.BlocksByTier, match.BlocksByTier)
 	}, time.Second, 5*time.Millisecond)
 }
+
+func TestSpeculativeIndexReleasePodAndTrackedRequests(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	assert.Equal(t, 0, s.TrackedRequests())
+	s.AddForRequest("req-1", keys, hintPodA)
+	s.AddForRequest("req-1", keys, hintPodB)
+	assert.Equal(t, 1, s.TrackedRequests())
+	assert.Equal(t, map[string]int{hintPodA: 3, hintPodB: 3}, s.Match(keys, nil))
+
+	assert.False(t, s.ReleasePod("req-1", "10.0.0.99:8080"))
+	assert.True(t, s.ReleasePod("req-1", hintPodA))
+	assert.False(t, s.ReleasePod("req-1", hintPodA))
+	assert.Equal(t, 1, s.TrackedRequests())
+	assert.Equal(t, map[string]int{hintPodB: 3}, s.Match(keys, nil))
+
+	assert.True(t, s.Release("req-1"))
+	assert.False(t, s.Release("req-1"))
+	assert.Equal(t, 0, s.TrackedRequests())
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ExpiredEntryInPreviousReturnsFalse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{11, 12, 13}
+		// Add at t=10ms (expires at 210ms); first rotation at t=200ms moves it to previous.
+		time.Sleep(10 * time.Millisecond)
+		s.AddForRequest("req-exp", keys, hintPodA)
+		s.AddForRequest("req-exp-pod", keys, hintPodB)
+
+		// At t=250ms, both entries are still in reqPrevious (until t=400ms),
+		// but their TTL has already elapsed, so Release/ReleasePod must report false.
+		time.Sleep(240 * time.Millisecond)
+		synctest.Wait()
+		assert.Nil(t, s.Match(keys, nil))
+		assert.False(t, s.ReleasePod("req-exp-pod", hintPodB))
+		assert.False(t, s.Release("req-exp"))
+	})
+}
