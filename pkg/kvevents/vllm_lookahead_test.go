@@ -162,13 +162,13 @@ func TestVLLMLookaheadDoesNotCreditADifferentNextToken(t *testing.T) {
 	require.Equal(t, 1, h.matchedBlocks(t, ctx, keys))
 }
 
-// lookaheadImageFeatures returns the request-side features of a prompt whose
-// image placeholder covers [offset, offset+length), for the lookahead window
-// vLLM hashes.
-func lookaheadImageFeatures(image string, offset, length, numTokens int) []*kvblock.BlockExtraFeatures {
+// lookaheadImageFeatures returns the request-side features of
+// lookaheadImagePrompt, whose image placeholder covers tokens [4, 8), for the
+// lookahead window vLLM hashes.
+func lookaheadImageFeatures(image string, numTokens int) []*kvblock.BlockExtraFeatures {
 	return kvblock.ComputeBlockExtraFeaturesWithLookahead(
 		map[string][]string{"image": {image}},
-		map[string][]kvblock.PlaceholderRange{"image": {{Offset: offset, Length: length}}},
+		map[string][]kvblock.PlaceholderRange{"image": {{Offset: 4, Length: 4}}},
 		lookaheadBlockSize, numTokens-1, 1)
 }
 
@@ -200,11 +200,11 @@ func TestVLLMLookaheadMMItemAtBlockBoundary(t *testing.T) {
 	h.publish(t, ctx, lookaheadImageStored([]uint64{100, 101}, "img"))
 
 	tokens := lookaheadImagePrompt()
-	keys := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img", 4, 4, len(tokens)))
+	keys := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img", len(tokens)))
 	require.Len(t, keys, 2)
 	require.Equal(t, 2, h.matchedBlocks(t, ctx, keys))
 
-	other := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("other-img", 4, 4, len(tokens)))
+	other := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("other-img", len(tokens)))
 	require.Len(t, other, 2)
 	require.Zero(t, h.matchedBlocks(t, ctx, other),
 		"vLLM's block 0 hash covers the image, so changing only the image misses block 0 too")
@@ -224,9 +224,9 @@ func TestVLLMLookaheadBoundaryImagesDoNotShareABlock(t *testing.T) {
 	)
 
 	tokens := lookaheadImagePrompt()
-	first := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img-a", 4, 4, len(tokens)))
+	first := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img-a", len(tokens)))
 	require.Zero(t, h.matchedBlocks(t, ctx, first), "the first image's blocks were removed")
-	second := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img-b", 4, 4, len(tokens)))
+	second := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img-b", len(tokens)))
 	require.Len(t, second, 2)
 	require.Equal(t, 2, h.matchedBlocks(t, ctx, second), "the second image's blocks are still cached")
 }
