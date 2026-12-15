@@ -24,7 +24,11 @@ import (
 	"sync"
 	"testing"
 
+	uberzap "go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock/workload"
@@ -200,17 +204,11 @@ func BenchmarkInMemoryIndexWalkKeys(b *testing.B) {
 	}
 }
 
-// BenchmarkInMemoryIndexGetRequestKey isolates the engine-key map's read
-// path (parent-hash resolution) over a million 1:1 mappings.
-func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
-	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 21, PodCacheSize: 8})
-	if err != nil {
-		b.Fatal(err)
-	}
-	const (
-		numKeys   = 1 << 20
-		batchSize = 64
-	)
+// populateEngineMappedKeys fills idx with numKeys 1:1 engine and request
+// keys in Add batches, and returns every key in order.
+func populateEngineMappedKeys(b *testing.B, idx *kvblock.InMemoryIndex, numKeys int) []kvblock.BlockHash {
+	b.Helper()
+	const batchSize = 64
 	entries := []kvblock.PodEntry{{PodIdentifier: workload.PodName(0), DeviceTier: "gpu"}}
 	keys := make([]kvblock.BlockHash, batchSize)
 	ctx := context.Background()
@@ -226,6 +224,19 @@ func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
 	for i := range allKeys {
 		allKeys[i] = kvblock.BlockHash(uint64(i) + 1)
 	}
+	return allKeys
+}
+
+// BenchmarkInMemoryIndexGetRequestKey isolates the engine-key map's read
+// path (parent-hash resolution) over a million 1:1 mappings.
+func BenchmarkInMemoryIndexGetRequestKey(b *testing.B) {
+	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 21, PodCacheSize: 8})
+	if err != nil {
+		b.Fatal(err)
+	}
+	const numKeys = 1 << 20
+	allKeys := populateEngineMappedKeys(b, idx, numKeys)
+	ctx := context.Background()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -252,6 +263,75 @@ func BenchmarkInMemoryIndexAddNoEngineKeys(b *testing.B) {
 		if err := idx.Add(ctx, nil, requestKeys, entries); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkInMemoryIndexGetRequestKeyContention measures parent-hash
+// resolution (GetRequestKey) under concurrent writers, across read:write
+// mixes with parallel readers. Readers take the engine-key LRU's internal
+// lock, which Add's mapping writes also take inside its critical section,
+// so the bench measures that lock under write pressure.
+func BenchmarkInMemoryIndexGetRequestKeyContention(b *testing.B) {
+	const numKeys = 1 << 20
+	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: numKeys * 2, PodCacheSize: 8})
+	if err != nil {
+		b.Fatal(err)
+	}
+	allKeys := populateEngineMappedKeys(b, idx, numKeys)
+	ctx := context.Background()
+
+	for _, writers := range []int{0, 1, 4} {
+		name := fmt.Sprintf("writers=%d", writers)
+		if writers == 0 {
+			name = "pure-read"
+		}
+		b.Run(name, func(b *testing.B) {
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			defer func() {
+				close(stop)
+				wg.Wait()
+			}()
+			for w := 0; w < writers; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					writerEntries := []kvblock.PodEntry{{PodIdentifier: fmt.Sprintf("10.1.0.%d:8000", w), DeviceTier: "gpu"}}
+					engineKeys := make([]kvblock.BlockHash, 64)
+					requestKeys := make([]kvblock.BlockHash, 64)
+					// One fixed range per writer, re-added: unbounded fresh
+					// keys would reach the engine map's count cap and evict
+					// the readers' mappings mid-bench. The re-add still pays
+					// the full Add critical section the readers contend with.
+					base := uint64(w)<<40 + 1 //#nosec G115 -- test data, w is a small worker index
+					for j := range engineKeys {
+						engineKeys[j] = kvblock.BlockHash(base + uint64(j))
+						requestKeys[j] = kvblock.BlockHash(base + uint64(j))
+					}
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						_ = idx.Add(ctx, engineKeys, requestKeys, writerEntries)
+					}
+				}(w)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				n := 0
+				for pb.Next() {
+					if _, err := idx.GetRequestKey(ctx, allKeys[n%numKeys]); err != nil {
+						b.Error(err)
+						return
+					}
+					n++
+				}
+			})
+		})
 	}
 }
 
@@ -309,5 +389,46 @@ func BenchmarkInMemoryResidencyAttribution(b *testing.B) {
 				b.ReportMetric(float64(workload.Delta(after.HeapAlloc, before.HeapAlloc))/float64(numKeys), tc.reportAs)
 			}
 		})
+	}
+}
+
+// evictCycleInputs returns one 16-block engine chain, the single pod entry that
+// holds it, and a context whose logger sits at Info level. The index still
+// derives a trace logger per call, and with V(TRACE) disabled the unguarded
+// calls pay only to box their arguments.
+func evictCycleInputs(tb testing.TB) (engineKeys, requestKeys []kvblock.BlockHash, entries []kvblock.PodEntry, ctx context.Context) {
+	tb.Helper()
+	const blocks = 16
+	engineKeys = make([]kvblock.BlockHash, blocks)
+	for i := range engineKeys {
+		engineKeys[i] = kvblock.BlockHash(uint64(i) + 1)
+	}
+	requestKeys = []kvblock.BlockHash{kvblock.BlockHash(1) << 32}
+	entries = []kvblock.PodEntry{{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}}
+	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
+	return engineKeys, requestKeys, entries, log.IntoContext(context.Background(), logger)
+}
+
+// BenchmarkInMemoryIndexEvictCycle measures one BlockRemoved-shaped cycle: add a
+// 16-block engine chain, then evict it, with V(TRACE) disabled.
+//
+// Run:
+//
+//	go test -run='^$' -bench=EvictCycle -benchmem -count=10 ./pkg/kvcache/kvblock/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkInMemoryIndexEvictCycle(b *testing.B) {
+	idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 20, PodCacheSize: 128})
+	if err != nil {
+		b.Fatal(err)
+	}
+	engineKeys, requestKeys, entries, ctx := evictCycleInputs(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := idx.Add(ctx, engineKeys, requestKeys, entries); err != nil {
+			b.Fatal(err)
+		}
+		if err := idx.Evict(ctx, kvblock.EngineKey, engineKeys, entries); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

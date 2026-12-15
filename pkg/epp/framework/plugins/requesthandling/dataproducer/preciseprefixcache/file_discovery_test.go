@@ -150,12 +150,11 @@ func TestProducer_FileDiscoveryEndpointsDriveSubscribers(t *testing.T) {
 	}
 }
 
-func TestProducer_FileDiscoveryReplayAndSnapshotEndpoints(t *testing.T) {
-	type endpoints struct{ replay, snapshot string }
+func TestProducer_FileDiscoverySnapshotEndpoints(t *testing.T) {
 	tests := []struct {
 		name string
 		yaml string
-		want map[string]endpoints
+		want map[string]string
 	}{
 		{
 			name: "entries sharing an address with distinct zmqPort run live-only",
@@ -163,31 +162,31 @@ func TestProducer_FileDiscoveryReplayAndSnapshotEndpoints(t *testing.T) {
 - {name: vllm-0, address: 10.0.0.1, port: "8000", zmqPort: 6001}
 - {name: vllm-1, address: 10.0.0.1, port: "8001", zmqPort: 6002}
 `,
-			want: map[string]endpoints{
-				"default/vllm-0": {},
-				"default/vllm-1": {},
+			want: map[string]string{
+				"default/vllm-0": "",
+				"default/vllm-1": "",
 			},
 		},
 		{
-			name: "entries without zmqPort offset replay and snapshot ports by rankIndex",
+			name: "entries without zmqPort offset the snapshot port by rankIndex",
 			yaml: `endpoints:
 - {name: vllm-0, address: 10.0.0.1, port: "8000", rankIndex: 0}
 - {name: vllm-1, address: 10.0.0.1, port: "8001", rankIndex: 1}
 `,
-			want: map[string]endpoints{
-				"default/vllm-0": {replay: "tcp://10.0.0.1:5600", snapshot: "tcp://10.0.0.1:5700"},
-				"default/vllm-1": {replay: "tcp://10.0.0.1:5601", snapshot: "tcp://10.0.0.1:5701"},
+			want: map[string]string{
+				"default/vllm-0": "tcp://10.0.0.1:5700",
+				"default/vllm-1": "tcp://10.0.0.1:5701",
 			},
 		},
 		{
-			name: "zmqPort entry runs live-only while a rank entry keeps replay and snapshot",
+			name: "zmqPort entry runs live-only while a rank entry keeps snapshot",
 			yaml: `endpoints:
 - {name: vllm-0, address: 10.0.0.1, port: "8000", zmqPort: 6001, rankIndex: 1}
 - {name: vllm-1, address: 10.0.0.1, port: "8001", rankIndex: 1}
 `,
-			want: map[string]endpoints{
-				"default/vllm-0": {},
-				"default/vllm-1": {replay: "tcp://10.0.0.1:5601", snapshot: "tcp://10.0.0.1:5701"},
+			want: map[string]string{
+				"default/vllm-0": "",
+				"default/vllm-1": "tcp://10.0.0.1:5701",
 			},
 		},
 	}
@@ -195,7 +194,6 @@ func TestProducer_FileDiscoveryReplayAndSnapshotEndpoints(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newExtractorProducer(t, true)
-			p.kvEventsConfig.PodDiscoveryConfig.ReplaySocketPort = 5600
 			p.kvEventsConfig.PodDiscoveryConfig.SnapshotSocketPort = 5700
 			path := filepath.Join(t.TempDir(), "endpoints.yaml")
 			writeEndpoints(t, path, tc.yaml)
@@ -206,8 +204,8 @@ func TestProducer_FileDiscoveryReplayAndSnapshotEndpoints(t *testing.T) {
 			for id, want := range tc.want {
 				v, ok := seen.Load(id)
 				require.True(t, ok, "endpoint %s not discovered", id)
-				_, replay, snapshot := p.subscriberEndpoints(v.(*fwkdl.EndpointMetadata))
-				assert.Equal(t, want, endpoints{replay: replay, snapshot: snapshot}, id)
+				_, snapshot := p.subscriberEndpoints(v.(*fwkdl.EndpointMetadata))
+				assert.Equal(t, want, snapshot, id)
 			}
 		})
 	}

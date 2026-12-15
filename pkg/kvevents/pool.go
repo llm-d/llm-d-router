@@ -206,17 +206,24 @@ type Config struct {
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
-	// Tracing enables the receive, process and decode spans this package emits.
-	// KV events arrive at many times the inference request rate, so those spans
-	// are opt-in: with a shared head sampler, always-on event spans would crowd
-	// request traces out of the exported volume. Index spans reached from the
-	// event path are emitted by the traced Index wrapper and are not gated
-	// here, so an exporter still receives those with this unset.
+	// Tracing enables the receive, process and decode spans this package emits,
+	// and the index spans of the writes they cause. KV events arrive at many
+	// times the inference request rate, so those spans are opt-in: with a shared
+	// head sampler, always-on event spans would crowd request traces out of the
+	// exported volume.
 	Tracing bool `json:"tracing,omitempty"`
 	// DiscoverPods enables the Kubernetes pod reconciler for automatic
 	// per-pod subscriber management. When enabled, the reconciler watches
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
 	DiscoverPods bool `json:"discoverPods"`
+	// EventRecordingPath enables wire-event recording when set: every event
+	// message the subscribers hand to the pool is appended to this file as a
+	// length-delimited record, capturing the stream Pool.ReplayFile feeds
+	// back. Records buffer and flush in batches; the final buffered bytes
+	// reach the file when the pool shuts down, so a pool whose owner never
+	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// a capture or replay session.
+	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
 	// Only used when DiscoverPods is true.
 	PodDiscoveryConfig *PodDiscoveryConfig `json:"podDiscoveryConfig,omitempty"`
@@ -235,27 +242,17 @@ type PodDiscoveryConfig struct {
 	// The reconciler will connect to tcp://<PodIP>:<SocketPort>
 	// Default: 5557
 	SocketPort int `json:"socketPort"`
-	// ReplaySocketPort is the port where vLLM pods expose their ZMQ ROUTER
-	// socket for replay requests. Disabled when not set (0 or negative).
+	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
+	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
 	// SnapshotSocketPort is the port where vLLM pods serve KV cache snapshots,
-	// offset by rank like SocketPort. A subscriber loads the snapshot in place
-	// of a full replay. Disabled when not set (0 or negative).
+	// offset by rank like SocketPort. Disabled when not set (0 or negative).
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
-	// MaxConcurrentReplays bounds the snapshot loads and replay requests in
-	// flight across the pool's subscribers. A snapshot's timeout starts once
-	// it holds a slot, so a load that waits for one does not fail.
+	// MaxConcurrentReplays bounds the snapshot loads in flight across the
+	// pool's subscribers. A snapshot's timeout starts once it holds a slot, so
+	// a load that waits for one does not fail.
 	// Default: 8.
 	MaxConcurrentReplays int `json:"maxConcurrentReplays,omitempty"`
-}
-
-// EffectiveReplayPort returns the replay socket port.
-// Returns -1 (disabled) when not explicitly configured.
-func (c *PodDiscoveryConfig) EffectiveReplayPort() int {
-	if c.ReplaySocketPort <= 0 {
-		return -1
-	}
-	return c.ReplaySocketPort
 }
 
 // DefaultPodReconcilerConfig returns a default configuration for the pod reconciler.
@@ -325,10 +322,13 @@ type Pool struct {
 	// span construction on the default path.
 	tracer trace.Tracer
 	// replayLimiter is shared by every subscriber of the pool, so a burst of
-	// joining pods does not load all of their snapshots or replays at once.
+	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
 	snapshotTimeout time.Duration
-	wg              sync.WaitGroup
+	// recorder appends every received wire event to a file sink when event
+	// recording is configured; nil otherwise.
+	recorder *eventRecorder
+	wg       sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
 	// tracked incrementally rather than by summing queue.Len() so that the
 	// depth gauge stays O(1) on the enqueue/dequeue hot path.
@@ -384,6 +384,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		replayLimiter:   semaphore.NewWeighted(int64(maxConcurrentReplays)),
 		snapshotTimeout: snapshotTimeout,
 	}
+	if cfg.EventRecordingPath != "" {
+		recorder, err := newEventRecorder(cfg.EventRecordingPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open event recording sink: %w", err)
+		}
+		p.recorder = recorder
+	}
 
 	for i := 0; i < p.concurrency; i++ {
 		p.queues[i] = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*RawMessage]())
@@ -425,6 +432,19 @@ func (p *Pool) startSpan(ctx context.Context, name string, opts []trace.SpanStar
 		return ctx, disabledSpan
 	}
 	return p.tracer.Start(ctx, name, opts...)
+}
+
+// indexFor returns the index for a write made while handling a KV event. When
+// ctx carries a span (event tracing is on), the traced index nests the write
+// under it. Otherwise the write skips the tracing wrapper, which would start a
+// trace of its own for every KV event. The check covers both a pool's own
+// subscriptions and batches handed over through ProcessEvents, whose source
+// decides whether event spans exist.
+func (p *Pool) indexFor(ctx context.Context) kvblock.Index {
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		return p.index
+	}
+	return kvblock.WithoutTracing(p.index)
 }
 
 // addQueueDepth adjusts the tracked queue depth by delta and publishes the new
@@ -469,6 +489,12 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 	p.wg.Wait()
 
+	if p.recorder != nil {
+		if err := p.recorder.Close(); err != nil {
+			logger.Error(err, "Failed to flush the event recording sink")
+		}
+	}
+
 	// Tasks still queued at shutdown are dropped with the queues, so reset the
 	// depth rather than leaving the gauge pinned at the undrained count.
 	p.queueDepth.Store(0)
@@ -478,9 +504,18 @@ func (p *Pool) Shutdown(ctx context.Context) {
 }
 
 // AddTask is called by the subscriber to add a message to the processing queue.
-// It hashes the sharding key to select a queue, ensuring messages for the
-// same source endpoint always go to the same worker (ordered queue).
+// It records the message when event recording is configured, then dispatches
+// it to a queue.
 func (p *Pool) AddTask(task *RawMessage) {
+	if p.recorder != nil {
+		p.recorder.record(task)
+	}
+	p.dispatch(task)
+}
+
+// dispatch hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) dispatch(task *RawMessage) {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
@@ -537,7 +572,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if p.consumer != nil {
 			source := EventSource{
 				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-				Resync: msg.resync, ResyncAborted: msg.resyncAbort,
+				Resync: msg.resync,
 			}
 			if err := p.consumer.Reset(ctx, source); err != nil {
 				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)
@@ -726,7 +761,7 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 				// cache salt, if any.
 				// The event offset, when present, tells a continuation from a new copy.
 				if prev != nil && len(hashes) > 0 && ef.FirstContinuation != kvblock.MMContinuationNew &&
-					slices.Contains(prev.MMHashes, hashes[0]) {
+					continuesFromPrevBlock(prev, hashes[0], engineBlockSize) {
 					hashes = hashes[1:]
 				}
 				canonical[canonicalIdx].MMHashes = append(canonical[canonicalIdx].MMHashes, hashes...)
@@ -741,6 +776,26 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	return canonical
 }
 
+// continuesFromPrevBlock reports whether first continues the last item of prev
+// across an engine block boundary. When prev carries offsets and lengths, first
+// continues only if it matches prev's last item and that item reaches the end
+// of prev. Without lengths, prev is searched whole because bare-identifier
+// events can trail MM hashes with a cache salt.
+func continuesFromPrevBlock(prev *kvblock.BlockExtraFeatures, first kvblock.MMHash, engineBlockSize int) bool {
+	if len(prev.MMHashes) == 0 {
+		return false
+	}
+	if len(prev.MMOffsets) == len(prev.MMHashes) && len(prev.MMLengths) == len(prev.MMHashes) {
+		last := len(prev.MMHashes) - 1
+		if prev.MMHashes[last] != first {
+			return false
+		}
+		start := max(prev.MMOffsets[last], 0)
+		return start < engineBlockSize && prev.MMLengths[last] >= engineBlockSize-start
+	}
+	return slices.Contains(prev.MMHashes, first)
+}
+
 // dropOffsetsUnlessDense clears the MM offsets unless ev declares its block size and has one entry per page.
 // vLLM skips null pages in extra_keys but not in token_ids, so a sparse event's entries are not pages.
 func dropOffsetsUnlessDense(ev *BlockStoredEvent, features []*kvblock.BlockExtraFeatures) {
@@ -750,6 +805,7 @@ func dropOffsetsUnlessDense(ev *BlockStoredEvent, features []*kvblock.BlockExtra
 	for _, f := range features {
 		if f != nil {
 			f.MMOffsets = nil
+			f.MMLengths = nil
 		}
 	}
 }
@@ -762,7 +818,7 @@ func subBlockFeatures(ef *kvblock.BlockExtraFeatures, start, size, engineBlockSi
 	}
 	sub := &kvblock.BlockExtraFeatures{}
 	for k, hash := range ef.MMHashes {
-		itemStart, itemEnd := itemSpan(ef.MMOffsets, k, engineBlockSize)
+		itemStart, itemEnd := itemSpan(ef, k, engineBlockSize)
 		if itemStart < start+size && itemEnd > start {
 			sub.MMHashes = append(sub.MMHashes, hash)
 		}
@@ -790,14 +846,19 @@ func offsetsUsable(ef *kvblock.BlockExtraFeatures, engineBlockSize int) bool {
 	return true
 }
 
-// itemSpan bounds item k of an engine block: from its offset to the next item's offset or the block end.
-// vLLM sends no length, so an item followed by text is taken to run to that bound, over-tagging the text.
-func itemSpan(offsets []int, k, engineBlockSize int) (int, int) {
+// itemSpan bounds item k of an engine block: from its offset to the end of its
+// length when present, capped by the next item's offset or the block end.
+// Without lengths, an item followed by text runs to that bound.
+func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int) {
+	start := max(ef.MMOffsets[k], 0)
 	end := engineBlockSize
-	if k+1 < len(offsets) {
-		end = offsets[k+1]
+	if k+1 < len(ef.MMOffsets) {
+		end = ef.MMOffsets[k+1]
 	}
-	return max(offsets[k], 0), end
+	if len(ef.MMLengths) == len(ef.MMHashes) && ef.MMLengths[k] > 0 && ef.MMLengths[k] < end-start {
+		end = start + ef.MMLengths[k]
+	}
+	return start, end
 }
 
 // handleDeviceTierUpdate handles offloading/location-only events (e.g., DeviceTier=CPU
@@ -838,7 +899,7 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	if err := p.index.Add(ctx, nil, resolvedKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, nil, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -858,7 +919,7 @@ func (p *Pool) addToMappedRequestKeys(
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.index.Add(ctx, nil, requestKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -947,7 +1008,7 @@ func (p *Pool) anchoredStore(
 		// was first stored with.
 		recovered, anchored := p.anchors.features(podIdentifier, engineKeys)
 		if !anchored && p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
-			kvblock.CacheFormat{BlockSize: canonical}) {
+			kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens}) {
 			return
 		}
 		features = trimFeatures(recovered)
@@ -996,7 +1057,7 @@ func (p *Pool) anchoredStore(
 		rest := requestKeys
 		if len(head.tokens) > 0 {
 			headKeys = (canonical - len(head.tokens)) / size
-			if err := p.index.Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
@@ -1005,13 +1066,13 @@ func (p *Pool) anchoredStore(
 		}
 		if len(rest) > 0 {
 			covered := engineKeys[headKeys : headKeys+len(rest)*canonical/size]
-			if err := p.index.Add(ctx, covered, rest, podEntries); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, covered, rest, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
 			}
 		}
-		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical})
+		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
 	}
 	p.anchors.record(podIdentifier, &anchorNode{
 		tokens:     ev.Tokens,
@@ -1149,9 +1210,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			// Bigram keys follow engine pages; plain keys use canonical blocks.
-			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize()}
+			format := kvblock.CacheFormat{BlockSize: p.tokenProcessor.BlockSize(), MaskMMTokens: ev.MaskMMTokens}
 			if ev.LookaheadToken != nil {
-				format = kvblock.CacheFormat{Bigram: true, BlockSize: ev.BlockSize}
+				format.Bigram = true
+				format.BlockSize = ev.BlockSize
 			}
 
 			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
@@ -1288,7 +1350,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				BlockSize:          engineBlockSize(ev),
 				CanonicalBlockSize: format.BlockSize,
 			}
-			if err := p.index.Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
+			if err := p.indexFor(ctx).Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				continue
@@ -1363,14 +1425,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			for i, hash := range hashesToEvict {
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
-			if err := p.index.Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
+			if err := p.indexFor(ctx).Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to evict engine keys from index",
 					"podIdentifier", podIdentifier, "keyCount", len(engineKeys))
 			}
 			// Request keys completed over a removed engine block by a later
 			// store are not mapped from that block's engine key.
 			if len(dependents) > 0 {
-				if err := p.index.Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
+				if err := p.indexFor(ctx).Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
 					debugLogger.Error(err, "Failed to evict dependent request keys from index",
 						"podIdentifier", podIdentifier, "keyCount", len(dependents))
 				}

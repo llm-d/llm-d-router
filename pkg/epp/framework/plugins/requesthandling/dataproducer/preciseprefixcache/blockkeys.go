@@ -18,6 +18,7 @@ package preciseprefixcache
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -134,10 +135,62 @@ func computeBlockKeysForTokens(ctx context.Context, idx kvCacheIndexer,
 		if blockIndices := multimodalBlockIndices(mmFeatures, blockSizeTokens, len(tokens)); len(blockIndices) > 0 {
 			mm = &mmPromptContent{blockIndices: blockIndices, features: mmFeatures}
 		}
+		if format.MaskMMTokens {
+			tokens = maskLabeledMMTokens(tokens, mmFeatures)
+		}
 	}
 	extraFeatures = setCacheSalt(extraFeatures, cacheSalt, cachedPositions/blockSizeTokens)
 	keys, err := idx.ComputeBlockKeysForFormat(ctx, tokens, model, extraFeatures, format)
 	return keys, mm, err
+}
+
+// hasLabeledMMFeatures reports whether any prompt in request carries a labeled
+// multimodal span that MaskMMTokens could rewrite. When false, masked and
+// unmasked formats hash identically and can share one group.
+func hasLabeledMMFeatures(request *scheduling.InferenceRequest) bool {
+	if request == nil || request.Body == nil || request.Body.TokenizedRequest == nil {
+		return false
+	}
+	for _, p := range request.Body.TokenizedRequest.Prompts {
+		for _, f := range p.MultiModalFeatures {
+			if f.Hash != "" && f.Length > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maskLabeledMMTokens replaces token positions inside labeled multimodal spans
+// with kvblock.CanonicalMMToken on a cloned slice, leaving the caller's tokens
+// unchanged. Engines that emit content-derived pad sentinels in KV events match
+// through this canonical value without affecting engines that emit raw
+// placeholder token IDs.
+func maskLabeledMMTokens(tokens []uint32, mmFeatures []fwkrequest.MultiModalFeature) []uint32 {
+	var masked []uint32
+	for _, f := range mmFeatures {
+		if f.Hash == "" || f.Length <= 0 || f.Offset >= len(tokens) {
+			continue
+		}
+		start := max(f.Offset, 0)
+		end := len(tokens)
+		if f.Offset <= len(tokens)-f.Length {
+			end = f.Offset + f.Length
+		}
+		if start >= end {
+			continue
+		}
+		if masked == nil {
+			masked = slices.Clone(tokens)
+		}
+		for i := start; i < end; i++ {
+			masked[i] = kvblock.CanonicalMMToken
+		}
+	}
+	if masked != nil {
+		return masked
+	}
+	return tokens
 }
 
 // countMMMatchedBlocks counts entries in (sorted) mmBlockIndices that are

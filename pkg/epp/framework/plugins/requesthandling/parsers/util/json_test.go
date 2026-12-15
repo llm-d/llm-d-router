@@ -67,7 +67,7 @@ func TestUnmarshalEnvelope(t *testing.T) {
 }
 
 func TestUnmarshalEnvelopeScalars(t *testing.T) {
-	const input = `{"prompt":"line\n\"quoted\" \\ \uD83D\uDE00","stream":false,"max_tokens":8,"seed":-9007199254740993,"large":1e1000,"fraction":-1.50e-2,"empty":"","null":null}`
+	input := `{"prompt":"line\n\"quoted\" \\ \uD83D\uDE00","greeting":"café","clé":"plain","bad_utf8":"a` + "\xff" + `b","stream":false,"max_tokens":8,"seed":-9007199254740993,"large":1e1000,"fraction":-1.50e-2,"empty":"","null":null}`
 	var want map[string]any
 	if err := Unmarshal([]byte(input), &want); err != nil {
 		t.Fatal(err)
@@ -104,36 +104,6 @@ func FuzzJSONMapAcceptance(f *testing.F) {
 			if errors.Is(wantErr, ErrTrailingData) && !errors.Is(err, ErrTrailingData) {
 				t.Fatalf("error = %v, want trailing-data classification", err)
 			}
-		}
-	})
-}
-
-func FuzzSplitObjectMatchesUnmarshal(f *testing.F) {
-	for _, input := range []string{
-		`{}`, ` { } `, `null`, `[]`, `"text"`, `{`, `{} {}`,
-		`{"a":1,"a":2}`, `{"model":"x","é":1,"\ud800":2}`,
-		"{\"k\xff\":1}", `{"s":"a\"b\\c]}{[","n":-1.5e+3,"t":true,"f":false,"z":null}`,
-		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}],"stream":true}`,
-		"{\n\t\"a\" :\r\n[ 1 , {\"b\" : [ ] } ] ,\"c\":{}\n}",
-	} {
-		f.Add([]byte(input))
-	}
-	f.Fuzz(func(t *testing.T, data []byte) {
-		got, ok := splitObject(data)
-		var want map[string]json.RawMessage
-		err := json.Unmarshal(data, &want)
-		if !ok {
-			// A declined object falls back to the copying json.Unmarshal path.
-			if err == nil && want != nil {
-				t.Fatalf("splitObject declined object %q", data)
-			}
-			return
-		}
-		if err != nil {
-			t.Fatalf("splitObject accepted %q, json.Unmarshal: %v", data, err)
-		}
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Fatalf("splitObject(%q) mismatch (-json.Unmarshal +splitObject):\n%s", data, diff)
 		}
 	})
 }

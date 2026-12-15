@@ -51,6 +51,12 @@ func setUnaryGeneratePath(req *http.Request) {
 	req.URL.RawPath = ""
 }
 
+// isVLLMGenerateStream reports whether r calls the server-streaming
+// vllm.Inference/GenerateStream method.
+func isVLLMGenerateStream(r *http.Request) bool {
+	return strings.TrimSuffix(r.URL.Path, "/") == vllmpb.Inference_GenerateStream_FullMethodName
+}
+
 // readVLLMGRPCRequest reads a single-frame vllm.Inference GenerateRequest from
 // r.Body and scans its protobuf wire structure without decoding untouched fields.
 func (s *Server) readVLLMGRPCRequest(r *http.Request, w http.ResponseWriter) (*vllmwire.Request, bool) {
@@ -111,7 +117,7 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
 		return r, false
 	}
 	cloned := r.Clone(r.Context())
-	grpcframe.SetSegmentedBody(cloned, segs)
+	reqcommon.SetSegmentedBody(cloned, segs)
 	return cloned, true
 }
 
@@ -168,7 +174,7 @@ func (s *Server) rebuildSanitizedVLLMGRPCRequest(w http.ResponseWriter, r *http.
 		return r, false
 	}
 	cloned := r.Clone(r.Context())
-	grpcframe.SetSegmentedBody(cloned, segs)
+	reqcommon.SetSegmentedBody(cloned, segs)
 	return cloned, true
 }
 
@@ -231,6 +237,10 @@ type vllmPrefillOutcome struct {
 // extractVLLMPrefillFinishInfo validates a buffered gRPC response from prefill
 // or encoder and scans FinishInfo from the terminal GenerateResponse frame.
 func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error) (vllmPrefillOutcome, error) {
+	// Overflow clears the body, so even an upstream error cannot be relayed.
+	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+		return vllmPrefillOutcome{}, prefillErr
+	}
 	if pw == nil {
 		if prefillErr != nil {
 			return vllmPrefillOutcome{}, prefillErr
@@ -352,7 +362,7 @@ func (s *Server) serveVLLMGRPCDecode(
 	segs [][]byte,
 	cachedTokens *uint32,
 ) {
-	grpcframe.SetSegmentedBody(dreq, segs)
+	reqcommon.SetSegmentedBody(dreq, segs)
 	target := w
 	var rw *vllmCachedTokensResponseWriter
 	if cachedTokens != nil {
@@ -489,8 +499,8 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
 	}
 	return func(preq *http.Request) {
 		setUnaryGeneratePath(preq)
-		grpcframe.SetSegmentedBody(preq, segs)
-	}, int(grpcframe.SegmentsLen(segs)), nil, true
+		reqcommon.SetSegmentedBody(preq, segs)
+	}, int(reqcommon.SegmentsLen(segs)), nil, true
 }
 
 func (l *vllmNIXLSerialLeg) shouldRetryPrefill(pw *bufferedResponseWriter) bool {
@@ -538,7 +548,7 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 }
 
 func (l *vllmNIXLSerialLeg) streamingEnabled(r *http.Request) bool {
-	return strings.TrimSuffix(r.URL.Path, "/") == vllmpb.Inference_GenerateStream_FullMethodName
+	return isVLLMGenerateStream(r)
 }
 
 func (l *vllmNIXLSerialLeg) prepareDecode(
@@ -564,7 +574,7 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	if !ok {
 		return nil, nil, nil, 0, false
 	}
-	contentLen := grpcframe.SetSegmentedBody(dreq, segs)
+	contentLen := reqcommon.SetSegmentedBody(dreq, segs)
 	wrapWriter := func(dst http.ResponseWriter, cachedTokens, _ *int, _ bool) (http.ResponseWriter, func() error) {
 		if cachedTokens == nil || *cachedTokens < 0 {
 			return dst, func() error { return nil }
@@ -590,11 +600,11 @@ type vllmNIXLParallelLeg struct {
 
 func (l *vllmNIXLParallelLeg) preparePrefill(preq *http.Request, _ trace.Span) int {
 	setUnaryGeneratePath(preq)
-	return int(grpcframe.SetSegmentedBody(preq, l.psegs))
+	return int(reqcommon.SetSegmentedBody(preq, l.psegs))
 }
 
 func (l *vllmNIXLParallelLeg) prepareDecode(dreq *http.Request) int {
-	return int(grpcframe.SetSegmentedBody(dreq, l.dsegs))
+	return int(reqcommon.SetSegmentedBody(dreq, l.dsegs))
 }
 
 func (l *vllmNIXLParallelLeg) observeDecodeSpan(trace.Span) {}
@@ -698,8 +708,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	dpRank, prefillKV, decodeKV, err := s.prepareMooncakeKVParams(r.Context(), prefillPodHostPort)
 	if err != nil {
-		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
-		_ = errorBadGateway(w, r)
+		failMooncakeBootstrap(w, r, prefillPodHostPort, err)
 		return
 	}
 
@@ -723,7 +732,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
-	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, false, func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, isVLLMGenerateStream(r), func(prefillReq, _ *http.Request) {
 		setUnaryGeneratePath(prefillReq)
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 	}, nil)
@@ -749,7 +758,7 @@ func (l *vllmSequentialPDLeg) runPrefill(
 	preq := r.Clone(prefillCtx)
 	setPrefillDPRank(preq)
 	setUnaryGeneratePath(preq)
-	grpcframe.SetSegmentedBody(preq, l.psegs)
+	reqcommon.SetSegmentedBody(preq, l.psegs)
 	return servePrefill(prefillHandler, pw, preq)
 }
 
@@ -1010,7 +1019,7 @@ func (s *Server) fanoutVLLMEncoder(
 		// The rank header of the client request names a rank of the decode worker.
 		subReq.Header.Del(routing.DataParallelRankHeader)
 		setUnaryGeneratePath(subReq)
-		grpcframe.SetSegmentedBody(subReq, segs)
+		reqcommon.SetSegmentedBody(subReq, segs)
 		subReq.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 		subReq.Header.Set(reqcommon.RequestIDHeaderKey, subReqID)
 

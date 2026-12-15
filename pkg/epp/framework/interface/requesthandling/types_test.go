@@ -32,6 +32,7 @@ func TestResponseChargedTokens(t *testing.T) {
 		name           string
 		response       Response
 		body           *fwkrequest.InferenceRequestBody
+		requestBytes   int
 		wantPrompt     int
 		wantCompletion int
 	}{
@@ -79,10 +80,38 @@ func TestResponseChargedTokens(t *testing.T) {
 			wantPrompt:     5,
 			wantCompletion: 4,
 		},
+		{
+			name:           "unparsed_response_charges_by_size",
+			response:       Response{ResponseSizeBytes: 3 * fwkrequest.BytesPerToken},
+			body:           tokenized,
+			requestBytes:   8 * fwkrequest.BytesPerToken,
+			wantPrompt:     5,
+			wantCompletion: 3,
+		},
+		{
+			name:           "unparsed_response_without_tokenized_prompt_uses_request_size",
+			response:       Response{ResponseSizeBytes: 2 * fwkrequest.BytesPerToken},
+			requestBytes:   9 * fwkrequest.BytesPerToken,
+			wantPrompt:     9,
+			wantCompletion: 2,
+		},
+		{
+			name:           "unparsed_response_of_at_least_one_token",
+			response:       Response{ResponseSizeBytes: 1},
+			requestBytes:   1,
+			wantPrompt:     1,
+			wantCompletion: 1,
+		},
+		{
+			name:         "error_response_charges_nothing",
+			response:     Response{ResponseSizeBytes: 3 * fwkrequest.BytesPerToken, Headers: map[string]string{":status": "500"}},
+			body:         tokenized,
+			requestBytes: 8 * fwkrequest.BytesPerToken,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			prompt, completion := tt.response.ChargedTokens(tt.body)
+			prompt, completion := tt.response.ChargedTokens(tt.body, tt.requestBytes)
 			assert.Equal(t, tt.wantPrompt, prompt)
 			assert.Equal(t, tt.wantCompletion, completion)
 		})
@@ -91,7 +120,7 @@ func TestResponseChargedTokens(t *testing.T) {
 
 func TestResponseChargedTokens_NilResponse(t *testing.T) {
 	var r *Response
-	prompt, completion := r.ChargedTokens(nil)
+	prompt, completion := r.ChargedTokens(nil, 0)
 	assert.Zero(t, prompt)
 	assert.Zero(t, completion)
 }

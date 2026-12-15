@@ -522,6 +522,28 @@ func TestPrefillStep_UpstreamStatusSurvivesInterruptedTraceRead(t *testing.T) {
 	}
 }
 
+func TestPrefillStep_RejectsIncompleteResponseAfterMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "3")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-incomplete",
+		OriginalPath: reqcommon.PathCompletions,
+		Model:        "test-model",
+		Body:         map[string]any{"prompt": "Hello"},
+	}
+	if err := step.Execute(t.Context(), reqCtx); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected incomplete response error, got %v", err)
+	}
+}
+
 func TestPrefillStep_ChatCompletionsFormat(t *testing.T) {
 	var prefillBody map[string]any
 
@@ -1220,7 +1242,7 @@ func TestPrefillStep_CoercesInvalidKVTransferParams(t *testing.T) {
 			if len(reqCtx.KVTransferParams) != 0 {
 				t.Fatalf("expected no kv_transfer_params recorded, got %v", reqCtx.KVTransferParams)
 			}
-			gotWarn := countLogMsgs(sink.infos, "prefill returned no kv_transfer_params")
+			gotWarn := countLogMsgs(sink.infos, "prefill returned no kv_transfer_params.remote_block_ids")
 			if tc.wantWarn && gotWarn == 0 {
 				t.Fatalf("expected a warning log for missing kv_transfer_params with %s, infos=%v", tc.kvConn, sink.infos)
 			}
@@ -1421,5 +1443,36 @@ func TestPrefillStep_PreservesRawFieldsUnescaped(t *testing.T) {
 	wantSubstr := `"messages":` + rawMessages
 	if !strings.Contains(string(sent), wantSubstr) {
 		t.Fatalf("prefill wire body did not preserve unescaped raw messages:\n got: %s\nwant substring: %s", sent, wantSubstr)
+	}
+}
+
+func TestPrefillStep_RejectsOversizedResponse(t *testing.T) {
+	padding := strings.Repeat(" ", reqcommon.MaxPrefillResponseBytes)
+	for _, tc := range []struct {
+		name, prefix, suffix string
+	}{
+		{"within_json", "{", "}"},
+		{"after_json", "{}", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.prefix)
+				_, _ = io.WriteString(w, padding)
+				_, _ = io.WriteString(w, tc.suffix)
+			}))
+			defer server.Close()
+			step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx := &pipeline.RequestContext{
+				RequestID: "req-limit", OriginalPath: reqcommon.PathCompletions,
+				Model: testModelName, Body: map[string]any{"prompt": "Hello"},
+			}
+			var limit *http.MaxBytesError
+			if err := step.Execute(t.Context(), reqCtx); !errors.As(err, &limit) {
+				t.Fatalf("expected response limit error, got %v", err)
+			}
+		})
 	}
 }

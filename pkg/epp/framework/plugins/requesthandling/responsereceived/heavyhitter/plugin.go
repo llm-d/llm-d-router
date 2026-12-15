@@ -258,7 +258,7 @@ func (p *Plugin) ResponseBody(
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
-	promptTokens, completionTokens := response.ChargedTokens(request.Body)
+	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
 	cost := p.params.CostPerRequest +
 		p.params.CostPerInputToken*float64(promptTokens) +
 		p.params.CostPerOutputToken*float64(completionTokens)

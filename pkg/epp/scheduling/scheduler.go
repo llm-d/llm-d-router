@@ -26,6 +26,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
 const (
@@ -55,24 +57,51 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 }
 
 type Scheduler struct {
-	profileHandler fwksched.ProfileHandler
-	profiles       map[string]fwksched.SchedulerProfile
+	profileHandler  fwksched.ProfileHandler
+	profiles        map[string]fwksched.SchedulerProfile
+	decisionHistory *decisionhistory.Recorder
+}
+
+// WithDecisionRecorder sets the recorder that retains recent scheduling
+// decisions for the /debug/scheduling/recent endpoint. Without a recorder no
+// decision is collected, and each profile run adds one context lookup per
+// scheduling stage.
+func (s *Scheduler) WithDecisionRecorder(recorder *decisionhistory.Recorder) *Scheduler {
+	s.decisionHistory = recorder
+	return s
 }
 
 // Schedule finds the target pod based on metrics and the requested lora adapter.
 func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (result *fwksched.SchedulingResult, err error) {
 	logger := log.FromContext(ctx)
+	tracer := tracing.Tracer(TracerScope)
 	loggerVerbose := logger.V(logutil.VERBOSE)
 	verboseEnabled := loggerVerbose.Enabled()
 	handlerName := s.profileHandler.TypedName()
 
 	scheduleStart := time.Now()
+	collector := s.decisionHistory.Begin(request.RequestID, request.TargetModel)
+	ctx = decisionhistory.ContextWithCollector(ctx, collector)
 	var failureReason string
 	defer func() {
 		metrics.RecordSchedulerE2ELatency(ctx, time.Since(scheduleStart))
 		metrics.RecordSchedulerAttempt(err, request.TargetModel, result)
 		if err != nil {
 			metrics.RecordSchedulerFailure(failureReason)
+		} else {
+			// failureReason keeps the last assigned candidate on the success
+			// path; the decision history records failure reasons only.
+			failureReason = ""
+		}
+		// Guarded so a disabled recorder adds no time.Now or endpoint-ID
+		// evaluation to the hot path, and so a non-nil result returned with
+		// an error records a failure reason only, never a target.
+		if collector != nil {
+			target := ""
+			if err == nil {
+				target = primaryEndpointID(result)
+			}
+			s.decisionHistory.Commit(collector, time.Now(), target, failureReason)
 		}
 	}()
 
@@ -107,7 +136,7 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 				loggerVerbose.Info("Running scheduler profile", "profile", name)
 			}
 			// run the selected profiles and collect results (current code runs all profiles)
-			profileRunResult, err := runSchedulerProfile(ctx, name, profile, request, candidateEndpoints)
+			profileRunResult, err := runSchedulerProfile(ctx, logger, tracer, name, profile, request, candidateEndpoints)
 			if err != nil {
 				if verboseEnabled {
 					loggerVerbose.Info("failed to run scheduler profile", "profile", name, "error", err.Error())
@@ -203,14 +232,39 @@ func isSaturatedError(err error) bool {
 		e.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
 }
 
-func runSchedulerProfile(ctx context.Context, name string, profile fwksched.SchedulerProfile,
-	request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
+func runSchedulerProfile(ctx context.Context, logger logr.Logger, tracer trace.Tracer, name string,
+	profile fwksched.SchedulerProfile, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint,
 ) (*fwksched.ProfileRunResult, error) {
-	profileCtx, span := tracing.Tracer(TracerScope).Start(ctx, semconv.LLMDEPPSpanRunSchedulerProfile,
-		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithAttributes(semconv.LLMDEPPProfileName(name)),
-	)
+	collector := decisionhistory.CollectorFromContext(ctx)
+	if collector != nil {
+		collector.ProfileStarted(name, len(candidateEndpoints))
+	}
+	profileCtx, span := tracer.Start(ctx, semconv.LLMDEPPSpanRunSchedulerProfile, internalSpanOpts...)
 	defer span.End()
+	if span.IsRecording() {
+		span.SetAttributes(semconv.LLMDEPPProfileName(name))
+	}
 
-	return profile.Run(profileCtx, request, candidateEndpoints)
+	var result *fwksched.ProfileRunResult
+	var err error
+	if sp, ok := profile.(*SchedulerProfile); ok {
+		result, err = sp.runWithLoggerAndTracer(profileCtx, logger, tracer, request, candidateEndpoints)
+	} else {
+		result, err = profile.Run(profileCtx, request, candidateEndpoints)
+	}
+	if err != nil && collector != nil {
+		collector.ProfileFailed(err.Error())
+	}
+	return result, err
+}
+
+// primaryEndpointID returns the ID of the primary profile's first picked
+// endpoint, or an empty string when the attempt picked none or the endpoint
+// carries no metadata.
+func primaryEndpointID(result *fwksched.SchedulingResult) string {
+	endpoint := result.PrimaryEndpoint()
+	if endpoint == nil {
+		return ""
+	}
+	return endpointID(endpoint)
 }

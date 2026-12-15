@@ -20,11 +20,18 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	nethttp "net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -96,4 +103,42 @@ func TestDatasource(t *testing.T) {
 
 	err = source.Dispatch(ctx, endpoint)
 	assert.NotNil(t, err, "expected dispatch to fail (no real HTTP target)")
+}
+
+// sharedScrapeTTL reaches the HTTP source: endpoints that resolve to the same
+// URL share one fetch per TTL, and invalid values are rejected.
+func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	defer srv.Close()
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+
+	p, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(`{"interval":"1s","sharedScrapeTTL":"500ms"}`)), nil)
+	require.NoError(t, err)
+	src := p.(fwkdl.PollingDispatcher)
+	for i := range 2 {
+		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", i)},
+			// Address:Port and MetricsHost both name the server, so the test
+			// holds whichever one the source dials.
+			Address:     host,
+			Port:        port,
+			MetricsHost: net.JoinHostPort(host, port),
+		}, fwkdl.NewMetrics())
+		require.NoError(t, src.Dispatch(t.Context(), ep))
+	}
+	assert.Equal(t, int32(1), hits.Load(), "two endpoints behind one URL share one fetch")
+
+	for _, params := range []string{
+		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
+		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
+		`{"sharedScrapeTTL":"500ms"}`,
+	} {
+		_, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		assert.Error(t, err, params)
+	}
 }

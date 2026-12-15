@@ -17,7 +17,6 @@ limitations under the License.
 package steps
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -40,7 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// errCacheMiss signals that the conditional-decode cache probe returned 412.
+// errCacheMiss signals that the conditional-decode cache probe was a miss.
 // It flows from the proxy's ModifyResponse to its ErrorHandler, which swallows
 // it so the miss can fall through to the rest of the pipeline.
 var errCacheMiss = errors.New("cache miss")
@@ -82,7 +81,7 @@ func (p *proxyBufferPool) Put(b []byte) {
 // names the caller for error wrapping; extraHeaders carries step-specific
 // headers (the conditional cache probe sets Prefer).
 func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, gwClient *gateway.Client, body map[string]any, extraHeaders map[string]string) (*http.Request, error) {
-	bodyBytes, err := reqcommon.MarshalRequestBody(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		return nil, fmt.Errorf("%s: marshal: %w", step, err)
 	}
@@ -92,11 +91,11 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 		return nil, fmt.Errorf("%s: parse url: %w", step, err)
 	}
 
-	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL.String(), bytes.NewReader(bodyBytes))
+	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
-	proxyReq.ContentLength = int64(len(bodyBytes))
+	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range reqCtx.ForwardedHeaders() {
 		proxyReq.Header.Set(k, v)
@@ -109,10 +108,10 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	for k, v := range extraHeaders {
 		proxyReq.Header.Set(k, v)
 	}
-	gwClient.SignRequest(proxyReq, bodyBytes)
+	gwClient.SignRequest(proxyReq, bodySegments...)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(proxyReq.Header))
+		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(proxyReq.Header))
 	}
 
 	// The decode request is proxied straight to the gateway and never passes through
@@ -120,7 +119,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	// the prefill and encode requests. Log the redacted body here so the decode request's
 	// fields (min_tokens, max_tokens, ...) are observable at the same verbosity.
 	if v := logger.V(logutil.TRACE); v.Enabled() {
-		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "headers", httplog.RedactedHeaders(proxyReq.Header), logutil.HTTPBodyKey, gateway.RedactBody(bodyBytes))
+		v.Info("request body", "method", "POST", "path", reqCtx.OriginalPath, "headers", httplog.RedactedHeaders(proxyReq.Header), logutil.HTTPBodyKey, gateway.RedactBodySegments(bodySegments))
 	}
 
 	return proxyReq, nil
@@ -143,7 +142,7 @@ type decodeOutcome struct {
 // newDecodeProxy builds the streaming reverse proxy for a decode-phase request
 // and a decodeOutcome the caller reads after ServeHTTP returns. modifyResponse,
 // when non-nil, inspects each upstream response (the conditional cache probe
-// uses it to detect a 412) and runs after the outcome captures the status.
+// uses it to detect a miss) and runs after the outcome captures the status.
 // Transport errors are logged and answered 502, except errCacheMiss, which is
 // swallowed so the miss falls through. An upstream 5xx with no body is also
 // answered 502, but is not logged or recorded as a transport error (see
@@ -281,13 +280,13 @@ func (w *proxyErrorLogWriter) Write(p []byte) (int, error) {
 // into the same histogram.
 type timedRoundTripper struct {
 	inner  http.RoundTripper
-	record func(time.Duration)
+	record func(context.Context, time.Duration)
 }
 
 func (t *timedRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	start := time.Now()
 	resp, err := t.inner.RoundTrip(r)
-	t.record(time.Since(start))
+	t.record(r.Context(), time.Since(start))
 	return resp, err
 }
 
@@ -302,8 +301,8 @@ func instrumentedTransport(base http.RoundTripper, upstream string) http.RoundTr
 	coordmetrics.IncUpstreamRequestTotal(upstream)
 	return &timedRoundTripper{
 		inner: base,
-		record: func(d time.Duration) {
-			coordmetrics.RecordUpstreamRequestDuration(upstream, d)
+		record: func(ctx context.Context, d time.Duration) {
+			coordmetrics.RecordUpstreamRequestDuration(ctx, upstream, d)
 		},
 	}
 }

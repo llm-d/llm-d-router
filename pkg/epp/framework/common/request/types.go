@@ -20,6 +20,8 @@ package request
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"sort"
@@ -58,12 +60,15 @@ type MarshalablePayload interface {
 }
 
 // PayloadMap represents a JSON request body unmarshaled into a map.
+// Marshal splices json.RawMessage and *json.RawMessage values verbatim without
+// re-validating their JSON syntax. Callers must store only valid JSON in raw
+// values, such as values from UnmarshalEnvelope or json.Marshal.
 type PayloadMap map[string]any
 
 func (p PayloadMap) isRequestPayload()         {}
 func (p PayloadMap) IsParsed() bool            { return true }
 func (p PayloadMap) AsMap() (PayloadMap, bool) { return p, p != nil }
-func (p PayloadMap) Marshal() ([]byte, error)  { return json.Marshal(map[string]any(p)) }
+func (p PayloadMap) Marshal() ([]byte, error)  { return reqcommon.MarshalRequestBody(map[string]any(p)) }
 
 // PayloadProto represents a gRPC request body unmarshaled into a proto.Message.
 type PayloadProto struct {
@@ -157,6 +162,15 @@ type InferenceRequestBody struct {
 	// Model is the incoming client-facing model name extracted by the parser, empty
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
 	Model string `json:"-"`
+
+	// ParsedPath holds the canonical inner inference API path when a parser
+	// unwraps an envelope protocol (such as Vertex AI gRPC PredictionService
+	// methods) onto a standard route (for example "/v1/chat/completions" or
+	// "/v1/responses"). Parsers must set this field only when a downstream proxy
+	// unwraps the envelope before P/D dispatch; otherwise disagg-profile-handler
+	// triggers prefill picks that pd-sidecar ignores. Empty when the wire :path
+	// header already names the inference route.
+	ParsedPath string `json:"-"`
 
 	// Mutated marks that Payload's content has changed since the parser produced it, so
 	// repackage knows it must re-serialize instead of forwarding the original bytes. Callers
@@ -453,14 +467,21 @@ func (r *CompletionsRequest) String() string {
 type ChatCompletionsRequest struct {
 	/* parameters from the official OpenAI chat-completions API */
 	Messages []Message `json:"messages,omitempty"`
-	Tools    []any     `json:"tools,omitempty"`
+	// Tools holds each tool definition as the raw JSON the client sent. The
+	// EPP only checks tools for presence or forwards them, so their nested
+	// JSON Schema is not decoded. A non-array tools value is rejected.
+	// Code that needs tool definitions as values should go through one shared
+	// method that decodes them once and caches the result, rather than each
+	// plugin decoding Tools on its own.
+	Tools []json.RawMessage `json:"tools,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
-	Documents                 []any          `json:"documents,omitempty"`
-	ChatTemplate              string         `json:"chat_template,omitempty"`
-	ReturnAssistantTokensMask bool           `json:"return_assistant_tokens_mask,omitempty"`
-	ContinueFinalMessage      bool           `json:"continue_final_message,omitempty"`
-	AddGenerationPrompt       bool           `json:"add_generation_prompt,omitempty"`
-	ChatTemplateKWArgs        map[string]any `json:"chat_template_kwargs,omitempty"`
+	// Documents holds each document as raw JSON, for the same reason as Tools.
+	Documents                 []json.RawMessage `json:"documents,omitempty"`
+	ChatTemplate              string            `json:"chat_template,omitempty"`
+	ReturnAssistantTokensMask bool              `json:"return_assistant_tokens_mask,omitempty"`
+	ContinueFinalMessage      bool              `json:"continue_final_message,omitempty"`
+	AddGenerationPrompt       bool              `json:"add_generation_prompt,omitempty"`
+	ChatTemplateKWArgs        map[string]any    `json:"chat_template_kwargs,omitempty"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
@@ -483,14 +504,36 @@ type ResponsesRequest struct {
 	Input any `json:"input,omitempty"`
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
-	// Tools field for function calling capabilities
-	Tools any `json:"tools,omitempty"`
+	// Tools holds the function calling tools as the raw JSON the client sent,
+	// so their nested JSON Schema is not decoded on every request. It may hold
+	// any JSON value, including a literal null; use HasTools to test for a
+	// non-empty tools array. Code that needs tool definitions as values should
+	// go through one shared method that decodes them once and caches the
+	// result, rather than each plugin decoding Tools on its own.
+	Tools json.RawMessage `json:"tools,omitempty"`
 	// CacheSalt isolates prefix caches for security
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// PreviousResponseID and Conversation reference server-side state holding
 	// earlier turns, which Input then omits.
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
 	Conversation       any    `json:"conversation,omitempty"`
+}
+
+// HasTools reports whether the request's tools field is a JSON array with at
+// least one element.
+func (r *ResponsesRequest) HasTools() bool {
+	return r != nil && isNonEmptyJSONArray(r.Tools)
+}
+
+// isNonEmptyJSONArray reports whether raw, a valid JSON value, is an array with
+// at least one element. It reads only the delimiters, so it does not decode
+// the elements.
+func isNonEmptyJSONArray(raw json.RawMessage) bool {
+	v := bytes.TrimSpace(raw)
+	if len(v) < 2 || v[0] != '[' || v[len(v)-1] != ']' {
+		return false
+	}
+	return len(bytes.TrimSpace(v[1:len(v)-1])) > 0
 }
 
 func (r *ResponsesRequest) String() string {
@@ -1019,11 +1062,22 @@ type VideoBlock struct {
 	URL string `json:"url,omitempty"`
 }
 
-// UnmarshalJSON takes the type of a part without one from its media field, in
-// the order vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
+// exactCaseOptions make encoding/json/v2 read the keys of a chat content part
+// the way vLLM does: with exact case (the v2 default), the last of duplicate
+// keys winning, and invalid UTF-8 accepted as encoding/json accepts it.
+var exactCaseOptions = jsonv2.JoinOptions(
+	jsontext.AllowDuplicateNames(true),
+	jsontext.AllowInvalidUTF8(true),
+)
+
+// UnmarshalJSON reads the keys of a part with exact case, as vLLM does.
+// encoding/json matches keys case-insensitively, so a part with both "type"
+// and "Type" would otherwise be read as a different part than vLLM serves.
+// It takes the type of a part without one from its media field, in the order
+// vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
 func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 	type contentBlock ContentBlock
-	if err := json.Unmarshal(data, (*contentBlock)(b)); err != nil {
+	if err := jsonv2.Unmarshal(data, (*contentBlock)(b), exactCaseOptions); err != nil {
 		return err
 	}
 	if b.Type == "" {
@@ -1063,7 +1117,7 @@ func unmarshalMediaURL(data []byte, url *string) error {
 	var obj struct {
 		URL string `json:"url"`
 	}
-	if err := json.Unmarshal(data, &obj); err != nil {
+	if err := jsonv2.Unmarshal(data, &obj, exactCaseOptions); err != nil {
 		return err
 	}
 	*url = obj.URL

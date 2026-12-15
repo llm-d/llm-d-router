@@ -29,11 +29,9 @@ import (
 type MediaMode uint8
 
 const (
-	// MediaAll forwards every media item verbatim. Use it for the encode
-	// leg, or for prefill when no encode leg ran.
+	// MediaAll forwards every media item verbatim.
 	MediaAll MediaMode = iota
-	// MediaNone drops every media item. Use it for decode and for the
-	// conditional-decode probe.
+	// MediaNone drops every media item.
 	MediaNone
 	// MediaMetadataOnly keeps uuid, modality, mime_type, and features
 	// {identifier, offset, length, mm_hash, is_embed} and drops raw_bytes,
@@ -48,8 +46,8 @@ type LegOptions struct {
 	// metadata, so a leg that must run under the sidecar's ID sets it here.
 	RequestID string
 	// CapSingleToken sets stopping.max_new_tokens to 1 and clears
-	// stopping.min_new_tokens (encode and prefill legs). When false, the
-	// client's stopping field is forwarded verbatim.
+	// stopping.min_new_tokens and response options for encode and prefill.
+	// Decode forwards both fields verbatim.
 	CapSingleToken bool
 	// Media selects which media bytes the frame carries.
 	Media MediaMode
@@ -121,6 +119,9 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 		ridLen = len(r.requestIDField)
 	}
 	p.payloadLen = ridLen + r.base.bytes + p.mediaLen + p.tailLen
+	if !opts.CapSingleToken {
+		p.payloadLen += len(r.responseFields)
+	}
 	if p.payloadLen > grpcframe.MaxPayloadLen {
 		return legPlan{}, fmt.Errorf("vllmwire: GenerateRequest: %w", grpcframe.ErrTooLarge)
 	}
@@ -178,6 +179,9 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 	// scratch buffer are capped at their length so a caller append cannot
 	// write into the next one.
 	segCap := 3 + r.base.count
+	if !opts.CapSingleToken && len(r.responseFields) != 0 {
+		segCap++
+	}
 	if p.mediaCopy {
 		segCap++
 	} else {
@@ -197,6 +201,9 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 
 	for i := 0; i < r.base.count; i++ {
 		segs = append(segs, r.base.at(i))
+	}
+	if !opts.CapSingleToken && len(r.responseFields) != 0 {
+		segs = append(segs, r.responseFields)
 	}
 
 	switch {
@@ -338,7 +345,7 @@ type EncoderSubFrameOptions struct {
 
 // EncoderSubFrame builds a standalone unary GenerateRequest frame for one
 // media item. EC disaggregation fans out one such request per item. The
-// frame keeps every client field except request_id, prompt, media,
+// frame keeps every client field except request_id, prompt, media, response,
 // stopping, and kv. It sets stopping.max_new_tokens to 1 and keeps the
 // sanitized client kv fields (cache_salt, bypass_prefix_cache).
 func (r *Request) EncoderSubFrame(opts EncoderSubFrameOptions) ([]byte, error) {

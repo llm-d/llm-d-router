@@ -821,6 +821,12 @@ func TestSidecarJSONErrorLogPrivacy(t *testing.T) {
 		for _, verbosity := range []int{logging.DEBUG, logging.TRACE} {
 			t.Run(fmt.Sprintf("%s/verbosity=%d", stage, verbosity), func(t *testing.T) {
 				badResponse := fmt.Sprintf(`{"0":{"engine_id":"engine","argument":%s}}`, numberSecret)
+				switch stage {
+				case "encoder":
+					badResponse = `{"ec_transfer_params":` + badResponse + "}"
+				case "parallel":
+					badResponse = `{"kv_transfer_params":` + badResponse + "}"
+				}
 				upstream := httptest.NewServer(statusHandler(http.StatusOK, badResponse))
 				defer upstream.Close()
 				upstreamURL, err := url.Parse(upstream.URL)
@@ -1251,7 +1257,7 @@ func TestSharedStoragePrefillToolCalling(t *testing.T) {
 						target = "%invalid"
 					}
 					r := httptest.NewRequest(http.MethodPost, api.Path(), strings.NewReader(tt.body))
-					prefillErr := s.prefill(httptest.NewRecorder(), r, target, body, api, toolFields)
+					_, _, prefillErr := s.prefill(httptest.NewRecorder(), r, target, body, api, toolFields)
 					require.Equal(t, tt.invalidTarget, prefillErr != nil)
 					if tt.invalidTarget {
 						require.Zero(t, dispatched.Load())

@@ -40,6 +40,14 @@ The plugin config supports:
     base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
     `metricsStalenessThreshold` of the
     [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
+-   `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same scrape URL
+    share one scrape per TTL (e.g. `"500ms"`), and coalesces concurrent scrapes of that URL.
+    Use it on a data-parallel pool with several ranks behind one port (see
+    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)),
+    so the model server is scraped once per TTL instead of once per rank; each rank still
+    reads its own series from the shared payload. Requires `interval` and must be shorter
+    than it; `interval` is rounded to the base tick, so leave headroom. Omit to scrape every
+    endpoint separately.
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far
@@ -109,6 +117,6 @@ all ranks (see
 
 ## Multi-cluster support
 
-`multicluster-metrics-data-source` is the cluster-scoped variant. It scrapes a peer cluster's metrics like the pod source, and a distinct type lets a config pair it with `multicluster-metrics-extractor` independently of the pod pipeline. Because it crosses a cluster trust boundary it verifies the peer certificate by default, unlike the pod source. Set a `caCertPath` for a private cluster CA, or `insecureSkipVerify` to opt out. See the [wiring example](../../../README.md#example).
+`multicluster-metrics-data-source` is the cluster-scoped variant. It scrapes a peer cluster's metrics like the pod source, and a distinct type lets a config pair it with `multicluster-metrics-extractor` independently of the pod pipeline. Because it crosses a cluster trust boundary it verifies the peer certificate by default, unlike the pod source. Set a `caCertPath` for a private cluster CA, or `insecureSkipVerify` to opt out. `proxyURL` applies as it does on the pod source, and `port` is rejected. See the [wiring example](../../../README.md#example).
 
 A cluster with several EPP pools (P/D) lists one path per pool in a `metricsPaths` label (e.g. `/metrics/prefill,/metrics/decode`); the cluster is full when any pool is.

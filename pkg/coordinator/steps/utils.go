@@ -46,6 +46,16 @@ func readErrorBody(r io.Reader) []byte {
 	return body
 }
 
+// Read through EOF because the first JSON value can end before the gateway's
+// response limit is reached.
+func decodeWorkerMetadata(body io.Reader, dst any) error {
+	if err := json.NewDecoder(body).Decode(dst); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, body)
+	return err
+}
+
 // upstreamError builds a pipeline.UpstreamError tagged with the step name so the
 // server can map an upstream 4xx to a client error and a 5xx to a gateway fault.
 func upstreamError(step string, statusCode int, body []byte) error {
@@ -79,7 +89,7 @@ type gatewayRequest struct {
 	// upstream labels the call's metrics.
 	upstream string
 	path     string
-	body     []byte
+	body     [][]byte
 	headers  map[string]string
 }
 
@@ -88,12 +98,12 @@ type gatewayRequest struct {
 // the body already closed when the status was other than 200.
 func postToGateway(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, req gatewayRequest) (*http.Response, error) {
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info(req.logMsg, "method", "POST", "path", req.path, "bodyLen", len(req.body), "headers", httplog.RedactedHeaders(req.headers))
+		v.Info(req.logMsg, "method", "POST", "path", req.path, "bodyLen", reqcommon.SegmentsLen(req.body), "headers", httplog.RedactedHeaders(req.headers))
 	}
 
 	call := coordmetrics.StartUpstreamCall(req.upstream)
-	resp, err := gwClient.Post(ctx, req.path, req.body, req.headers)
-	call.Done()
+	resp, err := gwClient.PostSegments(ctx, req.path, req.body, req.headers)
+	call.Done(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: request: %w", req.step, err)
 	}

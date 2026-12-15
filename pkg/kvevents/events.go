@@ -81,9 +81,7 @@ type RawMessage struct {
 	retire bool
 	// resync limits a reset or batch to the consumers that requested a resync.
 	resync bool
-	// resyncAbort marks a resync reset that drops a partial rebuild.
-	resyncAbort bool
-	// replayed marks batches delivered from a replay or snapshot rebuild.
+	// replayed marks batches delivered from a snapshot rebuild.
 	replayed bool
 	// SpanContext links processing back to the span that received the message,
 	// bridging the worker-queue boundary. Only the span identity crosses, never
@@ -131,6 +129,10 @@ type BlockStoredEvent struct {
 	KVCacheSpecKind KVCacheSpecKind
 	// KVCacheSpecSlidingWindowSize carries the SWA window size when applicable.
 	KVCacheSpecSlidingWindowSize *int
+	// MaskMMTokens reports that this engine replaces multimodal placeholder
+	// tokens with content-derived pad sentinels in KV events, so request hashing
+	// must mask labeled multimodal spans to kvblock.CanonicalMMToken.
+	MaskMMTokens bool
 }
 
 // Type returns the event type.

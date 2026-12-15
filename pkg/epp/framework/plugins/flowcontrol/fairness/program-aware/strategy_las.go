@@ -190,7 +190,7 @@ func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.Inference
 	if request == nil || response == nil {
 		return
 	}
-	promptTokens, completionTokens := response.ChargedTokens(request.Body)
+	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
 	cost := float64(weightInputToken*int64(promptTokens) + weightOutputToken*int64(completionTokens))
 	id := programIDFor(request)
 	service := s.getOrCreateState(id).AddService(cost, time.Now(), s.halfLifeSeconds)
