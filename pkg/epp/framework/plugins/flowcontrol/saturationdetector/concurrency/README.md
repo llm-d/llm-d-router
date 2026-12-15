@@ -50,7 +50,7 @@ For example, eight endpoints each carry 627,000 tokens and two are idle. With a 
 
 Use a single scheduling profile with this detector first, uniform hybrid capacities, flow control and an explicit `inFlightLoadProducerName`. The detector must be the pool detector or the only child of the pool detector. Requests need tokenized input. Producer errors fail admission. Candidate preparation can run while queued. Pool membership changes invalidate prepared candidates, and the router checks prefix credit again when a blocked estimate fits.
 
-Each router waits for its previous placement to publish load or release its reservation. Peer dispatch counts contribute to request pressure. Token estimates can still race across replicas.
+The router reserves capacity for concurrent placements. Until the picker selects a target, each eligible endpoint must have room for its share of the pending work if selected. The pool counts each pending request once at its highest possible cost. After selection, only the chosen endpoint's estimate counts. The reservation ends when `PreRequest` publishes the load or placement fails. Peer dispatch counts contribute to request pressure. Token reservations are local to each router.
 
 ## Inputs consumed
 

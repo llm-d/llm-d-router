@@ -494,3 +494,92 @@ func TestProjectedWaitKeepsOriginalTTL(t *testing.T) {
 		require.EqualValues(t, 8*coldTokens, h.tokens())
 	})
 }
+
+// Hold placement after the picker has selected a target, before the load producer charges it.
+func TestProjectedConcurrentPlacements(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := newProjectedHarness(ctx, t)
+		close(h.prefix.gate)
+		started := make(chan string, 4)
+		gate := make(chan struct{})
+		defer close(gate)
+		out := make(chan admissionResult, 10)
+		for i := range 6 {
+			h.submit(ctx, 40, "tenant", strconv.Itoa(i), "", out)
+		}
+		advanceQueue()
+		require.Len(t, out, 6)
+		first := <-out
+		require.NoError(t, first.err)
+		h.d.requestControlPlugins.WithPreRequestPlugins(&mockPreRequestPlugin{name: "pause", modifyFn: func(r *fwksched.InferenceRequest) {
+			started <- r.RequestID
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
+		}}, h.load)
+		for i := range 3 {
+			h.submit(ctx, 40, "tenant", fmt.Sprintf("pending-%d", i), "", out)
+		}
+		advanceQueue()
+		require.Len(t, started, 2)
+		require.EqualValues(t, 1, h.reg.Stats().Global.Len)
+		require.EqualValues(t, 6*coldTokens, h.tokens())
+		// A warm request still fits on an occupied endpoint.
+		h.submit(ctx, 40, "other", "hit", first.req.TargetPod.ID.Name, out)
+		advanceQueue()
+		require.Len(t, started, 3)
+		for range 3 {
+			gate <- struct{}{}
+		}
+		advanceQueue()
+		require.EqualValues(t, 8*coldTokens+coldTokens%128, h.tokens())
+		require.EqualValues(t, 1, h.reg.Stats().Global.Len)
+		h.load.ResponseBody(ctx, first.req.SchedulingRequest, &fwkrh.Response{EndOfStream: true}, first.req.TargetPod)
+		advanceQueue()
+		require.Len(t, started, 4)
+		gate <- struct{}{}
+		advanceQueue()
+		require.Zero(t, h.reg.Stats().Global.Len)
+		require.EqualValues(t, 8*coldTokens+coldTokens%128, h.tokens())
+	})
+}
+
+func TestProjectedPendingPicker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := newProjectedHarness(ctx, t)
+		close(h.prefix.gate)
+		out := make(chan admissionResult, 10)
+		for i := range 7 {
+			h.submit(ctx, 40, "tenant", strconv.Itoa(i), "", out)
+		}
+		advanceQueue()
+		require.Len(t, out, 7)
+		// 1,111,000 tokens remain below the ceiling. Two requests fit even if
+		// they choose the same idle endpoint. A third would exceed the pool budget.
+		h.ids = h.ids[:400000]
+		gate := make(chan struct{})
+		started := make(chan string, 3)
+		h.d.requestControlPlugins.WithAdmissionPlugins(&declaringPlugin{name: "pause", visit: func(r *fwksched.InferenceRequest, _ []fwksched.Endpoint) {
+			started <- r.RequestID
+			select {
+			case <-gate:
+			case <-ctx.Done():
+			}
+		}})
+		for i := range 3 {
+			h.submit(ctx, 40, "tenant", fmt.Sprintf("pending-%d", i), "", out)
+		}
+		advanceQueue()
+		require.Len(t, started, 2)
+		require.EqualValues(t, 1, h.reg.Stats().Global.Len)
+		close(gate)
+		advanceQueue()
+		require.Len(t, out, 9)
+		require.EqualValues(t, 7*coldTokens+800000, h.tokens())
+	})
+}

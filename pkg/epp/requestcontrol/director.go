@@ -502,6 +502,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		return reqCtx, errcommon.Error{Code: errcommon.ResourceExhausted, Msg: fmt.Errorf("failed to find target endpoint: %w", err).Error()}
 	}
 
+	if plan != nil {
+		if target := result.PrimaryEndpoint(); target != nil {
+			plan.guard.SetDispatchCost(reqCtx.SchedulingRequest.RequestID, []fwksched.Endpoint{target})
+		}
+	}
 	reqCtx.SchedulingRequest.SchedulingResult = result
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)

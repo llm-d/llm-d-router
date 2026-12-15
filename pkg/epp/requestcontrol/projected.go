@@ -30,6 +30,7 @@ import (
 
 type projectedGuard interface {
 	ProjectedAdmissionProducer() string
+	SetDispatchCost(string, []fwksched.Endpoint)
 	EligibleForDispatch([]dl.Endpoint, []fwksched.Endpoint, float64) []fwksched.Endpoint
 }
 
@@ -162,6 +163,12 @@ func (p *projectedDispatch) TryDispatch(pool []dl.Endpoint, ceiling float64) boo
 	}
 	p.candidates = eligible
 	return true
+}
+
+func (p *projectedDispatch) Reserved(requestID string) {
+	if p.err == nil {
+		p.guard.SetDispatchCost(requestID, p.candidates)
+	}
 }
 
 // Cancellation may win while the processor is selecting or preparing this

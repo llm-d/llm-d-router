@@ -22,11 +22,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
 
-// DispatchCheck prepares projected work asynchronously. Only TryDispatch
-// may commit it, in the order selected by the queue. A false result leaves the item queued.
+// DispatchCheck prepares projected work asynchronously. TryDispatch leaves the item
+// queued on false. Reserved attaches its cost before the director can start scheduling.
 type DispatchCheck interface {
 	Prepare()
 	TryDispatch(pool []datalayer.Endpoint, ceiling float64) bool
+	Reserved(requestID string)
 }
 
 type dispatchCheckKey struct{}

@@ -1596,3 +1596,37 @@ func TestDetector_ReservationsBoundSaturation(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectedReservationBeforeAndAfterPick(t *testing.T) {
+	d := newDetector("guard", config{mode: modeHybrid, projectedAdmission: true, maxConcurrency: 10, maxTokenConcurrency: 100}, logr.Discard())
+	reg := newLocalRegistry()
+	pool := []datalayer.Endpoint{newFakeEndpoint(reg, "a"), newFakeEndpoint(reg, "b")}
+	candidate := func(i int, tokens int64) fwksched.Endpoint {
+		ep := fwksched.NewEndpointFromSnapshot(pool[i].GetMetadata(), nil, pool[i].GetAttributes())
+		ep.Put(attrconcurrency.UncachedRequestTokensDataKey, &attrconcurrency.UncachedRequestTokens{Tokens: tokens})
+		return ep
+	}
+	a, b := candidate(0, 10), candidate(1, 60)
+	require.True(t, d.ReserveDispatch("pending"))
+	d.SetDispatchCost("pending", []fwksched.Endpoint{a, b})
+	require.False(t, d.ReserveDispatch("pending"))
+
+	// With a 100-token pool budget, reserve 60 once. Both endpoints can take 40.
+	next := []fwksched.Endpoint{candidate(0, 40), candidate(1, 40)}
+	require.Len(t, d.EligibleForDispatch(pool, next, 0.5), 2)
+	require.Empty(t, d.EligibleForDispatch(pool, []fwksched.Endpoint{candidate(0, 41)}, 0.5))
+	// With the full pool budget, only b's endpoint limit blocks another 41.
+	larger := []fwksched.Endpoint{candidate(0, 41), candidate(1, 41)}
+	require.Equal(t, larger[:1], d.EligibleForDispatch(pool, larger, 1))
+
+	// Picking a frees b. The picked copy need not expose the estimate again.
+	picked := fwksched.NewEndpoint(a.GetMetadata(), nil, nil)
+	d.SetDispatchCost("pending", []fwksched.Endpoint{picked})
+	require.Len(t, d.EligibleForDispatch(pool, []fwksched.Endpoint{candidate(1, 90)}, 0.5), 1)
+	full := []fwksched.Endpoint{candidate(1, 100)}
+	require.Empty(t, d.EligibleForDispatch(pool, full, 0.5))
+	require.True(t, d.ReleaseDispatch("pending"))
+	d.SetDispatchCost("pending", []fwksched.Endpoint{b})
+	require.False(t, d.ReleaseDispatch("pending"))
+	require.Len(t, d.EligibleForDispatch(pool, full, 0.5), 1)
+}

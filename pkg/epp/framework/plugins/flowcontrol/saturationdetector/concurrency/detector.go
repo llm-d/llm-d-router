@@ -407,18 +407,81 @@ func (d *detector) ProjectedAdmissionProducer() string {
 	return d.config.inFlightLoadProducerName
 }
 
+// The picker can choose any eligible endpoint until it publishes a single target.
+// Keep only the estimates, so the reservation never retains a request or its snapshots.
+type dispatchCost map[datalayer.ID]int64
+
+func (d *detector) SetDispatchCost(requestID string, candidates []fwksched.Endpoint) {
+	value, ok := d.dispatchReservations.Load(requestID)
+	if !ok {
+		return
+	}
+	cost := make(dispatchCost, len(candidates))
+	for _, ep := range candidates {
+		id := ep.GetMetadata().ID
+		if previous, ok := value.(*dispatchCost); ok {
+			// A picker may return a scoped endpoint. Use the estimate checked at dispatch.
+			tokens, found := (*previous)[id]
+			if !found {
+				return
+			}
+			cost[id] = tokens
+		} else {
+			cost[id] = d.getIncomingTokens(ep)
+		}
+	}
+	// Never restore an entry released by cancellation.
+	d.dispatchReservations.CompareAndSwap(requestID, value, &cost)
+}
+
+type pendingLoad struct {
+	placed, possible attrconcurrency.InFlightLoad
+}
+
+// Read reservations before live load. If PreRequest publishes during the scan,
+// the two may briefly overlap, but a release cannot hide the charge from both.
+func (d *detector) pendingCosts() (map[datalayer.ID]pendingLoad, float64) {
+	var loads map[datalayer.ID]pendingLoad
+	var pressure float64
+	d.dispatchReservations.Range(func(_, value any) bool {
+		cost, ok := value.(*dispatchCost)
+		if !ok {
+			return true
+		}
+		if loads == nil {
+			loads = make(map[datalayer.ID]pendingLoad)
+		}
+		var largest int64
+		for id, tokens := range *cost {
+			load := loads[id]
+			if len(*cost) == 1 {
+				load.placed.Requests++
+				load.placed.Tokens += tokens
+			} else {
+				load.possible.Requests++
+				load.possible.Tokens += tokens
+				largest = max(largest, tokens)
+			}
+			loads[id] = load
+		}
+		// An undecided request can consume headroom on any candidate, but only
+		// one placement contributes to the pool. Bound its largest hybrid increment.
+		if len(*cost) > 1 {
+			pressure += max(ratio(1, d.config.maxConcurrency), ratio(largest, d.config.maxTokenConcurrency))
+		}
+		return true
+	})
+	return loads, pressure
+}
+
 // EligibleForDispatch applies the strict guard and the projected hybrid ceiling
 // to each possible placement. For uniform capacity the mean of the maxima
 // dominates both aggregate ratios. Peer dispatches also consume request slots.
 func (d *detector) EligibleForDispatch(pool []datalayer.Endpoint, candidates []fwksched.Endpoint, ceiling float64) []fwksched.Endpoint {
-	// Wait for the local dispatch reservation to become an endpoint charge.
-	if d.pendingDispatches.Load() != 0 {
-		return nil
-	}
 	reqCap, tokCap := d.config.maxConcurrency, d.config.maxTokenConcurrency
 	pressure := func(req, tok int64) float64 { return max(ratio(req, reqCap), ratio(tok, tokCap)) }
-	var sum float64
-	requests := int64(1)
+	requests := int64(1) + d.pendingRequests(int64(len(pool))*reqCap)
+	pending, sum := d.pendingCosts()
 	// The snapshot identity also rejects a prepared target that was replaced
 	// while its request waited.
 	loads := make(map[*datalayer.EndpointMetadata]attrconcurrency.InFlightLoad, len(pool))
@@ -432,12 +495,14 @@ func (d *detector) EligibleForDispatch(pool []datalayer.Endpoint, candidates []f
 		if !ok || load == nil {
 			return nil
 		}
-		loads[meta] = *load
-		sum += pressure(load.Requests, load.Tokens)
 		requests += load.Requests
+		placed := pending[meta.ID].placed
+		placed.Requests += load.Requests
+		placed.Tokens += load.Tokens
+		loads[meta] = placed
+		sum += pressure(placed.Requests, placed.Tokens)
 	}
 	capacity := int64(len(loads)) * reqCap
-	requests += d.pendingRequests(capacity)
 	if ratio(requests, capacity) > ceiling {
 		return nil
 	}
@@ -455,7 +520,10 @@ func (d *detector) EligibleForDispatch(pool []datalayer.Endpoint, candidates []f
 			continue
 		}
 		incoming := estimate.Tokens
-		if !d.admits(&load, incoming, reqLimit, tokLimit) {
+		worst := pending[ep.GetMetadata().ID].possible
+		worst.Requests += load.Requests
+		worst.Tokens += load.Tokens
+		if !d.admits(&worst, incoming, reqLimit, tokLimit) {
 			continue
 		}
 		projected := sum - pressure(load.Requests, load.Tokens) + pressure(load.Requests+1, load.Tokens+incoming)
