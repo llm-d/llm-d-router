@@ -1181,7 +1181,12 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	}
 
 	multiEndpointString := strings.Join(targetEndpoints, ",")
-	logger.V(logutil.VERBOSE).Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString)
+	// Guarded because prepareRequest runs on every request, and
+	// profileEndpointsForLog allocates even when VERBOSE is off.
+	if verbose := logger.V(logutil.VERBOSE); verbose.Enabled() {
+		verbose.Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString,
+			"profileEndpoints", profileEndpointsForLog(result))
+	}
 
 	reqCtx.TargetPod = targets[0].GetMetadata()
 	reqCtx.TargetEndpoint = multiEndpointString
@@ -1740,4 +1745,34 @@ func (d *Director) processResponseBodyQueue(q *responseBodyQueue) {
 	for work := range q.ch {
 		d.runResponseBodyPlugins(work.ctx, q.plugins, work.response, work.targetEndpoint)
 	}
+}
+
+// profileEndpointsForLog names each profile's target endpoints by endpoint ID
+// rather than address. Data-parallel ranks behind one port share an address, so
+// the address alone does not tell which rank was picked; a rank endpoint also
+// shows its rank.
+func profileEndpointsForLog(result *fwksched.SchedulingResult) map[string][]string {
+	out := make(map[string][]string, len(result.ProfileResults))
+	for name, profileResult := range result.ProfileResults {
+		if profileResult == nil {
+			continue
+		}
+		names := make([]string, 0, len(profileResult.TargetEndpoints))
+		for _, endpoint := range profileResult.TargetEndpoints {
+			if endpoint == nil {
+				continue
+			}
+			md := endpoint.GetMetadata()
+			if md == nil {
+				continue
+			}
+			id := md.ID.String()
+			if md.RankByHeader {
+				id += " (dataParallelRank=" + strconv.Itoa(md.RankIndex) + ")"
+			}
+			names = append(names, id)
+		}
+		out[name] = names
+	}
+	return out
 }
