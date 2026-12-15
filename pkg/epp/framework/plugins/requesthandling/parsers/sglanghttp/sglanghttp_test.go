@@ -486,8 +486,73 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			errContains: "text must be a string",
 		},
 		{
-			name:        "batched input_ids are rejected",
-			body:        `{"input_ids":[[1,2],[3,4]]}`,
+			name:        "mixed_batched_input_ids",
+			body:        `{"input_ids":[[1,2],3]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "null_batched_token_id",
+			body:        `{"input_ids":[[1,null],[2]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "overflowing_batched_token_id",
+			body:        `{"input_ids":[[1],[4294967296]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "negative_batched_token_id",
+			body:        `{"input_ids":[[1],[-1]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "fractional_batched_token_id",
+			body:        `{"input_ids":[[1.0]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "string_batched_token_id",
+			body:        `{"input_ids":[["1"]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "empty_batched_prompt",
+			body:        `{"input_ids":[[1],[]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "nested_batched_prompt",
+			body:        `{"input_ids":[[[1]]]}`,
+			errContains: "batched input_ids must be non-empty arrays of uint32 integers",
+		},
+		{
+			name:        "empty_text_batch",
+			body:        `{"text":[]}`,
+			errContains: "batched text must be an array of non-empty strings",
+		},
+		{
+			name:        "mixed_text_batch",
+			body:        `{"text":["one",1]}`,
+			errContains: "batched text must be an array of non-empty strings",
+		},
+		{
+			name:        "null_text_batch",
+			body:        `{"text":["one",null]}`,
+			errContains: "batched text must be an array of non-empty strings",
+		},
+		{
+			name:        "empty_string_text_batch",
+			body:        `{"text":["one",""]}`,
+			errContains: "batched text must be an array of non-empty strings",
+		},
+		{
+			name:        "nested_text_batch",
+			body:        `{"text":[["one"]]}`,
+			errContains: "batched text must be an array of non-empty strings",
+		},
+		{
+			name:        "token_array_then_nested_array",
+			body:        `{"input_ids":[1,[2]]}`,
 			errContains: "input_ids must be an array of uint32 integers",
 		},
 		{
@@ -599,6 +664,38 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.errContains) {
 				t.Errorf("ParseRequest() error = %q, want substring %q", err.Error(), tt.errContains)
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPParser_ParseRequest_BatchedPrompts(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{":path": "/generate"}
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "batched_text", body: `{"text":["one","two"],"stream":true}`},
+		{name: "batched_input_ids", body: `{"input_ids":[ [1,2], [3, 4294967295] ]}`},
+		{name: "one_nested_prompt", body: `{"input_ids":[[1,2]]}`},
+		{name: "per_prompt_sampling_params", body: `{"text":["one","two"],"sampling_params":[{"max_new_tokens":1},{"max_new_tokens":2}]}`},
+		{name: "batched_input_ids_with_text", body: `{"input_ids":[[1],[2]],"text":"one"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			got, err := parser.ParseRequest(context.Background(), body, headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			want := &fwkrh.ParseResult{
+				Body:           &fwkrequest.InferenceRequestBody{Payload: fwkrequest.RawPayload(tt.body)},
+				JSONValidated:  true,
+				OpaqueResponse: true,
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
