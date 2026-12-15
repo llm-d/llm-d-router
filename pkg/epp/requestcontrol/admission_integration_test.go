@@ -392,7 +392,7 @@ func TestFlowControlAdmissionController_RealControllerSeam(t *testing.T) {
 	})
 }
 
-func stageRejectionCounterValue(t *testing.T, poolName, stage, outcome, priority string) (float64, bool) {
+func stageRejectionCounterValue(t *testing.T, poolName, stage, outcome string) (float64, bool) {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
@@ -408,7 +408,7 @@ func stageRejectionCounterValue(t *testing.T, poolName, stage, outcome, priority
 					matched++
 				case lp.GetName() == "outcome" && lp.GetValue() == outcome:
 					matched++
-				case lp.GetName() == "priority" && lp.GetValue() == priority:
+				case lp.GetName() == "priority" && lp.GetValue() == "0":
 					matched++
 				case lp.GetName() == "inference_pool" && lp.GetValue() == poolName:
 					matched++
@@ -508,12 +508,12 @@ func TestFlowControlAdmissionController_RealControllerSeam_DisaggregatedStageAtt
 			if tc.wantStage == "" {
 				assert.NotContains(t, headers, errcommon.SaturatedStageHeaderKey)
 				for _, s := range []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode, flowcontrol.SaturationStageBoth} {
-					_, ok := stageRejectionCounterValue(t, tc.poolName, s, "RejectedCapacity", "0")
+					_, ok := stageRejectionCounterValue(t, tc.poolName, s, "RejectedCapacity")
 					assert.False(t, ok, "non-disaggregated pool must not emit stage rejection metric")
 				}
 			} else {
 				assert.Equal(t, tc.wantStage, headers[errcommon.SaturatedStageHeaderKey])
-				val, ok := stageRejectionCounterValue(t, tc.poolName, tc.wantStage, "RejectedCapacity", "0")
+				val, ok := stageRejectionCounterValue(t, tc.poolName, tc.wantStage, "RejectedCapacity")
 				require.True(t, ok, "expected stage rejection metric for %s", tc.wantStage)
 				assert.Equal(t, float64(1), val)
 			}
@@ -547,7 +547,7 @@ func TestFlowControlAdmissionController_RealControllerSeam_DisaggregatedStageAtt
 		err := waitAdmit(t, admitAsync(ctx, h.ac, "overflow-req"))
 		headers := requireDropped(t, err, errcommon.ResourceExhausted, errcommon.RequestDroppedReasonFlowLimit)
 		assert.NotContains(t, headers, errcommon.SaturatedStageHeaderKey)
-		_, ok := stageRejectionCounterValue(t, poolName, flowcontrol.SaturationStagePrefill, "RejectedCapacity", "0")
+		_, ok := stageRejectionCounterValue(t, poolName, flowcontrol.SaturationStagePrefill, "RejectedCapacity")
 		assert.False(t, ok, "flow-limit rejection must not increment stage rejection metric")
 
 		h.cancel()
@@ -572,7 +572,7 @@ func TestFlowControlAdmissionController_RealControllerSeam_DisaggregatedStageAtt
 		err := waitAdmit(t, admitAsync(ctx, h.ac, "ttl-req"))
 		headers := requireDropped(t, err, errcommon.ResourceExhausted, errcommon.RequestDroppedReasonTTLExpired)
 		assert.Equal(t, flowcontrol.SaturationStagePrefill, headers[errcommon.SaturatedStageHeaderKey])
-		val, ok := stageRejectionCounterValue(t, poolName, flowcontrol.SaturationStagePrefill, "EvictedTTL", "0")
+		val, ok := stageRejectionCounterValue(t, poolName, flowcontrol.SaturationStagePrefill, "EvictedTTL")
 		require.True(t, ok)
 		assert.Equal(t, float64(1), val)
 	})
