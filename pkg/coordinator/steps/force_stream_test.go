@@ -2232,7 +2232,7 @@ func TestScanForcedResponse_CRLFFraming(t *testing.T) {
 		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n" +
 		"data: [DONE]\r\n\r\n"
 	r := newSSEReassembler(sseShapeChat, 1)
-	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, 1<<20, 0, nil))
+	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, 1<<20, 0, 1<<20, nil))
 
 	choices := decodedReply(t, r)["choices"].([]any)
 	require.Len(t, choices, 1)
@@ -2321,7 +2321,7 @@ func TestScanForcedResponse_TerminalMarker(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(tc.shape, 1)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0, 1<<20, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -2353,7 +2353,7 @@ func TestScanForcedResponse_TerminalMarker_MultipleChoices(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(sseShapeChat, 2)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0, 1<<20, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -3828,6 +3828,137 @@ func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
 		})
 	}
 }
+
+// TestForceStreamIncremental_FailedClientWriteAborts covers a committed reply
+// whose write to the client fails: the 200 and the earlier pieces are out, so
+// the fault is counted error_after_commit, the connection is cut rather than
+// ended cleanly, and the request is not re-sent.
+func TestForceStreamIncremental_FailedClientWriteAborts(t *testing.T) {
+	stream := fillStream(committingHead, committingFill, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "[DONE]")
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, stream, "", &calls)
+	step, reg := newDeliveryStep(t, upstream.URL, forceStreamDeliveryIncremental)
+
+	// The writer accepts the committing pieces and fails the one after them.
+	w := &failAfterWriter{failingWriter: failingWriter{header: http.Header{}}, accept: 1}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-write-abort",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "m",
+		Stream:           false,
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "m", "stream": false,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: w,
+	}
+
+	err, aborted := executeRecovering(context.Background(), step, reqCtx)
+	require.True(t, aborted, "a failed write after the commit aborts the connection, got %v", err)
+	require.True(t, w.committed, "the reply had reached the client before the failed write")
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
+		"a write failure after the first piece is error_after_commit")
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.EqualValues(t, 1, calls.Load(), "a committed reply is not re-sent")
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the reservation is released")
+}
+
+// TestForceStreamIncremental_ClientGoneAfterCommitIsCancellation covers a
+// committed reply whose write fails because the client left mid-reply: it is a
+// cancellation, not error_after_commit, the way the pass-through treats a client
+// that left.
+func TestForceStreamIncremental_ClientGoneAfterCommitIsCancellation(t *testing.T) {
+	stream := fillStream(committingHead, committingFill, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "[DONE]")
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, stream, "", &calls)
+	step, reg := newDeliveryStep(t, upstream.URL, forceStreamDeliveryIncremental)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &cancelAfterWriter{failingWriter: failingWriter{header: http.Header{}}, cancel: cancel, accept: 1}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-client-gone-committed",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "m",
+		Stream:           false,
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "m", "stream": false,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: w,
+	}
+
+	err, aborted := executeRecovering(ctx, step, reqCtx)
+	require.False(t, aborted, "a client that left is a cancellation, not an abort")
+	require.ErrorIs(t, err, context.Canceled, "a client that left mid-reply is a cancellation, got %v", err)
+	require.True(t, w.committed, "the reply had reached the client before the client left")
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
+		"a client that left is not error_after_commit")
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the reservation is released")
+}
+
+// executeRecovering runs step.Execute and reports the error returned and
+// whether the call aborted the connection with http.ErrAbortHandler, which the
+// coordinator server recovers as the server does for the pass-through.
+func executeRecovering(ctx context.Context, step *DecodeStep, reqCtx *pipeline.RequestContext) (err error, aborted bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if r == http.ErrAbortHandler {
+				aborted = true
+				return
+			}
+			panic(r)
+		}
+	}()
+	return step.Execute(ctx, reqCtx), false
+}
+
+// failAfterWriter accepts the first accept body writes, then fails them; with
+// accept at 2 the committing pieces reach the client and the next write fails,
+// standing in for a client that stopped reading after the reply committed.
+type failAfterWriter struct {
+	failingWriter
+	accept    int
+	writes    int
+	committed bool
+}
+
+func (w *failAfterWriter) Write(b []byte) (int, error) {
+	w.writes++
+	if w.writes > w.accept {
+		return 0, errTestClientWrite
+	}
+	w.committed = true
+	return len(b), nil
+}
+
+func (w *failAfterWriter) Flush() {}
+
+// cancelAfterWriter cancels the request context on the write after accept, then
+// fails it, standing in for a client that disconnects mid-reply.
+type cancelAfterWriter struct {
+	failingWriter
+	cancel    context.CancelFunc
+	accept    int
+	writes    int
+	committed bool
+}
+
+func (w *cancelAfterWriter) Write(b []byte) (int, error) {
+	w.writes++
+	if w.writes > w.accept {
+		w.cancel()
+		return 0, errTestClientWrite
+	}
+	w.committed = true
+	return len(b), nil
+}
+
+func (w *cancelAfterWriter) Flush() {}
+
+var errTestClientWrite = errors.New("test: client write failed")
 
 // TestForceStreamIncremental_WritesBeforeUpstreamEnds verifies the reply's first
 // piece reaches the client once a frame of content has folded, while the

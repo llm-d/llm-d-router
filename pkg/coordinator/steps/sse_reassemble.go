@@ -232,6 +232,10 @@ type sseReassembler struct {
 	messagesTerminal bool
 
 	contentBytes int64
+	// releasedBytes is the content drains have sent, so contentBytes plus it
+	// is every content byte the stream has folded; the delivered-bytes ceiling
+	// charges that total.
+	releasedBytes int64
 }
 
 func newSSEReassembler(shape sseShape, maxChoices int) *sseReassembler {
@@ -561,6 +565,13 @@ func (r *sseReassembler) bufferedBytes() int64 {
 	return r.contentBytes
 }
 
+// relayedBytes is every content byte the stream has folded, held or already
+// sent, so a ceiling checked against it bounds a reply's whole content, not
+// only what is still held.
+func (r *sseReassembler) relayedBytes() int64 {
+	return r.contentBytes + r.releasedBytes
+}
+
 // encodeReply returns the single non-streaming reply the folded frames
 // reassemble into. A Responses reply is the terminal response object, encoded
 // whole: the object the pod would have returned non-streaming, with its own
@@ -715,6 +726,7 @@ func (s *replyStream) drainContent(c *sseChoice) {
 		}
 		s.e.arrayBody(c.tokenIDs)
 		s.tokens = true
+		r.releasedBytes += int64(len(c.tokenIDs)) * forceStreamBytesPerToken
 		r.contentBytes -= int64(len(c.tokenIDs)) * forceStreamBytesPerToken
 		c.tokenIDs = nil
 	} else {
@@ -722,6 +734,7 @@ func (s *replyStream) drainContent(c *sseChoice) {
 			return
 		}
 		s.e.stringBody(c.content.String())
+		r.releasedBytes += int64(c.content.Len())
 		r.contentBytes -= int64(c.content.Len())
 		c.content.Reset()
 	}

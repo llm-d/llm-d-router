@@ -148,7 +148,7 @@ func TestSSEReassemble_ChoicesChargedToCeiling(t *testing.T) {
 		fmt.Fprintf(&sb, "data: {\"choices\":[{\"index\":%d,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\n", i)
 	}
 	sb.WriteString("data: [DONE]\n\n")
-	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeText, 100000000), 64<<10, 0, nil)
+	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeText, 100000000), 64<<10, 0, 64<<10, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "empty choices past the reservation trip the ceiling")
 }
 
@@ -278,7 +278,7 @@ func TestSSEReassemble_UsageChargedToCeiling(t *testing.T) {
 		fmt.Fprintf(&sb, "data: {\"choices\":[],\"usage\":{\"field_%04d\":\"%s\"}}\n\n", i, strings.Repeat("x", 64))
 	}
 	sb.WriteString("data: [DONE]\n\n")
-	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeChat, 1), 4096, 0, nil)
+	err := scanForcedResponse(strings.NewReader(sb.String()), newSSEReassembler(sseShapeChat, 1), 4096, 0, 4096, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "usage-only frames past the reservation trip the ceiling")
 
 	// One key, first seen small, then resent with a value past the reservation.
@@ -286,7 +286,7 @@ func TestSSEReassemble_UsageChargedToCeiling(t *testing.T) {
 		"data: {\"choices\":[],\"usage\":{\"note\":\"" + strings.Repeat("y", 3500) + "\"}}\n\n" +
 		"data: {\"choices\":[],\"usage\":{\"note\":\"" + strings.Repeat("y", 4500) + "\"}}\n\n" +
 		"data: [DONE]\n\n"
-	err = scanForcedResponse(strings.NewReader(grow), newSSEReassembler(sseShapeChat, 1), 4096, 0, nil)
+	err = scanForcedResponse(strings.NewReader(grow), newSSEReassembler(sseShapeChat, 1), 4096, 0, 4096, nil)
 	require.ErrorIs(t, err, errForceStreamCeiling, "a repeated field that grows is charged its growth")
 
 	// A field that shrinks gives back the difference, so the charge tracks what is held.

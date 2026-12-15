@@ -82,10 +82,12 @@ const (
 	// grows as needed toward the per-request frame cap.
 	forceStreamScanStartBytes = 64 << 10
 	// forceStreamFrameBytes is the content an incremental reply accumulates
-	// before it sends it: one HTTP/2 DATA frame at the default maximum frame
-	// size, the piece a buffered reply's body is cut into on the way to the
-	// client. It is also the content such a reply reserves (see
-	// frameReservation).
+	// before it sends it, and the content such a reply reserves (see
+	// frameReservation). The reservation is also the scanner's wire-line cap,
+	// which counts the encoded line, not the decoded content this constant
+	// bounds: a producer that escapes heavily (an angle bracket is six bytes on
+	// the wire) shrinks the content that fits a frame accordingly. The tests pin
+	// byte identity between the deliveries, not any wire framing.
 	forceStreamFrameBytes = 16 << 10
 	// forceStreamFrameScanStartBytes is the initial scanner buffer of an
 	// incremental reply that holds one frame, so a reply whose chunks stay small
@@ -145,6 +147,15 @@ var errForceStreamAborted = errors.New("force-stream: reply failed after it bega
 // reached the client, so the server answers a 502, as it does for a buffered
 // reply that fails to encode.
 var errForceStreamEncode = errors.New("force-stream: encode reply")
+
+// errForceStreamUpstreamRead marks a failure to read the upstream stream, and
+// errForceStreamClientWrite a failure to send a reply piece to the client: the
+// two faults a client that left mid-reply can cause, which finishCommitted
+// classifies as a cancellation when the context ended.
+var (
+	errForceStreamUpstreamRead = errors.New("force-stream: read upstream")
+	errForceStreamClientWrite  = errors.New("force-stream: write reply")
+)
 
 // abortCommitted aborts the connection when err is errForceStreamAborted, as
 // the decode pass-through does when its body copy fails, so the client sees the
@@ -434,11 +445,25 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 		return coordmetrics.ForceStreamResultFallbackUnsupported, false, nil
 	}
 	generated, ok := budget.estimateReservation(reqCtx)
-	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
-	if delivery == forceStreamDeliveryIncremental && holdsOneFrame(shape, n) {
-		// The reply is sent a frame at a time as it folds, so it holds at most one
-		// frame of content whatever its token limit.
-		generated, ok = budget.frameReservation(generated, ok), true
+	// ceiling bounds the content a reply has relayed, held or already sent:
+	// incremental delivery releases what it sends, so a held-bytes check alone
+	// would let a stream of small frames relay without bound. The buffered
+	// estimate is that bound; a request with no estimate is bounded by the
+	// per-request cap, which is what a buffered reservation would take.
+	ceiling := generated
+	if !ok {
+		ceiling = budget.perRequestMax
+	}
+	// incremental is decided once here, so the reservation and the delivery
+	// cannot disagree (see holdsOneFrame).
+	incremental := delivery == forceStreamDeliveryIncremental
+	if incremental {
+		n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
+		if incremental = holdsOneFrame(shape, n); incremental {
+			// The reply is sent a frame at a time as it folds, so it holds at most one
+			// frame of content whatever its token limit.
+			generated, ok = budget.frameReservation(generated, ok), true
+		}
 	}
 	if !ok {
 		return coordmetrics.ForceStreamResultFallbackUnbounded, false, nil
@@ -454,7 +479,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	if !budget.tryReserve(leg.step, reserved) {
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
-	err = executeForceStream(ctx, logger, gwClient, budget, delivery, leg, reqCtx, shape, bodySegments, bodyLen, generated, reserved, parity)
+	err = executeForceStream(ctx, logger, gwClient, budget, incremental, ceiling, leg, reqCtx, shape, bodySegments, bodyLen, generated, reserved, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
 		// The attempt failed with nothing written to the client, so the caller's
 		// pass-through re-sends the request and the pod may run it twice.
@@ -510,7 +535,7 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 // return so the step runs its pass-through, which can still serve the request or
 // preserve a field the fold would drop. A reply that fails to reach the client is
 // a failure, not a forced success (see writeForcedResponse).
-func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, delivery forceStreamDelivery,
+func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, incremental bool, ceiling int64,
 	leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, bodyLen, generated, reserved int64, parity *parityCheck) error {
 	defer budget.release(leg.step, reserved)
 
@@ -566,21 +591,19 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 	reassembler := newSSEReassembler(shape, n)
 	upstreamHeader := resp.Header
-	var incremental *incrementalReply
+	var reply *incrementalReply
 	var onFrame func() error
-	// Only a reply that holds one frame is delivered incrementally: with several
-	// choices the later ones are held until the stream ends, so sending choice 0
-	// early would commit the response without lowering the reservation, trading
-	// the buffered fallback for nothing. Such a reply, and a Responses reply,
-	// arrive whole in their terminal frame and are written as buffered delivery
-	// writes them.
-	if delivery == forceStreamDeliveryIncremental && holdsOneFrame(shape, n) {
-		incremental = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
-		onFrame = incremental.flush
+	// The caller decided incremental: only a reply that holds one frame is
+	// delivered incrementally, since with several choices the later ones are
+	// held until the stream ends and an early send would commit the response
+	// without lowering the reservation.
+	if incremental {
+		reply = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
+		onFrame = reply.flush
 	}
-	err = scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyLen), onFrame)
-	if incremental != nil && incremental.committed {
-		return finishCommitted(ctx, logger, leg.step, reqCtx, parity, incremental, err)
+	err = scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyLen), ceiling, onFrame)
+	if reply != nil && reply.committed {
+		return finishCommitted(ctx, logger, leg.step, reqCtx, parity, reply, err)
 	}
 	if err != nil {
 		var upstreamErr *forceStreamUpstreamError
@@ -832,7 +855,7 @@ func initialScanBuf(frameCap int) int {
 // runs after each frame that passes the error and lossy checks, before the
 // ceiling, so content it sends no longer counts toward the ceiling; its error
 // ends the scan.
-func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, echoBytes int64, onFrame func() error) error {
+func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, echoBytes, ceiling int64, onFrame func() error) error {
 	scanner := bufio.NewScanner(r)
 	frameCap := maxFrameBytes(reassembler.shape, generated, echoBytes)
 	start := initialScanBuf(frameCap)
@@ -875,7 +898,10 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 				return err
 			}
 		}
-		if reassembler.bufferedBytes() > generated {
+		// The ceiling is charged against relayed content, held or already sent,
+		// so an incremental reply cannot relay a stream of unbounded length; for
+		// buffered delivery nothing is released, so this is the held-bytes check.
+		if reassembler.relayedBytes() > ceiling {
 			return errForceStreamCeiling
 		}
 	}
@@ -892,7 +918,7 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 			}
 			return errForceStreamCeiling
 		}
-		return fmt.Errorf("force-stream: read upstream: %w", err)
+		return fmt.Errorf("%w: %w", errForceStreamUpstreamRead, err)
 	}
 	// The reassembly must have a terminal signal, or it would look complete while
 	// omitting a cut-off tail. The Responses and Messages shapes close on their own
@@ -941,14 +967,13 @@ func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, r
 }
 
 // incrementalReply sends a forced reply to the client in pieces as its frames
-// fold, as a buffered reply's body is cut into frames on the way to the client:
-// the content accumulates in the reassembler, as it does for buffered delivery,
-// and is sent each time a frame of it (forceStreamFrameBytes) has accumulated,
-// and the rest once the stream ends (see finish). The response commits with the
-// first piece, so a reply that ends or fails before then, a reply shorter than a
-// frame among them, takes the buffered delivery's path, and every frame before the commit has
-// passed the error and lossy checks buffered delivery applies. A committed reply
-// carries no Content-Length.
+// fold. The content accumulates in the reassembler, as it does for buffered
+// delivery, and is sent each time a frame of it (forceStreamFrameBytes) has
+// accumulated, and the rest once the stream ends (see finish). The response
+// commits with the first piece. A reply that ends or fails before then, a
+// reply shorter than a frame among them, takes the buffered delivery's path.
+// Every frame before the commit passed the error and lossy checks buffered
+// delivery applies. A committed reply carries no Content-Length.
 type incrementalReply struct {
 	w              http.ResponseWriter
 	rc             *http.ResponseController
@@ -996,11 +1021,11 @@ func (ir *incrementalReply) write() error {
 		ir.committed = true
 	}
 	if _, err := ir.w.Write(ir.stream.e.buf); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errForceStreamClientWrite, err)
 	}
 	ir.stream.e.buf = ir.stream.e.buf[:0]
 	if err := ir.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		return err
+		return fmt.Errorf("%w: %w", errForceStreamClientWrite, err)
 	}
 	return nil
 }
@@ -1021,7 +1046,12 @@ func finishCommitted(ctx context.Context, logger logr.Logger, step string, reqCt
 			return nil
 		}
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	// A read or write failure whose context ended is the client leaving
+	// mid-reply. Any other fault that coincides with an ended context (a
+	// deadline expiry, a shutdown) is recorded and aborted as the fault that
+	// ended the reply, so the chunked body never ends cleanly without its tail.
+	if ctxErr := ctx.Err(); ctxErr != nil &&
+		(errors.Is(err, errForceStreamUpstreamRead) || errors.Is(err, errForceStreamClientWrite)) {
 		logger.V(logutil.VERBOSE).Info("force-stream: client left during the reply", "error", ctxErr)
 		return fmt.Errorf("%s: %w", step, ctxErr)
 	}
