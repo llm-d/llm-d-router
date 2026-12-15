@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,8 +44,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -69,6 +72,9 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 	toWebSocket := false
 	connectionUpgrades := false
 	for _, header := range rawHeaders {
+		if header == nil {
+			continue
+		}
 		key := strings.ToLower(header.Key)
 		val := envoy.GetHeaderValue(header)
 		switch key {
@@ -115,11 +121,18 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 }
 
 func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
+	if req == nil {
+		return nil
+	}
 	reqCtx.RequestReceivedTimestamp = time.Now()
 	reqCtx.Request.populateFromEnvoyHeaders(req)
 
-	if err := s.rejectDisallowedGRPCMethod(ctx, reqCtx); err != nil {
-		return err
+	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
+	isGRPC := reqCtx.Request.grpcContentType ||
+		(reqCtx.Request.grpcTETrailers && grpcframe.HasPackageQualifiedMethodPath(path))
+	if isGRPC && !s.parserRegistry.AllowsGRPCMethod(path) {
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
+		return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
 	}
 
 	// Responders run before the EndOfStream fallback so they can intercept bodyless
@@ -128,31 +141,51 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		return err
 	}
 
-	// an EoS in the request headers means this request has no body or trailers.
-	if req.RequestHeaders.EndOfStream {
-		// We will route this request to a random endpoint as this is assumed to just be a GET
-		// More context: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/526
-		// The above PR will address endpoint admission, but currently any request without a body will be
-		// routed to a random upstream endpoint.
-		return s.fallbackToRandomEndpoint(ctx, reqCtx, 0)
+	// Check before the bodyless and WebSocket paths can select an endpoint.
+	if !isGRPC && !s.parserRegistry.AllowsHTTPPath(fwkrequest.GetRequestPath(reqCtx.Request.Headers)) {
+		return errcommon.Error{Code: errcommon.Forbidden, Msg: "HTTP path is not allowed"}
 	}
 
-	// Envoy sends the body of a WebSocket upgrade, and then the connection's
-	// frames, with no EndOfStream, so the body-end scheduling trigger never
-	// arrives. Route a GET upgrade now and close the ext_proc stream.
+	// Envoy sends a WebSocket upgrade's headers with no EndOfStream, so the
+	// body-end scheduling trigger never arrives: route the upgrade here and
+	// close the ext_proc stream. The check precedes the EndOfStream fallback
+	// so an upgrade marked EoS still schedules.
 	if reqCtx.Request.webSocketUpgrade {
 		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
 		// past admission control.
 		if reqCtx.Request.Headers[":method"] != http.MethodGet {
 			return errcommon.Error{Code: errcommon.BadRequest, Msg: "WebSocket upgrade requires the GET method"}
 		}
-		// The session needs one pod for its lifetime, and that pod must serve
-		// decode; a prefill-only pod fails every session after the handshake.
-		if err := s.fallbackToEndpoint(ctx, reqCtx, s.director.GetRandomDecodeEndpoint(), 0); err != nil {
-			return err
+		// The session stays on one pod for its lifetime, so the upgrade is its
+		// only routing decision: schedule it like any other request. With no
+		// body, only header- and metrics-derived signals apply.
+		reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
+		reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
+		body := &fwkrequest.InferenceRequestBody{Model: websocketUpgradeModel(reqCtx)}
+		var directorErr error
+		reqCtx, directorErr = s.director.HandleRequest(ctx, reqCtx, body)
+		if directorErr != nil {
+			return directorErr
 		}
+		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
+		reqCtx.Request.inboundHeaders = nil
+		reqCtx.Request.duplicateInbound = nil
+		// Count the upgrade in the request counter, like the body path; the
+		// zero body size stays out of the size histogram, and eviction
+		// tracking is bounded by the ext_proc stream, not the session.
+		fairnessID, _ := extractFairnessAndPriority(reqCtx)
+		metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
 		reqCtx.requestState = requestResponseProcessingSkipped
 		return nil
+	}
+
+	// an EoS in the request headers means this request has no body or trailers.
+	if req.RequestHeaders.GetEndOfStream() {
+		// We will route this request to a random endpoint as this is assumed to just be a GET
+		// More context: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/526
+		// The above PR will address endpoint admission, but currently any request without a body will be
+		// routed to a random upstream endpoint.
+		return s.fallbackToRandomEndpoint(ctx, reqCtx, 0)
 	}
 
 	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
@@ -183,24 +216,20 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	return nil
 }
 
-// rejectDisallowedGRPCMethod returns a Forbidden error for a gRPC call to a
-// method that no parser claims and the allowlist does not name. It runs before
-// a responder or the bodyless fallback can route the request.
-func (s *StreamingServer) rejectDisallowedGRPCMethod(ctx context.Context, reqCtx *RequestContext) error {
-	hasContentType := reqCtx.Request.grpcContentType
-	hasTETrailers := reqCtx.Request.grpcTETrailers
-	if !hasContentType && !hasTETrailers {
-		return nil
+// websocketUpgradeModel returns the client-facing model from the ?model=
+// path query. The rewrite header stays in TargetModelName as the target, so
+// the request counter keeps both labels like the body path; the Director
+// fills an empty TargetModelName from the returned model.
+func websocketUpgradeModel(reqCtx *RequestContext) string {
+	rawPath := reqCtx.Request.Headers[":path"]
+	if rawPath == "" {
+		return ""
 	}
-	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
-	if !hasContentType && !grpcframe.HasPackageQualifiedMethodPath(path) {
-		return nil
+	parsed, err := url.Parse(rawPath)
+	if err != nil {
+		return ""
 	}
-	if s.parserRegistry.AllowsGRPCMethod(path) {
-		return nil
-	}
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
-	return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
+	return parsed.Query().Get("model")
 }
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {

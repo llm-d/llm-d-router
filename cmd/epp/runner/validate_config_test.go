@@ -87,6 +87,14 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: ` + ref + "\n"
 	}
 
+	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
+			"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: slices
+`
+
 	tests := []struct {
 		name                string
 		configText          string
@@ -95,6 +103,7 @@ func TestValidateConfig(t *testing.T) {
 		endpointSelector    string
 		endpointTargetPorts []int
 		objectivesFile      string
+		allowAlpha          bool
 		wantErr             string
 	}{
 		{
@@ -167,6 +176,13 @@ func TestValidateConfig(t *testing.T) {
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
+		{
+			// A Kubernetes-backed discovery plugin runs under the controller
+			// manager, so validation accepts it without pool-name.
+			name:       "kubernetes_backed_discovery_plugin",
+			configText: kubernetesDiscoveryConfig,
+			allowAlpha: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -185,6 +201,7 @@ func TestValidateConfig(t *testing.T) {
 			}
 			opts.EndpointTargetPorts = tc.endpointTargetPorts
 			opts.ObjectivesFile = tc.objectivesFile
+			opts.AllowExperimentalPlugins = tc.allowAlpha
 			opts.ValidateConfig = true
 
 			r := NewRunner()
