@@ -87,6 +87,14 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: ` + ref + "\n"
 	}
 
+	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
+			"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: slices
+`
+
 	tests := []struct {
 		name                string
 		configText          string
@@ -95,7 +103,7 @@ func TestValidateConfig(t *testing.T) {
 		endpointSelector    string
 		endpointTargetPorts []int
 		objectivesFile      string
-		allowExperimental   bool
+		allowAlpha          bool
 		wantErr             string
 	}{
 		{
@@ -173,8 +181,15 @@ func TestValidateConfig(t *testing.T) {
 			configText: strings.Replace(peersConfig("peers"), "- type: approx-prefix-cache-producer",
 				"- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+"\n- type: approx-prefix-cache-producer", 1) +
 				"    endpoints:\n      pluginRef: file-disc\n",
-			poolNamespace:     "peer-ns",
-			allowExperimental: true,
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+		},
+		{
+			// A Kubernetes-backed discovery plugin runs under the controller
+			// manager, so validation accepts it without pool-name.
+			name:       "kubernetes_backed_discovery_plugin",
+			configText: kubernetesDiscoveryConfig,
+			allowAlpha: true,
 		},
 	}
 
@@ -194,8 +209,8 @@ func TestValidateConfig(t *testing.T) {
 			}
 			opts.EndpointTargetPorts = tc.endpointTargetPorts
 			opts.ObjectivesFile = tc.objectivesFile
+			opts.AllowExperimentalPlugins = tc.allowAlpha
 			opts.ValidateConfig = true
-			opts.AllowExperimentalPlugins = tc.allowExperimental
 
 			r := NewRunner()
 			rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)

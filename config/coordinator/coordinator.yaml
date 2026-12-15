@@ -121,6 +121,10 @@ server:
   # env: COORDINATOR_SERVER_BODY_FIELDS_SANITIZATION_POLICY
   # body_fields_sanitization_policy: strip
 
+  # http_allowed_paths adds exact HTTP passthrough paths. Use the same
+  # paths in requestHandler.httpAllowedPaths on the EPP.
+  # http_allowed_paths: []
+  #
   # grpc_allowed_methods names gRPC methods that the coordinator forwards to
   # the gateway in addition to the generate methods that it serves and the
   # health checks (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,

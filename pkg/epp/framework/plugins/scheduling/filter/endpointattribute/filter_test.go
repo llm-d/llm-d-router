@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -41,13 +42,13 @@ func TestEndpointAttributeFilterFactory(t *testing.T) {
 	}{
 		{
 			name: "valid threshold with defaulted onMissing",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "LessThan", "value": 10}}}`,
 		},
 		{
 			name: "valid threshold with explicit policies",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"onMissing": "Fail", "fallbackOnEmpty": true,
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "GreaterThanOrEqual", "value": 0.5}}}`,
@@ -56,11 +57,11 @@ func TestEndpointAttributeFilterFactory(t *testing.T) {
 			name: "missing attribute",
 			parameters: `{"algorithm": {"type": "threshold",
 				"threshold": {"operator": "LessThan", "value": 10}}}`,
-			wantErr: "attribute",
+			wantErr: "attributeKey",
 		},
 		{
 			name: "attribute and producer set separately",
-			parameters: `{"attribute": "GPUUtilization", "producer": "dcgm-extractor",
+			parameters: `{"attributeKey": "GPUUtilization", "producer": "dcgm-extractor",
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "LessThan", "value": 0.8}}}`,
 		},
@@ -68,44 +69,44 @@ func TestEndpointAttributeFilterFactory(t *testing.T) {
 			// Guards the silent regression: the combined spelling built a key
 			// matching nothing, so the filter kept every endpoint without error.
 			name: "combined Attribute/Producer spelling is rejected",
-			parameters: `{"attribute": "GPUUtilization/dcgm-extractor",
+			parameters: `{"attributeKey": "GPUUtilization/dcgm-extractor",
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "LessThan", "value": 0.8}}}`,
-			wantErr: `split it into attribute: "GPUUtilization" and producer: "dcgm-extractor"`,
+			wantErr: `split it into attributeKey: "GPUUtilization" and producer: "dcgm-extractor"`,
 		},
 		{
 			name: "explicit empty producer allows a slash in the attribute name",
-			parameters: `{"attribute": "llm-d.ai/multicluster-queue-size", "producer": "",
+			parameters: `{"attributeKey": "llm-d.ai/multicluster-queue-size", "producer": "",
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "LessThan", "value": 10}}}`,
 		},
 		{
 			name: "invalid onMissing",
-			parameters: `{"attribute": "num_requests_running", "onMissing": "Maybe",
+			parameters: `{"attributeKey": "num_requests_running", "onMissing": "Maybe",
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "LessThan", "value": 10}}}`,
 			wantErr: "onMissing",
 		},
 		{
 			name:       "missing algorithm type",
-			parameters: `{"attribute": "num_requests_running"}`,
+			parameters: `{"attributeKey": "num_requests_running"}`,
 			wantErr:    "algorithm.type",
 		},
 		{
 			name: "unsupported algorithm type",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile"}}`,
 			wantErr: "algorithm.type",
 		},
 		{
 			name: "missing threshold block",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "threshold"}}`,
 			wantErr: "algorithm.threshold",
 		},
 		{
 			name: "invalid threshold operator",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "threshold",
 					"threshold": {"operator": "Around", "value": 10}}}`,
 			wantErr: "threshold.operator",
@@ -271,7 +272,7 @@ func TestEndpointAttributeFilterFilter(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			filter, err := NewEndpointAttributeFilter("test-filter", parameters{
-				Attribute:       testAttribute,
+				AttributeKey:    testAttribute,
 				OnMissing:       test.onMissing,
 				FallbackOnEmpty: test.fallbackOnEmpty,
 				Algorithm: algorithmParameters{
@@ -300,7 +301,7 @@ func TestEndpointAttributeFilterFilter(t *testing.T) {
 // extractor. Resolving to the wrong producer makes the filter miss every
 // endpoint and silently degrade to a no-op.
 func TestFilterReadsAttributeOfNamedProducer(t *testing.T) {
-	params := `{"attribute": "GPUUtilization", "producer": "dcgm-extractor",
+	params := `{"attributeKey": "GPUUtilization", "producer": "dcgm-extractor",
 		"onMissing": "Fail",
 		"algorithm": {"type": "threshold",
 			"threshold": {"operator": "LessThan", "value": 0.8}}}`
@@ -331,6 +332,13 @@ func TestFilterReadsAttributeOfNamedProducer(t *testing.T) {
 // Factory validation tests for the new algorithms (range, topK, percentile)
 // ---------------------------------------------------------------------------
 
+func TestEndpointAttributeFilterRejectsAttributeParameter(t *testing.T) {
+	decoder := fwkplugin.StrictDecoder(json.RawMessage(`{"attribute": "RunningRequestsSize",
+		"algorithm": {"type": "threshold", "threshold": {"operator": "LessThan", "value": 10}}}`))
+	_, err := EndpointAttributeFilterFactory("test-filter", decoder, nil)
+	require.ErrorContains(t, err, `unknown field "attribute"`)
+}
+
 func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -340,25 +348,25 @@ func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 		// range
 		{
 			name: "valid range",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "range",
 					"range": {"min": 0, "max": 100}}}`,
 		},
 		{
 			name: "range with equal min and max",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "range",
 					"range": {"min": 50, "max": 50}}}`,
 		},
 		{
 			name: "range missing block",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "range"}}`,
 			wantErr: "algorithm.range",
 		},
 		{
 			name: "range min greater than max",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "range",
 					"range": {"min": 100, "max": 0}}}`,
 			wantErr: "min <= max",
@@ -366,32 +374,32 @@ func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 		// topK
 		{
 			name: "valid topK higherIsBetter",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "topK",
 					"topK": {"k": 3, "higherIsBetter": true}}}`,
 		},
 		{
 			name: "valid topK lowerIsBetter",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "topK",
 					"topK": {"k": 2, "higherIsBetter": false}}}`,
 		},
 		{
 			name: "topK missing block",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "topK"}}`,
 			wantErr: "algorithm.topK",
 		},
 		{
 			name: "topK zero k",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "topK",
 					"topK": {"k": 0, "higherIsBetter": true}}}`,
 			wantErr: "positive integer",
 		},
 		{
 			name: "topK negative k",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "topK",
 					"topK": {"k": -1, "higherIsBetter": true}}}`,
 			wantErr: "positive integer",
@@ -400,7 +408,7 @@ func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 			// Guards the silent inversion: a plain bool decodes an omitted
 			// higherIsBetter to false, opposite of the documented default.
 			name: "topK missing higherIsBetter",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "topK",
 					"topK": {"k": 3}}}`,
 			wantErr: "topK.higherIsBetter is required",
@@ -408,32 +416,32 @@ func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 		// percentile
 		{
 			name: "valid percentile higherIsBetter",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile",
 					"percentile": {"percentile": 25, "higherIsBetter": true}}}`,
 		},
 		{
 			name: "valid percentile lowerIsBetter",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile",
 					"percentile": {"percentile": 75, "higherIsBetter": false}}}`,
 		},
 		{
 			name: "percentile missing block",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile"}}`,
 			wantErr: "algorithm.percentile",
 		},
 		{
 			name: "percentile below zero",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile",
 					"percentile": {"percentile": -1, "higherIsBetter": true}}}`,
 			wantErr: "[0, 100]",
 		},
 		{
 			name: "percentile above 100",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile",
 					"percentile": {"percentile": 101, "higherIsBetter": true}}}`,
 			wantErr: "[0, 100]",
@@ -442,7 +450,7 @@ func TestEndpointAttributeFilterFactoryNewAlgorithms(t *testing.T) {
 			// Same silent-inversion guard as topK: higherIsBetter has no safe
 			// default under Go's bool zero value, so omission is rejected.
 			name: "percentile missing higherIsBetter",
-			parameters: `{"attribute": "num_requests_running",
+			parameters: `{"attributeKey": "num_requests_running",
 				"algorithm": {"type": "percentile",
 					"percentile": {"percentile": 25}}}`,
 			wantErr: "percentile.higherIsBetter is required",
@@ -529,7 +537,7 @@ func TestEndpointAttributeFilterRange(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			filter, err := NewEndpointAttributeFilter("test-filter", parameters{
-				Attribute:       testAttribute,
+				AttributeKey:    testAttribute,
 				OnMissing:       test.onMissing,
 				FallbackOnEmpty: test.fallbackOnEmpty,
 				Algorithm: algorithmParameters{
@@ -700,7 +708,7 @@ func TestEndpointAttributeFilterTopK(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			filter, err := NewEndpointAttributeFilter("test-filter", parameters{
-				Attribute:       testAttribute,
+				AttributeKey:    testAttribute,
 				OnMissing:       test.onMissing,
 				FallbackOnEmpty: test.fallbackOnEmpty,
 				Algorithm: algorithmParameters{
@@ -867,7 +875,7 @@ func TestEndpointAttributeFilterPercentile(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			filter, err := NewEndpointAttributeFilter("test-filter", parameters{
-				Attribute:       testAttribute,
+				AttributeKey:    testAttribute,
 				OnMissing:       test.onMissing,
 				FallbackOnEmpty: test.fallbackOnEmpty,
 				Algorithm: algorithmParameters{
@@ -924,7 +932,7 @@ func TestPercentileRankFloatBoundary(t *testing.T) {
 
 			higherIsBetter := true
 			filter, err := NewEndpointAttributeFilter("test-filter", parameters{
-				Attribute: testAttribute,
+				AttributeKey: testAttribute,
 				Algorithm: algorithmParameters{
 					Type: algorithmPercentile,
 					Percentile: &percentileParameters{

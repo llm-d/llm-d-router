@@ -283,6 +283,7 @@ func (fc *FlowController) EnqueueAndWait(
 	req flowcontrol.FlowControlRequest,
 ) (types.QueueOutcome, error) {
 	reqBytes := req.ByteSize()
+	isResumed := req.Resumed()
 
 	// Capture the logical enqueue time before acquiring the flow. The band's TTL is only available
 	// from the acquired connection, but time spent acquiring it still counts against the queue budget.
@@ -293,22 +294,15 @@ func (fc *FlowController) EnqueueAndWait(
 	flowKey, err := fc.withConnectionWithFallback(req, func(conn contracts.ActiveFlowConnection, effectiveReq flowcontrol.FlowControlRequest) error {
 		effectiveFlowKey := effectiveReq.FlowKey()
 		priority := strconv.Itoa(effectiveFlowKey.Priority)
-		metrics.IncFlowControlQueueSize(
-			effectiveFlowKey.ID, priority,
-			effectiveReq.InferencePoolName(),
-			effectiveReq.ModelName(), effectiveReq.TargetModelName())
-		defer metrics.DecFlowControlQueueSize(
-			effectiveFlowKey.ID, priority,
-			effectiveReq.InferencePoolName(),
-			effectiveReq.ModelName(), effectiveReq.TargetModelName())
-		metrics.AddFlowControlQueueBytes(
+		queue := metrics.TrackFlowControlQueue(
 			effectiveFlowKey.ID, priority,
 			effectiveReq.InferencePoolName(),
 			effectiveReq.ModelName(), effectiveReq.TargetModelName(), reqBytes)
-		defer metrics.SubFlowControlQueueBytes(
-			effectiveFlowKey.ID, priority,
-			effectiveReq.InferencePoolName(),
-			effectiveReq.ModelName(), effectiveReq.TargetModelName(), reqBytes)
+		defer queue.Stop()
+		if isResumed {
+			metrics.IncFlowControlResumedQueueSize(priority, effectiveReq.InferencePoolName())
+			defer metrics.DecFlowControlResumedQueueSize(priority, effectiveReq.InferencePoolName())
+		}
 
 		bandDefaultRequestTTL, bandDefaultRequestTTLSet := conn.DefaultRequestTTL()
 		reqCtx, cancel, saturationTTL := fc.createRequestContext(
@@ -354,7 +348,11 @@ func (fc *FlowController) EnqueueAndWait(
 			"requestID", req.ID(), "flowKey", flowKey, "outcome", finalOutcome, "err", err)
 	}
 
-	metrics.IncFlowControlRequestsTotal(finalOutcome.String(), strconv.Itoa(flowKey.Priority), req.InferencePoolName())
+	priorityStr := strconv.Itoa(flowKey.Priority)
+	metrics.IncFlowControlRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
+	if isResumed {
+		metrics.IncFlowControlResumedRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
+	}
 
 	return finalOutcome, err
 }

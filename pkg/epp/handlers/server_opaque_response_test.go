@@ -282,6 +282,11 @@ func passthroughRegistryFor(parser fwkrh.Parser) *ParserRegistry {
 		panic(err)
 	}
 	registry.SetGRPCMethodAllowlist(methods)
+	paths, err := reqcommon.NewHTTPPathAllowlist([]string{"/v1/raw"})
+	if err != nil {
+		panic(err)
+	}
+	registry.SetHTTPPathAllowlist(paths)
 	return registry
 }
 

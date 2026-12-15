@@ -262,7 +262,7 @@ type RequestContext struct {
 	// as the status on the end-of-stream response headers, so response
 	// plugins classify the request as they would a response with that status.
 	ResponseStreamErrorStatus int
-	requestRunning            bool
+	runningRequestsGauge      prometheus.Gauge
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -578,12 +578,8 @@ func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCau
 // grpcStatusFromTrailers returns the grpc-status value the response trailers
 // carry, or "" when they carry none.
 func grpcStatusFromTrailers(trailers *extProcPb.HttpTrailers) string {
-	if trailers == nil || trailers.GetTrailers() == nil {
-		return ""
-	}
-
 	for _, header := range trailers.GetTrailers().GetHeaders() {
-		if header.Key == grpcframe.HeaderStatus {
+		if header.GetKey() == grpcframe.HeaderStatus {
 			return envoy.GetHeaderValue(header)
 		}
 	}
@@ -824,8 +820,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				span.SetStatus(otelcodes.Error, reqCtx.responseStatusCode)
 			}
 		}
-		if reqCtx.requestRunning {
-			metrics.DecRunningRequests(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+		if reqCtx.runningRequestsGauge != nil {
+			reqCtx.runningRequestsGauge.Dec()
 		}
 
 		// If we scheduled a pod (TargetPod != nil) but never marked the response  as complete (e.g. error, disconnect,
@@ -887,7 +883,15 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			return status.Errorf(codes.Unknown, "cannot receive stream request: %v", recvErr)
 		}
 
-		switch v := req.Request.(type) {
+		// An in-process caller can pass a typed nil in the request oneof.
+		switch req.GetRequest() {
+		case (*extProcPb.ProcessingRequest_RequestHeaders)(nil), (*extProcPb.ProcessingRequest_RequestBody)(nil),
+			(*extProcPb.ProcessingRequest_RequestTrailers)(nil), (*extProcPb.ProcessingRequest_ResponseHeaders)(nil),
+			(*extProcPb.ProcessingRequest_ResponseBody)(nil), (*extProcPb.ProcessingRequest_ResponseTrailers)(nil):
+			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
+		}
+
+		switch v := req.GetRequest().(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
 			if headersReceived || requestEnded || buf != nil {
 				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
@@ -1155,7 +1159,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
 			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
 			// An opaque response completes here so its parser still gets the final call with an empty body.
-			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
+			if v.ResponseHeaders.GetEndOfStream() && reqCtx.opaqueResponse {
 				reqCtx.responseComplete = true
 				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
 				s.HandleResponseBody(ctx, reqCtx, nil, true)
@@ -1165,8 +1169,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx.responseProcessingDuration += time.Since(respHeadersReceivedAt)
 
 		case *extProcPb.ProcessingRequest_ResponseBody:
-			endOfStream := v.ResponseBody.EndOfStream
-			chunk := v.ResponseBody.Body
+			endOfStream := v.ResponseBody.GetEndOfStream()
+			chunk := v.ResponseBody.GetBody()
 
 			switch {
 			case reqCtx.modelServerStreaming:
@@ -1238,6 +1242,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			if !wasComplete && len(reqCtx.respBodyResp) == 0 && reqCtx.Response.DynamicMetadata != nil {
 				reqCtx.respTrailerResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
 			}
+		default:
+			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
 		}
 
 		// Handle the err and fire an immediate response.
@@ -1567,8 +1573,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		logger.V(logutil.DEFAULT).Info("EPP sent request body response(s) to proxy", "modelName", r.IncomingModelName, "targetModelName", r.TargetModelName)
 		r.requestState = bodyRequestResponsesComplete
 		fairnessID, priority := extractFairnessAndPriority(r)
-		metrics.IncRunningRequests(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
-		r.requestRunning = true
+		r.runningRequestsGauge = metrics.TrackRunningRequest(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
 		// Dump the response so a new stream message can begin
 		r.reqBodyResp = nil
 		r.releaseRequestBody()

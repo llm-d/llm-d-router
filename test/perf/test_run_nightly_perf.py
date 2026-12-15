@@ -603,7 +603,6 @@ class TargetTests(OfflineTestCase):
         parity_plugins = yaml.safe_load(parity["router"]["epp"].pop("pluginsCustomConfig").popitem()[1])
         baseline["router"]["epp"].pop("pluginsConfigFile")
         parity["router"]["epp"].pop("pluginsConfigFile")
-        self.assertEqual(parity["router"]["epp"]["flags"].pop("allow-experimental-plugins"), "true")
         self.assertEqual(parity, baseline)
 
         swapped = {"queue-scorer": "ea-queue-scorer", "kv-cache-utilization-scorer": "ea-kv-cache-scorer"}

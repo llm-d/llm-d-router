@@ -21,9 +21,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	nethttp "net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -103,4 +110,38 @@ func TestDatasource(t *testing.T) {
 	}, nil)
 	_, err = source.Poll(ctx, endpoint)
 	assert.NotNil(t, err, "expected to fail polling for metrics")
+}
+
+// sharedScrapeTTL reaches the HTTP source: endpoints that resolve to the same
+// URL share one scrape per TTL, and invalid values are rejected.
+func TestMetricsDataSourceFactory_SharedScrapeTTL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 1\n")
+	}))
+	defer srv.Close()
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+
+	p, err := MetricsDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(`{"interval":"1s","sharedScrapeTTL":"500ms"}`)), nil)
+	require.NoError(t, err)
+	src := p.(fwkdl.PollingDispatcher)
+	for i := range 2 {
+		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:          types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", i)},
+			MetricsHost: net.JoinHostPort(host, port),
+		}, fwkdl.NewMetrics())
+		require.NoError(t, src.Dispatch(t.Context(), ep))
+	}
+	assert.Equal(t, int32(1), hits.Load(), "two endpoints behind one URL share one scrape")
+
+	for _, params := range []string{
+		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
+		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
+		`{"sharedScrapeTTL":"500ms"}`,
+	} {
+		_, err := MetricsDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		assert.Error(t, err, params)
+	}
 }

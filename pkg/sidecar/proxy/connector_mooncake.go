@@ -43,6 +43,8 @@ const (
 	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
 )
 
+var mooncakeBootstrapClient = &http.Client{CheckRedirect: reqcommon.RejectRedirect}
+
 func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running Mooncake protocol", "url", prefillPodHostPort)
@@ -284,7 +286,7 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 	if err != nil {
 		return nil, fmt.Errorf("failed to get mooncake bootstrap request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := mooncakeBootstrapClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query bootstrap endpoint: %w", err)
 	}
