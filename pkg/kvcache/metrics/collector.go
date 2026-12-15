@@ -123,6 +123,13 @@ var (
 			"Total number of KV-cache store events skipped before prefix indexing",
 			compbasemetrics.ALPHA),
 	}, []string{cacheKindLabel, reasonLabel})
+	// KVEventWindowHashes counts individual hashes, including partially resolved stores.
+	KVEventWindowHashes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_window_hashes_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Sliding-window store hashes by indexing result (added, unresolved, add_error)",
+			compbasemetrics.ALPHA),
+	}, []string{"result"})
 	// KVEventRemovalsSkipped counts removals for groups excluded from prefix
 	// indexing.
 	KVEventRemovalsSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -280,7 +287,7 @@ func Collectors() []prometheus.Collector {
 		Admissions, Evictions,
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
 		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded,
-		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
+		KVEventWindowHashes, KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,

@@ -59,6 +59,7 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"MaxPodHitCount", MaxPodHitCount},
 		{"DedupRemovedHashesSuppressed", DedupRemovedHashesSuppressed},
 		{"DedupRemovedHashesForwarded", DedupRemovedHashesForwarded},
+		{"KVEventWindowHashes", KVEventWindowHashes},
 		{"KVEventStoresSkipped", KVEventStoresSkipped},
 		{"KVEventRemovalsSkipped", KVEventRemovalsSkipped},
 		{"KVEventUnknownTagsSkipped", KVEventUnknownTagsSkipped},
@@ -88,7 +89,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	// subsystem with the kv_cache_events prefix.
 	reg := prometheus.NewRegistry()
 	kvevents := []prometheus.Collector{
-		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
+		KVEventWindowHashes, KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived,
 		ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration, PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
@@ -104,6 +105,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	ZMQErrors.WithLabelValues("pod-a", "recv").Inc()
 	LiveOnlySubscribers.Set(1)
 	SnapshotLoadDuration.Observe(1)
+	KVEventWindowHashes.WithLabelValues("added").Inc()
 	KVEventStoresSkipped.WithLabelValues("sliding_window", "unsupported_cache_kind").Inc()
 	KVEventRemovalsSkipped.WithLabelValues("sliding_window", "unsupported_cache_kind").Inc()
 	KVEventUnknownTagsSkipped.WithLabelValues("BlockInactive").Inc()
@@ -131,6 +133,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 		"llm_d_epp_kv_cache_events_zmq_errors_total",
 		"llm_d_epp_kv_cache_events_live_only_subscribers",
 		"llm_d_epp_kv_cache_events_snapshot_load_duration_seconds",
+		"llm_d_epp_kv_cache_events_window_hashes_total",
 		"llm_d_epp_kv_cache_events_stores_skipped_total",
 		"llm_d_epp_kv_cache_events_removals_skipped_total",
 		"llm_d_epp_kv_cache_events_unknown_tags_skipped_total",

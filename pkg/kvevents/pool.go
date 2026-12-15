@@ -1040,6 +1040,10 @@ type windowStore struct {
 // Hashes the prefix index does not map are left out.
 func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIdentifier string, modelSeed uint64) {
 	for _, s := range stores {
+		if len(s.hashes) == 0 {
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(KVCacheSpecKindSlidingWindow), "empty_window_hashes").Inc()
+			continue
+		}
 		var hashes []uint64
 		var engineKeys, requestKeys []kvblock.BlockHash
 		for _, hash := range s.hashes {
@@ -1052,15 +1056,18 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 			engineKeys = append(engineKeys, engineKey)
 			requestKeys = append(requestKeys, rk)
 		}
+		metrics.KVEventWindowHashes.WithLabelValues("unresolved").Add(float64(len(s.hashes) - len(requestKeys)))
 		if len(requestKeys) == 0 {
 			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks").Inc()
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
+			metrics.KVEventWindowHashes.WithLabelValues("add_error").Add(float64(len(requestKeys)))
 			log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add sliding-window store to the window index",
 				"podIdentifier", podIdentifier)
 			continue
 		}
+		metrics.KVEventWindowHashes.WithLabelValues("added").Add(float64(len(requestKeys)))
 		p.dedup.trackStore(s.scope, hashes)
 	}
 }

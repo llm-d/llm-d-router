@@ -401,3 +401,41 @@ func TestWindowIndex_LargerEngineBlockSkipped(t *testing.T) {
 	requireGroups(ctx, t, idx, keys, 0)
 	requireGroups(ctx, t, pool.WindowIndex(), keys)
 }
+
+func TestWindowIndex_EmptyStoreSkipped(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	pool, _, _ := newWindowTestPool(t)
+	window := 16
+	empty := metrics.KVEventStoresSkipped.WithLabelValues(string(KVCacheSpecKindSlidingWindow), "empty_window_hashes")
+	unresolved := metrics.KVEventStoresSkipped.WithLabelValues(string(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks")
+	beforeEmpty, beforeUnresolved := counterValue(t, empty), counterValue(t, unresolved)
+
+	process(ctx, pool, groupStore(0, KVCacheSpecKindSlidingWindow, &window, makeTokens(64), nil, 0))
+
+	assert.Equal(t, 1.0, counterValue(t, empty)-beforeEmpty)
+	assert.Equal(t, 0.0, counterValue(t, unresolved)-beforeUnresolved)
+}
+
+func TestWindowIndex_PartialStoreHashes(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	pool, _, tp := newWindowTestPool(t)
+	window := 64
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 3900)
+	added := metrics.KVEventWindowHashes.WithLabelValues("added")
+	missing := metrics.KVEventWindowHashes.WithLabelValues("unresolved")
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(string(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks")
+	beforeAdded, beforeMissing, beforeSkipped := counterValue(t, added), counterValue(t, missing), counterValue(t, skipped)
+
+	process(ctx, pool,
+		groupStore(0, KVCacheSpecKindFullAttention, nil, tokens[:48], engineKeys[:3], 0),
+		groupStore(1, KVCacheSpecKindSlidingWindow, &window, tokens, engineKeys, 0))
+
+	assert.Equal(t, 3.0, counterValue(t, added)-beforeAdded)
+	assert.Equal(t, 1.0, counterValue(t, missing)-beforeMissing)
+	assert.Equal(t, 0.0, counterValue(t, skipped)-beforeSkipped)
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, windowTestModel, nil)
+	require.NoError(t, err)
+	requireGroups(ctx, t, pool.WindowIndex(), keys[:3], 1)
+	requireGroups(ctx, t, pool.WindowIndex(), keys[3:])
+}
