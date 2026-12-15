@@ -112,6 +112,15 @@ type ResponseBodyProcessor interface {
 	ResponseBody(ctx context.Context, request *fwksched.InferenceRequest, response *Response, targetEndpoint *datalayer.EndpointMetadata)
 }
 
+// ResponseBodyEndOfStreamOnly is an optional capability interface a
+// ResponseBodyProcessor may implement to declare that it only acts on
+// EndOfStream callbacks. When every registered ResponseBodyProcessor returns
+// true, the director skips creating the per-request async queue and goroutine
+// on intermediate chunks and invokes plugins synchronously at EndOfStream.
+type ResponseBodyEndOfStreamOnly interface {
+	ResponseBodyEndOfStreamOnly() bool
+}
+
 // DataProducer is implemented by data producers which produce data from different sources.
 // Produce is called by the director before scheduling requests, in the phase
 // the producer is assigned to; see DataProducerPhase.

@@ -76,11 +76,12 @@ const (
 )
 
 var (
-	_ requesthandling.RequestHeaderProcessor  = &Plugin{}
-	_ requesthandling.ResponseHeaderProcessor = &Plugin{}
-	_ requesthandling.ResponseBodyProcessor   = &Plugin{}
-	_ requesthandling.RequestAbandoned        = &Plugin{}
-	_ plugin.ProducerPlugin                   = &Plugin{}
+	_ requesthandling.RequestHeaderProcessor      = &Plugin{}
+	_ requesthandling.ResponseHeaderProcessor     = &Plugin{}
+	_ requesthandling.ResponseBodyProcessor       = &Plugin{}
+	_ requesthandling.ResponseBodyEndOfStreamOnly = &Plugin{}
+	_ requesthandling.RequestAbandoned            = &Plugin{}
+	_ plugin.ProducerPlugin                       = &Plugin{}
 )
 
 // teamState is the mutable accounting for one team contract.
@@ -397,6 +398,11 @@ func (p *Plugin) RequestAbandoned(_ context.Context, request *scheduling.Inferen
 		return
 	}
 	p.finish(request.RequestID, nil)
+}
+
+// ResponseBodyEndOfStreamOnly implements requesthandling.ResponseBodyEndOfStreamOnly.
+func (p *Plugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody settles the reservation at end of stream; see settled.

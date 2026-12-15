@@ -81,6 +81,11 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 	return nil
 }
 
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (a *ThunderAgent) ResponseBodyEndOfStreamOnly() bool {
+	return true
+}
+
 // ResponseBody settles a completed turn: it removes the turn's own in-flight
 // estimate and replaces the session's committed tokens with the usage total.
 // With no usage, the turn's byte estimate stands in for it, except when the
