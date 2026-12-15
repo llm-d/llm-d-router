@@ -395,8 +395,9 @@ func holdsOneFrame(shape sseShape, n int) bool {
 // fold state kept beside it (the reply envelope and usage block, and the streamed
 // choice's overhead). The reply never holds more than a buffered one would, so a
 // smaller buffered estimate is reserved instead, and the per-request cap bounds
-// it like any reservation. The reservation is also the reply's frame cap and
-// ceiling (see maxFrameBytes).
+// it like any reservation. The reservation is also the reply's per-frame cap
+// (see maxFrameBytes); the ceiling that bounds its relayed content is the
+// buffered estimate, not this smaller reservation (see tryForceStream).
 func (b *forceStreamBudget) frameReservation(estimate int64, estimated bool) int64 {
 	hold := int64(forceStreamFrameBytes + forceStreamBaseOverheadBytes + forceStreamPerChoiceOverheadBytes)
 	if estimated && estimate < hold {
@@ -850,11 +851,13 @@ func initialScanBuf(frameCap int) int {
 // the per-request ceiling. A frame that cannot be parsed or a read failure is an
 // upstream fault; exceeding the ceiling returns errForceStreamCeiling; an error
 // frame returns a forceStreamUpstreamError carrying it. generated is the
-// reservation for the generated reply, which the ceiling enforces; echoBytes adds
-// the Responses terminal-frame allowance (see maxFrameBytes). onFrame, when set,
-// runs after each frame that passes the error and lossy checks, before the
-// ceiling, so content it sends no longer counts toward the ceiling; its error
-// ends the scan.
+// reservation for the generated reply, which the frame cap enforces; echoBytes
+// adds the Responses terminal-frame allowance (see maxFrameBytes); ceiling bounds
+// the content the reply has relayed, held or sent. onFrame, when set, runs after
+// each frame that passes the error and lossy checks and before the ceiling, so a
+// frame that fills a frame of content is sent and released before the held-bytes
+// total is checked; the ceiling still counts that sent content, so sending does
+// not let the reply exceed it. onFrame's error ends the scan.
 func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, echoBytes, ceiling int64, onFrame func() error) error {
 	scanner := bufio.NewScanner(r)
 	frameCap := maxFrameBytes(reassembler.shape, generated, echoBytes)

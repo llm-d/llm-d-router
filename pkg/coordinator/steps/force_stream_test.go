@@ -3829,6 +3829,53 @@ func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
 	}
 }
 
+// TestForceStreamIncremental_RelayedBytesTripCeiling verifies the ceiling
+// bounds every content byte the reply relays, not only what it still holds: a
+// stream of small frames each well under a frame, whose total passes the
+// buffered estimate, trips the ceiling under incremental delivery where a
+// held-bytes check alone would relay it without bound.
+func TestForceStreamIncremental_RelayedBytesTripCeiling(t *testing.T) {
+	// max_tokens 1000 reserves 16*1000 + 256 + 2KiB, about 18KiB; 40 frames of
+	// 1000 content bytes are 40KiB, each under a frame.
+	frame := fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("x", 1000))
+	frames := append(append(append([]string(nil), committingHead...), slices.Repeat([]string{frame}, 40)...),
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "[DONE]")
+	stream := sse(frames...)
+	body := map[string]any{
+		"model": "m", "stream": false, "max_tokens": 1000,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+
+	// Buffered holds the content, so it trips the ceiling before writing anything
+	// and serves the request through the pass-through.
+	buffered := runDelivery(t, forceStreamDeliveryBuffered, reqcommon.PathChatCompletions, body, stream)
+	require.Equal(t, map[string]float64{coordmetrics.ForceStreamResultErrorCeiling: 1}, buffered.results,
+		"buffered delivery trips the held-bytes ceiling")
+	require.Equal(t, deliveryPassthrough, buffered.body, "buffered delivery serves the request through the pass-through")
+
+	// Incremental releases what it sends, so the bound must count relayed bytes:
+	// it commits on the first frame it sends, then aborts when the relayed total
+	// passes the ceiling.
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, stream, deliveryPassthrough, &calls)
+	step, reg := newDeliveryStep(t, upstream.URL, forceStreamDeliveryIncremental)
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-relayed-ceiling",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "m",
+		Stream:           false,
+		KVTransferParams: map[string]any{},
+		Body:             map[string]any{"model": "m", "stream": false, "max_tokens": 1000, "messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+		ResponseWriter:   httptest.NewRecorder(),
+	}
+	_, aborted := executeRecovering(context.Background(), step, reqCtx)
+	require.True(t, aborted, "the relayed-bytes ceiling cuts a committed reply that passes it")
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
+		"the ceiling past the commit is error_after_commit, not an unbounded relay")
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the reservation is released")
+}
+
 // TestForceStreamIncremental_FailedClientWriteAborts covers a committed reply
 // whose write to the client fails: the 200 and the earlier pieces are out, so
 // the fault is counted error_after_commit, the connection is cut rather than
@@ -3914,6 +3961,60 @@ func executeRecovering(ctx context.Context, step *DecodeStep, reqCtx *pipeline.R
 	}()
 	return step.Execute(ctx, reqCtx), false
 }
+
+// TestForceStreamIncremental_TruncatedWithEndedContextAborts pins the fault
+// classification: a fault that is not a read or write failure (here a truncated
+// stream) is error_after_commit and aborts even when the context ended, so a
+// shutdown or deadline coinciding with the stream cannot end the chunked body
+// cleanly without its tail.
+func TestForceStreamIncremental_TruncatedWithEndedContextAborts(t *testing.T) {
+	// More than a frame of content so the reply commits, then the stream ends
+	// with no terminal marker.
+	stream := fillStream(committingHead, committingFill)
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, stream, "", &calls)
+	step, reg := newDeliveryStep(t, upstream.URL, forceStreamDeliveryIncremental)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// The context ends during the reply, but the fault is the truncated stream,
+	// not the write.
+	w := &cancelOnSuccessfulWriteWriter{failingWriter: failingWriter{header: http.Header{}}, cancel: cancel}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-truncated-canceled",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "m",
+		Stream:           false,
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "m", "stream": false,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: w,
+	}
+
+	_, aborted := executeRecovering(ctx, step, reqCtx)
+	require.True(t, aborted, "a truncated stream past the commit aborts, even with an ended context")
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
+		"a non-write fault is error_after_commit, not a client cancellation")
+	require.EqualValues(t, 1, calls.Load(), "a committed reply is not re-sent")
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the reservation is released")
+}
+
+// cancelOnSuccessfulWriteWriter cancels the request context on its first write
+// and succeeds, standing in for a shutdown or deadline that ends the context
+// while the upstream stream is still being folded.
+type cancelOnSuccessfulWriteWriter struct {
+	failingWriter
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (w *cancelOnSuccessfulWriteWriter) Write(b []byte) (int, error) {
+	w.once.Do(w.cancel)
+	return len(b), nil
+}
+
+func (w *cancelOnSuccessfulWriteWriter) Flush() {}
 
 // failAfterWriter accepts the first accept body writes, then fails them; with
 // accept at 2 the committing pieces reach the client and the next write fails,
