@@ -19,6 +19,8 @@ package latencypredictorclient
 import (
 	"context"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -1746,6 +1748,39 @@ func BenchmarkBulkPrediction(b *testing.B) {
 	})
 }
 
+// Durations too large for time.Duration must fall back to the defaults instead
+// of wrapping to a negative value.
+func TestConfigFromEnvIgnoresOverflowingDurations(t *testing.T) {
+	t.Setenv("LATENCY_FLUSH_INTERVAL_SEC", "10000000000")
+	t.Setenv("LATENCY_HTTP_TIMEOUT_SEC", "10000000000")
+	t.Setenv("LATENCY_METRICS_INTERVAL_SEC", "10000000000")
+	t.Setenv("LATENCY_COALESCE_WINDOW_MS", "10000000000000")
+
+	config := ConfigFromEnv()
+	defaults := DefaultConfig()
+
+	if config.FlushInterval != defaults.FlushInterval {
+		t.Errorf("FlushInterval = %v, want default %v", config.FlushInterval, defaults.FlushInterval)
+	}
+	if config.HTTPTimeout != defaults.HTTPTimeout {
+		t.Errorf("HTTPTimeout = %v, want default %v", config.HTTPTimeout, defaults.HTTPTimeout)
+	}
+	if config.MetricsRefreshInterval != defaults.MetricsRefreshInterval {
+		t.Errorf("MetricsRefreshInterval = %v, want default %v", config.MetricsRefreshInterval, defaults.MetricsRefreshInterval)
+	}
+	if config.CoalesceWindow != defaults.CoalesceWindow {
+		t.Errorf("CoalesceWindow = %v, want default %v", config.CoalesceWindow, defaults.CoalesceWindow)
+	}
+}
+
+func TestConfigFromEnvAcceptsLargestRepresentableSeconds(t *testing.T) {
+	t.Setenv("LATENCY_FLUSH_INTERVAL_SEC", "9223372036")
+
+	if got, want := ConfigFromEnv().FlushInterval, 9223372036*time.Second; got != want {
+		t.Errorf("FlushInterval = %v, want %v", got, want)
+	}
+}
+
 // Test to verify config loading from environment
 func TestConfigFromEnv(t *testing.T) {
 	// Save original env vars
@@ -2269,4 +2304,19 @@ func TestConfigurationHandling(t *testing.T) {
 	predictor.wg.Wait()
 
 	t.Log("✅ Configuration handling tests completed")
+}
+
+func TestPredictorRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer source.Close()
+
+	p := New(&Config{TrainingURL: source.URL, FlushInterval: time.Hour, MetricsRefreshInterval: time.Hour}, logr.Discard())
+	defer p.Stop(t.Context())
+	if _, err := p.GetMetrics(t.Context()); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected metrics redirect error, got %v", err)
+	}
 }

@@ -22,7 +22,9 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -81,6 +83,9 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 
 // ResponseBody settles a completed turn: it removes the turn's own in-flight
 // estimate and replaces the session's committed tokens with the usage total.
+// With no usage, the turn's byte estimate stands in for it, except when the
+// model server answered with an error status: a rejected turn allocated no KV,
+// so it leaves the committed tokens as they were.
 // Requests PreRequest did not charge are ignored.
 func (a *ThunderAgent) ResponseBody(_ context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, _ *datalayer.EndpointMetadata) {
 	if request == nil || response == nil || !response.EndOfStream {
@@ -107,12 +112,23 @@ func (a *ThunderAgent) ResponseBody(_ context.Context, request *fwksched.Inferen
 	switch {
 	case response.Usage.TotalTokens > 0:
 		s.committedTokens = int64(response.Usage.TotalTokens)
+	case isErrorStatus(response.Headers):
+		// The engine rejected the turn: no KV was allocated, so keep the footprint.
 	case estimate > s.committedTokens:
 		s.committedTokens = estimate
 	}
 	s.lastResponseAt = now
 	s.lastActivity = now
 	m.mu.Unlock()
+}
+
+// isErrorStatus reports whether the response headers carry a 4xx or 5xx status.
+func isErrorStatus(headers map[string]string) bool {
+	status := headers[reqcommon.PseudoHeaderStatus]
+	if status == "" {
+		status = headers[reqcommon.HeaderStatus]
+	}
+	return status != "" && errcommon.ModelServerStatusCode(status) != ""
 }
 
 func pickedEndpoint(schedulingResult *fwksched.SchedulingResult) fwksched.Endpoint {

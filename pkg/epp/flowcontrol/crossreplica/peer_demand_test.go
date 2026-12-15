@@ -66,7 +66,7 @@ func newPeerTestPublisher(t *testing.T) (*Publisher, *peerAggregateSyncer, *cloc
 	t.Helper()
 	syncer := &peerAggregateSyncer{fakeDemandSyncer: newFakeDemandSyncer(), peer: map[string]*bandDemand{}}
 	clk := clocktesting.NewFakeClock(time.Unix(0, 0))
-	return NewPublisher(syncer, twoBands(), "ns/pool", 20*time.Millisecond, time.Second, clk), syncer, clk
+	return NewPublisher(syncer, twoBands(), "ns/pool", "pool", 20*time.Millisecond, time.Second, clk), syncer, clk
 }
 
 func TestPeerDemand_ReportsPeersOnly(t *testing.T) {
@@ -220,7 +220,7 @@ func TestPeerDemand_GaugeReadsZeroForABandWithoutAValue(t *testing.T) {
 	metrics.Register()
 	const scope = "ns/gauge-reset"
 	syncer := &peerAggregateSyncer{fakeDemandSyncer: newFakeDemandSyncer(), peer: map[string]*bandDemand{}}
-	p := NewPublisher(syncer, twoBands(), scope, 20*time.Millisecond, time.Second, clocktesting.NewFakeClock(time.Unix(0, 0)))
+	p := NewPublisher(syncer, twoBands(), scope, "pool", 20*time.Millisecond, time.Second, clocktesting.NewFakeClock(time.Unix(0, 0)))
 	syncer.peer["100"] = &bandDemand{Requests: 5}
 	require.NoError(t, p.view.refresh(context.Background()))
 	require.InDelta(t, 5, peerQueuedGauge(t, "100", scope), 0)
@@ -244,12 +244,12 @@ func TestPublisher_BoundsTheReadAfterPublish(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		syncer := &blockedGetSyncer{fakeDemandSyncer: newFakeDemandSyncer()}
-		p := NewPublisher(syncer, twoBands(), "ns/pool", 20*time.Millisecond, time.Second, clock.RealClock{})
+		p := NewPublisher(syncer, twoBands(), "ns/pool", "pool", 20*time.Millisecond, time.Second, clock.RealClock{})
 		began := time.Now()
 
 		p.publishAll(t.Context())
 
-		assert.Equal(t, time.Second, time.Since(began), "the read gives up at the publish timeout")
-		assert.Equal(t, []string{key0, key100}, syncer.setKeys(), "the publish itself is unaffected")
+		assert.Equal(t, 2*time.Second, time.Since(began), "each read, the peer demand and the replicas gauges, gives up at the publish timeout")
+		assert.Equal(t, []string{key0, key100, bands}, syncer.setKeys(), "the publish itself is unaffected")
 	})
 }

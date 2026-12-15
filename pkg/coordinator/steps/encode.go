@@ -181,7 +181,7 @@ func (s *EncodeStep) executeOne(
 ) (map[string]any, http.Header, error) {
 	logger = logger.WithValues("index", index)
 
-	bodyBytes, err := reqcommon.MarshalRequestBody(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		err = fmt.Errorf("encode[%d]: marshal: %w", index, err)
 		logger.Error(err, "encode fanout marshal")
@@ -195,7 +195,7 @@ func (s *EncodeStep) executeOne(
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
 		path:     path,
-		body:     bodyBytes,
+		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
 	})
 	if err != nil {
@@ -213,7 +213,7 @@ func (s *EncodeStep) executeOne(
 	defer resp.Body.Close()
 
 	var encResp encodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&encResp); err != nil {
+	if err := decodeWorkerMetadata(resp.Body, &encResp); err != nil {
 		err = fmt.Errorf("encode[%d]: decode response: %w", index, err)
 		if !pipeline.IsClientCancellation(ctx, err) {
 			logger.Error(err, "encode fanout decode")

@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -40,6 +41,17 @@ func TestNewK8sNotificationSource(t *testing.T) {
 	assert.Equal(t, "test-type", src.TypedName().Type)
 	assert.Equal(t, "test-name", src.TypedName().Name)
 	assert.Equal(t, testGVK, src.GVK())
+	assert.Nil(t, src.WatchScope())
+}
+
+func TestNewK8sNotificationSourceScoped(t *testing.T) {
+	sel := labels.SelectorFromSet(labels.Set{"app": "model"})
+	src := NewK8sNotificationSource("test-type", "test-name", testGVK,
+		WithNamespace("ns"), WithLabelSelector(sel))
+	scope := src.WatchScope()
+	assert.Equal(t, &fwkdl.NotificationScope{Namespace: "ns", LabelSelector: sel}, scope)
+	scope.Namespace = "changed"
+	assert.Equal(t, "ns", src.WatchScope().Namespace, "WatchScope must return a copy")
 }
 
 func TestNotifyReturnsEvent(t *testing.T) {
@@ -170,7 +182,7 @@ func TestNotificationSourceFactory(t *testing.T) {
 			name:          "nil params",
 			pluginName:    "test",
 			params:        nil,
-			expectedError: "requires parameters",
+			expectedError: "version and kind are required",
 		},
 	}
 
@@ -191,4 +203,11 @@ func TestNotificationSourceFactory(t *testing.T) {
 			verifyNotificationSource(t, plugin, tt.wantGVK, tt.wantName)
 		})
 	}
+}
+
+func TestNotificationSourceFactoryNilDecoder(t *testing.T) {
+	t.Parallel()
+	_, err := NotificationSourceFactory("test", nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires parameters")
 }

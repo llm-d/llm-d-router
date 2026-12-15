@@ -22,6 +22,9 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -36,6 +39,9 @@ type ParserRegistry struct {
 	entries        []parserEntry
 	fallbackParser fwkrh.Parser
 	parsers        []fwkrh.Parser
+	// grpcMethods names the gRPC methods that the fallback parser may take.
+	grpcMethods reqcommon.GRPCMethodAllowlist
+	httpPaths   reqcommon.HTTPPathAllowlist
 }
 
 // NewParserRegistry builds a central resolution table from a list of active parsers.
@@ -90,6 +96,18 @@ func (pr *ParserRegistry) Parsers() []fwkrh.Parser {
 // When multiple parsers match, the longest matching suffix wins to ensure more-specific
 // parsers take priority regardless of registration order.
 func (pr *ParserRegistry) Resolve(path string) (fwkrh.Parser, error) {
+	if claiming := pr.claiming(path); claiming != nil {
+		return claiming, nil
+	}
+	if pr.fallbackParser != nil {
+		return pr.fallbackParser, nil
+	}
+
+	return nil, fmt.Errorf("no parser registered matching path suffix for: %s", path)
+}
+
+// claiming returns the parser whose claimed paths match path, or nil.
+func (pr *ParserRegistry) claiming(path string) fwkrh.Parser {
 	var longestMatched fwkrh.Parser
 	var longestMatchLen int
 	for _, entry := range pr.entries {
@@ -100,14 +118,37 @@ func (pr *ParserRegistry) Resolve(path string) (fwkrh.Parser, error) {
 			}
 		}
 	}
-	if longestMatched != nil {
-		return longestMatched, nil
-	}
-	if pr.fallbackParser != nil {
-		return pr.fallbackParser, nil
-	}
+	return longestMatched
+}
 
-	return nil, fmt.Errorf("no parser registered matching path suffix for: %s", path)
+// SetHTTPPathAllowlist replaces the extra paths the fallback parser may take.
+func (pr *ParserRegistry) SetHTTPPathAllowlist(paths reqcommon.HTTPPathAllowlist) {
+	pr.httpPaths = paths
+}
+
+// AllowsHTTPPath accepts client APIs and explicit parser claims. A fallback
+// parser has no claims and cannot authorize an arbitrary path.
+func (pr *ParserRegistry) AllowsHTTPPath(path string) bool {
+	if pr == nil {
+		return (reqcommon.HTTPPathAllowlist{}).Allows(path)
+	}
+	return pr.httpPaths.Allows(path) || (reqcommon.IsLiteralHTTPPath(path) && pr.claiming(path) != nil)
+}
+
+// SetGRPCMethodAllowlist replaces the gRPC methods that the fallback parser
+// may take. The default list holds the health checks.
+func (pr *ParserRegistry) SetGRPCMethodAllowlist(methods reqcommon.GRPCMethodAllowlist) {
+	pr.grpcMethods = methods
+}
+
+// AllowsGRPCMethod accepts exact allowlist entries and literal, package-qualified
+// method paths claimed by a parser. A fallback parser has no claims.
+func (pr *ParserRegistry) AllowsGRPCMethod(path string) bool {
+	if pr == nil {
+		return false
+	}
+	return pr.grpcMethods.Allows(path) ||
+		(reqcommon.IsLiteralHTTPPath(path) && grpcframe.HasPackageQualifiedMethodPath(path) && pr.claiming(path) != nil)
 }
 
 // normalizeSuffix cleans up a suffix by removing leading and trailing slashes.

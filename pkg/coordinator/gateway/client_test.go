@@ -51,6 +51,43 @@ func TestClient_IgnoresProxyEnv(t *testing.T) {
 	}
 }
 
+func TestClient_RequestPhaseResponseLimit(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), reqcommon.MaxPrefillResponseBytes+1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	client := New(config.GatewayConfig{Address: server.URL})
+	for _, phase := range []string{PhasePrefill, PhaseEncode, PhaseDecode} {
+		for _, trace := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_trace_%t", phase, trace), func(t *testing.T) {
+				ctx := t.Context()
+				if trace {
+					ctx = log.IntoContext(ctx, funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logutil.TRACE}))
+				}
+				resp, err := client.Request(ctx, http.MethodPost, reqcommon.PathCompletions, nil, map[string]string{
+					reqcommon.EPPProfileHeaderKey: phase,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				n, err := io.Copy(io.Discard, resp.Body)
+				if phase == PhaseDecode {
+					if n != int64(len(payload)) || err != nil {
+						t.Errorf("decode read %d bytes, error %v", n, err)
+					}
+					return
+				}
+				var limit *http.MaxBytesError
+				if n != reqcommon.MaxPrefillResponseBytes || !errors.As(err, &limit) {
+					t.Errorf("expected response limit error after %d bytes, got %d bytes and %v", reqcommon.MaxPrefillResponseBytes, n, err)
+				}
+			})
+		}
+	}
+}
+
 // redactStrings is the log-redaction safety net: it keeps base64 blobs,
 // credential-bearing URLs, and oversized arrays out of trace logs. These cases
 // pin each branch.
@@ -331,7 +368,7 @@ func TestClient_PlaintextGRPCUsesH2CAndJSONStaysHTTP1(t *testing.T) {
 }
 
 // StreamGRPC sends its segments in order as one body, with the total length,
-// as grpcframe.SetSegmentedBody installs it.
+// as request.SetSegmentedBody installs it.
 func TestClient_StreamGRPCSegmentedBody(t *testing.T) {
 	type got struct {
 		body          []byte
@@ -440,6 +477,26 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 		}
 	})
 
+	t.Run("http_post_segments_signs_and_overwrites_forged_header", func(t *testing.T) {
+		segments := [][]byte{
+			[]byte(`{"messages":`),
+			[]byte(`[{"role":"user","content":"` + strings.Repeat("a", 4096) + `"}]`),
+			[]byte(`,"kv_transfer_params":{"do_remote_prefill":true}}`),
+		}
+		resp, err := c.PostSegments(t.Context(), "/v1/chat/completions", segments, map[string]string{
+			reqcommon.EPPProfileHeaderKey:        PhasePrefill,
+			reqcommon.TrustedCallerAuthHeaderKey: "v1=0.forged",
+		})
+		if err != nil {
+			t.Fatalf("PostSegments: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := <-gotCh
+		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
+			t.Fatalf("Verify(PostSegments) failed: %v", err)
+		}
+	})
+
 	t.Run("grpc_stream_signs_segmented_body", func(t *testing.T) {
 		seg1, seg2 := []byte{0, 0, 0, 0, 5}, []byte("hello")
 		resp, err := c.StreamGRPC(context.Background(), "/vllm.Inference/Generate", map[string]string{
@@ -486,4 +543,98 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 			t.Fatalf("%s = %q, want empty when auth is unconfigured", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
 		}
 	})
+}
+
+func TestClient_PostSegments(t *testing.T) {
+	longBlob := strings.Repeat("x", 60)
+	segments := [][]byte{
+		[]byte(`{"image":"`),
+		[]byte(longBlob),
+		[]byte(`","model":"m"}`),
+	}
+	wantBody := `{"image":"` + longBlob + `","model":"m"}`
+
+	type captured struct {
+		body             string
+		contentLength    int64
+		transferEncoding []string
+		header           string
+	}
+	gotCh := make(chan captured, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotCh <- captured{
+			body:             string(body),
+			contentLength:    r.ContentLength,
+			transferEncoding: r.TransferEncoding,
+			header:           r.Header.Get("X-Custom"),
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	c := New(config.GatewayConfig{Address: srv.URL})
+
+	t.Run("sends_exact_content_length_without_chunking", func(t *testing.T) {
+		resp, err := c.PostSegments(context.Background(), "/v1/chat/completions", segments, map[string]string{"X-Custom": "v"})
+		if err != nil {
+			t.Fatalf("PostSegments: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		got := <-gotCh
+		if got.body != wantBody {
+			t.Errorf("body = %q, want %q", got.body, wantBody)
+		}
+		if got.contentLength != int64(len(wantBody)) {
+			t.Errorf("Content-Length = %d, want %d", got.contentLength, len(wantBody))
+		}
+		if len(got.transferEncoding) != 0 {
+			t.Errorf("Transfer-Encoding = %v, want empty (known Content-Length)", got.transferEncoding)
+		}
+		if got.header != "v" {
+			t.Errorf("X-Custom = %q, want %q", got.header, "v")
+		}
+	})
+
+	t.Run("trace_joins_and_redacts_segments", func(t *testing.T) {
+		var logs []string
+		logger := funcr.NewJSON(func(line string) { logs = append(logs, line) }, funcr.Options{Verbosity: logutil.TRACE})
+		ctx := log.IntoContext(context.Background(), logger)
+
+		resp, err := c.PostSegments(ctx, "/v1/chat/completions", segments, nil)
+		if err != nil {
+			t.Fatalf("PostSegments: %v", err)
+		}
+		_ = resp.Body.Close()
+		<-gotCh
+
+		joinedLogs := strings.Join(logs, "\n")
+		if !strings.Contains(joinedLogs, `"image":"..."`) {
+			t.Errorf("TRACE log did not redact segmented body: %s", joinedLogs)
+		}
+		if strings.Contains(joinedLogs, longBlob) {
+			t.Errorf("TRACE log leaked unredacted blob: %s", joinedLogs)
+		}
+	})
+}
+
+func TestClientReturnsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer source.Close()
+
+	client := NewWithTransport(nil, source.URL)
+	resp, err := client.Post(t.Context(), reqcommon.PathChatCompletions, []byte(`{}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("got status %d, want temporary redirect", resp.StatusCode)
+	}
 }

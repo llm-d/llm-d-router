@@ -80,10 +80,12 @@ var (
 	stopMaxNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "max_new_tokens")
 	stopMinNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "min_new_tokens")
 
-	kvBypassPrefixCache = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
-	kvCacheSalt         = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")
-	kvTransferParams    = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params")
-	ecTransferParams    = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params")
+	kvBypassPrefixCache  = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
+	kvCacheSalt          = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")
+	kvTransferParams     = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params")
+	ecTransferParams     = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params")
+	kvTransferParamsJSON = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "kv_transfer_params_json")
+	ecTransferParamsJSON = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "ec_transfer_params_json")
 
 	mediaModality = protoscan.FieldNum(&vllmpb.MediaItem{}, "modality")
 	mediaURL      = protoscan.FieldNum(&vllmpb.MediaItem{}, "url")
@@ -109,11 +111,33 @@ var (
 	finishKVTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
 	finishECTransferParams = protoscan.FieldNum(&vllmpb.FinishInfo{}, "ec_transfer_params")
 	finishNumCachedTokens  = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_cached_tokens")
+
+	// clientTransferParamFields lists every KVCacheParameters field that names
+	// a remote worker or KV/EC transfer coordinate.
+	clientTransferParamFields = []clientTransferField{
+		{num: kvTransferParams, name: "kv.kv_transfer_params"},
+		{num: ecTransferParams, name: "kv.ec_transfer_params"},
+		{num: kvTransferParamsJSON, name: "kv.kv_transfer_params_json"},
+		{num: ecTransferParamsJSON, name: "kv.ec_transfer_params_json"},
+	}
 )
 
+type clientTransferField struct {
+	num  protowire.Number
+	name string
+}
+
+func clientTransferFieldIndex(num protowire.Number) int {
+	for i, f := range clientTransferParamFields {
+		if f.num == num {
+			return i
+		}
+	}
+	return -1
+}
+
 // inlineSpans is the number of byte spans a Request stores without a heap
-// allocation. A canonical GenerateRequest has at most four base spans
-// (between request_id, stopping, kv, and media) and few media items.
+// allocation for a typical GenerateRequest.
 const inlineSpans = 4
 
 // spanList stores byte slices that alias the scanned payload. The first
@@ -176,6 +200,8 @@ type Request struct {
 	priority        int32
 
 	perTokenExtras bool
+	responseFields []byte // complete response fields, retained only for decode
+	responseCopied bool
 
 	bypassPrefixCache bool
 	hasCacheSalt      bool
@@ -185,7 +211,7 @@ type Request struct {
 	clientKVMore      [][]byte
 	hadClientTransfer bool
 
-	// base holds every top-level field except request_id, stopping, kv, and
+	// base holds every top-level field except request_id, stopping, response, kv, and
 	// media. FrameSegments forwards these spans without a copy.
 	base spanList
 	// media holds one full field (tag, length, body) per media item.
@@ -309,8 +335,9 @@ func (r *Request) RequestsPerTokenExtras() bool { return r.perTokenExtras }
 // Priority returns GenerateRequest.priority and whether the client set it.
 func (r *Request) Priority() (int32, bool) { return r.priority, r.hasPriority }
 
-// HadClientTransferParams reports whether the client sent kv.kv_transfer_params
-// or kv.ec_transfer_params. Frames built from r never carry them.
+// HadClientTransferParams reports whether the client sent kv.kv_transfer_params,
+// kv.ec_transfer_params, kv.kv_transfer_params_json, or
+// kv.ec_transfer_params_json. Frames built from r never carry them.
 func (r *Request) HadClientTransferParams() bool { return r.hadClientTransfer }
 
 // ClientKVTransferParams decodes the client's kv.kv_transfer_params. The
@@ -400,6 +427,14 @@ func ScanGenerateRequest(payload []byte) (Request, error) {
 			if err := req.scanKV(value); err != nil {
 				return Request{}, err
 			}
+		case reqResponse:
+			if wt != protowire.BytesType {
+				return Request{}, ErrMalformed
+			}
+			carve = true
+			if err := req.scanResponse(field, value); err != nil {
+				return Request{}, err
+			}
 		case reqMedia:
 			if wt != protowire.BytesType {
 				return Request{}, ErrMalformed
@@ -469,16 +504,6 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		} else {
 			r.tokenIDsMore = append(r.tokenIDsMore, value)
 		}
-	case reqResponse:
-		if wt != protowire.BytesType {
-			return ErrMalformed
-		}
-		return protoscan.ForEachField(value, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
-			if slices.Contains(respPerTokenFields, num) {
-				r.perTokenExtras = true
-			}
-			return nil
-		})
 	case reqSampling:
 		if wt != protowire.BytesType {
 			return ErrMalformed
@@ -510,6 +535,20 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		r.truncatePromptTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
 	}
 	return nil
+}
+
+func (r *Request) scanResponse(field, body []byte) error {
+	if r.responseFields == nil {
+		r.responseFields = field
+	} else {
+		r.responseFields = appendDetached(r.responseFields, field, &r.responseCopied)
+	}
+	return protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
+		if slices.Contains(respPerTokenFields, num) {
+			r.perTokenExtras = true
+		}
+		return nil
+	})
 }
 
 func (r *Request) scanStopping(body []byte) error {
@@ -591,6 +630,11 @@ func (r *Request) scanKV(body []byte) error {
 				return err
 			}
 			hasTransfer = true
+		case kvTransferParamsJSON, ecTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			hasTransfer = true
 		}
 		return nil
 	})
@@ -612,7 +656,7 @@ func (r *Request) scanKV(body []byte) error {
 	r.hadClientTransfer = true
 	r.copyKVBody(len(body))
 	err = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
-		if num == kvTransferParams || num == ecTransferParams {
+		if clientTransferFieldIndex(num) >= 0 {
 			return nil
 		}
 		r.hasKV = true

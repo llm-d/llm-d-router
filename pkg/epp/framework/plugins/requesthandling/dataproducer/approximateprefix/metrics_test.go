@@ -66,6 +66,76 @@ func TestRecordPrefixCacheMetrics(t *testing.T) {
 	require.Equal(t, float64(10), hitLength.GetSampleSum())
 }
 
+func TestPreRequestRecordsPrefixCacheMatchUsesStateBlockSize(t *testing.T) {
+	resetMetrics()
+	t.Cleanup(resetMetrics)
+
+	const name = "approx-match-blocksize"
+	p, err := newDataProducer(context.Background(), name, config{
+		AutoTune:               true,
+		BlockSizeTokens:        64,
+		MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+		LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+	}, testHandle())
+	require.NoError(t, err)
+
+	podID := k8stypes.NamespacedName{Name: "pod1", Namespace: "default"}
+	m := fwkdl.NewMetrics()
+	m.CacheBlockSize = 128
+	epWithMetrics := fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: podID},
+		m, fwkdl.NewAttributes(),
+	)
+	epWithoutMetrics := fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: podID},
+		nil, fwkdl.NewAttributes(),
+	)
+
+	// 256 tokens -> 2 blocks at 128 tokens per block.
+	tokens := make([]uint32, 256)
+	for i := range tokens {
+		tokens[i] = uint32(i + 1)
+	}
+
+	seedReq := &fwksched.InferenceRequest{
+		RequestID:   "seed",
+		TargetModel: "m",
+		Body:        tokenizedBody(tokens),
+	}
+	seedResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{epWithMetrics}},
+		},
+	}
+	require.NoError(t, p.Produce(context.Background(), seedReq, []fwksched.Endpoint{epWithMetrics}))
+	require.NoError(t, p.PreRequest(context.Background(), seedReq, seedResult))
+	p.wg.Wait()
+
+	resetMetrics()
+
+	repeatReq := &fwksched.InferenceRequest{
+		RequestID:   "repeat",
+		TargetModel: "m",
+		Body:        tokenizedBody(tokens),
+	}
+	repeatResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{epWithoutMetrics}},
+		},
+	}
+	require.NoError(t, p.Produce(context.Background(), repeatReq, []fwksched.Endpoint{epWithMetrics}))
+	require.NoError(t, p.PreRequest(context.Background(), repeatReq, repeatResult))
+	p.wg.Wait()
+
+	hitLength, err := getHistogram(llmdPrefixCacheHitLength, name, ApproxPrefixCachePluginType)
+	require.NoError(t, err)
+	// matchLen (2 blocks) * state.BlockSize (128) * BytesPerToken (4) = 1024 bytes.
+	// If recalculated from epWithoutMetrics, blockSize would be 64, yielding 512 bytes.
+	assert.Equal(t, float64(2*128*fwkrequest.BytesPerToken), hitLength.GetSampleSum())
+}
+
 func getHistogram(histogram *prometheus.HistogramVec, labelValues ...string) (*dto.Histogram, error) {
 	metric, err := histogram.GetMetricWithLabelValues(labelValues...)
 	if err != nil {

@@ -68,8 +68,17 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 		return nil, errors.New("port is not supported by " + MultiClusterMetricsDataSourceType +
 			"; set metricsAddress and metricsPort labels on the discovered endpoint instead")
 	}
+	// Its endpoints are peer clusters, never ranks of one server behind one URL.
+	if cfg.SharedScrapeTTL != "" {
+		return nil, errors.New("sharedScrapeTTL is not supported by " + MultiClusterMetricsDataSourceType +
+			"; its endpoints are peer clusters, not ranks of one server")
+	}
 
 	intervalOpt, err := http.ParseIntervalOption(cfg.Interval)
+	if err != nil {
+		return nil, err
+	}
+	proxyOpt, err := http.ParseProxyURLOption(cfg.ProxyURL)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +90,7 @@ func MultiClusterMetricsDataSourceFactory(name string, parameters *json.Decoder,
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, observer,
+		MultiClusterMetricsDataSourceType, name, parser, intervalOpt, proxyOpt, observer,
 		http.WithEndpointPaths(MetricsPathsLabel, mergeMetricMaps))
 }
 

@@ -64,7 +64,8 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 				`,"render_fingerprint":"secret-fp-2"` +
 				`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 				`,"ec_transfer_params":{"image":[]}` +
-				`,"input_ids":[6,7]}`
+				`,"input_ids":[6,7]` +
+				`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`
 			rec := httptest.NewRecorder()
 			lines := handlerLogLines(t, func() {
 				srv.handleInference(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(raw)))
@@ -76,6 +77,10 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			var origMap map[string]any
 			require.NoError(t, json.Unmarshal(step.captured.OriginalBody, &origMap))
 			for _, field := range reqcommon.ExternalTextRouteSanitizedFields {
+				require.NotContains(t, step.captured.Body, field, "Body must not retain %s", field)
+				require.NotContains(t, origMap, field, "OriginalBody must not retain %s", field)
+			}
+			for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom} {
 				require.NotContains(t, step.captured.Body, field, "Body must not retain %s", field)
 				require.NotContains(t, origMap, field, "OriginalBody must not retain %s", field)
 			}
@@ -199,13 +204,13 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 		{
 			name:           "SGLang HTTP generate preserves input_ids",
 			path:           reqcommon.PathSGLangGenerate,
-			body:           `{"model":"m","input_ids":[10,20,30],"kv_transfer_params":{"do_remote_prefill":true}}`,
+			body:           `{"model":"m","input_ids":[10,20,30],"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`,
 			preservedField: "input_ids",
 		},
 		{
 			name:           "token-array completions preserves prompt token array",
 			path:           reqcommon.PathCompletions,
-			body:           `{"model":"m","prompt":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`,
+			body:           `{"model":"m","prompt":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true},"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7}`,
 			preservedField: "prompt",
 		},
 		{
@@ -234,6 +239,9 @@ func TestHandleInference_PreservesClientTokensOnDedicatedTokenRoutes(t *testing.
 				require.NotNil(t, step.captured)
 				require.Contains(t, step.captured.Body, tc.preservedField)
 				require.NotContains(t, step.captured.Body, reqcommon.FieldKVTransferParams, "kv_transfer_params is still dropped on token routes")
+				for _, field := range []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom} {
+					require.NotContains(t, step.captured.Body, field, "SGLang bootstrap fields are dropped on token routes")
+				}
 				require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
 			})
 		}
@@ -336,6 +344,27 @@ func TestHandleInference_RejectPolicyRejectsECTransferParams(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), reqcommon.FieldECTransferParams)
 	require.Nil(t, step.captured)
+}
+
+func TestHandleInference_RejectPolicyRejectsBootstrapPort(t *testing.T) {
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	step := &capturingStep{}
+	srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyReject}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+	require.NoError(t, err)
+
+	raw := `{"model":"m","messages":[{"role":"user","content":"hi"}],"bootstrap_port":8998}`
+	rec := httptest.NewRecorder()
+	srv.handleInference(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(raw)))
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), reqcommon.FieldBootstrapPort)
+	require.Nil(t, step.captured)
+	got := promtestutil.ToFloat64(mustCounter(t, reg, bodyFieldsSanitizedMetric, map[string]string{
+		"component": metricsutil.SanitizeComponentCoordinator,
+		"route":     coordmetrics.RouteChatCompletions,
+		"action":    metricsutil.SanitizeActionRejected,
+	}))
+	require.InDelta(t, 1.0, got, 1e-9)
 }
 
 func TestHandleInference_RejectPolicyRejectsKVCacheReportMode(t *testing.T) {

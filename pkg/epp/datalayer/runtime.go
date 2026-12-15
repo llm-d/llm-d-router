@@ -64,9 +64,15 @@ type Runtime struct {
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
 	notificationSyncs []*notificationInitialSync
+	// notificationsOnNonLeaders runs the notification controllers on every
+	// replica instead of only on the elected leader. Set before Start.
+	notificationsOnNonLeaders bool
 
 	pendingMu            sync.Mutex
 	pendingRegistrations []fwkdl.PendingRegistration // code-registered (source-type, extractor) pairs, resolved by Configure()
+	// notificationOwners holds the owners of code-registered extractors that
+	// Configure bound to a NotificationSource. Written only by Configure.
+	notificationOwners map[fwkplugin.TypedName]struct{}
 
 	collectors *collectorManager // per-endpoint poller, keyed by namespaced name
 	logger     logr.Logger       // Set in Configure; used where no context is available (e.g. ReleaseEndpoint).
@@ -122,6 +128,14 @@ func PollingIntervals(cfg *Config, pollingInterval time.Duration) map[string]tim
 		}
 	}
 	return intervals
+}
+
+// RunNotificationsOnNonLeaders sets whether Start binds the notification
+// sources to controllers that run on every replica. A notification source
+// serves every extractor bound to its GVK, so the setting applies to all of
+// them. By default the controllers run only on the elected leader.
+func (r *Runtime) RunNotificationsOnNonLeaders(run bool) {
+	r.notificationsOnNonLeaders = run
 }
 
 // Configure is called to transform the configuration information into the Runtime's
@@ -215,6 +229,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 
 	// Resolve code-registered pending registrations after processing user config.
+	r.notificationOwners = make(map[fwkplugin.TypedName]struct{})
 	for _, pending := range r.pendingRegistrations {
 		var gvkFilter *schema.GroupVersionKind
 		if ns, ok := pending.DefaultSource.(fwkdl.NotificationSource); ok {
@@ -261,6 +276,9 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 			}
 		} else {
 			r.extractors.Append(srcName, pending.Extractor)
+			if _, ok := matchedSrc.(fwkdl.NotificationSource); ok {
+				r.notificationOwners[pending.Owner] = struct{}{}
+			}
 		}
 	}
 
@@ -273,6 +291,15 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		"notifiers", r.notification.Count(),
 		"endpointSources", r.endpoint.Count())
 	return nil
+}
+
+// HasNotificationExtractor reports whether Configure bound an extractor that
+// owner registered (see Register) to a NotificationSource, so owner receives
+// Kubernetes notification events once Start binds the sources to a manager.
+// Call it after Configure.
+func (r *Runtime) HasNotificationExtractor(owner fwkplugin.TypedName) bool {
+	_, ok := r.notificationOwners[owner]
+	return ok
 }
 
 // Register stores a pending source/extractor dependency declared by a plugin.
@@ -444,7 +471,7 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 				extractors[i] = e.(fwkdl.NotificationExtractor)
 			}
 		}
-		initialSync, err := bindNotificationSource(src, extractors, mgr)
+		initialSync, err := bindNotificationSource(src, extractors, mgr, !r.notificationsOnNonLeaders)
 		if err != nil {
 			return fmt.Errorf("failed to bind notification source %s: %w", src.TypedName(), err)
 		}

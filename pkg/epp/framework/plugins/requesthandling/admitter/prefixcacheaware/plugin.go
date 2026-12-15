@@ -16,7 +16,8 @@ limitations under the License.
 
 // Package prefixcacheaware provides an Admitter for cache-aware load shedding:
 // it denies cache-cold sheddable requests while the pool is near saturation.
-// Requests with priority >= 0 are admitted. Below the shed threshold every
+// A request is sheddable when its priority is below sheddablePriorityBelow
+// (default 0); the others are admitted. Below the shed threshold every
 // sheddable request is admitted. At or above it, a sheddable request is
 // admitted when some endpoint has a prefix cache hit ratio of at least
 // minHitRatio, when the prompt is shorter than one KV block, or when it is
@@ -200,15 +201,16 @@ const shedMessage = "pool saturated, request rejected"
 // list is too: the detectors report 1.0 for no endpoints and publish series
 // with an empty stage, which flow control deletes after a real sample. A
 // sheddable request on that list records not_applicable. Any other request
-// updates the saturation gauge. Priority >= 0 is then admitted. That is the
-// same sheddable split the other admitters use: only priority < 0 can be shed.
+// updates the saturation gauge. A request that is not sheddable is then
+// admitted. With the default sheddablePriorityBelow of 0 that is the split the
+// other admitters use: only priority < 0 can be shed.
 // The prefix match and the uncached token count are read from the endpoints.
 func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	if request == nil {
 		return nil
 	}
 	if len(endpoints) == 0 {
-		if request.Objectives.Priority < 0 {
+		if p.sheddable(request) {
 			recordDecision(p.typedName.Name, outcomeNotApplicable)
 		}
 		return nil
@@ -217,7 +219,7 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 	logger := log.FromContext(ctx).V(logutil.DEBUG)
 	saturation := p.poolSaturation(ctx, endpoints)
 	p.recordSaturation(saturation)
-	if request.Objectives.Priority >= 0 {
+	if !p.sheddable(request) {
 		return nil
 	}
 	if saturation < p.config.ShedThreshold {
@@ -262,6 +264,11 @@ func (p *Plugin) Admit(ctx context.Context, request *fwksched.InferenceRequest, 
 		Msg:     shedMessage,
 		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
 	}
+}
+
+// sheddable reports whether the shed rule applies to the request.
+func (p *Plugin) sheddable(request *fwksched.InferenceRequest) bool {
+	return request.Objectives.Priority < p.config.SheddablePriorityBelow
 }
 
 // decisionEndpoints is the set the hit-ratio and uncached-token checks use.
@@ -398,14 +405,18 @@ func partitionByStage(endpoints []fwksched.Endpoint) (prefill, decode, interleav
 		}
 		wrappers[i].Endpoint = ep
 		wrapped := &wrappers[i]
-		role := ""
-		if meta := ep.GetMetadata(); meta != nil && meta.Labels != nil {
-			role = meta.Labels[bylabel.RoleLabel]
+		role, labeled := "", false
+		if meta := ep.GetMetadata(); meta != nil {
+			role, labeled = meta.Labels[bylabel.RoleLabel]
+		}
+		if !labeled {
+			decode = append(decode, wrapped)
+			continue
 		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
 			prefill = append(prefill, wrapped)
-		case bylabel.RoleDecode, "":
+		case bylabel.RoleDecode:
 			decode = append(decode, wrapped)
 		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 			interleaved = append(interleaved, wrapped)

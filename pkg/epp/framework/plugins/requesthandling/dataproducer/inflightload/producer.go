@@ -52,7 +52,6 @@ import (
 
 const (
 	InFlightLoadProducerType = inflightloadconstants.InFlightLoadProducerType
-	maxDebugDumpEndpoints    = 100
 )
 
 // Config controls optional behaviors of InFlightLoadProducer.
@@ -340,7 +339,7 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 	state := inFlightLoadState{
 		Endpoints:      make([]endpointInFlightLoadState, 0, len(endpointIDs)),
 		TotalEndpoints: len(endpointIDs),
-		MaxEndpoints:   maxDebugDumpEndpoints,
+		MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 	}
 	for _, endpointID := range endpointIDs {
 		state.Endpoints = append(state.Endpoints, endpointInFlightLoadState{
@@ -358,8 +357,8 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		}
 		return state.Endpoints[i].Endpoint < state.Endpoints[j].Endpoint
 	})
-	if len(state.Endpoints) > maxDebugDumpEndpoints {
-		state.Endpoints = state.Endpoints[:maxDebugDumpEndpoints]
+	if len(state.Endpoints) > fwkplugin.MaxDebugDumpEndpoints {
+		state.Endpoints = state.Endpoints[:fwkplugin.MaxDebugDumpEndpoints]
 		state.Truncated = true
 	}
 
@@ -438,7 +437,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 	case datalayer.EventAddOrUpdate:
 		p.registeredEndpoints.Store(id, event.Endpoint)
 		window := p.completionTracker.add(id)
-		event.Endpoint.GetAttributes().Put(p.dk, &datalayer.DynamicAttribute{
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.dk).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
 				return &attrconcurrency.InFlightLoad{
 					Tokens:               p.GetTokens(id),
@@ -854,6 +853,10 @@ func addedTokensKey(endpointID, profileName string) string {
 // cap is added back from the (estimated) inputTokens so the full prompt cost is
 // still reflected.
 //
+// The result does not exceed nonNeg(inputTokens): the index rounds a prompt up
+// to whole blocks, so a partial final block with no match would otherwise charge
+// more uncached tokens than the prompt contains.
+//
 // When the attribute is missing, we fall back to the estimated inputTokens.
 func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMatchInfoKey fwkplugin.DataKey) int64 {
 	if endpoint == nil {
@@ -883,7 +886,7 @@ func uncachedInputTokens(endpoint fwksched.Endpoint, inputTokens int64, prefixMa
 		tail = 0
 	}
 
-	return uncachedIndexed + tail
+	return min(uncachedIndexed+tail, nonNeg(inputTokens))
 }
 
 func nonNeg(v int64) int64 {

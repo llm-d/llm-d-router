@@ -991,6 +991,55 @@ func TestMetricsExtractionTieredOffloading(t *testing.T) {
 	}
 }
 
+const vllmWebSocketExposition = `# TYPE vllm:websocket_connections_active gauge
+vllm:websocket_connections_active 3.0
+`
+
+// TestMetricsExtractionActiveWebSockets verifies that the built-in vllm
+// engine config stores the open WebSocket count as an endpoint attribute, and
+// that a vLLM endpoint not reporting it extracts without error.
+func TestMetricsExtractionActiveWebSockets(t *testing.T) {
+	tests := []struct {
+		name       string
+		exposition string
+		wantOK     bool
+		want       float64
+	}{
+		{
+			name:       "endpoint reporting the gauge",
+			exposition: vllmSchedulingExposition + vllmWebSocketExposition,
+			wantOK:     true,
+			want:       3,
+		},
+		{
+			name:       "endpoint not reporting the gauge",
+			exposition: vllmSchedulingExposition,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := serveMetricsText(t, tt.exposition)
+
+			p, err := buildPipeline(t, srv.URL, nil)
+			require.NoError(t, err)
+
+			ctx := context.Background()
+			ep := newEndpointAt(mustHost(t, srv.URL), map[string]string{
+				DefaultEngineTypeLabelKey: "vllm",
+			})
+
+			data, err := p.source.Poll(ctx, ep)
+			require.NoError(t, err)
+			require.NoError(t, p.ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: data, Endpoint: ep}))
+
+			got, ok := attrmetrics.ReadScalarMetricValue(ep.GetAttributes(), attrmetrics.ActiveWebSocketsDataKey)
+			require.Equal(t, tt.wantOK, ok, "attribute presence")
+			assert.InDelta(t, tt.want, float64(got), 0.001, "ActiveWebSockets")
+		})
+	}
+}
+
 // TestMetricsExtractionCustomMetricNegativeLabelMatcher verifies that a
 // customMetrics selector can exclude one label value and select the same label
 // value exactly.
