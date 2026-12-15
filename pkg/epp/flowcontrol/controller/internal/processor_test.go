@@ -81,6 +81,7 @@ type mockSaturationDetector struct {
 	ReserveDispatchFunc             func(requestID string) bool
 	ReleaseDispatchFunc             func(requestID string) bool
 	ReservationsBoundSaturationFunc func() bool
+	RequiredStagesV                 []string
 }
 
 func (m *mockSaturationDetector) Saturation(ctx context.Context, candidatePods []fwkdl.Endpoint) float64 {
@@ -110,6 +111,8 @@ func (m *mockSaturationDetector) ReservationsBoundSaturation() bool {
 	}
 	return false
 }
+
+func (m *mockSaturationDetector) RequiredStages() []string { return m.RequiredStagesV }
 
 // testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
@@ -144,6 +147,14 @@ type harnessOption func(*harnessConfig)
 
 type harnessConfig struct {
 	saturationDetector flowcontrol.SaturationDetector
+	requiredStages     []string
+}
+
+// withRequiredStages makes the harness detector declare stages through flowcontrol.RequiredStagesDetector.
+func withRequiredStages(stages ...string) harnessOption {
+	return func(c *harnessConfig) {
+		c.requiredStages = stages
+	}
 }
 
 func withSaturationDetector(sd flowcontrol.SaturationDetector) harnessOption {
@@ -165,7 +176,7 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...h
 		MockRegistryDataPlane: &mocks.MockRegistryDataPlane{},
 		clock:                 testclock.NewFakeClock(time.Now()),
 		logger:                logr.Discard(),
-		saturationDetector:    &mockSaturationDetector{},
+		saturationDetector:    &mockSaturationDetector{RequiredStagesV: cfg.requiredStages},
 		endpointCandidates:    &mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}},
 		startSignal:           make(chan struct{}),
 		queues:                make(map[flowcontrol.FlowKey]*mocks.MockManagedQueue),
@@ -2507,6 +2518,126 @@ func TestProcessor_QueueWaitBudget(t *testing.T) {
 		assert.Equal(t, scaledDown, h.processor.regime.Load().since,
 			"an unchanged regime must not restart the budget")
 	})
+}
+
+// roleEndpoints returns one endpoint per role; an empty role yields an endpoint without the role label.
+func roleEndpoints(roles ...string) []fwkdl.Endpoint {
+	endpoints := make([]fwkdl.Endpoint, 0, len(roles))
+	for _, role := range roles {
+		var meta *fwkdl.EndpointMetadata
+		if role != "" {
+			meta = &fwkdl.EndpointMetadata{Labels: map[string]string{bylabel.RoleLabel: role}}
+		}
+		endpoints = append(endpoints, fwkdl.NewEndpoint(meta, nil))
+	}
+	return endpoints
+}
+
+// Every present stage reads 0.2, so only a required stage without endpoints can gate the queued item.
+func TestProcessor_RequiredStages_Dispatch(t *testing.T) {
+	t.Parallel()
+	both := []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode}
+	for _, tc := range []struct {
+		name           string
+		required       []string
+		roles          []string
+		wantDispatched bool
+	}{
+		{"prefill_required_and_missing", both, []string{bylabel.RoleDecode}, false},
+		{"decode_required_and_missing", both, []string{bylabel.RolePrefill}, false},
+		{"prefill_missing_and_not_required", []string{flowcontrol.SaturationStageDecode}, []string{bylabel.RoleDecode}, true},
+		{"none_required_unlabeled_pool", nil, []string{""}, true},
+		{"none_required_decode_only_pool", nil, []string{bylabel.RoleDecode}, true},
+		{"both_required_and_present", both, []string{bylabel.RolePrefill, bylabel.RoleDecode}, true},
+		{"both_required_interleaved_endpoint", both, []string{bylabel.RolePrefillDecode}, true},
+		{"both_required_empty_pool_read_from_detector", both, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...))
+			require.NoError(t, h.addQueue(testFlow).Add(h.newTestItem("item-1", testFlow, testTTL)))
+			h.endpointCandidates.Candidates = roleEndpoints(tc.roles...)
+			h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 0.2 }
+
+			assert.Equal(t, tc.wantDispatched, h.processor.dispatchCycle(t.Context()))
+		})
+	}
+}
+
+// A request is queued on an empty pool at 0 s and a decode endpoint appears at 120 s. The detector reports 1.0, so
+// the request stays queued and only its queue-wait budget differs: defaultRequestTTL is 60 s, noEndpointRequestTTL
+// is 300 s.
+func TestProcessor_RequiredStages_QueueWaitBudget(t *testing.T) {
+	t.Parallel()
+	both := []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode}
+	for _, tc := range []struct {
+		name             string
+		required         []string
+		prefillAt150s    bool
+		wantExpiry       time.Duration
+		wantFinalOutcome types.QueueOutcome
+	}{
+		{"none_required", nil, false, 180 * time.Second, types.QueueOutcomeEvictedTTL},
+		{"prefill_required_and_missing", both, false, 300 * time.Second, types.QueueOutcomeEvictedNoEndpoints},
+		{"prefill_required_and_present_at_150s", both, true, 210 * time.Second, types.QueueOutcomeEvictedTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...))
+			h.processor.noEndpointRequestTTL = 300 * time.Second
+			h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.0 }
+			h.endpointCandidates.Candidates = nil
+			start := h.clock.Now()
+			item := h.newTestItem("queued", testFlow, 60*time.Second)
+			require.NoError(t, h.addQueue(testFlow).Add(item))
+			require.False(t, h.processor.dispatchCycle(t.Context()))
+
+			h.clock.Step(120 * time.Second)
+			h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode)
+			require.False(t, h.processor.dispatchCycle(t.Context()))
+			if tc.prefillAt150s {
+				h.clock.Step(30 * time.Second)
+				h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode, bylabel.RolePrefill)
+				require.False(t, h.processor.dispatchCycle(t.Context()))
+			}
+
+			h.clock.Step(tc.wantExpiry - h.clock.Since(start) - time.Millisecond)
+			h.processor.sweepFinalizedItems()
+			require.Nil(t, item.FinalState(), "the request must still be queued 1 ms before the expected expiry")
+			h.clock.Step(time.Millisecond)
+			h.processor.sweepFinalizedItems()
+			require.NotNil(t, item.FinalState())
+			assert.Equal(t, tc.wantFinalOutcome, item.FinalState().Outcome)
+		})
+	}
+}
+
+func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		required    []string
+		wantOutcome types.QueueOutcome
+	}{
+		{"prefill_required_and_missing", []string{flowcontrol.SaturationStagePrefill}, types.QueueOutcomeRejectedNoEndpoints},
+		{"prefill_missing_and_not_required", nil, types.QueueOutcomeRejectedCapacity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t, testCleanupTick, withRequiredStages(tc.required...))
+			h.addQueue(testFlow)
+			h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode)
+			h.processor.dispatchCycle(t.Context())
+			h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+				return contracts.CapacitySnapshot{Band: contracts.CapacityDimension{CapacityBytes: 50}}, nil
+			}
+
+			item := h.newTestItem("req-full-queue", testFlow, testTTL)
+			h.processor.enqueue(item)
+			require.NotNil(t, item.FinalState())
+			assert.Equal(t, tc.wantOutcome, item.FinalState().Outcome)
+		})
+	}
 }
 
 func TestProcessor_RetryAfterHintOnCapacityRejection(t *testing.T) {
