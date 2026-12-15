@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -40,6 +41,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/utils/set"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -187,7 +189,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	opts := vllmwire.LegOptions{
 		RequestID:        "req-override-1",
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaMetadataOnly,
+		Media:            vllmwire.MediaAll,
 		KVTransferParams: map[string]any{"do_remote_decode": true, "do_remote_prefill": false},
 	}
 
@@ -226,12 +228,12 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	assert.Equal(t, uint32(1), decodedLeg.GetStopping().GetMaxNewTokens())
 	assert.Equal(t, uint32(0), decodedLeg.GetStopping().GetMinNewTokens())
 	require.Len(t, decodedLeg.GetMedia(), 1)
-	assert.Empty(t, decodedLeg.GetMedia()[0].GetRawBytes())
+	assert.Equal(t, []byte("raw-pixels"), decodedLeg.GetMedia()[0].GetRawBytes())
 	assert.Equal(t, "img-1", decodedLeg.GetMedia()[0].GetUuid())
 
 	segAllocs := testing.AllocsPerRun(100, func() {
 		_, buildErr := scanned.FrameSegments(vllmwire.LegOptions{
-			Media: vllmwire.MediaNone,
+			Media: vllmwire.MediaAll,
 		})
 		if buildErr != nil {
 			t.Fatal(buildErr)
@@ -298,10 +300,30 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	}
 }
 
+func TestExtractVLLMPrefillFinishInfoPrompt(t *testing.T) {
+	item := &vllmpb.MediaItem{Uuid: "image"}
+	body, err := proto.Marshal(item)
+	require.NoError(t, err)
+	pw := &bufferedResponseWriter{}
+	grpctest.WriteFrames(t, pw, &vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{TokenIds: []uint32{1, 2}, Media: []*vllmpb.MediaItem{item}},
+	}, grpctest.DefaultVLLMResponse())
+
+	prefill, err := extractVLLMPrefillFinishInfo(pw, nil, false)
+	require.NoError(t, err)
+	assert.Empty(t, prefill.preparedPrompt)
+	encoder, err := extractVLLMPrefillFinishInfo(pw, nil, true)
+	require.NoError(t, err)
+	// Overwrite the response to catch prepared prompt slices that still alias it.
+	clear(pw.bodyBytes())
+	assert.Equal(t, []byte{1, 2}, encoder.preparedPrompt.TokenIDsPacked)
+	assert.Equal(t, [][]byte{body}, encoder.preparedPrompt.MediaBodies)
+}
+
 func TestExtractVLLMPrefillFinishInfoFailureModes(t *testing.T) {
 	t.Run("http_error", func(t *testing.T) {
 		pw := &bufferedResponseWriter{statusCode: http.StatusServiceUnavailable}
-		out, err := extractVLLMPrefillFinishInfo(pw, nil)
+		out, err := extractVLLMPrefillFinishInfo(pw, nil, false)
 		require.Error(t, err)
 		assert.True(t, out.relayError)
 	})
@@ -309,7 +331,7 @@ func TestExtractVLLMPrefillFinishInfoFailureModes(t *testing.T) {
 	t.Run("grpc_trailer_error", func(t *testing.T) {
 		pw := &bufferedResponseWriter{}
 		grpcframe.WriteError(pw, codes.InvalidArgument, "bad prompt")
-		out, err := extractVLLMPrefillFinishInfo(pw, nil)
+		out, err := extractVLLMPrefillFinishInfo(pw, nil, false)
 		require.Error(t, err)
 		assert.True(t, out.relayError)
 	})
@@ -320,7 +342,7 @@ func TestExtractVLLMPrefillFinishInfoFailureModes(t *testing.T) {
 		_, _ = pw.Write(grpctest.Frame(t, &vllmpb.GenerateResponse{
 			Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH}},
 		}))
-		out, err := extractVLLMPrefillFinishInfo(pw, nil)
+		out, err := extractVLLMPrefillFinishInfo(pw, nil, false)
 		require.Error(t, err)
 		assert.False(t, out.relayError)
 	})
@@ -330,7 +352,7 @@ func TestExtractVLLMPrefillFinishInfoFailureModes(t *testing.T) {
 		pw.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 		pw.Header().Set(http.TrailerPrefix+grpcframe.HeaderStatus, grpcframe.StatusOK)
 		_, _ = pw.Write([]byte{0, 0, 0, 0, 10, 1, 2})
-		out, err := extractVLLMPrefillFinishInfo(pw, nil)
+		out, err := extractVLLMPrefillFinishInfo(pw, nil, false)
 		require.Error(t, err)
 		assert.False(t, out.relayError)
 	})
@@ -342,7 +364,7 @@ func TestExtractVLLMPrefillFinishInfoFailureModes(t *testing.T) {
 		_, _ = pw.Write(grpctest.Frame(t, &vllmpb.GenerateResponse{
 			PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 3},
 		}))
-		out, err := extractVLLMPrefillFinishInfo(pw, nil)
+		out, err := extractVLLMPrefillFinishInfo(pw, nil, false)
 		require.Error(t, err)
 		assert.False(t, out.relayError)
 	})
@@ -844,14 +866,6 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				assert.Equal(t, uint32(64), dReq.GetStopping().GetMaxNewTokens())
 				assert.Equal(t, uint32(12), dReq.GetStopping().GetMinNewTokens())
 
-				// When no EC ran, both prefill and decode receive MediaAll.
-				if !tc.promptIsText {
-					require.Len(t, pReq.GetMedia(), 1)
-					assert.Equal(t, []byte("pd-pixels"), pReq.GetMedia()[0].GetRawBytes())
-					require.Len(t, dReq.GetMedia(), 1)
-					assert.Equal(t, []byte("pd-pixels"), dReq.GetMedia()[0].GetRawBytes())
-				}
-
 				// Both legs must preserve kv.cache_salt, kv.bypass_prefix_cache, lora_name, priority, and strip untrusted keys.
 				for _, legReq := range []*vllmpb.GenerateRequest{pReq, dReq} {
 					assert.Equal(t, "salt-xyz", legReq.GetKv().GetCacheSalt())
@@ -862,7 +876,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 						assert.NotContains(t, legReq.GetKv().GetKvTransferParams().AsMap(), "attacker_key")
 					}
 					if !tc.promptIsText {
-						assert.Equal(t, []uint32{1, 100, 200, 300}, legReq.GetTokenIds().GetIds())
+						requireVLLMPrompt(t, req, legReq)
 					}
 				}
 
@@ -1015,6 +1029,601 @@ func TestVLLMGRPCP2PSourcePullAndSSRFStripping(t *testing.T) {
 	assert.Equal(t, []byte("src-pixels"), dpCalls[1].Request.GetMedia()[0].GetRawBytes())
 }
 
+func requireVLLMPrompt(t *testing.T, want, got *vllmpb.GenerateRequest) {
+	t.Helper()
+	require.Empty(t, cmp.Diff(want.GetTokenIds(), got.GetTokenIds(), protocmp.Transform()))
+	require.Empty(t, cmp.Diff(want.GetMedia(), got.GetMedia(), protocmp.Transform()))
+	require.Empty(t, cmp.Diff(want.GetMediaIoKwargs(), got.GetMediaIoKwargs(), protocmp.Transform()))
+}
+
+func captureVLLMLeg(t *testing.T, dst *vllmpb.GenerateRequest, responses ...*vllmpb.GenerateResponse) http.HandlerFunc {
+	t.Helper()
+	frames := make([][]byte, len(responses))
+	for i, resp := range responses {
+		frames[i] = grpctest.Frame(t, resp)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		frame, err := grpcframe.ReadMessage(r.Body, grpcframe.MaxPayloadLen)
+		if !assert.NoError(t, err) || !assert.NoError(t, proto.Unmarshal(frame[grpcframe.HeaderLen:], dst)) {
+			grpcframe.WriteError(w, codes.InvalidArgument, "invalid request")
+			return
+		}
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		for _, b := range frames {
+			_, err = w.Write(b)
+			assert.NoError(t, err)
+		}
+		grpctest.WriteStatusTrailer(w, codes.OK, "")
+	}
+}
+
+func TestVLLMGRPCRawPreparedPrompt(t *testing.T) {
+	kwargs, err := structpb.NewStruct(map[string]any{"image": map[string]any{"mode": "RGB"}})
+	require.NoError(t, err)
+	client := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 900, 900, 2}}},
+		Media: []*vllmpb.MediaItem{
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "first", Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("a")}},
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("b")}},
+		},
+		MediaIoKwargs: kwargs,
+	}
+	mcClient := proto.CloneOf(client)
+	body, err := proto.Marshal(client.Media[1])
+	require.NoError(t, err)
+	mcClient.Media[1].Uuid = (vllmwire.MediaItem{Body: body}).ContentDigest()
+	keys := []string{"uuid:first", "uuid:" + mcClient.Media[1].Uuid}
+	encoded := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 900, 900, 900, 2}}},
+		Media: []*vllmpb.MediaItem{
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: keys[0], MmHash: proto.String("hash-a"), Offset: 1, Length: 2, Kwargs: []byte{0x81, 0xa1, 'x', 1},
+			}}},
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: keys[1], Offset: 3, Length: 1, Kwargs: []byte{0x80},
+			}}},
+		},
+	}
+	prompt := &vllmpb.PromptInfo{TokenIds: encoded.GetTokenIds().GetIds(), Media: encoded.Media}
+	legacy := &vllmpb.PromptInfo{TokenIds: prompt.TokenIds}
+	// The last prompt token falls inside the second item.
+	endsInMedia := proto.CloneOf(prompt)
+	endsInMedia.Media[1].GetFeatures().Length = 2
+	// The second item's identifier equals the first item's mm_hash.
+	crossedKeys := proto.CloneOf(prompt)
+	crossedKeys.Media[1].GetFeatures().Identifier = "hash-a"
+	desc := map[string]any{reqcommon.FieldRemoteHost: "10.0.0.1"}
+	full := map[string]any{keys[0]: desc, keys[1]: desc}
+	partial := map[string]any{keys[0]: desc, keys[1]: map[string]any{}}
+	blocks := map[string]any{reqcommon.FieldRemoteBlockIDs: []any{float64(7)}}
+	noBlocks := map[string]any{reqcommon.FieldRemoteHost: "10.0.0.2"}
+	emptyBlocks := map[string]any{reqcommon.FieldRemoteBlockIDs: []any{}}
+	for _, tc := range []struct {
+		name, ec                        string
+		prompt                          *vllmpb.PromptInfo
+		ecOut, kvOut                    map[string]any
+		wantPrefill, wantDecode         *vllmpb.GenerateRequest
+		wantKeys                        []string
+		wantEC, write, parallel, source bool
+	}{
+		{name: "example_epd", ec: constants.ECExampleConnector, prompt: prompt, kvOut: blocks, wantPrefill: encoded, wantDecode: encoded},
+		{name: "example_ed", ec: constants.ECExampleConnector, prompt: prompt, wantDecode: encoded},
+		{name: "nixl_epd", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: full, kvOut: blocks, wantPrefill: encoded, wantDecode: encoded, wantEC: true},
+		{name: "nixl_ed", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: full, wantDecode: encoded, wantEC: true},
+		{name: "nixl_ed_source", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: full, wantDecode: encoded, wantEC: true, source: true},
+		{name: "mooncake_epd", ec: constants.ECConnectorMooncake, prompt: prompt, ecOut: full, kvOut: blocks, wantPrefill: encoded, wantDecode: encoded, wantEC: true},
+		{name: "mooncake_ed", ec: constants.ECConnectorMooncake, prompt: prompt, ecOut: full, wantDecode: encoded, wantEC: true},
+		{name: "mooncake_legacy", ec: constants.ECConnectorMooncake, prompt: legacy, ecOut: full, kvOut: blocks, wantPrefill: mcClient, wantDecode: mcClient, wantEC: true},
+		{name: "mooncake_mismatched_key", ec: constants.ECConnectorMooncake, prompt: prompt, ecOut: map[string]any{"first": desc, keys[1]: desc}, wantDecode: mcClient, wantKeys: []string{"first", keys[1]}, wantEC: true},
+		{name: "mooncake_partial_ec", ec: constants.ECConnectorMooncake, prompt: prompt, ecOut: partial, wantDecode: mcClient},
+		{name: "mooncake_missing_ec", ec: constants.ECConnectorMooncake, prompt: prompt, wantDecode: mcClient},
+		{name: "mooncake_missing_item", ec: constants.ECConnectorMooncake, prompt: prompt, ecOut: map[string]any{keys[0]: desc}, wantDecode: mcClient},
+		{name: "mooncake_legacy_partial_ec", ec: constants.ECConnectorMooncake, prompt: legacy, ecOut: partial, kvOut: blocks, wantPrefill: mcClient, wantDecode: mcClient},
+		{name: "nixl_missing_ec", ec: constants.ECConnectorNIXL, prompt: prompt, kvOut: blocks, wantPrefill: client, wantDecode: client},
+		{name: "nixl_partial_ec", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: partial, kvOut: blocks, wantPrefill: client, wantDecode: client, wantEC: true},
+		{name: "nixl_crossed_keys", ec: constants.ECConnectorNIXL, prompt: crossedKeys, ecOut: map[string]any{"hash-a": desc}, kvOut: blocks, wantPrefill: client, wantDecode: client, wantEC: true},
+		{name: "nixl_missing_ids", ec: constants.ECConnectorNIXL, prompt: &vllmpb.PromptInfo{Media: prompt.Media}, ecOut: full, wantDecode: client, wantEC: true},
+		{name: "nixl_legacy", ec: constants.ECConnectorNIXL, prompt: legacy, ecOut: full, kvOut: blocks, wantPrefill: client, wantDecode: client, wantEC: true},
+		{name: "nixl_missing_blocks", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: full, kvOut: noBlocks, wantPrefill: encoded, wantDecode: client, wantEC: true},
+		{name: "nixl_ends_in_media", ec: constants.ECConnectorNIXL, prompt: endsInMedia, ecOut: full, kvOut: blocks, wantPrefill: &vllmpb.GenerateRequest{Prompt: encoded.Prompt, Media: endsInMedia.Media}, wantDecode: client, wantEC: true},
+		{name: "nixl_empty_blocks", ec: constants.ECExampleConnector, prompt: prompt, kvOut: emptyBlocks, wantPrefill: encoded, wantDecode: client},
+		{name: "nixl_serial_write", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: full, kvOut: blocks, wantPrefill: encoded, wantDecode: client, wantEC: true, write: true},
+		{name: "nixl_parallel_write", ec: constants.ECConnectorNIXL, prompt: prompt, ecOut: full, kvOut: emptyBlocks, wantPrefill: encoded, wantDecode: client, wantEC: true, parallel: true},
+	} {
+		for _, rpc := range []struct{ name, method string }{
+			{"unary", vllmpb.Inference_Generate_FullMethodName},
+			{"stream", vllmpb.Inference_GenerateStream_FullMethodName},
+		} {
+			t.Run(tc.name+"_"+rpc.name, func(t *testing.T) {
+				s := NewProxy(Config{
+					DecoderURL:             &url.URL{Host: "decode:8000"},
+					KVConnector:            constants.KVConnectorNIXLV2,
+					ECConnector:            tc.ec,
+					ECMooncakePodIP:        "10.0.0.3",
+					ECMooncakePort:         29777,
+					MoRIIOWriteMode:        tc.write || tc.parallel,
+					MoRIIOParallelDispatch: tc.parallel,
+				})
+				var enc, prefill, decode vllmpb.GenerateRequest
+				s.encoderProxies.Add("encoder:8000", captureVLLMLeg(t, &enc,
+					&vllmpb.GenerateResponse{PromptInfo: tc.prompt}, makePrefillFinishResponse(t, nil, tc.ecOut, 0)))
+				prefillAddr := ""
+				if tc.wantPrefill != nil {
+					prefillAddr = "prefill:8000"
+					s.prefillerProxies.Add(prefillAddr, captureVLLMLeg(t, &prefill, makePrefillFinishResponse(t, tc.kvOut, nil, 14)))
+				}
+				decoder := captureVLLMLeg(t, &decode, grpctest.DefaultVLLMResponse())
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, rpc.method, r.URL.Path)
+					decoder(w, r)
+				})
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, rpc.method, bytes.NewReader(grpctest.Frame(t, client)))
+				w := httptest.NewRecorder()
+				var route p2pRouting
+				if tc.source {
+					route.source = &kvSource{kvRequestID: "cached", p2pPeer: p2pPeer{host: "10.0.0.1", port: 7777}}
+				}
+				s.handleECConnector(w, r, prefillAddr, []string{"encoder:8000"}, route, reqcommon.APITypeVLLMGenerate)
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Empty(t, cmp.Diff(&vllmpb.ResponseOptions{PromptTokenIds: true, PromptMedia: true}, enc.GetResponse(), protocmp.Transform()))
+				wantEnc := client
+				if tc.ec == constants.ECConnectorMooncake {
+					wantEnc = mcClient
+				}
+				requireVLLMPrompt(t, wantEnc, &enc)
+				requireVLLMPrompt(t, tc.wantDecode, &decode)
+				consumer := &decode
+				kv := decode.GetKv().GetKvTransferParams()
+				if tc.wantPrefill != nil {
+					requireVLLMPrompt(t, tc.wantPrefill, &prefill)
+					require.Nil(t, decode.GetKv().GetEcTransferParams())
+					consumer = &prefill
+					var resp vllmpb.GenerateResponse
+					grpctest.Unmarshal(t, w.Body.Bytes(), &resp)
+					switch {
+					case tc.parallel:
+						assert.NotEmpty(t, kv.AsMap()[requestFieldTransferID])
+						assert.Equal(t, []any{}, kv.AsMap()[reqcommon.FieldRemoteBlockIDs])
+					default:
+						assert.Equal(t, uint32(14), resp.GetOutputs().GetFinishInfo().GetNumCachedTokens())
+						assert.Equal(t, tc.kvOut[reqcommon.FieldRemoteBlockIDs], kv.AsMap()[reqcommon.FieldRemoteBlockIDs])
+					}
+				}
+				if tc.source {
+					assert.Contains(t, kv.AsMap(), reqcommon.FieldRemoteKVSource)
+				}
+				ec := consumer.GetKv().GetEcTransferParams()
+				require.Equal(t, tc.wantEC, ec != nil)
+				if tc.wantEC && tc.ec == constants.ECConnectorNIXL {
+					assert.Equal(t, tc.ecOut, ec.AsMap())
+				}
+				if tc.wantEC && tc.ec == constants.ECConnectorMooncake {
+					wantKeys := tc.wantKeys
+					if len(wantKeys) == 0 {
+						wantKeys = keys
+					}
+					requireMooncakeTransfers(t, ec, wantKeys, &enc)
+				}
+			})
+		}
+	}
+}
+
+func TestMatchVLLMMooncakeItems(t *testing.T) {
+	first := map[string]any{ecMooncakeFieldTransferID: "tx1"}
+	second := map[string]any{ecMooncakeFieldTransferID: "tx2"}
+	desc := map[string]any{"encoder": "enc"}
+	for _, tc := range []struct {
+		name   string
+		items  []ecMooncakeItem
+		params map[string]any
+		want   []string
+	}{
+		{
+			name:   "issued_ids",
+			items:  []ecMooncakeItem{{uuid: "a", transferID: "tx1"}, {uuid: "b", transferID: "tx2"}},
+			params: map[string]any{"a": desc, "uuid:a": first, "hash-b": second},
+			want:   []string{"uuid:a", "hash-b"},
+		},
+		{
+			name:   "uuid_keys",
+			items:  []ecMooncakeItem{{uuid: "a", transferID: "tx1"}, {uuid: "b", transferID: "tx2"}},
+			params: map[string]any{"a": desc, "uuid:b": desc},
+			want:   []string{"a", "uuid:b"},
+		},
+		{
+			name:   "single_item",
+			items:  []ecMooncakeItem{{uuid: "a", transferID: "tx1"}},
+			params: map[string]any{"hash": desc},
+			want:   []string{"hash"},
+		},
+		{
+			name:   "missing_entry",
+			items:  []ecMooncakeItem{{uuid: "a", transferID: "tx1"}, {uuid: "b", transferID: "tx2"}},
+			params: map[string]any{"a": desc},
+			want:   []string{"a", ""},
+		},
+		{
+			name:   "unknown_keys",
+			items:  []ecMooncakeItem{{uuid: "a", transferID: "tx1"}, {uuid: "b", transferID: "tx2"}},
+			params: map[string]any{"x": desc, "y": desc},
+			want:   []string{"", ""},
+		},
+		{
+			name:   "duplicate_uuid_overwritten_transfer_id",
+			items:  []ecMooncakeItem{{uuid: "dup", transferID: "tx1"}, {uuid: "dup", transferID: "tx2"}},
+			params: map[string]any{"uuid:dup": second},
+			want:   []string{"uuid:dup", "uuid:dup"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, matchVLLMMooncakeItems(tc.items, tc.params))
+			for i, key := range tc.want {
+				reported, _ := tc.params[key].(map[string]any)
+				assert.Equal(t, key, tc.items[i].ecMMHash)
+				assert.Equal(t, reported, tc.items[i].reported)
+			}
+		})
+	}
+}
+
+func TestMatchVLLMMooncakeItemsRejectsAmbiguousMetadata(t *testing.T) {
+	desc := map[string]any{"encoder": "enc"}
+	tx := map[string]any{ecMooncakeFieldTransferID: "tx1"}
+	foreign := map[string]any{ecMooncakeFieldTransferID: "tx-foreign"}
+	pair := func() []ecMooncakeItem {
+		return []ecMooncakeItem{{uuid: "a", transferID: "tx1"}, {uuid: "b", transferID: "tx2"}}
+	}
+	for _, tc := range []struct {
+		name   string
+		items  []ecMooncakeItem
+		params map[string]any
+	}{
+		{name: "duplicate_transfer", items: pair(), params: map[string]any{"a": tx, "b": tx}},
+		{name: "both_uuid_forms", items: pair(), params: map[string]any{"a": desc, "uuid:a": desc, "b": desc}},
+		{name: "invalid_entry", items: pair(), params: map[string]any{"a": "bad", "b": desc}},
+		{name: "conflicting_transfer", items: pair(), params: map[string]any{"b": tx, "other": desc}},
+		{name: "foreign_transfer_on_duplicate_uuid", items: []ecMooncakeItem{{uuid: "dup", transferID: "tx1"}, {uuid: "dup", transferID: "tx2"}}, params: map[string]any{"uuid:dup": foreign}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, matchVLLMMooncakeItems(tc.items, tc.params))
+		})
+	}
+}
+
+func TestVLLMGRPCMooncakeBatchDuplicateRawImage(t *testing.T) {
+	client := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 10}}},
+		Media: []*vllmpb.MediaItem{
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("same-img")}},
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("same-img")}},
+		},
+	}
+	scanned, err := vllmwire.ScanGenerateRequest(grpctest.Frame(t, client)[grpcframe.HeaderLen:])
+	require.NoError(t, err)
+	rawItems, err := scanned.MediaItems()
+	require.NoError(t, err)
+	key := "uuid:" + rawItems[0].ContentDigest()
+
+	encoded := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 900, 900, 900, 900}}},
+		Media: []*vllmpb.MediaItem{
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: key, Offset: 1, Length: 2, Kwargs: []byte{0x80},
+			}}},
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: key, Offset: 3, Length: 2, Kwargs: []byte{0x80},
+			}}},
+		},
+	}
+	prompt := &vllmpb.PromptInfo{TokenIds: encoded.GetTokenIds().GetIds(), Media: encoded.Media}
+
+	s := NewProxy(Config{
+		DecoderURL:      &url.URL{Host: "decode:8000"},
+		KVConnector:     constants.KVConnectorNIXLV2,
+		ECConnector:     constants.ECConnectorMooncake,
+		ECMooncakePodIP: "10.0.0.3",
+		ECMooncakePort:  29777,
+	})
+	var enc, decode vllmpb.GenerateRequest
+	promptFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{PromptInfo: prompt})
+	s.encoderProxies.Add("encoder:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		frame, readErr := grpcframe.ReadMessage(r.Body, grpcframe.MaxPayloadLen)
+		if !assert.NoError(t, readErr) || !assert.NoError(t, proto.Unmarshal(frame[grpcframe.HeaderLen:], &enc)) {
+			grpcframe.WriteError(w, codes.InvalidArgument, "invalid request")
+			return
+		}
+		issued := enc.GetKv().GetEcTransferParams().GetFields()[ecMooncakeFieldItems].GetListValue().GetValues()
+		if !assert.Len(t, issued, 2) {
+			grpcframe.WriteError(w, codes.InvalidArgument, "missing issued items")
+			return
+		}
+		// Mirror vLLM ECMooncakeScheduler.request_finished overwriting the
+		// single identifier entry with the last duplicate's transfer_id.
+		lastID := issued[1].GetStructValue().AsMap()[ecMooncakeFieldTransferID]
+		ecStruct, structErr := structpb.NewStruct(map[string]any{key: map[string]any{ecMooncakeFieldTransferID: lastID}})
+		if !assert.NoError(t, structErr) {
+			grpcframe.WriteError(w, codes.Internal, "struct error")
+			return
+		}
+		finishFrame, marshalErr := grpcframe.MarshalProto(&vllmpb.GenerateResponse{
+			Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
+				FinishReason:     vllmpb.FinishInfo_LENGTH,
+				EcTransferParams: ecStruct,
+			}},
+		})
+		if !assert.NoError(t, marshalErr) {
+			grpcframe.WriteError(w, codes.Internal, "marshal error")
+			return
+		}
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		_, writeErr := w.Write(promptFrame)
+		assert.NoError(t, writeErr)
+		_, writeErr = w.Write(finishFrame)
+		assert.NoError(t, writeErr)
+		grpctest.WriteStatusTrailer(w, codes.OK, "")
+	}))
+	s.decoderProxy = captureVLLMLeg(t, &decode, grpctest.DefaultVLLMResponse())
+
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpctest.Frame(t, client)))
+	w := httptest.NewRecorder()
+	s.handleECConnector(w, r, "", []string{"encoder:8000"}, p2pRouting{}, reqcommon.APITypeVLLMGenerate)
+	require.Equal(t, http.StatusOK, w.Code)
+	requireVLLMPrompt(t, encoded, &decode)
+
+	requireMooncakeTransfers(t, decode.GetKv().GetEcTransferParams(), []string{key, key}, &enc)
+}
+
+func requireMooncakeTransfers(t *testing.T, params *structpb.Struct, keys []string, encoders ...*vllmpb.GenerateRequest) {
+	t.Helper()
+	require.NotNil(t, params)
+	var ids []string
+	for _, enc := range encoders {
+		issued := enc.GetKv().GetEcTransferParams().GetFields()[ecMooncakeFieldItems].GetListValue().GetValues()
+		require.Len(t, issued, len(enc.GetMedia()))
+		for _, item := range issued {
+			id := item.GetStructValue().GetFields()[ecMooncakeFieldTransferID].GetStringValue()
+			require.NotEmpty(t, id)
+			require.NotContains(t, ids, id)
+			ids = append(ids, id)
+		}
+	}
+	require.Len(t, ids, len(keys))
+	ec := params.AsMap()
+	want := make([]any, len(keys))
+	for i, key := range keys {
+		assert.Contains(t, ec, key)
+		want[i] = map[string]any{ecMooncakeFieldMMHash: key, ecMooncakeFieldTransferID: ids[i]}
+	}
+	assert.Equal(t, want, ec[ecMooncakeFieldItems])
+}
+
+func marshalMooncakeFeature(t *testing.T, id, hash string, offset uint64) []byte {
+	t.Helper()
+	b, err := proto.Marshal(&vllmpb.MediaItem{
+		Modality: vllmpb.Modality_MODALITY_IMAGE,
+		Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: id,
+			MmHash:     proto.String(hash),
+			Offset:     offset,
+			Length:     2,
+			Kwargs:     []byte{0x80},
+		}},
+	})
+	require.NoError(t, err)
+	return b
+}
+
+func TestAlignVLLMMooncakePrompt(t *testing.T) {
+	desc := map[string]any{"encoder": "enc"}
+
+	for _, tc := range []struct {
+		name    string
+		params  map[string]any
+		mcItems []ecMooncakeItem
+		prompt  *vllmwire.PreparedPrompt
+		want    []map[string]any
+	}{
+		{
+			name:   "out_of_order_transfers",
+			params: map[string]any{"uuid:a": desc, "uuid:b": desc},
+			mcItems: []ecMooncakeItem{
+				{ecMMHash: "uuid:b", transferID: "tx-b", reported: desc},
+				{ecMMHash: "uuid:a", transferID: "tx-a", reported: desc},
+			},
+			prompt: &vllmwire.PreparedPrompt{MediaBodies: [][]byte{
+				marshalMooncakeFeature(t, "uuid:a", "hash-a", 1),
+				marshalMooncakeFeature(t, "uuid:b", "hash-b", 20),
+			}},
+			want: []map[string]any{
+				{ecMooncakeFieldMMHash: "uuid:a", ecMooncakeFieldTransferID: "tx-a"},
+				{ecMooncakeFieldMMHash: "uuid:b", ecMooncakeFieldTransferID: "tx-b"},
+			},
+		},
+		{
+			name:   "repeated_identifiers",
+			params: map[string]any{"uuid:dup": desc},
+			mcItems: []ecMooncakeItem{
+				{ecMMHash: "uuid:dup", transferID: "tx-1", reported: desc},
+				{ecMMHash: "uuid:dup", transferID: "tx-2", reported: desc},
+			},
+			prompt: &vllmwire.PreparedPrompt{MediaBodies: [][]byte{
+				marshalMooncakeFeature(t, "uuid:dup", "hash-dup", 1),
+				marshalMooncakeFeature(t, "uuid:dup", "hash-dup", 10),
+			}},
+			want: []map[string]any{
+				{ecMooncakeFieldMMHash: "uuid:dup", ecMooncakeFieldTransferID: "tx-1"},
+				{ecMooncakeFieldMMHash: "uuid:dup", ecMooncakeFieldTransferID: "tx-2"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := alignVLLMMooncakePrompt(tc.params, tc.prompt, tc.mcItems)
+			require.True(t, ok)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestAlignVLLMMooncakePromptRejectsInvalid(t *testing.T) {
+	desc := map[string]any{"encoder": "enc"}
+
+	for _, tc := range []struct {
+		name    string
+		params  map[string]any
+		mcItems []ecMooncakeItem
+		prompt  *vllmwire.PreparedPrompt
+	}{
+		{
+			name:   "missing_descriptor",
+			params: map[string]any{"uuid:a": desc},
+			mcItems: []ecMooncakeItem{
+				{ecMMHash: "uuid:a", transferID: "tx-a", reported: desc},
+				{ecMMHash: "uuid:b", transferID: "tx-b", reported: desc},
+			},
+			prompt: &vllmwire.PreparedPrompt{MediaBodies: [][]byte{
+				marshalMooncakeFeature(t, "uuid:a", "uuid:a", 1),
+				marshalMooncakeFeature(t, "uuid:b", "uuid:b", 20),
+			}},
+		},
+		{
+			name:    "item_count_mismatch",
+			params:  map[string]any{"uuid:a": desc},
+			mcItems: []ecMooncakeItem{{ecMMHash: "uuid:a", transferID: "tx-a", reported: desc}},
+			prompt: &vllmwire.PreparedPrompt{MediaBodies: [][]byte{
+				marshalMooncakeFeature(t, "uuid:a", "uuid:a", 1),
+				marshalMooncakeFeature(t, "uuid:a", "uuid:a", 10),
+			}},
+		},
+		{
+			name:    "mm_hash_only_match",
+			params:  map[string]any{"hash-a": desc},
+			mcItems: []ecMooncakeItem{{ecMMHash: "hash-a", transferID: "tx-a", reported: desc}},
+			prompt: &vllmwire.PreparedPrompt{MediaBodies: [][]byte{
+				marshalMooncakeFeature(t, "uuid:a", "hash-a", 1),
+			}},
+		},
+		{
+			name:    "malformed_media",
+			params:  map[string]any{"uuid:a": desc},
+			mcItems: []ecMooncakeItem{{ecMMHash: "uuid:a", transferID: "tx-a", reported: desc}},
+			prompt:  &vllmwire.PreparedPrompt{MediaBodies: [][]byte{{0x12, 0x05, 'a'}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok := alignVLLMMooncakePrompt(tc.params, tc.prompt, tc.mcItems)
+			require.False(t, ok)
+		})
+	}
+}
+
+func TestVLLMGRPCFeaturePreparedPrompt(t *testing.T) {
+	hosts := []string{"first:8000", "second:8000"}
+	wantIDs := [2][]uint32{{900, 900, 900}, {900, 901, 901}}
+	client := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{900, 900, 42, 901, 901}}},
+	}
+	for _, offset := range []uint64{0, 3} {
+		client.Media = append(client.Media, &vllmpb.MediaItem{
+			Modality: vllmpb.Modality_MODALITY_IMAGE,
+			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Offset: offset, Length: 2, MmHash: proto.String("shared"), Kwargs: []byte{0x81, 0xa1, 'x', 1},
+			}},
+		})
+	}
+	encoded := proto.CloneOf(client)
+	for _, item := range encoded.Media {
+		f := item.GetFeatures()
+		f.Identifier = "shared"
+		f.IsEmbed = []bool{true, false}
+		f.Kwargs = []byte{0x80}
+	}
+	first, second := proto.CloneOf(encoded.Media[0]), proto.CloneOf(encoded.Media[1])
+	first.GetFeatures().Offset, second.GetFeatures().Offset = 1, 1
+	longer := proto.CloneOf(second)
+	longer.GetFeatures().Length = 3
+	blocks := map[string]any{reqcommon.FieldRemoteBlockIDs: []any{float64(7)}}
+	for _, tc := range []struct {
+		name                string
+		ec, kv              string
+		emptyHost, wantHost string
+		secondMedia         []*vllmpb.MediaItem
+		want, wantDecode    *vllmpb.GenerateRequest
+	}{
+		// kv-shared-storage leaves the prompt tail to decode, which needs the client media.
+		{name: "repeated_identifier", ec: constants.ECConnectorNIXL, kv: constants.KVConnectorSharedStorage, secondMedia: []*vllmpb.MediaItem{second}, want: encoded, wantDecode: client},
+		{name: "nixl_decode", ec: constants.ECConnectorNIXL, kv: constants.KVConnectorNIXLV2, secondMedia: []*vllmpb.MediaItem{second}, want: encoded, wantDecode: encoded},
+		{name: "mixed_versions", ec: constants.ECConnectorNIXL, kv: constants.KVConnectorSharedStorage, want: client, wantDecode: client},
+		{name: "extra_item", ec: constants.ECConnectorNIXL, kv: constants.KVConnectorSharedStorage, secondMedia: []*vllmpb.MediaItem{first, second}, want: client, wantDecode: client},
+		{name: "length_mismatch", ec: constants.ECConnectorNIXL, kv: constants.KVConnectorSharedStorage, secondMedia: []*vllmpb.MediaItem{longer}, want: client, wantDecode: client},
+		{
+			name: "mooncake_repeated_identifier_first_empty",
+			ec:   constants.ECConnectorMooncake, kv: constants.KVConnectorSharedStorage,
+			emptyHost: hosts[0], wantHost: hosts[1],
+			secondMedia: []*vllmpb.MediaItem{second}, want: encoded, wantDecode: client,
+		},
+		{
+			name: "mooncake_repeated_identifier_second_empty",
+			ec:   constants.ECConnectorMooncake, kv: constants.KVConnectorSharedStorage,
+			emptyHost: hosts[1], wantHost: hosts[0],
+			secondMedia: []*vllmpb.MediaItem{second}, want: encoded, wantDecode: client,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewProxy(Config{DecoderURL: &url.URL{Host: "decode:8000"}, ECConnector: tc.ec, KVConnector: tc.kv})
+			var enc [2]vllmpb.GenerateRequest
+			secondDone := make(chan struct{})
+			for i, media := range [][]*vllmpb.MediaItem{{first}, tc.secondMedia} {
+				desc := map[string]any{}
+				if hosts[i] != tc.emptyHost {
+					desc[reqcommon.FieldRemoteHost] = hosts[i]
+				}
+				resp := makePrefillFinishResponse(t, nil, map[string]any{"shared": desc}, 0)
+				resp.PromptInfo = &vllmpb.PromptInfo{TokenIds: []uint32{99}, Media: media}
+				handler := captureVLLMLeg(t, &enc[i], resp)
+				s.encoderProxies.Add(hosts[i], http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if i == 0 {
+						select {
+						case <-secondDone:
+						case <-r.Context().Done():
+							return
+						}
+					} else {
+						defer close(secondDone)
+					}
+					handler(w, r)
+				}))
+			}
+			var prefill, decode vllmpb.GenerateRequest
+			s.prefillerProxies.Add("prefill:8000", captureVLLMLeg(t, &prefill, makePrefillFinishResponse(t, blocks, nil, 0)))
+			s.decoderProxy = captureVLLMLeg(t, &decode, grpctest.DefaultVLLMResponse())
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpctest.Frame(t, client)))
+			w := httptest.NewRecorder()
+			s.handleECConnector(w, r, "prefill:8000", hosts, p2pRouting{}, reqcommon.APITypeVLLMGenerate)
+			require.Equal(t, http.StatusOK, w.Code)
+			for i := range enc {
+				require.True(t, enc[i].GetResponse().GetPromptMedia())
+				assert.False(t, enc[i].GetResponse().GetPromptTokenIds())
+				assert.Equal(t, wantIDs[i], enc[i].GetTokenIds().GetIds())
+				require.Len(t, enc[i].GetMedia(), 1)
+				assert.Equal(t, uint64(1), enc[i].GetMedia()[0].GetFeatures().GetOffset())
+			}
+			requireVLLMPrompt(t, tc.want, &prefill)
+			requireVLLMPrompt(t, tc.wantDecode, &decode)
+			ec := prefill.GetKv().GetEcTransferParams()
+			if tc.ec == constants.ECConnectorMooncake {
+				requireMooncakeTransfers(t, ec, []string{"shared", "shared"}, &enc[0], &enc[1])
+				assert.Equal(t, map[string]any{reqcommon.FieldRemoteHost: tc.wantHost}, ec.AsMap()["shared"])
+			} else {
+				assert.Contains(t, ec.AsMap(), "shared")
+			}
+			assert.Nil(t, decode.GetKv().GetEcTransferParams())
+		})
+	}
+}
+
 func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -1029,37 +1638,42 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 		{name: "ec_shared_storage_epd", ecConnector: constants.ECExampleConnector, withPrefill: true, useFeatures: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			makeEncResponder := func(encName, fallbackPrefix string) func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			makeEncResponder := func(encName string) func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
 				return func(call grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+					issued := call.Request.GetKv().GetEcTransferParams().GetFields()[ecMooncakeFieldItems].GetListValue().GetValues()
 					ecOut := make(map[string]any, len(call.Request.GetMedia()))
 					for i, item := range call.Request.GetMedia() {
-						key := fmt.Sprintf("%s-%d", fallbackPrefix, i)
-						if item.GetUuid() != "" {
-							key = item.GetUuid()
+						key := item.GetUuid()
+						desc := map[string]any{"encoder": encName}
+						if tc.ecConnector == constants.ECConnectorMooncake {
+							if i >= len(issued) {
+								return nil, status.Error(codes.InvalidArgument, "missing ec_items")
+							}
+							key = "uuid:" + key
+							desc[ecMooncakeFieldTransferID] = issued[i].GetStructValue().AsMap()[ecMooncakeFieldTransferID]
 						}
-						ecOut[key] = map[string]any{
-							"encoder":  encName,
-							"metadata": map[string]any{"tokens": 2},
-						}
+						ecOut[key] = desc
 					}
-					return []*vllmpb.GenerateResponse{makePrefillFinishResponse(t, nil, ecOut, 0)}, nil
+					params, err := structpb.NewStruct(ecOut)
+					if err != nil {
+						return nil, err
+					}
+					resp := grpctest.DefaultVLLMResponse()
+					resp.Outputs.FinishInfo.EcTransferParams = params
+					return []*vllmpb.GenerateResponse{resp}, nil
 				}
 			}
 
-			encSrv0 := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
-				Respond: makeEncResponder("enc0", "mm-hash-0"),
-			})
-			encSrv1 := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
-				Respond: makeEncResponder("enc1", "mm-hash-1"),
-			})
+			encSrv0 := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{Respond: makeEncResponder("enc0")})
+			encSrv1 := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{Respond: makeEncResponder("enc1")})
+			prefillResp := makePrefillFinishResponse(t, map[string]any{
+				reqcommon.FieldDoRemotePrefill: true,
+				reqcommon.FieldRemoteEngineID:  "prefill-e0",
+				reqcommon.FieldRemoteBlockIDs:  []any{7},
+			}, nil, 14)
 			prefillSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
 				Respond: func(_ grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
-					return []*vllmpb.GenerateResponse{
-						makePrefillFinishResponse(t, map[string]any{
-							"do_remote_prefill": true,
-							"remote_engine_id":  "prefill-e0",
-						}, nil, 14),
-					}, nil
+					return []*vllmpb.GenerateResponse{prefillResp}, nil
 				},
 			})
 			decodeSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
@@ -1194,24 +1808,24 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			assert.Equal(t, "3", dCalls[0].Header.Get(routing.DataParallelRankHeader))
 			assert.Empty(t, dCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 
+			// Legacy encoders return transfer params without prompt media.
+			if tc.ecConnector == constants.ECConnectorMooncake {
+				media = e0Calls[0].Request.GetMedia()
+				for _, item := range media {
+					assert.NotEmpty(t, item.GetUuid())
+				}
+			}
+			want := &vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: promptIDs}},
+				Media:  media,
+			}
+			consumer := dCalls[0].Request
+			requireVLLMPrompt(t, want, consumer)
 			if tc.withPrefill {
 				pCalls := prefillSrv.Calls()
 				require.Len(t, pCalls, 1)
 				assert.False(t, pCalls[0].Stream)
-				if tc.ecConnector != constants.ECExampleConnector {
-					require.NotNil(t, pCalls[0].Request.GetKv().GetEcTransferParams())
-					assert.NotEmpty(t, pCalls[0].Request.GetKv().GetEcTransferParams().AsMap())
-				}
-				// Prefill after encode receives MediaMetadataOnly (no pixels or kwargs).
-				require.Len(t, pCalls[0].Request.GetMedia(), 2)
-				for i, m := range pCalls[0].Request.GetMedia() {
-					assert.Empty(t, m.GetRawBytes(), "prefill media[%d] must strip raw_bytes after encode", i)
-					assert.Empty(t, m.GetFeatures().GetKwargs(), "prefill media[%d] must strip features.kwargs after encode", i)
-					assert.NotEmpty(t, m.GetUuid())
-				}
-				// Decode behind a prefiller receives MediaNone and no ec_transfer_params.
-				assert.Empty(t, dCalls[0].Request.GetMedia())
-				assert.Nil(t, dCalls[0].Request.GetKv().GetEcTransferParams())
+				assert.Nil(t, consumer.GetKv().GetEcTransferParams())
 				assert.Equal(t, uint32(14), frames[1].GetOutputs().GetFinishInfo().GetNumCachedTokens())
 				// Each stage carries the inbound x-request-id once, and its message
 				// request_id matches it.
@@ -1219,27 +1833,18 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 				assert.Equal(t, testInboundRequestID, pCalls[0].Request.GetRequestId())
 				assert.Equal(t, []string{testInboundRequestID}, dCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
 				assert.Equal(t, testInboundRequestID, dCalls[0].Request.GetRequestId())
+				consumer = pCalls[0].Request
+				requireVLLMPrompt(t, want, consumer)
 			} else {
-				// Without a prefiller, decode is the EC consumer: it receives MediaMetadataOnly and ec_transfer_params.
-				require.Len(t, dCalls[0].Request.GetMedia(), 2)
-				for i, m := range dCalls[0].Request.GetMedia() {
-					assert.Empty(t, m.GetRawBytes(), "decode media[%d] must strip raw_bytes after encode", i)
-					assert.Empty(t, m.GetFeatures().GetKwargs(), "decode media[%d] must strip features.kwargs after encode", i)
-				}
 				// Decode carries the inbound x-request-id once.
 				assert.Equal(t, []string{testInboundRequestID}, dCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
-				if tc.ecConnector != constants.ECExampleConnector {
-					require.NotNil(t, dCalls[0].Request.GetKv().GetEcTransferParams())
-					ecMap := dCalls[0].Request.GetKv().GetEcTransferParams().AsMap()
-					assert.NotEmpty(t, ecMap)
-					if tc.ecConnector == constants.ECConnectorMooncake {
-						assert.Len(t, ecMap[ecMooncakeFieldItems], 2)
-						for i := range 2 {
-							assert.NotEmpty(t, dCalls[0].Request.GetMedia()[i].GetUuid())
-							assert.Equal(t, e0Calls[0].Request.GetMedia()[i].GetUuid(), dCalls[0].Request.GetMedia()[i].GetUuid())
-						}
-					}
-				}
+			}
+			params := consumer.GetKv().GetEcTransferParams().AsMap()
+			if tc.ecConnector != constants.ECExampleConnector {
+				assert.NotEmpty(t, params)
+			}
+			if tc.ecConnector == constants.ECConnectorMooncake {
+				assert.Len(t, params[ecMooncakeFieldItems], 2)
 			}
 		})
 	}
@@ -1888,8 +2493,7 @@ func TestVLLMGRPCDataParallelDecodeRoutingWithCachedTokens(t *testing.T) {
 	dpCalls := dpRankDecodeSrv.Calls()
 	require.Len(t, dpCalls, 2)
 	for _, c := range dpCalls {
-		require.Len(t, c.Request.GetMedia(), 1)
-		assert.Equal(t, []byte("dp-pixels"), c.Request.GetMedia()[0].GetRawBytes())
+		requireVLLMPrompt(t, req, c.Request)
 		assert.Equal(t, "dp-prefill-1", c.Request.GetKv().GetKvTransferParams().AsMap()["remote_engine_id"])
 	}
 

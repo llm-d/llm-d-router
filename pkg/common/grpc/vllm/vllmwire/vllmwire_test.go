@@ -1144,14 +1144,15 @@ func TestEncoderSubFrame(t *testing.T) {
 
 	ec := map[string]any{"consumer": "zmq://x", "items": []map[string]any{{"transfer_id": "t-1"}}}
 	offset := uint64(1)
-	frame, err := scanned.EncoderSubFrame(EncoderSubFrameOptions{
+	opts := EncoderSubFrameOptions{
 		RequestID:        "req-123-mm-2",
 		TokenIDs:         []uint32{128000, 9906, 1917},
 		Item:             items[2],
 		UUIDOverride:     "uuid-override",
 		FeaturesOffset:   &offset,
 		ECTransferParams: ec,
-	})
+	}
+	frame, err := scanned.EncoderSubFrame(opts)
 	require.NoError(t, err)
 
 	want := proto.Clone(orig).(*vllmpb.GenerateRequest)
@@ -1166,6 +1167,12 @@ func TestEncoderSubFrame(t *testing.T) {
 	want.Response = nil
 	want.Kv.KvTransferParamsEncoding = nil
 	want.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: mustStruct(t, map[string]any{"consumer": "zmq://x", "items": []any{map[string]any{"transfer_id": "t-1"}}})}
+	requireProtoEqual(t, want, decodeRequestFrame(t, frame))
+
+	opts.RequestPromptMedia = true
+	frame, err = scanned.EncoderSubFrame(opts)
+	require.NoError(t, err)
+	want.Response = &vllmpb.ResponseOptions{PromptMedia: true}
 	requireProtoEqual(t, want, decodeRequestFrame(t, frame))
 
 	// Minimal request: no stopping, no kv, raw item, empty token list, zero offset drops the field.
@@ -1197,6 +1204,22 @@ func TestEncoderSubFrame(t *testing.T) {
 
 	_, err = scanned.EncoderSubFrame(EncoderSubFrameOptions{Item: items[0], ECTransferParams: map[string]any{"x": math.Inf(1)}})
 	require.Error(t, err)
+}
+
+func TestEncoderSubFrameAllocations(t *testing.T) {
+	// Interleave fields kept and removed by the scanner to exceed inlineSpans.
+	pair := mustMarshal(t, &vllmpb.GenerateRequest{RequestId: "id", Model: "m"})
+	payload := concat(bytes.Repeat(pair, inlineSpans+1), mustMarshal(t, cleanSample(t)))
+	req, err := ScanGenerateRequest(payload)
+	require.NoError(t, err)
+	items, err := req.MediaItems()
+	require.NoError(t, err)
+	opts := EncoderSubFrameOptions{Item: items[0], TokenIDs: []uint32{1}, RequestPromptMedia: true}
+	_, err = req.EncoderSubFrame(opts)
+	require.NoError(t, err)
+	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+		_, _ = req.EncoderSubFrame(opts)
+	}), 1.0, "only the output frame")
 }
 
 func TestMediaItems(t *testing.T) {
@@ -2198,6 +2221,32 @@ func TestPreparedPromptMediaItems(t *testing.T) {
 				got = append(got, [2]string{string(item.Identifier), string(item.MMHash)})
 			}
 			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestPreparedPromptLastTokenNeedsMedia(t *testing.T) {
+	item := func(offset, length uint64, isEmbed []bool) []byte {
+		return mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Offset: offset, Length: length, IsEmbed: isEmbed, Kwargs: []byte{0x80},
+		}}})
+	}
+	ids := protowire.AppendVarint(protowire.AppendVarint(protowire.AppendVarint(nil, 1), 900), 900)
+	tests := []struct {
+		name     string
+		prepared *PreparedPrompt
+		want     bool
+	}{
+		{name: "media_before_last", prepared: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: [][]byte{item(1, 1, nil)}}},
+		{name: "last_in_media", prepared: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: [][]byte{item(1, 2, nil)}}, want: true},
+		{name: "last_embed", prepared: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: [][]byte{item(1, 2, []bool{false, true})}}, want: true},
+		{name: "last_not_embed", prepared: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: [][]byte{item(1, 2, []bool{true, false})}}},
+		{name: "short_mask", prepared: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: [][]byte{item(1, 2, []bool{false})}}, want: true},
+		{name: "no_token_ids", prepared: &PreparedPrompt{MediaBodies: [][]byte{item(0, 1, nil)}}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.prepared.LastTokenNeedsMedia())
 		})
 	}
 }
