@@ -134,6 +134,13 @@ jobs:
           GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
         run: bash .github/scripts/verify-dockerfile-copy-coverage.test.sh
 
+      # CI - Test skips coordinator-only changes, and the boundary covers the
+      # coordinator packages.
+      - name: Verify the Envoy dependency boundary
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go test -count=1 ./test/integration/deps/
+
       - name: Verify copyright notices
         run: make verify-boilerplate
 
