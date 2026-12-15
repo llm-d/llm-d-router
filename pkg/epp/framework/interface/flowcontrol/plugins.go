@@ -128,10 +128,13 @@ type SaturationDetector interface {
 	Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64
 }
 
-// Pipeline stages named by WithSaturationStage.
+// Pipeline stages for saturation evaluation and attribution. WithSaturationStage uses
+// SaturationStagePrefill or SaturationStageDecode; SaturationStageBoth is reported when both
+// stages block admission in a disaggregated pool.
 const (
 	SaturationStagePrefill = "prefill"
 	SaturationStageDecode  = "decode"
+	SaturationStageBoth    = "both"
 )
 
 type saturationStageKey struct{}

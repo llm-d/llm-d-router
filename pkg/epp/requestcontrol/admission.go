@@ -83,44 +83,56 @@ func rejectIfSheddableAndSaturated(
 	logger logr.Logger,
 ) error {
 	if requtil.IsSheddable(priority) {
-		if stageSaturation(ctx, sd, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) >= 1.0 {
+		if sat, stage := stageSaturation(ctx, sd, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)); sat >= 1.0 {
 			logger.V(logutil.TRACE).Info("Request rejected: system saturated and request is sheddable",
-				"requestID", reqCtx.SchedulingRequest.RequestID)
+				"requestID", reqCtx.SchedulingRequest.RequestID, "saturatedStage", stage)
+			headers := map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)}
+			if stage != "" {
+				headers[errcommon.SaturatedStageHeaderKey] = stage
+			}
 			return errcommon.Error{
 				Code:    errcommon.ResourceExhausted,
 				Msg:     "system saturated, sheddable request dropped",
-				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+				Headers: headers,
 			}
 		}
 	}
 	return nil
 }
 
-// stageSaturation returns the saturation the admission decision uses. Each pipeline stage that has endpoints is
-// evaluated on its own, tagged with its stage, and the larger value wins, so an idle stage does not hide a saturated
-// one. A pool with no endpoint in either stage is evaluated whole. Stage membership and evaluation follow the
-// dispatch cycle in pkg/epp/flowcontrol/controller/internal/processor.go.
+// stageSaturation returns the saturation the admission decision uses and, for disaggregated pools,
+// the pipeline stage(s) ("prefill", "decode", or "both") at or above 1.0. Each pipeline stage that
+// has endpoints is evaluated on its own, tagged with its stage, and the larger value wins, so an
+// idle stage does not hide a saturated one. A pool with no endpoint in either stage is evaluated
+// whole. Stage membership and evaluation follow the dispatch cycle in
+// pkg/epp/flowcontrol/controller/internal/processor.go.
 //
 // The check runs for every sheddable request, so membership is counted before anything is allocated: a pool that is
 // a single stage is passed as is, and a pool split across stages uses one backing array.
-func stageSaturation(ctx context.Context, sd flowcontrol.SaturationDetector, pool []fwkdl.Endpoint) float64 {
-	var prefillN, decodeN int
+func stageSaturation(ctx context.Context, sd flowcontrol.SaturationDetector, pool []fwkdl.Endpoint) (float64, string) {
+	var prefillN, decodeN, dedicatedPrefill, dedicatedDecode int
 	for _, ep := range pool {
 		inPrefill, inDecode := endpointStages(ep)
 		if inPrefill {
 			prefillN++
+			if !inDecode {
+				dedicatedPrefill++
+			}
 		}
 		if inDecode {
 			decodeN++
+			if !inPrefill {
+				dedicatedDecode++
+			}
 		}
 	}
 	switch {
 	case prefillN == 0 && decodeN == 0:
-		return sd.Saturation(ctx, pool)
+		return sd.Saturation(ctx, pool), ""
 	case prefillN == 0 && decodeN == len(pool):
-		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), pool)
+		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), pool), ""
 	case decodeN == 0 && prefillN == len(pool):
-		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), pool)
+		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), pool), ""
 	}
 
 	buf := make([]fwkdl.Endpoint, 0, prefillN+decodeN)
@@ -135,13 +147,27 @@ func stageSaturation(ctx context.Context, sd flowcontrol.SaturationDetector, poo
 		}
 	}
 	if prefillN == 0 {
-		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode)
+		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode), ""
 	}
-	saturation := sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), prefill)
+	prefillSat := sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), prefill)
 	if decodeN == 0 {
-		return saturation
+		return prefillSat, ""
 	}
-	return max(saturation, sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode))
+	decodeSat := sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode)
+	stage := ""
+	if dedicatedPrefill > 0 || dedicatedDecode > 0 {
+		prefillBlocked := prefillSat >= 1.0
+		decodeBlocked := decodeSat >= 1.0
+		switch {
+		case prefillBlocked && decodeBlocked:
+			stage = flowcontrol.SaturationStageBoth
+		case prefillBlocked:
+			stage = flowcontrol.SaturationStagePrefill
+		case decodeBlocked:
+			stage = flowcontrol.SaturationStageDecode
+		}
+	}
+	return max(prefillSat, decodeSat), stage
 }
 
 // endpointStages reports which pipeline stages an endpoint serves, from its llm-d.ai/role label. An endpoint without
@@ -378,12 +404,21 @@ func translateFlowControlError(err error, poolEmpty func() bool) error {
 				headers[errcommon.RetryAfterHeaderKey] = strconv.FormatInt(secs, 10)
 			}
 		}
+		var stageErr *types.SaturatedStageError
+		if errors.As(err, &stageErr) && stageErr.Stage != "" {
+			headers[errcommon.SaturatedStageHeaderKey] = stageErr.Stage
+		}
 		return errcommon.Error{Code: errcommon.ResourceExhausted, Msg: msg, Headers: headers}
 	case errors.Is(err, types.ErrTTLExpired):
 		if poolEmpty() {
 			return errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "request timed out in queue and no endpoints are available: " + msg, Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)}}
 		}
-		return errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "request timed out in queue: " + msg, Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired)}}
+		headers := map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired)}
+		var stageErr *types.SaturatedStageError
+		if errors.As(err, &stageErr) && stageErr.Stage != "" {
+			headers[errcommon.SaturatedStageHeaderKey] = stageErr.Stage
+		}
+		return errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "request timed out in queue: " + msg, Headers: headers}
 	case errors.Is(err, types.ErrContextCancelled):
 		return errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "client disconnected: " + msg, Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonContextCancelled)}}
 	default:

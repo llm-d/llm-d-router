@@ -44,6 +44,10 @@ type processor interface {
 	SubmitOrBlock(ctx context.Context, item *internal.FlowItem) error
 }
 
+type saturatedStageReporter interface {
+	SaturatedStage(priority int) string
+}
+
 // processorFactory defines the signature for creating a Processor.
 type processorFactory func(
 	ctx context.Context,
@@ -348,8 +352,25 @@ func (fc *FlowController) EnqueueAndWait(
 			"requestID", req.ID(), "flowKey", flowKey, "outcome", finalOutcome, "err", err)
 	}
 
+	// Controller-side TTL expiries (backstop deadline or pre-queue distribution timeout) finalize
+	// without going through the processor; attach the processor's cached blocking stage when the
+	// pool is disaggregated and non-empty.
+	var stageErr *types.SaturatedStageError
+	if err != nil && !errors.As(err, &stageErr) &&
+		errors.Is(err, types.ErrTTLExpired) && !errors.Is(err, types.ErrNoEndpoints) {
+		if reporter, ok := fc.processor.(saturatedStageReporter); ok {
+			if stage := reporter.SaturatedStage(flowKey.Priority); stage != "" {
+				stageErr = &types.SaturatedStageError{Stage: stage, Err: err}
+				err = stageErr
+			}
+		}
+	}
+
 	priorityStr := strconv.Itoa(flowKey.Priority)
 	metrics.IncFlowControlRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
+	if stageErr != nil && stageErr.Stage != "" {
+		metrics.IncFlowControlStageRejectionsTotal(stageErr.Stage, finalOutcome.String(), priorityStr, req.InferencePoolName())
+	}
 	if isResumed {
 		metrics.IncFlowControlResumedRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
 	}

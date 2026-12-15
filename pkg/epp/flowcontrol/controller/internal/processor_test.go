@@ -1785,6 +1785,183 @@ func TestProcessor(t *testing.T) {
 
 				dispatched := h.processor.dispatchCycle(context.Background())
 				assert.True(t, dispatched, "monolithic deployment should dispatch normally")
+				assert.Empty(t, h.processor.SaturatedStage(testFlow.Priority))
+			})
+
+			t.Run("saturated_stage_attribution_by_topology_and_band_ceiling", func(t *testing.T) {
+				t.Parallel()
+				tests := []struct {
+					name       string
+					candidates []fwkdl.Endpoint
+					prefillSat float64
+					decodeSat  float64
+					wantStage  string
+				}{
+					{
+						name:       "disaggregated_prefill_saturated",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefill), makeEndpoint(bylabel.RoleDecode)},
+						prefillSat: 1.0,
+						decodeSat:  0.4,
+						wantStage:  flowcontrol.SaturationStagePrefill,
+					},
+					{
+						name:       "disaggregated_decode_saturated",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefill), makeEndpoint(bylabel.RoleDecode)},
+						prefillSat: 0.3,
+						decodeSat:  1.1,
+						wantStage:  flowcontrol.SaturationStageDecode,
+					},
+					{
+						name:       "disaggregated_both_saturated",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefill), makeEndpoint(bylabel.RoleDecode)},
+						prefillSat: 1.0,
+						decodeSat:  1.0,
+						wantStage:  flowcontrol.SaturationStageBoth,
+					},
+					{
+						name:       "disaggregated_neither_saturated",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefill), makeEndpoint(bylabel.RoleDecode)},
+						prefillSat: 0.5,
+						decodeSat:  0.6,
+						wantStage:  "",
+					},
+					{
+						name:       "dedicated_prefill_with_interleaved_is_disaggregated",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefill), makeEndpoint(bylabel.RolePrefillDecode)},
+						prefillSat: 1.0,
+						decodeSat:  0.2,
+						wantStage:  flowcontrol.SaturationStagePrefill,
+					},
+					{
+						name:       "dedicated_decode_with_interleaved_is_disaggregated",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RoleDecode), makeEndpoint(bylabel.RolePrefillDecode)},
+						prefillSat: 0.2,
+						decodeSat:  1.0,
+						wantStage:  flowcontrol.SaturationStageDecode,
+					},
+					{
+						name:       "colocated_only_omits_stage",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefillDecode), makeEndpoint(bylabel.RolePrefillDecode)},
+						prefillSat: 1.0,
+						decodeSat:  1.0,
+						wantStage:  "",
+					},
+					{
+						name:       "monolithic_unlabeled_omits_stage",
+						candidates: []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)},
+						prefillSat: 1.0,
+						decodeSat:  1.0,
+						wantStage:  "",
+					},
+					{
+						name:       "decode_only_omits_stage",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RoleDecode)},
+						prefillSat: 1.0,
+						decodeSat:  1.0,
+						wantStage:  "",
+					},
+					{
+						name:       "prefill_only_omits_stage",
+						candidates: []fwkdl.Endpoint{makeEndpoint(bylabel.RolePrefill)},
+						prefillSat: 1.0,
+						decodeSat:  1.0,
+						wantStage:  "",
+					},
+					{
+						name:       "empty_pool_omits_stage",
+						candidates: nil,
+						prefillSat: 1.0,
+						decodeSat:  1.0,
+						wantStage:  "",
+					},
+				}
+
+				for _, tc := range tests {
+					t.Run(tc.name, func(t *testing.T) {
+						t.Parallel()
+						h := newTestHarness(t, testCleanupTick)
+						h.addQueue(testFlow)
+						h.endpointCandidates.Candidates = tc.candidates
+						h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+							if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStagePrefill {
+								return tc.prefillSat
+							}
+							return tc.decodeSat
+						}
+
+						h.processor.dispatchCycle(context.Background())
+						assert.Equal(t, tc.wantStage, h.processor.SaturatedStage(testFlow.Priority))
+					})
+				}
+			})
+
+			t.Run("capacity_rejection_and_sweep_carry_stage_for_disaggregated_only", func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t, testCleanupTick)
+				lowFlow := flowcontrol.FlowKey{ID: "low", Priority: 1}
+				highFlow := flowcontrol.FlowKey{ID: "high", Priority: 10}
+				qHigh := h.addQueue(highFlow)
+				qLow := h.addQueue(lowFlow)
+				h.endpointCandidates.Candidates = []fwkdl.Endpoint{
+					makeEndpoint(bylabel.RolePrefill),
+					makeEndpoint(bylabel.RoleDecode),
+				}
+				h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+					if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStagePrefill {
+						return 0.85
+					}
+					return 0.4
+				}
+				h.processor.usageLimitPolicy = usagelimits.NewPolicyFunc("test-ceilings",
+					func(_ context.Context, _ float64, priorities []int, ceilings []float64) {
+						for i, p := range priorities {
+							if p == lowFlow.Priority {
+								ceilings[i] = 0.8
+							} else {
+								ceilings[i] = 1.0
+							}
+						}
+					})
+
+				h.processor.dispatchCycle(context.Background())
+				assert.Equal(t, "", h.processor.SaturatedStage(highFlow.Priority))
+				assert.Equal(t, flowcontrol.SaturationStagePrefill, h.processor.SaturatedStage(lowFlow.Priority))
+
+				// Reject on band capacity for lowFlow -> carries SaturatedStageError("prefill").
+				h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+					return contracts.CapacitySnapshot{
+						Band: contracts.CapacityDimension{Len: 1, CapacityRequests: 1},
+					}, nil
+				}
+				capItem := h.newTestItem("cap-low", lowFlow, testTTL)
+				h.processor.enqueue(capItem)
+				var stageErr *types.SaturatedStageError
+				require.ErrorAs(t, capItem.FinalState().Err, &stageErr)
+				assert.Equal(t, flowcontrol.SaturationStagePrefill, stageErr.Stage)
+
+				// Per-flow limit rejection must NOT carry SaturatedStageError.
+				h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+					return contracts.CapacitySnapshot{
+						Band:               contracts.CapacityDimension{Len: 0, CapacityRequests: 10},
+						MaxRequestsPerFlow: 1,
+					}, nil
+				}
+				require.NoError(t, qLow.Add(h.newTestItem("fill-low", lowFlow, testShortTTL)))
+				flowItem := h.newTestItem("flow-low", lowFlow, testTTL)
+				h.processor.enqueue(flowItem)
+				require.ErrorIs(t, flowItem.FinalState().Err, types.ErrFlowAtCapacity)
+				assert.False(t, errors.As(flowItem.FinalState().Err, &stageErr),
+					"per-flow limit rejection must not carry SaturatedStageError")
+
+				// Sweep TTL expiry carries per-band stage for lowFlow and omits it for highFlow.
+				highItem := h.newTestItem("exp-high", highFlow, testShortTTL)
+				require.NoError(t, qHigh.Add(highItem))
+				h.clock.Step(testShortTTL + time.Millisecond)
+				h.processor.sweepFinalizedItems()
+				require.NotNil(t, highItem.FinalState())
+				assert.ErrorIs(t, highItem.FinalState().Err, types.ErrTTLExpired)
+				assert.False(t, errors.As(highItem.FinalState().Err, &stageErr),
+					"highFlow is below its ceiling so no stage should be attributed")
 			})
 		})
 
@@ -2409,15 +2586,24 @@ func TestProcessor_QueueWaitBudget(t *testing.T) {
 	t.Run("expiry error carries the regime sentinels", func(t *testing.T) {
 		t.Parallel()
 
-		saturated := expiryError(false)
+		saturated := expiryError(false, flowcontrol.SaturationStagePrefill)
 		assert.ErrorIs(t, saturated, types.ErrEvicted, "saturation expiry should classify as an eviction")
 		assert.ErrorIs(t, saturated, types.ErrTTLExpired, "saturation expiry should carry the TTL sentinel")
 		assert.NotErrorIs(t, saturated, types.ErrNoEndpoints, "saturation expiry must not claim unavailability")
+		var stageErr *types.SaturatedStageError
+		require.ErrorAs(t, saturated, &stageErr)
+		assert.Equal(t, flowcontrol.SaturationStagePrefill, stageErr.Stage)
 
-		empty := expiryError(true)
+		monolithic := expiryError(false, "")
+		assert.ErrorIs(t, monolithic, types.ErrEvicted)
+		assert.ErrorIs(t, monolithic, types.ErrTTLExpired)
+		assert.False(t, errors.As(monolithic, &stageErr), "empty stage should not wrap SaturatedStageError")
+
+		empty := expiryError(true, flowcontrol.SaturationStagePrefill)
 		assert.ErrorIs(t, empty, types.ErrEvicted, "no-endpoint expiry should classify as an eviction")
 		assert.ErrorIs(t, empty, types.ErrTTLExpired, "no-endpoint expiry should carry the TTL sentinel")
 		assert.ErrorIs(t, empty, types.ErrNoEndpoints, "no-endpoint expiry should carry the no-endpoints sentinel")
+		assert.False(t, errors.As(empty, &stageErr), "no-endpoint expiry must not carry SaturatedStageError")
 	})
 
 	t.Run("sweep holds a queued request across a scale-from-zero", func(t *testing.T) {
