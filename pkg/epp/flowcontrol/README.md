@@ -104,6 +104,37 @@ flowControl:
     maxBytesPerFlow: "1Mi"
 ```
 
+### Burst drain
+
+Without burst drain, the processor dispatches at most one queued request per arrival and per 1ms
+dispatch tick, which caps backlog draining at about 1,000 requests per second per replica. Burst
+drain runs whenever the saturation detector qualifies. Each tick then runs dispatch steps until one
+of these holds:
+
+* 8 steps have run.
+* The steps have run for 0.5ms. The step that crosses the budget completes, so every burst runs at
+  least one step.
+* A step dispatches nothing because the pool is saturated or the queues are empty.
+* A new request is waiting on the enqueue channel, so it is ranked before the next dispatch.
+
+Each step is a full dispatch cycle: it re-reads saturation and re-selects the band, so priority
+order and usage limits apply to every request in the burst.
+
+Bursting takes effect only when the saturation detector's dispatch reservations bound every signal
+its saturation reports, so each step sees the previous step's reservation:
+
+* `concurrency-detector` in `requests` mode qualifies. `tokens` mode does not count reservations,
+  and `hybrid` mode reports token and per-endpoint ratios that reservations do not change.
+* `max-saturation-detector` qualifies when every child qualifies. A composite that mixes a
+  qualifying child with `utilization-detector` or a non-qualifying `concurrency-detector` keeps one
+  dispatch per tick.
+* Any other detector keeps one dispatch per tick.
+
+Reservations are pool-wide, so bursting does not change pool-level accounting. Per-endpoint load
+is published by the in-flight load producer's `PreRequest`, after the request is scheduled, so
+requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
+cap bounds how many requests can be scheduled against one set of counts.
+
 ### Multiple active replicas
 
 Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue
@@ -126,7 +157,9 @@ counts other replicas' requests only through a synced in-flight load producer.
   producer, the load adds the other replicas' published values to this replica's live count. The
   other replicas' values lag by up to about two publication cycles (`syncInterval`). Requests that
   reach several replicas within that lag can be dispatched against the same free capacity, and a
-  burst that reaches every replica at once can be dispatched up to N times the pool capacity. The
+  burst that reaches every replica at once can be dispatched up to N times the pool capacity.
+  With [burst drain](#burst-drain) enabled, replicas that drain their backlogs within the same lag
+  can overshoot the same way. The
   [Redis syncer](../framework/plugins/datalayer/cross_plugin/redis/README.md) describes which peer
   values count while Redis is unreachable and when a stopped replica drops out.
 

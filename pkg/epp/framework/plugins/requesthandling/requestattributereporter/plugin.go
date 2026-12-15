@@ -76,6 +76,9 @@ type AttributeKey struct {
 }
 
 func RequestAttributeReporterPluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
+	if rawParameters == nil {
+		return nil, fmt.Errorf("%s: parameters are required", RequestAttributeReporterType)
+	}
 	pluginConfig := Config{}
 	if err := rawParameters.Decode(&pluginConfig); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
@@ -174,9 +177,6 @@ func (p *Plugin) ResponseBody(ctx context.Context, request *scheduling.Inference
 	if err != nil {
 		return // Error already logged
 	}
-	if intVal == -1 {
-		return // Type error in calculateValue
-	}
 	if intVal == 0 {
 		return // Skip writing/logging zero values
 	}
@@ -231,7 +231,7 @@ func (p *Plugin) shouldCalculateValue(ctx context.Context, celData any) (bool, e
 func (p *Plugin) calculateValue(ctx context.Context, celData any) (int64, error) {
 	val, err := p.maybeExecuteProg(ctx, p.expressionProg, celData, "expression", p.config.Attributes[0].Expression)
 	if err != nil {
-		return -1, err // Error already logged
+		return 0, err // Error already logged
 	}
 
 	doubleVal, ok := val.(float64)
@@ -239,8 +239,9 @@ func (p *Plugin) calculateValue(ctx context.Context, celData any) (int64, error)
 		// Try int64 as well
 		int64Val, ok := val.(int64)
 		if !ok {
-			log.FromContext(ctx).Error(errors.New("type conversion error"), "Expression result could not be converted to float64 or int64", "expression", p.config.Attributes[0].Expression, "result", val)
-			return -1, nil
+			err := errors.New("type conversion error")
+			log.FromContext(ctx).Error(err, "Expression result could not be converted to float64 or int64", "expression", p.config.Attributes[0].Expression, "result", val)
+			return 0, err
 		}
 		doubleVal = float64(int64Val)
 	}

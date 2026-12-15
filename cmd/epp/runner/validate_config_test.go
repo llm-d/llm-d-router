@@ -26,6 +26,7 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/labels"
 
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
@@ -55,6 +56,9 @@ func TestValidateConfig(t *testing.T) {
 	// k8s-peer-discovery rejects a namespace that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "")
 	require.NoError(t, os.Unsetenv("NAMESPACE"))
+	// --validate-config runs offline without POD_NAME (including with --endpoint-selector).
+	t.Setenv("POD_NAME", "")
+	require.NoError(t, os.Unsetenv("POD_NAME"))
 
 	endpointsFile := filepath.Join(t.TempDir(), "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsFile, []byte(`endpoints:
@@ -84,17 +88,25 @@ func TestValidateConfig(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		configText     string
-		poolName       string
-		poolNamespace  string
-		objectivesFile string
-		wantErr        string
+		name                string
+		configText          string
+		poolName            string
+		poolNamespace       string
+		endpointSelector    string
+		endpointTargetPorts []int
+		objectivesFile      string
+		wantErr             string
 	}{
 		{
 			name:       "valid config",
 			configText: validateConfigBase,
 			poolName:   "epp",
+		},
+		{
+			name:                "valid config with endpoint selector offline without POD_NAME",
+			configText:          validateConfigBase,
+			endpointSelector:    "app=vllm",
+			endpointTargetPorts: []int{8000},
 		},
 		{
 			name:       "valid config with file discovery",
@@ -166,6 +178,12 @@ func TestValidateConfig(t *testing.T) {
 			opts.ConfigText = tc.configText
 			opts.PoolName = tc.poolName
 			opts.PoolNamespace = tc.poolNamespace
+			if tc.endpointSelector != "" {
+				sel, err := labels.Parse(tc.endpointSelector)
+				require.NoError(t, err)
+				opts.EndpointSelector = sel
+			}
+			opts.EndpointTargetPorts = tc.endpointTargetPorts
 			opts.ObjectivesFile = tc.objectivesFile
 			opts.ValidateConfig = true
 

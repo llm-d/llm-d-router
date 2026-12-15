@@ -238,11 +238,10 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 // serves several ranks behind one port, the rank suffix keeps each rank's
 // blocks distinct in the index.
 func PodIdentifier(meta *fwkdl.EndpointMetadata) string {
-	id := fmt.Sprintf("%s:%s", meta.Address, meta.Port)
 	if meta.RankByHeader {
-		id += "/rank-" + strconv.Itoa(meta.RankIndex)
+		return meta.Address + ":" + meta.Port + "/rank-" + strconv.Itoa(meta.RankIndex)
 	}
-	return id
+	return meta.Address + ":" + meta.Port
 }
 
 // SubscriberEndpoints returns the endpoint's KV-events and snapshot socket

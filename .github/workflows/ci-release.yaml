@@ -41,8 +41,27 @@ jobs:
           fi
         shell: bash
 
+  # GitHub auto-creates a missing environment with no rules on first use, so
+  # without this check a missing setup would publish ungated.
+  check-production-environment:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read  # read the environment's protection rules
+    steps:
+      - name: Require reviewers on the production environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rules=$(gh api "repos/${GITHUB_REPOSITORY}/environments/production" \
+            --jq '[.protection_rules[].type] | join(",")') || rules="lookup failed"
+          if [[ ",${rules}," != *",required_reviewers,"* ]]; then
+            echo "::error title=Release gate::Environment 'production' in ${GITHUB_REPOSITORY} is missing or has no required reviewers (rules: ${rules:-none}). A repo admin must add required reviewers under Settings > Environments > production, then re-run this workflow."
+            exit 1
+          fi
+          echo "production environment rules: ${rules}"
+
   build-and-push:
-    needs: set-params
+    needs: [set-params, check-production-environment]
     permissions:
       contents: read
       packages: write
@@ -57,10 +76,13 @@ jobs:
       tag: ${{ needs.set-params.outputs.tag }}
       prerelease: ${{ fromJSON(needs.set-params.outputs.prerelease) }}
       chart-suffix: ""
+      # Image, chart and SBOM publishing waits for approval on this environment.
+      environment: production
 
   upload-artifacts:
-    needs: set-params
+    needs: [set-params, check-production-environment]
     runs-on: ubuntu-latest
+    environment: production
     permissions:
       contents: write
     env:
