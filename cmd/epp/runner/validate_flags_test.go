@@ -49,7 +49,7 @@ func TestValidateKubernetesDiscoveryFlags(t *testing.T) {
 
 	opts.EndpointSelector = nil
 	opts.ObjectivesFile = "/etc/epp/objectives.yaml"
-	require.ErrorContains(t, validateKubernetesDiscoveryFlags(opts), "objectives-file requires file discovery")
+	require.ErrorIs(t, validateKubernetesDiscoveryFlags(opts), errObjectivesFileRequiresFileDiscovery)
 }
 
 func TestRun_LogsCompleteFlagsError(t *testing.T) {

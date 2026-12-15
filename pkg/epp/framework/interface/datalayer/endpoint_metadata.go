@@ -29,6 +29,22 @@ import (
 // Every discovery source must set it uniquely.
 type ID = types.NamespacedName
 
+const (
+	// DataParallelSizeLocalAnnotation sets the number of data-parallel ranks a
+	// model server serves behind its single target port. Discovery that reads
+	// it (Pod discovery and endpointslice-discovery) turns each such server
+	// into one endpoint per rank, with the rank in RankIndex and RankByHeader
+	// set.
+	// Example: "4"
+	DataParallelSizeLocalAnnotation = "llm-d.ai/data-parallel-size-local"
+
+	// MaxDataParallelSizeLocal is the largest accepted
+	// DataParallelSizeLocalAnnotation value. Each rank is an endpoint with its
+	// own metrics collector, so a mistyped value must not create thousands of
+	// them.
+	MaxDataParallelSizeLocal = 64
+)
+
 // EndpointMetadata describes an inference endpoint.
 type EndpointMetadata struct {
 	// ID is the endpoint's unique identity, and the datastore key.

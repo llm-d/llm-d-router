@@ -163,6 +163,15 @@ type InferenceRequestBody struct {
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
 	Model string `json:"-"`
 
+	// ParsedPath holds the canonical inner inference API path when a parser
+	// unwraps an envelope protocol (such as Vertex AI gRPC PredictionService
+	// methods) onto a standard route (for example "/v1/chat/completions" or
+	// "/v1/responses"). Parsers must set this field only when a downstream proxy
+	// unwraps the envelope before P/D dispatch; otherwise disagg-profile-handler
+	// triggers prefill picks that pd-sidecar ignores. Empty when the wire :path
+	// header already names the inference route.
+	ParsedPath string `json:"-"`
+
 	// Mutated marks that Payload's content has changed since the parser produced it, so
 	// repackage knows it must re-serialize instead of forwarding the original bytes. Callers
 	// that replace or edit Payload after parsing (e.g. a model-name rewrite) must set this to
@@ -458,14 +467,21 @@ func (r *CompletionsRequest) String() string {
 type ChatCompletionsRequest struct {
 	/* parameters from the official OpenAI chat-completions API */
 	Messages []Message `json:"messages,omitempty"`
-	Tools    []any     `json:"tools,omitempty"`
+	// Tools holds each tool definition as the raw JSON the client sent. The
+	// EPP only checks tools for presence or forwards them, so their nested
+	// JSON Schema is not decoded. A non-array tools value is rejected.
+	// Code that needs tool definitions as values should go through one shared
+	// method that decodes them once and caches the result, rather than each
+	// plugin decoding Tools on its own.
+	Tools []json.RawMessage `json:"tools,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
-	Documents                 []any          `json:"documents,omitempty"`
-	ChatTemplate              string         `json:"chat_template,omitempty"`
-	ReturnAssistantTokensMask bool           `json:"return_assistant_tokens_mask,omitempty"`
-	ContinueFinalMessage      bool           `json:"continue_final_message,omitempty"`
-	AddGenerationPrompt       bool           `json:"add_generation_prompt,omitempty"`
-	ChatTemplateKWArgs        map[string]any `json:"chat_template_kwargs,omitempty"`
+	// Documents holds each document as raw JSON, for the same reason as Tools.
+	Documents                 []json.RawMessage `json:"documents,omitempty"`
+	ChatTemplate              string            `json:"chat_template,omitempty"`
+	ReturnAssistantTokensMask bool              `json:"return_assistant_tokens_mask,omitempty"`
+	ContinueFinalMessage      bool              `json:"continue_final_message,omitempty"`
+	AddGenerationPrompt       bool              `json:"add_generation_prompt,omitempty"`
+	ChatTemplateKWArgs        map[string]any    `json:"chat_template_kwargs,omitempty"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
@@ -488,14 +504,36 @@ type ResponsesRequest struct {
 	Input any `json:"input,omitempty"`
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
-	// Tools field for function calling capabilities
-	Tools any `json:"tools,omitempty"`
+	// Tools holds the function calling tools as the raw JSON the client sent,
+	// so their nested JSON Schema is not decoded on every request. It may hold
+	// any JSON value, including a literal null; use HasTools to test for a
+	// non-empty tools array. Code that needs tool definitions as values should
+	// go through one shared method that decodes them once and caches the
+	// result, rather than each plugin decoding Tools on its own.
+	Tools json.RawMessage `json:"tools,omitempty"`
 	// CacheSalt isolates prefix caches for security
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// PreviousResponseID and Conversation reference server-side state holding
 	// earlier turns, which Input then omits.
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
 	Conversation       any    `json:"conversation,omitempty"`
+}
+
+// HasTools reports whether the request's tools field is a JSON array with at
+// least one element.
+func (r *ResponsesRequest) HasTools() bool {
+	return r != nil && isNonEmptyJSONArray(r.Tools)
+}
+
+// isNonEmptyJSONArray reports whether raw, a valid JSON value, is an array with
+// at least one element. It reads only the delimiters, so it does not decode
+// the elements.
+func isNonEmptyJSONArray(raw json.RawMessage) bool {
+	v := bytes.TrimSpace(raw)
+	if len(v) < 2 || v[0] != '[' || v[len(v)-1] != ']' {
+		return false
+	}
+	return len(bytes.TrimSpace(v[1:len(v)-1])) > 0
 }
 
 func (r *ResponsesRequest) String() string {

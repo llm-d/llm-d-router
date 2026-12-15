@@ -197,6 +197,7 @@ type benchRequest struct {
 func (r *benchRequest) FlowKey() flowcontrol.FlowKey                   { return r.key }
 func (r *benchRequest) ByteSize() uint64                               { return r.byteSize }
 func (r *benchRequest) InitialEffectiveTTL() time.Duration             { return 5 * time.Minute }
+func (r *benchRequest) Resumed() bool                                  { return false }
 func (r *benchRequest) ID() string                                     { return "bench-req" }
 func (r *benchRequest) GetMetadata() map[string]any                    { return nil }
 func (r *benchRequest) InferencePoolName() string                      { return "bench-pool" }

@@ -19,6 +19,8 @@ package latencypredictorclient
 import (
 	"context"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -2302,4 +2304,19 @@ func TestConfigurationHandling(t *testing.T) {
 	predictor.wg.Wait()
 
 	t.Log("✅ Configuration handling tests completed")
+}
+
+func TestPredictorRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer source.Close()
+
+	p := New(&Config{TrainingURL: source.URL, FlushInterval: time.Hour, MetricsRefreshInterval: time.Hour}, logr.Discard())
+	defer p.Stop(t.Context())
+	if _, err := p.GetMetrics(t.Context()); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected metrics redirect error, got %v", err)
+	}
 }

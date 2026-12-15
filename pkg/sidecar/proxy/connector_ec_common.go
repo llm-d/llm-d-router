@@ -293,7 +293,10 @@ func (s *Server) fanoutEncoder(
 			logger.V(logging.DEBUG).Info("sending encoder request", "item", idx, "to", hostPort, "requestID", requestID)
 
 			pw := &bufferedResponseWriter{}
-			encoderHandler.ServeHTTP(pw, req)
+			if err := servePrefill(encoderHandler, pw, req); err != nil {
+				logger.Error(err, "encoder fanout", "item", idx, "requestID", requestID)
+				return fmt.Errorf("encoder response for item %d: %w", idx, err)
+			}
 
 			// bufferedResponseWriter.Write back-fills 200, so statusCode 0 means
 			// the handler wrote nothing at all. isHTTPError treats it as an error.
