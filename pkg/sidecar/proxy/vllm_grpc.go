@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/google/uuid"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
@@ -643,7 +642,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 	}
 	source := p2p.pullSource(logger)
 
-	uuidStr, err := s.nixlRequestIDFn()
+	uuidStr, transferKey, err := s.nixlRequestID(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		_ = errorBadGateway(w, r)
@@ -651,8 +650,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 	}
 
 	if s.config.MoRIIOParallelDispatch && s.config.MoRIIOWriteMode {
-		transferID := "tx" + uuidStr
-		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferID, prefillPodHostPort, source)
+		dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferKey, prefillPodHostPort, source)
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,
@@ -680,7 +678,7 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, prefillPodHostPort, source, &vllmNIXLSerialLeg{
+	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &vllmNIXLSerialLeg{
 		s:       s,
 		scanned: scanned,
 		p2p:     p2p,
@@ -1351,13 +1349,13 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 }
 
 func (s *Server) newECRequestID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	reqUUID, err := uuid.NewUUID()
+	requestID, err := requestIDFor(r)
 	if err != nil {
 		log.FromContext(r.Context()).Error(err, "failed to generate request ID")
 		_ = errorBadGateway(w, r)
 		return "", false
 	}
-	return reqUUID.String(), true
+	return requestID, true
 }
 
 // runVLLMGRPCPDPipeline forwards a post-encoder vllm.Inference request to the
@@ -1373,7 +1371,7 @@ func (s *Server) runVLLMGRPCPDPipeline(
 	encodeRan bool,
 ) {
 	pdRequest := r.Clone(r.Context())
-	pdRequest.Header.Add(reqcommon.RequestIDHeaderKey, requestID)
+	pdRequest.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 
 	nextP2P := p2pRouting{
 		prefill:   p2p.prefill,
