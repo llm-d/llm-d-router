@@ -23,11 +23,7 @@ hub replica, and shared with the other hub replicas when the data layer has a `C
 A cluster has room when it has ready pods, its metrics are at most `maxMetricsAgeSeconds` (default 30 s) old, and
 the room check does not mark it full. The default room check (replaced by `guardPluginName`):
 
-- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when a band of the
-  request's priority or higher has a mean wait (last 30 s, over requests dispatched, expired or
-  cancelled while queued) above `maxWaitSeconds`, held requests
-  with no dispatch for that long, or a predicted wait for a new request (requests held divided by
-  requests dispatched per second) above `maxWaitSeconds`.
+- **With flow control** (`llm_d_epp_flow_control_*`): a cluster is full when a band of the request's priority or higher has a mean wait (last 30 s, over requests dispatched, expired or cancelled while queued) above `maxWaitSeconds`, held requests with no dispatch for that long, or a predicted wait for a new request (requests held divided by requests dispatched per second) above `maxWaitSeconds`.
 - **Without flow control**: full when the average vLLM queue per pod reaches `maxQueue`.
 
 Also:
