@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,17 +29,145 @@ import (
 	"k8s.io/utils/clock"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
 
-// TestProcessor_IdleTickerCadence verifies that an empty queue is sampled at the idle cadence rather than on every
-// dispatch tick. Before the idle cadence existed the saturation detector ran once per millisecond on a completely idle
-// processor, which is the cost this test pins down.
+// manualDispatchTimer is an unbuffered clock.Timer driven directly by tests.
+// Unbuffered delivery prevents a Run loop that skips an idle interval from
+// accumulating buffered ticks.
+type manualDispatchTimer struct {
+	ch       chan time.Time
+	resetCh  chan struct{}
+	mu       sync.Mutex
+	interval time.Duration
+	stopped  bool
+	resets   uint64
+}
+
+func (t *manualDispatchTimer) C() <-chan time.Time { return t.ch }
+
+func (t *manualDispatchTimer) Stop() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	wasActive := !t.stopped
+	t.stopped = true
+	return wasActive
+}
+
+func (t *manualDispatchTimer) Reset(d time.Duration) bool {
+	t.mu.Lock()
+	wasActive := !t.stopped
+	t.stopped = false
+	t.interval = d
+	t.resets++
+	t.mu.Unlock()
+	select {
+	case t.resetCh <- struct{}{}:
+	default:
+	}
+	return wasActive
+}
+
+func (t *manualDispatchTimer) intervalNow() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.interval
+}
+
+func (t *manualDispatchTimer) resetCount() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.resets
+}
+
+func (t *manualDispatchTimer) tick(done <-chan struct{}) bool {
+	t.mu.Lock()
+	active := !t.stopped
+	t.mu.Unlock()
+	if !active {
+		return false
+	}
+	select {
+	case t.ch <- time.Now():
+		return true
+	case <-done:
+		return false
+	}
+}
+
+// manualDispatchClock returns a controllable timer for the 1 ms dispatch
+// interval and delegates every other clock method to the harness fake clock.
+type manualDispatchClock struct {
+	clock.WithTicker
+	created chan struct{}
+	once    sync.Once
+	timer   *manualDispatchTimer
+}
+
+func newManualDispatchClock(delegate clock.WithTicker) *manualDispatchClock {
+	return &manualDispatchClock{
+		WithTicker: delegate,
+		created:    make(chan struct{}),
+	}
+}
+
+func (c *manualDispatchClock) NewTimer(d time.Duration) clock.Timer {
+	if d != time.Millisecond {
+		return c.WithTicker.NewTimer(d)
+	}
+	c.timer = &manualDispatchTimer{
+		ch:       make(chan time.Time),
+		resetCh:  make(chan struct{}, 1),
+		interval: d,
+	}
+	c.once.Do(func() { close(c.created) })
+	return c.timer
+}
+
+func (c *manualDispatchClock) waitTimer(tb testing.TB) *manualDispatchTimer {
+	tb.Helper()
+	select {
+	case <-c.created:
+		return c.timer
+	case <-time.After(time.Second):
+		tb.Fatal("dispatch timer was not created")
+		return nil
+	}
+}
+
+func waitForReset(tb testing.TB, t *manualDispatchTimer, before uint64, done <-chan struct{}) {
+	tb.Helper()
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for {
+		if t.resetCount() > before {
+			return
+		}
+		select {
+		case <-t.resetCh:
+		case <-deadline.C:
+			tb.Fatal("timed out waiting for the dispatch timer reset")
+		case <-done:
+			tb.Fatal("processor stopped before the dispatch timer reset")
+		}
+	}
+}
+
+func tickAndWait(tb testing.TB, t *manualDispatchTimer, done <-chan struct{}) {
+	tb.Helper()
+	before := t.resetCount()
+	require.True(tb, t.tick(done), "dispatch timer is inactive")
+	waitForReset(tb, t, before, done)
+}
+
+// TestProcessor_IdleTickerCadence verifies that an empty queue switches the
+// dispatch timer to the idle interval and still samples periodically.
 func TestProcessor_IdleTickerCadence(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHarness(t, testCleanupTick)
-	// The fake clock only ticks when stepped, so drive the run loop from a real ticker instead.
-	h.processor.clock = clock.RealClock{}
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
 	h.addQueue(testFlow) // Registered but empty: the processor has nothing to dispatch.
 
 	var samples atomic.Int64
@@ -47,46 +176,130 @@ func TestProcessor_IdleTickerCadence(t *testing.T) {
 		return 0
 	}
 
-	const window = 300 * time.Millisecond
-
 	h.Start()
 	h.Go()
-	time.Sleep(window)
-	h.Stop()
+	timer := mc.waitTimer(t)
 
-	got := samples.Load()
-	// The idle cadence samples once per 100 ms, so 300 ms yields a handful of cycles. The pre-fix
-	// behaviour (one cycle per 1 ms tick) yields roughly 300, well above this bound.
-	assert.LessOrEqual(t, got, int64(30),
-		"an idle processor must not sample the endpoint pool once per tick")
-	assert.Positive(t, got, "an idle processor must still sample periodically")
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Equal(t, idleDispatchInterval, timer.intervalNow())
+	require.EqualValues(t, 1, samples.Load())
+
+	for range 5 {
+		tickAndWait(t, timer, h.ctx.Done())
+	}
+	assert.EqualValues(t, 6, samples.Load(), "each idle timer interval must still sample once")
+	h.Stop()
 }
 
-// TestProcessor_BusyTickerKeepsFastCadence verifies that a queue holding an item keeps the fast dispatch cadence, so
-// the idle slowdown never delays a queued request.
+// TestProcessor_BusyTickerKeepsFastCadence verifies that queue occupancy, not
+// the saturation reading, keeps the fast dispatch interval.
 func TestProcessor_BusyTickerKeepsFastCadence(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHarness(t, testCleanupTick)
-	h.processor.clock = clock.RealClock{}
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
 	key := testFlow
 	q := h.addQueue(key)
 
 	var cycles atomic.Int64
 	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
 		cycles.Add(1)
-		return 1.0 // Fully saturated: the band is gated, so items stay queued and the cycle keeps polling.
+		return 1.0 // Fully saturated: the band is gated, so items stay queued.
 	}
 
-	// Queue an item that cannot dispatch while the pool reads as fully saturated: the band stays gated,
-	// the item stays queued, and the cycle must keep polling at the fast cadence.
-	item := h.newTestItem("req-busy", key, testTTL)
-	require.NoError(t, q.Add(item))
+	require.NoError(t, q.Add(h.newTestItem("req-busy", key, testTTL)))
 
 	h.Start()
 	h.Go()
-	time.Sleep(100 * time.Millisecond)
-	h.Stop()
+	timer := mc.waitTimer(t)
 
-	assert.Greater(t, cycles.Load(), int64(30), "a queued item must keep the fast dispatch cadence")
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Equal(t, time.Millisecond, timer.intervalNow())
+
+	for range 20 {
+		tickAndWait(t, timer, h.ctx.Done())
+	}
+	assert.EqualValues(t, 21, cycles.Load(), "a queued item must keep the fast dispatch cadence")
+	h.Stop()
+}
+
+// TestProcessor_EmptyGatedQueueUsesIdleCadence covers saturation at or above a
+// ceiling with no queued work: scaled-to-zero pools must still idle.
+func TestProcessor_EmptyGatedQueueUsesIdleCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	h.addQueue(testFlow)
+
+	var samples atomic.Int64
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		samples.Add(1)
+		return 1.0
+	}
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, idleDispatchInterval, timer.intervalNow())
+	assert.EqualValues(t, 1, samples.Load())
+	h.Stop()
+}
+
+// TestProcessor_SubmitTransitionsCadence covers idle -> active via Submit and
+// back to idle once the item dispatches.
+func TestProcessor_SubmitTransitionsCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	key := testFlow
+	q := h.addQueue(key)
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Equal(t, idleDispatchInterval, timer.intervalNow())
+
+	before := timer.resetCount()
+	require.NoError(t, h.processor.Submit(h.newTestItem("req-submit", key, testTTL)))
+	waitForReset(t, timer, before, h.ctx.Done())
+	assert.Equal(t, time.Millisecond, timer.intervalNow(), "an arrival must restore the fast cadence")
+
+	// Dispatch the item; queue occupancy falls back to zero and the timer idles.
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Zero(t, q.Len())
+	assert.Equal(t, idleDispatchInterval, timer.intervalNow())
+	h.Stop()
+}
+
+// TestProcessor_NilPickKeepsFastCadence covers a fairness policy that holds
+// work back by returning (nil, nil) on a non-empty band.
+func TestProcessor_NilPickKeepsFastCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	key := testFlow
+	q := h.addQueue(key)
+	h.fairnessPolicyPick = func(context.Context, flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
+		return nil, nil
+	}
+	require.NoError(t, q.Add(h.newTestItem("req-held", key, testTTL)))
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, time.Millisecond, timer.intervalNow(), "a non-empty band with nil Pick must not idle")
+	assert.Equal(t, 1, q.Len())
+	h.Stop()
 }

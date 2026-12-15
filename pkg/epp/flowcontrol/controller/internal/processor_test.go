@@ -179,11 +179,20 @@ func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...h
 	h.PriorityBandAccessorFunc = h.priorityBandAccessor
 	h.FairnessPolicyFunc = h.fairnessPolicy
 
-	// Provide a default capacity snapshot that is effectively infinite.
-	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+	// Provide a default capacity snapshot that is effectively infinite but still
+	// reports real queue occupancy, so syncBusy can distinguish idle from queued.
+	h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
+		h.mu.Lock()
+		var queued uint64
+		for _, key := range h.priorityFlows[priority] {
+			if q, ok := h.queues[key]; ok {
+				queued += uint64(q.Len()) //#nosec G115 -- test queue length is small
+			}
+		}
+		h.mu.Unlock()
 		return contracts.CapacitySnapshot{
-			Global: contracts.CapacityDimension{CapacityBytes: 1e9},
-			Band:   contracts.CapacityDimension{CapacityBytes: 1e9},
+			Global: contracts.CapacityDimension{CapacityBytes: 1e9, Len: queued},
+			Band:   contracts.CapacityDimension{CapacityBytes: 1e9, Len: queued},
 		}, nil
 	}
 

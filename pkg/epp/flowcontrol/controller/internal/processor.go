@@ -69,10 +69,9 @@ const (
 	dispatchStepDispatched
 )
 
-// idleCycleEvery is the number of dispatch-ticker ticks between periodic dispatch attempts while the queues hold
-// nothing to dispatch. The ticker fires every millisecond, so an idle queue is sampled once per 100 ms instead of
-// once per millisecond; a queue that holds work is still polled every tick.
-const idleCycleEvery = 100
+// idleDispatchInterval is the dispatch timer interval used while the queues hold
+// nothing to dispatch. A queue that holds work keeps the 1 ms interval.
+const idleDispatchInterval = 100 * time.Millisecond
 
 // ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
@@ -144,9 +143,9 @@ type Processor struct {
 	// queue-capacity rejections. Only accessed from the Run goroutine.
 	drain *drainEstimator
 
-	// queued reports whether the most recent dispatch cycle saw work it could have dispatched. The Run
-	// loop reads it to slow the periodic dispatch ticker down while the queues are idle; see
-	// idleCycleEvery. Only accessed from the Run goroutine.
+	// queued reports whether the most recent dispatch cycle left work in a queue. The Run
+	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
+	// Only accessed from the Run goroutine.
 	queued bool
 
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
@@ -275,16 +274,26 @@ func (p *Processor) Run(ctx context.Context) {
 	p.wg.Add(1)
 	go p.runCleanupSweep(ctx)
 
-	// Create a ticker for periodic dispatch attempts to avoid tight loops
-	dispatchTicker := p.clock.NewTicker(time.Millisecond)
-	defer dispatchTicker.Stop()
+	// A reset timer avoids waking the Run goroutine 1,000 times a second for an idle pool. While the
+	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
+	// 100 endpoints that is ~2.6 us and 6.8 KB per cycle. A new item still dispatches immediately
+	// through the enqueue case below, and a queue that holds work keeps the 1 ms interval.
+	dispatchTimer := p.clock.NewTimer(time.Millisecond)
+	defer dispatchTimer.Stop()
 
-	// While the queues are idle, a periodic dispatch attempt has nothing to dispatch, so polling it
-	// every tick only samples the endpoint pool and rewrites the saturation gauges: at 100 endpoints
-	// that is ~2.8 us and 6.8 KB of garbage per tick, 1000 times a second. Poll once per idleCycleEvery
-	// ticks instead. A new item still dispatches immediately through the enqueue case below, and a
-	// queue that holds work keeps the fast cadence, so only the idle sampling rate drops.
-	idleTicks := idleCycleEvery
+	resetDispatchTimer := func() {
+		if !dispatchTimer.Stop() {
+			select {
+			case <-dispatchTimer.C():
+			default:
+			}
+		}
+		if p.queued {
+			dispatchTimer.Reset(time.Millisecond)
+			return
+		}
+		dispatchTimer.Reset(idleDispatchInterval)
+	}
 
 	var gcCh <-chan time.Time
 	var priorityBandUpdateCh <-chan map[int]struct{}
@@ -302,8 +311,8 @@ func (p *Processor) Run(ctx context.Context) {
 	//     loop will drain all queues and exit. This is the primary exit condition.
 	//  2. New Item Arrival: If an item is available on `enqueueChan`, it will be processed. This ensures that the
 	//     processor is responsive to new work.
-	//  3. Dispatch Ticker: Periodically triggers a dispatch cycle to attempt to dispatch items from existing queues,
-	//     ensuring that queued work is processed even when no new items arrive.
+	//  3. Dispatch Timer: Periodically triggers a dispatch cycle to attempt to dispatch items from existing queues,
+	//     resetting to the idle interval when a cycle leaves no work queued.
 	//  4. Priority Band Updates: Applies control-plane priority band topology changes.
 	//  5. Registry GC: Periodically garbage-collects idle flows and priority bands.
 	for {
@@ -324,22 +333,15 @@ func (p *Processor) Run(ctx context.Context) {
 				continue
 			}
 			p.enqueue(item)
-			idleTicks = idleCycleEvery // A new item may clear the idle regime; dispatch at full rate.
-			p.dispatchCycle(ctx)       // Process immediately when an item arrives
-		case <-dispatchTicker.C():
-			// Nothing to dispatch and nothing dispatched on the last attempt: hold the idle cadence.
-			if !p.queued {
-				idleTicks++
-				if idleTicks < idleCycleEvery {
-					continue
-				}
-			}
-			idleTicks = 0
+			p.dispatchCycle(ctx) // Process immediately when an item arrives
+			resetDispatchTimer()
+		case <-dispatchTimer.C():
 			if p.burstDrain {
 				p.drainBurst(ctx)
 			} else {
 				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
 			}
+			resetDispatchTimer()
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -590,13 +592,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 
 func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	dispatchCycleStart := p.clock.Now()
-
-	// queued records whether this cycle found an item it could have dispatched, so the Run loop can
-	// tell an idle queue from one that is merely blocked. A gated band counts as work: the cycle
-	// cannot see behind the gate, and the gate clears as in-flight requests complete.
-	var queued bool
 	defer func() {
-		p.queued = queued
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
 
@@ -651,7 +647,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	defer func() {
-		p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
@@ -678,8 +674,8 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
 		if saturation >= ceilings[i] {
-			// A gated band may still hold queued work behind the gate.
-			queued = true
+			// A gated band may still hold queued work behind the gate; syncBusy
+			// reads queue occupancy after the cycle.
 			continue
 		}
 
@@ -698,7 +694,6 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		if item == nil {
 			continue
 		}
-		queued = true
 
 		// --- Dispatch ---
 		req := item.OriginalRequest()
