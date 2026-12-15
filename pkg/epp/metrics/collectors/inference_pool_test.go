@@ -200,7 +200,7 @@ func TestPoolLabel(t *testing.T) {
 	_ = ds.PoolSet(context.Background(), fakeClient, poolutil.InferencePoolToEndpointPool(inferencePool))
 	_ = ds.PodUpdateOrAddIfNotExist(context.Background(), pod1)
 
-	collector := NewInferencePoolMetricsCollector(ds, "my-epp")
+	collector := NewInferencePoolMetricsCollectorWithPoolLabel(ds, "my-epp")
 	err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
 		# HELP llm_d_epp_per_endpoint_queue_size [ALPHA] The total number of requests pending in the model server queue for each underlying endpoint.
 		# TYPE llm_d_epp_per_endpoint_queue_size gauge

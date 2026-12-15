@@ -48,9 +48,15 @@ type inferencePoolMetricsCollector struct {
 var _ prometheus.Collector = &inferencePoolMetricsCollector{}
 
 // NewInferencePoolMetricsCollector implements the prometheus.Collector interface and
-// exposes metrics about inference pool. The metrics are labeled with poolLabel,
-// or with the name of the pool in ds when poolLabel is empty.
-func NewInferencePoolMetricsCollector(ds datastore.Datastore, poolLabel string) prometheus.Collector {
+// exposes metrics about inference pool, labeled with the name of the pool in ds.
+func NewInferencePoolMetricsCollector(ds datastore.Datastore) prometheus.Collector {
+	return NewInferencePoolMetricsCollectorWithPoolLabel(ds, "")
+}
+
+// NewInferencePoolMetricsCollectorWithPoolLabel is NewInferencePoolMetricsCollector
+// with the metrics labeled with poolLabel, or with the name of the pool in ds
+// when poolLabel is empty.
+func NewInferencePoolMetricsCollectorWithPoolLabel(ds datastore.Datastore, poolLabel string) prometheus.Collector {
 	return &inferencePoolMetricsCollector{
 		ds:        ds,
 		poolLabel: poolLabel,

@@ -19,6 +19,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -110,17 +111,17 @@ func TestEppWorkloadGKNN(t *testing.T) {
 		// Not truncated to "igw" as a Deployment name would be.
 		{name: "statefulset", podName: "igw-epp-0", wantName: "igw-epp", wantKind: statefulSet},
 		{name: "statefulset ordinal 12", podName: "igw-epp-12", wantName: "igw-epp", wantKind: statefulSet},
-		{name: "unparsable", podName: "epp", wantErr: "--pool-name"},
+		{name: "unparsable", podName: "epp", wantErr: "--epp-identity"},
 		{name: "no POD_NAME", podName: "", wantErr: "POD_NAME"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("NAMESPACE", "")
 			t.Setenv("POD_NAME", tt.podName)
-			gknn, err := eppWorkloadGKNN("models")
+			gknn, err := eppWorkloadGKNN("models", "")
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
-				require.ErrorContains(t, err, "--pool-name")
+				require.ErrorContains(t, err, "--epp-identity")
 				return
 			}
 			require.NoError(t, err)
@@ -138,18 +139,22 @@ func TestPluginDiscoveryGKNN(t *testing.T) {
 	t.Setenv("NAMESPACE", "")
 	t.Setenv("POD_NAME", "igw-epp-blue-7d9f8b6c5-x2k4p")
 
-	gknn, err := pluginDiscoveryGKNN("igw-epp", "models")
+	gknn, err := pluginDiscoveryGKNN("igw-epp", "models", "")
 	require.NoError(t, err)
 	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp"}, gknn.NamespacedName)
 
-	gknn, err = pluginDiscoveryGKNN("", "models")
+	gknn, err = pluginDiscoveryGKNN("", "models", "")
 	require.NoError(t, err)
 	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp-blue"}, gknn.NamespacedName)
 
 	t.Setenv("POD_NAME", "")
-	gknn, err = pluginDiscoveryGKNN("igw-epp", "models")
+	gknn, err = pluginDiscoveryGKNN("igw-epp", "models", "")
 	require.NoError(t, err, "--pool-name needs no POD_NAME, as when running with --kubeconfig")
 	require.Equal(t, "igw-epp", gknn.Name)
+
+	gknn, err = pluginDiscoveryGKNN("", "models", "llama-blue")
+	require.NoError(t, err, "--epp-identity needs no POD_NAME, as when running with --kubeconfig")
+	require.Equal(t, "llama-blue", gknn.Name)
 }
 
 func TestNotificationCacheOverride(t *testing.T) {
@@ -299,4 +304,78 @@ func TestEPPIdentity(t *testing.T) {
 
 	opts.EPPIdentity = "llama-blue"
 	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "llama-blue"}, eppIdentity(opts, resolved))
+}
+
+// TestEPPIdentityPerMode pins the identity each discovery mode derives, in
+// order of precedence: --epp-identity, then --pool-name where the mode reads
+// it, then the EPP's Deployment or StatefulSet name or "epp". Without
+// --epp-identity every mode keeps the name it derived before the flag existed.
+func TestEPPIdentityPerMode(t *testing.T) {
+	selector := labels.SelectorFromSet(labels.Set{"app": "vllm"})
+	resolve := map[string]func(poolName, eppIdentity string) (string, error){
+		"inference pool": func(poolName, eppIdentity string) (string, error) {
+			gknn, err := extractGKNN(poolName, "inference.networking.k8s.io", "models", eppIdentity, nil)
+			if err != nil {
+				return "", err
+			}
+			return gknn.Name, nil
+		},
+		"endpoint selector": func(_, eppIdentity string) (string, error) {
+			gknn, err := extractGKNN("", "", "models", eppIdentity, selector)
+			if err != nil {
+				return "", err
+			}
+			return gknn.Name, nil
+		},
+		"discovery plugin": func(poolName, eppIdentity string) (string, error) {
+			gknn, err := pluginDiscoveryGKNN(poolName, "models", eppIdentity)
+			if err != nil {
+				return "", err
+			}
+			return gknn.Name, nil
+		},
+		"file": func(poolName, _ string) (string, error) {
+			return fileDiscoveryPoolName(poolName), nil
+		},
+	}
+	tests := []struct {
+		mode        string
+		podName     string
+		poolName    string
+		eppIdentity string
+		want        string
+		wantErr     string
+	}{
+		{mode: "inference pool", poolName: "vllm-llama", want: "vllm-llama"},
+		{mode: "inference pool", poolName: "vllm-llama", eppIdentity: "llama-blue", want: "llama-blue"},
+		{mode: "endpoint selector", podName: "igw-epp-7d9f8b6c5-x2k4p", want: "igw-epp"},
+		{mode: "endpoint selector", podName: "igw-epp-7d9f8b6c5-x2k4p", eppIdentity: "llama-blue", want: "llama-blue"},
+		{mode: "endpoint selector", eppIdentity: "llama-blue", want: "llama-blue"},
+		{mode: "endpoint selector", wantErr: "POD_NAME"},
+		{mode: "discovery plugin", podName: "igw-epp-0", want: "igw-epp"},
+		{mode: "discovery plugin", podName: "igw-epp-0", poolName: "vllm-llama", want: "vllm-llama"},
+		{mode: "discovery plugin", podName: "igw-epp-0", poolName: "vllm-llama", eppIdentity: "llama-blue", want: "llama-blue"},
+		{mode: "discovery plugin", eppIdentity: "llama-blue", want: "llama-blue"},
+		{mode: "discovery plugin", wantErr: "POD_NAME"},
+		{mode: "file", want: "epp"},
+		{mode: "file", poolName: "vllm-llama", want: "vllm-llama"},
+		{mode: "file", poolName: "vllm-llama", eppIdentity: "llama-blue", want: "llama-blue"},
+	}
+	for _, tt := range tests {
+		name := fmt.Sprintf("%s/pod=%q/pool=%q/identity=%q", tt.mode, tt.podName, tt.poolName, tt.eppIdentity)
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("NAMESPACE", "")
+			t.Setenv("POD_NAME", tt.podName)
+			resolved, err := resolve[tt.mode](tt.poolName, tt.eppIdentity)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			opts := runserver.NewOptions()
+			opts.EPPIdentity = tt.eppIdentity
+			got := eppIdentity(opts, types.NamespacedName{Namespace: "models", Name: resolved})
+			require.Equal(t, types.NamespacedName{Namespace: "models", Name: tt.want}, got)
+		})
+	}
 }

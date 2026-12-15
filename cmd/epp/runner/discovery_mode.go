@@ -214,7 +214,7 @@ type kubernetesDiscovery interface {
 // selected by the flags: inference-pool-discovery for --pool-name and
 // static-selector-discovery for --endpoint-selector.
 func newKubernetesDiscovery(opts *runserver.Options) (kubernetesDiscovery, error) {
-	gknn, err := extractGKNN(opts.PoolName, opts.PoolGroup, opts.PoolNamespace, opts.EndpointSelector)
+	gknn, err := extractGKNN(opts.PoolName, opts.PoolGroup, opts.PoolNamespace, opts.EPPIdentity, opts.EndpointSelector)
 	if err != nil {
 		return nil, err
 	}

@@ -187,7 +187,7 @@ func TestRefreshPrometheusMetricsAvgValues(t *testing.T) {
 	// Integer truncation would give: RunningRequests=0, Queue=1
 	ds := &FakeOddMetricsDataStore{}
 
-	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond)
+	refreshPrometheusMetrics(logger, ds, "", 100*time.Millisecond)
 
 	families, err := ctrlmetrics.Registry.Gather()
 	assert.NoError(t, err)
@@ -209,6 +209,32 @@ func TestRefreshPrometheusMetricsAvgValues(t *testing.T) {
 
 	assert.InDelta(t, 0.5, avgRunning, 0.001, "average running requests should be 0.5, not truncated to 0")
 	assert.InDelta(t, 1.5, avgQueue, 0.001, "average queue size should be 1.5, not truncated to 1")
+}
+
+// TestRefreshPrometheusMetricsPoolLabel verifies that the pool-level metrics
+// carry the given pool label instead of the name of the pool in the datastore.
+func TestRefreshPrometheusMetricsPoolLabel(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+
+	refreshPrometheusMetrics(logr.Discard(), &FakeOddMetricsDataStore{}, "my-epp", 100*time.Millisecond)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	assert.NoError(t, err)
+	for _, name := range []string{"llm_d_epp_ready_endpoints", "llm_d_epp_average_queue_size"} {
+		var labels []string
+		for _, f := range families {
+			if f.GetName() != name {
+				continue
+			}
+			for _, m := range f.GetMetric() {
+				for _, l := range m.GetLabel() {
+					labels = append(labels, l.GetName()+"="+l.GetValue())
+				}
+			}
+		}
+		assert.Equal(t, []string{"name=my-epp"}, labels, name)
+	}
 }
 
 type FakeOddMetricsDataStore struct{}

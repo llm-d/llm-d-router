@@ -508,7 +508,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	configuredDiscovery := kubernetesDiscoveryPlugin(rawConfig)
 	var gknn common.GKNN
 	if configuredDiscovery {
-		pluginGKNN, err := pluginDiscoveryGKNN(opts.PoolName, opts.PoolNamespace)
+		pluginGKNN, err := pluginDiscoveryGKNN(opts.PoolName, opts.PoolNamespace, opts.EPPIdentity)
 		if err != nil {
 			setupLog.Error(err, "Failed to extract GKNN")
 			return nil, nil, err
@@ -563,7 +563,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 		setupLog.Info("Kubernetes-backed discovery plugin supplies the endpoints; "+
 			"built-in Pod discovery and the InferenceObjective and InferenceModelRewrite reconcilers are off",
-			"discoveryPlugin", disc.TypedName(), "pool", gknn.Name, "namespace", gknn.Namespace)
+			"discoveryPlugin", disc.TypedName(), "pool", gknn.Name, "namespace", gknn.Namespace,
+			"identity", eppIdentity(opts, gknn.NamespacedName).Name)
 	} else {
 		disc = r.endpointDiscovery
 	}
@@ -765,7 +766,7 @@ func (d discoveryReadiness) CheckReady() error {
 func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
 	metricsutil.SetFairnessIDLabelLimit(opts.FairnessIDMetricLabelLimit)
 	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
-	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds, poolName))
+	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollectorWithPoolLabel(ds, poolName))
 	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
 	metrics.InitFairnessIDResolutionMetrics(poolName)
 	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
@@ -810,6 +811,7 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
 		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
+	serverRunner.MetricsPoolLabel = identity.Name
 	serverRunner.Responders = r.requestControlConfig.Responders()
 	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
 	if requestEvictor != nil {
@@ -1336,7 +1338,7 @@ func validateKubernetesDiscoveryFlags(opts *runserver.Options) error {
 	return nil
 }
 
-func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector labels.Selector) (*common.GKNN, error) {
+func extractGKNN(poolName, poolGroup, poolNamespace, eppIdentity string, endpointSelector labels.Selector) (*common.GKNN, error) {
 	if poolName != "" {
 		resolvedPoolNamespace := resolvePoolNamespace(poolNamespace)
 		poolNamespacedName := types.NamespacedName{
@@ -1354,7 +1356,7 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 	}
 
 	if endpointSelector != nil {
-		return eppWorkloadGKNN(poolNamespace)
+		return eppWorkloadGKNN(poolNamespace, eppIdentity)
 	}
 	return nil, errors.New("can't construct gknn as both pool-name and endpoint-selector are missing")
 }
@@ -1362,15 +1364,21 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 // eppWorkloadGKNN identifies the EPP by its own Deployment or StatefulSet,
 // whose name is derived from the POD_NAME environment variable. Discovery that
 // serves no InferencePool uses it, so the leader election lease, metrics and
-// flow control scope use the name of the EPP workload.
-func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
+// flow control scope use the name of the EPP workload. eppIdentity, when set,
+// takes precedence, and POD_NAME is not read.
+func eppWorkloadGKNN(poolNamespace, eppIdentity string) (*common.GKNN, error) {
+	if eppIdentity != "" {
+		return &common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppIdentity},
+		}, nil
+	}
 	eppPodNameEnv := os.Getenv("POD_NAME")
 	if eppPodNameEnv == "" {
-		return nil, errors.New("failed to get environment variable POD_NAME; set --pool-name to name the EPP")
+		return nil, errors.New("failed to get environment variable POD_NAME; set --epp-identity to name the EPP")
 	}
 	eppName, kind, err := extractWorkloadName(eppPodNameEnv)
 	if err != nil {
-		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
+		return nil, fmt.Errorf("%w; set --epp-identity to name the EPP", err)
 	}
 	return &common.GKNN{
 		NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppName},
@@ -1382,14 +1390,24 @@ func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
 // supplies the endpoints. No InferencePool is read: --pool-name, when set, is a
 // logical name, as in file-discovery mode, so that replicas of different
 // workloads (such as a blue-green pair) share one name. Otherwise the name of
-// the EPP's Deployment or StatefulSet is derived from POD_NAME.
-func pluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
+// the EPP's Deployment or StatefulSet is derived from POD_NAME, unless
+// eppIdentity is set.
+func pluginDiscoveryGKNN(poolName, poolNamespace, eppIdentity string) (*common.GKNN, error) {
 	if poolName != "" {
 		return &common.GKNN{
 			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: poolName},
 		}, nil
 	}
-	return eppWorkloadGKNN(poolNamespace)
+	return eppWorkloadGKNN(poolNamespace, eppIdentity)
+}
+
+// fileDiscoveryPoolName names the EPP in file discovery mode: --pool-name, a
+// logical name, or "epp" when it is unset.
+func fileDiscoveryPoolName(poolName string) string {
+	if poolName == "" {
+		return "epp"
+	}
+	return poolName
 }
 
 // eppIdentity returns the name of this EPP, used for the leader election
@@ -1711,10 +1729,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	epf := r.setupMetricsCollection(opts)
 
 	namespace := resolvePoolNamespace(opts.PoolNamespace)
-	poolName := opts.PoolName
-	if poolName == "" {
-		poolName = "epp"
-	}
+	poolName := fileDiscoveryPoolName(opts.PoolName)
 	pool := datalayer.NewEndpointPool(namespace, poolName)
 	ds := datastore.NewDatastore(r.servingCtx, epf).WithEndpointPool(pool)
 	objectivePriorities, err := loadObjectivesFile(opts.ObjectivesFile, ds)
@@ -1789,6 +1804,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	setupLog.Info("EPP starting (file discovery mode)",
 		"grpcPort", opts.GRPCPort,
 		"pool", poolName,
+		"identity", identity.Name,
 		"namespace", namespace,
 		"discoveryPlugin", disc.TypedName())
 

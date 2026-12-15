@@ -282,8 +282,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.PoolName, "pool-name", opts.PoolName, "Name of the InferencePool this Endpoint Picker is associated with. "+
 		"With file discovery or a Kubernetes-backed discovery plugin, a logical name for the lease, metrics and flow control scope; no InferencePool is read.")
 	fs.StringVar(&opts.EPPIdentity, "epp-identity", opts.EPPIdentity,
-		"Name of this EPP for the leader election lease, metrics and flow control scope. "+
-			"Defaults to the name the discovery mode derives: the InferencePool, --pool-name in file discovery mode, "+
+		"Name of this EPP for the leader election lease, metrics and flow control scope. Takes precedence over the name "+
+			"the discovery mode derives: the InferencePool, --pool-name with file discovery or a Kubernetes-backed discovery plugin, "+
 			"or the EPP's Deployment or StatefulSet. It does not change which endpoints are discovered.")
 	fs.StringVar(&opts.endpointSelectorStr, "endpoint-selector", opts.endpointSelectorStr,
 		"Selector to filter model server pods on. "+

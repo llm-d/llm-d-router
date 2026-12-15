@@ -135,15 +135,18 @@ With the gate disabled, notification sources run only on the leader.
 The EPP's identity names its leader election Lease
 (`epp-<pool-namespace>-<identity>.llm-d.ai`, unless `--ha-lease-name` is set),
 the pool label (`name` or `inference_pool`) of every EPP metric, including the
-per-endpoint metrics, and the flow control and admission scope. Set it with `--epp-identity`, a DNS label. Without it, each
-discovery mode derives the identity as it always has:
+per-endpoint metrics, and the flow control and admission scope. Each discovery
+mode takes the first name that is set, in this order:
 
-| Discovery | Identity without `--epp-identity` |
+| Discovery | Identity, in order of precedence |
 | --- | --- |
-| `--pool-name` (InferencePool) | The InferencePool name |
-| `--endpoint-selector` | The EPP's Deployment or StatefulSet name, derived from `POD_NAME` |
-| Kubernetes-backed discovery plugin | `--pool-name` when set, otherwise the EPP's Deployment or StatefulSet name, derived from `POD_NAME` |
-| File discovery | `--pool-name` when set, otherwise `epp` |
+| `--pool-name` (InferencePool) | 1. `--epp-identity`<br>2. The InferencePool name (`--pool-name`) |
+| `--endpoint-selector` | 1. `--epp-identity`<br>2. The EPP's Deployment or StatefulSet name, derived from `POD_NAME` |
+| Kubernetes-backed discovery plugin | 1. `--epp-identity`<br>2. `--pool-name`, as a logical name only<br>3. The EPP's Deployment or StatefulSet name, derived from `POD_NAME` |
+| File discovery | 1. `--epp-identity`<br>2. `--pool-name`, as a logical name only<br>3. `epp` |
+
+`--epp-identity` must be a DNS label. When it is unset, each mode keeps the
+name it derived before the flag existed.
 
 `--epp-identity` changes only the name. It never changes what the EPP watches:
 in InferencePool mode the EPP still watches the pool named by `--pool-name`.
@@ -310,12 +313,13 @@ plus a notification extractor:
    config (`--kubeconfig`, `$KUBECONFIG`, in-cluster), without the built-in
    Kubernetes discovery plugins and with the `InferenceObjective` and
    `InferenceModelRewrite` reconcilers off. No `InferencePool` or Pod is
-   read. The leader election lease, metrics and flow control scope use
-   `--pool-name` when it is set, as a logical name only, as in file discovery
-   mode. Otherwise they use the name of the EPP's Deployment or StatefulSet,
-   derived from the `POD_NAME` environment variable: `<deployment>-<hash>-<id>`
-   or `<statefulset>-<ordinal>`. Each EPP workload therefore gets its own lease.
-   `--epp-identity` overrides either name (see [EPP identity](#epp-identity)).
+   read. The leader election lease, metrics and flow control scope use the
+   first name that is set: `--epp-identity`; `--pool-name`, as a logical name
+   only, as in file discovery mode; or the name of the EPP's Deployment or
+   StatefulSet, derived from the `POD_NAME` environment variable:
+   `<deployment>-<hash>-<id>` or `<statefulset>-<ordinal>`. Without the flags,
+   each EPP workload therefore gets its own lease (see
+   [EPP identity](#epp-identity)).
    `--endpoint-selector` and `--objectives-file` are rejected.
 3. The manager cache holds each scoped source's GVK restricted to its
    namespace and selector. The datalayer runtime binds each source to the

@@ -70,11 +70,15 @@ without selecting it there fails startup and `--validate-config`.
 The plugin runs under the EPP's regular controller manager, in place of the
 built-in Pod discovery and with the `InferenceObjective` and
 `InferenceModelRewrite` reconcilers off, so no `InferencePool` is needed. The
-leader election lease, metrics and flow control scope use `--pool-name` when it
-is set, as a logical name only (no `InferencePool` is read). Otherwise they use
-the name of the EPP's Deployment or StatefulSet, derived from the `POD_NAME`
-environment variable. `--epp-identity` overrides either name (see
-[EPP identity](../../../../../../../docs/discovery.md#epp-identity)). The Helm chart does not support this plugin yet (see
+leader election lease, metrics and flow control scope use the first name that
+is set:
+
+1. `--epp-identity`;
+2. `--pool-name`, as a logical name only (no `InferencePool` is read);
+3. the name of the EPP's Deployment or StatefulSet, derived from the `POD_NAME`
+   environment variable.
+
+See [EPP identity](../../../../../../../docs/discovery.md#epp-identity). The Helm chart does not support this plugin yet (see
 [#5154](https://github.com/llm-d/llm-d-router/issues/5154)). The manager connects to the API server with
 the same client config as the Kubernetes discovery modes (`ctrl.GetConfig()`):
 the EPP's `--kubeconfig` flag, then `$KUBECONFIG`, then the in-cluster config.
@@ -86,12 +90,12 @@ the EPP's `--kubeconfig` flag, then `$KUBECONFIG`, then the in-cluster config.
   manager features need, as in the default Kubernetes mode: leases for leader
   election, token reviews and subject access reviews for metrics
   authentication.
-- **`POD_NAME` environment variable or `--pool-name` (required at startup):**
-  Without `--pool-name`, the EPP Pod must expose its name via the Kubernetes
+- **`POD_NAME` environment variable, `--epp-identity` or `--pool-name` (required at startup):**
+  Without `--epp-identity` or `--pool-name`, the EPP Pod must expose its name via the Kubernetes
   Downward API (`metadata.name` -> `POD_NAME`) so the runner can derive the
   Deployment (`<deployment>-<hash>-<id>`) or StatefulSet
   (`<statefulset>-<ordinal>`) name for the leader election lease, metrics and
-  flow-control scope. Set `--pool-name` to run without `POD_NAME`, such as with
+  flow-control scope. Set `--epp-identity` or `--pool-name` to run without `POD_NAME`, such as with
   `--kubeconfig` outside the cluster, or to keep one name across workloads.
   `--validate-config` runs offline without either.
 
