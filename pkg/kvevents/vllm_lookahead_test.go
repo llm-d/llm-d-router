@@ -162,36 +162,73 @@ func TestVLLMLookaheadDoesNotCreditADifferentNextToken(t *testing.T) {
 	require.Equal(t, 1, h.matchedBlocks(t, ctx, keys))
 }
 
-// With lookahead, vLLM lists an image whose placeholder starts right at a
-// block boundary on the block before it too, at offset block_size. The request
-// side taints a page with the items over its own positions, so both blocks
-// still match.
+// lookaheadImageFeatures returns the request-side features of a prompt whose
+// image placeholder covers [offset, offset+length), for the lookahead window
+// vLLM hashes.
+func lookaheadImageFeatures(image string, offset, length, numTokens int) []*kvblock.BlockExtraFeatures {
+	return kvblock.ComputeBlockExtraFeaturesWithLookahead(
+		map[string][]string{"image": {image}},
+		map[string][]kvblock.PlaceholderRange{"image": {{Offset: offset, Length: length}}},
+		lookaheadBlockSize, numTokens-1, 1)
+}
+
+// lookaheadImageStored is a vLLM event for four text tokens followed by an
+// image over four placeholder tokens. vLLM hashes block 0 over tokens 0..4, so
+// it lists the image on block 0 at offset block_size and on block 1 at 0.
+func lookaheadImageStored(hashes []uint64, image string) map[string]any {
+	tokens := append(seqTokens(1, 4), 99, 99, 99, 99)
+	stored := lookaheadStored(hashes, nil, tokens, [][]uint32{{99}, {10}})
+	stored["extra_keys"] = []any{
+		[]any{[]any{image, lookaheadBlockSize}},
+		[]any{[]any{image, 0}},
+	}
+	return stored
+}
+
+// lookaheadImagePrompt is the request matching lookaheadImageStored.
+func lookaheadImagePrompt() []uint32 {
+	return append(seqTokens(1, 4), 99, 99, 99, 99, 10)
+}
+
+// An image that starts at a block boundary is in vLLM's hash of the block
+// before it, so a request with the same image matches both blocks and one
+// that changes only the image matches none.
 func TestVLLMLookaheadMMItemAtBlockBoundary(t *testing.T) {
 	ctx := context.Background()
 	h := newLookaheadHarness(t, ctx)
 
-	stored := lookaheadStored([]uint64{100, 101}, nil, seqTokens(1, 8), [][]uint32{{5}, {9}})
-	stored["extra_keys"] = []any{
-		[]any{[]any{"img", lookaheadBlockSize}},
-		[]any{[]any{"img", 0}},
-	}
-	h.publish(t, ctx, stored)
+	h.publish(t, ctx, lookaheadImageStored([]uint64{100, 101}, "img"))
 
-	tokens := seqTokens(1, 9)
-	features := kvblock.ComputeBlockExtraFeatures(
-		map[string][]string{"image": {"img"}},
-		map[string][]kvblock.PlaceholderRange{"image": {{Offset: 4, Length: 4}}},
-		lookaheadBlockSize, len(tokens)-1)
-	keys := h.requestKeys(t, ctx, tokens, features)
+	tokens := lookaheadImagePrompt()
+	keys := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img", 4, 4, len(tokens)))
 	require.Len(t, keys, 2)
 	require.Equal(t, 2, h.matchedBlocks(t, ctx, keys))
 
-	other := kvblock.ComputeBlockExtraFeatures(
-		map[string][]string{"image": {"other-img"}},
-		map[string][]kvblock.PlaceholderRange{"image": {{Offset: 4, Length: 4}}},
-		lookaheadBlockSize, len(tokens)-1)
-	require.Equal(t, 1, h.matchedBlocks(t, ctx, h.requestKeys(t, ctx, tokens, other)),
-		"a different image matches only the text block before it")
+	other := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("other-img", 4, 4, len(tokens)))
+	require.Len(t, other, 2)
+	require.Zero(t, h.matchedBlocks(t, ctx, other),
+		"vLLM's block 0 hash covers the image, so changing only the image misses block 0 too")
+}
+
+// Two prompts that differ only in an image starting at a block boundary have
+// different block 0 hashes in vLLM. Removing the first prompt's blocks must
+// leave the second prompt's blocks cached.
+func TestVLLMLookaheadBoundaryImagesDoNotShareABlock(t *testing.T) {
+	ctx := context.Background()
+	h := newLookaheadHarness(t, ctx)
+
+	h.publish(t, ctx,
+		lookaheadImageStored([]uint64{100, 101}, "img-a"),
+		lookaheadImageStored([]uint64{200, 201}, "img-b"),
+		map[string]any{"type": "BlockRemoved", "block_hashes": []uint64{100, 101}, "medium": "GPU"},
+	)
+
+	tokens := lookaheadImagePrompt()
+	first := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img-a", 4, 4, len(tokens)))
+	require.Zero(t, h.matchedBlocks(t, ctx, first), "the first image's blocks were removed")
+	second := h.requestKeys(t, ctx, tokens, lookaheadImageFeatures("img-b", 4, 4, len(tokens)))
+	require.Len(t, second, 2)
+	require.Equal(t, 2, h.matchedBlocks(t, ctx, second), "the second image's blocks are still cached")
 }
 
 // Lookahead over more than one token is skipped: plain keys would alias

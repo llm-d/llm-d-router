@@ -358,3 +358,47 @@ func TestComputeBlockKeysForTokens_MaskMMTokens(t *testing.T) {
 		assert.Equal(t, baseTokens, seenTokens)
 	})
 }
+
+// vLLM lookahead pages are hashed over the token after the block, so an image
+// starting at a block boundary taints the block before it. SGLang bigram pages
+// keep the per-block window.
+func TestComputeBlockKeysForTokens_LookaheadMMWindow(t *testing.T) {
+	t.Parallel()
+
+	tokens := []uint32{1, 2, 3, 4, 99, 99, 99, 99, 10}
+	features := []fwkrequest.MultiModalFeature{
+		{Modality: reqcommon.ModalityImage, Hash: "img", Offset: 4, Length: 4},
+	}
+	tests := []struct {
+		name   string
+		format kvblock.CacheFormat
+		block0 bool
+	}{
+		{name: "vllm_lookahead", format: kvblock.CacheFormat{Bigram: true, BlockSize: 4, LookaheadHashed: true}, block0: true},
+		{name: "sglang_bigram", format: kvblock.CacheFormat{Bigram: true, BlockSize: 4}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var seen []*kvblock.BlockExtraFeatures
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, _ []uint32, _ string, extra []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					seen = extra
+					return []kvblock.BlockHash{0x1}, nil
+				},
+			}
+
+			_, _, err := computeBlockKeysForTokens(t.Context(), idx, tokens, features, "", "m", tt.format)
+			require.NoError(t, err)
+			require.Len(t, seen, 2)
+			if tt.block0 {
+				require.NotNil(t, seen[0])
+				assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, seen[0].MMHashes)
+			} else {
+				assert.Nil(t, seen[0])
+			}
+			require.NotNil(t, seen[1])
+			assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, seen[1].MMHashes)
+		})
+	}
+}

@@ -813,45 +813,6 @@ func dropOffsetsUnlessDense(ev *BlockStoredEvent, features []*kvblock.BlockExtra
 	}
 }
 
-// dropLookaheadWindowItems removes the MM items that start at or past the end of their block. vLLM's
-// lookahead hashing lists an item on every block whose hash window, the block and the token after it,
-// overlaps the item, so an item that starts right at a block boundary is also listed on the block
-// before it, at offset block_size. Bigram keys taint a page with the items over its own positions, as
-// request-side features do, and the next page carries the item. Items without usable offsets are kept.
-func dropLookaheadWindowItems(features []*kvblock.BlockExtraFeatures, blockSize int) {
-	if blockSize <= 0 {
-		return
-	}
-	for i, f := range features {
-		if f == nil || len(f.MMOffsets) != len(f.MMHashes) {
-			continue
-		}
-		keep := 0
-		for k, offset := range f.MMOffsets {
-			if offset >= blockSize {
-				continue
-			}
-			f.MMHashes[keep] = f.MMHashes[k]
-			f.MMOffsets[keep] = offset
-			if len(f.MMLengths) == len(f.MMOffsets) {
-				f.MMLengths[keep] = f.MMLengths[k]
-			}
-			keep++
-		}
-		if keep == len(f.MMHashes) {
-			continue
-		}
-		f.MMHashes = f.MMHashes[:keep]
-		f.MMOffsets = f.MMOffsets[:keep]
-		if len(f.MMLengths) > keep {
-			f.MMLengths = f.MMLengths[:keep]
-		}
-		if keep == 0 && f.CacheSalt == "" {
-			features[i] = nil
-		}
-	}
-}
-
 // subBlockFeatures returns the features of engine block ef that apply to its tokens [start, start+size).
 // Without usable event offsets every item is kept, since the block doesn't say where an item lies.
 func subBlockFeatures(ef *kvblock.BlockExtraFeatures, start, size, engineBlockSize int) *kvblock.BlockExtraFeatures {
@@ -1314,10 +1275,11 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 						"podIdentifier", podIdentifier)
 					continue
 				}
+				// A lookahead event lists an item that starts at a block boundary on the
+				// block before it as well, since vLLM hashes that block over the next
+				// token. The item is kept there: request-side features for
+				// LookaheadHashed formats cover the same window.
 				dropOffsetsUnlessDense(ev, extraFeatures)
-				if ev.LookaheadHashed {
-					dropLookaheadWindowItems(extraFeatures, ev.BlockSize)
-				}
 			}
 
 			// Realign extraFeatures from engine-block granularity to canonical-block
