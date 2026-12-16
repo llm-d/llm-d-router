@@ -25,12 +25,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
@@ -302,9 +306,8 @@ func ensureFlowControlLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplu
 
 // ensureParsers guarantees that at least one parser is configured.
 // If no parsers are configured, the openAI, anthropic, vllmHTTP and systemone
-// parsers are configured by default, followed by the passthrough parser so a
-// path claimed by none of them is forwarded without interpretation instead of
-// rejected. The passthrough parser is last because the registry stops at the
+// parsers are configured by default, followed by the passthrough parser for
+// allowed paths none of them claims. The registry stops at the
 // first parser claiming no paths.
 func ensureParsers(
 	cfg *configapiv1.EndpointPickerConfig,
@@ -371,12 +374,101 @@ func ensureSaturationDetectorWithRegistration(
 		}
 	}
 
+	if registerDefaults {
+		if err := ensureInFlightLoadProducer(cfg, handle, allPlugins, sdConfig.PluginRef); err != nil {
+			return err
+		}
+	}
+
 	if sd, ok := allPlugins[sdConfig.PluginRef]; ok {
 		if _, isFilter := sd.(fwksched.Filter); isFilter {
 			injectFilterIntoProfiles(cfg.SchedulingProfiles, sdConfig.PluginRef)
 		}
 	}
 	return nil
+}
+
+// ensureInFlightLoadProducer makes sure that each utilization-detector flow control gates on,
+// directly or as a child of a composite detector, has a producer for the InFlightLoad key it reads.
+// The detector corrects its scraped queue depth for scrape lag only with InFlightLoad, which it
+// consumes as optional, so no producer is created for it otherwise. A detector that reads the
+// default key gets the default inflight-load-producer; one that names a producer the configuration
+// does not define fails the load.
+func ensureInFlightLoadProducer(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	detectorRef string,
+) error {
+	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("failed to load feature gates: %w", err)
+	}
+	sd, ok := allPlugins[detectorRef]
+	if !ok || !featureGates[flowcontrol.FeatureGate] {
+		return nil
+	}
+	for _, detector := range utilizationDetectors(sd) {
+		key, ok := inFlightLoadKey(detector)
+		if !ok || isProduced(handle, key) {
+			continue
+		}
+		// Only the default key has a default producer, and a plugin of another type configured
+		// under the default name is kept rather than replaced.
+		if key != attrconcurrency.InFlightLoadDataKey || handle.Plugin(inflightloadconstants.InFlightLoadProducerType) != nil {
+			return fmt.Errorf("%s reads %s, which no configured plugin produces", detector.TypedName(), key)
+		}
+		if err := registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// childDetectors is implemented by a composite saturation detector.
+type childDetectors interface {
+	ChildDetectors() []fwkfc.SaturationDetector
+}
+
+// utilizationDetectors returns p when it is a utilization-detector, and the utilization-detectors
+// among its children, at any depth, when it is a composite detector.
+func utilizationDetectors(p fwkplugin.Plugin) []fwkplugin.Plugin {
+	if p.TypedName().Type == utilization.UtilizationDetectorType {
+		return []fwkplugin.Plugin{p}
+	}
+	var detectors []fwkplugin.Plugin
+	if composite, ok := p.(childDetectors); ok {
+		for _, child := range composite.ChildDetectors() {
+			detectors = append(detectors, utilizationDetectors(child)...)
+		}
+	}
+	return detectors
+}
+
+// inFlightLoadKey returns the InFlightLoad key p consumes as optional, under whichever producer
+// name p is configured to read.
+func inFlightLoadKey(p fwkplugin.Plugin) (fwkplugin.DataKey, bool) {
+	consumer, ok := p.(fwkplugin.ConsumerPlugin)
+	if !ok {
+		return fwkplugin.DataKey{}, false
+	}
+	for key := range consumer.Consumes().Optional {
+		if key.WithNonEmptyProducerName(inflightloadconstants.InFlightLoadProducerType) == attrconcurrency.InFlightLoadDataKey {
+			return key, true
+		}
+	}
+	return fwkplugin.DataKey{}, false
+}
+
+func isProduced(handle fwkplugin.Handle, key fwkplugin.DataKey) bool {
+	for _, p := range handle.GetAllPlugins() {
+		if producer, ok := p.(fwkplugin.ProducerPlugin); ok {
+			if _, ok := producer.Produces()[key]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRef string) {
@@ -396,12 +488,13 @@ func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRe
 
 // ensureDataLayer additively injects the default metrics source and extractor unless opted out.
 // Unlike other ensureXxx functions, it checks for explicit opt-out via InjectDefaults and avoids
-// double-injection when the metrics source is already present in a user-supplied config.
+// double-injection when a metrics source (pod or multi-cluster) is already in a user-supplied config.
 func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
 	if cfg.DataLayer != nil && cfg.DataLayer.InjectDefaults != nil && !*cfg.DataLayer.InjectDefaults {
 		return nil
 	}
-	if cfg.DataLayer != nil && hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MetricsDataSourceType) {
+	if cfg.DataLayer != nil && (hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MetricsDataSourceType) ||
+		hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MultiClusterMetricsDataSourceType)) {
 		return nil
 	}
 
@@ -451,7 +544,7 @@ func registerDefaultPlugin(
 		return fmt.Errorf("plugin type '%s' not found in registry", pluginType)
 	}
 
-	plugin, err := factory(name, nil, handle) // default plugins have no parameters
+	plugin, err := factory(name, fwkplugin.StrictDecoder(nil), handle) // default plugins have no parameters
 	if err != nil {
 		return fmt.Errorf("failed to instantiate default plugin '%s': %w", name, err)
 	}

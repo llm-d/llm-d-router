@@ -477,7 +477,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		if rp, ok, err := decodeOptionalFloat32Field(sp, "repetition_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.RepetitionPenalty = rp
+			decoding.RepetitionPenalty = &rp
 			hasDecoding = true
 		}
 		if bias, ok, err := parseLogitBias(sp, "logit_bias"); err != nil {

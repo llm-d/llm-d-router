@@ -45,6 +45,11 @@ type Config struct {
 	// 0 disables the exemption. Default 0.
 	MinUncachedTokens int64 `json:"minUncachedTokens,omitempty"`
 
+	// SheddablePriorityBelow is the priority below which a request can be shed.
+	// A request with priority >= this value is always admitted. Default 0, the
+	// split the other admitters use.
+	SheddablePriorityBelow int `json:"sheddablePriorityBelow,omitempty"`
+
 	// ShedStatusCode is the HTTP status of a shed response: 429 (the code flow
 	// control uses for a saturated pool, so clients see one kind of backpressure)
 	// or 503. Default 429.
@@ -67,6 +72,7 @@ type wireConfig struct {
 	ShedThreshold               *float64 `json:"shedThreshold"`
 	MinHitRatio                 *float64 `json:"minHitRatio"`
 	MinUncachedTokens           int64    `json:"minUncachedTokens,omitempty"`
+	SheddablePriorityBelow      int      `json:"sheddablePriorityBelow,omitempty"`
 	ShedStatusCode              *int     `json:"shedStatusCode"`
 	PrefixMatchInfoProducerName string   `json:"prefixMatchInfoProducerName,omitempty"`
 	InFlightLoadProducerName    string   `json:"inFlightLoadProducerName,omitempty"`
@@ -124,6 +130,7 @@ func ConfigParser(rawParameters *json.Decoder, _ fwkplugin.Handle) (any, error) 
 		config.ShedThreshold = *wire.ShedThreshold
 		config.MinHitRatio = *wire.MinHitRatio
 		config.MinUncachedTokens = wire.MinUncachedTokens
+		config.SheddablePriorityBelow = wire.SheddablePriorityBelow
 		if wire.ShedStatusCode != nil {
 			config.ShedStatusCode = *wire.ShedStatusCode
 		}

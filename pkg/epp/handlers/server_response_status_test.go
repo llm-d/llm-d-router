@@ -340,6 +340,8 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 		done      = "data: [DONE]\n\n"
 		chatBody  = `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
 		msgBody   = `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+		// The chunk SGLang 1.0.0 streams for a request that finds the waiting queue full.
+		sglAbort = `data: {"text":"","output_ids":[],"meta_info":{"id":"r","finish_reason":{"type":"abort","status_code":503,"message":"The request queue is full."},"completion_tokens":0}}` + "\n\n"
 	)
 	tests := []struct {
 		name            string
@@ -388,6 +390,18 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			wantCode:        errcommon.ModelServerError,
 			wantOutcome:     "failed",
 			wantDirectorEnd: 500,
+		},
+		{
+			name:            "sglang_generate_abort",
+			reqs:            append(outcomeRequest(reqcommon.PathSGLangGenerate, `{"text":"hi","stream":true}`), outcomeEventStreamResponse("200", sglAbort, done)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 503,
+		},
+		{
+			name:        "sglang_abort_chunk_on_another_route",
+			reqs:        append(outcomeRequest(reqcommon.PathChatCompletions, chatBody), outcomeEventStreamResponse("200", sglAbort, done)...),
+			wantOutcome: "completed",
 		},
 		{
 			name:        "stream_without_error_event",
@@ -493,16 +507,22 @@ func (closedEvictLookup) Deregister(string) {}
 // requestErrorCount sums llm_d_epp_request_error_total over every series with the given error code.
 func requestErrorCount(t *testing.T, code string) float64 {
 	t.Helper()
+	return counterSum(t, "llm_d_epp_request_error_total", map[string]string{"error_code": code})
+}
+
+// counterSum sums the counter name over every series that has the given labels.
+func counterSum(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
 
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
 	var total float64
 	for _, family := range families {
-		if family.GetName() != "llm_d_epp_request_error_total" {
+		if family.GetName() != name {
 			continue
 		}
 		for _, metric := range family.GetMetric() {
-			if metricHasLabels(metric, map[string]string{"error_code": code}) {
+			if metricHasLabels(metric, labels) {
 				total += metric.GetCounter().GetValue()
 			}
 		}

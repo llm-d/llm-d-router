@@ -37,16 +37,16 @@ import (
 //
 // It reports false when no responder claimed the request, in which case normal routing
 // continues.
-func (s *StreamingServer) tryRespondLocally(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) (bool, error) {
+func (s *StreamingServer) tryRespondLocally(ctx context.Context, reqCtx *RequestContext) (bool, error) {
 	if len(s.responders) == 0 {
 		return false, nil
 	}
 	// Only GET is supported; extend this check when a responder needs another method.
-	if envoy.ExtractHeaderValue(req, ":method") != http.MethodGet {
+	if reqCtx.Request.Headers[":method"] != http.MethodGet {
 		return false, nil
 	}
 
-	path, _, _ := strings.Cut(envoy.ExtractHeaderValue(req, ":path"), "?")
+	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
 	request := &fwkrh.RequestLine{
 		Method: http.MethodGet,
 		Path:   path,
@@ -80,13 +80,5 @@ func immediateResponse(resp *fwkrh.LocalResponse) *extProcPb.ProcessingResponse 
 		statusCode = http.StatusOK
 	}
 
-	return &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ImmediateResponse{
-			ImmediateResponse: &extProcPb.ImmediateResponse{
-				Status:  &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode(statusCode)},
-				Headers: &extProcPb.HeaderMutation{SetHeaders: envoy.GenerateHeadersMutation(resp.Headers)},
-				Body:    resp.Body,
-			},
-		},
-	}
+	return envoy.BuildImmediateResponse(envoyTypePb.StatusCode(statusCode), envoy.GenerateHeadersMutation(resp.Headers), resp.Body, nil)
 }
