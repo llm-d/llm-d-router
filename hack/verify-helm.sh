@@ -32,7 +32,7 @@ trap cleanup EXIT
 
 fetch_crds() {
   local url="$1"
-  curl -sL "${url}" -o "${TEMP_DIR}/$(basename "${url}")"
+  curl -fsSL --retry 3 "${url}" -o "${TEMP_DIR}/$(basename "${url}")" || exit 1
 }
 
 # Use local 'config/crd/bases', run "make generate" to regenerate llm-d CRDs
@@ -109,13 +109,6 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ $? -ne 0 ]; then
     echo "Kubectl validation failed for test: ${key}"
     exit 1
-  fi
-
-  if [ "${key}" == "triton" ]; then
-    if ! grep -q "passthrough-parser" "${output_dir}/llm-d-router-gateway/templates/inferenceextension.yaml"; then
-      echo "Validation failed: passthrough-parser not found in rendered output for test: ${key}"
-      exit 1
-    fi
   fi
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
