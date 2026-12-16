@@ -95,6 +95,44 @@ func TestFilter(t *testing.T) {
 			},
 		},
 		{
+			name: "ip_only_header_selects_every_endpoint_on_that_ip",
+			req:  &fwksched.InferenceRequest{Headers: map[string]string{test.HeaderTestEppEndPointSelectionKey: "10.0.0.1"}},
+			input: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000"}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.2", Port: "3000"}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3001"}, nil, nil),
+			},
+			output: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000"}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3001"}, nil, nil),
+			},
+		},
+		{
+			name: "ip_port_values_for_two_ports_on_one_ip_select_both",
+			req:  &fwksched.InferenceRequest{Headers: map[string]string{test.HeaderTestEppEndPointSelectionKey: "10.0.0.1:3001,10.0.0.1:3000"}},
+			input: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000"}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3001"}, nil, nil),
+			},
+			output: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3001"}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000"}, nil, nil),
+			},
+		},
+		{
+			name: "ip_port_header_selects_every_rank_on_that_port",
+			req:  &fwksched.InferenceRequest{Headers: map[string]string{test.HeaderTestEppEndPointSelectionKey: "10.0.0.1:3000"}},
+			input: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000", RankIndex: 0, RankByHeader: true}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000", RankIndex: 1, RankByHeader: true}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3001", RankIndex: 2, RankByHeader: true}, nil, nil),
+			},
+			output: []fwksched.Endpoint{
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000", RankIndex: 0, RankByHeader: true}, nil, nil),
+				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "3000", RankIndex: 1, RankByHeader: true}, nil, nil),
+			},
+		},
+		{
 			name: "IPv6 with brackets and port",
 			req:  &fwksched.InferenceRequest{Headers: map[string]string{test.HeaderTestEppEndPointSelectionKey: "[fd00::1]:3002"}},
 			input: []fwksched.Endpoint{

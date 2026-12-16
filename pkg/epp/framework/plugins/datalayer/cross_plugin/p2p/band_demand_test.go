@@ -55,8 +55,8 @@ func TestBandDemandReachesPeerAndExcludesLocal(t *testing.T) {
 	mesh(a, b)
 	bandsA := &bands{queued: map[int]uint64{80: 0, 0: 0}}
 	bandsB := &bands{queued: map[int]uint64{80: 0, 0: 0}}
-	pubA := crossreplica.NewPublisher(a.syncer, bandsA, "ns/pool", 10*time.Millisecond, time.Second, clock.RealClock{})
-	pubB := crossreplica.NewPublisher(b.syncer, bandsB, "ns/pool", 10*time.Millisecond, time.Second, clock.RealClock{})
+	pubA := crossreplica.NewPublisher(a.syncer, bandsA, "ns/pool", "pool", 10*time.Millisecond, time.Second, clock.RealClock{})
+	pubB := crossreplica.NewPublisher(b.syncer, bandsB, "ns/pool", "pool", 10*time.Millisecond, time.Second, clock.RealClock{})
 	viewA, viewB := pubA.PeerDemand(), pubB.PeerDemand()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

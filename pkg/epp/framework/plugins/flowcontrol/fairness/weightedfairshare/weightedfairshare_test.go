@@ -67,10 +67,14 @@ func queue(id string, priority int, enqueued time.Time, headers map[string]strin
 	}
 }
 
-// band is a priority band holding queues. Pass the same state to keep it across picks.
-func band(state *minVirtualService, queues ...flowcontrol.FlowQueueAccessor) *fwkfcmocks.MockPriorityBandAccessor {
+// band is the priority band of its queues (priority 0 when there are none), holding them.
+func band(queues ...flowcontrol.FlowQueueAccessor) *fwkfcmocks.MockPriorityBandAccessor {
+	priority := 0
+	if len(queues) > 0 {
+		priority = queues[0].FlowKey().Priority
+	}
 	return &fwkfcmocks.MockPriorityBandAccessor{
-		PolicyStateV: state,
+		PriorityV: priority,
 		IterateQueuesFunc: func(cb func(flowcontrol.FlowQueueAccessor) bool) {
 			for _, q := range queues {
 				if !cb(q) {
@@ -258,6 +262,83 @@ func TestResponseBody_TokenizedPromptFallback(t *testing.T) {
 	}
 }
 
+// A response that reports neither usage nor events is charged from its observed size at
+// BytesPerToken (4) bytes per token, with the prompt taken from the tokenized prompt, else from the
+// request size. An error response is charged only costPerRequest.
+func TestResponseBody_ByteSizeFallback(t *testing.T) {
+	const perRequest = `{"costPerRequest":5}`
+	for name, tc := range map[string]struct {
+		params        string
+		prompt        int
+		completion    int
+		events        int
+		requestBytes  int
+		tokenized     int
+		responseBytes int
+		headers       map[string]string
+		cause         fwkrh.TerminationCause
+		want          float64
+	}{
+		"passthrough_json_default_cost":                {requestBytes: 400, responseBytes: 800, want: 500},
+		"tiny_non_empty_body_floors_to_one_token":      {requestBytes: 2, responseBytes: 3, want: 3},
+		"prefers_tokenized_prompt_over_request_bytes":  {requestBytes: 400, tokenized: 30, responseBytes: 800, want: 430},
+		"reported_prompt_only_skips_byte_fallback":     {prompt: 100, requestBytes: 400, responseBytes: 800, want: 100},
+		"reported_completion_skips_byte_fallback":      {completion: 40, requestBytes: 400, responseBytes: 800, want: 80},
+		"streamed_events_take_precedence_over_bytes":   {events: 25, requestBytes: 400, responseBytes: 800, want: 50},
+		"empty_response_body_charges_only_per_request": {params: perRequest, requestBytes: 400, want: 5},
+		"http_client_error_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{":status": "404"}, want: 5,
+		},
+		"http_server_error_bare_status_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{"status": "500"}, want: 5,
+		},
+		"http_redirect_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{":status": "302"}, want: 5,
+		},
+		"http_informational_status_not_charged": {
+			responseBytes: 200, headers: map[string]string{":status": "100"}, want: 0,
+		},
+		"http_invalid_status_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800, headers: map[string]string{":status": "oops"}, want: 5,
+		},
+		"grpc_ok_status_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800,
+			headers: map[string]string{":status": "200", "grpc-status": "0"}, want: 505,
+		},
+		"grpc_error_status_not_charged": {
+			params: perRequest, requestBytes: 400, responseBytes: 800,
+			headers: map[string]string{":status": "200", "grpc-status": "13"}, want: 5,
+		},
+		"client_disconnect_with_partial_bytes_charged": {
+			responseBytes: 200, headers: map[string]string{":status": "200"}, cause: fwkrh.TerminationCauseClientDisconnect, want: 100,
+		},
+		"negative_prompt_tokens_clamped_to_zero": {prompt: -10, responseBytes: 8, want: 4},
+		"configured_costs_and_weight": {
+			params:       `{"costPerRequest":10,"costPerInputToken":0.5,"costPerOutputToken":3,"flowWeights":{"alpha":2}}`,
+			requestBytes: 400, responseBytes: 80, want: 60,
+		},
+		"zero_request_size_charges_output_only": {responseBytes: 800, want: 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPolicy(t, tc.params)
+			req := &fwksched.InferenceRequest{FairnessID: "alpha", RequestSizeBytes: tc.requestBytes}
+			if tc.tokenized > 0 {
+				req.Body = tokenizedBody(tc.tokenized)
+			}
+			resp := &fwkrh.Response{StreamedEvents: tc.events, ResponseSizeBytes: tc.responseBytes, Headers: tc.headers, TerminationCause: tc.cause}
+			resp.Usage.PromptTokens = tc.prompt
+			resp.Usage.CompletionTokens = tc.completion
+
+			p.ResponseBody(t.Context(), req, resp, nil)
+			assert.Zero(t, virtualService(p, "alpha"), "a response that has not ended is not charged")
+
+			resp.EndOfStream = true
+			p.ResponseBody(t.Context(), req, resp, nil)
+			assert.InDelta(t, tc.want, virtualService(p, "alpha"), 1e-9)
+		})
+	}
+}
+
 // A flow whose streams report no usage pays the same as one that reports it, given the same
 // prompt and output sizes, so leaving out stream_options.include_usage does not raise its share.
 func TestResponseBody_MissingUsageChargedLikeReportedUsage(t *testing.T) {
@@ -285,7 +366,7 @@ func TestWeight_FromConfigOnly(t *testing.T) {
 	assert.Equal(t, 7.0, p.weightFor(flowcontrol.FlowKey{ID: "team-a", Priority: -10}), "weight does not depend on priority")
 
 	forged := map[string]string{"x-llm-d-inference-fairness-weight": "999"}
-	_, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("team-a", 0, time.Now(), forged)))
+	_, err := p.Pick(context.Background(), band(queue("team-a", 0, time.Now(), forged)))
 	require.NoError(t, err)
 	assert.Equal(t, 7.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("team-a", "0")))
 }
@@ -308,7 +389,7 @@ func TestPick_SmallestVirtualServiceWins(t *testing.T) {
 	complete(p, "beta", 0, 150, 0)
 	now := time.Now()
 
-	got, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("alpha", 0, now, nil), queue("beta", 0, now, nil)))
+	got, err := p.Pick(context.Background(), band(queue("alpha", 0, now, nil), queue("beta", 0, now, nil)))
 
 	require.NoError(t, err)
 	assert.Equal(t, "alpha", got.FlowKey().ID)
@@ -323,7 +404,7 @@ func TestPick_HeadWaitOnlyBreaksTies(t *testing.T) {
 	complete(p, "tied-old", 0, 100, 0)
 	now := time.Now()
 
-	got, err := p.Pick(context.Background(), band(&minVirtualService{},
+	got, err := p.Pick(context.Background(), band(
 		queue("ahead", 0, now.Add(-time.Hour), nil),
 		queue("tied-new", 0, now, nil),
 		queue("tied-old", 0, now.Add(-time.Minute), nil)))
@@ -336,13 +417,47 @@ func TestPick_HeadWaitOnlyBreaksTies(t *testing.T) {
 func TestPick_ConvergesToWeightRatio(t *testing.T) {
 	p := newPolicy(t, `{"flowWeights":{"big":4,"mid":2,"small":1}}`)
 	now := time.Now()
-	b := band(&minVirtualService{}, queue("big", 0, now, nil), queue("mid", 0, now, nil), queue("small", 0, now, nil))
+	b := band(queue("big", 0, now, nil), queue("mid", 0, now, nil), queue("small", 0, now, nil))
 
 	served := pickAndComplete(t, p, b, 700)
 
 	assert.InDelta(t, 400, served["big"], 2)
 	assert.InDelta(t, 200, served["mid"], 2)
 	assert.InDelta(t, 100, served["small"], 2)
+}
+
+// A flow whose responses carry no parsed usage, as on a passthrough route, shares the band evenly
+// with a flow that reports usage for the same prompt and output sizes. Charging it nothing would
+// give it every pick.
+func TestPick_PassthroughFlowSharesBandWithParsedFlow(t *testing.T) {
+	const rounds, promptTokens, completionTokens = 50, 100, 20
+	p := newPolicy(t, "")
+	now := time.Now()
+	b := band(
+		queue("passthrough", 0, now.Add(-2*time.Second), nil),
+		queue("parsed", 0, now.Add(-time.Second), nil))
+
+	served := map[string]int{}
+	for range rounds {
+		got, err := p.Pick(t.Context(), b)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		id := got.FlowKey().ID
+		served[id]++
+
+		if id == "passthrough" {
+			req := &fwksched.InferenceRequest{
+				FairnessID:       id,
+				RequestSizeBytes: promptTokens * fwkrequest.BytesPerToken,
+			}
+			resp := &fwkrh.Response{EndOfStream: true, ResponseSizeBytes: completionTokens * fwkrequest.BytesPerToken}
+			p.ResponseBody(t.Context(), req, resp, nil)
+		} else {
+			complete(p, id, 0, promptTokens, completionTokens)
+		}
+	}
+
+	assert.Equal(t, map[string]int{"passthrough": rounds / 2, "parsed": rounds / 2}, served)
 }
 
 // "busy" is served alone for 100 requests. A flow that then joins (new, or idle since early on)
@@ -353,17 +468,46 @@ func TestPick_JoiningFlowDoesNotBurst(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newPolicy(t, "")
 			now := time.Now()
-			state := &minVirtualService{}
 			if idleEarlier {
 				complete(p, "joiner", 0, 100, 0)
 			}
-			pickAndComplete(t, p, band(state, queue("busy", 0, now, nil)), 100)
+			pickAndComplete(t, p, band(queue("busy", 0, now, nil)), 100)
 
-			served := pickAndComplete(t, p, band(state, queue("busy", 0, now, nil), queue("joiner", 0, now, nil)), 20)
+			served := pickAndComplete(t, p, band(queue("busy", 0, now, nil), queue("joiner", 0, now, nil)), 20)
 
 			assert.InDelta(t, 10, served["joiner"], 1, "served: %v", served)
 		})
 	}
+}
+
+// The registry calls NewState each time it provisions a band, and a band that was removed while
+// idle is provisioned again when its priority comes back. Flows keep their virtual service until
+// the idle TTL, so the floor must survive too: a flow that joins the re-provisioned band starts
+// level with "busy" instead of taking every pick until it catches up.
+func TestPick_JoiningFlowDoesNotBurstAfterBandReprovisioned(t *testing.T) {
+	p := newPolicy(t, "")
+	now := time.Now()
+	first := band(queue("busy", 0, now, nil))
+	first.PolicyStateV = p.NewState(context.Background())
+	pickAndComplete(t, p, first, 100)
+
+	reprovisioned := band(queue("busy", 0, now, nil), queue("joiner", 0, now, nil))
+	reprovisioned.PolicyStateV = p.NewState(context.Background())
+	served := pickAndComplete(t, p, reprovisioned, 20)
+
+	assert.InDelta(t, 10, served["joiner"], 1, "served: %v", served)
+}
+
+// Each priority has its own floor, so serving band 0 does not raise a new flow in band 10.
+func TestPick_FloorIsPerPriority(t *testing.T) {
+	p := newPolicy(t, "")
+	now := time.Now()
+	pickAndComplete(t, p, band(queue("busy", 0, now, nil)), 100)
+
+	_, err := p.Pick(context.Background(), band(queue("joiner", 10, now, nil)))
+
+	require.NoError(t, err)
+	assert.Zero(t, p.stateFor(flowcontrol.FlowKey{ID: "joiner", Priority: 10}).virtualService)
 }
 
 // When Pick raises a joining flow, the gauge shows the raised value before any of the
@@ -371,14 +515,14 @@ func TestPick_JoiningFlowDoesNotBurst(t *testing.T) {
 func TestPick_PublishesRaise(t *testing.T) {
 	p := newPolicy(t, "")
 	now := time.Now()
-	state := &minVirtualService{}
-	pickAndComplete(t, p, band(state, queue("busy", 0, now, nil)), 10)
+	pickAndComplete(t, p, band(queue("busy", 0, now, nil)), 10)
 
-	_, err := p.Pick(context.Background(), band(state, queue("busy", 0, now, nil), queue("joiner", 0, now, nil)))
+	_, err := p.Pick(context.Background(), band(queue("busy", 0, now, nil), queue("joiner", 0, now, nil)))
 
 	require.NoError(t, err)
-	assert.InDelta(t, state.virtualService, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("joiner", "0")), 1e-9)
-	assert.Positive(t, state.virtualService)
+	floor := p.floorFor(0).virtualService
+	assert.InDelta(t, floor, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("joiner", "0")), 1e-9)
+	assert.Positive(t, floor)
 }
 
 // Raising a flow to the minimum never lowers one that is ahead of it.
@@ -399,7 +543,7 @@ func TestPick_BandsAreSeparate(t *testing.T) {
 	complete(p, "other", 10, 100, 0)
 	now := time.Now()
 
-	got, err := p.Pick(context.Background(), band(&minVirtualService{}, queue("tenant", 10, now, nil), queue("other", 10, now, nil)))
+	got, err := p.Pick(context.Background(), band(queue("tenant", 10, now, nil), queue("other", 10, now, nil)))
 
 	require.NoError(t, err)
 	assert.Equal(t, "tenant", got.FlowKey().ID)
@@ -413,12 +557,9 @@ func TestPick_NoCandidates(t *testing.T) {
 	assert.Nil(t, got, "nil band")
 
 	empty := &fwkfcmocks.MockFlowQueueAccessor{LenV: 0, FlowKeyV: flowcontrol.FlowKey{ID: "drained"}}
-	got, err = p.Pick(context.Background(), band(&minVirtualService{}, empty))
+	got, err = p.Pick(context.Background(), band(empty))
 	require.NoError(t, err)
 	assert.Nil(t, got, "empty queue")
-
-	_, err = p.Pick(context.Background(), band(nil, queue("alpha", 0, time.Now(), nil)))
-	require.Error(t, err, "band without policy state")
 }
 
 // Flows untouched for longer than idleTtlSeconds are dropped.

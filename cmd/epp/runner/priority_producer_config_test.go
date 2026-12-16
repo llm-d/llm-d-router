@@ -65,6 +65,7 @@ func TestTwoPriorityProducersRejectedAtStartup(t *testing.T) {
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
 	_, err = r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.ErrorContains(t, err, "requesthandling.PriorityKey")
+	require.ErrorContains(t, err, "requesthandling.TenantKey")
 	require.ErrorContains(t, err, "qos-a/qos-contract")
 	require.ErrorContains(t, err, "qos-b/qos-contract")
 }

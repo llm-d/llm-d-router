@@ -140,8 +140,6 @@ func (s *NoHitLRU) Category() scheduling.ScorerCategory {
 	return scheduling.Distribution
 }
 
-const maxDebugDumpEndpoints = 100
-
 // noHitLRUState is the sanitized snapshot returned by DumpState: the endpoint
 // identities tracked in the cold-request LRU, nothing else. The dump is partial
 // when TotalEndpoints exceeds MaxEndpoints.
@@ -153,11 +151,11 @@ type noHitLRUState struct {
 
 // DumpState reports the endpoints currently tracked in the cold-request LRU,
 // ordered least-recently-used first (the order the scorer favors for the next
-// cold request) and capped to maxDebugDumpEndpoints so the payload stays bounded.
+// cold request) and capped to plugin.MaxDebugDumpEndpoints so the payload stays bounded.
 // No extra lock is needed: lru.Cache is internally synchronized, so Keys() is
 // safe to call concurrently with PreRequest's Add().
 func (s *NoHitLRU) DumpState() (json.RawMessage, error) {
-	state := noHitLRUState{MaxEndpoints: maxDebugDumpEndpoints}
+	state := noHitLRUState{MaxEndpoints: plugin.MaxDebugDumpEndpoints}
 	// A constructed scorer always has a cache; this guards zero-value use.
 	if s.lruCache == nil {
 		return json.Marshal(state)
@@ -167,8 +165,8 @@ func (s *NoHitLRU) DumpState() (json.RawMessage, error) {
 	// https://pkg.go.dev/github.com/hashicorp/golang-lru/v2#Cache.Keys
 	keys := s.lruCache.Keys()
 	state.TotalEndpoints = len(keys)
-	if len(keys) > maxDebugDumpEndpoints {
-		keys = keys[:maxDebugDumpEndpoints]
+	if len(keys) > plugin.MaxDebugDumpEndpoints {
+		keys = keys[:plugin.MaxDebugDumpEndpoints]
 	}
 	state.Endpoints = keys
 	return json.Marshal(state)

@@ -25,23 +25,26 @@ import (
 )
 
 // FactoryFunc is the definition of the factory functions that are used to instantiate plugins
-// specified in a configuration. The framework provides a strict decoder
-// (DisallowUnknownFields) over the plugin's raw parameters, or nil when the plugin was
-// instantiated without parameters (e.g., as a default producer). Factories that ignore
-// parameters can take the decoder as `_ *json.Decoder`.
+// specified in a configuration. The framework provides a non-nil strict decoder
+// (DisallowUnknownFields) over the plugin's raw parameters, using an empty JSON object
+// ("{}") when the plugin has no parameters (e.g., as a default plugin or default producer).
+// Factories that ignore parameters can take the decoder as `_ *json.Decoder`.
 type FactoryFunc func(name string, parameters *json.Decoder, handle Handle) (Plugin, error)
 
-// ConfigParserFunc is the definition of the factory functions that are used to parse the
-// parameters of plugins that have been registered as having dependencies on other plugins
+// ConfigParserFunc is the definition of the functions that parse the parameters of plugins
+// registered as having dependencies on other plugins. The framework provides a non-nil strict
+// decoder (DisallowUnknownFields) over the plugin's raw parameters, using an empty JSON object
+// ("{}") when no parameters are specified.
 type ConfigParserFunc func(parameters *json.Decoder, handle Handle) (any, error)
 
-// StrictDecoder returns a *json.Decoder configured with DisallowUnknownFields over the
-// given raw plugin parameters, or nil when raw is empty. The framework uses this when
-// invoking factories so each plugin gets uniform strict parsing; tests use it to
-// construct factory arguments without duplicating the decoder boilerplate.
+// StrictDecoder returns a non-nil *json.Decoder configured with DisallowUnknownFields over
+// raw. When raw is empty or whitespace-only, it decodes an empty JSON object ("{}") so
+// factories can call Decode without nil-checking the decoder. The framework uses this when
+// invoking factories so each plugin gets uniform strict parsing; tests use it to construct
+// factory arguments without duplicating the decoder boilerplate.
 func StrictDecoder(raw json.RawMessage) *json.Decoder {
-	if len(raw) == 0 {
-		return nil
+	if len(bytes.TrimSpace(raw)) == 0 {
+		raw = json.RawMessage("{}")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -49,12 +52,17 @@ func StrictDecoder(raw json.RawMessage) *json.Decoder {
 }
 
 // Register registers a factory function for the given plugin type along with its stability level.
+// Metadata recorded by an earlier registration of the same type, such as the
+// KubernetesDiscovery mark or a deprecation, is kept.
 func Register(pluginType string, stability StabilityLevel, factory FactoryFunc) {
 	Registry[pluginType] = factory
-	RegistryMetadata[pluginType] = PluginMetadata{
-		Type:      pluginType,
-		Stability: stability,
-	}
+	// Keep what an earlier registration of the type recorded, such as the
+	// KubernetesDiscovery mark, so the helpers that call Register do not
+	// clear it whatever order they run in.
+	meta := RegistryMetadata[pluginType]
+	meta.Type = pluginType
+	meta.Stability = stability
+	RegistryMetadata[pluginType] = meta
 }
 
 // RegisterAsDefaultProducer registers a factory for the given plugin type with an explicit
@@ -81,6 +89,26 @@ func RegisterDeprecated(pluginType string, stability StabilityLevel, factory Fac
 	meta.ScheduledRemovalIn = scheduledRemovalIn
 	meta.ReplacementType = replacementType
 	RegistryMetadata[pluginType] = meta
+}
+
+// RegisterKubernetesDiscovery registers an endpoint discovery plugin whose
+// endpoints come from Kubernetes objects. The plugin must watch those objects
+// through datalayer notification sources it registers in RegisterDependencies,
+// rather than through a client of its own. When the plugin is the configured
+// discovery plugin, the EPP selects the run mode with a Kubernetes controller
+// manager, which binds those sources, instead of the run mode without
+// Kubernetes.
+func RegisterKubernetesDiscovery(pluginType string, stability StabilityLevel, factory FactoryFunc) {
+	Register(pluginType, stability, factory)
+	meta := RegistryMetadata[pluginType]
+	meta.KubernetesDiscovery = true
+	RegistryMetadata[pluginType] = meta
+}
+
+// IsKubernetesDiscovery reports whether pluginType was registered with
+// RegisterKubernetesDiscovery. It returns false for unregistered types.
+func IsKubernetesDiscovery(pluginType string) bool {
+	return RegistryMetadata[pluginType].KubernetesDiscovery
 }
 
 // GetPluginStability looks up the stability level of a registered plugin type.

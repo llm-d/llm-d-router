@@ -35,8 +35,8 @@ const (
 	outcomeSticky = "sticky"
 	// outcomeNoMatch: no endpoint met the affinity threshold, so all were kept.
 	outcomeNoMatch = "no_match"
-	// outcomeLoadOverride: the TTFT load gate discarded a non-empty sticky set
-	// because those endpoints were too slow, reopening all endpoints.
+	// outcomeLoadOverride: the TTFT load gate broke stickiness because sticky
+	// endpoints were too slow, reopening eligible non-sticky endpoints.
 	outcomeLoadOverride = "load_override"
 	// outcomeExploration: the gate was skipped for exploration.
 	outcomeExploration = "exploration"
