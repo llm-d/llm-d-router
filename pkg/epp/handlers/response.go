@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,6 +38,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -133,6 +137,16 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
+		// SGLang's gRPC stream reports a failure after its headers in a
+		// GenerateStreamItem error item, and its grpc-status can stay OK.
+		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+		// streams are scanned.
+		if reqCtx.responseStatusCode == "" && reqCtx.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
+			if status := sglangGRPCErrorStatus(parseBytes); status != 0 {
+				reqCtx.ResponseStreamErrorStatus = status
+				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			}
+		}
 	}
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
@@ -408,6 +422,36 @@ func (f *usageFrameFilter) drop(line []byte) bool {
 		return true
 	}
 	return false
+}
+
+// sglangGRPCErrorStatus returns the HTTP status of the first GenerateStreamItem
+// error item in whole gRPC frames, and 0 when none holds one. The status is the
+// item's ErrorBody code when that is a 4xx or 5xx, and 500 otherwise. An item
+// with an index is skipped: it fails one sample of a batched request, and the
+// other samples still stream to the end.
+func sglangGRPCErrorStatus(frames []byte) int {
+	status := 0
+	_ = grpcframe.ForEachPayload(frames, func(payload []byte) {
+		if status != 0 {
+			return
+		}
+		if scan, err := sglangwire.ScanStreamItem(payload); err != nil || !scan.IsError {
+			return
+		}
+		var item sglangapiv1.GenerateStreamItem
+		if err := proto.Unmarshal(payload, &item); err != nil {
+			return
+		}
+		streamErr := item.GetError()
+		if streamErr == nil || streamErr.Index != nil {
+			return
+		}
+		status = http.StatusInternalServerError
+		if code := int(streamErr.GetError().GetCode()); code >= http.StatusBadRequest && code <= 599 {
+			status = code
+		}
+	})
+	return status
 }
 
 // maxGRPCFrameBytes caps one buffered gRPC message payload during response parsing.

@@ -277,9 +277,10 @@ type RequestContext struct {
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
 	// ResponseStreamErrorStatus is the HTTP status named by the error event
-	// that a 2xx event-stream response carried, or 0. The director writes it
-	// as the status on the end-of-stream response headers, so response
-	// plugins classify the request as they would a response with that status.
+	// that a 2xx event-stream response carried, or by the error item of an
+	// SGLang gRPC stream, or 0. The director writes it as the status on the
+	// end-of-stream response headers, so response plugins classify the
+	// request as they would a response with that status.
 	ResponseStreamErrorStatus int
 	runningRequestsGauge      prometheus.Gauge
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.

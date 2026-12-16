@@ -809,23 +809,21 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 }
 
 // responseFailed reports whether the response says the request did not run to
-// completion on the model server. A non-natural termination counts only when
-// the stream ended before the model server produced a chunk: the director sets
+// completion on the model server. An error status counts however the stream
+// ended, including the status of an error event or error item that followed
+// output. Without one, a non-natural termination counts only when the stream
+// ended before the model server produced a chunk: the director sets
 // StartOfStream on the final call only when no body chunk preceded it, and
 // once output exists the pod keeps the prefilled blocks, so the entries stay.
-// A response delivered in full can still carry an error status, which
-// TerminationCauseNatural does not distinguish, so the status header is read
-// as well.
 func responseFailed(response *fwkrh.Response) bool {
-	if response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
-		return response.StartOfStream
-	}
 	status := response.Headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
 		status = response.Headers[reqcommon.HeaderStatus]
 	}
-	code, err := strconv.Atoi(status)
-	return err == nil && code >= 400
+	if code, err := strconv.Atoi(status); err == nil && code >= 400 {
+		return true
+	}
+	return response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural && response.StartOfStream
 }
 
 // bestAmongScored returns the highest prediction the picker could have chosen.

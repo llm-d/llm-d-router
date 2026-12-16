@@ -314,6 +314,22 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 			"a client disconnect after the first chunk leaves the prefilled prefix indexed")
 	})
 
+	t.Run("error_status_after_first_chunk_removes_the_entries", func(t *testing.T) {
+		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		p.ResponseBody(context.Background(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseError,
+			Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "502"},
+		}, nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"an error status removes the entries even after the first chunk")
+	})
+
 	t.Run("rollback keeps blocks an earlier request contributed", func(t *testing.T) {
 		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
 		_, hashesA := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
