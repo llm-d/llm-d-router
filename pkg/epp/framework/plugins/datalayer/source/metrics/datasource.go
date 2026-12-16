@@ -24,7 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -85,6 +87,12 @@ type metricsDatasourceParams struct {
 	// must cover the families of extractors that do not declare theirs; when it is empty and
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
+	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters derived from
+	// bound FamilyReader extractors (unioned with Families) to each scrape URL.
+	// Falls back to no query filter when an opaque extractor without FamilyReader is bound
+	// and Families is empty, and falls back to an unfiltered scrape per base URL for 5 minutes
+	// if an endpoint returns an empty payload for filtered requests.
+	FilterByQueryParam bool `json:"filterByQueryParam,omitempty"`
 }
 
 // NewHTTPMetricsDataSource constructs a MetricsDataSource with the given scheme and path.
@@ -131,8 +139,9 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer := newMetricsParser(cfg.Families)
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam)
 	opts = append(opts, observer)
+	opts = append(opts, queryOpts...)
 
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
@@ -167,22 +176,44 @@ type FamilyReader interface {
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
+	parser, observer, _ := newMetricsPipeline(families, false)
+	return parser, observer
+}
+
+// newMetricsPipeline constructs the streaming family parser, extractor observer,
+// and optional Prometheus `name[]` query parameter options.
+func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
-		filter   atomic.Pointer[familyFilter]
-		declared = slices.Clone(families)
-		opaque   bool
-		cache    = newFamilyCache()
-		whole    = newFamilyFilter(nil)
+		filter       atomic.Pointer[familyFilter]
+		encodedQuery atomic.Pointer[string]
+		declared     = slices.Clone(families)
+		opaque       bool
+		cache        = newFamilyCache()
+		whole        = newFamilyFilter(nil)
 	)
 	whole.all, whole.cache = true, cache
-	newFilter := func(families []string) *familyFilter {
-		f := newFamilyFilter(families)
+	newFilter := func(names []string) *familyFilter {
+		f := newFamilyFilter(names)
 		f.cache = cache
 		return f
+	}
+	updateQueryParams := func() {
+		var names []string
+		if filterByQueryParam && !opaque {
+			names = declared
+		}
+		if vals := buildNameQueryValues(names); len(vals) > 0 {
+			enc := vals.Encode()
+			encodedQuery.Store(&enc)
+		} else {
+			encodedQuery.Store(nil)
+		}
 	}
 	if len(declared) > 0 {
 		filter.Store(newFilter(declared))
 	}
+	updateQueryParams()
+
 	parser := func(data io.Reader) (PrometheusMetricMap, error) {
 		data = io.LimitReader(data, maxResponseBytes)
 		if f := filter.Load(); f != nil {
@@ -198,14 +229,56 @@ func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, 
 				opaque = true
 				filter.Store(nil)
 			}
+			updateQueryParams()
 			return
 		}
 		declared = append(declared, reader.MetricFamilies()...)
 		if !opaque && len(declared) > 0 {
 			filter.Store(newFilter(declared))
 		}
+		updateQueryParams()
 	}
-	return parser, http.WithExtractorObserver(observer)
+
+	var queryOpts []http.Option
+	if filterByQueryParam {
+		queryOpts = append(queryOpts,
+			http.WithRawQueryProvider(func() string {
+				if v := encodedQuery.Load(); v != nil {
+					return *v
+				}
+				return ""
+			}),
+			http.WithRetryUnfilteredOnEmpty(func(parsed any) bool {
+				m, ok := parsed.(PrometheusMetricMap)
+				return ok && len(m) == 0
+			}),
+		)
+	}
+	return parser, http.WithExtractorObserver(observer), queryOpts
+}
+
+func buildNameQueryValues(names []string) url.Values {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(names))
+	unique := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		unique = append(unique, n)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	slices.Sort(unique)
+	return url.Values{"name[]": unique}
 }
 
 // sampleSuffixes are the suffixes of histogram and summary samples, which the text parser files

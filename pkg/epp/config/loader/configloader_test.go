@@ -1235,31 +1235,11 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// package registers no real scorers. Swap in the production factories for the
 	// plugins the default profile depends on so the test exercises the same
 	// implementations the EPP runs, then restore the registry for the other tests.
-	realFactories := []struct {
-		pluginType string
-		factory    fwkplugin.FactoryFunc
-	}{
-		{utilization.UtilizationDetectorType, utilization.UtilizationDetectorFactory},
-		{queuedepth.QueueScorerType, queuedepth.QueueScorerFactory},
-		{kvcacheutilization.KvCacheUtilizationScorerType, kvcacheutilization.KvCacheUtilizationScorerFactory},
-	}
-	for _, rf := range realFactories {
-		previousFactory, hadFactory := fwkplugin.Registry[rf.pluginType]
-		previousMetadata, hadMetadata := fwkplugin.RegistryMetadata[rf.pluginType]
-		fwkplugin.Register(rf.pluginType, fwkplugin.StabilityBeta, rf.factory)
-		t.Cleanup(func() {
-			if hadFactory {
-				fwkplugin.Registry[rf.pluginType] = previousFactory
-			} else {
-				delete(fwkplugin.Registry, rf.pluginType)
-			}
-			if hadMetadata {
-				fwkplugin.RegistryMetadata[rf.pluginType] = previousMetadata
-			} else {
-				delete(fwkplugin.RegistryMetadata, rf.pluginType)
-			}
-		})
-	}
+	useRealFactories(t, map[string]fwkplugin.FactoryFunc{
+		utilization.UtilizationDetectorType:             utilization.UtilizationDetectorFactory,
+		queuedepth.QueueScorerType:                      queuedepth.QueueScorerFactory,
+		kvcacheutilization.KvCacheUtilizationScorerType: kvcacheutilization.KvCacheUtilizationScorerFactory,
+	})
 
 	logger := logging.NewTestLogger()
 
@@ -1893,6 +1873,29 @@ func mockWithNestedDependenciesConfigParser(decoder *json.Decoder, _ fwkplugin.H
 	cfg := &mockWithNestedDependenciesConfig{}
 	err := decoder.Decode(cfg)
 	return cfg, err
+}
+
+// useRealFactories replaces registry entries with production factories and restores the registry
+// when the test ends.
+func useRealFactories(t *testing.T, factories map[string]fwkplugin.FactoryFunc) {
+	t.Helper()
+	for pluginType, factory := range factories {
+		previousFactory, hadFactory := fwkplugin.Registry[pluginType]
+		previousMetadata, hadMetadata := fwkplugin.RegistryMetadata[pluginType]
+		fwkplugin.Register(pluginType, fwkplugin.StabilityBeta, factory)
+		t.Cleanup(func() {
+			if hadFactory {
+				fwkplugin.Registry[pluginType] = previousFactory
+			} else {
+				delete(fwkplugin.Registry, pluginType)
+			}
+			if hadMetadata {
+				fwkplugin.RegistryMetadata[pluginType] = previousMetadata
+			} else {
+				delete(fwkplugin.RegistryMetadata, pluginType)
+			}
+		})
+	}
 }
 
 func registerTestPlugins(t *testing.T) {

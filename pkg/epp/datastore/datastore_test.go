@@ -891,7 +891,7 @@ func TestDataParallelSizeLocal(t *testing.T) {
 		{
 			name:        "one port expands into one endpoint per rank on that port",
 			targetPorts: []v1.Port{{Number: 8000}},
-			pod:         readyPod(map[string]string{dataParallelSizeLocalAnnotation: "2"}),
+			pod:         readyPod(map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}),
 			want: []*fwkdl.EndpointMetadata{
 				rankEndpoint("pod1-rank-0", "8000", 0),
 				rankEndpoint("pod1-rank-1", "8000", 1),
@@ -964,8 +964,8 @@ func TestDataParallelSizeLocalAnnotation(t *testing.T) {
 
 	t.Run("pods with different rank counts in one pool", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("prefill", map[string]string{dataParallelSizeLocalAnnotation: "2"}, nil)))
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("decode", map[string]string{dataParallelSizeLocalAnnotation: "4"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("prefill", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("decode", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}, nil)))
 		assert.Equal(t, map[string]rank{
 			"prefill-rank-0": {0, true}, "prefill-rank-1": {1, true},
 			"decode-rank-0": {0, true}, "decode-rank-1": {1, true}, "decode-rank-2": {2, true}, "decode-rank-3": {3, true},
@@ -974,7 +974,7 @@ func TestDataParallelSizeLocalAnnotation(t *testing.T) {
 
 	t.Run("a pod with one rank or no annotation is one endpoint without a rank", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("one", map[string]string{dataParallelSizeLocalAnnotation: "1"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("one", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "1"}, nil)))
 		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("plain", nil, nil)))
 		assert.Equal(t, map[string]rank{"one-rank-0": {0, false}, "plain-rank-0": {0, false}}, endpoints(ds))
 	})
@@ -983,43 +983,43 @@ func TestDataParallelSizeLocalAnnotation(t *testing.T) {
 		const indexLabel = "leaderworkerset.sigs.k8s.io/worker-index"
 		ds := newDatastore(t, indexLabel, 8000)
 		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx,
-			pod("w1", map[string]string{dataParallelSizeLocalAnnotation: "2"}, map[string]string{indexLabel: "1"})))
+			pod("w1", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}, map[string]string{indexLabel: "1"})))
 		assert.Equal(t, map[string]rank{"w1-rank-0": {2, true}, "w1-rank-1": {3, true}}, endpoints(ds))
 	})
 
-	aboveMax := strconv.Itoa(maxDataParallelSizeLocal + 1)
+	aboveMax := strconv.Itoa(fwkdl.MaxDataParallelSizeLocal + 1)
 	for _, value := range []string{"0", "-1", "two", aboveMax, "4000000000000000000"} {
 		t.Run("malformed annotation "+value+" gets no endpoints", func(t *testing.T) {
 			ds := newDatastore(t, "", 8000)
-			require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("bad", map[string]string{dataParallelSizeLocalAnnotation: value}, nil)))
+			require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("bad", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: value}, nil)))
 			assert.Empty(t, endpoints(ds))
 		})
 	}
 
 	t.Run("several ranks need exactly one target port", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000, 8001)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("multi", map[string]string{dataParallelSizeLocalAnnotation: "2"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("multi", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}, nil)))
 		assert.Empty(t, endpoints(ds))
 	})
 
 	t.Run("the largest rank count is accepted", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("max", map[string]string{dataParallelSizeLocalAnnotation: strconv.Itoa(maxDataParallelSizeLocal)}, nil)))
-		assert.Len(t, endpoints(ds), maxDataParallelSizeLocal)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("max", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: strconv.Itoa(fwkdl.MaxDataParallelSizeLocal)}, nil)))
+		assert.Len(t, endpoints(ds), fwkdl.MaxDataParallelSizeLocal)
 	})
 
 	t.Run("raising the rank count adds rank endpoints", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{dataParallelSizeLocalAnnotation: "2"}, nil)))
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{dataParallelSizeLocalAnnotation: "3"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "3"}, nil)))
 		assert.Equal(t, map[string]rank{"p-rank-0": {0, true}, "p-rank-1": {1, true}, "p-rank-2": {2, true}}, endpoints(ds))
 	})
 
 	t.Run("lowering the largest rank count removes every extra rank endpoint", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000)
-		largest := strconv.Itoa(maxDataParallelSizeLocal)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{dataParallelSizeLocalAnnotation: largest}, nil)))
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("other", map[string]string{dataParallelSizeLocalAnnotation: "2"}, nil)))
+		largest := strconv.Itoa(fwkdl.MaxDataParallelSizeLocal)
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: largest}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("other", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}, nil)))
 		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", nil, nil)))
 		assert.Equal(t, map[string]rank{
 			"p-rank-0":     {0, false},
@@ -1029,9 +1029,9 @@ func TestDataParallelSizeLocalAnnotation(t *testing.T) {
 
 	t.Run("lowering the rank count removes the extra rank endpoints", func(t *testing.T) {
 		ds := newDatastore(t, "", 8000)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{dataParallelSizeLocalAnnotation: "4"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "4"}, nil)))
 		require.Len(t, endpoints(ds), 4)
-		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{dataParallelSizeLocalAnnotation: "2"}, nil)))
+		require.NoError(t, ds.PodUpdateOrAddIfNotExist(ctx, pod("p", map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}, nil)))
 		assert.Equal(t, map[string]rank{"p-rank-0": {0, true}, "p-rank-1": {1, true}}, endpoints(ds))
 	})
 }
@@ -1049,7 +1049,7 @@ func TestDataParallelStartRankLabel(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "pod1",
 				Namespace:   "default",
-				Annotations: map[string]string{dataParallelSizeLocalAnnotation: "2"},
+				Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
 				Labels:      labels,
 			},
 			Status: corev1.PodStatus{PodIP: "10.0.0.1"},
@@ -1142,7 +1142,7 @@ func TestDataParallelSizeLocal_ResyncDropsPodWithMalformedAnnotation(t *testing.
 				Name:        name,
 				Namespace:   "default",
 				Labels:      map[string]string{"app": "vllm"},
-				Annotations: map[string]string{dataParallelSizeLocalAnnotation: ranks},
+				Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: ranks},
 			},
 			Status: corev1.PodStatus{
 				Phase:      corev1.PodRunning,
@@ -1173,7 +1173,7 @@ func TestDataParallelSizeLocal_ResyncDropsPodWithMalformedAnnotation(t *testing.
 	require.NoError(t, ds.PoolSet(ctx, fakeClient, newPool(8000)))
 	require.ElementsMatch(t, []string{"good-rank-0", "good-rank-1", "bad-rank-0", "bad-rank-1"}, names(ds))
 
-	bad.Annotations[dataParallelSizeLocalAnnotation] = "two"
+	bad.Annotations[fwkdl.DataParallelSizeLocalAnnotation] = "two"
 	require.NoError(t, fakeClient.Update(ctx, bad))
 	// A changed target port makes PoolSet resync every pod.
 	require.NoError(t, ds.PoolSet(ctx, fakeClient, newPool(8001)))
@@ -1191,7 +1191,7 @@ func TestDataParallelSizeLocal_PortDeactivationRemovesRanks(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1", Namespace: "default",
-			Annotations: map[string]string{dataParallelSizeLocalAnnotation: "2"},
+			Annotations: map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"},
 		},
 		Status: corev1.PodStatus{PodIP: "10.0.0.1"},
 	}

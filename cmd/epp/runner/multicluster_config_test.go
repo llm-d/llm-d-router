@@ -84,6 +84,7 @@ func TestMultiClusterConfigLoad(t *testing.T) {
 				require.NotNil(t, p, "plugin %q must resolve", name)
 				require.Equal(t, wantType, p.TypedName().Type, "plugin %q resolved to the wrong type", name)
 			}
+			require.Nil(t, r.PluginHandle.Plugin("metrics-data-source"), "a hub must not get the pod metrics source")
 		})
 	}
 }

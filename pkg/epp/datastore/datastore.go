@@ -60,16 +60,6 @@ const (
 	// as active for inference traffic. The value should be a comma-separated list of port numbers.
 	// Example: "8000,8001,8002"
 	activePortsAnnotation = "llm-d.ai/active-ports"
-
-	// dataParallelSizeLocalAnnotation sets the number of data-parallel ranks a pod serves
-	// behind its single target port. The pod then becomes one endpoint per rank, each with
-	// its rank in RankIndex and with RankByHeader set.
-	// Example: "4"
-	dataParallelSizeLocalAnnotation = "llm-d.ai/data-parallel-size-local"
-
-	// maxDataParallelSizeLocal is the largest rank count of a pod. Each rank is an endpoint
-	// with its own metrics collector, so a mistyped value must not create thousands of them.
-	maxDataParallelSizeLocal = 64
 )
 
 // The datastore is a local cache of relevant data for the given InferencePool (currently all pulled from k8s-api)
@@ -474,7 +464,7 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
 	// Remove the pod's endpoints that were not created above: inactive ports, and ranks
 	// beyond a lowered rank count. The names of a pod's endpoints are known, so this looks
 	// them up and does not scan the endpoints of the other pods.
-	for idx := range max(len(pool.TargetPorts), maxDataParallelSizeLocal) {
+	for idx := range max(len(pool.TargetPorts), fwkdl.MaxDataParallelSizeLocal) {
 		id := createEndpointNamespacedName(pod, idx)
 		if existingEpSet.Has(id) {
 			continue
@@ -677,17 +667,17 @@ func extractActivePorts(pod *corev1.Pod, targetPorts []int) sets.Set[int] {
 }
 
 // podRanks returns the number of data-parallel ranks the pod serves behind its target port,
-// from dataParallelSizeLocalAnnotation, and the global data-parallel rank of its first rank.
+// from fwkdl.DataParallelSizeLocalAnnotation, and the global data-parallel rank of its first rank.
 // A pod without the annotation has one rank starting at 0.
 func (ds *datastore) podRanks(pod *corev1.Pod, pool *datalayer.EndpointPool) (ranksPerPort, startRank int, err error) {
-	value, ok := pod.GetAnnotations()[dataParallelSizeLocalAnnotation]
+	value, ok := pod.GetAnnotations()[fwkdl.DataParallelSizeLocalAnnotation]
 	if !ok {
 		return 1, 0, nil
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || n < 1 || n > maxDataParallelSizeLocal {
+	if err != nil || n < 1 || n > fwkdl.MaxDataParallelSizeLocal {
 		return 0, 0, fmt.Errorf("pod annotation %q is %q, not an integer from 1 to %d",
-			dataParallelSizeLocalAnnotation, value, maxDataParallelSizeLocal)
+			fwkdl.DataParallelSizeLocalAnnotation, value, fwkdl.MaxDataParallelSizeLocal)
 	}
 	if n > 1 && len(pool.TargetPorts) != 1 {
 		return 0, 0, fmt.Errorf("pod serves %d data-parallel ranks per port, which requires exactly one target port, got %d",

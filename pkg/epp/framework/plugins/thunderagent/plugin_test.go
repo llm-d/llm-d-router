@@ -193,3 +193,15 @@ func TestProducesInflightEstimate(t *testing.T) {
 	require.True(t, ok)
 	require.IsType(t, int64(0), produced)
 }
+
+// RequestHeader runs after agent-identity so sessionID is populated when
+// pending turns are recorded.
+func TestAgentIdentityPrecedesThunderAgentInDAG(t *testing.T) {
+	ai, err := agentidentity.PluginFactory(agentidentity.PluginType, nil, nil)
+	require.NoError(t, err)
+	a := newTestAgent(testConfig())
+
+	order, err := eppdatalayer.ValidateAndOrderDataDependencies([]fwkplugin.Plugin{a, ai})
+	require.NoError(t, err)
+	require.Equal(t, []string{ai.TypedName().String(), a.TypedName().String()}, order)
+}

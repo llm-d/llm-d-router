@@ -24,6 +24,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 type recordingConsumer struct {
@@ -120,6 +122,7 @@ func TestConsumerSubscriberDetachDrainsBeforeReset(t *testing.T) {
 	sm := NewSubscriberManager(p)
 	done := make(chan struct{})
 	sm.subscribers["pod"] = &subscriberEntry{
+		releaseMetrics: metrics.RetainSubscriberMetrics("pod").Release,
 		sourceEndpoint: "serving:8000", done: done,
 		subscriber: newZMQSubscriber(p, "pod", "serving:8000", "", "", "", true),
 		cancel: func() {
@@ -173,7 +176,8 @@ func TestConsumerSubscriberRetirementDoesNotWaitForSocketClose(t *testing.T) {
 			t.Cleanup(func() { close(done) })
 			old := newZMQSubscriber(p, "pod", "serving:8000", "old", "", "", true)
 			sm.subscribers["pod"] = &subscriberEntry{
-				subscriber: old, endpoint: "old", sourceEndpoint: "serving:8000",
+				releaseMetrics: metrics.RetainSubscriberMetrics("pod").Release,
+				subscriber:     old, endpoint: "old", sourceEndpoint: "serving:8000",
 				done: done, cancel: func() {},
 			}
 			old.addTask(t.Context(), "topic", 1, []byte{1})
