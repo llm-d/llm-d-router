@@ -83,7 +83,7 @@ func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
 		prompt = c.Prompt.Strings[0]
 	}
 	tr := request.Body.TokenizedRequest
-	if tr == nil || len(tr.Prompts) != 1 || !slices.Equal(tr.Prompts[0].TokenIDs, tokenproducer.PackBytes([]byte(prompt))) {
+	if tr == nil || len(tr.Prompts) != 1 || !slices.Equal(tr.Prompts[0].TokenIDs, tokenproducer.PackString(prompt)) {
 		return "", false
 	}
 	return prompt, true
@@ -145,7 +145,7 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 		keyed := &fwksched.InferenceRequest{
 			TargetModel: model,
 			Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
-				Prompts:   []fwkrequest.PromptTokens{{TokenIDs: tokenproducer.PackBytes([]byte(state.prompt + text))}},
+				Prompts:   []fwkrequest.PromptTokens{{TokenIDs: tokenproducer.PackString(state.prompt, text)}},
 				CacheSalt: salt,
 			}},
 		}

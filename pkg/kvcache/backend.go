@@ -22,6 +22,9 @@ import "strings"
 // carry no medium are indexed under it.
 const GPUTier = "gpu"
 
+// CPUTier is the tier name of blocks resident in host CPU memory.
+const CPUTier = "cpu"
+
 type KVCacheBackendConfig struct {
 	// Name is the identifier for this medium (e.g., "gpu", "cpu", "disk")
 	Name string `json:"name"`
@@ -41,7 +44,7 @@ type KVCacheBackendConfig struct {
 func DefaultKVCacheBackendConfig() []*KVCacheBackendConfig {
 	return []*KVCacheBackendConfig{
 		{Name: GPUTier, Weight: 1.0},
-		{Name: "cpu", Weight: 0.8},
+		{Name: CPUTier, Weight: 0.8},
 		// SGLang reports blocks in its host-memory (HiCache) tier as CPU_PINNED.
 		{Name: "cpu_pinned", Weight: 0.8},
 		{Name: "storage", Weight: 0.6},

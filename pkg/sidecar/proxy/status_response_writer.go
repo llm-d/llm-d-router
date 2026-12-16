@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -33,11 +34,14 @@ import (
 
 const sseEventDelimiter = "\n\n"
 
-// bufferedResponseWriter receives responses from prefillers
+// bufferedResponseWriter holds an upstream response for inspection or relay.
 type bufferedResponseWriter struct {
-	headers    http.Header
-	buffer     bytes.Buffer
-	statusCode int
+	headers        http.Header
+	buffer         bytes.Buffer
+	statusCode     int
+	bodyLimit      int
+	overflowed     bool
+	discardSuccess bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -49,13 +53,34 @@ func (w *bufferedResponseWriter) Header() http.Header {
 
 func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overflowed {
+		return 0, errPrefillResponseTooLarge
+	}
+	if w.discardSuccess && !isHTTPError(w.statusCode) {
+		return len(b), nil
+	}
+	if w.bodyLimit > 0 && len(b) > w.bodyLimit-w.buffer.Len() {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+		return 0, errPrefillResponseTooLarge
 	}
 	return w.buffer.Write(b)
 }
 
 func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if isInformationalStatus(statusCode) {
+		return
+	}
 	w.statusCode = statusCode
+	if w.bodyLimit <= 0 || (w.discardSuccess && !isHTTPError(statusCode)) {
+		return
+	}
+	if n, err := strconv.ParseInt(w.headers.Get("Content-Length"), 10, 64); err == nil && n > int64(w.bodyLimit) {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+	}
 }
 
 // bodyBytes returns the buffered body without copying.
@@ -129,7 +154,8 @@ func (s *responseStatus) implicitOK() {
 // The values are documented on routing.FailedStageHeader. A value the model
 // server set is dropped, so only the sidecar marks stages. The stamp goes on
 // the first write, header or body: a response can be written without a status,
-// which leaves the headers unset.
+// which leaves the headers unset. A non-final 1xx status is forwarded without
+// the header, and the stamp goes on the final status that follows it.
 func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.ResponseWriter {
 	var stamped atomic.Bool
 	stamp := func() {
@@ -143,7 +169,11 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 	return httpsnoop.Wrap(w, httpsnoop.Hooks{
 		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
 			return func(statusCode int) {
-				stamp()
+				if isInformationalStatus(statusCode) {
+					w.Header().Del(routing.FailedStageHeader)
+				} else {
+					stamp()
+				}
 				next(statusCode)
 			}
 		},

@@ -1,10 +1,17 @@
 extraServicePorts: []
 
+# Port used by the EPP metrics endpoint, container port, and Service.
+# An explicit router.epp.flags.metrics-port takes precedence.
+metricsPort: 9090
+
 # Kubernetes cluster DNS domain, used to build in-cluster Service FQDNs.
 clusterDomain: cluster.local
 
 # Secrets holding credentials for pulling images from private registries
 imagePullSecrets: []
+
+# Additional exact client-facing paths for built-in EPP configs and generated routes.
+clientHTTPAdditionalPaths: []
 
 epp:
   replicas: 1
@@ -145,6 +152,10 @@ epp:
   pluginsConfig: {}
   # Additional raw ConfigMap entries keyed by file name.
   pluginsCustomConfig: {}
+  # Plugins appended to pluginsConfigFile, keyed by plugin name:
+  # {<name>: {type, parameters}}. Maps merge across values files, so one values
+  # file can hold plugins shared by several releases. A null entry is skipped.
+  sharedPlugins: {}
   
   # Define additional container ports
   extraContainerPorts: []

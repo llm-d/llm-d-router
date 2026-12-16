@@ -99,7 +99,7 @@ func TestFanoutEncoderCollectAggregates(t *testing.T) {
 		imageURLItem("https://example.com/img2.jpg"),
 	)
 
-	params, contributed, total, err := srv.fanoutEncoderCollect(context.Background(), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
+	params, contributed, total, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, total, "total item count")
 	assert.Equal(t, 2, contributed, "both encoder responses carried ec_transfer_params")
@@ -179,7 +179,7 @@ func TestFanoutEncoderCollectPrimesEachItem(t *testing.T) {
 			srv.logger = log.Log
 
 			params, contributed, total, err := srv.fanoutEncoderCollect(
-				context.Background(), tt.request, []string{encoderURL.Host}, "test-req-id", tt.apiType)
+				context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), tt.request, []string{encoderURL.Host}, "test-req-id", tt.apiType)
 			assert.NoError(t, err)
 			assert.Equal(t, len(tt.wantParts), total, "one encoder request per extracted part")
 			assert.Equal(t, len(tt.wantParts), contributed)
@@ -257,7 +257,7 @@ func TestFanoutEncoderCollectMissingField(t *testing.T) {
 	srv.logger = log.Log
 
 	req := userMessageRequest(imageURLItem("https://example.com/img.jpg"))
-	params, contributed, total, err := srv.fanoutEncoderCollect(context.Background(), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
+	params, contributed, total, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
 	assert.NoError(t, err, "missing ec_transfer_params must not fail the request")
 	assert.Equal(t, 1, total, "one item processed")
 	assert.Equal(t, 0, contributed, "no encoder response carried ec_transfer_params")
@@ -279,7 +279,7 @@ func TestFanoutEncoderCollectEncoderError(t *testing.T) {
 	srv.logger = log.Log
 
 	req := userMessageRequest(imageURLItem("https://example.com/img.jpg"))
-	_, _, _, err = srv.fanoutEncoderCollect(context.Background(), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
+	_, _, _, err = srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
 	assert.Error(t, err, "5xx from encoder must surface as an error")
 }
 
@@ -580,7 +580,7 @@ func TestFanoutEncoderFailFastCancellation(t *testing.T) {
 	)
 
 	start := time.Now()
-	_, _, _, err = srv.fanoutEncoderCollect(context.Background(), req, []string{encoderURL.Host}, "test-cancel", reqcommon.APITypeChatCompletions)
+	_, _, _, err = srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-cancel", reqcommon.APITypeChatCompletions)
 	elapsed := time.Since(start)
 
 	assert.Error(t, err, "5xx from one encoder must surface as an error")
@@ -607,7 +607,7 @@ func TestFanoutEncoderAllFail(t *testing.T) {
 		imageURLItem("https://example.com/img2.jpg"),
 		imageURLItem("https://example.com/img3.jpg"),
 	)
-	_, _, _, err = srv.fanoutEncoderCollect(context.Background(), req, []string{encoderURL.Host}, "test-all-fail", reqcommon.APITypeChatCompletions)
+	_, _, _, err = srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-all-fail", reqcommon.APITypeChatCompletions)
 	assert.Error(t, err, "all-fail must surface an error")
 }
 
@@ -646,7 +646,7 @@ func TestFanoutEncoderParentContextCancel(t *testing.T) {
 	}()
 
 	start := time.Now()
-	_, _, _, err = srv.fanoutEncoderCollect(ctx, req, []string{encoderURL.Host}, "test-ctx-cancel", reqcommon.APITypeChatCompletions)
+	_, _, _, err = srv.fanoutEncoderCollect(ctx, httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-ctx-cancel", reqcommon.APITypeChatCompletions)
 	elapsed := time.Since(start)
 
 	assert.Error(t, err, "canceled parent context must surface as an error")
@@ -695,7 +695,7 @@ func TestFanoutEncoderPerErrorVisibility(t *testing.T) {
 	)
 	// The connector reads its logger from the context, so the capture sink has
 	// to be seeded the way disaggregatedPrefillHandler seeds it.
-	_, _, _, err = srv.fanoutEncoderCollect(log.IntoContext(context.Background(), srv.logger), req, []string{encoderURL.Host}, "test-visibility", reqcommon.APITypeChatCompletions)
+	_, _, _, err = srv.fanoutEncoderCollect(log.IntoContext(context.Background(), srv.logger), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-visibility", reqcommon.APITypeChatCompletions)
 	assert.Error(t, err, "all encoders return 5xx; an error must surface")
 
 	captured := sink.snapshot()
@@ -724,7 +724,7 @@ func TestFanoutEncoderCollectEmptyHostPorts(t *testing.T) {
 	srv.logger = log.Log
 
 	req := userMessageRequest(imageURLItem("https://example.com/img.jpg"))
-	_, _, _, err := srv.fanoutEncoderCollect(context.Background(), req, nil, "test-empty-hosts", reqcommon.APITypeChatCompletions)
+	_, _, _, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, nil, "test-empty-hosts", reqcommon.APITypeChatCompletions)
 	assert.Error(t, err, "empty encoderHostPorts must return an error, not panic")
 }
 
@@ -964,9 +964,13 @@ func TestECEPDDecodeBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			prefillBodies := make(chan []byte, 4)
 			decodeBodies := make(chan []byte, 4)
+			prefillIDs := make(chan []string, 4)
+			decodeIDs := make(chan []string, 4)
+			encoderIDs := make(chan string, 4)
 
-			recorder := func(out chan<- []byte, resp string) http.HandlerFunc {
+			recorder := func(out chan<- []byte, ids chan<- []string, resp string) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
+					ids <- r.Header.Values(reqcommon.RequestIDHeaderKey)
 					buf, _ := io.ReadAll(r.Body)
 					out <- buf
 					w.Header().Set("Content-Type", "application/json")
@@ -975,16 +979,17 @@ func TestECEPDDecodeBody(t *testing.T) {
 				}
 			}
 
-			encoderBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			encoderBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				encoderIDs <- r.Header.Get(reqcommon.RequestIDHeaderKey)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":""}}],"ec_transfer_params":{"hash-0":{"peer_host":"10.0.0.1"}}}`))
 			}))
 			defer encoderBackend.Close()
-			prefillBackend := httptest.NewServer(recorder(prefillBodies,
+			prefillBackend := httptest.NewServer(recorder(prefillBodies, prefillIDs,
 				`{"choices":[],"kv_transfer_params":{"do_remote_prefill":true}}`))
 			defer prefillBackend.Close()
-			decodeBackend := httptest.NewServer(recorder(decodeBodies, `{"choices":[]}`))
+			decodeBackend := httptest.NewServer(recorder(decodeBodies, decodeIDs, `{"choices":[]}`))
 			defer decodeBackend.Close()
 
 			encoderURL, err := url.Parse(encoderBackend.URL)
@@ -1007,6 +1012,7 @@ func TestECEPDDecodeBody(t *testing.T) {
 
 			reqBody, _ := json.Marshal(userMessageRequest(imageURLItem("https://example.com/img.jpg")))
 			httpReq := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, io.NopCloser(bytes.NewReader(reqBody)))
+			httpReq.Header.Set(reqcommon.RequestIDHeaderKey, testInboundRequestID)
 			rw := httptest.NewRecorder()
 
 			srv.handleECNIXL(rw, httpReq, prefillHost, []string{encoderURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
@@ -1031,6 +1037,14 @@ func TestECEPDDecodeBody(t *testing.T) {
 				assertEC("prefill", prefillBodies, tc.wantPrefillEC)
 			}
 			assertEC("decode", decodeBodies, tc.wantDecodeEC)
+
+			// The inbound x-request-id is the sidecar's ID on every stage. Encoder
+			// sub-requests add "-enc-N", and each engine request carries it once.
+			assert.Equal(t, testInboundRequestID+"-enc-0", <-encoderIDs, "encoder x-request-id")
+			if tc.prefillEndpoint {
+				assert.Equal(t, []string{testInboundRequestID}, <-prefillIDs, "prefill x-request-id values")
+			}
+			assert.Equal(t, []string{testInboundRequestID}, <-decodeIDs, "decode x-request-id values")
 		})
 	}
 }

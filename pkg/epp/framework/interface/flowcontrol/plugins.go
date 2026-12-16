@@ -166,6 +166,21 @@ type DispatchReservationTracker interface {
 	ReleaseDispatch(requestID string) bool
 }
 
+// ReservationBoundedDetector is an optional interface for a SaturationDetector whose
+// Saturation can be bounded by its local dispatch reservations.
+//
+// When ReservationsBoundSaturation returns true, the flow controller drains queued requests in
+// bounded bursts per dispatch tick instead of one dispatch per tick. ReservationsBoundSaturation
+// is queried once at processor initialization and must return a constant value for the detector's
+// lifetime.
+type ReservationBoundedDetector interface {
+	DispatchReservationTracker
+
+	// ReservationsBoundSaturation reports whether a reservation taken by ReserveDispatch is
+	// reflected, before ReserveDispatch returns, in every signal Saturation reports.
+	ReservationsBoundSaturation() bool
+}
+
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.
 //
 // The goal of this policy is to enable adaptive capacity management by gating lower-priority traffic

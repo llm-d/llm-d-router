@@ -46,6 +46,16 @@ func readErrorBody(r io.Reader) []byte {
 	return body
 }
 
+// Read through EOF because the first JSON value can end before the gateway's
+// response limit is reached.
+func decodeWorkerMetadata(body io.Reader, dst any) error {
+	if err := json.NewDecoder(body).Decode(dst); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, body)
+	return err
+}
+
 // upstreamError builds a pipeline.UpstreamError tagged with the step name so the
 // server can map an upstream 4xx to a client error and a 5xx to a gateway fault.
 func upstreamError(step string, statusCode int, body []byte) error {

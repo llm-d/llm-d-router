@@ -128,11 +128,11 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 		// DeepSeek V3.1 and Granite 3.2 templates take a boolean
 		// chat_template_kwargs={"thinking": true}.
 		if enableThinking == nil {
-			enableThinking = boolPtrFromAny(kwArgs["thinking"])
+			enableThinking = boolPtrFromAny(kwArgs[reqcommon.FieldChatTemplateThinking])
 		}
 		// DeepSeek V4 activation: extra_body={"thinking":{"type":"enabled"|"disabled"}}.
 		if enableThinking == nil {
-			if m, ok := kwArgs["thinking"].(map[string]any); ok {
+			if m, ok := kwArgs[reqcommon.FieldChatTemplateThinking].(map[string]any); ok {
 				switch stringFromAny(m["type"]) {
 				case "enabled":
 					t := true
@@ -149,7 +149,7 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 			thinkingBudget = int64PtrFromAny(kwArgs["reasoning_budget"])
 		}
 	} else if body.Responses != nil {
-		hasTools = hasResponsesTools(body.Responses.Tools)
+		hasTools = body.Responses.HasTools()
 	}
 
 	// tool_choice and API-specific reasoning effort are read from the raw payload.
@@ -373,13 +373,6 @@ func int64PtrFromAny(v any) *int64 {
 		}
 	}
 	return nil
-}
-
-// hasResponsesTools reports whether the Responses API's tools slice contains
-// at least one tool.
-func hasResponsesTools(v any) bool {
-	t, ok := v.([]any)
-	return ok && len(t) > 0
 }
 
 func mapFromAny(v any) map[string]any {

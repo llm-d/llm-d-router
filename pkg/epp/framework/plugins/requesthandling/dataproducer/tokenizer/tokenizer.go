@@ -123,6 +123,40 @@ type estimateConfig struct {
 	Video *videoEstimateConfig `json:"video,omitempty"`
 	// Audio tunes multimodal audio placeholder-token estimation.
 	Audio *audioEstimateConfig `json:"audio,omitempty"`
+	// MaxMultimodalTokens bounds the placeholder tokens of all multimodal assets
+	// in one request. Zero uses defaultMaxMultimodalTokens; it cannot exceed
+	// maxEstimatedPromptTokens.
+	MaxMultimodalTokens int `json:"maxMultimodalTokens,omitempty"`
+}
+
+// maxMMTokens returns the configured multimodal placeholder budget, or zero when
+// unset so the backend applies its default.
+func (c *estimateConfig) maxMMTokens() int {
+	if c == nil {
+		return 0
+	}
+	return c.MaxMultimodalTokens
+}
+
+// validate checks the estimate configuration, returning the first invalid
+// setting. Zero is valid everywhere and selects a built-in default.
+func (c *estimateConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	if c.MaxMultimodalTokens < 0 {
+		return fmt.Errorf("estimate.maxMultimodalTokens must be non-negative, got %d", c.MaxMultimodalTokens)
+	}
+	if c.MaxMultimodalTokens > maxEstimatedPromptTokens {
+		return fmt.Errorf("estimate.maxMultimodalTokens must not exceed %d, got %d", maxEstimatedPromptTokens, c.MaxMultimodalTokens)
+	}
+	if c.Video != nil && c.Video.MaxVideoTokens < 0 {
+		return fmt.Errorf("estimate.video.maxVideoTokens must be non-negative, got %d", c.Video.MaxVideoTokens)
+	}
+	if c.Audio != nil && c.Audio.MaxAudioTokens < 0 {
+		return fmt.Errorf("estimate.audio.maxAudioTokens must be non-negative, got %d", c.Audio.MaxAudioTokens)
+	}
+	return nil
 }
 
 // audioEstimateConfig tunes how an audio's placeholder-token count is estimated:
@@ -146,7 +180,8 @@ type audioEstimateConfig struct {
 	DefaultDuration float64 `json:"defaultDuration,omitempty"`
 	// MaxAudioTokens caps the audio tower's tokens for a clip, before the
 	// overhead is added, so it matches the model's own limit (750 for gemma4).
-	// Zero means uncapped.
+	// Zero means no per-clip cap; estimate.maxMultimodalTokens still bounds the
+	// request.
 	MaxAudioTokens int `json:"maxAudioTokens,omitempty"`
 }
 
@@ -197,7 +232,8 @@ type videoEstimateConfig struct {
 	TokensPerFrame *tokensPerFrameConfig `json:"tokensPerFrame,omitempty"`
 	// Frames configures how many frames are sampled from the video.
 	Frames *framesConfig `json:"frames,omitempty"`
-	// MaxVideoTokens caps the total placeholder count. Zero means uncapped.
+	// MaxVideoTokens caps the total placeholder count. Zero means no per-video
+	// cap; estimate.maxMultimodalTokens still bounds the request.
 	MaxVideoTokens int `json:"maxVideoTokens,omitempty"`
 }
 
@@ -349,6 +385,9 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	if err != nil {
 		return nil, fmt.Errorf("invalid configuration for '%s' plugin: %w", PluginType, err)
 	}
+	if err := config.Estimate.validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration for '%s' plugin: %w", PluginType, err)
+	}
 	var backend tokenInputProducer
 	var endpointPicker *discoveredEndpointPicker
 	switch backendName {
@@ -386,7 +425,10 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	case BackendPassthrough:
 		backend = passthroughBackend{}
 	default:
-		backend = estimateBackend{img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate), aud: newAudioEstimator(config.Estimate)}
+		backend = estimateBackend{
+			img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate),
+			aud: newAudioEstimator(config.Estimate), maxMMTokens: config.Estimate.maxMMTokens(),
+		}
 	}
 
 	typedName := plugin.TypedName{Type: PluginType, Name: name}

@@ -368,6 +368,8 @@ func (p *dataProducer) PluginState() *plugin.PluginState {
 	return p.pluginState
 }
 
+const stackCandidateLimit = 128
+
 // Produce is called by the director before scheduling requests.
 func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error {
 	if !p.peerImportOffPath() {
@@ -377,37 +379,89 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	blockSize := p.GetBlockSize(pods)
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
 
-	candidates := make([]ServerID, len(pods))
-	for i, pod := range pods {
-		candidates[i] = ServerID(pod.GetMetadata().ID)
+	var stackCandidates [stackCandidateLimit]ServerID
+	candidates := stackCandidates[:0]
+	if len(pods) > len(stackCandidates) {
+		candidates = make([]ServerID, 0, len(pods))
 	}
-	prefixCacheServers := make(map[ServerID]int)
-	predictedCachedTokens := make(map[ServerID]int)
+	for _, pod := range pods {
+		candidates = append(candidates, ServerID(pod.GetMetadata().ID))
+	}
+
+	var stackMatchBlocks [stackCandidateLimit]int
+	var stackCachedTokens [stackCandidateLimit]int
+	var stackPromptLens [stackCandidateLimit]int
+	var matchBlocks, cachedTokens, promptLens []int
+	if len(pods) <= stackCandidateLimit {
+		matchBlocks = stackMatchBlocks[:len(pods)]
+		cachedTokens = stackCachedTokens[:len(pods)]
+		promptLens = stackPromptLens[:len(pods)]
+	} else {
+		matchBlocks = make([]int, len(pods))
+		cachedTokens = make([]int, len(pods))
+		promptLens = make([]int, len(pods))
+	}
+
+	concreteIdx, isConcreteIdx := p.indexerInst.(*indexer)
+	var fallbackCandidates []ServerID
+	if !isConcreteIdx && len(perPromptHashes) > 0 {
+		// Copy once for non-concrete test indexers so candidates stays stack-allocated on the hot path.
+		fallbackCandidates = append([]ServerID(nil), candidates...)
+	}
 	totalBlocks := 0
 	for i, hashes := range perPromptHashes {
-		for j, matchLen := range p.indexerInst.MatchLongestPrefix(hashes, candidates) {
+		var lens []int
+		if isConcreteIdx {
+			concreteIdx.matchLongestPrefixInto(hashes, candidates, promptLens)
+			lens = promptLens
+		} else {
+			lens = p.indexerInst.MatchLongestPrefix(hashes, fallbackCandidates)
+		}
+		for j, matchLen := range lens {
 			if matchLen == 0 {
 				continue
 			}
-			prefixCacheServers[candidates[j]] += matchLen
-			predictedCachedTokens[candidates[j]] += min(matchLen*blockSize, perPromptTokens[i])
+			matchBlocks[j] += matchLen
+			cachedTokens[j] += min(matchLen*blockSize, perPromptTokens[i])
 		}
 		totalBlocks += len(hashes)
 	}
+
+	var scratch attrprefix.PrefixCacheMatchInfo
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
+	matchedCount := 0
+	bestAvailable := 0
+	for j, pod := range pods {
+		mb := matchBlocks[j]
+		if mb > 0 {
+			matchedCount++
+			bestAvailable = max(bestAvailable, cachedTokens[j])
+		}
+		scratch.Reset(mb, totalBlocks, blockSize)
+		slot.Put(pod, &scratch)
+	}
+
+	var prefixCacheServers map[ServerID]int
+	var predictedCachedTokens map[ServerID]int
+	if matchedCount > 0 {
+		prefixCacheServers = make(map[ServerID]int, matchedCount)
+		predictedCachedTokens = make(map[ServerID]int, matchedCount)
+		for j, mb := range matchBlocks {
+			if mb == 0 {
+				continue
+			}
+			id := candidates[j]
+			prefixCacheServers[id] = mb
+			predictedCachedTokens[id] = cachedTokens[j]
+		}
+	}
+
 	if v := log.FromContext(ctx).V(logutil.TRACE); v.Enabled() {
 		matched := make(map[string]int, len(prefixCacheServers))
 		for server, blocks := range prefixCacheServers {
 			matched[server.String()] = blocks
 		}
 		v.Info("Prefix cache match", "matchedBlocks", matched, "totalBlocks", totalBlocks)
-	}
-
-	bestAvailable := 0
-	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
-	for _, pod := range pods {
-		id := ServerID(pod.GetMetadata().ID)
-		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
-		bestAvailable = max(bestAvailable, predictedCachedTokens[id])
 	}
 
 	state := &SchedulingContextState{
@@ -572,16 +626,7 @@ func (s *mergedKeySet) record(ctx context.Context, key string) bool {
 // peekPrefixHashSet returns the sync attribute without cloning when the
 // endpoint supports Peek. The result must not be mutated.
 func peekPrefixHashSet(pod fwksched.Endpoint, key plugin.DataKey) (*attrprefix.PrefixHashSet, bool) {
-	type peeker interface {
-		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
-	}
-	var val datalayer.Cloneable
-	var ok bool
-	if p, okp := pod.(peeker); okp {
-		val, ok = p.Peek(key)
-	} else {
-		val, ok = pod.Get(key)
-	}
+	val, ok := attrprefix.PeekAttribute(pod, key)
 	if !ok {
 		return nil, false
 	}

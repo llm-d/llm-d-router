@@ -440,7 +440,7 @@ func TestInFlightLoadProducer_DumpState(t *testing.T) {
 			{Endpoint: podA, Requests: 0, Tokens: 10},
 		},
 		TotalEndpoints: 2,
-		MaxEndpoints:   maxDebugDumpEndpoints,
+		MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 	}, state)
 }
 
@@ -451,7 +451,7 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 		requestTracker: newConcurrencyTracker(),
 		tokenTracker:   newConcurrencyTracker(),
 	}
-	for i := range maxDebugDumpEndpoints + 5 {
+	for i := range fwkplugin.MaxDebugDumpEndpoints + 5 {
 		endpointID := fullEndpointName(fmt.Sprintf("pod-%03d", i))
 		producer.requestTracker.add(endpointID, int64(i))
 	}
@@ -462,9 +462,9 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 	var state inFlightLoadState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	require.True(t, state.Truncated)
-	require.Equal(t, maxDebugDumpEndpoints+5, state.TotalEndpoints)
-	require.Equal(t, maxDebugDumpEndpoints, state.MaxEndpoints)
-	require.Len(t, state.Endpoints, maxDebugDumpEndpoints)
+	require.Equal(t, fwkplugin.MaxDebugDumpEndpoints+5, state.TotalEndpoints)
+	require.Equal(t, fwkplugin.MaxDebugDumpEndpoints, state.MaxEndpoints)
+	require.Len(t, state.Endpoints, fwkplugin.MaxDebugDumpEndpoints)
 	require.Equal(t, fullEndpointName("pod-104"), state.Endpoints[0].Endpoint)
 	require.Equal(t, int64(104), state.Endpoints[0].Requests)
 }
@@ -1483,6 +1483,54 @@ func TestUncachedInputTokens_UsesCachedBlockCount(t *testing.T) {
 
 		require.Equal(t, int64(24), uncachedInputTokens(endpoint, 32, attrprefix.PrefixCacheMatchInfoDataKey))
 	})
+}
+
+func TestUncachedInputTokens_PartialFinalBlock(t *testing.T) {
+	tests := []struct {
+		name        string
+		inputTokens int64
+		matchBlocks int
+		totalBlocks int
+		blockSize   int
+		want        int64
+	}{
+		{
+			// 100 tokens round up to 2 blocks of 64 (128 indexed); nothing is
+			// cached, so the charge stays at the prompt's own 100.
+			name:        "partial_final_block_no_match",
+			inputTokens: 100,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        100,
+		},
+		{
+			// 128 tokens are exactly 2 blocks, so the clamp does not bite.
+			name:        "exact_block_alignment",
+			inputTokens: 128,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        128,
+		},
+		{
+			// 8 indexed minus 4 cached (input 5) is the smaller count and wins.
+			name:        "indexed_smaller_than_input",
+			inputTokens: 5,
+			matchBlocks: 1,
+			totalBlocks: 2,
+			blockSize:   4,
+			want:        4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := newStubSchedulingEndpoint("test-ep")
+			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.matchBlocks, tt.totalBlocks, tt.blockSize))
+
+			require.Equal(t, tt.want, uncachedInputTokens(endpoint, tt.inputTokens, attrprefix.PrefixCacheMatchInfoDataKey))
+		})
+	}
 }
 
 func TestInFlightLoadProducer_PanicSafety(t *testing.T) {

@@ -139,6 +139,36 @@ For a detailed list of all new configuration options, refer to the [Configuratio
 
 Since both charts use `routerlib` under the hood, all configurations and customizations are shared under the `router` values block. EPP and the llm-d Router can be customized by grouping configuration blocks in your `values.yaml` file. Below is the complete documentation and reference for each component.
 
+### Client-facing HTTP paths
+
+The EPP checks HTTP paths even when an operator supplies the `HTTPRoute`.
+It forwards [client APIs](../../docs/api-routing.md#client-http-paths) and paths
+claimed by active parsers. The generated Gateway and standalone Agentgateway
+routes use segment prefixes for resources such as `/v1/videos/{id}/content`.
+EPP checks the complete path. Standalone Envoy checks complete paths on both
+its scheduled and fail-open routes. Operator-defined `router.proxy.extraRoutes`
+take precedence.
+
+Set `router.clientHTTPAdditionalPaths` to add exact client-facing paths to the
+built-in EPP configs and the generated routes.
+
+```yaml
+router:
+  clientHTTPAdditionalPaths:
+    - /v1/example-extension
+```
+
+Entries are literal absolute paths of up to 1024 bytes. Queries, wildcards,
+percent escapes and dot segments are invalid. For a custom EPP config, set
+`requestHandler.httpAllowedPaths` in the selected file. If the Coordinator
+proxies the same path, include it in `server.http_allowed_paths` too.
+
+The generated `HTTPRoute` supports up to 64 matches per rule. The chart takes
+gRPC generation methods from the selected parsers and adds methods listed in
+`router.epp.grpcAllowedMethods`. To expose gRPC health streaming, include
+`/grpc.health.v1.Health/Watch` in that list. Keep operator APIs on a separate,
+authorized route.
+
 ---
 
 ### 1. EPP Core Configuration
@@ -362,6 +392,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.watchConfigFile` | Enable [hot reload of scheduling profiles](#hot-reload-scheduling-profiles). | `false` |
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
+| `router.epp.sharedPlugins` | Plugins appended to the selected `pluginsConfigFile`, keyed by plugin name: `{<name>: {type, parameters}}`. See [Shared Plugins](#shared-plugins). | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
 | `router.epp.volumeMounts` | Extra volume mounts for EPP container. | `[]` |
 
@@ -484,6 +515,54 @@ preserves the base plugins and profiles, but replaces any base `featureGates` li
 YAML comments are not retained in the rendered structured configuration.
 `pluginsCustomConfig` can provide other raw configuration files alongside it.
 Defining the same filename through both settings is an error.
+
+#### Shared Plugins
+
+`plugins` is a list, so a values file cannot add to the plugins of another.
+`router.epp.sharedPlugins` holds plugins keyed by name, and the chart appends
+each one to the `plugins` of the selected `pluginsConfigFile`, whether that file
+is bundled, structured, or raw. Because the entries form a map, they merge
+across values files. Several releases, such as the prefill and decode routers of
+one P/D deployment, can layer one values file that holds the plugins whose
+settings must match:
+
+```yaml
+# shared.yaml
+router:
+  epp:
+    sharedPlugins:
+      token-producer:
+        type: token-producer
+        parameters:
+          modelName: my-org/my-model
+      prefill-concurrency-guard:
+        type: concurrency-detector
+        parameters:
+          maxConcurrency: 12
+```
+
+```shell
+helm template prefill config/charts/llm-d-router-standalone -f shared.yaml -f prefill.yaml
+helm template decode config/charts/llm-d-router-standalone -f shared.yaml -f decode.yaml
+```
+
+A later values file can add parameters to a shared plugin, or skip it for one
+release by setting the entry to `null`. Each entry takes `type` and optional
+`parameters`; the map key is the plugin's `name`. A plugin with the same name in
+the selected file is an error, and so are a shared `redis-syncer` together with
+`router.epp.crossReplica.enabled` and a `config-file` or `config-text` flag
+override. The chart re-renders the selected file, so YAML comments in a raw
+`pluginsCustomConfig` file are not retained. Scheduling profiles and other lists
+outside `plugins` are not shared this way.
+
+An appended plugin runs only when the release's config references it: through a
+scheduling profile `pluginRef`, a parameter of another plugin that names it, such
+as `guardPluginName`, or another plugin's data dependency. A shared scorer or
+filter that nothing references is instantiated but stays inactive. A data
+dependency resolves the producer by its default name, the plugin type, unless a
+consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
+producer whose consumers take no such parameter by its type, as `token-producer`
+is above.
 
 #### Hot reload scheduling profiles
 
@@ -720,6 +799,7 @@ Configures metrics scraping via Prometheus (compatible with Google Managed Prome
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
+| `router.metricsPort` | Port used by the EPP metrics endpoint, container port, and Service. An explicit `router.epp.flags.metrics-port` takes precedence. | `9090` |
 | `router.monitoring.provider.name` | Metrics provider. Options: `[gmp, prometheusoperator]`. | `prometheusoperator` |
 | `router.monitoring.provider.gmp.autopilot` | Set to `true` if deploying GMP on GKE Autopilot. | `false` |
 | `router.tracing.enabled` | Enable OpenTelemetry tracing for EPP. | `false` |
