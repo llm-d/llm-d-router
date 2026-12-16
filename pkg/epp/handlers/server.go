@@ -259,8 +259,8 @@ type RequestContext struct {
 
 	// Lifecycle bookkeeping.
 	apiSurface reqcommon.APISurface
-	// FirstTokenTimestamp is when the first response body bytes were received; zero if none were.
-	// The handler sets it.
+	// FirstTokenTimestamp is when the first response body bytes were received, past the SSE
+	// comment lines an event stream opens with; zero if none were. The handler sets it.
 	FirstTokenTimestamp        time.Time
 	lastChunkReceivedTimestamp time.Time
 	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
