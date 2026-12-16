@@ -403,9 +403,9 @@ Scheduling:
 
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
-  `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
-  none of them claims without interpreting their payloads. On such a path, a gRPC call is
-  forwarded only for a health check or a method in `requestHandler.grpcAllowedMethods`.
+  `systemone-parser` are used, followed by `passthrough-parser`. The fallback parser forwards
+  [client HTTP paths](api-routing.md#client-http-paths), gRPC health checks and methods in
+  `requestHandler.grpcAllowedMethods` without interpreting the payload.
 
 FlowControl:
 - The flow control admission layer itself is off by default; enable it with
@@ -414,6 +414,10 @@ FlowControl:
 - `fcfs-ordering-policy`, `global-strict-fairness-policy`, `static-usage-limit-policy`, and
   `strict-band-selection-policy` are configured when absent.
 - `utilization-detector` is configured as the saturation detector when none is set.
+- With the `flowControl` feature gate enabled and a `utilization-detector` gating dispatch, directly
+  or as a child of a `max-saturation-detector`, `inflight-load-producer` is added when the detector
+  reads the default producer and it is not configured. A detector whose `inFlightLoadProducerName`
+  names a producer that is not configured fails the configuration load.
 - When the saturation detector implements the scheduling filter interface, as `utilization-detector`
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
@@ -424,7 +428,7 @@ FlowControl:
 DataLayer:
 - `metrics-data-source` and `core-metrics-extractor` are injected and wired together. Skipped when
   `dataLayer.injectDefaults` is `false`, or when the config's own `dataLayer.sources` already lists a
-  `metrics-data-source` entry.
+  `metrics-data-source` or `multicluster-metrics-data-source` entry.
 
 DataProducer:
 - When a plugin needs data from a producer but none is configured, the default producer for that data
@@ -553,6 +557,11 @@ Chunked decode is enabled with the deprecated pd-sidecar flag:
 An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
+Requests that carry the same `x-llm-d-revision-decision-id` get the same weighted
+target, so every coordinator phase of one request uses the same model. Requests
+without the header get a random target in proportion to the weights. Without the
+coordinator, a client that sets the header chooses its target among the rule's
+targets.
 
 ### Current Assumptions
 
@@ -566,7 +575,8 @@ with weighted targets for A/B tests and canary rollouts.
   inspect the JSON request body.
 - Size each pool's EPP from its traffic, prefix-matching configuration, and
   number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
-  for resource and replica sizing, including high availability.
+  for resource and replica sizing, and [high availability](./operations.md#4-high-availability-ha)
+  for multi-replica scaling and failover topologies.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
@@ -579,7 +589,7 @@ with weighted targets for A/B tests and canary rollouts.
 
 - [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
-- [EPP Container Sizing Guide](./operations.md)
+- [Operations, Sizing, and High Availability Guide](./operations.md)
 - [Inference API Routing](./api-routing.md)
 
 ### Canonical llm-d architecture (upstream)

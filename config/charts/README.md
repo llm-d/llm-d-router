@@ -139,6 +139,36 @@ For a detailed list of all new configuration options, refer to the [Configuratio
 
 Since both charts use `routerlib` under the hood, all configurations and customizations are shared under the `router` values block. EPP and the llm-d Router can be customized by grouping configuration blocks in your `values.yaml` file. Below is the complete documentation and reference for each component.
 
+### Client-facing HTTP paths
+
+The EPP checks HTTP paths even when an operator supplies the `HTTPRoute`.
+It forwards [client APIs](../../docs/api-routing.md#client-http-paths) and paths
+claimed by active parsers. The generated Gateway and standalone Agentgateway
+routes use segment prefixes for resources such as `/v1/videos/{id}/content`.
+EPP checks the complete path. Standalone Envoy checks complete paths on both
+its scheduled and fail-open routes. Operator-defined `router.proxy.extraRoutes`
+take precedence.
+
+Set `router.clientHTTPAdditionalPaths` to add exact client-facing paths to the
+built-in EPP configs and the generated routes.
+
+```yaml
+router:
+  clientHTTPAdditionalPaths:
+    - /v1/example-extension
+```
+
+Entries are literal absolute paths of up to 1024 bytes. Queries, wildcards,
+percent escapes and dot segments are invalid. For a custom EPP config, set
+`requestHandler.httpAllowedPaths` in the selected file. If the Coordinator
+proxies the same path, include it in `server.http_allowed_paths` too.
+
+The generated `HTTPRoute` supports up to 64 matches per rule. The chart takes
+gRPC generation methods from the selected parsers and adds methods listed in
+`router.epp.grpcAllowedMethods`. To expose gRPC health streaming, include
+`/grpc.health.v1.Health/Watch` in that list. Keep operator APIs on a separate,
+authorized route.
+
 ---
 
 ### 1. EPP Core Configuration
@@ -317,7 +347,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
 | `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
 | `router.epp.crossReplica.publishTimeout` | Timeout shared by contributors for one endpoint publication or deletion with `redis-syncer` (unused by `p2p-syncer`). Must be positive. | `1s` |
-| `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or metrics port `9090`. Isolate with a NetworkPolicy. | `9005` |
+| `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
 | `router.epp.crossReplica.redis.address` | External Redis `host:port`; required when `crossReplica.enabled` is true and `crossReplica.type` is `redis`. | `""` |
@@ -770,6 +800,7 @@ Configures metrics scraping via Prometheus (compatible with Google Managed Prome
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
+| `router.metricsPort` | Port used by the EPP metrics endpoint, container port, and Service. An explicit `router.epp.flags.metrics-port` takes precedence. | `9090` |
 | `router.monitoring.provider.name` | Metrics provider. Options: `[gmp, prometheusoperator]`. | `prometheusoperator` |
 | `router.monitoring.provider.gmp.autopilot` | Set to `true` if deploying GMP on GKE Autopilot. | `false` |
 | `router.tracing.enabled` | Enable OpenTelemetry tracing for EPP. | `false` |

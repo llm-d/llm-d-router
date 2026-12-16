@@ -35,6 +35,8 @@ var errInvalidJSON = errors.New("invalid JSON")
 // after its status did.
 var errPrefillAborted = errors.New("prefill response interrupted")
 
+var errPrefillResponseTooLarge = errors.New("prefill response exceeds size limit")
+
 // JSON errors can contain payload values and client-supplied field paths.
 func jsonErrorForLog(err error) error {
 	var syntaxError *json.SyntaxError

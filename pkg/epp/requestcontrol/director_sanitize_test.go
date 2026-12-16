@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -66,14 +68,24 @@ const (
 
 func requireTrustedCallerAuthFailureMetric(t *testing.T, wantReason string) {
 	t.Helper()
+	requireTrustedCallerAuthFailureMetricForCheck(t, metrics.TrustedCallerAuthCheckBodyFields, wantReason)
+}
+
+func requireTrustedCallerAuthFailureMetricForCheck(t *testing.T, wantCheck, wantReason string) {
+	t.Helper()
+	requireTrustedCallerAuthFailureMetricCount(t, wantCheck, wantReason, 1)
+}
+
+func requireTrustedCallerAuthFailureMetricCount(t *testing.T, wantCheck, wantReason string, wantCount int) {
+	t.Helper()
 	if wantReason == "" {
 		require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(""), eppTrustedCallerAuthFailuresMetric))
 		return
 	}
 	want := `
-# HELP llm_d_epp_trusted_caller_auth_failures_total [ALPHA] Total number of requests carrying router-owned body fields that failed trusted caller authentication, by reason.
+# HELP llm_d_epp_trusted_caller_auth_failures_total [ALPHA] Total number of trusted caller authentication checks (body fields or routing headers) that failed, by check and reason.
 # TYPE llm_d_epp_trusted_caller_auth_failures_total counter
-llm_d_epp_trusted_caller_auth_failures_total{reason="` + wantReason + `"} 1
+llm_d_epp_trusted_caller_auth_failures_total{check="` + wantCheck + `",reason="` + wantReason + `"} ` + strconv.Itoa(wantCount) + `
 `
 	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want), eppTrustedCallerAuthFailuresMetric))
 }
@@ -400,6 +412,20 @@ func TestDirector_TokenRoutesKeepTokenIDsAndDropKVTransferParams(t *testing.T) {
 			path:      reqcommon.PathSGLangGenerate,
 			parser:    sglanghttp.NewSGLangHTTPParser(),
 			body:      `{"model":"llama-3-8b","input_ids":[10,20,30]`,
+			keptField: reqcommon.FieldInputIDs,
+		},
+		{
+			name:      "SGLang HTTP batched text generate",
+			path:      reqcommon.PathSGLangGenerate,
+			parser:    sglanghttp.NewSGLangHTTPParser(),
+			body:      `{"model":"llama-3-8b","text":["one","two"]`,
+			keptField: reqcommon.FieldText,
+		},
+		{
+			name:      "SGLang HTTP batched input_ids generate",
+			path:      reqcommon.PathSGLangGenerate,
+			parser:    sglanghttp.NewSGLangHTTPParser(),
+			body:      `{"model":"llama-3-8b","input_ids":[[10,20],[30]]`,
 			keptField: reqcommon.FieldInputIDs,
 		},
 		{
@@ -2015,5 +2041,158 @@ func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
 		}
 		err := dir.dropWireTransferFields(t.Context(), reqCtx, body)
 		require.Equal(t, want, err)
+	})
+}
+
+func TestDirector_RoutingHeaderAuthFailureMetricsAndWarning(t *testing.T) {
+	metrics.Register()
+
+	const (
+		customHeader   = "x-rollout-revision"
+		revision       = "ready-revision"
+		profile        = "decode"
+		warningMessage = "WARNING: dropped protected routing headers"
+	)
+	verifier, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte(testTrustedCallerKey1)}, 60*time.Second)
+	require.NoError(t, err)
+	wrongSigner, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte(testTrustedCallerKey2)}, 60*time.Second)
+	require.NoError(t, err)
+
+	routingFor := func(value string) string {
+		return url.Values{
+			reqcommon.DisaggregatedRevisionHeaderKey: {value},
+			customHeader:                             {value},
+		}.Encode()
+	}
+
+	// send runs each header set through one Director and returns the logs and
+	// the headers the screeners observed on the last request.
+	send := func(t *testing.T, auth *reqcommon.TrustedCallerAuth, requests ...map[string]string) (string, []*revisionScreener) {
+		t.Helper()
+		metrics.Reset()
+		defaultScreener := &revisionScreener{
+			mockScreener: mockScreener{name: "default-revision"},
+			header:       reqcommon.DisaggregatedRevisionHeaderKey,
+		}
+		customScreener := &revisionScreener{
+			mockScreener: mockScreener{name: "custom-revision"},
+			header:       customHeader,
+		}
+		admitter := newMockAdmissionPlugin("routing-auth-admit", nil)
+		datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{admitter, defaultScreener, customScreener})
+		dir, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+		dir.requestControlPlugins = *NewConfig().
+			WithAdmissionPlugins(admitter).
+			WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyStrip).
+			WithScreeners(defaultScreener, customScreener).
+			WithTrustedCallerAuth(auth)
+		logBuf := &strings.Builder{}
+		ctx = log.IntoContext(ctx, logutil.NewTestLoggerWithWriter(logBuf))
+		for _, extra := range requests {
+			reqCtx, request := requestHandlingTestRequest(t, "routing-auth")
+			request.Headers[reqcommon.DisaggregatedRevisionHeaderKey] = revision
+			request.Headers[customHeader] = revision
+			for k, v := range extra {
+				request.Headers[k] = v
+			}
+			parsed, parseErr := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+			require.NoError(t, parseErr)
+			_, handleErr := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, handleErr)
+		}
+		return logBuf.String(), []*revisionScreener{defaultScreener, customScreener}
+	}
+	requireDropped := func(t *testing.T, screeners []*revisionScreener) {
+		t.Helper()
+		for _, screener := range screeners {
+			require.NotNil(t, screener.seenHeaders, "%s screener did not run", screener.header)
+			require.NotContains(t, screener.seenHeaders, screener.header)
+		}
+	}
+	// The default request body; proofs must cover the exact wire bytes.
+	_, sample := requestHandlingTestRequest(t, "routing-auth")
+	body := sample.RawBody
+
+	dropTests := []struct {
+		name       string
+		proof      string
+		wantReason string
+	}{
+		{
+			name:       "different_revision",
+			proof:      verifier.SignRoutingHeaders(profile, routingFor("other-revision"), body),
+			wantReason: metrics.TrustedCallerAuthFailureInvalid,
+		},
+		{
+			name:       "malformed_proof",
+			proof:      routingFor(revision) + ";not-a-signature",
+			wantReason: metrics.TrustedCallerAuthFailureMalformed,
+		},
+		{
+			name:       "expired_proof",
+			proof:      routingFor(revision) + ";" + verifier.SignAt(profile, time.Now().Add(-5*time.Minute), body),
+			wantReason: metrics.TrustedCallerAuthFailureExpired,
+		},
+		{
+			name:       "wrong_key_proof",
+			proof:      wrongSigner.SignRoutingHeaders(profile, routingFor(revision), body),
+			wantReason: metrics.TrustedCallerAuthFailureInvalid,
+		},
+	}
+	for _, tc := range dropTests {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, screeners := send(t, verifier, map[string]string{
+				reqcommon.EPPProfileHeaderKey:         profile,
+				reqcommon.TrustedRoutingAuthHeaderKey: tc.proof,
+			})
+			requireDropped(t, screeners)
+			requireTrustedCallerAuthFailureMetricForCheck(t, metrics.TrustedCallerAuthCheckRoutingHeaders, tc.wantReason)
+			require.NotContains(t, logs, warningMessage)
+		})
+	}
+
+	t.Run("missing_proof_warns_once_with_epp_profile", func(t *testing.T) {
+		extra := map[string]string{reqcommon.EPPProfileHeaderKey: profile}
+		logs, screeners := send(t, verifier, extra, extra)
+		requireDropped(t, screeners)
+		require.Equal(t, 1, strings.Count(logs, warningMessage))
+		require.Contains(t, logs, reqcommon.DisaggregatedRevisionHeaderKey)
+		require.Contains(t, logs, customHeader)
+		require.NotContains(t, logs, revision, "header values must not be logged")
+		requireTrustedCallerAuthFailureMetricCount(t, metrics.TrustedCallerAuthCheckRoutingHeaders, metrics.TrustedCallerAuthFailureMissing, 2)
+	})
+
+	t.Run("missing_proof_no_warning_without_epp_profile", func(t *testing.T) {
+		logs, screeners := send(t, verifier, nil)
+		requireDropped(t, screeners)
+		require.NotContains(t, logs, warningMessage)
+		requireTrustedCallerAuthFailureMetricForCheck(t, metrics.TrustedCallerAuthCheckRoutingHeaders, metrics.TrustedCallerAuthFailureMissing)
+	})
+
+	t.Run("no_warning_when_unsanitized_or_unconfigured", func(t *testing.T) {
+		logs, screeners := send(t, verifier, map[string]string{
+			reqcommon.EPPProfileHeaderKey:      profile,
+			reqcommon.UnsanitizedBodyHeaderKey: "true",
+		})
+		requireDropped(t, screeners)
+		require.NotContains(t, logs, warningMessage)
+		requireTrustedCallerAuthFailureMetric(t, "")
+
+		logs, screeners = send(t, nil, map[string]string{reqcommon.EPPProfileHeaderKey: profile})
+		requireDropped(t, screeners)
+		require.NotContains(t, logs, warningMessage)
+		requireTrustedCallerAuthFailureMetric(t, "")
+	})
+
+	t.Run("valid_proof_no_failure_metric_or_warning", func(t *testing.T) {
+		logs, screeners := send(t, verifier, map[string]string{
+			reqcommon.EPPProfileHeaderKey:         profile,
+			reqcommon.TrustedRoutingAuthHeaderKey: verifier.SignRoutingHeaders(profile, routingFor(revision), body),
+		})
+		for _, screener := range screeners {
+			require.Equal(t, revision, screener.seenHeaders[screener.header])
+		}
+		require.NotContains(t, logs, warningMessage)
+		requireTrustedCallerAuthFailureMetric(t, "")
 	})
 }

@@ -317,7 +317,9 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					// No EndOfStream: the upgraded stream stays open with no body.
+					// The scheduled response carries the destination; unchanged
+					// single-line headers stay with Envoy's original request.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -327,6 +329,21 @@ dataLayer:
 					}),
 					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
 					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+				},
+
+				{
+					// The rejection must carry the no-endpoints dropped-reason,
+					// like the body path's.
+					name: "protocol: websocket upgrade with no backend pods",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
@@ -524,12 +541,6 @@ func trailerTerminatedModelRewriteCase(prio func(int) int) testCase {
 			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
 				Key: "x-went-into-resp-headers", RawValue: []byte("true"),
 			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key: "content-type", RawValue: []byte("text/event-stream"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key: "status", RawValue: []byte("200"),
-			}},
 		),
 		fwkepp.NewResponseStreamChunk(chunk, false),
 		fwkepp.NewResponseStreamChunk(heldBack, false),
@@ -573,19 +584,7 @@ var imagesEditsBody = strings.Join([]string{
 // expectImagesEditsRouteTo asserts the multipart request is routed to endpoint with its body
 // forwarded unchanged: multipart payloads are raw bytes, so no model rewrite is applied.
 func expectImagesEditsRouteTo(endpoint string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint,
-		[]byte(imagesEditsBody),
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: ":path", RawValue: []byte("/v1/images/edits"),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: "content-type", RawValue: []byte("multipart/form-data; boundary=" + imagesEditsBoundary),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
-		}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, []byte(imagesEditsBody))
 }
 
 // removeW3CTraceContextHeaders rewrites traced responses into the untraced shape

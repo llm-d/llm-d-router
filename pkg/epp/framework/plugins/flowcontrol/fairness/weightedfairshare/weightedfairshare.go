@@ -118,6 +118,11 @@ type weightedFairShare struct {
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
 	state sync.Map // flowcontrol.FlowKey -> *flowState
 
+	// Keyed by band priority and kept here rather than in the band's PolicyState, so the floor
+	// lives as long as the flow state it is compared with. A band that is removed and provisioned
+	// again gets a new PolicyState, while its flows keep their virtual service until the idle TTL.
+	floors sync.Map // int -> *minVirtualService
+
 	// Unix-nano time of the last idle sweep, run from Pick.
 	lastSweep atomic.Int64
 
@@ -184,8 +189,22 @@ type minVirtualService struct {
 	virtualService float64
 }
 
-// NewState returns the band's minVirtualService.
-func (p *weightedFairShare) NewState(_ context.Context) any { return &minVirtualService{} }
+// NewState returns nil: the band's minVirtualService is kept by the policy, keyed by priority.
+func (p *weightedFairShare) NewState(_ context.Context) any { return nil }
+
+func (p *weightedFairShare) floorFor(priority int) *minVirtualService {
+	if v, ok := p.floors.Load(priority); ok {
+		if floor, ok := v.(*minVirtualService); ok {
+			return floor
+		}
+	}
+	candidate := &minVirtualService{}
+	actual, _ := p.floors.LoadOrStore(priority, candidate)
+	if floor, ok := actual.(*minVirtualService); ok {
+		return floor
+	}
+	return candidate
+}
 
 // Pick serves the flow with the smallest virtual service (charged cost divided by weight), with
 // head wait as the tie-break. Candidates below the band's minVirtualService are first raised to
@@ -197,11 +216,7 @@ func (p *weightedFairShare) Pick(
 	if band == nil {
 		return nil, nil //nolint:nilnil
 	}
-	minVS, ok := band.PolicyState().(*minVirtualService)
-	if !ok || minVS == nil {
-		return nil, fmt.Errorf("invalid state type for %s policy: expected *minVirtualService, got %T",
-			WeightedFairShareFairnessPolicyType, band.PolicyState())
-	}
+	minVS := p.floorFor(band.Priority())
 	minVS.mu.Lock()
 	defer minVS.mu.Unlock()
 
@@ -247,16 +262,7 @@ func (p *weightedFairShare) ResponseBody(
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
-	promptTokens := response.Usage.PromptTokens
-	completionTokens := response.Usage.CompletionTokens
-	if completionTokens <= 0 && response.StreamedEvents > 0 {
-		completionTokens = response.StreamedEvents
-		// The token producer runs after flow control, so the policy cannot declare
-		// TokenizedPrompt as a dependency. At end of stream the body carries its count when one ran.
-		if promptTokens <= 0 && request.Body != nil {
-			promptTokens = request.Body.TokenizedRequest.TokenCount()
-		}
-	}
+	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
 	cost := p.cfg.CostPerRequest +
 		p.cfg.CostPerInputToken*float64(promptTokens) +
 		p.cfg.CostPerOutputToken*float64(completionTokens)

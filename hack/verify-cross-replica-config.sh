@@ -327,6 +327,7 @@ EOF
   for conflict_port in 9002 9003 9090; do
     assert_rejected 'conflicts with an EPP built-in port' "${p2p[@]}" --set "router.epp.crossReplica.p2p.port=${conflict_port}"
   done
+  assert_rejected 'conflicts with an EPP built-in port' "${p2p[@]}" --set router.metricsPort=9105 --set router.epp.crossReplica.p2p.port=9105
   assert_rejected 'conflicts with an EPP built-in port' "${p2p[@]}" --set-string router.epp.crossReplica.p2p.port=09002
   assert_rejected 'already configures p2p-syncer' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"p2p-syncer"}]'
   assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set-json 'router.epp.pluginsConfig.plugins=[{"type":"k8s-peer-discovery"}]'

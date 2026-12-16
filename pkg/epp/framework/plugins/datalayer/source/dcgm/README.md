@@ -9,7 +9,7 @@ passes the response to a paired `dcgm-extractor`.
 
 1. Iterates over every ready endpoint associated with the `InferencePool`.
 2. Issues a `GET <scheme>://<host>:<port>/<path>` request to the DCGM Exporter.
-3. Parses the Prometheus text response.
+3. Parses the Prometheus text response. The parser reads at most 8 MiB of a response.
 4. Returns the parsed metric families to the datalayer runtime, which forwards
    them to any extractors wired to this source via `dataLayer: sources:`.
 
@@ -33,6 +33,11 @@ server port via `HTTPDataSource` options.
 - `interval` (string, optional): Scrape period (e.g. `"1s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
+- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same DCGM URL
+  share one scrape per TTL (e.g. `"500ms"`): the data-parallel ranks of one model server,
+  or, with `useNodeAddress`, the pods on one node. Each endpoint still filters the shared
+  payload to its own pod. Requires `interval` and must be shorter than it; `interval` is
+  rounded to the base tick, so leave headroom. Omit to scrape every endpoint separately.
 
 DaemonSet deployments require `DCGM_EXPORTER_KUBERNETES=true` on the exporter
 so metrics include a `pod` label (GPU Operator sets this by default).

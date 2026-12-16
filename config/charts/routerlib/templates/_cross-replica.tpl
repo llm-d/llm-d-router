@@ -30,8 +30,9 @@
 {{- end -}}
 {{- $extProcPort := include "llm-d-router.epp.extProcPort" . | int -}}
 {{- $grpcHealthPort := .Values.router.epp.grpcHealthPort | default 9003 | int -}}
-{{- if or (eq $port $extProcPort) (eq $port $grpcHealthPort) (eq $port 9090) -}}
-  {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP built-in port (grpc=%d, grpc-health=%d, metrics=9090)" $port $extProcPort $grpcHealthPort) -}}
+{{- $metricsPort := include "llm-d-router.epp.metricsPort" . | int -}}
+{{- if or (eq $port $extProcPort) (eq $port $grpcHealthPort) (eq $port $metricsPort) -}}
+  {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP built-in port (grpc=%d, grpc-health=%d, metrics=%d)" $port $extProcPort $grpcHealthPort $metricsPort) -}}
 {{- end -}}
 {{- $port -}}
 {{- end -}}

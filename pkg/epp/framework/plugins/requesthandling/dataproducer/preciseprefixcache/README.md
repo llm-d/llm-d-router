@@ -39,7 +39,7 @@ no `TokenizedPrompt` is a no-op.
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
 | `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. |
 | `speculativeTTL` | duration | `2s` | Lifetime of a hint. A request routed to the same endpoint with the same blocks renews it. |
-| `speculativeLifecycleRelease` | bool | `false` | Release a request's speculative hints immediately when the request is abandoned, returns an HTTP 4xx/5xx or non-zero gRPC error status, or terminates abnormally before the first token, while keeping `speculativeTTL` on successful natural completions and mid-decode aborts after the first token so engine KV-event flushes are not raced. Registers no response-body hook unless both `speculativeIndexing` and `speculativeLifecycleRelease` are `true`. |
+| `speculativeLifecycleRelease` | bool | `false` | Release a request's speculative hints immediately when the request is abandoned, returns an HTTP 4xx/5xx or non-zero gRPC error status, terminates abnormally before the first token, or is answered by the EPP without forwarding (a conditional-decode cache miss), while keeping `speculativeTTL` on successful natural completions and mid-decode aborts after the first token so engine KV-event flushes are not raced. Registers no response-body hook unless both `speculativeIndexing` and `speculativeLifecycleRelease` are `true`. |
 | `seedDecodeWhenDisaggregated` | bool | `false` | Also hint a disaggregated request's decode endpoint. By default only the prefill endpoint is hinted: the decode endpoint holds no KV until the P/D transfer lands, so a same-prefix request inside the TTL would see a full hit there, `prefix-based-pd-decider` would skip prefill, and the decode endpoint would recompute the whole prompt. Decode-side affinity for those requests comes from confirmed KV events. |
 
 Set `kvEventsConfig.engineType` to `sglang` for SGLang KV-events. It defaults
@@ -223,3 +223,25 @@ Set `kvEventsSourceRef` to the name of a
 decoded batches it shares with other consumers. The source owns the subscriptions
 and their recovery. Startup fails when the name matches no plugin, when the named
 plugin is of another type, or when `kvEventsConfig` is set alongside the reference.
+
+### SGLang disaggregated decode
+
+An SGLang decode worker (`--disaggregation-mode decode`) disables its radix
+cache by default and publishes no KV events. Start decode workers with
+`--disaggregation-decode-enable-radix-cache` and
+`--kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:<socketPort>","topic":"kv@<model-name>"}'`
+(using `kv@<pod-id>@<model-name>` for `zmqEndpoint`) so transferred prefixes
+enter the decode radix tree and emit `BlockStored` and `BlockRemoved` events,
+and set `engineType: sglang` on the `kv-events-source` (or
+`kvEventsConfig.engineType: sglang` when the producer manages its own
+subscriptions). See the
+[SGLang server arguments reference](https://docs.sglang.io/docs/advanced_features/server_arguments)
+for current `--disaggregation-decode-enable-radix-cache` compatibility limits
+and `--kv-events-config` options.
+
+Decode radix caching lets a matched decode worker skip re-transferring cached
+prefix pages from prefill, while SGLang decode workers reject requests that
+carry no bootstrap room id with HTTP 400. Keep `always-disagg-pd-decider` for
+SGLang P/D pools (see
+[disaggregation.md](../../../../../../../docs/disaggregation.md#prefix-based-pd-decider))
+and leave `seedDecodeWhenDisaggregated` at `false`.
