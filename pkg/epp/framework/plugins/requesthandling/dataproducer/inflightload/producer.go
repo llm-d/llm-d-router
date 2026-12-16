@@ -849,7 +849,12 @@ func (p *InFlightLoadProducer) ResponseBody(
 		if request.Body != nil && !isTextToSpeech(request) && !isTranscription(request) && !isImageGeneration(request) &&
 			resp.TerminationCause == fwkrh.TerminationCauseNatural && resp.Usage.CompletionTokens > 0 {
 			bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey)
-			p.tokenEstimator.ObserveOutput(bucket, int64(resp.Usage.CompletionTokens))
+			// Chat usage sums all choices. Keep one per-choice sample per request.
+			tokens := resp.Usage.CompletionTokens
+			if n := request.Body.OutputChoiceCount; n > 1 {
+				tokens /= n
+			}
+			p.tokenEstimator.ObserveOutput(bucket, int64(tokens))
 			if ok {
 				log.FromContext(ctx).V(logutil.VERBOSE).Info("outlen actual",
 					"requestID", request.RequestID,

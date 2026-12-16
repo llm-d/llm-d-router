@@ -49,9 +49,22 @@ by the output-length bucket published by the `outlen-bucket` plugin:
 | `SHORT` (tool-call JSON) | 100 |
 | `UNKNOWN` (no reliable signal) | running average of the completion tokens of finished UNKNOWN requests, weighted toward roughly the last 100 (1 000 until the first one) |
 
-For text requests, the estimate is then bounded by the client-requested cap
-(`max_output_tokens` / `max_tokens`) and `maxEstimatedOutputTokens`. The UNKNOWN
-average is kept within [100, 4 096], so SHORT <= UNKNOWN <= LONG.
+For text requests, a positive client cap limits the estimate per completion.
+For OpenAI Chat Completions, the producer counts the prompt once and
+multiplies the per-completion estimate by `n`. The operator setting
+`maxEstimatedOutputTokens` limits the total estimated output per request.
+
+To bound the load attributed to a single request, the estimator uses at most
+16,384 choices, the default value of vLLM's `VLLM_MAX_N_SEQUENCES`. This
+local limit applies only to estimation. The router forwards the original `n`.
+If the engine accepts more choices, the estimate can undercount output work
+above this limit.
+
+For naturally completed UNKNOWN chat requests, the producer divides the
+final aggregate `usage.completion_tokens` by the requested `n` to obtain
+one sample per request. Intermediate streaming usage does not train the
+average. The UNKNOWN estimate stays within [100, 4 096] per completion.
+
 Image requests are estimated as diffusion work (`num_inference_steps` x output
 pixels x `n`, in token-equivalent units); they are not read from the bucket and
 are not bounded by these caps. Layered image requests denoise `layers + 1`

@@ -144,13 +144,13 @@ type InferenceRequestBody struct {
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
-	// TokenizedRequest contains parser-derived tokenization results when available.
-	// It is nil when the request was not already tokenized.
-	TokenizedRequest *TokenizedRequest `json:"-"`
-
 	// Stream indicates whether the request specifies a streaming response (e.g., via a stream field).
 	// This typically implies the model server's response will be streamed.
 	Stream bool `json:"-"`
+
+	// TokenizedRequest contains parser-derived tokenization results when available.
+	// It is nil when the request was not already tokenized.
+	TokenizedRequest *TokenizedRequest `json:"-"`
 
 	// MaxOutputTokens is the client-requested cap on generated output tokens,
 	// normalized across APIs (OpenAI max_tokens / max_completion_tokens, Anthropic
@@ -158,6 +158,10 @@ type InferenceRequestBody struct {
 	// It is nil when the client did not specify a cap. Consumers such as output
 	// token estimators use it as an upper bound. Derived, not round-tripped.
 	MaxOutputTokens *int64 `json:"-"`
+
+	// OutputChoiceCount is the number of parallel chat completions. Zero
+	// means a single completion. MaxOutputTokens applies to each choice.
+	OutputChoiceCount int `json:"-"`
 
 	// Model is the incoming client-facing model name extracted by the parser, empty
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
@@ -208,10 +212,11 @@ func (b *InferenceRequestBody) MutatePayloadMap(fn func(PayloadMap)) {
 // left out unless it is added here.
 func (b *InferenceRequestBody) ResponsePhaseView() *InferenceRequestBody {
 	return &InferenceRequestBody{
-		TokenizedRequest: b.TokenizedRequest,
-		Stream:           b.Stream,
-		MaxOutputTokens:  b.MaxOutputTokens,
-		Model:            b.Model,
+		TokenizedRequest:  b.TokenizedRequest,
+		Stream:            b.Stream,
+		MaxOutputTokens:   b.MaxOutputTokens,
+		OutputChoiceCount: b.OutputChoiceCount,
+		Model:             b.Model,
 	}
 }
 
