@@ -276,7 +276,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	forwarding = s.frontend != nil && textRoute && !steps.HasMedia(reqCtx)
+	forwarding = s.frontend != nil && textRoute && !steps.HasMediaParts(reqCtx)
 	if forwarding {
 		s.forwardToFrontend(ctx, r, reqCtx)
 		if cw.transportErr != nil {

@@ -462,8 +462,8 @@ func generateContentParts(reqCtx *pipeline.RequestContext) ([]map[string]any, er
 	return parts, nil
 }
 
-// HasMedia reports whether the prompt requires the multimodal pipeline.
-func HasMedia(reqCtx *pipeline.RequestContext) bool {
+// HasMediaParts reports whether the prompt contains media parts.
+func HasMediaParts(reqCtx *pipeline.RequestContext) bool {
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
 	if !mayContainMedia(reqCtx.Body, apiType) {
 		return false
