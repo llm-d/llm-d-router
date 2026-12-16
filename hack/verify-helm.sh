@@ -1038,7 +1038,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   done
 done
 
-echo "Verifying router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy..."
+echo "Verifying request handler path, method and body policies..."
 rh_render() {
   ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway "$@"
 }
@@ -1070,19 +1070,21 @@ rh_expect_fail() {
 }
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   rh_out="${TEMP_DIR}/${chart}-request-handler-render.yaml"
-  rh_values=(--set-json 'router.epp.grpcAllowedMethods=["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]' --set router.epp.bodyFieldsSanitizationPolicy=trustCaller)
+  rh_values=(--set-json 'router.clientHTTPAdditionalPaths=["/v1/example"]' --set-json 'router.epp.grpcAllowedMethods=["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]' --set router.epp.bodyFieldsSanitizationPolicy=trustCaller)
   rh_methods_want='["/vllm.Control/GetModelInfo","/vllm.Control/ListLoras"]'
 
-  # Without the values, neither field is rendered, so an EPP image that does
+  # The fields are omitted by default, so an EPP image that does
   # not know grpcAllowedMethods still loads the config.
   rh_render --set router.modelServers.protocol=grpc > "${rh_out}" || exit 1
   for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect_no_key "${rh_file}" httpAllowedPaths
     rh_expect_no_key "${rh_file}" grpcAllowedMethods
     rh_expect_no_key "${rh_file}" bodyFieldsSanitizationPolicy
   done
 
   rh_render --set router.modelServers.protocol=grpc "${rh_values[@]}" > "${rh_out}" || exit 1
   for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect "${rh_file}" httpAllowedPaths '["/v1/example"]'
     rh_expect "${rh_file}" grpcAllowedMethods "${rh_methods_want}"
     rh_expect "${rh_file}" bodyFieldsSanitizationPolicy '"trustCaller"'
   done
@@ -1548,7 +1550,8 @@ if ! grep -q -- 'cluster: inference_pool_fallback' "${fallback_priority_output}"
 fi
 # The gateway chart has no standalone proxy, so it renders neither the fallback nor the header strip.
 fallback_gateway_output="${TEMP_DIR}/llm-d-router-gateway-fallback-render.yaml"
-${HELM} template gw ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --namespace gw-ns --set router.modelServers.matchLabels.app=llm-instance-gateway > "${fallback_gateway_output}"
+"${HELM}" template gw "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --namespace gw-ns \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway --set httpRoute.create=true > "${fallback_gateway_output}" || exit 1
 if grep -q -- 'inference_pool_fallback\|gw-epp-model-servers\|early_header_mutation' "${fallback_gateway_output}"; then
   echo "Gateway chart unexpectedly rendered the standalone fail-open fallback"
   exit 1
@@ -1684,6 +1687,132 @@ echo "Verifying llm-d-router-standalone proxy preset args..."
 arg_rendered() { if [ -z "$3" ]; then grep -q -- "- \"$2\"\$" "$1"; else grep -A1 -- "- \"$2\"\$" "$1" | grep -q -- "- \"$3\"\$"; fi; }
 envoy_default_output="${TEMP_DIR}/llm-d-router-standalone-envoy-default-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false > "${envoy_default_output}" || exit 1
+
+echo "Verifying client path admission..."
+client_gateway_chart="${SCRIPT_ROOT}/config/charts/llm-d-router-gateway"
+client_standalone_chart="${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
+client_gateway_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set httpRoute.create=true)
+client_standalone_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
+client_gateway_expr='
+  select(.kind == "HTTPRoute")
+  | [.spec.rules[].matches[].path]
+  | select(any_c(.type == "PathPrefix" and .value == "/v1/videos"))
+  | select(all_c(.type == "Exact" or .type == "PathPrefix"))
+  | map(.value)
+'
+client_agentgateway_expr='
+  select(.kind == "ConfigMap" and (.data | has("config.yaml")))
+  | .data."config.yaml" | from_yaml
+  | [.binds[].listeners[].routes[].matches[].path]
+  | select(any_c(.pathPrefix == "/v1/videos"))
+  | map(.exact // .pathPrefix)
+'
+client_envoy_expr='
+  select(.kind == "ConfigMap" and (.data | has("envoy.yaml")))
+  | .data."envoy.yaml" | from_yaml
+  | .static_resources.listeners[] | select(.name == "vllm")
+  | .filter_chains[].filters[].typed_config.route_config.virtual_hosts[].routes
+'
+for mode in gateway agentgateway envoy-sidecar envoy-service; do
+  for extended in false true; do
+    client_output="${TEMP_DIR}/client-${mode}-${extended}.yaml"
+    client_chart="${client_standalone_chart}"
+    client_args=("${client_standalone_args[@]}")
+    case "${mode}" in
+      gateway)
+        client_chart="${client_gateway_chart}"
+        client_args=("${client_gateway_args[@]}")
+        client_expr="${client_gateway_expr}"
+        ;;
+      agentgateway)
+        client_args+=(--set router.proxy.proxyType=agentgateway --set 'router.modelServers.targetPorts[0].number=8000')
+        client_expr="${client_agentgateway_expr}"
+        ;;
+      envoy-*) client_args+=(--set router.proxy.mode="${mode#envoy-}") ;;
+    esac
+    if [ "${extended}" = true ]; then
+      client_args+=(--set 'router.clientHTTPAdditionalPaths[0]=/v1/example.extension'
+        --set 'router.epp.grpcAllowedMethods[0]=/example.v1.Service/Predict'
+        --set 'router.epp.parsers[0]=vertexai-parser')
+    fi
+    "${HELM}" template client-test "${client_chart}" "${client_args[@]}" > "${client_output}" || exit 1
+    if [[ "${mode}" == envoy-* ]]; then
+      if ! "${YQ}" -e "${client_envoy_expr}"'
+        | (length == 3 and .[0].route.cluster == "original_destination_cluster"
+          and .[1].route.cluster == "inference_pool_fallback"
+          and .[0].match.safe_regex.regex == .[1].match.safe_regex.regex
+          and .[2].match.prefix == "/" and .[2].direct_response.status == 404
+          and .[2].typed_per_filter_config."envoy.filters.http.ext_proc".disabled == true)
+      ' "${client_output}" >/dev/null; then
+        echo "Expected a single fail-open route and a local 404 in ${mode}"
+        exit 1
+      fi
+      client_regex=$("${YQ}" -N "${client_envoy_expr} | .[0].match.safe_regex.regex" "${client_output}") || exit 1
+      if ! CLIENT_REGEX="${client_regex}" EXTENDED="${extended}" "${YQ}" -ne '
+        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content"]
+         | all_c(test(strenv(CLIENT_REGEX))))
+        and (["/pause_generation", "/v1/load_lora_adapter", "/health_generate", "/metrics", "/v1/videos/job/other",
+              "/v1/exampleXextension", "/vllm.grpc.engine.VllmEngine/Embed", "/grpc.health.v1.Health/Watch"]
+         | any_c(test(strenv(CLIENT_REGEX))) | not)
+        and (["/v1/example.extension", "/example.v1.Service/Predict", "/google.cloud.aiplatform.v1beta1.PredictionService/ChatCompletions"]
+         | all_c(test(strenv(CLIENT_REGEX)) == env(EXTENDED)))
+      ' >/dev/null; then
+        echo "Unexpected ${mode} path match (extended=${extended})"
+        exit 1
+      fi
+    elif ! EXTENDED="${extended}" "${YQ}" -e "${client_expr}"'
+      | (any_c(. == "/v1/chat/completions") and any_c(. == "/v1/systemone")
+        and any_c(. == "/v1/messages/render") and any_c(. == "/v1/models")
+        and (any_c(. == "/" or . == "/v1" or . == "/health_generate" or . == "/v1/load_lora_adapter"
+          or . == "/pause_generation" or . == "/metrics" or . == "/vllm.grpc.engine.VllmEngine/Embed"
+          or . == "/grpc.health.v1.Health/Watch") | not)
+        and (any_c(. == "/v1/example.extension") == env(EXTENDED))
+        and (any_c(. == "/example.v1.Service/Predict") == env(EXTENDED))
+        and (any_c(. == "/google.cloud.aiplatform.v1beta1.PredictionService/ChatCompletions") == env(EXTENDED)))
+    ' "${client_output}" >/dev/null; then
+      echo "Unexpected ${mode} path match (extended=${extended})"
+      exit 1
+    fi
+  done
+done
+
+client_gateway_render() {
+  "${HELM}" template client-test "${client_gateway_chart}" "${client_gateway_args[@]}" "$@"
+}
+for invalid in '"/v1/x"' '[false]' '["relative"]' '["/v1/*"]' '["/v1/%61"]' '["/v1/../x"]' '["/v1/x?a"]'; do
+  if client_gateway_render --set-json "router.clientHTTPAdditionalPaths=${invalid}" >/dev/null 2>&1; then
+    echo "Expected clientHTTPAdditionalPaths=${invalid} to fail"
+    exit 1
+  fi
+done
+client_gateway_output="${TEMP_DIR}/client-gateway-headers.yaml"
+client_gateway_render --set router.modelServers.protocol=grpc > "${client_gateway_output}" || exit 1
+if ! "${YQ}" -e "${client_gateway_expr}"'
+  | (any_c(. == "/vllm.grpc.engine.VllmEngine/Embed") and any_c(. == "/vllm.Inference/GenerateStream"))
+' "${client_gateway_output}" >/dev/null; then
+  echo "Expected client matches for active vLLM gRPC parsers"
+  exit 1
+fi
+client_gateway_render --set httpRoute.baseModel=selected \
+  --set-json 'httpRoute.headerMatches={"x-gateway-base-model-name":"other","x-request-kind":"test"}' \
+  > "${client_gateway_output}" || exit 1
+if ! "${YQ}" -e 'select(.kind == "HTTPRoute") | [.spec.rules[].matches[].headers]
+  | (length > 0 and all_c(length == 2 and any_c(.name == "X-Gateway-Base-Model-Name" and .value == "selected")
+    and any_c(.name == "x-request-kind" and .value == "test")))' "${client_gateway_output}" >/dev/null; then
+  echo "Expected the base model header exactly once per match"
+  exit 1
+fi
+default_matches=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | length' "${client_gateway_output}") || exit 1
+client_extras=()
+for ((i=default_matches; i<64; i++)); do
+  client_extras+=(--set "router.clientHTTPAdditionalPaths[$((i-default_matches))]=/extra-${i}")
+done
+client_gateway_render "${client_extras[@]}" >/dev/null || exit 1
+if client_gateway_render "${client_extras[@]}" --set "router.clientHTTPAdditionalPaths[$((64-default_matches))]=/one-too-many" >/dev/null 2>&1; then
+  echo "Expected HTTPRoute to reject a 65th path"
+  exit 1
+fi
+
 envoy_explicit_args_output="${TEMP_DIR}/llm-d-router-standalone-envoy-explicit-args-render.yaml"
 ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.proxy.args={--concurrency,4,-c,/etc/envoy/envoy.yaml}' > "${envoy_explicit_args_output}" || exit 1
 # name:file:flag:value:want (1 = rendered, 0 = absent; empty value = flag alone)
@@ -2003,6 +2132,115 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     --set router.epp.watchConfigFile=true --set router.epp.pluginsConfigFile=raw.yaml \
     --set-json 'router.epp.pluginsCustomConfig={"raw.yaml":"apiVersion: llm-d.ai/v1"}' >/dev/null 2>&1; then
     echo "${chart}: watchConfigFile must reject a raw selected config"
+    exit 1
+  fi
+done
+
+echo "Verifying the configured EPP metrics port across chart modes..."
+metrics_null_base="${TEMP_DIR}/epp-metrics-port-null-base.yaml"
+metrics_null_overlay="${TEMP_DIR}/epp-metrics-port-null-overlay.yaml"
+cat > "${metrics_null_base}" <<'EOF'
+router:
+  metricsPort: 9190
+  epp:
+    flags:
+      metrics-port: 9290
+EOF
+cat > "${metrics_null_overlay}" <<'EOF'
+router:
+  epp:
+    flags:
+      metrics-port: null
+EOF
+
+for mode in gateway standalone gke-preferred-backends flag-only flag-override flag-override-default flag-trimmed flag-leading-zero flag-null-fallback flag-empty-fallback; do
+  chart=llm-d-router-standalone
+  port=9190
+  min_services=1
+  args=(--set router.metricsPort=9190)
+  case "${mode}" in
+    gateway)
+      chart=llm-d-router-gateway
+      ;;
+    gke-preferred-backends)
+      chart=llm-d-router-gateway
+      min_services=2
+      args+=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+      ;;
+    flag-only)
+      port=9290
+      args=(--set router.epp.flags.metrics-port=9290)
+      ;;
+    flag-override)
+      port=9290
+      args+=(--set router.epp.flags.metrics-port=9290)
+      ;;
+    flag-override-default)
+      port=9090
+      args+=(--set router.epp.flags.metrics-port=9090)
+      ;;
+    flag-trimmed)
+      port=9290
+      args=(--set-string 'router.epp.flags.metrics-port= 9290 ')
+      ;;
+    flag-leading-zero)
+      port=9290
+      args+=(--set-string router.epp.flags.metrics-port=09290)
+      ;;
+    flag-null-fallback)
+      args=(-f "${metrics_null_base}" -f "${metrics_null_overlay}")
+      ;;
+    flag-empty-fallback)
+      args+=(--set-string router.epp.flags.metrics-port=)
+      ;;
+  esac
+  if [ "${chart}" = llm-d-router-standalone ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  metrics_port_render_output="${TEMP_DIR}/epp-metrics-port-${mode}.yaml"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    "${args[@]}" > "${metrics_port_render_output}" || exit 1
+
+  metrics_args="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .args[] | select(test("^--metrics-port="))' "${metrics_port_render_output}")"
+  container_port="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "metrics") | .containerPort' "${metrics_port_render_output}")"
+  service_ports="$(${YQ} -N 'select(.kind == "Service") | .spec.ports[] | select(.name == "http-metrics") | .port' "${metrics_port_render_output}")"
+  service_count="$(printf '%s\n' "${service_ports}" | sed '/^$/d' | wc -l)"
+  if [ "${metrics_args}" != "--metrics-port=${port}" ] ||
+     [ "${container_port}" != "${port}" ] ||
+     [ "${service_count}" -lt "${min_services}" ] ||
+     printf '%s\n' "${service_ports}" | grep -qv "^${port}$"; then
+    echo "${mode}: expected the EPP argument, container port and Service port to agree on ${port}"
+    exit 1
+  fi
+done
+
+for default_mode in unset explicit-9090; do
+  default_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
+  if [ "${default_mode}" = explicit-9090 ]; then
+    default_args+=(--set router.metricsPort=9090)
+  fi
+  default_render_output="${TEMP_DIR}/epp-metrics-port-default-${default_mode}.yaml"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" "${default_args[@]}" > "${default_render_output}" || exit 1
+  metrics_args="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .args[] | select(test("^--metrics-port="))' "${default_render_output}")"
+  container_port="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "metrics") | .containerPort' "${default_render_output}")"
+  service_ports="$(${YQ} -N 'select(.kind == "Service") | .spec.ports[] | select(.name == "http-metrics") | .port' "${default_render_output}")"
+  if [ -n "${metrics_args}" ] || [ "${container_port}" != "9090" ] || [ "${service_ports}" != "9090" ]; then
+    echo "${default_mode}: expected default metrics port 9090 with no explicit --metrics-port arg"
+    exit 1
+  fi
+done
+
+for invalid_case in \
+  "router.metricsPort=0" \
+  "router.epp.flags.metrics-port=0" \
+  "router.metricsPort=65536" \
+  "router.epp.flags.metrics-port=abc"; do
+  if "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.inferencePool.create=false \
+    --set "${invalid_case}" >/dev/null 2>&1; then
+    echo "Expected invalid metrics port (${invalid_case}) to fail rendering"
     exit 1
   fi
 done

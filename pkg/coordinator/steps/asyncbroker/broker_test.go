@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -648,6 +649,26 @@ func TestAsyncBrokerWaitDeadlineAnswersTimeout(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
 }
 
+// TestAsyncBrokerWaitHugeCapAnswersTimeout checks that a wait_cap_seconds too
+// large for a time.Duration does not wrap negative and end the hold at once
+// with a 202: the request deadline is shorter, so the hold must end in a 504.
+func TestAsyncBrokerWaitHugeCapAnswersTimeout(t *testing.T) {
+	step, _ := newAsyncTestStep(t, map[string]any{
+		"wait_cap_seconds": int64(math.MaxInt64),
+		"timeouts":         map[string]any{"wait": map[string]any{"default_seconds": 1}},
+	})
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+		map[string]string{defaultModeHeader: "wait", defaultTenantHeader: "team-a"})
+
+	start := time.Now()
+	err := step.Execute(t.Context(), reqCtx)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, pipeline.ErrPipelineDone), "want a step error, got %v", err)
+	assert.GreaterOrEqual(t, time.Since(start), time.Second)
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
+}
+
 func TestAsyncBrokerDeadlineClamping(t *testing.T) {
 	readDeadline := func(t *testing.T, rdb *redis.Client) int64 {
 		t.Helper()
@@ -1130,4 +1151,19 @@ func TestAsyncBrokerRetryReattaches(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "chat.completion")
 		assert.Equal(t, int64(0), queueLen(t, rdb), "no enqueue for a completed request")
 	})
+}
+
+// TestAsyncBrokerConfigHugeSecondsDoNotOverflow checks that very large
+// fetch_grace_seconds and wait_cap_seconds values are clamped instead of
+// wrapping to a negative time.Duration.
+func TestAsyncBrokerConfigHugeSecondsDoNotOverflow(t *testing.T) {
+	huge := int64(math.MaxInt64)
+	cfg := &asyncBrokerConfig{FetchGraceSeconds: &huge, WaitCapSeconds: huge}
+
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.fetchGrace())
+	assert.Equal(t, cfg.fetchGrace(), cfg.waitGrace())
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.waitCap())
+
+	assert.Equal(t, time.Duration(0), (&asyncBrokerConfig{}).waitCap())
+	assert.Equal(t, 30*time.Second, (&asyncBrokerConfig{WaitCapSeconds: 30}).waitCap())
 }

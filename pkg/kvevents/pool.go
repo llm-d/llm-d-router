@@ -613,7 +613,11 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if dropPodID == "" {
 			dropPodID = "unknown"
 		}
-		metrics.EventsDropped.WithLabelValues(dropPodID, "decode_error").Inc()
+		if msg.subscriberMetrics != nil {
+			msg.subscriberMetrics.RecordEventDropped("decode_error")
+		} else {
+			metrics.EventsDropped.WithLabelValues(dropPodID, "decode_error").Inc()
+		}
 		if tracingActive {
 			span.SetStatus(codes.Error, err.Error())
 		}

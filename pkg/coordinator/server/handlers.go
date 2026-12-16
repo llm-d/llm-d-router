@@ -214,6 +214,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	headers := r.Header.Clone()
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
+	headers.Del(reqcommon.RenderFingerprintHeaderKey)
 
 	reqCtx = &pipeline.RequestContext{
 		RequestID:        requestID,

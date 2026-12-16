@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -1334,4 +1336,13 @@ func TestVLLMGRPC_SignsOnlyTransferLegs(t *testing.T) {
 	require.NoError(t, auth.Verify(calls[2].authHdr, calls[2].phase, calls[2].rawBody))
 	require.Equal(t, gateway.PhaseDecode, calls[3].phase)
 	require.NoError(t, auth.Verify(calls[3].authHdr, calls[3].phase, calls[3].rawBody))
+}
+
+func TestUnaryVLLMResponseRejectsOversizedHeader(t *testing.T) {
+	header := make([]byte, grpcframe.HeaderLen)
+	require.NoError(t, grpcframe.PutHeader(header, reqcommon.MaxPrefillResponseBytes-grpcframe.HeaderLen+1))
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(header))}
+	defer resp.Body.Close()
+	_, err := readUnaryVLLMResponse(t.Context(), logr.Discard(), PrefillStepName, &pipeline.RequestContext{}, resp)
+	require.ErrorIs(t, err, grpcframe.ErrTooLarge)
 }

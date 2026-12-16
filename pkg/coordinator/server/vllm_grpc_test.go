@@ -1830,6 +1830,8 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	require.InDelta(t, 0.25, pbReq.GetDecoding().GetPresencePenalty(), 1e-5)
 	require.NotNil(t, pbReq.GetDecoding().FrequencyPenalty)
 	require.InDelta(t, 0.5, pbReq.GetDecoding().GetFrequencyPenalty(), 1e-5)
+	require.NotNil(t, pbReq.GetDecoding().RepetitionPenalty)
+	require.InDelta(t, 1.1, pbReq.GetDecoding().GetRepetitionPenalty(), 1e-5)
 	require.InDelta(t, 1.5, pbReq.GetDecoding().GetLogitBias()[10], 1e-5)
 	require.InDelta(t, -2.0, pbReq.GetDecoding().GetLogitBias()[20], 1e-5)
 	require.Equal(t, []uint32{99, 100}, pbReq.GetDecoding().GetAllowedTokenIds())
@@ -1933,6 +1935,16 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 				require.Zero(t, d.GetPresencePenalty())
 				require.NotNil(t, d.FrequencyPenalty)
 				require.Zero(t, d.GetFrequencyPenalty())
+				require.Nil(t, d.RepetitionPenalty)
+			},
+		},
+		{
+			name: "explicit_zero_repetition_penalty",
+			sp:   map[string]any{"repetition_penalty": 0.0},
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
+				require.NotNil(t, d)
+				require.NotNil(t, d.RepetitionPenalty)
+				require.Zero(t, d.GetRepetitionPenalty())
 			},
 		},
 	}

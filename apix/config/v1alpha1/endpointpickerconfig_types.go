@@ -449,6 +449,11 @@ type RequestHandlerConfig struct {
 	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
 
 	// +optional
+	// HTTPAllowedPaths adds exact client HTTP paths to the supported API
+	// paths and the paths claimed by active parsers.
+	HTTPAllowedPaths []string `json:"httpAllowedPaths,omitempty"`
+
+	// +optional
 	// GRPCAllowedMethods names gRPC methods that a client may call in addition
 	// to the methods that a parser claims and the health checks. Each entry is
 	// a full method name, for example "/vllm.Control/GetModelInfo".
@@ -484,6 +489,9 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.TrustedCallerAuth != nil {
 		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.HTTPAllowedPaths) > 0 {
+		parts = append(parts, fmt.Sprintf("HTTPAllowedPaths: [%s]", strings.Join(rhc.HTTPAllowedPaths, ", ")))
 	}
 	if len(rhc.GRPCAllowedMethods) > 0 {
 		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))

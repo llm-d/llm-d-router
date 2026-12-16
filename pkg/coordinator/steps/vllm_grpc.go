@@ -260,7 +260,7 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	// A gateway that does not translate the router's answer into a gRPC status
 	// relays the bare HTTP status.
 	if deferOnCacheMiss(reqCtx, resp) != nil {
-		logger.V(logutil.DEFAULT).Info("cache miss, continuing pipeline", "status", resp.StatusCode)
+		logCacheMiss(logger, resp.StatusCode)
 		return nil
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
@@ -530,7 +530,7 @@ func readUnaryVLLMResponse(
 		return vllmUnaryResult{}, err
 	}
 
-	frames := grpcframe.NewReader(resp.Body, maxGRPCFrameBytes)
+	frames := grpcframe.NewReader(resp.Body, reqcommon.MaxPrefillResponseBytes-grpcframe.HeaderLen)
 	defer frames.Release()
 
 	frame, readErr := frames.Next()

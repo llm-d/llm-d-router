@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net/http"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -88,8 +89,8 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	}
 
 	// A served probe is checked as decode's reply is; body is a clone, so an
-	// injected include_usage does not reach the decode step after a cache miss.
-	// On a cache miss nothing is written, so the writer stays idle.
+	// injected include_usage does not reach the decode step on a miss. On a
+	// miss nothing is written, so the writer stays idle.
 	parity, injectedUsage := setupParity(ConditionalDecodeStepName, s.promptTokenParity, logger, reqCtx, body)
 
 	probeHeaders := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
@@ -128,7 +129,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 			}
 			result, _, err := tryForceStream(ctx, logger, s.gwClient, s.budget, leg, reqCtx, body, shape, parity)
 			if errors.Is(err, errCacheMiss) {
-				logger.V(logutil.DEFAULT).Info("probe deferred, continuing pipeline", "status", forcedStatus)
+				logCacheMiss(logger, forcedStatus)
 				return nil
 			}
 			if result == "" {
@@ -160,7 +161,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	}
 
 	if cacheMiss {
-		logger.V(logutil.DEFAULT).Info("probe deferred, continuing pipeline", "status", out.Status)
+		logCacheMiss(logger, out.Status)
 		return nil
 	}
 	// A transport error after the worker answered was counted by
@@ -177,16 +178,15 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 }
 
 // isCacheMiss reports whether status is EPP's answer that no decode worker can
-// serve the probe from its KV cache: 412, or 204 from an EPP that answers a
-// miss without an error status.
+// serve the probe from its KV cache. The conditional-decode gate answers 204.
+// EPP answers 412 when no gate plugin is configured.
 func isCacheMiss(status int) bool {
 	return status == http.StatusNoContent || status == http.StatusPreconditionFailed
 }
 
-// deferOnCacheMiss returns errCacheMiss when the worker defers the probe with
-// a cache-miss status, after capturing the response headers the later steps
-// forward and recording the deferred result. It returns nil for any other
-// status.
+// deferOnCacheMiss returns errCacheMiss when the router answers the probe with
+// a cache miss, after capturing the response headers the later steps forward
+// and recording the deferred result. It returns nil for any other status.
 func deferOnCacheMiss(reqCtx *pipeline.RequestContext, resp *http.Response) error {
 	if !isCacheMiss(resp.StatusCode) {
 		return nil
@@ -196,9 +196,21 @@ func deferOnCacheMiss(reqCtx *pipeline.RequestContext, resp *http.Response) erro
 	return errCacheMiss
 }
 
-// probeResult is the probe result for a status that is not a cache miss: a
-// worker error for any other 4xx/5xx, whose response still reaches the client,
-// and served otherwise.
+// logCacheMiss logs a cache miss answered with status. A 412 is logged as a
+// warning because the router answers it only when it has no conditional-decode
+// gate plugin configured.
+func logCacheMiss(logger logr.Logger, status int) {
+	if status == http.StatusPreconditionFailed {
+		logger.V(logutil.DEFAULT).Info("warning: cache miss from a router with no conditional-decode gate plugin configured, "+
+			"continuing pipeline", "status", status)
+		return
+	}
+	logger.V(logutil.DEFAULT).Info("cache miss, continuing pipeline", "status", status)
+}
+
+// probeResult is the probe result for a status other than a cache miss: a worker
+// error for any 4xx/5xx, whose response still reaches the client, and served
+// otherwise.
 func probeResult(status int) string {
 	if status >= http.StatusBadRequest {
 		return coordmetrics.ProbeResultError

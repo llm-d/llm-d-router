@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -59,7 +58,9 @@ func (s *Server) fanoutEncoderCollect(
 		contributed int
 	)
 	err := s.fanoutEncoder(ctx, baseReq, originalRequest, items, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
-		var encoderResponse map[string]any
+		var encoderResponse struct {
+			ECTransferParams any `json:"ec_transfer_params"`
+		}
 		if err := json.Unmarshal(pw.bodyBytes(), &encoderResponse); err != nil {
 			return fmt.Errorf("failed to parse encoder response for item %d: %w", idx, err)
 		}
@@ -69,8 +70,8 @@ func (s *Server) fanoutEncoderCollect(
 				"requestID", requestID,
 				logBodyBytesKey, len(pw.bodyBytes()))
 		}
-		ec, ok := encoderResponse[reqcommon.FieldECTransferParams]
-		if !ok || ec == nil {
+		ec := encoderResponse.ECTransferParams
+		if ec == nil {
 			logger.V(logging.DEBUG).Info("missing ec_transfer_params field in encoder response",
 				"item", idx, "requestID", requestID)
 			return nil
@@ -122,7 +123,7 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
 
-	reqUUID, err := uuid.NewUUID()
+	requestID, err := requestIDFor(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -130,7 +131,6 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 		}
 		return
 	}
-	requestID := reqUUID.String()
 
 	// Step 1: fan out to encoders, collect per-image ec_transfer_params.
 	if len(encodeEndPoints) > 0 {

@@ -607,6 +607,9 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 	traceEnabled := traceLogger.Enabled()
 	var seenGRPCStatus bool
 	for _, header := range rawHeaders {
+		if header == nil {
+			continue
+		}
 		val := envoy.GetHeaderValue(header)
 		if traceEnabled {
 			traceLogger.Info("header", "key", header.Key, "value", val)
