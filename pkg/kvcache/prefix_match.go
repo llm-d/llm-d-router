@@ -79,6 +79,19 @@ type PodMatch struct {
 func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 	podFilter sets.Set[string],
 ) (map[string]PodMatch, error) {
+	return k.MatchPromptBlockKeys(ctx, keys, podFilter, 0)
+}
+
+// MatchPromptBlockKeys matches servable keys with the original prompt length
+// for draft-window checks. A zero length means only whole keys are known.
+func (k *Indexer) MatchPromptBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
+	podFilter sets.Set[string], promptTokens int,
+) (map[string]PodMatch, error) {
+	if k.windows != nil && promptTokens > 0 {
+		// Direct token scoring includes the block containing the last token.
+		// The engine has to recompute that token to obtain logits.
+		keys = keys[:min(len(keys), (promptTokens-1)/k.tokenProcessor.BlockSize())]
+	}
 	if len(keys) == 0 {
 		return map[string]PodMatch{}, nil
 	}
@@ -103,7 +116,7 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 	var err error
 	switch {
 	case k.windows != nil:
-		matches, err = k.matchWindows(ctx, keys, podFilter)
+		matches, err = k.matchWindows(ctx, keys, podFilter, promptTokens)
 	case k.keyWalker != nil:
 		matches, err = matchWalk(ctx, k.keyWalker, keys, k.tierScoring, podFilter, hints)
 	default:

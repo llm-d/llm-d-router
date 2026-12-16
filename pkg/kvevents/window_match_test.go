@@ -19,6 +19,7 @@ package kvevents_test
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -120,4 +121,14 @@ func TestWindowMatch(t *testing.T) {
 	require.NoError(t, idx.SetDraftWindowGroup(swa))
 	require.Zero(t, match(39).MatchedBlocks)
 	require.Equal(t, 32, match(40).MatchedBlocks)
+
+	// A partial final block can supply the last token of draft history.
+	scores, err := idx.ScoreTokens(ctx, tokens[:32*size+window-1], src.ModelName, []string{src.Endpoint}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 32.0, scores[src.Endpoint])
+
+	emit(sliding(hashes[31:32]))
+	scores, err = idx.ScoreTokens(ctx, tokens[:32*size], src.ModelName, []string{src.Endpoint}, nil)
+	require.NoError(t, err)
+	require.Empty(t, scores, "the only checkpoint includes the final prompt token")
 }
