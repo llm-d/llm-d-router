@@ -85,11 +85,13 @@ func TestNew_RejectsInvalidLoopback(t *testing.T) {
 		{"remote_frontend", "vllm", "192.0.2.1:8000", "127.0.0.1:8081", "grpc"},
 		{"public_callback", "vllm", "127.0.0.1:8000", "0.0.0.0:8081", "grpc"},
 		{"same_port", "vllm", "127.0.0.1:8000", "127.0.0.1:8000", "grpc"},
+		{"frontend_on_metrics_port", "vllm", "127.0.0.1:9090", "127.0.0.1:8081", "grpc"},
 		{"http_workers", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "http"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.ServerConfig{
-				Loopback: config.FrontendLoopbackConfig{Engine: tc.engine, FrontendAddr: tc.frontend, CallbackAddr: tc.callback},
+				Loopback:    config.FrontendLoopbackConfig{Engine: tc.engine, FrontendAddr: tc.frontend, CallbackAddr: tc.callback},
+				MetricsPort: 9090,
 			}
 			_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(tc.protocol))
 			require.Error(t, err)
@@ -143,7 +145,7 @@ func TestLoopbackDispatch(t *testing.T) {
 			step := &capturingStep{}
 			srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()), step)
 			rec := httptest.NewRecorder()
-			srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path+"?a=1", strings.NewReader(tc.body)))
+			srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path+"?a=1&bad=%zz", strings.NewReader(tc.body)))
 			method, path, query, _, body := capture.get()
 			if !tc.forward {
 				require.Empty(t, method)

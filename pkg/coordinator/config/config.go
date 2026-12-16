@@ -113,6 +113,9 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	if frontend == callback {
 		return errors.New("server.loopback requires distinct frontend and callback ports")
 	}
+	if frontend == s.MetricsPort {
+		return errors.New("server.loopback.frontend_addr must not point to server.metrics_port")
+	}
 	// The coordinator dials the frontend, so a self-forwarding loop would not fail at bind time.
 	if public, err := net.ResolveTCPAddr("tcp", s.ListenAddr); err == nil && public.Port == frontend {
 		if public.IP == nil || public.IP.IsUnspecified() || public.IP.String() == loopbackHost {

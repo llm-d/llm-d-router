@@ -60,7 +60,6 @@ func newFrontendProxy(frontendAddr string, transport *http.Transport) *frontendP
 		BufferPool: &frontendBufferPool{},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
