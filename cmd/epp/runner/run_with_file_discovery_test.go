@@ -954,7 +954,10 @@ dataLayer:
 }
 
 // failingStartSource is a polling source whose background work fails to start.
-type failingStartSource struct{ name string }
+type failingStartSource struct {
+	name     string
+	startCtx context.Context
+}
 
 func (s *failingStartSource) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "failing-start-source", Name: s.name}
@@ -962,15 +965,22 @@ func (s *failingStartSource) TypedName() fwkplugin.TypedName {
 func (*failingStartSource) Dispatch(context.Context, fwkdl.Endpoint) error { return nil }
 func (*failingStartSource) AppendExtractor(fwkplugin.Plugin) error         { return nil }
 func (*failingStartSource) Interval() time.Duration                        { return 0 }
-func (*failingStartSource) Start(context.Context) error {
+func (s *failingStartSource) Start(ctx context.Context) error {
+	s.startCtx = ctx
 	return errors.New("certificate watcher failed")
 }
 
 // File-discovery mode starts the background work of polling sources, as Kubernetes mode does, so a
 // source that cannot start stops startup instead of running without it.
 func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	src := &failingStartSource{}
 	fwkplugin.Register("failing-start-source", fwkplugin.StabilityBeta, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
-		return &failingStartSource{name: name}, nil
+		src.name = name
+		return src, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, "failing-start-source")
+		delete(fwkplugin.RegistryMetadata, "failing-start-source")
 	})
 
 	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
@@ -1018,4 +1028,7 @@ dataLayer:
 	err = r.runWithFileDiscovery(ctx, opts, rawConfig)
 	require.ErrorContains(t, err, "failed to start polling source")
 	require.ErrorContains(t, err, "certificate watcher failed")
+	// The source runs on the serving context, which ends when the runner returns.
+	require.Same(t, r.servingCtx, src.startCtx)
+	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled)
 }
