@@ -45,13 +45,13 @@ const (
 	NIXLPushModeSerial   = "serial"
 )
 
-// Values of the reason label on nixlPushDispatchesTotal. A cache hit is the
-// reason of every parallel dispatch; the other reasons are those of serial
-// dispatches.
+// Values of the reason label on nixlPushDispatchesTotal. Only a cache hit
+// dispatches in parallel.
 const (
-	NIXLPushReasonCacheHit     = "cache_hit"
-	NIXLPushReasonCacheMiss    = "cache_miss"
-	NIXLPushReasonPrefillRetry = "prefill_retry"
+	NIXLPushReasonCacheHit        = "cache_hit"
+	NIXLPushReasonCacheMiss       = "cache_miss"
+	NIXLPushReasonPrefillRetry    = "prefill_retry"
+	NIXLPushReasonMultipleEngines = "multiple_engines"
 )
 
 var (
@@ -250,9 +250,8 @@ func RecordToolCallingFieldStatuses(statuses []toolcalling.FieldStatus) {
 	}
 }
 
-// RecordNIXLPushDispatch counts a NIXL push dispatch for the given reason
-// (NIXLPushReasonCacheHit, NIXLPushReasonCacheMiss or
-// NIXLPushReasonPrefillRetry) under the mode that reason implies.
+// RecordNIXLPushDispatch counts a NIXL push dispatch under the mode its
+// reason implies.
 func RecordNIXLPushDispatch(reason string) {
 	mode := NIXLPushModeSerial
 	if reason == NIXLPushReasonCacheHit {
@@ -262,8 +261,7 @@ func RecordNIXLPushDispatch(reason string) {
 }
 
 // RecordNIXLPushIdentityMismatch counts a parallel NIXL push dispatch whose
-// decode request was sent again because the prefill response did not carry the
-// cached identity.
+// decode request was sent again for another identity.
 func RecordNIXLPushIdentityMismatch() {
 	nixlPushIdentityMismatchesTotal.Inc()
 }

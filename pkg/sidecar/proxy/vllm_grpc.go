@@ -469,8 +469,6 @@ type vllmNIXLSerialLeg struct {
 	p2p     p2pRouting
 }
 
-func (l *vllmNIXLSerialLeg) report(context.Context) {}
-
 func (l *vllmNIXLSerialLeg) preparePrefill(
 	w http.ResponseWriter,
 	r *http.Request,

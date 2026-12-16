@@ -186,7 +186,7 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 			return "", nil, nil, fmt.Errorf("mooncake prefill %s has no engine_id for dp_rank %q", prefillPodHostPort, dpRank)
 		}
 	}
-	transferID := "xfer-" + newUUID()
+	transferID := newTransferID()
 	log.FromContext(ctx).V(logging.TRACE).Info("mooncake protocol info",
 		"transfer_id", transferID,
 		"bootstrap_addr", bootstrapAddr,

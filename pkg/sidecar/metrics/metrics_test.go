@@ -240,19 +240,6 @@ func TestRecordNIXLPushDispatch(t *testing.T) {
 	require.Equal(t, 1.0, promtestutil.ToFloat64(nixlPushDispatchesTotal.WithLabelValues(NIXLPushModeSerial, NIXLPushReasonPrefillRetry)))
 }
 
-func TestRecordNIXLPushIdentityEvents(t *testing.T) {
-	// Plain counters have no Reset, so the test compares before/after values.
-	mismatches := promtestutil.ToFloat64(nixlPushIdentityMismatchesTotal)
-	drops := promtestutil.ToFloat64(nixlPushIdentityDropsTotal)
-
-	RecordNIXLPushIdentityMismatch()
-	RecordNIXLPushIdentityDrop()
-	RecordNIXLPushIdentityDrop()
-
-	require.Equal(t, mismatches+1, promtestutil.ToFloat64(nixlPushIdentityMismatchesTotal))
-	require.Equal(t, drops+2, promtestutil.ToFloat64(nixlPushIdentityDropsTotal))
-}
-
 // Register must be idempotent so repeated calls do not panic on duplicate
 // registration with controller-runtime's registry.
 func TestRegisterIdempotent(t *testing.T) {

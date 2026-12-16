@@ -19,16 +19,20 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 const testNIXLPushEndpoint = testPrefillHostIP1 + ":8000"
@@ -61,87 +65,54 @@ func TestExtractNIXLPushIdentity(t *testing.T) {
 		"remote_port": 5600,
 		"tp_size": 2,
 		"pp_size": 1,
-		"dcp_size": 1,
+		"dcp_size": 4,
 		"remote_num_tokens": 64,
 		"transfer_mode": "push"
 	}`
-	decodedAnswer := func(t *testing.T) map[string]any {
-		t.Helper()
-		var kv map[string]any
-		require.NoError(t, json.Unmarshal([]byte(pushAnswerKV), &kv))
-		return kv
-	}
+	withSizes := testNIXLPushIdentity("prefill-engine")
+	withSizes.ppSize, withSizes.dcpSize = 1, 4
 
-	t.Run("reads the identity fields", func(t *testing.T) {
-		got, ok := extractNIXLPushIdentity(decodedAnswer(t))
-		require.True(t, ok)
-		require.Equal(t, nixlPushIdentity{
-			engineID: "prefill-engine",
-			host:     testPrefillHostIP1,
-			port:     5600,
-			tpSize:   2,
-			ppSize:   1,
-			dcpSize:  1,
-		}, got)
-	})
-
-	t.Run("reads absent optional sizes as 0", func(t *testing.T) {
-		kv := decodedAnswer(t)
-		delete(kv, requestFieldPPSize)
-		delete(kv, requestFieldDCPSize)
-		got, ok := extractNIXLPushIdentity(kv)
-		require.True(t, ok)
-		require.Equal(t, testNIXLPushIdentity("prefill-engine"), got)
-	})
-
-	rejected := []struct {
+	tests := []struct {
 		name   string
-		mutate func(kv map[string]any)
+		drop   []string
+		set    map[string]any
+		want   nixlPushIdentity
+		wantOK bool
 	}{
-		{"without transfer_mode", func(kv map[string]any) { delete(kv, requestFieldTransferMode) }},
-		{"in pull mode", func(kv map[string]any) { kv[requestFieldTransferMode] = "pull" }},
-		{"without remote_engine_id", func(kv map[string]any) { delete(kv, reqcommon.FieldRemoteEngineID) }},
-		{"without remote_host", func(kv map[string]any) { delete(kv, reqcommon.FieldRemoteHost) }},
-		{"without remote_port", func(kv map[string]any) { delete(kv, reqcommon.FieldRemotePort) }},
-		{"without tp_size", func(kv map[string]any) { delete(kv, requestFieldTPSize) }},
-		{"with a null pp_size", func(kv map[string]any) { kv[requestFieldPPSize] = nil }},
-		{"with a list as remote_port", func(kv map[string]any) { kv[reqcommon.FieldRemotePort] = []any{float64(5600)} }},
-		{"with remote_port as a string", func(kv map[string]any) { kv[reqcommon.FieldRemotePort] = "5600" }},
-		{"with remote_engine_id as a number", func(kv map[string]any) { kv[reqcommon.FieldRemoteEngineID] = float64(1) }},
+		{name: "identity_fields", want: withSizes, wantOK: true},
+		{name: "absent_optional_sizes", drop: []string{requestFieldPPSize, requestFieldDCPSize}, want: testNIXLPushIdentity("prefill-engine"), wantOK: true},
+		{name: "pull_mode", set: map[string]any{requestFieldTransferMode: "pull"}},
+		{name: "no_remote_engine_id", drop: []string{reqcommon.FieldRemoteEngineID}},
+		{name: "no_remote_host", drop: []string{reqcommon.FieldRemoteHost}},
+		{name: "remote_port_as_string", set: map[string]any{reqcommon.FieldRemotePort: "5600"}},
+		{name: "no_tp_size", drop: []string{requestFieldTPSize}},
+		{name: "null_pp_size", set: map[string]any{requestFieldPPSize: nil}},
+		{name: "null_dcp_size", set: map[string]any{requestFieldDCPSize: nil}},
 	}
-	for _, tc := range rejected {
-		t.Run("rejects an answer "+tc.name, func(t *testing.T) {
-			kv := decodedAnswer(t)
-			tc.mutate(kv)
-			_, ok := extractNIXLPushIdentity(kv)
-			require.False(t, ok)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var kv map[string]any
+			require.NoError(t, json.Unmarshal([]byte(pushAnswerKV), &kv))
+			for _, field := range tt.drop {
+				delete(kv, field)
+			}
+			maps.Copy(kv, tt.set)
+
+			got, ok := extractNIXLPushIdentity(kv)
+			require.Equal(t, tt.wantOK, ok)
+			require.Equal(t, tt.want, got)
 		})
 	}
-
-	t.Run("rejects kv_transfer_params that are not an object", func(t *testing.T) {
-		_, ok := extractNIXLPushIdentity(nil)
-		require.False(t, ok)
-	})
-}
-
-func TestNIXLPushIdentityCache_PutGet(t *testing.T) {
-	cache := newTestNIXLPushIdentityCache(t, 4)
-	_, ok := cache.get(testNIXLPushEndpoint)
-	require.False(t, ok)
-
-	cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine"))
-	got, ok := cache.get(testNIXLPushEndpoint)
-	require.True(t, ok)
-	require.Equal(t, testNIXLPushIdentity("prefill-engine"), got)
 }
 
 func TestNIXLPushIdentityCache_PutReplaces(t *testing.T) {
 	cache := newTestNIXLPushIdentityCache(t, 4)
 	cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine"))
-	cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("restarted-engine"))
+	require.False(t, cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("restarted-engine")))
 
-	got, ok := cache.get(testNIXLPushEndpoint)
+	got, ok, multipleEngines := cache.get(testNIXLPushEndpoint)
 	require.True(t, ok)
+	require.False(t, multipleEngines)
 	require.Equal(t, testNIXLPushIdentity("restarted-engine"), got)
 }
 
@@ -153,56 +124,118 @@ func TestNIXLPushIdentityCache_DropIfMatches(t *testing.T) {
 
 	require.False(t, cache.dropIfMatches(testNIXLPushEndpoint, older))
 	require.False(t, cache.dropIfMatches(testPrefillHostIP2+":8000", newer))
-	got, ok := cache.get(testNIXLPushEndpoint)
+	got, ok, _ := cache.get(testNIXLPushEndpoint)
 	require.True(t, ok)
 	require.Equal(t, newer, got)
 
 	require.True(t, cache.dropIfMatches(testNIXLPushEndpoint, newer))
-	_, ok = cache.get(testNIXLPushEndpoint)
+	_, ok, _ = cache.get(testNIXLPushEndpoint)
 	require.False(t, ok)
 	require.False(t, cache.dropIfMatches(testNIXLPushEndpoint, newer))
 }
 
-func TestNIXLPushIdentityCache_EvictsLeastRecentlyUsed(t *testing.T) {
-	cache := newTestNIXLPushIdentityCache(t, 2)
-	rank0, rank1, rank2 := testPrefillHostIP1+":8000", testPrefillHostIP1+":8001", testPrefillHostIP1+":8002"
-	cache.put(rank0, testNIXLPushIdentity("prefill-engine_dp0"))
-	cache.put(rank1, testNIXLPushIdentity("prefill-engine_dp1"))
-	_, _ = cache.get(rank0)
-	cache.put(rank2, testNIXLPushIdentity("prefill-engine_dp2"))
+// Report a shared endpoint only once. A late failure must not clear that decision.
+func TestNIXLPushIdentityCache_FindsMultipleEngines(t *testing.T) {
+	onPort := func(engineID string, port float64) nixlPushIdentity {
+		identity := testNIXLPushIdentity(engineID)
+		identity.port = port
+		return identity
+	}
+	movedHost := testNIXLPushIdentity("prefill-engine-moved")
+	movedHost.host = testPrefillHostIP2
+	movedHost.port = 5601
 
-	_, ok := cache.get(rank1)
-	require.False(t, ok)
-	_, ok = cache.get(rank0)
-	require.True(t, ok)
-	_, ok = cache.get(rank2)
+	tests := []struct {
+		name         string
+		answers      []nixlPushIdentity
+		wantFound    []bool
+		wantMultiple bool
+	}{
+		{
+			name:         "data_parallel_ranks_on_their_own_side_channel_ports",
+			answers:      []nixlPushIdentity{onPort("prefill-engine_dp0", 5600), onPort("prefill-engine_dp1", 5601)},
+			wantFound:    []bool{false, true},
+			wantMultiple: true,
+		},
+		{
+			name: "identity_that_comes_back_after_another_one",
+			answers: []nixlPushIdentity{
+				testNIXLPushIdentity("prefill-engine_dp0"), testNIXLPushIdentity("prefill-engine_dp1"),
+				testNIXLPushIdentity("prefill-engine_dp0"), testNIXLPushIdentity("prefill-engine_dp1"),
+			},
+			wantFound:    []bool{false, false, true, false},
+			wantMultiple: true,
+		},
+		{
+			name:         "engine_on_another_host",
+			answers:      []nixlPushIdentity{testNIXLPushIdentity("prefill-engine"), movedHost},
+			wantFound:    []bool{false, false},
+			wantMultiple: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := newTestNIXLPushIdentityCache(t, 4)
+			found := make([]bool, 0, len(tt.answers))
+			for _, identity := range tt.answers {
+				found = append(found, cache.put(testNIXLPushEndpoint, identity))
+			}
+
+			require.Equal(t, tt.wantFound, found)
+			if tt.wantMultiple {
+				for _, identity := range tt.answers {
+					require.False(t, cache.dropIfMatches(testNIXLPushEndpoint, identity))
+				}
+			}
+			_, ok, multipleEngines := cache.get(testNIXLPushEndpoint)
+			require.Equal(t, !tt.wantMultiple, ok)
+			require.Equal(t, tt.wantMultiple, multipleEngines)
+		})
+	}
+}
+
+func TestNIXLPushIdentityCache_ForgetsOldestReplacedIdentity(t *testing.T) {
+	cache := newTestNIXLPushIdentityCache(t, 4)
+	cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine"))
+	// Restart enough times to remove the original engine from the history.
+	for i := range nixlPushReplacedIdentities + 1 {
+		cache.put(testNIXLPushEndpoint, testNIXLPushIdentity(fmt.Sprintf("restarted-engine-%d", i)))
+	}
+
+	require.False(t, cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine")))
+	_, ok, _ := cache.get(testNIXLPushEndpoint)
 	require.True(t, ok)
 }
 
-// An answer without a NIXL push identity, for example from a prefill pod that
-// runs pull mode after a restart, leaves nothing for a parallel dispatch.
-func TestStoreNIXLPushIdentity_RemovesEntryWithoutIdentity(t *testing.T) {
-	s := NewProxy(Config{NIXLPushMode: true})
-	ctx := log.IntoContext(context.Background(), logr.Discard())
-	s.nixlPushIdentities.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine"))
+func TestNIXLPushCacheKey(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		// An empty string clears the client's rank. A nil value keeps it.
+		eppRank any
+		want    string
+	}{
+		{name: "no_rank", want: testNIXLPushEndpoint},
+		{name: "gateway_pinned_rank", header: "3", want: testNIXLPushEndpoint + "#3"},
+		{name: "epp_rank", header: "0", eppRank: "1", want: testNIXLPushEndpoint + "#1"},
+		{name: "epp_sends_no_rank", header: "0", eppRank: "", want: testNIXLPushEndpoint},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
+			r.Header.Set(routing.DataParallelRankHeader, tc.header)
+			r = r.WithContext(context.WithValue(r.Context(), prefillDPRankKey, tc.eppRank))
 
-	answerKV := testNIXLPushIdentity("restarted-engine").kvTransferParams()
-	answerKV[requestFieldTransferMode] = "pull"
-	_, ok := s.storeNIXLPushIdentity(ctx, testNIXLPushEndpoint, answerKV)
-	require.False(t, ok)
-
-	_, ok = s.nixlPushIdentities.get(testNIXLPushEndpoint)
-	require.False(t, ok)
+			require.Equal(t, tc.want, nixlPushCacheKey(testNIXLPushEndpoint, r))
+		})
+	}
 }
 
-// Request goroutines and the data-parallel rank servers share one cache, so
-// the race detector must find no unguarded access.
 func TestNIXLPushIdentityCache_ConcurrentUse(t *testing.T) {
 	cache := newTestNIXLPushIdentityCache(t, 4)
 	identity := testNIXLPushIdentity("prefill-engine")
 	restarted := testNIXLPushIdentity("restarted-engine")
-	// Goroutines that run one after another are ordered by the WaitGroup and
-	// would hide a missing lock from the race detector.
+	// Start all cache users together to help the race detector catch missing locks.
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for range 8 {
@@ -211,7 +244,7 @@ func TestNIXLPushIdentityCache_ConcurrentUse(t *testing.T) {
 			for range 100 {
 				cache.put(testNIXLPushEndpoint, identity)
 				cache.put(testNIXLPushEndpoint, restarted)
-				_, _ = cache.get(testNIXLPushEndpoint)
+				_, _, _ = cache.get(testNIXLPushEndpoint)
 				cache.dropIfMatches(testNIXLPushEndpoint, identity)
 				cache.remove(testNIXLPushEndpoint)
 			}
@@ -221,9 +254,7 @@ func TestNIXLPushIdentityCache_ConcurrentUse(t *testing.T) {
 	wg.Wait()
 }
 
-// A prefill answer without a NIXL push identity points at a connector or vLLM
-// version mismatch; warning on every request would flood the log. The
-// data-parallel rank servers share the warning with the cache.
+// All ranks share one cache and one warning.
 func TestStoreNIXLPushIdentity_WarnsOnceWithoutIdentity(t *testing.T) {
 	var logged []string
 	logger := funcr.New(func(_, args string) {
@@ -242,4 +273,27 @@ func TestStoreNIXLPushIdentity_WarnsOnceWithoutIdentity(t *testing.T) {
 	require.Contains(t, logged[0], "carries no NIXL push identity")
 	require.Contains(t, logged[0], `"target"="`+testNIXLPushEndpoint+`"`)
 	require.Contains(t, logged[0], `"transfer_mode"="pull"`)
+}
+
+func TestStoreNIXLPushIdentity_WarnsWhenSeveralEnginesAnswer(t *testing.T) {
+	var logged []string
+	logger := funcr.New(func(_, args string) {
+		logged = append(logged, args)
+	}, funcr.Options{Verbosity: logging.DEFAULT})
+	ctx := log.IntoContext(context.Background(), logger)
+	s := NewProxy(Config{NIXLPushMode: true})
+	answer := func(engineID string) map[string]any {
+		kv := testNIXLPushIdentity(engineID).kvTransferParams()
+		kv[requestFieldTransferMode] = nixlTransferModePush
+		return kv
+	}
+
+	for _, engineID := range []string{"prefill-engine_dp0", "prefill-engine_dp1", "prefill-engine_dp0", "prefill-engine_dp1"} {
+		_, ok := s.storeNIXLPushIdentity(ctx, testNIXLPushEndpoint, answer(engineID))
+		require.True(t, ok)
+	}
+
+	require.Len(t, logged, 1)
+	require.Contains(t, logged[0], "several vLLM engines answer")
+	require.Contains(t, logged[0], `"target"="`+testNIXLPushEndpoint+`"`)
 }

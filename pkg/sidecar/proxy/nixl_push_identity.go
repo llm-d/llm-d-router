@@ -18,6 +18,8 @@ package proxy
 
 import (
 	"context"
+	"net/http"
+	"slices"
 	"sync"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
@@ -37,22 +39,21 @@ const (
 	nixlTransferModePush = "push"
 )
 
-// nixlPushIdentity is the part of a NIXL push prefill answer's
-// kv_transfer_params that is the same for every request to that prefill
-// endpoint. Numbers stay float64, as decoded from JSON.
+// The sidecar saves the engine fields that stay the same across requests.
+// It uses them to start decode before the next prefill response arrives.
+// JSON numbers keep their original float64 type.
 type nixlPushIdentity struct {
 	engineID string
 	host     string
 	port     float64
 	tpSize   float64
-	// ppSize and dcpSize are 0 when the prefill answer leaves them out.
+	// Zero means the engine omitted the field.
 	ppSize  float64
 	dcpSize float64
 }
 
-// kvTransferParams returns the identity as the kv_transfer_params fields of a
-// decode request. It leaves out transfer_mode, which decode does not read, and
-// the sizes the prefill answer left out.
+// Decode needs the engine address and sizes. Leave out transfer_mode
+// and any optional sizes that prefill did not report.
 func (id nixlPushIdentity) kvTransferParams() map[string]any {
 	kv := map[string]any{
 		reqcommon.FieldRemoteEngineID: id.engineID,
@@ -69,9 +70,9 @@ func (id nixlPushIdentity) kvTransferParams() map[string]any {
 	return kv
 }
 
-// extractNIXLPushIdentity returns the identity in a prefill answer's
-// kv_transfer_params. It reports false unless transfer_mode is push and every
-// identity field has its type; pp_size and dcp_size may be absent.
+// Only a push response can identify an engine for parallel dispatch.
+// Check each field before caching it. Older engines can omit pp_size
+// and dcp_size.
 func extractNIXLPushIdentity(kvTransferParams any) (nixlPushIdentity, bool) {
 	kv, ok := kvTransferParams.(map[string]any)
 	if !ok || kv[requestFieldTransferMode] != nixlTransferModePush {
@@ -99,8 +100,8 @@ func extractNIXLPushIdentity(kvTransferParams any) (nixlPushIdentity, bool) {
 	return identity, true
 }
 
-// optionalNumber returns kv[field] as a number, or 0 when kv has no such
-// field. It reports false when the field holds anything but a number.
+// A missing size defaults to zero. If the field is present,
+// its value must be a number.
 func optionalNumber(kv map[string]any, field string) (float64, bool) {
 	value, present := kv[field]
 	if !present {
@@ -110,95 +111,137 @@ func optionalNumber(kv map[string]any, field string) (float64, bool) {
 	return number, ok
 }
 
-// nixlPushIdentityCache maps a prefill endpoint (host:port) to the NIXL push
-// identity it last answered with, so a later dispatch to it can build the
-// decode request before the prefill answers. Safe for concurrent use.
+// Keep a short history of engine identities for each endpoint.
+// An identity that returns can mean several engines share the endpoint.
+// A restart usually produces a new identity.
+const nixlPushReplacedIdentities = 16
+
+// Each data-parallel rank runs its own engine. Include the rank
+// in the cache key when the request specifies one.
+func nixlPushCacheKey(prefillPodHostPort string, r *http.Request) string {
+	if rank := prefillDPRankHeader(r); rank != "" {
+		return prefillPodHostPort + "#" + rank
+	}
+	return prefillPodHostPort
+}
+
+type nixlPushEntry struct {
+	identity nixlPushIdentity
+	// Keep the oldest identity first so it can be removed
+	// when the history is full.
+	replaced []nixlPushIdentity
+	// Use serial dispatch when several engines share an endpoint.
+	multipleEngines bool
+}
+
+// Each entry tracks one endpoint and its optional rank.
+// All request handlers share this cache.
 type nixlPushIdentityCache struct {
 	mu  sync.Mutex
-	lru *simplelru.LRU[string, nixlPushIdentity]
-	// noIdentityWarning warns once about a prefill answer without an identity.
+	lru *simplelru.LRU[string, *nixlPushEntry]
+	// Warn once across all ranks.
 	noIdentityWarning sync.Once
 }
 
-// get returns the identity cached for hostPort.
-func (c *nixlPushIdentityCache) get(hostPort string) (nixlPushIdentity, bool) {
+// Parallel dispatch needs one known engine. Distinguish an empty cache
+// from a shared endpoint so the dispatch metrics show the reason.
+func (c *nixlPushIdentityCache) get(key string) (identity nixlPushIdentity, ok, multipleEngines bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lru.Get(hostPort)
+	entry, found := c.lru.Get(key)
+	if !found {
+		return nixlPushIdentity{}, false, false
+	}
+	if entry.multipleEngines {
+		return nixlPushIdentity{}, false, true
+	}
+	return entry.identity, true, false
 }
 
-// put caches identity for hostPort, replacing the older entry.
-func (c *nixlPushIdentityCache) put(hostPort string, identity nixlPushIdentity) {
+// put reports the first time we see several engines for this key.
+func (c *nixlPushIdentityCache) put(key string, identity nixlPushIdentity) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lru.Add(hostPort, identity)
-}
-
-// remove removes the entry for hostPort.
-func (c *nixlPushIdentityCache) remove(hostPort string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lru.Remove(hostPort)
-}
-
-// dropIfMatches removes the entry for hostPort only while it holds identity,
-// so a failure seen with an older identity cannot remove a newer one. It
-// reports whether it removed the entry.
-func (c *nixlPushIdentityCache) dropIfMatches(hostPort string, identity nixlPushIdentity) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cached, ok := c.lru.Peek(hostPort)
-	if !ok || cached != identity {
+	entry, found := c.lru.Get(key)
+	if !found {
+		c.lru.Add(key, &nixlPushEntry{identity: identity})
 		return false
 	}
-	return c.lru.Remove(hostPort)
+	if entry.multipleEngines || entry.identity == identity {
+		return false
+	}
+	// A new port on the same host or a previous identity returning suggests
+	// multiple engines. A restart on the same port only changes the ID.
+	if identity.host == entry.identity.host && identity.port != entry.identity.port || slices.Contains(entry.replaced, identity) {
+		entry.multipleEngines = true
+		entry.replaced = nil
+		return true
+	}
+	if len(entry.replaced) == nixlPushReplacedIdentities {
+		entry.replaced = slices.Delete(entry.replaced, 0, 1)
+	}
+	entry.replaced = append(entry.replaced, entry.identity)
+	entry.identity = identity
+	return false
+}
+
+func (c *nixlPushIdentityCache) remove(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lru.Remove(key)
+}
+
+// A late failure must not erase a newer identity or a shared endpoint marker.
+func (c *nixlPushIdentityCache) dropIfMatches(key string, identity nixlPushIdentity) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.lru.Peek(key)
+	if !ok || entry.multipleEngines || entry.identity != identity {
+		return false
+	}
+	return c.lru.Remove(key)
 }
 
 func newNIXLPushIdentityCache(size int) (*nixlPushIdentityCache, error) {
-	lru, err := simplelru.NewLRU[string, nixlPushIdentity](size, nil)
+	lru, err := simplelru.NewLRU[string, *nixlPushEntry](size, nil)
 	if err != nil {
 		return nil, err
 	}
 	return &nixlPushIdentityCache{lru: lru}, nil
 }
 
-// storeNIXLPushIdentity caches the NIXL push identity in a prefill answer's
-// kv_transfer_params under the endpoint that answered and returns it. An
-// answer without one removes the endpoint's entry.
-func (s *Server) storeNIXLPushIdentity(ctx context.Context, prefillPodHostPort string, kvTransferParams any) (nixlPushIdentity, bool) {
+// Refresh the cache after prefill. Remove the entry if the response has no identity.
+func (s *Server) storeNIXLPushIdentity(ctx context.Context, key string, kvTransferParams any) (nixlPushIdentity, bool) {
+	logger := log.FromContext(ctx)
 	identity, ok := extractNIXLPushIdentity(kvTransferParams)
 	if !ok {
-		s.nixlPushIdentities.remove(prefillPodHostPort)
-		s.logMissingNIXLPushIdentity(ctx, prefillPodHostPort, kvTransferParams)
+		s.nixlPushIdentities.remove(key)
+		s.logMissingNIXLPushIdentity(ctx, key, kvTransferParams)
 		return nixlPushIdentity{}, false
 	}
-	s.nixlPushIdentities.put(prefillPodHostPort, identity)
-	log.FromContext(ctx).V(logging.TRACE).Info("stored NIXL push identity", "target", prefillPodHostPort,
+	if s.nixlPushIdentities.put(key, identity) {
+		logger.Info("warning: several vLLM engines answer the prefill requests to one NIXL push endpoint, "+
+			"so its requests run serially. Give every data-parallel rank its own HTTP port or let the EPP "+
+			"route prefill to rank endpoints to send prefill and decode at once.",
+			"target", key)
+	}
+	logger.V(logging.TRACE).Info("stored NIXL push identity", "target", key,
 		"engine_id", identity.engineID, "remote_host", identity.host, "remote_port", identity.port)
 	return identity, true
 }
 
-// nixlPushIdentityMatches refreshes the cached identity from the prefill
-// response and reports whether the prefill ran on the engine decode was sent to.
-func (s *Server) nixlPushIdentityMatches(ctx context.Context, prefillPodHostPort string, sent nixlPushIdentity, prefillerResponse map[string]any) bool {
-	answered, ok := s.storeNIXLPushIdentity(ctx, prefillPodHostPort, prefillerResponse[reqcommon.FieldKVTransferParams])
-	return ok && answered == sent
-}
-
-// logMissingNIXLPushIdentity logs a prefill answer without a NIXL push
-// identity. In NIXL push mode that points at a prefill pod whose connector or
-// vLLM version does not match, so the first one is also a warning.
-func (s *Server) logMissingNIXLPushIdentity(ctx context.Context, prefillPodHostPort string, kvTransferParams any) {
+// Warn once about a missing identity. The connector or vLLM version may be wrong.
+func (s *Server) logMissingNIXLPushIdentity(ctx context.Context, key string, kvTransferParams any) {
 	logger := log.FromContext(ctx)
 	var transferMode any
 	if kv, ok := kvTransferParams.(map[string]any); ok {
 		transferMode = kv[requestFieldTransferMode]
 	}
 	logger.V(logging.TRACE).Info("prefill answer carries no NIXL push identity",
-		"target", prefillPodHostPort, "transfer_mode", transferMode)
+		"target", key, "transfer_mode", transferMode)
 	s.nixlPushIdentities.noIdentityWarning.Do(func() {
 		logger.Info("warning: NIXL push mode is enabled but a prefill answer carries no NIXL push identity, "+
 			"so its requests run serially. Run NixlPushConnector on vLLM v0.28.0 or newer on the prefill pods to fix this.",
-			"target", prefillPodHostPort, "transfer_mode", transferMode)
+			"target", key, "transfer_mode", transferMode)
 	})
 }

@@ -320,9 +320,9 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&opts.EnableP2PPull, enableP2PPull, opts.EnableP2PPull,
 		"declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXL, i.e. engines run MultiConnector(NixlConnector + OffloadingConnector). Rejected with any other --kv-connector; offloading provides the tier natively without this flag.")
 	fs.BoolVar(&opts.NIXLPushMode, nixlPushMode, opts.NIXLPushMode,
-		"declare that the engines run vLLM's NixlPushConnector. Requires --kv-connector=nixlv2; rejected with MoRI-IO WRITE-mode or Wide-EP settings.")
+		"Use vLLM's NixlPushConnector with --kv-connector=nixlv2. Incompatible with MoRI-IO WRITE mode or Wide-EP.")
 	fs.DurationVar(&opts.NIXLPushPrefillTimeout, nixlPushPrefillTimeout, opts.NIXLPushPrefillTimeout,
-		"how long a NIXL push dispatch that sends the prefill and decode requests at once waits for the prefill response before it cancels both requests and answers 504. Only used with --nixl-push-mode.")
+		"Maximum wait for a parallel NIXL push prefill response. On timeout the sidecar cancels both requests and returns 504.")
 	fs.BoolVar(&opts.SecureServing, secureServing, opts.SecureServing, "Serve the listener over TLS.")
 	fs.BoolVar(&opts.SecureServing, secureProxy, opts.SecureServing, "Deprecated: use --secure-serving instead.")
 	_ = fs.MarkDeprecated(secureProxy, "use --secure-serving instead")

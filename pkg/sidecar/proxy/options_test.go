@@ -795,57 +795,59 @@ func TestValidateEnableP2PPull(t *testing.T) {
 }
 
 func TestValidateNIXLPushMode(t *testing.T) {
-	t.Run("rejects nixl-push-mode with non-NIXLv2 connector", func(t *testing.T) {
-		opts := NewOptions()
-		opts.KVConnector = constants.KVConnectorSharedStorage
-		opts.NIXLPushMode = true
-		require.NoError(t, opts.Complete())
-		require.ErrorContains(t, opts.Validate(), "--nixl-push-mode requires --kv-connector=nixlv2")
-	})
-
-	t.Run("rejects nixl-push-mode with a MoRI-IO flag", func(t *testing.T) {
-		if !MoRIIOFeatureEnabled {
-			t.Skip("MoRI-IO feature is dormant; Complete rejects the MoRI-IO flag first")
-		}
-		opts := NewOptions()
-		opts.NIXLPushMode = true
-		opts.MoRIIODPSize = 8
-		require.NoError(t, opts.Complete())
-		require.ErrorContains(t, opts.Validate(), "--nixl-push-mode cannot be combined with MoRI-IO WRITE-mode or Wide-EP settings")
-	})
-
-	t.Run("allows nixl-push-mode with NIXLv2 connector", func(t *testing.T) {
-		opts, fs := newTestOptions(t)
-		setFlag(t, fs, kvConnector, constants.KVConnectorNIXLV2)
-		setFlag(t, fs, nixlPushMode, true)
-		require.NoError(t, fs.Parse(nil))
-		require.NoError(t, opts.Complete())
-		require.NoError(t, opts.Validate())
-		require.True(t, opts.NIXLPushMode)
-	})
-}
-
-func TestValidateNIXLPushPrefillTimeout(t *testing.T) {
 	tests := []struct {
-		name    string
-		value   string
-		wantErr string
+		name  string
+		flags map[string]any
 	}{
-		{"rejects a negative prefill timeout", "-1s", "--nixl-push-prefill-timeout must be a non-negative duration"},
-		{"allows a zero prefill timeout", "0s", ""},
+		{name: "nixlv2_connector", flags: map[string]any{kvConnector: constants.KVConnectorNIXLV2}},
+		{name: "zero_prefill_timeout", flags: map[string]any{nixlPushPrefillTimeout: "0s"}},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			opts, fs := newTestOptions(t)
 			setFlag(t, fs, nixlPushMode, true)
-			setFlag(t, fs, nixlPushPrefillTimeout, tt.value)
+			for name, value := range tt.flags {
+				setFlag(t, fs, name, value)
+			}
 			require.NoError(t, fs.Parse(nil))
 			require.NoError(t, opts.Complete())
-			if tt.wantErr == "" {
-				require.NoError(t, opts.Validate())
-				return
+			require.NoError(t, opts.Validate())
+		})
+	}
+}
+
+func TestValidateNIXLPushModeRejects(t *testing.T) {
+	tests := []struct {
+		name    string
+		flags   map[string]any
+		wantErr string
+	}{
+		{
+			name:    "other_connector",
+			flags:   map[string]any{kvConnector: constants.KVConnectorSharedStorage},
+			wantErr: "--nixl-push-mode requires --kv-connector=nixlv2",
+		},
+		{
+			name:    "moriio_flag",
+			flags:   map[string]any{"moriio-dp-size": 8},
+			wantErr: "--nixl-push-mode cannot be combined with MoRI-IO WRITE-mode or Wide-EP settings",
+		},
+		{
+			name:    "negative_prefill_timeout",
+			flags:   map[string]any{nixlPushPrefillTimeout: "-1s"},
+			wantErr: "--nixl-push-prefill-timeout must be a non-negative duration",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, fs := newTestOptions(t)
+			setFlag(t, fs, nixlPushMode, true)
+			for name, value := range tt.flags {
+				setFlag(t, fs, name, value)
 			}
+			require.NoError(t, fs.Parse(nil))
+			// Complete rejects the MoRI-IO flag first while the feature is dormant.
+			_ = opts.Complete()
 			require.ErrorContains(t, opts.Validate(), tt.wantErr)
 		})
 	}

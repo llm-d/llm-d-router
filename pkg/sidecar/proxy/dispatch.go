@@ -209,6 +209,27 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			span.SetAttributes(semconv.LLMDPDProxyKVCacheSource(p2p.source.String()))
 		}
 
+		if s.config.NIXLPushMode && prefillHostPort != "" && !isGRPCRequest(r) {
+			var ok bool
+			p2p.raw, p2p.body, ok = s.requestBody(r, w, p2p)
+			if !ok {
+				return
+			}
+			setRequestBody(r, p2p.raw)
+			// vLLM splits n > 1 into separate decode requests. One push
+			// transfer can serve only one of them.
+			if reqcommon.OutputChoiceCount(p2p.body, apiType) > 1 {
+				prefillHostPort = ""
+				route.prefiller = ""
+				route.path = metricsutil.DisaggPathDecodeOnly
+				span.SetAttributes(
+					semconv.LLMDPDProxyDisaggregationUsed(false),
+					semconv.LLMDPDProxyPrefillTarget(""),
+					semconv.LLMDPDProxyReason("multiple_choices"),
+				)
+			}
+		}
+
 		encoderHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.EncoderEndpointsHeader)
 		if len(encoderHostPorts) == 1 {
 			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")

@@ -1613,15 +1613,16 @@ served on the sidecar `/metrics` endpoint; see [P/D sidecar](#pd-sidecar) for en
 
 ### NIXL push
 
-Emitted by the P/D sidecar with `--nixl-push-mode` at the endpoint described in
-[P/D sidecar](#pd-sidecar). [NIXL Push Mode](disaggregation.md#nixl-push-mode) describes the
-dispatch modes and the identity cache these metrics report on.
+The [P/D sidecar](#pd-sidecar) exposes these counters with
+[`--nixl-push-mode`](disaggregation.md#nixl-push-mode).
+A request that starts in parallel and retries serially counts once in each mode.
+The dispatch counter excludes gRPC and decode-only requests.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_disagg_sidecar_nixl_push_dispatches_total` | Counter | `mode`, `reason` | NIXL push dispatches. A parallel dispatch has `mode` `parallel` and `reason` `cache_hit`. A serial dispatch has `mode` `serial` and `reason` `cache_miss` (no cached identity) or `prefill_retry` (retry of a parallel dispatch whose prefill request answered a retryable status). A request retried on the serial path counts once in each mode. Requests on the vLLM gRPC path are not counted. |
-| `llm_d_disagg_sidecar_nixl_push_identity_mismatches_total` | Counter | - | Parallel dispatches whose prefill response did not carry the cached identity, so the sidecar sent the decode request again. |
-| `llm_d_disagg_sidecar_nixl_push_identity_drops_total` | Counter | - | Cached identities dropped after a failed parallel dispatch. |
+| `llm_d_disagg_sidecar_nixl_push_dispatches_total` | Counter | `mode`, `reason` | Parallel requests use `cache_hit`. Serial requests use `cache_miss`, `multiple_engines` or `prefill_retry`. |
+| `llm_d_disagg_sidecar_nixl_push_identity_mismatches_total` | Counter | - | Times the sidecar resent decode because the prefill identity changed or was missing. |
+| `llm_d_disagg_sidecar_nixl_push_identity_drops_total` | Counter | - | Cached identities removed after a failed parallel request. |
 
 ## OpenTelemetry GenAI metrics
 

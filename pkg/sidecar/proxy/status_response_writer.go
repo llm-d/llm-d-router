@@ -458,6 +458,13 @@ func (w *deferredCommitWriter) failed() bool {
 	return w.headerFlushed && grpcframe.HasErrorStatus(w.dst.Header())
 }
 
+// rejected reports whether decode returned a 4xx.
+func (w *deferredCommitWriter) rejected() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return isClientErrorStatus(w.statusCode)
+}
+
 // responseStarted reports whether decode's status/headers have reached the
 // client. Callers that need to fail a request after the commit point use it to
 // choose between writing their own error status, which is only possible while
