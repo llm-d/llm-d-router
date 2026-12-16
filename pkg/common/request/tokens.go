@@ -163,6 +163,50 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 	return 1
 }
 
+// PromptLogprobsSkipPrefixCache reports whether body asks vLLM for prompt
+// logprobs, for which the engine computes the whole prompt instead of reading
+// its prefix cache. CapSingleToken removes the fields that ask for them.
+func PromptLogprobsSkipPrefixCache(body map[string]any, apiType APIType) bool {
+	switch apiType {
+	case APITypeVLLMGenerate:
+		v, _ := FieldValue(body, FieldSamplingParams)
+		sp, _ := v.(map[string]any)
+		// An explicit skip_reading_prefix_cache decides the read itself.
+		if _, set := FieldValue(sp, FieldSkipReadingPrefixCache); set {
+			return false
+		}
+		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
+	case APITypeCompletions, APITypeChatCompletions:
+		// Beam search computes no prompt logprobs.
+		if beamSearchRequested(body) {
+			return false
+		}
+		if fieldSet(body, FieldPromptLogprobs) {
+			return true
+		}
+		// vLLM derives prompt_logprobs from echo: from logprobs on Completions,
+		// and from top_logprobs, which defaults to 0, on Chat Completions.
+		if apiType == APITypeCompletions {
+			return fieldTrue(body, FieldEcho) && fieldSet(body, FieldLogprobs)
+		}
+		// A streaming echo is left uncounted: only vLLM's Python frontend scores it.
+		return fieldTrue(body, FieldEcho) && !fieldTrue(body, FieldStream)
+	default:
+		return false
+	}
+}
+
+func fieldSet(body map[string]any, field string) bool {
+	_, set := FieldValue(body, field)
+	return set
+}
+
+func fieldTrue(body map[string]any, field string) bool {
+	v, _ := FieldValue(body, field)
+	b, _ := v.(bool)
+	return b
+}
+
 // NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client
 // body decodes a number as float64, a body decoded with UseNumber as
 // json.Number, and a body built in-process may hold a Go integer. A value that
@@ -295,6 +339,18 @@ func backgroundRequested(body map[string]any) bool {
 	}
 	background, isBool := v.(bool)
 	return !isBool || background
+}
+
+// beamSearchRequested reports whether body asks for beam search. An absent
+// field, null, or JSON false does not ask; any other value does, since vLLM may
+// coerce it to true.
+func beamSearchRequested(body map[string]any) bool {
+	v, set := FieldValue(body, FieldUseBeamSearch)
+	if !set {
+		return false
+	}
+	beamSearch, isBool := v.(bool)
+	return !isBool || beamSearch
 }
 
 // arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller

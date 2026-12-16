@@ -11,6 +11,9 @@ Tracks real-time in-flight request and token counts per endpoint by hooking into
 ## Behavior
 
 - **Prefix Cache Discounting**: Automatically detects if an endpoint has a prefix cache hit (via `PrefixCacheMatchInfo`). Only the **uncached** portion of the prompt is added to the in-flight token counter, providing a more accurate estimate of the actual compute load. The discount uses the cached block count, so a block cached in CPU RAM counts the same as one in GPU memory.
+    - A request that asks for prompt logprobs gets no discount, since vLLM then computes the whole prompt: one that sets `prompt_logprobs` (or `prompt_logprob_token_ids` on the generate API), a Completions request with `echo` and `logprobs`, or a non-streaming Chat Completions request with `echo`.
+    - The encode and prefill stages of a disaggregated request are sent without these fields and keep the discount.
+    - A beam search request, a generate request that sets `sampling_params.skip_reading_prefix_cache`, and a request to an endpoint labeled with a non-vLLM `llm-d.ai/engine-type` keep the discount. Only JSON bodies are inspected.
 - **Token Release Timing**: 
     - If `addEstimatedOutputTokens` is `false` (default): For streaming requests, all tokens are released as soon as the first chunk of the response is received (`StartOfStream`), as the prefill compute is complete. For non-streaming requests (or as a safety net), tokens are released when the response completes (`EndOfStream`).
     - If `addEstimatedOutputTokens` is `true`: The prompt portion is released at `StartOfStream` (for streaming) or `EndOfStream`, and the estimated output portion is released only when the response completes (`EndOfStream`).
