@@ -6,7 +6,7 @@ Trains XGBoost models via a sidecar and generates per-endpoint TTFT/TPOT predict
 
 ## Interfaces
 
-DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, StateDumper, ProducerPlugin, ConsumerPlugin
+DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, RequestAbandoned, StateDumper, ProducerPlugin, ConsumerPlugin
 
 ## Responsibilities
 
@@ -72,7 +72,7 @@ ensuring TPOT doesn't affect scoring, admission, or tier classification for pref
 | File | Purpose |
 |------|---------|
 | `plugin.go` | Struct, factory, config, per-request context, queue helpers |
-| `requestcontrol_hooks.go` | PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor hooks |
+| `requestcontrol_hooks.go` | PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, RequestAbandoned hooks |
 | `dataproducer_hooks.go` | Produce, Produces, Consumes |
 | `training.go` | buildTrainingEntry, buildPredictionRequest, bulkPredict |
 | `prediction.go` | generatePredictions, validatePrediction, TPOT neutralization |
