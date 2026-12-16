@@ -462,6 +462,16 @@ func generateContentParts(reqCtx *pipeline.RequestContext) ([]map[string]any, er
 	return parts, nil
 }
 
+// HasMediaParts reports whether the prompt contains media parts.
+func HasMediaParts(reqCtx *pipeline.RequestContext) bool {
+	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if !mayContainMedia(reqCtx.Body, apiType) {
+		return false
+	}
+	items, ok := promptItems(reqCtx.Body, apiType)
+	return ok && len(collectMediaParts(items, apiType)) != 0
+}
+
 // clientMediaParts groups the media parts of the client's own request body.
 func clientMediaParts(reqCtx *pipeline.RequestContext) map[reqcommon.Modality][]mediaPart {
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
