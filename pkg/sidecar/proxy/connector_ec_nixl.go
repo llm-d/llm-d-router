@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -40,6 +39,7 @@ import (
 // Missing/non-object/empty ec_transfer_params is warn-and-skip.
 func (s *Server) fanoutEncoderCollect(
 	ctx context.Context,
+	baseReq *http.Request,
 	originalRequest map[string]any,
 	encoderHostPorts []string,
 	requestID string,
@@ -57,8 +57,10 @@ func (s *Server) fanoutEncoderCollect(
 		paramsMu    sync.Mutex
 		contributed int
 	)
-	err := s.fanoutEncoder(ctx, originalRequest, items, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
-		var encoderResponse map[string]any
+	err := s.fanoutEncoder(ctx, baseReq, originalRequest, items, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
+		var encoderResponse struct {
+			ECTransferParams any `json:"ec_transfer_params"`
+		}
 		if err := json.Unmarshal(pw.bodyBytes(), &encoderResponse); err != nil {
 			return fmt.Errorf("failed to parse encoder response for item %d: %w", idx, err)
 		}
@@ -68,8 +70,8 @@ func (s *Server) fanoutEncoderCollect(
 				"requestID", requestID,
 				logBodyBytesKey, len(pw.bodyBytes()))
 		}
-		ec, ok := encoderResponse[reqcommon.FieldECTransferParams]
-		if !ok || ec == nil {
+		ec := encoderResponse.ECTransferParams
+		if ec == nil {
 			logger.V(logging.DEBUG).Info("missing ec_transfer_params field in encoder response",
 				"item", idx, "requestID", requestID)
 			return nil
@@ -121,7 +123,7 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
 
-	reqUUID, err := uuid.NewUUID()
+	requestID, err := requestIDFor(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -129,12 +131,11 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 		}
 		return
 	}
-	requestID := reqUUID.String()
 
 	// Step 1: fan out to encoders, collect per-image ec_transfer_params.
 	if len(encodeEndPoints) > 0 {
 		encodeStart := time.Now()
-		params, contributed, total, err := s.fanoutEncoderCollect(r.Context(), body, encodeEndPoints, requestID, apiType)
+		params, contributed, total, err := s.fanoutEncoderCollect(r.Context(), r, body, encodeEndPoints, requestID, apiType)
 		if err != nil {
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(jsonErrorForLog(err), "encoder processing failed", "requestID", requestID)

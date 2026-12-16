@@ -3,7 +3,7 @@
 **Type:** `metrics-data-source`
 
 > [!NOTE]
-> This plugin is enabled by default together with `core-metrics-extractor`. You do not need to explicitly declare it in your configuration, but it can be disabled if metrics collection is unnecessary.
+> This plugin is enabled by default together with `core-metrics-extractor`. You do not need to explicitly declare it in your configuration, but it can be disabled if metrics collection is unnecessary. It is not injected when the config has a `multicluster-metrics-data-source`.
 
 The Metrics Data Source is a data layer plugin that polls a Prometheus-compatible metrics endpoint of a model server and parses the response into a structured format for extraction.
 
@@ -40,6 +40,14 @@ The plugin config supports:
     base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
     `metricsStalenessThreshold` of the
     [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
+-   `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same scrape URL
+    share one scrape per TTL (e.g. `"500ms"`), and coalesces concurrent scrapes of that URL.
+    Use it on a data-parallel pool with several ranks behind one port (see
+    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)),
+    so the model server is scraped once per TTL instead of once per rank; each rank still
+    reads its own series from the shared payload. Requires `interval` and must be shorter
+    than it; `interval` is rounded to the base tick, so leave headroom. Omit to scrape every
+    endpoint separately.
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far
@@ -49,6 +57,16 @@ The plugin config supports:
     extractor makes the source parse the whole response. A family is named as it appears in
     the `# TYPE` line: a counter by its `_total` name, a histogram or summary by its base name,
     which keeps its `_bucket`, `_sum` and `_count` samples.
+-   `filterByQueryParam` (bool, default false): Appends repeated Prometheus `name[]` query
+    parameters derived from bound `FamilyReader` extractors (unioned with `families`) to each
+    scrape URL so supporting endpoints serialize only requested metrics. Note that
+    `prometheus_client` filters by sample name (gauges and `_total` counters match directly;
+    histograms/summaries also need their `_bucket`/`_sum`/`_count` sample names in `families`).
+    When an opaque extractor without `FamilyReader` is bound and `families` is empty, query
+    filtering is disabled automatically. If a filtered scrape returns an empty HTTP 200 payload
+    (for example, multiprocess Prometheus servers without `support_collectors_without_names=True`),
+    the source falls back to an unfiltered scrape and remembers that fallback per base scrape URL
+    for 5 minutes before re-probing.
 
 ### Example Configuration
 

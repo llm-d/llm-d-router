@@ -18,18 +18,22 @@ limitations under the License.
 package requesthandling
 
 import (
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
-// TerminationCause labels how a dispatched request's response stream ended. Observers that learn
-// from response records need it to tell a complete observation from a truncated one: a stream cut
+// TerminationCause labels how a request that reached PreRequest ended. Observers that learn from
+// response records need it to tell a complete observation from a truncated one: a stream cut
 // short by a disconnect or an eviction reports only the tokens emitted before the cut. Requests
 // whose response processing is skipped never observe completion, so their records always carry
-// TerminationCauseNotObserved.
+// TerminationCauseNotObserved. A request the EPP answered itself was not dispatched, so its
+// record carries TerminationCauseAnswered and no response data.
 type TerminationCause string
 
 const (
@@ -48,6 +52,9 @@ const (
 	// classified: a half-close that reaches the EPP before its cancellation propagates, or an
 	// EPP-side failure.
 	TerminationCauseError TerminationCause = "error"
+	// TerminationCauseAnswered is a request the EPP answered itself without forwarding it to a
+	// model server, such as a conditional-decode cache miss.
+	TerminationCauseAnswered TerminationCause = "answered"
 	// TerminationCauseNotObserved is a request whose route skips response processing: the EPP
 	// stops processing the stream after routing and never sees the response.
 	TerminationCauseNotObserved TerminationCause = "not-observed"
@@ -77,6 +84,10 @@ type Response struct {
 	// was generated; ParsedResponse documents which parsers count and how the
 	// count deviates from the token count.
 	StreamedEvents int
+	// ResponseSizeBytes is the number of response body bytes received from the model server,
+	// before any rewriting. Set only at end of stream. A stream that ends early reports the
+	// bytes received before it ended.
+	ResponseSizeBytes int
 	// TerminationCause labels how the stream ended.
 	TerminationCause TerminationCause
 	// Completion is set only on the end-of-stream call; see ParsedResponse.
@@ -95,4 +106,54 @@ type Response struct {
 	// DynamicMetadata is a map of metadata that can be passed to the Envoy. It is populated into the dynamic
 	// metadata when processing ProcessingResponse_RequestHeaders.
 	DynamicMetadata *structpb.Struct
+}
+
+// ChargedTokens returns the prompt and completion token counts that usage-based accounting
+// charges for this response. Reported usage is used when present, with a negative count read
+// as absent. When the completion count is missing and the response streamed events, the event
+// count stands in for it and, if the prompt count is missing too, so does the tokenized prompt
+// count that body carries. A response no parser reads, such as one on a passthrough route,
+// reports neither usage nor events: its observed size stands in for the output and the request
+// size for the prompt, unless it is an error response, whose body is not output. A nil response
+// charges no tokens.
+//
+// The tokenized count is read from the body rather than declared as a data dependency: the token
+// producer runs after flow control, so a flow-control policy cannot declare it. The body carries
+// the count at end of stream when a token producer ran.
+func (r *Response) ChargedTokens(body *fwkrequest.InferenceRequestBody, requestSizeBytes int) (promptTokens, completionTokens int) {
+	if r == nil {
+		return 0, 0
+	}
+	promptTokens, completionTokens = max(r.Usage.PromptTokens, 0), max(r.Usage.CompletionTokens, 0)
+	if completionTokens == 0 && r.StreamedEvents > 0 {
+		completionTokens = r.StreamedEvents
+		if promptTokens == 0 && body != nil {
+			promptTokens = body.TokenizedRequest.TokenCount()
+		}
+	} else if promptTokens == 0 && completionTokens == 0 && r.ResponseSizeBytes > 0 && !r.isErrorResponse() {
+		completionTokens = max(r.ResponseSizeBytes/fwkrequest.BytesPerToken, 1)
+		if body != nil {
+			promptTokens = body.TokenizedRequest.TokenCount()
+		}
+		if promptTokens == 0 && requestSizeBytes > 0 {
+			promptTokens = max(requestSizeBytes/fwkrequest.BytesPerToken, 1)
+		}
+	}
+	return promptTokens, completionTokens
+}
+
+// isErrorResponse reports whether the response headers carry a status other than a 2xx HTTP
+// status or an OK gRPC status. A status that is not a number counts as an error.
+func (r *Response) isErrorResponse() bool {
+	status := r.Headers[reqcommon.PseudoHeaderStatus]
+	if status == "" {
+		status = r.Headers[reqcommon.HeaderStatus]
+	}
+	if status != "" {
+		if code, err := strconv.Atoi(status); err != nil || code < 200 || code >= 300 {
+			return true
+		}
+	}
+	grpcStatus := r.Headers[grpcframe.HeaderStatus]
+	return grpcStatus != "" && grpcStatus != grpcframe.StatusOK
 }

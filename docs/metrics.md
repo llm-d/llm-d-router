@@ -38,7 +38,9 @@ for the legacy EPP names that remain available.
 ### Router pod / EPP
 
 The EPP serves its controller-runtime registry at `/metrics` on the metrics port (default `9090`,
-configurable with `--metrics-port`). This endpoint contains the EPP metrics and all collectors
+configurable with `--metrics-port`). It listens on all interfaces unless `--metrics-bind-address`
+names an IP address such as `127.0.0.1`. Prometheus and the metrics Service reach the pod IP, so a
+loopback address hides the endpoint from them. This endpoint contains the EPP metrics and all collectors
 registered by EPP plugins, including the embedded KV-cache collectors. Metric authentication is
 configurable via `--metrics-endpoint-auth` (default `true`). TLS is a separate setting, configurable
 via `--metrics-cert-dir`; mutual TLS additionally requires `--metrics-client-ca-file`.
@@ -103,26 +105,39 @@ ALPHA. Labels are listed in each metric table.
 
 Client-derived label values are cardinality-bounded on EPP metrics that use them. `model_name` and
 `target_model_name` from the request body share a cap of 1000 distinct values. Model names configured
-through InferenceModelRewrite rules never fold to `other`.
+through InferenceModelRewrite rules are pinned and keep their own labels even when the
+individual or combination limit is full.
 
 The `fairness_id` label, populated from the `x-llm-d-inference-fairness-id` header, an agent
 identity, or their composition `<tenant>/<session>` when `requestHandler.composeFairnessIDs` is
 enabled and a request carries both, has a cap that defaults to 1000 distinct values. Configure it with
 `--fairness-id-metric-label-limit`; setting it to 0 collapses every `fairness_id` to `other`. Caps
 apply over the lifetime of the process. Once a cap is reached, new values are reported as `other`.
-A value longer than 256 bytes, or one that is not valid UTF-8, is always reported as `other`.
-`default-flow`, the ID given to requests that have none, keeps its own label unless the limit is 0.
-So does each fairness ID named in the `flowWeights` table of a configured
+A fairness ID longer than 256 bytes is replaced before flow control, metrics and tracing see it: it
+keeps a prefix of the ID followed by `~sha256:` and the SHA-256 of the whole ID, 256 bytes in all, and
+is then labeled like any other value. A value that is not valid UTF-8 is always reported as `other`.
+Unless the fairness ID limit is 0, pinned IDs keep their own label under both limits.
+These include `default-flow`, the ID given to requests that have none, and each fairness ID
+named in the `flowWeights` table of a configured
 `weighted-fair-share-fairness-policy`, except a key named `other` and a key the rule above always
-reports as `other` (longer than 256 bytes or not valid UTF-8). These IDs do not count against
+reports as `other` (not valid UTF-8). A key longer than 256 bytes never matches, since a longer
+request ID is replaced as described above. These IDs do not count against
 the cap: each one adds a label value on top of it. The table is matched on the whole fairness ID,
 so a tenant key does not cover composed `<tenant>/<session>` IDs. At startup the EPP logs the
 limit and the number of pinned IDs (`pinnedFairnessIDs`).
 These bounds apply whether or not the `flowControl` feature gate is enabled. When Flow Control is
-enabled, its series for a `fairness_id` are removed when the corresponding flow is garbage collected.
+enabled, it removes idle series for a `fairness_id` when the corresponding flow is garbage collected.
 Composed IDs make the label session-granular for tenant-stamped traffic, so a pool that enables
 `requestHandler.composeFairnessIDs` should size the cap for its session churn rather than its
 tenant count.
+
+EPP request metrics and the Flow Control queue size, queue bytes and queue duration metrics
+share a limit of 1,023 distinct combinations of `model_name`, `target_model_name` and
+`fairness_id` across all API surfaces. Enqueue duration uses only the fairness ID limit.
+Combinations containing only pinned, empty or `other` values take no slots. Once the limit
+fills, new combinations report each unpinned, nonempty model and fairness label as `other`.
+Queries that filter on those labels can omit some traffic. All other labels retain their values,
+including API surface, priority, outcome, reason and error code.
 
 ### Request and latency
 
@@ -261,6 +276,7 @@ whose body reached the EPP and whose ending the EPP observes.
 | `rejected` | Dropped before it reached a model server. | The `x-llm-d-request-dropped-reason` value sent to the client, for example `rejected-saturated` or `rejected-flow-limit`. |
 | `evicted` | Dispatched, then evicted to free capacity. | The dropped-reason value, for example `evicted`. |
 | `cancelled` | The stream was torn down before the response finished, usually because the client disconnected, either while queued or after dispatch. | `rejected-context-cancelled` if the client left while queued, otherwise empty. |
+| `deferred` | The EPP answered 204 without forwarding the request. The conditional-decode gate does this on a cache miss. Not counted in `llm_d_epp_request_error_total` or `llm_d_epp_request_total`. | Why the EPP answered: `cache_miss` for the conditional-decode gate. |
 | `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event in a streamed response, classified by the status the event names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
 
 When more than one applies, `evicted` wins over the error that ends the stream, and an error or a
@@ -1002,7 +1018,7 @@ keeps its InferenceObjective priority.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size`, `rejected_daily` or `rejected_rate`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily`, `concurrency` or `rate`) and is empty within the contract. `served_class` is empty for rejections. |
+| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size`, `rejected_daily`, `rejected_rate`, `rejected_input_rate` or `rejected_uncached_rate`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily`, `concurrency`, `rate`, `input_rate` or `uncached_rate`) and is empty within the contract. `served_class` is empty for rejections. |
 | `llm_d_epp_qos_contract_charged_tokens_total` | Counter | `team`, `served_class` | Weighted tokens charged after refunds. |
 | `llm_d_epp_qos_contract_inflight_requests` | Gauge | `team` | Requests counted against the concurrency commit. |
 
@@ -1024,6 +1040,27 @@ of attainment ratios over that histogram. `streaming` has the same meaning as on
 `llm_d_epp_request_outcome_total`; the plugin counts only dispatched requests, so its totals are not
 expected to match that counter's. The plugin README carries PromQL for percentiles, threshold
 fractions and failure ratios.
+
+### Heavy hitters
+
+These metrics are owned by the `heavy-hitter-tracker` response plugin and are registered only when
+it is configured. They report the fairness IDs carrying the highest token-weighted load over a
+sliding window, per EPP replica.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_heavy_hitter_weight` | Gauge | `plugin_name`, `fairness_id` | Estimated windowed load of each reported tracking key: every heavy key when `heavyThreshold` is set, otherwise the heaviest `metricTopK`. |
+| `llm_d_epp_heavy_hitter_weight_error` | Gauge | `plugin_name`, `fairness_id` | Lower-bound correction of that load: the true load is at least `weight - error`. And `weight` is within `window total / slots per slice` of the true load. |
+| `llm_d_epp_heavy_hitter_window_weight` | Gauge | `plugin_name` | Exact windowed load of all fairness IDs. |
+| `llm_d_epp_heavy_hitter_evictions_total` | Counter | `plugin_name` | Cumulative slot takeovers; a nonzero rate means the reported loads are approximate. |
+
+The `fairness_id` label carries the plugin's tracking key, built from the raw identity headers. It
+can differ from the `fairness_id` on request and flow-control series, so do not join those series
+with these on that label. These series are outside the shared `fairness_id` cap the request and
+flow-control families use: their count is bounded by the plugin's own sizing instead, every heavy
+key when `heavyThreshold` is set and `metricTopK` otherwise. The plugin README carries the cost
+function, accuracy bounds, sizing
+guidance, and the PromQL for a key's share of window load.
 
 ### Predicted latency and SLO
 
@@ -1085,6 +1122,23 @@ This Alpha plugin records requests it serves decode-only for KV compatibility.
 *   **Actionability:** A sustained rate means the prefill pool has no endpoint whose
     compatibility key the decode endpoints accept. Check the keys on both pools.
 
+#### `nixl-health-pd-decider`
+
+This Alpha plugin records requests it serves decode-only because NIXL transfers to the decode
+endpoint are failing.
+
+#### `llm_d_epp_nixl_health_prefill_declined_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `plugin_name`: the `nixl-health-pd-decider` plugin instance
+*   **Description:** Counts requests for which remote prefill was declined because the selected
+    decode endpoint was in a decline period after its engine reported failed NIXL transfers at or
+    above the configured threshold.
+*   **Actionability:** A sustained rate means KV transfers to one or more decode endpoints keep
+    failing. Compare `llm_d_epp_per_endpoint_nixl_failed_transfers_total` across decode endpoints
+    and check the NIXL path between the prefill and decode pools.
+
 #### `disaggregatedset-rollout-screener`
 
 This Alpha plugin records revision-match failures and revision-gating state.
@@ -1124,8 +1178,8 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. Priority `>= 0` and a nil request are not counted. `not_applicable` is an empty candidate list. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | Counter | `plugin_name`, `outcome` | One per sheddable `Admit` call. `outcome` is `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `admitted_small_request`, `shed_cold`, or `not_applicable`. A request that is not sheddable and a nil request are not counted. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | Gauge | `plugin_name` | Pool saturation read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ### Flow control
 
@@ -1151,6 +1205,9 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
+| `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
@@ -1317,6 +1374,35 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_resumed_queue_size`
+
+*   **Type:** Gauge
+*   **Labels:** `priority`, `inference_pool`
+*   **Description:** Current number of resumed requests actively held in the Flow Control queue.
+*   **Usage:** Tracks backlog in the resumed tier per priority band. Compare against
+    `llm_d_epp_flow_control_queue_size` to see how much queued work is waiting to resume.
+
+#### `llm_d_epp_flow_control_resumed_requests_total`
+
+*   **Type:** Counter
+*   **Labels:** `outcome` (same values as `llm_d_epp_flow_control_requests_total`), `priority`,
+    `inference_pool`
+*   **Description:** Total resumed requests processed by the Flow Control layer, incremented once per
+    resumed request after its terminal outcome is determined.
+*   **Usage:** Measures resume dispatch rate vs. capacity rejections and TTL expiries. Rising
+    `outcome="RejectedCapacity"` or `outcome="EvictedTTL"` indicates resumed traffic is saturating
+    its band before capacity reopens.
+
+#### `llm_d_epp_flow_control_resumed_request_queue_duration_seconds`
+
+*   **Type:** Histogram
+*   **Labels:** `priority`, `outcome`, `inference_pool`
+*   **Description:** Total time a resumed request spends in the Flow Control layer, from enqueue to
+    final outcome. Carries a trace exemplar when the request span is sampled.
+*   **Usage:** Compare against `llm_d_epp_flow_control_request_queue_duration_seconds` to verify
+    resumed requests drain faster than fresh arrivals and stay within KV prefix-cache residency
+    windows.
 
 ### EPP ext_proc streams
 

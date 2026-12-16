@@ -2131,3 +2131,105 @@ func TestHandler_ProcessResults_PrefillFirst(t *testing.T) {
 	assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
 	assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
 }
+
+func TestHandler_Pick_EnvelopeParsedPath(t *testing.T) {
+	ctx := t.Context()
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+
+	tests := []struct {
+		name        string
+		headers     map[string]string
+		body        *fwkrequest.InferenceRequestBody
+		wantPrefill bool
+	}{
+		{
+			name:        "vertex_chat_completions_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathChatCompletions},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_stream_raw_predict_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1beta1.PredictionService/StreamRawPredict"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathResponses},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_raw_predict_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/RawPredict"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathResponses},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_unsupported_method_decode_only",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/Predict"},
+			body:        &fwkrequest.InferenceRequestBody{},
+			wantPrefill: false,
+		},
+		{
+			name:        "vertex_nil_body_decode_only",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions"},
+			body:        nil,
+			wantPrefill: false,
+		},
+		{
+			name:        "non_pd_parsed_path_overrides_empty_wire_path",
+			headers:     map[string]string{},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathEmbeddings},
+			wantPrefill: false,
+		},
+	}
+
+	for _, tt := range tests {
+		newReq := func() *scheduling.InferenceRequest {
+			return &scheduling.InferenceRequest{
+				RequestID: "req-vertex-pd",
+				Headers:   tt.headers,
+				Body:      tt.body,
+			}
+		}
+
+		t.Run("decode_first_"+tt.name, func(t *testing.T) {
+			req := newReq()
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "",
+				newAlwaysDisaggPDDecider(), nil)
+			results := map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile: makeProfileRunResult("decode-pod"),
+			}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.Empty(t, got)
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+
+		t.Run("prefill_first_"+tt.name, func(t *testing.T) {
+			req := newReq()
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", nil, nil).
+				WithStageOrder(StageOrderPrefillFirst)
+			results := map[string]*scheduling.ProfileRunResult{}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.ElementsMatch(t, []string{defaultDecodeProfile}, profileNames(got))
+			results[defaultDecodeProfile] = makeProfileRunResult("decode-pod")
+			assert.Empty(t, h.Pick(ctx, req, profiles, results))
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+	}
+}

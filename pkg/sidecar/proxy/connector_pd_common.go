@@ -187,7 +187,9 @@ func (s *Server) runConcurrentPD(
 				}
 			}
 		}()
-		pw := &bufferedResponseWriter{}
+		// HTTP success needs only its status. The gRPC path also inspects
+		// the finish frame and trailers.
+		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq)}
 		// A prefill timeout also fails decode, which otherwise waits for this
 		// prefill's KV until the engine's own KV-wait timeout.
 		prefillTimedOut, prefillErr := s.servePrefillAttempt(prefillHandler, pw, prefillReq, func(*http.Request) {})
@@ -279,8 +281,12 @@ func (s *Server) runConcurrentPD(
 	}
 	decodeReturned = true
 	if streaming {
-		// Decode errors can end the request without waiting for prefill.
-		if decodeStatus.statusCode >= http.StatusBadRequest && deferred.commit(w) {
+		// Decode errors can end the request without waiting for prefill. A
+		// gRPC error status comes with HTTP 200, in the headers of a
+		// trailers-only response or in the trailers the writer buffers.
+		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
+		if decodeError && deferred.commit(w) {
 			cancelPrefill()
 		} else if !deferred.responseStarted() {
 			relayPrefillResult := func(pw *bufferedResponseWriter, ok bool) {
@@ -294,6 +300,10 @@ func (s *Server) runConcurrentPD(
 					return
 				}
 				if pw == nil {
+					return
+				}
+				if isVLLMGRPCRequest(r) {
+					s.relayVLLMPrefillFailure(w, r, pw, vllmPrefillOutcome{relayError: true})
 					return
 				}
 				for key, values := range pw.headers {
@@ -324,6 +334,9 @@ func (s *Server) runConcurrentPD(
 				}
 			}
 		}
+		// Decode's trailers, such as a gRPC status, are buffered when decode
+		// finished before the commit.
+		deferred.flushTrailers()
 	}
 
 	decodeDuration := time.Since(decodeStart)
@@ -366,6 +379,12 @@ type prefillFailedError struct {
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {
+	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+		log.FromContext(prefillReq.Context()).Error(prefillErr, "concurrent-dispatch prefill response rejected")
+		synth := &bufferedResponseWriter{}
+		_ = errorBadGateway(synth, prefillReq)
+		return true, synth
+	}
 	if isHTTPError(pw.statusCode) || grpcframe.HasErrorStatus(pw.headers) {
 		return true, pw
 	}

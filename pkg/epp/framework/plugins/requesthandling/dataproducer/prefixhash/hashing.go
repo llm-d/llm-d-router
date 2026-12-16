@@ -133,27 +133,25 @@ func computeBlockHashes(request *scheduling.InferenceRequest, tokens []uint32, b
 	// Length-prefixing each field keeps distinct model and salt pairs from
 	// encoding to the same bytes, so model "ab" with salt "c" and model "a"
 	// with salt "bc" no longer share a seed.
-	var seed xxhash.Digest
-	seed.Reset()
-	var seedLen [8]byte
-	writeLengthPrefixedString(&seed, seedLen[:], request.TargetModel)
-	writeLengthPrefixedString(&seed, seedLen[:], request.Body.TokenizedRequest.CacheSalt)
-	prevBlockHash := BlockHash(seed.Sum64())
+	var d xxhash.Digest
+	d.Reset()
+	var lenBuf [8]byte
+	writeLengthPrefixedString(&d, lenBuf[:], request.TargetModel)
+	writeLengthPrefixedString(&d, lenBuf[:], request.Body.TokenizedRequest.CacheSalt)
+	prevBlockHash := BlockHash(d.Sum64())
 
 	var buf [16]byte
 	for i := range count {
-		block := HashBlock{Tokens: tokens[i*blockSizeTokens : min((i+1)*blockSizeTokens, len(tokens))]}
+		blockStart := i * blockSizeTokens
+		blockEnd := min(blockStart+blockSizeTokens, len(tokens))
+		block := HashBlock{Tokens: tokens[blockStart:blockEnd]}
 		PutBlockHash(buf[:8], BlockHash(block.Hash()))
 		PutBlockHash(buf[8:], prevBlockHash)
 		features := mmFeatures
 		if len(mmFeatures) > 1 {
-			features = media.overlapping(i*blockSizeTokens, min((i+1)*blockSizeTokens, len(tokens)))
+			features = media.overlapping(blockStart, blockEnd)
 		}
-		if extra := mmBlockExtra(features, i, blockSizeTokens, len(tokens)); len(extra) > 0 {
-			var d xxhash.Digest
-			d.Reset()
-			_, _ = d.Write(buf[:])
-			_, _ = d.Write(extra)
+		if len(features) > 0 && writeMMBlockExtra(&d, buf[:], lenBuf[:], features, blockStart, blockEnd) {
 			prevBlockHash = BlockHash(d.Sum64())
 		} else {
 			prevBlockHash = BlockHash(xxhash.Sum64(buf[:]))
@@ -190,23 +188,18 @@ func (c *mmFeatureCursor) overlapping(blockStart, blockEnd int) []fwkrequest.Mul
 	return active
 }
 
-// mmBlockExtra encodes the multimodal features overlapping block index i as
-// bytes mixed into that block's hash, in token-position order. A prompt's
-// media regions hold the model's content-blind placeholder tokens -- any media
-// of the same size yields the same IDs -- so the feature hash is what
-// distinguishes blocks that span media. Each feature contributes its hash and
-// the offset at which it enters the block, length-prefixed the way the seed
-// strings are, so distinct sequences of features cannot encode to the same
-// bytes. The block's end is clamped to the prompt length, so a span past the
-// end of a partial final block is ignored, matching the featureless formula.
-func mmBlockExtra(features []fwkrequest.MultiModalFeature, block, blockSizeTokens, promptLen int) []byte {
-	if len(features) == 0 {
-		return nil
-	}
-	blockStart := block * blockSizeTokens
-	blockEnd := min(blockStart+blockSizeTokens, promptLen)
-	var out []byte
-	var lenBuf [8]byte
+// writeMMBlockExtra writes blockPrefix followed by the multimodal features
+// overlapping [blockStart, blockEnd) directly into d in token-position order,
+// reporting whether any feature contributed bytes. A prompt's media regions
+// hold the model's content-blind placeholder tokens -- any media of the same
+// size yields the same IDs -- so the feature hash is what distinguishes blocks
+// that span media. Each feature contributes its hash and the offset at which
+// it enters the block, length-prefixed the way the seed strings are, so
+// distinct sequences of features cannot encode to the same bytes. blockEnd is
+// clamped to the prompt length, so a span past the end of a partial final
+// block is ignored, matching the featureless formula.
+func writeMMBlockExtra(d *xxhash.Digest, blockPrefix, lenBuf []byte, features []fwkrequest.MultiModalFeature, blockStart, blockEnd int) bool {
+	wrote := false
 	for _, f := range features {
 		// A hashless feature carries no content identity: encoding it would
 		// contribute only position bytes and make prompts with different media
@@ -218,15 +211,18 @@ func mmBlockExtra(features []fwkrequest.MultiModalFeature, block, blockSizeToken
 		if featEnd <= blockStart || featStart >= blockEnd {
 			continue
 		}
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(f.Hash)))
-		out = append(out, lenBuf[:]...)
-		out = append(out, f.Hash...)
+		if !wrote {
+			d.Reset()
+			_, _ = d.Write(blockPrefix)
+			wrote = true
+		}
+		writeLengthPrefixedString(d, lenBuf, f.Hash)
 		// The offset is clamped to the block, so the value is in
 		// [0, blockSizeTokens); the conversion cannot overflow.
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(max(featStart, blockStart)-blockStart)) //#nosec G115 -- clamped non-negative by max(), bounded by the block size
-		out = append(out, lenBuf[:]...)
+		binary.LittleEndian.PutUint64(lenBuf, uint64(max(featStart, blockStart)-blockStart)) //#nosec G115 -- clamped non-negative by max(), bounded by the block size
+		_, _ = d.Write(lenBuf)
 	}
-	return out
+	return wrote
 }
 
 // PutBlockHash writes h into the first 8 bytes of buf in little-endian order.
