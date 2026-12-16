@@ -178,10 +178,7 @@ func decodeSGLangCacheSalt(dec *msgpack.Decoder, fields *typedEventFields) error
 	if err != nil {
 		return err
 	}
-	if msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32 {
-		if fields.hasTag {
-			return skipValue(dec)
-		}
+	if !fields.hasTag && (msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32) {
 		return decodeSGLangPositionalMetadata(dec, fields)
 	}
 	return decodeSGLangSaltString(dec, fields)
