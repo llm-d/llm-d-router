@@ -91,6 +91,7 @@ func TestServerRouteDispatch(t *testing.T) {
 		served      = "served"
 		passthrough = "passthrough"
 		local       = "local"
+		denied      = "denied"
 	)
 	tests := []struct {
 		method   string
@@ -123,8 +124,8 @@ func TestServerRouteDispatch(t *testing.T) {
 		{http.MethodPost, "/vllm.Inference/GenerateStream/", served, "/vllm.Inference/GenerateStream"},
 		{http.MethodPost, "/vllm.Inference%2FGenerateStream", served, "/vllm.Inference/GenerateStream"},
 
-		{http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", passthrough, "/sglang.api.v1.SglangService/HealthCheck"},
-		{http.MethodPost, "/vllm.Control/GetServerInfo", passthrough, "/vllm.Control/GetServerInfo"},
+		{http.MethodPost, "/sglang.api.v1.SglangService/HealthCheck", denied, ""},
+		{http.MethodPost, "/vllm.Control/GetServerInfo", denied, ""},
 		{http.MethodPut, "/generate", passthrough, "/generate"},
 		{http.MethodPost, "/generate", passthrough, "/generate"},
 		{http.MethodPost, "/generate/", passthrough, "/generate/"},
@@ -191,6 +192,10 @@ func TestServerRouteDispatch(t *testing.T) {
 			case passthrough:
 				if upstreamPath != tt.wantPath || pipelinePath != "" {
 					t.Fatalf("gateway path %q, pipeline path %q; want gateway path %q only", upstreamPath, pipelinePath, tt.wantPath)
+				}
+			case denied:
+				if rec.Code != http.StatusForbidden || pipelinePath != "" || upstreamPath != "" {
+					t.Fatalf("got %d, pipeline path %q, gateway path %q; want 403 with neither reached", rec.Code, pipelinePath, upstreamPath)
 				}
 			case local:
 				if rec.Code != http.StatusOK || pipelinePath != "" || upstreamPath != "" {

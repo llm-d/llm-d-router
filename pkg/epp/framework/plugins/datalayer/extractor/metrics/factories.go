@@ -187,7 +187,17 @@ var defaultEngineConfigs = []engineConfigParams{
 		// larger than the device pool, and the host pool holds a copy of every
 		// device page, so this gauge alone is the cache's total capacity.
 		CacheTotalTokensSpec: "sglang:hicache_host_total_tokens",
-		RankLabelName:        "dp_rank",
+		// SGLang disaggregated decode workers report the prealloc queue gauge;
+		// unified and prefill-only workers omit it.
+		CustomMetrics: []customMetricConfigParams{
+			{
+				AttributeKey: attrmetrics.SGLangDecodePreallocQueueReqsKey,
+				MetricSpec:   `sglang:num_decode_prealloc_queue_reqs{priority=""}`,
+				Aggregation:  metricAggregationSum,
+				Optional:     true,
+			},
+		},
+		RankLabelName: "dp_rank",
 	},
 	{
 		Name:                "atom",

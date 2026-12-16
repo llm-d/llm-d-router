@@ -237,6 +237,10 @@ type vllmPrefillOutcome struct {
 // extractVLLMPrefillFinishInfo validates a buffered gRPC response from prefill
 // or encoder and scans FinishInfo from the terminal GenerateResponse frame.
 func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error) (vllmPrefillOutcome, error) {
+	// Overflow clears the body, so even an upstream error cannot be relayed.
+	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+		return vllmPrefillOutcome{}, prefillErr
+	}
 	if pw == nil {
 		if prefillErr != nil {
 			return vllmPrefillOutcome{}, prefillErr
@@ -766,7 +770,9 @@ func (l *vllmSequentialPDLeg) completePrefill(
 	prefillErr error,
 	prefillSpan trace.Span,
 ) bool {
-	if prefillErr != nil && prefillCtx.Err() != nil {
+	// A client that disconnects before the prefill response makes the prefill
+	// proxy answer gRPC Unavailable itself, which is not a prefill failure.
+	if prefillCtx.Err() != nil && (prefillErr != nil || prefillAttemptFailed(pw)) {
 		prefillSpan.End()
 		return false
 	}

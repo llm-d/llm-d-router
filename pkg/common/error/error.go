@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 
@@ -171,8 +172,8 @@ type Response struct {
 	// when the canonical code has no gRPC mapping, and the transport then
 	// derives the status from StatusCode.
 	GRPCCode codes.Code
-	// Headers are the headers of the error. They do not include the content
-	// type of Body, which is always reqcommon.ContentTypeJSON.
+	// Headers are a copy of the headers of the error. They do not include the
+	// content type of Body, which is always reqcommon.ContentTypeJSON.
 	Headers map[string]string
 	// Body is the JSON error envelope of the request's API.
 	Body []byte
@@ -197,7 +198,7 @@ func FormatError(err error, apiType reqcommon.APIType, requestID string) (Respon
 	return Response{
 		StatusCode: httpCode,
 		GRPCCode:   grpcCodes[e.Code],
-		Headers:    e.Headers,
+		Headers:    maps.Clone(e.Headers),
 		Body:       body,
 	}, nil
 }

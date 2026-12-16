@@ -18,7 +18,6 @@ package steps
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -123,16 +122,16 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 	defer resp.Body.Close()
 
+	var prefillResp prefillResponse
+	if err := decodeWorkerMetadata(resp.Body, &prefillResp); err != nil {
+		return fmt.Errorf("prefill: decode response: %w", err)
+	}
+
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	if reader, ok := s.kv.(kv.PrefillResponseReader); ok {
 		if err := reader.ReadPrefillResponse(reqCtx, resp.Header); err != nil {
 			return fmt.Errorf("prefill: %w", err)
 		}
-	}
-
-	var prefillResp prefillResponse
-	if err := json.NewDecoder(resp.Body).Decode(&prefillResp); err != nil {
-		return fmt.Errorf("prefill: decode response: %w", err)
 	}
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
