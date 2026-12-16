@@ -47,6 +47,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	datasourcemocks "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -523,8 +524,9 @@ dataLayer:
 	require.NoError(t, err)
 	defer healthListener.Close()
 
-	// The metrics server binds its port by number on the wildcard address, so
-	// a listener already holding that address makes it fail to start.
+	// With no --metrics-bind-address the metrics server binds its port on the
+	// wildcard address, so a listener already holding that address makes it
+	// fail to start.
 	heldListener, err := net.Listen("tcp", ":0") //#nosec -- wildcard address, the one serveMetrics binds
 	require.NoError(t, err)
 	defer heldListener.Close()
@@ -606,7 +608,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -657,7 +659,9 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
-			go func() { errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+			go func() {
+				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
+			}()
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
 			client := &http.Client{Timeout: 2 * time.Second}
@@ -950,5 +954,78 @@ dataLayer:
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return after the context was canceled")
+	}
+}
+
+// startableSource records that the runner called its Start.
+type startableSource struct {
+	*datasourcemocks.MetricsDataSource
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *startableSource) Start(context.Context) error {
+	s.once.Do(func() { close(s.started) })
+	return nil
+}
+
+// File-discovery mode must start polling sources (e.g. HTTP cert reload) like Kubernetes mode does.
+func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	const srcType = "startable-polling-source"
+	src := &startableSource{
+		MetricsDataSource: datasourcemocks.NewDataSource(fwkplugin.TypedName{Type: srcType, Name: "src"}),
+		started:           make(chan struct{}),
+	}
+	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return src, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - {name: file-discovery, type: file-discovery, parameters: {path: %q, watchFile: false}}
+  - {name: src, type: %s}
+  - {name: extractor, type: core-metrics-extractor}
+dataLayer:
+  injectDefaults: false
+  discovery: {endpoints: {pluginRef: file-discovery}}
+  sources: [{pluginRef: src, extractors: [{pluginRef: extractor}]}]
+`, endpointsPath, srcType)
+
+	r := NewRunner()
+	var err error
+	r.grpcListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.grpcListener.Close()
+	r.healthListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.healthListener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	select {
+	case <-src.started:
+	case err := <-runErr:
+		t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("polling source was not started")
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runWithFileDiscovery did not return after context cancel")
 	}
 }

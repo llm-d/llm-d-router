@@ -23,9 +23,21 @@ plugins:
     kvEventsSourceRef: engine-events
 ```
 
-Parameters use the existing `kvevents.Config`. Per-endpoint discovery is required;
-global socket mode is unsupported. Live and snapshot ports are offset by the
-endpoint's rank. `replaySocketPort` is deprecated and ignored.
+Parameters use the existing `kvevents.Config`, plus `stampSessionID`.
+Per-endpoint discovery is required; global socket mode is unsupported. Live and
+snapshot ports are offset by the endpoint's rank. `replaySocketPort` is
+deprecated and ignored.
+
+`stampSessionID` (`bool`, optional) controls whether consumers bound to the
+source, such as `inflight-load-producer`, stamp a request-id session onto
+dispatched requests that carry no client session id. It defaults to `true` for
+vLLM (`X-Session-ID` header) and `false` for SGLang (top-level body
+`session_id`). With `--enable-session-radix-cache`, SGLang treats each distinct
+top-level `session_id` as a radix-native session whose KV references stay held
+until `release_radix_session`, which the router never sends; set
+`stampSessionID: true` on SGLang pools only when `--enable-session-radix-cache`
+is off. Requests that already carry a client-supplied session id are still
+matched without mutating the request when `stampSessionID` is `false`.
 
 The source follows endpoint lifecycle events as an extractor of the
 `endpoint-notification-source`, which it registers itself. It takes no
