@@ -482,7 +482,8 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	if !budget.tryReserve(leg.step, reserved) {
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
-	err = executeForceStream(ctx, logger, gwClient, budget, incremental, ceiling, leg, reqCtx, shape, bodySegments, bodyLen, generated, reserved, parity)
+	sizes := forceStreamSizes{bodyLen: bodyLen, generated: generated, reserved: reserved, ceiling: ceiling}
+	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, bodySegments, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
 		// The attempt failed with nothing written to the client, so the caller's
 		// pass-through re-sends the request and the pod may run it twice.
@@ -521,6 +522,18 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 	}
 }
 
+// forceStreamSizes are the byte bounds one forced attempt works within, named so
+// a call site cannot transpose them: bodyLen is the request body's length, for
+// the Responses echo allowance; generated is the reservation for the generated
+// reply, and so the scanner's frame cap; reserved is released when the attempt
+// ends; and ceiling bounds the content the reply relays, held or already sent.
+type forceStreamSizes struct {
+	bodyLen   int64
+	generated int64
+	reserved  int64
+	ceiling   int64
+}
+
 // executeForceStream sends the forced body upstream, reassembles the streamed
 // frames into one non-streaming reply, and writes that reply to the client. It
 // releases reserved, the whole reservation, on every exit; generated is the part
@@ -538,18 +551,18 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 // return so the step runs its pass-through, which can still serve the request or
 // preserve a field the fold would drop. A reply that fails to reach the client is
 // a failure, not a forced success (see writeForcedResponse).
-func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, incremental bool, ceiling int64,
-	leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, bodyLen, generated, reserved int64, parity *parityCheck) error {
-	defer budget.release(leg.step, reserved)
+func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, incremental bool,
+	sizes forceStreamSizes, leg forceStreamLeg, reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, parity *parityCheck) error {
+	defer budget.release(leg.step, sizes.reserved)
 
 	headers := forceStreamHeaders(reqCtx)
 	for k, v := range leg.headers {
 		headers[k] = v
 	}
 
-	logger.V(logutil.DEFAULT).Info("force-streaming request", "path", reqCtx.OriginalPath, "reservedBytes", reserved)
+	logger.V(logutil.DEFAULT).Info("force-streaming request", "path", reqCtx.OriginalPath, "reservedBytes", sizes.reserved)
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(headers))
+		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", sizes.bodyLen, "headers", httplog.RedactedHeaders(headers))
 	}
 
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
@@ -604,7 +617,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		reply = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
 		onFrame = reply.flush
 	}
-	err = scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyLen), ceiling, onFrame)
+	err = scanForcedResponse(resp.Body, reassembler, sizes, onFrame)
 	if reply != nil && reply.committed {
 		return finishCommitted(ctx, logger, leg.step, reqCtx, parity, reply, err)
 	}
@@ -651,7 +664,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 
 	applyForcedUsage(reqCtx, parity, reassembler.usageBlock())
 	copyUpstreamHeaders(reqCtx.ResponseWriter.Header(), upstreamHeader)
-	return writeForcedResponse(ctx, logger, leg.step, reqCtx, reassembler)
+	return writeForcedResponse(ctx, logger, leg.step, reqCtx, reply, reassembler)
 }
 
 // thinkingTypeDisabled is the Anthropic Messages thinking.type that turns
@@ -860,9 +873,15 @@ func initialScanBuf(frameCap int) int {
 // frame that fills a frame of content is sent and released before the held-bytes
 // total is checked; the ceiling still counts that sent content, so sending does
 // not let the reply exceed it. onFrame's error ends the scan.
-func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, echoBytes, ceiling int64, onFrame func() error) error {
+func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStreamSizes, onFrame func() error) error {
 	scanner := bufio.NewScanner(r)
-	frameCap := maxFrameBytes(reassembler.shape, generated, echoBytes)
+	// The frame cap follows the relayed-content ceiling, not the smaller one-frame
+	// reservation: an incremental reply must accept every upstream line buffered
+	// delivery accepted, or a coalesced chunk or a batched token-id frame would
+	// trip bufio.ErrTooLong and fall back, re-sending the request, or abort on a
+	// frame buffered delivery served. The two bounds are equal outside
+	// incremental mode.
+	frameCap := maxFrameBytes(reassembler.shape, sizes.ceiling, responsesEchoBytes(reassembler.shape, sizes.bodyLen))
 	start := initialScanBuf(frameCap)
 	if onFrame != nil {
 		start = min(start, forceStreamFrameScanStartBytes)
@@ -906,7 +925,7 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 		// The ceiling is charged against relayed content, held or already sent,
 		// so an incremental reply cannot relay a stream of unbounded length; for
 		// buffered delivery nothing is released, so this is the held-bytes check.
-		if reassembler.relayedBytes() > ceiling {
+		if reassembler.relayedBytes() > sizes.ceiling {
 			return errForceStreamCeiling
 		}
 	}
@@ -944,10 +963,11 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 // writeForcedResponse encodes the reassembled reply and writes it to the client as
 // one non-streaming JSON response. An encoding failure returns a plain error
 // before any write, so the server answers a clean 502.
-func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, reassembler *sseReassembler) error {
-	payload, err := reassembler.encodeReply()
+func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext,
+	reply *incrementalReply, reassembler *sseReassembler) error {
+	payload, err := forcedReplyPayload(step, reply, reassembler)
 	if err != nil {
-		return fmt.Errorf("%s: force-stream marshal response: %w", step, err)
+		return err
 	}
 
 	w := reqCtx.ResponseWriter
@@ -969,6 +989,27 @@ func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, r
 	coordmetrics.IncForceStreamTotal(reqCtx.Model, step, coordmetrics.ForceStreamResultForced)
 	logger.V(logutil.DEFAULT).Info("force-stream complete", "bytes", len(payload))
 	return nil
+}
+
+// forcedReplyPayload is the whole reply's bytes for a response that never
+// committed, so it is written as buffered delivery writes it, with a
+// Content-Length. An incremental reply has already encoded its bytes into the
+// stream and released them from the reassembler, so it finishes the drain and
+// takes them; buffered delivery encodes the reassembler once. Both produce the
+// same bytes (see replyStream).
+func forcedReplyPayload(step string, reply *incrementalReply, reassembler *sseReassembler) ([]byte, error) {
+	if reply == nil {
+		payload, err := reassembler.encodeReply()
+		if err != nil {
+			return nil, fmt.Errorf("%s: force-stream marshal response: %w", step, err)
+		}
+		return payload, nil
+	}
+	reply.stream.drain(true)
+	if reply.stream.e.err != nil {
+		return nil, fmt.Errorf("%s: force-stream marshal response: %w", step, reply.stream.e.err)
+	}
+	return reply.stream.take(), nil
 }
 
 // incrementalReply sends a forced reply to the client in pieces as its frames
@@ -996,10 +1037,15 @@ func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *s
 // finish), so a reply shorter than one frame reaches the client no earlier
 // than buffered delivery's.
 func (ir *incrementalReply) flush() error {
-	if ir.stream.pendingBytes() < forceStreamFrameBytes {
+	// Encode every frame so the bytes the reply holds sit in the buffer, then send
+	// once a frame has accumulated. The gate measures the encoded bytes:
+	// encoding/json escapes <, > and & to six bytes each, so the decoded content
+	// pendingBytes reports would understate what the reply holds and the
+	// reservation accounts for.
+	ir.stream.drain(false)
+	if len(ir.stream.e.buf) < forceStreamFrameBytes {
 		return nil
 	}
-	ir.stream.drain(false)
 	return ir.write()
 }
 

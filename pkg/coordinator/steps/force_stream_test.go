@@ -2232,7 +2232,7 @@ func TestScanForcedResponse_CRLFFraming(t *testing.T) {
 		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n" +
 		"data: [DONE]\r\n\r\n"
 	r := newSSEReassembler(sseShapeChat, 1)
-	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, 1<<20, 0, 1<<20, nil))
+	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, forceStreamSizes{generated: 1 << 20, ceiling: 1 << 20}, nil))
 
 	choices := decodedReply(t, r)["choices"].([]any)
 	require.Len(t, choices, 1)
@@ -2321,7 +2321,7 @@ func TestScanForcedResponse_TerminalMarker(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(tc.shape, 1)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0, 1<<20, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{generated: 1 << 20, ceiling: 1 << 20}, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -2353,7 +2353,7 @@ func TestScanForcedResponse_TerminalMarker_MultipleChoices(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(sseShapeChat, 2)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0, 1<<20, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{generated: 1 << 20, ceiling: 1 << 20}, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -3642,7 +3642,7 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 			body:        map[string]any{"model": "m", "stream": false, "token_ids": []any{1, 2, 3}},
 			stream: fillStream(
 				[]string{`{"request_id":"g","choices":[{"index":0,"token_ids":[576,9396]}]}`},
-				`{"request_id":"g","choices":[{"index":0,"token_ids":[`+tokenIDs+`]}]}`,
+				`{"request_id":"g","choices":[{"index":0,"token_ids":[`+tokenIDs+","+tokenIDs+","+tokenIDs+","+tokenIDs+`]}]}`,
 				`{"request_id":"g","choices":[{"index":0,"token_ids":[374],"finish_reason":"length"}]}`,
 				"[DONE]"),
 		},
@@ -3805,7 +3805,6 @@ func TestForceStreamIncremental_AbortsAfterCommit(t *testing.T) {
 		{"error_frame", fillStream(committingHead, committingFill, `{"error":{"message":"engine died","type":"server_error","code":500}}`, "[DONE]")},
 		{"lossy_frame", fillStream(committingHead, committingFill, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}`, "[DONE]")},
 		{"truncated", fillStream(committingHead, committingFill)},
-		{"frame_larger_than_hold", fillStream(committingHead, committingFill, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, strings.Repeat("x", 19<<10)), "[DONE]")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -4245,11 +4244,16 @@ func TestForceStreamDelivery_Reservation(t *testing.T) {
 // frame an incremental reply reserves. Before the first content byte nothing is
 // written, so the request falls back as error_ceiling and the pass-through
 // serves it.
-func TestForceStreamIncremental_FrameLargerThanHold(t *testing.T) {
-	big := strings.Repeat("x", forceStreamFrameBytes+forceStreamBaseOverheadBytes+forceStreamPerChoiceOverheadBytes)
+// TestForceStreamIncremental_FramePastCeiling covers a frame past the
+// relayed-content ceiling. The scanner's line cap follows the ceiling, not the
+// smaller one-frame reservation, so a frame larger than the ceiling trips
+// bufio.ErrTooLong: before any content byte it is error_ceiling and falls back.
+func TestForceStreamIncremental_FramePastCeiling(t *testing.T) {
+	// max_tokens 16 reserves about 2.8KiB, so a 4KiB frame is past the ceiling.
+	big := strings.Repeat("x", 4<<10)
 	stream := sse(fmt.Sprintf(`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":%q}}]}`, big), "[DONE]")
 	outcome := runDelivery(t, forceStreamDeliveryIncremental, reqcommon.PathChatCompletions,
-		map[string]any{"model": "m", "stream": false, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}, stream)
+		map[string]any{"model": "m", "stream": false, "max_tokens": 16, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}, stream)
 
 	require.Equal(t, map[string]float64{coordmetrics.ForceStreamResultErrorCeiling: 1}, outcome.results)
 	require.EqualValues(t, 2, outcome.calls, "the forced attempt, then the pass-through")
