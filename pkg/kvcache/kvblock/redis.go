@@ -79,6 +79,10 @@ type RedisIndex struct {
 
 var _ Index = &RedisIndex{}
 
+// isShared reports that every process loading this Redis index sees the same
+// entries.
+func (*RedisIndex) isShared() bool { return true }
+
 // pruneEngineKeyScript atomically deletes each engine key mapping whose
 // associated request key hashes are all empty. This prevents a TOCTOU race
 // where a concurrent Add could insert into a request key between checking and

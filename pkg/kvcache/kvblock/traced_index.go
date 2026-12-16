@@ -45,6 +45,8 @@ func NewTracedIndex(next Index) Index {
 	return t
 }
 
+func (t *tracedIndex) isShared() bool { return IsSharedIndex(t.next) }
+
 // WithoutTracing returns the index NewTracedIndex wrapped, or index itself
 // when it is not a traced index.
 func WithoutTracing(index Index) Index {

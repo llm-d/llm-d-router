@@ -378,7 +378,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 		adapter:         adapter,
 		groupCatalog:    kvblock.NewGroupCatalog(),
 		cacheFormats:    kvblock.NewCacheFormatCatalog(),
-		dedup:           newEventDedupFilter(),
+		dedup:           newEventDedupFilterForIndex(index),
 		anchors:         newPartialBlockAnchors(),
 		tracer:          newEventTracer(cfg.Tracing),
 		replayLimiter:   semaphore.NewWeighted(int64(maxConcurrentReplays)),
@@ -1393,7 +1393,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// Reference-count duplicate removes: vLLM chunk-mode offloading can
 			// re-announce a shared constituent hash across overlapping chunks, so
 			// only forward a hash to the index once no outstanding store still
-			// references it. Unknown hashes pass through (Evict is a no-op).
+			// references it. Unknown hashes pass through for a process-local
+			// index (Evict is a no-op); a shared index suppresses them because
+			// another replica may still hold the block.
 			removeScope := blockScope{
 				podIdentifier:    podIdentifier,
 				deviceTier:       deviceTier,
