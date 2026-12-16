@@ -110,7 +110,7 @@ func TestEppWorkloadGKNN(t *testing.T) {
 		// Not truncated to "igw" as a Deployment name would be.
 		{name: "statefulset", podName: "igw-epp-0", wantName: "igw-epp", wantKind: statefulSet},
 		{name: "statefulset ordinal 12", podName: "igw-epp-12", wantName: "igw-epp", wantKind: statefulSet},
-		{name: "unparsable", podName: "epp", wantErr: "--pool-name"},
+		{name: "unparsable", podName: "epp", wantErr: "failed to parse"},
 		{name: "no POD_NAME", podName: "", wantErr: "POD_NAME"},
 	}
 	for _, tt := range tests {
@@ -120,7 +120,6 @@ func TestEppWorkloadGKNN(t *testing.T) {
 			gknn, err := eppWorkloadGKNN("models")
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
-				require.ErrorContains(t, err, "--pool-name")
 				return
 			}
 			require.NoError(t, err)
@@ -150,6 +149,25 @@ func TestPluginDiscoveryGKNN(t *testing.T) {
 	gknn, err = pluginDiscoveryGKNN("igw-epp", "models")
 	require.NoError(t, err, "--pool-name needs no POD_NAME, as when running with --kubeconfig")
 	require.Equal(t, "igw-epp", gknn.Name)
+
+	_, err = pluginDiscoveryGKNN("", "models")
+	require.ErrorContains(t, err, "POD_NAME")
+	require.ErrorContains(t, err, "set --pool-name", "a discovery plugin accepts --pool-name as the EPP name")
+}
+
+// With --endpoint-selector, --pool-name is rejected, so a POD_NAME error must not
+// suggest it.
+func TestEndpointSelectorGKNNErrorHint(t *testing.T) {
+	selector := labels.SelectorFromSet(labels.Set{"app": "vllm"})
+	for _, podName := range []string{"", "epp"} {
+		t.Run("POD_NAME="+podName, func(t *testing.T) {
+			t.Setenv("NAMESPACE", "")
+			t.Setenv("POD_NAME", podName)
+			_, err := extractGKNN("", "", "models", selector)
+			require.ErrorContains(t, err, "Downward API")
+			require.NotContains(t, err.Error(), "--pool-name")
+		})
+	}
 }
 
 func TestNotificationCacheOverride(t *testing.T) {

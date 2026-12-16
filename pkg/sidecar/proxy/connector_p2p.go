@@ -229,14 +229,16 @@ func (l *httpSequentialPDLeg) runPrefill(prefillCtx context.Context, prefillHand
 
 func (l *httpSequentialPDLeg) completePrefill(prefillCtx context.Context, w http.ResponseWriter, r *http.Request, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) bool {
 	logger := log.FromContext(r.Context())
+	// A client that disconnects during prefill fails it without a prefill
+	// failure: the prefill proxy answers 502 itself before the response headers
+	// and aborts the body copy after them.
+	if prefillCtx.Err() != nil && (prefillErr != nil || isHTTPError(pw.statusCode)) {
+		logger.V(logging.DEFAULT).Info("client disconnected during prefill")
+		prefillSpan.End()
+		return false
+	}
 	if prefillErr != nil {
 		defer prefillSpan.End()
-		// The reverse proxy also aborts the prefill body copy when the client
-		// disconnects, which is not a prefill failure.
-		if prefillCtx.Err() != nil {
-			logger.V(logging.DEFAULT).Info("client disconnected during prefill")
-			return false
-		}
 		observeStageError(r.Context(), routing.StagePrefill)
 		prefillSpan.SetStatus(codes.Error, "prefill request failed")
 		logger.Error(prefillErr, "prefill request failed", "status", pw.statusCode)

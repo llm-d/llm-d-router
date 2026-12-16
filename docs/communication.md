@@ -164,12 +164,13 @@ An entry's absolute position in the slice carries no meaning on its own: every s
 
 Sends the request body to the rendering/tokenization service. Returns the full tokenized prompt and (for chat completions or responses with images) per-image metadata: hashes, placeholder positions, and kwargs.
 
-The render step routes to one of three upstream paths depending on the original client request:
+The render step routes to one of four upstream paths depending on the original client request:
 
 | Original client path     | Render endpoint                              | Skipped when                                  |
 |--------------------------|----------------------------------------------|-----------------------------------------------|
 | `/v1/chat/completions`   | `POST <rendering_service_address>/v1/chat/completions/render` | never                                         |
 | `/v1/responses`          | `POST <rendering_service_address>/v1/responses/render` | never                                         |
+| `/v1/messages`           | `POST <rendering_service_address>/v1/messages/render` | never                                         |
 | `/v1/completions`        | `POST <rendering_service_address>/v1/completions/render`      | `prompt` is already a token array (`[]uint32`)   |
 
 Batched completions prompts (`[]string` and `[][]uint32`) are rejected by the coordinator before the upstream call.
@@ -1358,10 +1359,10 @@ The coordinator uses the `x-llm-d-epp-profile` HTTP header to identify the pipel
 
 | Stage             | x-llm-d-epp-profile Header Value | Request Path              |
 |-------------------|----------------------|---------------------------|
-| Encode            | `encode`             | `/v1/chat/completions` |
-| Prefill           | `prefill`            | `/v1/chat/completions`, `/v1/completions`, or `/inference/v1/generate` |
-| Decode            | `decode`             | `/v1/chat/completions`, `/v1/completions`, or `/inference/v1/generate` |
-| Conditional-Decode| `decode`             | `/v1/chat/completions`, `/v1/completions`, or `/inference/v1/generate` |
+| Encode            | `encode`             | `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
+| Prefill           | `prefill`            | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
+| Decode            | `decode`             | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
+| Conditional-Decode| `decode`             | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
 
 For encode and prefill, the request path matches the user's original endpoint when `worker_format` is `passthrough`, or `/inference/v1/generate` when `worker_format` is `tokens`. Decode and conditional-decode always forward on the client's original path regardless of `worker_format`.
 

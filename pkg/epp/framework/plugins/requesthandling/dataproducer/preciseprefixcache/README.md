@@ -223,3 +223,25 @@ Set `kvEventsSourceRef` to the name of a
 decoded batches it shares with other consumers. The source owns the subscriptions
 and their recovery. Startup fails when the name matches no plugin, when the named
 plugin is of another type, or when `kvEventsConfig` is set alongside the reference.
+
+### SGLang disaggregated decode
+
+An SGLang decode worker (`--disaggregation-mode decode`) disables its radix
+cache by default and publishes no KV events. Start decode workers with
+`--disaggregation-decode-enable-radix-cache` and
+`--kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:<socketPort>","topic":"kv@<model-name>"}'`
+(using `kv@<pod-id>@<model-name>` for `zmqEndpoint`) so transferred prefixes
+enter the decode radix tree and emit `BlockStored` and `BlockRemoved` events,
+and set `engineType: sglang` on the `kv-events-source` (or
+`kvEventsConfig.engineType: sglang` when the producer manages its own
+subscriptions). See the
+[SGLang server arguments reference](https://docs.sglang.io/docs/advanced_features/server_arguments)
+for current `--disaggregation-decode-enable-radix-cache` compatibility limits
+and `--kv-events-config` options.
+
+Decode radix caching lets a matched decode worker skip re-transferring cached
+prefix pages from prefill, while SGLang decode workers reject requests that
+carry no bootstrap room id with HTTP 400. Keep `always-disagg-pd-decider` for
+SGLang P/D pools (see
+[disaggregation.md](../../../../../../../docs/disaggregation.md#prefix-based-pd-decider))
+and leave `seedDecodeWhenDisaggregated` at `false`.
