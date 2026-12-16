@@ -1282,3 +1282,347 @@ func TestMirroringCloseCancelsHungEvalWrite(t *testing.T) {
 	assert.True(t, blocking.canceled.Load(), "close() must cancel hung evalTransport.store via worker ctx")
 	assert.Less(t, time.Since(start), time.Second, "close() must not wait for evalStoreTimeout (5s) after drainTimeout expires")
 }
+
+func histogramSampleCount(t *testing.T, reg *prometheus.Registry, name string, wantLabels map[string]string) uint64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if labelsMatch(m.GetLabel(), wantLabels) {
+				return m.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return 0
+}
+
+type scriptedShadowProducer struct {
+	deliveries []*producer.ResultDelivery
+	idx        int
+	cancelAt   int
+	cancel     context.CancelFunc
+	acked      int
+}
+
+func (p *scriptedShadowProducer) SubmitRequest(context.Context, api.Request) error { return nil }
+func (p *scriptedShadowProducer) CancelRequests(context.Context, []string) error   { return nil }
+
+func (p *scriptedShadowProducer) ReceiveResult(ctx context.Context) (*producer.ResultDelivery, error) {
+	if p.idx >= len(p.deliveries) {
+		p.cancel()
+		return nil, ctx.Err()
+	}
+	d := p.deliveries[p.idx]
+	p.idx++
+	if p.idx == p.cancelAt && p.cancel != nil {
+		p.cancel()
+	}
+	return d, nil
+}
+
+func (p *scriptedShadowProducer) AckResult(_ context.Context, _ *producer.ResultDelivery) error {
+	p.acked++
+	return nil
+}
+
+func TestMirroringCollectorLoadsMetaOnShutdownCancel(t *testing.T) {
+	primaryMR := miniredis.RunT(t)
+	primaryRDB := redis.NewClient(&redis.Options{Addr: primaryMR.Addr()})
+	t.Cleanup(func() { _ = primaryRDB.Close() })
+
+	entryKey := envelopeID("team-a", "req-shutdown-meta")
+	metaRaw, err := json.Marshal(mirroredReqMeta{
+		Tenant:           "team-a",
+		Model:            "v1-model",
+		Mode:             asyncModePassthrough,
+		EnqueuedAtUnixMs: time.Now().Add(-50 * time.Millisecond).UnixMilli(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, primaryRDB.Set(t.Context(), mirrorMetaKey(entryKey), metaRaw, time.Hour).Err())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	prod := &scriptedShadowProducer{
+		deliveries: []*producer.ResultDelivery{{
+			Result: &api.ResultMessage{
+				ID:         entryKey,
+				StatusCode: http.StatusOK,
+				Payload:    `{"choices":[{"text":"shadow-shutdown"}]}`,
+			},
+		}},
+		cancelAt: 1, // cancel bgCtx immediately as ReceiveResult returns the delivery
+		cancel:   cancel,
+	}
+	mem := newMemoryEvalTransport()
+	target := &mirrorTarget{
+		cfg: asyncMirroringConfig{
+			EvalQueue: defaultShadowEvalQueue,
+			Headers:   map[string]string{"x-llm-d-model-name-rewrite": "v2-model"},
+		},
+		evalTransport: mem,
+		primaryRDB:    primaryRDB,
+		prod:          prod,
+		logger:        logr.Discard(),
+	}
+
+	target.collectShadowResults(ctx)
+
+	rec, ok := mem.get(defaultShadowEvalQueue, entryKey)
+	require.True(t, ok, "already-popped shadow delivery must be stored on shutdown")
+	assert.Equal(t, "v1-model", rec.Model, "loadMirrorMeta must succeed even after bgCtx is cancelled")
+	assert.Equal(t, "v2-model", rec.TargetModel)
+	assert.Equal(t, "passthrough", rec.Mode)
+	assert.Equal(t, 1, prod.acked)
+}
+
+type failOnceEvalTransport struct {
+	inner    *memoryEvalTransport
+	attempts int
+}
+
+func (f *failOnceEvalTransport) store(ctx context.Context, queue, entryKey string, rec EvalRecord) error {
+	f.attempts++
+	if f.attempts == 1 {
+		return errors.New("eval store unavailable")
+	}
+	return f.inner.store(ctx, queue, entryKey, rec)
+}
+
+func (f *failOnceEvalTransport) close() error { return f.inner.close() }
+
+func TestMirroringCollectorRecordsDurationOnlyAfterStoreSuccess(t *testing.T) {
+	coordmetrics.Reset()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+
+	primaryMR := miniredis.RunT(t)
+	primaryRDB := redis.NewClient(&redis.Options{Addr: primaryMR.Addr()})
+	t.Cleanup(func() { _ = primaryRDB.Close() })
+
+	entryKey := envelopeID("team-a", "req-retry-dur")
+	metaRaw, err := json.Marshal(mirroredReqMeta{
+		Tenant:           "team-a",
+		Model:            "retry-model",
+		Mode:             asyncModePassthrough,
+		EnqueuedAtUnixMs: time.Now().Add(-100 * time.Millisecond).UnixMilli(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, primaryRDB.Set(t.Context(), mirrorMetaKey(entryKey), metaRaw, time.Hour).Err())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	delivery := &producer.ResultDelivery{
+		Result: &api.ResultMessage{
+			ID:         entryKey,
+			StatusCode: http.StatusOK,
+			Payload:    `{"choices":[{"text":"shadow-retry"}]}`,
+		},
+	}
+	prod := &scriptedShadowProducer{
+		deliveries: []*producer.ResultDelivery{delivery, delivery},
+		cancel:     cancel,
+	}
+	transport := &failOnceEvalTransport{inner: newMemoryEvalTransport()}
+	target := &mirrorTarget{
+		cfg:           asyncMirroringConfig{EvalQueue: defaultShadowEvalQueue},
+		evalTransport: transport,
+		primaryRDB:    primaryRDB,
+		prod:          prod,
+		logger:        logr.Discard(),
+	}
+
+	target.collectShadowResults(ctx)
+
+	assert.Equal(t, 2, transport.attempts)
+	assert.Equal(t, 1, prod.acked)
+	assert.Equal(t, uint64(1), histogramSampleCount(t, reg, "llm_d_coordinator_mirror_shadow_duration_seconds", map[string]string{
+		"model_name": "retry-model",
+	}), "shadow duration must only be recorded after evalTransport.store succeeds")
+	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_results_stored_total", map[string]string{
+		"pool": "shadow", "status": "store_error",
+	}), 1e-9)
+	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_results_stored_total", map[string]string{
+		"pool": "shadow", "status": "success",
+	}), 1e-9)
+}
+
+func TestMirroringSweeperSkipsClaimWhenEvalWriteQueueFull(t *testing.T) {
+	coordmetrics.Reset()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+
+	primaryMR := miniredis.RunT(t)
+	primaryRDB := redis.NewClient(&redis.Options{Addr: primaryMR.Addr()})
+	t.Cleanup(func() { _ = primaryRDB.Close() })
+
+	seedPending := func(reqID string, scoreOffset int) string {
+		eid := envelopeID("team-a", reqID)
+		require.NoError(t, primaryRDB.ZAdd(t.Context(), mirrorPrimaryPendingKey, redis.Z{
+			Score:  float64(time.Now().Add(30*time.Minute).Unix() + int64(scoreOffset)),
+			Member: eid,
+		}).Err())
+		metaRaw, err := json.Marshal(mirroredReqMeta{Tenant: "team-a", Model: "test-model", Mode: asyncModeEnqueue})
+		require.NoError(t, err)
+		require.NoError(t, primaryRDB.Set(t.Context(), mirrorMetaKey(eid), metaRaw, time.Hour).Err())
+		require.NoError(t, primaryRDB.Set(t.Context(), mirrorPrimaryReqKey(eid), `{"prompt":"`+reqID+`"}`, time.Hour).Err())
+		pRes, err := json.Marshal(api.ResultMessage{StatusCode: http.StatusOK, Payload: `{"text":"` + reqID + `"}`})
+		require.NoError(t, err)
+		require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", reqID), string(pRes)).Err())
+		return eid
+	}
+
+	eid1 := seedPending("req-full-1", 1)
+	eid2 := seedPending("req-full-2", 2)
+
+	m := &mirrorManager{
+		primaryRDB:       primaryRDB,
+		primaryEvalQueue: defaultPrimaryEvalQueue,
+		evalWriteCh:      make(chan evalWriteJob, 1),
+		logger:           logr.Discard(),
+	}
+	// Saturate evalWriteCh before sweeping.
+	m.evalWriteCh <- evalWriteJob{entryKey: "dummy"}
+
+	m.sweepPrimaryPendingOnce(t.Context())
+	for _, eid := range []string{eid1, eid2} {
+		_, err := primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, eid).Result()
+		require.NoError(t, err, "saturated sweeper must not ZRem pending entry %s", eid)
+		exists, err := primaryRDB.Exists(t.Context(), mirrorPrimaryReqKey(eid)).Result()
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), exists, "saturated sweeper must preserve mirror:primary:req for %s", eid)
+	}
+	assert.InDelta(t, 0.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_results_stored_total", map[string]string{
+		"pool": "primary", "status": "store_error",
+	}), 1e-9)
+
+	// Free 1 slot: sweeper claims eid1, hits cap mid-batch, and leaves eid2 intact.
+	<-m.evalWriteCh
+	m.sweepPrimaryPendingOnce(t.Context())
+
+	_, err := primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, eid1).Result()
+	assert.ErrorIs(t, err, redis.Nil, "eid1 must be claimed when a slot is available")
+	_, err = primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, eid2).Result()
+	require.NoError(t, err, "eid2 must remain pending once evalWriteCh fills mid-batch")
+	exists, err := primaryRDB.Exists(t.Context(), mirrorPrimaryReqKey(eid2)).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), exists, "eid2 temp prompt must remain intact until claimed")
+
+	// Drain eid1 and sweep again: eid2 is now claimed.
+	job1 := <-m.evalWriteCh
+	assert.Equal(t, eid1, job1.entryKey)
+	assert.Contains(t, job1.rec.RequestPayload, "req-full-1")
+
+	m.sweepPrimaryPendingOnce(t.Context())
+	job2 := <-m.evalWriteCh
+	assert.Equal(t, eid2, job2.entryKey)
+	assert.Contains(t, job2.rec.RequestPayload, "req-full-2")
+}
+
+func TestMirroringPassthroughAndWaitOversizePromptOmitsRequestPayload(t *testing.T) {
+	step, primaryRDB, _ := newMirrorTestStep(t, nil, nil)
+	pipe := pipeline.New([]pipeline.Step{
+		step,
+		&stubDecodeStep{status: http.StatusOK, body: `{"choices":[{"text":"ok-pass"}]}`},
+	})
+
+	bigPrompt := `{"model":"test-model","prompt":"` + strings.Repeat("q", maxMirrorPayloadBytes+64) + `"}`
+
+	// 1. Passthrough mode omits oversize request_payload while still recording primary response.
+	passCtx, passRec := asyncReqCtx(t, bigPrompt, map[string]string{
+		defaultModeHeader:   "passthrough",
+		defaultTenantHeader: "team-a",
+	})
+	passCtx.RequestID = "req-pass-big-prompt"
+	require.NoError(t, pipe.Execute(t.Context(), passCtx))
+	assert.Equal(t, http.StatusOK, passRec.Code)
+
+	passEval := readEvalRecord(t, primaryRDB, defaultPrimaryEvalQueue, "team-a", "req-pass-big-prompt")
+	assert.Empty(t, passEval.RequestPayload, "oversize passthrough prompt must be omitted from eval:primary")
+	assert.Contains(t, passEval.Payload, "ok-pass")
+
+	// 2. Wait mode omits oversize request_payload while still recording primary response.
+	waitCtx, waitRec := asyncReqCtx(t, bigPrompt, map[string]string{
+		defaultModeHeader:   "wait",
+		defaultTenantHeader: "team-a",
+	})
+	waitCtx.RequestID = "req-wait-big-prompt"
+	pRes, err := json.Marshal(api.ResultMessage{StatusCode: http.StatusOK, Payload: `{"choices":[{"text":"ok-wait"}]}`})
+	require.NoError(t, err)
+	require.NoError(t, primaryRDB.LPush(t.Context(), resultKey("team-a", "req-wait-big-prompt"), string(pRes)).Err())
+
+	err = step.Execute(t.Context(), waitCtx)
+	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
+	assert.Equal(t, http.StatusOK, waitRec.Code)
+
+	waitEval := readEvalRecord(t, primaryRDB, defaultPrimaryEvalQueue, "team-a", "req-wait-big-prompt")
+	assert.Empty(t, waitEval.RequestPayload, "oversize wait prompt must be omitted from eval:primary")
+	assert.Contains(t, waitEval.Payload, "ok-wait")
+}
+
+func TestMirroringEnqueueFullSubmitQueueSkipsPrimaryPendingWrite(t *testing.T) {
+	coordmetrics.Reset()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+
+	primaryMR := miniredis.RunT(t)
+	primaryRDB := redis.NewClient(&redis.Options{Addr: primaryMR.Addr()})
+	t.Cleanup(func() { _ = primaryRDB.Close() })
+
+	cfg, err := parseAsyncBrokerConfig(map[string]any{
+		"redis_url":     "redis://" + primaryMR.Addr(),
+		"wakeup_mode":   "poll",
+		"default_queue": "primary-default",
+	})
+	require.NoError(t, err)
+	prod, err := producer.NewRedisSortedSetProducer(producer.RedisSortedSetConfig{
+		RequestQueueName: cfg.DefaultQueue,
+		ResultQueueName:  resultKeyPrefix + "unrouted",
+	}, producer.WithRedisClient(primaryRDB))
+	require.NoError(t, err)
+
+	fullSubmitCh := make(chan mirrorSubmitJob, 1)
+	fullSubmitCh <- mirrorSubmitJob{reqID: "already-full"}
+
+	logger := logr.Discard()
+	step := &Step{
+		cfg:   cfg,
+		rdb:   primaryRDB,
+		sub:   prod,
+		quota: &asyncQuotaClassifier{rdb: primaryRDB, cfg: cfg.Quota, logger: logger},
+		mirrors: &mirrorManager{
+			targets:    []*mirrorTarget{{cfg: asyncMirroringConfig{}}},
+			primaryRDB: primaryRDB,
+			submitCh:   fullSubmitCh,
+			logger:     logger,
+		},
+		logger: logger,
+	}
+
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","prompt":"saturated"}`, map[string]string{
+		defaultModeHeader:   "enqueue",
+		defaultTenantHeader: "team-a",
+	})
+	reqCtx.RequestID = "req-full-submit"
+
+	err = step.Execute(t.Context(), reqCtx)
+	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
+	assert.Equal(t, http.StatusAccepted, rec.Code)
+
+	entryKey := envelopeID("team-a", "req-full-submit")
+	_, err = primaryRDB.ZScore(t.Context(), mirrorPrimaryPendingKey, entryKey).Result()
+	assert.ErrorIs(t, err, redis.Nil, "full submitCh must drop before writing mirror:primary:pending")
+	for _, key := range []string{mirrorMetaKey(entryKey), mirrorPrimaryReqKey(entryKey)} {
+		exists, err := primaryRDB.Exists(t.Context(), key).Result()
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), exists, "full submitCh must drop before writing %s", key)
+	}
+	assert.InDelta(t, 1.0, counterMetricValue(t, reg, "llm_d_coordinator_mirror_requests_total", map[string]string{
+		"model_name": "test-model", "mode": "enqueue", "status": "enqueue_error",
+	}), 1e-9)
+}

@@ -163,14 +163,11 @@ func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
 		entryKey := envelopeID(tenant, reqID)
 
 		var meta mirroredReqMeta
-		metaCtx, metaCancel := context.WithTimeout(ctx, evalStoreTimeout)
+		metaCtx, metaCancel := context.WithTimeout(context.Background(), evalStoreTimeout)
 		if loaded, ok := loadMirrorMeta(metaCtx, t.primaryRDB, entryKey); ok {
 			meta = loaded
 			if tenant == "" {
 				tenant = meta.Tenant
-			}
-			if meta.EnqueuedAtUnixMs > 0 {
-				coordmetrics.RecordMirrorShadowDuration(meta.Model, time.Since(time.UnixMilli(meta.EnqueuedAtUnixMs)))
 			}
 		}
 		metaCancel()
@@ -200,6 +197,9 @@ func (t *mirrorTarget) collectShadowResults(ctx context.Context) {
 			continue
 		}
 
+		if meta.EnqueuedAtUnixMs > 0 {
+			coordmetrics.RecordMirrorShadowDuration(meta.Model, time.Since(time.UnixMilli(meta.EnqueuedAtUnixMs)))
+		}
 		if resStatusIsSuccess(res.StatusCode) {
 			coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolShadow, coordmetrics.MirrorStoreSuccess)
 		} else {
@@ -714,7 +714,7 @@ func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
 		}
 	}
 
-	if sweepCtx.Err() != nil {
+	if sweepCtx.Err() != nil || len(m.evalWriteCh) >= cap(m.evalWriteCh) {
 		return
 	}
 	entries, err := m.primaryRDB.ZRange(sweepCtx, mirrorPrimaryPendingKey, m.sweepOffset, m.sweepOffset+primarySweepBatchSize-1).Result()
@@ -741,6 +741,12 @@ func (m *mirrorManager) sweepPrimaryPendingOnce(ctx context.Context) {
 
 	var claimed int64
 	for i, eid := range entries {
+		if len(m.evalWriteCh) >= cap(m.evalWriteCh) {
+			// Leave remaining entries in mirror:primary:pending (and keep their
+			// mirror:primary:req:* keys intact) for a later tick or healthy replica.
+			m.sweepOffset += int64(i) - claimed
+			return
+		}
 		raw, err := cmds[i].Result()
 		if err != nil || raw == "" {
 			continue
@@ -906,6 +912,13 @@ func (s *Step) mirrorRequest(
 	entryKey := envelopeID(tenant, reqCtx.RequestID)
 	metaWritten := false
 	if mode == asyncModeEnqueue {
+		if len(s.mirrors.submitCh) >= cap(s.mirrors.submitCh) {
+			for range sampled {
+				coordmetrics.IncMirrorRequests(reqCtx.Model, string(mode), coordmetrics.MirrorStatusEnqueueError)
+			}
+			s.mirrors.logger.Error(errors.New("mirror submit queue full"), "dropped mirrored shadow request", "id", reqCtx.RequestID)
+			return "", false
+		}
 		maxDeadline := s.mirrors.maxMetaDeadline(timeout, sampled)
 		pendingTTL := timeout + primaryPendingGrace
 		meta := mirroredReqMeta{
@@ -965,10 +978,15 @@ func (s *Step) mirrorRequest(
 		if mode == asyncModeEnqueue {
 			return "", true
 		}
+		if len(payload) > maxMirrorPayloadBytes {
+			s.mirrors.logger.V(logutil.DEFAULT).Info("skipping primary prompt storage: payload exceeded cap",
+				"id", reqCtx.RequestID, "bytes", len(payload), "max_bytes", maxMirrorPayloadBytes)
+			return "", true
+		}
 		return string(payload), true
 	default:
 		if metaWritten {
-			s.mirrors.removePendingPrimary(context.Background(), entryKey)
+			s.mirrors.removePendingPrimary(ctx, entryKey)
 		}
 		for range sampled {
 			coordmetrics.DecMirrorInflight()
