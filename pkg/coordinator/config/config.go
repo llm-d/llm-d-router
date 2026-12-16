@@ -78,6 +78,8 @@ type ServerConfig struct {
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
+const LoopbackEngineSGLang = "sglang"
+
 const LoopbackEngineVLLM = "vllm"
 
 const loopbackHost = "127.0.0.1"
@@ -96,11 +98,17 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	if l == (FrontendLoopbackConfig{}) {
 		return nil
 	}
-	if l.Engine != LoopbackEngineVLLM {
-		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineVLLM, l.Engine)
-	}
-	if workerProtocol != WorkerProtocolGRPC {
-		return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+	switch l.Engine {
+	case LoopbackEngineVLLM:
+		if workerProtocol != WorkerProtocolGRPC {
+			return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+		}
+	case LoopbackEngineSGLang:
+		if workerProtocol != WorkerProtocolHTTP {
+			return fmt.Errorf("SGLang loopback requires pipeline.worker_protocol %q", WorkerProtocolHTTP)
+		}
+	default:
+		return fmt.Errorf("server.loopback.engine must be %q or %q, got %q", LoopbackEngineVLLM, LoopbackEngineSGLang, l.Engine)
 	}
 	frontend, err := loopbackPort(l.FrontendAddr)
 	if err != nil {
