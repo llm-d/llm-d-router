@@ -81,6 +81,16 @@ func histogramCount(t *testing.T, name string) uint64 {
 	return mf.GetMetric()[0].GetHistogram().GetSampleCount()
 }
 
+// histogramSum returns the sample sum of an unlabeled histogram.
+func histogramSum(t *testing.T, name string) float64 {
+	t.Helper()
+	mf := gatherFamily(t, name)
+	if mf == nil || len(mf.GetMetric()) == 0 {
+		return 0
+	}
+	return mf.GetMetric()[0].GetHistogram().GetSampleSum()
+}
+
 // unlabeledCounterValue returns the value of an unlabeled counter.
 func unlabeledCounterValue(t *testing.T, name string) float64 {
 	t.Helper()

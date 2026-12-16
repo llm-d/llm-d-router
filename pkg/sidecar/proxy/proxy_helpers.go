@@ -607,6 +607,11 @@ func isHTTPError(statusCode int) bool {
 	return statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices
 }
 
+// isClientErrorStatus reports whether statusCode is a 4xx.
+func isClientErrorStatus(statusCode int) bool {
+	return statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError
+}
+
 // isRetryableStatus returns true for transient 5xx errors where retrying
 // the same host is likely to succeed (e.g. TCP connection reset, overloaded
 // accept queue). Non-transient errors like 500/501 indicate bugs or

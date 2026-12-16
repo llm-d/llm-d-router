@@ -235,6 +235,29 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			}
 		}
 
+		if s.config.NIXLPushMode && prefillHostPort != "" && !isGRPCRequest(r) {
+			var ok bool
+			p2p.raw, p2p.body, ok = s.requestBody(r, w, p2p)
+			if !ok {
+				return
+			}
+			setRequestBody(r, p2p.raw)
+			// vLLM splits n > 1 into separate decode requests. One push
+			// transfer can serve only one of them.
+			if reqcommon.OutputChoiceCount(p2p.body, apiType) > 1 {
+				// The EPP chose the pull source for the prefill pod.
+				p2p.source = nil
+				prefillHostPort = ""
+				route.prefiller = ""
+				route.path = metricsutil.DisaggPathDecodeOnly
+				span.SetAttributes(
+					semconv.LLMDPDProxyDisaggregationUsed(false),
+					semconv.LLMDPDProxyPrefillTarget(""),
+					semconv.LLMDPDProxyReason("multiple_choices"),
+				)
+			}
+		}
+
 		if p2p.source != nil {
 			span.SetAttributes(semconv.LLMDPDProxyKVCacheSource(p2p.source.String()))
 		}

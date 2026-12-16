@@ -705,14 +705,14 @@ groups:
           go.name: LLMDPDProxyKVConnector
       - id: llm_d.pd_proxy.nixl_push.dispatch_reason
         type: string
-        brief: "Why a NIXL push request was dispatched in parallel or serially."
+        brief: "Why the sidecar chose parallel or serial NIXL push."
         stability: development
         examples: ["cache_hit"]
         annotations:
           go.name: LLMDPDProxyNIXLPushDispatchReason
       - id: llm_d.pd_proxy.nixl_push.identity_mismatch
         type: boolean
-        brief: "Whether the prefill response of a parallel NIXL push dispatch did not carry the NIXL push identity the decode request was built from."
+        brief: "Whether the sidecar resent decode because the prefill identity changed or was missing."
         stability: development
         annotations:
           go.name: LLMDPDProxyNIXLPushIdentityMismatch

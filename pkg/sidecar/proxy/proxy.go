@@ -152,9 +152,8 @@ type Config struct {
 
 	// NIXLPushMode declares that the engines run vLLM's NixlPushConnector.
 	NIXLPushMode bool
-	// NIXLPushPrefillTimeout bounds how long a NIXL push dispatch that sends
-	// the prefill and decode requests at once waits for the prefill response
-	// before it cancels both. Zero falls back to defaultNIXLPushPrefillTimeout.
+	// NIXLPushPrefillTimeout limits how long parallel push waits for prefill.
+	// Zero uses the default.
 	NIXLPushPrefillTimeout time.Duration
 
 	// EnableSSRFProtection enables SSRF protection using InferencePool allowlisting.
@@ -301,7 +300,7 @@ type Server struct {
 	mooncakeRefreshGroup    *singleflight.Group                   // coalesces concurrent mooncake bootstrap queries per prefill host:port
 	mooncakeRefreshAt       *lru.Cache[string, time.Time]         // last miss-triggered mooncake bootstrap refresh time per prefill host:port
 	mooncakeRefreshCooldown time.Duration                         // minimum interval between miss-triggered mooncake bootstrap refreshes
-	nixlPushIdentities      *nixlPushIdentityCache                // cached NIXL push identity per prefill host:port
+	nixlPushIdentities      *nixlPushIdentityCache                // cached NIXL push identities by prefill endpoint and rank
 	dataParallelProxies     map[string]http.Handler               // Proxies to other vLLM servers
 	forwardDataParallel     bool                                  // Use special Data Parallel work around
 
