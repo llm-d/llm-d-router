@@ -350,20 +350,36 @@ func TestLoopbackCancelBeforeHeaders(t *testing.T) {
 	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
 }
 
-func TestLoopbackCallbackFailure(t *testing.T) {
-	public, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	callback, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	require.NoError(t, callback.Close())
-	srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"))
-	done := make(chan error, 1)
-	go func() { done <- srv.serveWithCallback(t.Context(), public, callback) }()
+func waitLoopback(ctx context.Context, t *testing.T, done <-chan error) error {
+	t.Helper()
 	select {
 	case err := <-done:
-		require.ErrorIs(t, err, net.ErrClosed)
-	case <-time.After(5 * time.Second):
-		t.Fatal("public listener stayed open after callback failure")
+		return err
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		return nil
+	}
+}
+
+func TestLoopbackListenerFailure(t *testing.T) {
+	for _, failed := range []string{"callback", "public"} {
+		t.Run(failed, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			public, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			callback, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			if failed == "public" {
+				require.NoError(t, public.Close())
+			} else {
+				require.NoError(t, callback.Close())
+			}
+			srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"))
+			done := make(chan error, 1)
+			go func() { done <- srv.serveWithCallback(ctx, public, callback) }()
+			require.ErrorIs(t, waitLoopback(ctx, t, done), net.ErrClosed)
+		})
 	}
 }
 
@@ -443,8 +459,8 @@ func TestLoopbackDrain(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, "data: ok\n\n", string(body))
-	require.NoError(t, <-shutdown)
-	require.ErrorIs(t, <-done, http.ErrServerClosed)
-	require.Error(t, <-watchDone)
+	require.NoError(t, waitLoopback(ctx, t, shutdown))
+	require.ErrorIs(t, waitLoopback(ctx, t, done), http.ErrServerClosed)
+	require.Error(t, waitLoopback(ctx, t, watchDone))
 	require.NoError(t, ctx.Err())
 }
