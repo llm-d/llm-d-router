@@ -1902,6 +1902,34 @@ func TestCrossReplicaReadIncludesReservations(t *testing.T) {
 	require.NotNil(t, load)
 	require.Equal(t, int64(1), load.Requests, "Read must include the reservation")
 	require.Equal(t, int64(1500), load.Tokens, "Read must include the reservation tokens")
+	require.Equal(t, int64(1), load.PendingRequests,
+		"Read must include the reservation in PendingRequests too: the filter derives a fraction of Requests from it")
+}
+
+// TestDynamicAttributeReservationCountsAreConsistent checks that the dynamic
+// InFlightLoad attribute reports a pick-time reservation in Requests, Tokens
+// and PendingRequests together. The prefix-cache-affinity-filter takes `queued`
+// from Requests and the token discount from PendingRequests, so a field that
+// omits the reservation skews the estimate in the direction of the #4042
+// cascade.
+func TestDynamicAttributeReservationCountsAreConsistent(t *testing.T) {
+	producer := newTestProducer(t)
+	endpoint := newStubSchedulingEndpoint("dynamic-reservation-endpoint")
+	require.NoError(t, producer.Extract(context.Background(),
+		datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: endpoint}))
+
+	endpoint.Put(producer.uncachedRequestTokensDk, &attrconcurrency.UncachedRequestTokens{Tokens: 900})
+	producer.ReserveProfileResult(context.Background(), "req-dyn", "default",
+		&fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{endpoint}})
+
+	raw, ok := endpoint.Get(producer.dk)
+	require.True(t, ok)
+	load, ok := raw.(*attrconcurrency.InFlightLoad)
+	require.True(t, ok)
+	require.Equal(t, int64(1), load.Requests, "dynamic attribute must include the reservation")
+	require.Equal(t, int64(900), load.Tokens, "dynamic attribute must include the reservation tokens")
+	require.Equal(t, int64(1), load.PendingRequests,
+		"dynamic attribute must include the reservation in PendingRequests for the same base as Requests")
 }
 
 func TestInFlightLoadProducer_CompletionRate(t *testing.T) {

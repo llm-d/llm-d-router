@@ -490,7 +490,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 			return &attrconcurrency.InFlightLoad{
 				Requests:             p.GetRequests(endpointID) + p.reservationTracker.get(endpointID),
 				Tokens:               p.GetTokens(endpointID) + p.reservationTokenTracker.get(endpointID),
-				PendingRequests:      p.pendingTracker.get(endpointID),
+				PendingRequests:      p.pendingTracker.get(endpointID) + p.reservationTracker.get(endpointID),
 				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
 			}
 		},
@@ -578,7 +578,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 				return &attrconcurrency.InFlightLoad{
 					Tokens:               tokens + p.reservationTokenTracker.get(id),
 					Requests:             p.GetRequests(id) + p.reservationTracker.get(id),
-					PendingRequests:      p.pendingTracker.get(id),
+					PendingRequests:      p.pendingTracker.get(id) + p.reservationTracker.get(id),
 					CompletionsPerSecond: window.rate(now),
 				}
 			},
