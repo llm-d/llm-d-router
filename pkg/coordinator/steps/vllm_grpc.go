@@ -357,6 +357,9 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	// They cannot be sent with raw media, which vLLM would expand again.
 	if len(res.prepared.TokenIDsPacked) > 0 && len(res.prepared.MediaBodies) > 0 {
 		vllmReq.PreparedPrompt = &res.prepared
+	} else {
+		logger.V(logutil.DEFAULT).Info("encoder returned no prepared prompt, falling back to full media",
+			"hasTokenIDs", len(res.prepared.TokenIDsPacked) > 0, "mediaItems", len(res.prepared.MediaBodies))
 	}
 	s.ec.MergeEncodeResponse(ctx, reqCtx, res.ecParams)
 	reqCtx.CaptureResponseHeaders(resp.Header)
