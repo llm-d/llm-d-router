@@ -121,6 +121,34 @@ func TestValidate_GatingMaxRole(t *testing.T) {
 	assertValidateError(t, cfg, "revisionGating.requiredRoles")
 }
 
+func TestValidate_ShareRole(t *testing.T) {
+	cfg := validConfig()
+	raw := `{"mode":"max-role","requiredRoles":["prefill","decode"],"shareRole":"prefill"}`
+	if err := json.Unmarshal([]byte(raw), cfg.RevisionGating); err != nil {
+		t.Fatalf("shareRole rejected by the decoder: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("shareRole rejected: %v", err)
+	}
+	if cfg.RevisionGating.ShareRole != "prefill" {
+		t.Fatalf("shareRole = %q, want prefill", cfg.RevisionGating.ShareRole)
+	}
+	for _, tc := range []struct {
+		mode      GatingMode
+		shareRole string
+		want      string
+	}{
+		{GatingModeSum, "prefill", "revisionGating.shareRole requires revisionGating.mode=max-role"},
+		{GatingModeDisabled, "prefill", "revisionGating.shareRole requires revisionGating.mode=max-role"},
+		{GatingModeMaxRole, "encode", "must be one of revisionGating.requiredRoles"},
+	} {
+		cfg := validConfig()
+		cfg.RevisionGating.Mode = tc.mode
+		cfg.RevisionGating.ShareRole = tc.shareRole
+		assertValidateError(t, cfg, tc.want)
+	}
+}
+
 func TestValidate_GatingDisabledSkipsSubValidation(t *testing.T) {
 	cfg := validConfig()
 	cfg.RevisionGating.Mode = GatingModeDisabled
