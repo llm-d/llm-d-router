@@ -74,15 +74,19 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	shares := make(map[string]float64, len(seenRevisions))
 	allowedRevisions := make(map[string]struct{}, len(seenRevisions))
 	for revision := range seenRevisions {
-		share := distribution.shares[revision]
+		share, covered := distribution.shares[revision]
 		// If one required role is missing, this revision cannot serve a
 		// disaggregated request yet. Missing roles and revisions absent
-		// from the warmed distribution both resolve to zero and fail closed.
-		if share == 0 {
+		// from the warmed distribution are not covered and fail closed.
+		if !covered {
 			continue
 		}
-		shares[revision] = share
 		allowedRevisions[revision] = struct{}{}
+		// A covered revision at share 0 (a 0% class) is selectable with the
+		// revision header but is never drawn.
+		if share > 0 {
+			shares[revision] = share
+		}
 	}
 	chosenRevision := requestedRevision
 	source := sourceHeader
@@ -96,7 +100,17 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
-		drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares)
+		if routed := c.routedShares(request, distribution); routed != nil {
+			// A routed request draws, and overflows, only within its class.
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed)
+		} else {
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares)
+		}
+		if drawn == "" {
+			// Every covered revision is at share 0: unheaded traffic has no
+			// revision to go to, and only the revision header reaches them.
+			return nil
+		}
 		chosenRevision = overflowed
 		decided := false
 		if decisionID := revisionDecisionID(request); distribution.needsCoordination && decisionID != "" && chosenRevision != "" {
@@ -332,5 +346,12 @@ func pickWeightedRevision(shares map[string]float64, draw float64) string {
 			return revision
 		}
 	}
-	return revisions[len(revisions)-1]
+	// Rounding left x at or past the last boundary: use the last revision
+	// that has a share.
+	for i := len(revisions) - 1; i >= 0; i-- {
+		if shares[revisions[i]] > 0 {
+			return revisions[i]
+		}
+	}
+	return ""
 }
