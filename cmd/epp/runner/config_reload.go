@@ -64,7 +64,7 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, opts.FeatureGates...)
+		reload, buildErr := loader.BuildReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, opts.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {
@@ -78,11 +78,12 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 			return
 		}
 
-		generation := reloadable.Replace(candidate.WithDecisionRecorder(r.decisionRecorder))
+		reload.Apply()
+		generation := reloadable.Replace(reload.Scheduler.WithDecisionRecorder(r.decisionRecorder))
 		metrics.RecordConfigReload("success")
 		metrics.RecordConfigReloadSuccess(generation)
 		logger.Info("config reload completed", "result", "success", "generation", generation,
-			"duration", time.Since(started), "contentHash", hash, "scheduler-config", schedulerConfig)
+			"duration", time.Since(started), "contentHash", hash, "scheduler-config", reload.SchedulerConfig)
 	}
 	watcher, err := config.NewFileWatcher(opts.ConfigFile, r.startupConfigBytes, handleAttempt)
 	if err != nil {

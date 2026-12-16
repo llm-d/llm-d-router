@@ -32,6 +32,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 // DisaggregatedSet rollout protocol and operator label defaults.
@@ -39,6 +40,9 @@ const (
 	DefaultRevisionHeader = request.DisaggregatedRevisionHeaderKey
 	DefaultRevisionLabel  = "disaggregatedset.x-k8s.io/revision"
 	DefaultRoleLabel      = "disaggregatedset.x-k8s.io/role"
+	// DefaultSetNameLabel is trafficSplit's default labelKey, so each
+	// DisaggregatedSet is a class.
+	DefaultSetNameLabel = "disaggregatedset.x-k8s.io/name"
 )
 
 // Config is the parameters block of a disaggregatedset-rollout-screener plugin.
@@ -72,6 +76,33 @@ type RevisionGating struct {
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
 	Overflow            *RevisionOverflow `json:"overflow,omitempty"`
 	Affinity            *RevisionAffinity `json:"affinity,omitempty"`
+	TrafficSplit        *TrafficSplit     `json:"trafficSplit,omitempty"`
+}
+
+// TrafficSplit routes requests to a class, the value of LabelKey on a
+// revision's Pods, and fixes the percent of traffic a class receives instead
+// of deriving it from Ready Pod counts. See the README's Canary Testing.
+type TrafficSplit struct {
+	// LabelKey is the Pod label whose value names a class. Defaults to
+	// disaggregatedset.x-k8s.io/name, so each DisaggregatedSet is a class.
+	LabelKey string             `json:"labelKey,omitempty"`
+	Percent  map[string]float64 `json:"percent,omitempty"`
+	// TakeOver lets the listed classes serve all traffic when no other
+	// revision is covered. Off by default: such requests get no endpoint.
+	TakeOver bool `json:"takeOver,omitempty"`
+	// Routes send matching requests to a class, ahead of Percent. The first
+	// match applies.
+	Routes []TrafficRoute `json:"routes,omitempty"`
+}
+
+// TrafficRoute sends requests whose Header value is in Values to To.
+type TrafficRoute struct {
+	// To is the class, such as a DisaggregatedSet name. Empty targets every
+	// Pod carrying LabelKey, which needs a custom LabelKey.
+	To string `json:"to,omitempty"`
+	// Header defaults to the fairness ID, x-llm-d-inference-fairness-id.
+	Header string   `json:"header,omitempty"`
+	Values []string `json:"values"`
 }
 
 // RevisionOverflow sends a request to another revision when the guard admits
@@ -197,6 +228,13 @@ func (g *RevisionGating) Active() bool {
 	return false
 }
 
+func (g *RevisionGating) trafficSplit() *TrafficSplit {
+	if g == nil || !g.Active() {
+		return nil
+	}
+	return g.TrafficSplit
+}
+
 func (g *RevisionGating) coordinationEnabled() bool {
 	return g != nil && !g.DisableCoordination
 }
@@ -258,6 +296,45 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if split := c.RevisionGating.TrafficSplit; split != nil {
+		if !c.RevisionGating.Active() {
+			return fmt.Errorf("revisionGating.trafficSplit requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
+		}
+		defaultKey := split.LabelKey == ""
+		if defaultKey {
+			split.LabelKey = DefaultSetNameLabel
+		}
+		for i := range split.Routes {
+			route := &split.Routes[i]
+			if defaultKey && route.To == "" {
+				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].to is required: with the default labelKey every Pod carries %s, so name the DisaggregatedSet", i, DefaultSetNameLabel)
+			}
+			if len(route.Values) == 0 {
+				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].values must list at least one value", i)
+			}
+			if slices.Contains(route.Values, "") {
+				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].values must not have an empty value", i)
+			}
+			route.Header = strings.ToLower(route.Header)
+			if route.Header == "" {
+				route.Header = metadata.FlowFairnessIDKey
+			}
+		}
+		sum := 0.0
+		for class, percent := range split.Percent {
+			if class == "" {
+				return errors.New("revisionGating.trafficSplit.percent must not have an empty class")
+			}
+			if percent < 0 || percent > 100 {
+				return fmt.Errorf("revisionGating.trafficSplit.percent[%q]=%v must be within [0, 100]", class, percent)
+			}
+			sum += percent
+		}
+		if sum > 100 {
+			return fmt.Errorf("revisionGating.trafficSplit.percent sums to %v, more than 100", sum)
+		}
+	}
+
 	if affinity := c.RevisionGating.Affinity; affinity != nil {
 		switch affinity.Mode {
 		case "", AffinityModeNone:
@@ -305,4 +382,39 @@ func (g *RevisionGating) validatePrefixCache() error {
 		return fmt.Errorf("revisionGating.affinity.prefixCache.shareSlack must be between 0 and 1, got %v", slack)
 	}
 	return nil
+}
+
+// percents returns the percent of each listed class. Without Percent, every
+// class a route targets is listed at 0, so it serves only routed requests.
+func (s *TrafficSplit) percents(classes map[string]string) map[string]float64 {
+	if s == nil {
+		return nil
+	}
+	if len(s.Percent) > 0 {
+		return s.Percent
+	}
+	if len(s.Routes) == 0 {
+		return nil
+	}
+	routeOnly := map[string]float64{}
+	for _, route := range s.Routes {
+		if route.To != "" {
+			routeOnly[route.To] = 0
+			continue
+		}
+		for _, class := range classes {
+			if class != "" {
+				routeOnly[class] = 0
+			}
+		}
+	}
+	return routeOnly
+}
+
+// targets reports whether route sends requests to class.
+func (r TrafficRoute) targets(class string) bool {
+	if r.To == "" {
+		return class != ""
+	}
+	return class == r.To
 }

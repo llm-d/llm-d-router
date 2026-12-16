@@ -17,10 +17,12 @@ limitations under the License.
 package disaggregatedsetrollout
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -38,6 +40,7 @@ import (
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 )
 
@@ -76,6 +79,9 @@ type Screener struct {
 
 	// loggedMissingRoles holds the missing role set last logged by Screen.
 	loggedMissingRoles atomic.Pointer[loggedMissingRoles]
+
+	// split is the active trafficSplit; PrepareReconfigure replaces it.
+	split atomic.Pointer[TrafficSplit]
 }
 
 type loggedMissingRoles struct {
@@ -86,7 +92,10 @@ type loggedMissingRoles struct {
 type podInfo struct {
 	revision string
 	role     string
-	ready    bool
+	// labels are the Pod's labels, so a reloaded trafficSplit.labelKey
+	// applies to Pods already tracked.
+	labels map[string]string
+	ready  bool
 }
 
 type revisionDistribution struct {
@@ -99,6 +108,13 @@ type revisionDistribution struct {
 	// missingRoles lists the required roles with no Ready Pod in scope in
 	// any revision while another role has one.
 	missingRoles []string
+	// capped holds the revisions of listed classes, which overflow and the
+	// cache step must not move requests into.
+	capped map[string]struct{}
+	// classes maps a covered revision to its class; podShares are the
+	// Ready-Pod-count shares before the split, used by routes.
+	classes   map[string]string
+	podShares map[string]float64
 }
 
 var (
@@ -173,6 +189,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
 	}
+	screener.split.Store(config.RevisionGating.trafficSplit())
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
 		screener.prefixMatchDataKey = attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(screener.prefixCache.ProducerName)
@@ -270,6 +287,7 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	h.screener.pods[key] = podInfo{
 		revision: pod.Labels[h.screener.revisionLabelKey],
 		role:     pod.Labels[h.screener.roleLabelKey],
+		labels:   pod.Labels,
 		ready:    podutil.IsPodReady(pod),
 	}
 	h.screener.rebuildDistributionLocked()
@@ -303,6 +321,8 @@ func (c *Screener) rebuildDistributionLocked() {
 	}
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
+	classes := make(map[string]string)
+	split := c.split.Load()
 	for _, pod := range c.pods {
 		// NotReady Pods announce a rollout before the new revision can receive traffic.
 		observedRevisions[pod.revision] = struct{}{}
@@ -310,9 +330,20 @@ func (c *Screener) rebuildDistributionLocked() {
 			continue
 		}
 		incrementRoleCount(roleCounts, pod)
+		// Pods of one revision share a class; the smallest name keeps the
+		// choice deterministic if they ever disagree.
+		if split != nil {
+			if class := pod.labels[split.LabelKey]; class != "" && (classes[pod.revision] == "" || class < classes[pod.revision]) {
+				classes[pod.revision] = class
+			}
+		}
 	}
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode)
+	next.podShares = next.shares
+	next.classes = classes
+	next.shares = applyTrafficSplit(next.shares, classes, split)
+	next.capped = listedRevisions(classes, split)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
@@ -403,4 +434,148 @@ func (c *Screener) distributionSnapshot() revisionDistribution {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.distribution
+}
+
+// routedShares returns the pod-count shares of the revisions the first
+// matching route targets, or nil when none matches or none is covered.
+func (c *Screener) routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution) map[string]float64 {
+	split := c.split.Load()
+	if split == nil || len(split.Routes) == 0 || request == nil {
+		return nil
+	}
+	for _, route := range split.Routes {
+		value, _ := metadata.GetLowerCaseHeaderValue(request.Headers, route.Header)
+		if value == "" || !slices.Contains(route.Values, value) {
+			continue
+		}
+		var shares map[string]float64
+		for revision, share := range distribution.podShares {
+			if route.targets(distribution.classes[revision]) {
+				if shares == nil {
+					shares = make(map[string]float64)
+				}
+				shares[revision] = share
+			}
+		}
+		return shares
+	}
+	return nil
+}
+
+// listedRevisions returns the revisions whose class trafficSplit lists.
+func listedRevisions(classes map[string]string, split *TrafficSplit) map[string]struct{} {
+	if split == nil {
+		return nil
+	}
+	percents := split.percents(classes)
+	listed := make(map[string]struct{})
+	for revision, class := range classes {
+		if _, ok := percents[class]; ok && class != "" {
+			listed[revision] = struct{}{}
+		}
+	}
+	return listed
+}
+
+// applyTrafficSplit gives listed classes their percent and the rest to the
+// other revisions by pod-count share. Revisions at share 0 stay in the map,
+// so routes and the revision header still reach them.
+func applyTrafficSplit(shares map[string]float64, classes map[string]string, split *TrafficSplit) map[string]float64 {
+	if split == nil || len(shares) == 0 {
+		return shares
+	}
+	percents := split.percents(classes)
+	classTotal := make(map[string]float64)
+	unlisted := 0.0
+	for revision, share := range shares {
+		if _, listed := percents[classes[revision]]; listed && classes[revision] != "" {
+			classTotal[classes[revision]] += share
+		} else {
+			unlisted += share
+		}
+	}
+	pinned := 0.0
+	for class := range classTotal {
+		pinned += percents[class] / 100
+	}
+	if len(classTotal) == 0 {
+		return shares
+	}
+	out := make(map[string]float64, len(shares))
+	for revision, share := range shares {
+		class := classes[revision]
+		if _, listed := classTotal[class]; listed && class != "" {
+			out[revision] = percents[class] / 100 * share / classTotal[class]
+			continue
+		}
+		out[revision] = (1 - pinned) * share / unlisted
+	}
+	if unlisted == 0 {
+		// Only listed classes are covered: without takeOver they get no
+		// unrouted traffic; with it, all of it.
+		if !split.TakeOver {
+			for revision := range out {
+				out[revision] = 0
+			}
+			return out
+		}
+		if pinned == 0 {
+			return shares
+		}
+		for revision := range out {
+			out[revision] /= pinned
+		}
+	}
+	return out
+}
+
+var _ fwkplugin.Reconfigurable = (*Screener)(nil)
+
+// PrepareReconfigure accepts a reloaded parameters block that changes only
+// revisionGating.trafficSplit, and returns a function that switches to it and
+// recomputes the shares from the Pods already tracked.
+func (c *Screener) PrepareReconfigure(parameters json.RawMessage) (func(), error) {
+	parsed, err := ConfigParser(json.NewDecoder(bytes.NewReader(parameters)), c.handle)
+	if err != nil {
+		return nil, err
+	}
+	candidate := *parsed.(*Config)
+	if err := candidate.Validate(); err != nil {
+		return nil, err
+	}
+	same, err := equalOutsideTrafficSplit(c.config, candidate)
+	if err != nil {
+		return nil, err
+	}
+	if !same {
+		return nil, fmt.Errorf("only revisionGating.trafficSplit can change while running: %w", fwkplugin.ErrStartupOnlyParameter)
+	}
+	split := candidate.RevisionGating.trafficSplit()
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.split.Store(split)
+		c.rebuildDistributionLocked()
+	}, nil
+}
+
+// equalOutsideTrafficSplit compares two validated configs, ignoring trafficSplit.
+func equalOutsideTrafficSplit(a, b Config) (bool, error) {
+	canonical := func(cfg Config) ([]byte, error) {
+		if cfg.RevisionGating != nil {
+			gating := *cfg.RevisionGating
+			gating.TrafficSplit = nil
+			cfg.RevisionGating = &gating
+		}
+		return json.Marshal(cfg)
+	}
+	left, err := canonical(a)
+	if err != nil {
+		return false, err
+	}
+	right, err := canonical(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(left, right), nil
 }
