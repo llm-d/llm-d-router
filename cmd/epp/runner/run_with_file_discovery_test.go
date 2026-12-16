@@ -963,6 +963,7 @@ type startableSource struct {
 	started  chan struct{}
 	once     sync.Once
 	startCtx context.Context
+	startErr error
 }
 
 func (s *startableSource) Start(ctx context.Context) error {
@@ -970,15 +971,23 @@ func (s *startableSource) Start(ctx context.Context) error {
 		s.startCtx = ctx
 		close(s.started)
 	})
-	return nil
+	return s.startErr
 }
 
 // File-discovery mode must start polling sources (e.g. HTTP cert reload) like Kubernetes mode does.
 func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	t.Run("serves after start", func(t *testing.T) { testStartsPollingSources(t, nil) })
+	t.Run("start error stops startup", func(t *testing.T) {
+		testStartsPollingSources(t, errors.New("certificate watcher failed"))
+	})
+}
+
+func testStartsPollingSources(t *testing.T, startErr error) {
 	const srcType = "startable-polling-source"
 	src := &startableSource{
 		MetricsDataSource: datasourcemocks.NewDataSource(fwkplugin.TypedName{Type: srcType, Name: "src"}),
 		started:           make(chan struct{}),
+		startErr:          startErr,
 	}
 	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
 		return src, nil
@@ -1027,14 +1036,19 @@ dataLayer:
 		t.Fatal("polling source was not started")
 	}
 
-	cancel()
+	// A source that cannot start stops startup instead of serving without its background work.
+	if startErr == nil {
+		cancel()
+	}
 	select {
 	case err := <-runErr:
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if startErr != nil {
+			require.ErrorIs(t, err, startErr)
+		} else if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("runWithFileDiscovery did not return after context cancel")
+		t.Fatal("runWithFileDiscovery did not return")
 	}
 	// The source runs on the serving context, which ends when the runner returns.
 	require.Same(t, r.servingCtx, src.startCtx)
