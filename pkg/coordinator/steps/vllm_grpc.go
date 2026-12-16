@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -210,6 +211,7 @@ type vllmUnaryResult struct {
 	info     vllmwire.ResponseInfo
 	kvParams map[string]any
 	ecParams map[string]any
+	prepared vllmwire.PreparedPrompt
 }
 
 func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
@@ -288,7 +290,7 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 		}
 	}
 
-	outcome, err := forwardVLLMDecodeResponse(ctx, logger, ConditionalDecodeStepName, reqCtx, vllmReq, resp, true, s.promptTokenParity)
+	outcome, err := forwardVLLMDecodeResponse(ctx, logger, ConditionalDecodeStepName, reqCtx, vllmReq, resp, true, newVLLMParity(s.promptTokenParity, vllmReq, false))
 	switch {
 	case outcome.Deferred:
 		reqCtx.CaptureResponseHeaders(resp.Header)
@@ -321,8 +323,10 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	reqCtx.EncodeFanout = 1
 
 	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
-		CapSingleToken: true,
-		Media:          vllmwire.MediaAll,
+		CapSingleToken:        true,
+		Media:                 vllmwire.MediaAll,
+		RequestPromptTokenIDs: true,
+		RequestPromptMedia:    true,
 	})
 	if err != nil {
 		return fmt.Errorf("%s: build GenerateRequest: %w", EncodeStepName, err)
@@ -341,18 +345,59 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	res, err := readUnaryVLLMResponse(ctx, logger, EncodeStepName, reqCtx, resp)
+	res, err := readUnaryVLLMResponse(ctx, logger, EncodeStepName, reqCtx, resp, true)
 	if err != nil {
 		return err
 	}
 	vllmReq.EncodeRan = true
-	// A re-run of this step replaces the descriptors of the earlier attempt.
+	// A re-run of this step replaces the outputs of the earlier attempt.
 	reqCtx.ECTransferParams = nil
+	vllmReq.PreparedPrompt = nil
+	// A vLLM without PromptInfo.media still returns the expanded token IDs.
+	// They cannot be sent with raw media, which vLLM would expand again.
+	if len(res.prepared.TokenIDsPacked) > 0 && len(res.prepared.MediaBodies) > 0 {
+		vllmReq.PreparedPrompt = &res.prepared
+	}
 	s.ec.MergeEncodeResponse(ctx, reqCtx, res.ecParams)
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
 	logger.V(logutil.DEFAULT).Info("complete")
 	return nil
+}
+
+// nixlCoversPrompt reports whether params has a descriptor for every prepared
+// media item. The consumer has no pixels to recompute a missing item.
+func nixlCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bool {
+	if len(params) == 0 {
+		return false
+	}
+	items, err := prompt.MediaItems()
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		_, idOK := ecDescriptor(params, string(item.Identifier))
+		_, hashOK := ecDescriptor(params, string(item.MMHash))
+		if !idOK && !hashOK {
+			return false
+		}
+	}
+	return true
+}
+
+// ecConsumerLegOptions returns the prompt, media, and ec_transfer_params for the
+// leg that loads the encoder cache. An ec-nixl leg falls back to the client
+// prompt and media when the descriptors do not cover the prepared prompt.
+func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, connector ec.Connector, prompt *vllmwire.PreparedPrompt) (vllmwire.LegOptions, error) {
+	params, err := connector.PreparePrefillECParams(ctx, reqCtx)
+	if err != nil {
+		return vllmwire.LegOptions{}, err
+	}
+	if prompt != nil && connector.Name() == ec.NIXL && !nixlCoversPrompt(params, prompt) {
+		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
+		return vllmwire.LegOptions{Media: vllmwire.MediaAll}, nil
+	}
+	return vllmwire.LegOptions{Media: vllmwire.MediaAll, PreparedPrompt: prompt, ECTransferParams: params}, nil
 }
 
 func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
@@ -361,22 +406,13 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 		return fmt.Errorf("prefill: vLLM gRPC Generate does not support %s connector", kv.SGLang)
 	}
 
-	ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
+	opts, err := ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, vllmReq.PreparedPrompt)
 	if err != nil {
 		return fmt.Errorf("prefill: %w", err)
 	}
-	kvParams := s.kv.PreparePrefillKVParams(ctx, reqCtx)
-
-	mediaMode := vllmwire.MediaAll
-	if vllmReq.EncodeRan {
-		mediaMode = vllmwire.MediaMetadataOnly
-	}
-	segs, err := vllmReq.Req.FrameSegments(vllmwire.LegOptions{
-		CapSingleToken:   true,
-		Media:            mediaMode,
-		KVTransferParams: kvParams,
-		ECTransferParams: ecParams,
-	})
+	opts.CapSingleToken = true
+	opts.KVTransferParams = s.kv.PreparePrefillKVParams(ctx, reqCtx)
+	segs, err := vllmReq.Req.FrameSegments(opts)
 	if err != nil {
 		return fmt.Errorf("prefill: build GenerateRequest: %w", err)
 	}
@@ -393,7 +429,7 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	res, err := readUnaryVLLMResponse(ctx, logger, PrefillStepName, reqCtx, resp)
+	res, err := readUnaryVLLMResponse(ctx, logger, PrefillStepName, reqCtx, resp, false)
 	if err != nil {
 		return err
 	}
@@ -436,37 +472,22 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		return fmt.Errorf("decode: vLLM gRPC Generate does not support %s connector", kv.SGLang)
 	}
 
-	var opts vllmwire.LegOptions
-	switch {
-	case vllmReq.PrefillRan:
-		// The worker expands media placeholders in token_ids and, for M-RoPE
-		// models, derives positions from the media, so without encode, decode
-		// needs the same media as prefill to rebuild the prompt whose KV it
-		// pulls. Do not attach ec_transfer_params: kv-offloading uses
-		// remote_prefiller rather than do_remote_prefill and would otherwise
-		// also run EC lookup.
-		opts.Media = vllmwire.MediaAll
-		if vllmReq.EncodeRan {
-			opts.Media = vllmwire.MediaNone
-		}
+	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
+	if vllmReq.PrefillRan {
+		// KV consumers must not attempt an EC lookup. Without NIXL blocks,
+		// decode needs the client media to recompute the prompt locally.
 		opts.KVTransferParams = s.kv.PrepareDecodeKVParams(ctx, reqCtx)
-	case vllmReq.EncodeRan:
-		opts.Media = vllmwire.MediaMetadataOnly
-		if len(reqCtx.ECTransferParams) > 0 {
-			ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
-			if err != nil {
-				return fmt.Errorf("decode: %w", err)
-			}
-			opts.ECTransferParams = ecParams
+		recomputesPrompt := s.kv.Name() == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
+		if !recomputesPrompt {
+			opts.PreparedPrompt = vllmReq.PreparedPrompt
+		} else if vllmReq.PreparedPrompt != nil {
+			logger.V(logutil.DEFAULT).Info("KV-NIXL prefill returned no remote blocks, falling back to full media")
 		}
-	default:
-		opts.Media = vllmwire.MediaAll
-		if len(reqCtx.ECTransferParams) > 0 {
-			ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
-			if err != nil {
-				return fmt.Errorf("decode: %w", err)
-			}
-			opts.ECTransferParams = ecParams
+	} else if vllmReq.EncodeRan || len(reqCtx.ECTransferParams) > 0 {
+		var err error
+		opts, err = ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, vllmReq.PreparedPrompt)
+		if err != nil {
+			return fmt.Errorf("decode: %w", err)
 		}
 	}
 
@@ -504,7 +525,8 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		err = mergeVLLMStreamWithinReservation(reqCtx, DecodeStepName, resp, reserved)
 	}
 	if err == nil {
-		_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, s.promptTokenParity)
+		preparedIDs := opts.PreparedPrompt != nil && len(opts.PreparedPrompt.TokenIDsPacked) > 0
+		_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, newVLLMParity(s.promptTokenParity, vllmReq, preparedIDs))
 	}
 	// As on the HTTP path, a decline or fallback is recorded once the worker
 	// answers; a re-run records its own outcome.
@@ -525,6 +547,7 @@ func readUnaryVLLMResponse(
 	step string,
 	reqCtx *pipeline.RequestContext,
 	resp *http.Response,
+	wantPrompt bool,
 ) (vllmUnaryResult, error) {
 	if err := checkGRPCLegHeaders(step, reqCtx, resp); err != nil {
 		return vllmUnaryResult{}, err
@@ -573,6 +596,16 @@ func readUnaryVLLMResponse(
 		return vllmUnaryResult{}, internalUpstreamError(step, reqCtx, cause)
 	}
 
+	if wantPrompt {
+		// ResponseInfo aliases the reader's buffer until the next frame.
+		res.prepared, err = info.PreparedPrompt()
+		if err != nil {
+			cause := fmt.Errorf("%s: %w: decode prompt_info: %w", step, &pipeline.UpstreamError{Step: step}, err)
+			logger.Error(cause, "failed to decode prepared prompt")
+			return vllmUnaryResult{}, internalUpstreamError(step, reqCtx, cause)
+		}
+	}
+
 	// Drain to EOF so net/http populates resp.Trailer.
 	if _, extraErr := frames.Next(); extraErr == nil {
 		cause := fmt.Errorf("%s: %w: upstream unary Generate returned multiple messages", step, &pipeline.UpstreamError{Step: step})
@@ -613,7 +646,7 @@ type vllmParity struct {
 
 // newVLLMParity returns a check without counts when mode is off, so that no
 // caller scans a response for it.
-func newVLLMParity(mode string, vllmReq *pipeline.VLLMGRPCRequest) vllmParity {
+func newVLLMParity(mode string, vllmReq *pipeline.VLLMGRPCRequest, preparedTokenIDs bool) vllmParity {
 	if mode == promptTokenParityOff {
 		return vllmParity{mode: mode}
 	}
@@ -625,7 +658,7 @@ func newVLLMParity(mode string, vllmReq *pipeline.VLLMGRPCRequest) vllmParity {
 		mode:         mode,
 		ingress:      ingress,
 		prefill:      vllmReq.PrefillPromptTokens,
-		idsForwarded: vllmReq.Req.Prompt == vllmwire.PromptTokenIDs,
+		idsForwarded: vllmReq.Req.Prompt == vllmwire.PromptTokenIDs || preparedTokenIDs,
 	}
 }
 
@@ -660,12 +693,12 @@ func forwardVLLMDecodeResponse(
 	vllmReq *pipeline.VLLMGRPCRequest,
 	resp *http.Response,
 	conditionalProbe bool,
-	parityMode string,
+	parity vllmParity,
 ) (relayOutcome, error) {
 	if vllmReq.HTTP != nil {
-		return forwardVLLMAsHTTPGenerate(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parityMode)
+		return forwardVLLMAsHTTPGenerate(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parity)
 	}
-	return forwardVLLMNativeGRPC(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parityMode)
+	return forwardVLLMNativeGRPC(ctx, logger, step, reqCtx, resp, conditionalProbe, parity)
 }
 
 func forwardVLLMNativeGRPC(
@@ -673,13 +706,11 @@ func forwardVLLMNativeGRPC(
 	logger logr.Logger,
 	step string,
 	reqCtx *pipeline.RequestContext,
-	vllmReq *pipeline.VLLMGRPCRequest,
 	resp *http.Response,
 	conditionalProbe bool,
-	parityMode string,
+	parity vllmParity,
 ) (relayOutcome, error) {
 	rewriteCached, cachedTokens := resolveCachedTokensUint32(reqCtx.PrefillCachedTokens)
-	parity := newVLLMParity(parityMode, vllmReq)
 	checkParity := parity.enabled()
 	parityChecked := false
 
@@ -712,12 +743,12 @@ func forwardVLLMAsHTTPGenerate(
 	vllmReq *pipeline.VLLMGRPCRequest,
 	resp *http.Response,
 	conditionalProbe bool,
-	parityMode string,
+	parity vllmParity,
 ) (relayOutcome, error) {
 	if !reqCtx.Stream {
-		return forwardVLLMAsHTTPUnaryGenerate(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parityMode)
+		return forwardVLLMAsHTTPUnaryGenerate(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parity)
 	}
-	return forwardVLLMAsHTTPStreamGenerate(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parityMode)
+	return forwardVLLMAsHTTPStreamGenerate(ctx, logger, step, reqCtx, vllmReq, resp, conditionalProbe, parity)
 }
 
 func forwardVLLMAsHTTPUnaryGenerate(
@@ -728,7 +759,7 @@ func forwardVLLMAsHTTPUnaryGenerate(
 	vllmReq *pipeline.VLLMGRPCRequest,
 	resp *http.Response,
 	conditionalProbe bool,
-	parityMode string,
+	parity vllmParity,
 ) (relayOutcome, error) {
 	var out relayOutcome
 	frames := grpcframe.NewReader(resp.Body, maxGRPCFrameBytes)
@@ -789,7 +820,7 @@ func forwardVLLMAsHTTPUnaryGenerate(
 	}
 
 	if pi := genResp.GetPromptInfo(); pi != nil {
-		newVLLMParity(parityMode, vllmReq).record(logger, step, reqCtx, int(pi.GetNumPromptTokens()))
+		parity.record(logger, step, reqCtx, int(pi.GetNumPromptTokens()))
 	}
 
 	httpResp := buildHTTPGenerateResponse(reqCtx, vllmReq.HTTP, &genResp)
@@ -820,7 +851,7 @@ func forwardVLLMAsHTTPStreamGenerate(
 	vllmReq *pipeline.VLLMGRPCRequest,
 	resp *http.Response,
 	conditionalProbe bool,
-	parityMode string,
+	parity vllmParity,
 ) (relayOutcome, error) {
 	w := reqCtx.ResponseWriter
 	rc := http.NewResponseController(w)
@@ -841,7 +872,6 @@ func forwardVLLMAsHTTPStreamGenerate(
 	outputMode := httpGenerateOutputMode(vllmReq.HTTP)
 	returnPromptIDs := vllmReq.HTTP != nil && vllmReq.HTTP.ReturnTokenIDs
 	includeUsage := vllmReq.HTTP != nil && vllmReq.HTTP.IncludeUsage
-	parity := newVLLMParity(parityMode, vllmReq)
 	parityChecked := false
 
 	var (

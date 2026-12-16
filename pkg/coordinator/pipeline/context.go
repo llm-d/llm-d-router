@@ -378,9 +378,11 @@ type VLLMGRPCRequest struct {
 	// HTTP is non-nil when Req was translated from an inbound HTTP POST
 	// /inference/v1/generate request rather than a native gRPC RPC.
 	HTTP *HTTPGenerateReply
-	// EncodeRan reports whether EncodeStep ran on this request, so downstream
-	// legs strip preprocessed media bytes to metadata-only.
+	// EncodeRan reports whether EncodeStep completed, even without a prepared prompt.
 	EncodeRan bool
+	// PreparedPrompt owns the expanded token IDs and media from EncodeStep.
+	// It is nil when encode did not run or either field was empty.
+	PreparedPrompt *vllmwire.PreparedPrompt
 	// PrefillRan reports whether PrefillStep ran on this request,
 	// distinguishing P/D handoff from decode-only or encode->decode.
 	PrefillRan bool
