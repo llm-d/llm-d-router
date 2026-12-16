@@ -65,9 +65,9 @@ func (r *predictionRecorder) RoundTrip(req *http.Request) (*http.Response, error
 func submitPrediction(ctx context.Context, p *Predictor, lengths ...int) <-chan batchResult {
 	result := make(chan batchResult, 1)
 	go func() {
-		var rows []PredictionRequest
-		for _, n := range lengths {
-			rows = append(rows, PredictionRequest{InputTokenLength: n})
+		rows := make([]PredictionRequest, len(lengths))
+		for i, n := range lengths {
+			rows[i] = PredictionRequest{InputTokenLength: n}
 		}
 		resp, err := p.PredictBulkStrict(ctx, rows)
 		result <- batchResult{response: resp, err: err}
