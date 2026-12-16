@@ -461,8 +461,18 @@ func TestSGLangHTTPParser_ParseRequest_ErrorPaths(t *testing.T) {
 			errContains: "extra_key must be a string",
 		},
 		{
+			name:        "array_extra_key",
+			body:        `{"input_ids":[1,2,5],"extra_key":["a"]}`,
+			errContains: "extra_key must be a string",
+		},
+		{
 			name:        "non_bool_stream",
 			body:        `{"input_ids":[1,2,5],"stream":"yes"}`,
+			errContains: "stream must be a boolean",
+		},
+		{
+			name:        "batched_non_bool_stream",
+			body:        `{"text":["one","two"],"stream":["yes"]}`,
 			errContains: "stream must be a boolean",
 		},
 		{
@@ -674,14 +684,19 @@ func TestSGLangHTTPParser_ParseRequest_BatchedPrompts(t *testing.T) {
 	headers := map[string]string{":path": "/generate"}
 
 	for _, tt := range []struct {
-		name string
-		body string
+		name       string
+		body       string
+		wantModel  string
+		wantStream bool
 	}{
-		{name: "batched_text", body: `{"text":["one","two"],"stream":true}`},
+		{name: "batched_text", body: `{"text":["one","two"],"stream":true}`, wantStream: true},
 		{name: "batched_input_ids", body: `{"input_ids":[ [1,2], [3, 4294967295] ]}`},
 		{name: "one_nested_prompt", body: `{"input_ids":[[1,2]]}`},
 		{name: "per_prompt_sampling_params", body: `{"text":["one","two"],"sampling_params":[{"max_new_tokens":1},{"max_new_tokens":2}]}`},
 		{name: "batched_input_ids_with_text", body: `{"input_ids":[[1],[2]],"text":"one"}`},
+		{name: "model_is_read", body: `{"model":"llama-3-8b","text":["one","two"]}`, wantModel: "llama-3-8b"},
+		{name: "per_prompt_cache_salt", body: `{"text":["one","two"],"cache_salt":["a","b"]}`},
+		{name: "per_prompt_extra_key", body: `{"input_ids":[[1],[2]],"extra_key":["a","b"]}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(tt.body)
@@ -689,8 +704,18 @@ func TestSGLangHTTPParser_ParseRequest_BatchedPrompts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseRequest() error = %v", err)
 			}
+			wantMap, err := parserutil.UnmarshalEnvelope(body, generateEnvelopeRawFields...)
+			if err != nil {
+				t.Fatalf("unmarshal body: %v", err)
+			}
 			want := &fwkrh.ParseResult{
-				Body:           &fwkrequest.InferenceRequestBody{Payload: fwkrequest.RawPayload(tt.body)},
+				Body: &fwkrequest.InferenceRequestBody{
+					Generate: &fwkrequest.GenerateRequest{},
+					Payload:  fwkrequest.PayloadMap(wantMap),
+					RawBody:  body,
+					Model:    tt.wantModel,
+					Stream:   tt.wantStream,
+				},
 				JSONValidated:  true,
 				OpaqueResponse: true,
 			}

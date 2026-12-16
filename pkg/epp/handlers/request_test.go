@@ -2180,6 +2180,7 @@ func TestProcessSGLangGenerate(t *testing.T) {
 	}{
 		{name: "batched_text", body: `{"text":["one", "two"],"stream":true}`, wantBatch: true},
 		{name: "batched_input_ids", body: `{"input_ids":[ [1,2], [3,4] ]}`, wantBatch: true},
+		{name: "batched_text_with_per_prompt_cache_salt", body: `{"text":["one","two"],"cache_salt":["a","b"]}`, wantBatch: true},
 		{name: "single_text", body: `{"text":"one"}`},
 		{name: "single_input_ids", body: `{"input_ids":[1,2]}`},
 	} {
@@ -2189,7 +2190,10 @@ func TestProcessSGLangGenerate(t *testing.T) {
 			require.Len(t, srv.sentResponses, 2)
 			require.Equal(t, tc.body, string(srv.sentResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()))
 			require.NotNil(t, director.body)
-			require.Equal(t, !tc.wantBatch, director.body.Generate != nil)
+			require.NotNil(t, director.body.Generate)
+			require.IsType(t, fwkrequest.PayloadMap{}, director.body.Payload)
+			hasPrompt := len(director.body.Generate.TokenIDs) > 0 || director.body.Generate.Text != ""
+			require.Equal(t, !tc.wantBatch, hasPrompt)
 			require.Equal(t, tc.wantBatch, director.reqCtx.opaqueResponse)
 		})
 	}

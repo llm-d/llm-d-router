@@ -149,6 +149,19 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, errors.New("invalid generate request: input_ids or text must be provided")
 	}
 
+	stream, err := parseStream(bodyMap["stream"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+
+	batched, err := checkBatchedPrompts(inputIDsRaw, textRaw, hasInputIDs)
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+	if batched {
+		return batchedGenerateResult(bodyMap, rawBody, stream), nil
+	}
+
 	cacheSalt, err := parseCacheSalt("cache_salt", bodyMap["cache_salt"])
 	if err != nil {
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
@@ -160,25 +173,6 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 	cacheSalt, err = parsers.ComposeSGLangCacheSalt(extraKey, cacheSalt)
 	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
-	}
-
-	stream, err := parseStream(bodyMap["stream"])
-	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
-	}
-
-	batched, err := checkBatchedPrompts(inputIDsRaw, textRaw, hasInputIDs)
-	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
-	}
-	if batched {
-		// Prefix-cache routing and the model and priority rewrites cover one
-		// prompt per request, so a batch is forwarded unchanged.
-		return &fwkrh.ParseResult{
-			Body:           &request.InferenceRequestBody{Payload: request.RawPayload(rawBody)},
-			JSONValidated:  true,
-			OpaqueResponse: true,
-		}, nil
 	}
 
 	var tokenIDs []uint32
@@ -216,6 +210,21 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		body.Model = model
 	}
 	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// batchedGenerateResult keeps a batch in the payload map so the director
+// sanitizes and rewrites it. The empty GenerateRequest makes token producers skip it.
+func batchedGenerateResult(bodyMap map[string]any, rawBody []byte, stream bool) *fwkrh.ParseResult {
+	body := &request.InferenceRequestBody{
+		Generate: &request.GenerateRequest{},
+		Payload:  request.PayloadMap(bodyMap),
+		RawBody:  rawBody,
+		Stream:   stream,
+	}
+	if model, ok := bodyMap["model"].(string); ok {
+		body.Model = model
+	}
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, OpaqueResponse: true}
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
