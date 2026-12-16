@@ -240,10 +240,10 @@ var (
 )
 
 type InFlightLoadProducer struct {
-	typedName                fwkplugin.TypedName
-	handle                   fwkplugin.Handle
-	requestTracker           *concurrencyTracker
-	tokenTracker             *concurrencyTracker
+	typedName      fwkplugin.TypedName
+	handle         fwkplugin.Handle
+	requestTracker *concurrencyTracker
+	tokenTracker   *concurrencyTracker
 	// reservationTracker holds pick-time reservations: requests scheduled
 	// but not yet dispatched. Included in the InFlightLoad the
 	// scorers read, so concurrent scheduling cycles see each other's picks.

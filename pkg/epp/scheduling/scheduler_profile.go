@@ -83,22 +83,15 @@ type SchedulerProfile struct {
 	// PickTimeScorer on every scorer of every request.
 	hasPickTimeScorers bool
 	hasPrePickScorers  bool
-	// lockOnReserve gates pickMu around this profile's reserve when it runs
-	// outside the pick critical section (no pick-time scorers in THIS
-	// profile). True only when some sibling profile runs pick-time scorers,
-	// so mixed configurations stay serialized while the default
-	// configuration reserves without locking.
-	lockOnReserve bool
 }
 
 // bindReservations makes the profile reserve every pick through reservers
 // under the profile name the scheduler knows it by, and run its pick-time
 // critical section under pickMu.
-func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex, lockOnReserve bool) {
+func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex) {
 	p.reservationName = name
 	p.reservers = reservers
 	p.pickMu = pickMu
-	p.lockOnReserve = lockOnReserve
 	p.bound = true
 }
 
@@ -227,18 +220,15 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 	}
 
 	result := p.runPickerPlugin(ctx, logger, tracer, &scopeBuf, request, endpoints, storage)
-	// Under the pick mutex when any sibling profile runs pick-time scorers,
-	// so a concurrent request in that profile's pickWithLiveLoad cannot
-	// re-score before this reservation lands (the burst race would
-	// otherwise reopen across profiles in mixed configurations). With no
-	// pick-time scorers anywhere there is no locked reader, so the default
-	// configuration reserves without locking.
-	if len(p.reservers) > 0 && p.lockOnReserve {
+	// Under the pick mutex, so a concurrent request in a sibling profile's
+	// pickWithLiveLoad cannot re-score the live load before this reservation
+	// lands (the burst race would otherwise reopen across profiles in mixed
+	// configurations). With no reserver wired there is nothing to serialize
+	// and nothing to reserve, so that path stays lock-free.
+	if len(p.reservers) > 0 {
 		p.pickMu.Lock()
 		p.reserve(ctx, request, result)
 		p.pickMu.Unlock()
-	} else {
-		p.reserve(ctx, request, result)
 	}
 
 	return result, nil

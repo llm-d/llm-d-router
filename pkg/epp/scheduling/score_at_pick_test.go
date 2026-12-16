@@ -316,18 +316,10 @@ func (pickTimeFake) Score(_ context.Context, _ *fwksched.InferenceRequest, endpo
 
 var _ fwksched.PickTimeScorer = pickTimeFake{}
 
-// staticProfile is a SchedulerProfile implementation other than
-// scheduling.SchedulerProfile; it always picks the same endpoint.
-type staticProfile struct{ target fwksched.Endpoint }
-
-func (s staticProfile) Run(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
-	return &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{s.target}}, nil
-}
-
 // TestReservesOncePerProfileRun verifies that every successful profile run is
-// reserved exactly once, under the profile's name: inside Run for a
-// SchedulerProfile, with or without pick-time scorers, and by the scheduler
-// for any other SchedulerProfile implementation.
+// reserved exactly once, under the profile's name, inside Run: with and
+// without pick-time scorers. SchedulerProfile is the only profile
+// implementation the config loader builds.
 func TestReservesOncePerProfileRun(t *testing.T) {
 	endpoint := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod1"}},
@@ -341,7 +333,6 @@ func TestReservesOncePerProfileRun(t *testing.T) {
 		{name: "pick-time scorer", profile: scheduling.NewSchedulerProfile().
 			WithScorers(scheduling.NewWeightedScorer(pickTimeFake{}, 1)).
 			WithPicker(maxscore.NewMaxScorePicker(1))},
-		{name: "other profile implementation", profile: staticProfile{target: endpoint}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

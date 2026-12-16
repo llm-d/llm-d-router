@@ -450,3 +450,32 @@ func TestConfig_Validate_RequestOverrideProducers(t *testing.T) {
 		})
 	}
 }
+
+// reservingProducer is a hookPlugin that also implements EndpointReserver, so
+// Config.EndpointReservers picks it up from whichever phase list it lands in.
+type reservingProducer struct{ hookPlugin }
+
+func (*reservingProducer) ReserveProfileResult(context.Context, string, string, *fwksched.ProfileRunResult) {
+}
+
+// TestConfigEndpointReserversScansBothPhases covers the two producer phases:
+// ApplyDataProducerPhases moves a producer configured under
+// requestHandler.dataProducers out of the scheduling list, so a scan of the
+// scheduling list alone would silently turn reserve-at-pick off.
+func TestConfigEndpointReserversScansBothPhases(t *testing.T) {
+	schedulingPhase := &reservingProducer{hookPlugin{name: "scheduling-phase"}}
+	requestHandlingPhase := &reservingProducer{hookPlugin{name: "request-handling-phase"}}
+	plainProducer := &hookPlugin{name: "plain", produces: map[fwkplugin.DataKey]any{}}
+
+	config := NewConfig().
+		WithDataProducerPlugins(schedulingPhase, plainProducer).
+		WithRequestHandlingDataProducers(requestHandlingPhase)
+
+	reservers := config.EndpointReservers()
+	require.Len(t, reservers, 2, "both phases must be scanned and the plain producer skipped")
+	require.Same(t, schedulingPhase, reservers[0])
+	require.Same(t, requestHandlingPhase, reservers[1])
+
+	var nilConfig *Config
+	require.Empty(t, nilConfig.EndpointReservers(), "a nil config wires no reservers")
+}

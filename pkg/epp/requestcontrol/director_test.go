@@ -3827,16 +3827,6 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	require.True(t, released)
 }
 
-// pickReservingScheduler wraps mockScheduler with a configurable ReservesAtPick,
-// covering both values of the capability the director checks when handing the
-// flow-control dispatch reservation off to the pick-time reservation.
-type pickReservingScheduler struct {
-	*mockScheduler
-	reservesAtPick bool
-}
-
-func (m *pickReservingScheduler) ReservesAtPick() bool { return m.reservesAtPick }
-
 func TestDirector_DispatchReservationHandoff(t *testing.T) {
 	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
 		Address: "192.168.1.100",
@@ -3854,16 +3844,13 @@ func TestDirector_DispatchReservationHandoff(t *testing.T) {
 		name           string
 		reservesAtPick bool
 	}{
-		{name: "scheduler reserves at pick, handoff fires before PreRequest", reservesAtPick: true},
-		{name: "scheduler does not reserve at pick, release stays after PreRequest", reservesAtPick: false},
+		{name: "picks are reserved, handoff fires before PreRequest", reservesAtPick: true},
+		{name: "picks are not reserved, release stays after PreRequest", reservesAtPick: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, ctx := newSinglePodDirector(t, result)
-			dir.scheduler = &pickReservingScheduler{
-				mockScheduler:  dir.scheduler.(*mockScheduler),
-				reservesAtPick: tc.reservesAtPick,
-			}
+			dir.reservesAtPick = tc.reservesAtPick
 
 			released := false
 			dir.admissionController = &mockAdmissionController{releaseDispatch: func(requestID string) {
@@ -3878,7 +3865,7 @@ func TestDirector_DispatchReservationHandoff(t *testing.T) {
 					// when the first PreRequest hook runs; without it, the dispatch
 					// reservation must still cover the hooks.
 					require.Equal(t, tc.reservesAtPick, released,
-						"release state at PreRequest must match the scheduler's ReservesAtPick")
+						"release state at PreRequest must match whether picks are reserved")
 				},
 			})
 

@@ -73,15 +73,6 @@ type dispatchReservationReleaser interface {
 	ReleaseDispatchReservation(requestID string)
 }
 
-// pickReserver is a Scheduler that reserves the picked endpoint at pick
-// time, so the request becomes visible in the in-flight load as soon as
-// its pick lands. The director releases a flow-control dispatch
-// reservation right after scheduling when the scheduler has this
-// capability, handing accounting off to the pick reservation.
-type pickReserver interface {
-	ReservesAtPick() bool
-}
-
 // rejectIfSheddableAndSaturated checks if a request should be immediately rejected.
 func rejectIfSheddableAndSaturated(
 	ctx context.Context,

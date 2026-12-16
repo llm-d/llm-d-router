@@ -115,6 +115,7 @@ func NewDirectorWithConfig(
 		requestControlPlugins: *config,
 		defaultPriority:       0, // define default priority explicitly
 		poolName:              poolName,
+		reservesAtPick:        len(config.EndpointReservers()) > 0,
 	}
 }
 
@@ -208,6 +209,15 @@ type Director struct {
 	// reasons already warned for sanitized Coordinator transfer parameters,
 	// ensuring each reason logs at most once per Director.
 	warnedCoordinatorStrip atomic.Uint32
+
+	// reservesAtPick records whether a data producer implements
+	// EndpointReserver, so the scheduler reserves each pick and the request is
+	// visible in the in-flight load before PreRequest. The director then hands
+	// the flow-control dispatch reservation off to the pick reservation right
+	// after scheduling instead of after PreRequest, keeping the request counted
+	// exactly once. Resolved once here: the reservers come from the startup
+	// request-control config, which the reload path reads too.
+	reservesAtPick bool
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -519,11 +529,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// the dispatch reservation and the pick reservation. Configurations
 	// without pick-time reservations keep the release after PreRequest,
 	// where the request's in-flight load is published.
-	if reservationPending {
-		if pr, ok := d.scheduler.(pickReserver); ok && pr.ReservesAtPick() {
-			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
-			reservationPending = false
-		}
+	if reservationPending && d.reservesAtPick {
+		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+		reservationPending = false
 	}
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
