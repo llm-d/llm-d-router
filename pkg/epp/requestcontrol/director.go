@@ -206,8 +206,9 @@ type Director struct {
 	poolName string
 
 	// warnedCoordinatorStrip tracks a bitmask of distinct misconfiguration
-	// reasons already warned for sanitized Coordinator transfer parameters,
-	// ensuring each reason logs at most once per Director.
+	// reasons already warned for sanitized Coordinator transfer parameters and
+	// dropped routing headers, ensuring each reason logs at most once per
+	// Director.
 	warnedCoordinatorStrip atomic.Uint32
 }
 
@@ -270,7 +271,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
-	d.sanitizeRoutingHeaders(reqCtx)
+	d.sanitizeRoutingHeaders(ctx, reqCtx)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -595,7 +596,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	return nil
 }
 
-func (d *Director) sanitizeRoutingHeaders(reqCtx *handlers.RequestContext) {
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *handlers.RequestContext) {
 	headers := reqCtx.Request.Headers
 	unsanitized := hasUnsanitizedBodyHeader(headers)
 	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
@@ -605,6 +606,20 @@ func (d *Director) sanitizeRoutingHeaders(reqCtx *handlers.RequestContext) {
 	var verified url.Values
 	auth := d.requestControlPlugins.TrustedCallerAuth()
 	proof := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+	hasProof := proof != ""
+	var (
+		verifyAttempted bool
+		recordedFailure bool
+		dropped         []string
+	)
+	// Several screeners can protect headers on one request; count one failure.
+	recordFailure := func(reason string) {
+		if recordedFailure {
+			return
+		}
+		recordedFailure = true
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
+	}
 	for _, screener := range d.requestControlPlugins.screeners {
 		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
 		if !ok {
@@ -614,18 +629,30 @@ func (d *Director) sanitizeRoutingHeaders(reqCtx *handlers.RequestContext) {
 		if name == "" || headers[name] == "" {
 			continue
 		}
-		if !unsanitized && auth != nil && proof != "" {
-			var err error
-			verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
-			proof = ""
-			if err != nil {
-				metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
-				verified = nil
+		if !unsanitized && auth != nil && !verifyAttempted {
+			verifyAttempted = true
+			if !hasProof {
+				recordFailure(metrics.TrustedCallerAuthFailureMissing)
+			} else {
+				var err error
+				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				if err != nil {
+					recordFailure(trustedCallerAuthFailureReason(err))
+					verified = nil
+				}
 			}
 		}
 		if headers[name] != verified.Get(name) {
 			delete(headers, name)
+			dropped = append(dropped, name)
+			if !unsanitized && auth != nil {
+				// Also covers a valid proof signed for a different value.
+				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
+			}
 		}
+	}
+	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
+		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
 	}
 }
 
@@ -644,7 +671,7 @@ func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, e
 		reqCtx.Request.RawBody,
 	)
 	if err != nil {
-		metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
 		return false, err
 	}
 	return true, nil
@@ -672,6 +699,7 @@ const (
 	warnCoordinatorAuthExpired
 	warnCoordinatorAuthInvalid
 	warnCoordinatorAuthOther
+	warnCoordinatorRoutingAuthMissing
 )
 
 func coordinatorStripWarnBit(authErr error) uint32 {
@@ -744,6 +772,21 @@ func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, 
 	}
 	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
 		"fields", found)
+}
+
+// emitCoordinatorRoutingAuthMissingWarning logs at most once per Director when
+// a protected routing header on a request carrying x-llm-d-epp-profile is
+// dropped because x-llm-d-trusted-routing-auth is missing. Only header names
+// are logged: the values are caller-controlled.
+func (d *Director) emitCoordinatorRoutingAuthMissingWarning(ctx context.Context, headers map[string]string, dropped []string) {
+	if len(dropped) == 0 || len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	if d.warnedCoordinatorStrip.Or(warnCoordinatorRoutingAuthMissing)&warnCoordinatorRoutingAuthMissing != 0 {
+		return
+	}
+	log.FromContext(ctx).Info("WARNING: dropped protected routing headers on a request carrying x-llm-d-epp-profile because x-llm-d-trusted-routing-auth is missing. Upgrade Coordinator before EPP so it signs forwarded routing headers, and check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator.",
+		"headers", dropped)
 }
 
 // rejectClientFields records the rejection metric, logs the field names and

@@ -144,11 +144,15 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 // routing metadata with its signed proof or removes it when signing is disabled.
 func (rc *RequestContext) PhaseRequestHeaders() map[string]string {
 	headers := rc.ForwardedHeaders()
-	if len(rc.downstreamHeaders) > 0 {
-		routing := make(url.Values, len(rc.downstreamHeaders))
-		for name, value := range rc.downstreamHeaders {
-			routing.Set(name, value)
+	routing := make(url.Values, len(rc.downstreamHeaders))
+	for name, value := range rc.downstreamHeaders {
+		// Match ForwardedHeaders so the proof covers only headers that are sent.
+		if !isForwardableHeader(name) {
+			continue
 		}
+		routing.Set(name, value)
+	}
+	if len(routing) > 0 {
 		headers[reqcommon.TrustedRoutingAuthHeaderKey] = routing.Encode()
 	}
 	return headers

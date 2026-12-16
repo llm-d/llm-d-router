@@ -427,7 +427,10 @@ Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the field
 before the request reaches the worker and logs a one-time warning per distinct
 failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
 is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
-verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
+verification by `check` and `reason`. `check` is `body_fields` for
+`x-llm-d-trusted-caller-auth` and `routing_headers` for
+`x-llm-d-trusted-routing-auth`. `reason` is `missing`, `malformed`, `expired`,
+or `invalid`.
 Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
 sanitizes them under both modes.
 

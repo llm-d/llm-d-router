@@ -127,7 +127,9 @@ func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
 func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
 	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
 	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
-	if c.trustedCallerAuth != nil && routing != "" {
+	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
+	// rather than routing metadata from PhaseRequestHeaders.
+	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
 		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
 		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeaders(profile, routing, bodySegments...))
 	}

@@ -32,36 +32,55 @@ const (
 	testCallerAuthKey2 = "test-shared-secret-key-000000002"
 )
 
-func TestTrustedCallerAuthVerifyRoutingHeaders(t *testing.T) {
+func TestTrustedCallerAuth_SignAndVerifyRoutingHeaders(t *testing.T) {
 	t.Parallel()
 	const profile = "decode"
 	const headers = "x-rollout-revision=ready-revision"
 	body := []byte("request body")
 	auth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey1)}, 0)
 	require.NoError(t, err)
+
 	proof := auth.SignRoutingHeaders(profile, headers, body[:7], body[7:])
+
 	verified, err := auth.VerifyRoutingHeaders(proof, profile, body)
 	require.NoError(t, err)
 	require.Equal(t, "ready-revision", verified.Get("x-rollout-revision"))
-
+	// A routing proof signature must not verify as a body-fields signature.
 	_, signature, _ := strings.Cut(proof, ";")
-	for _, tt := range []struct {
+	require.ErrorIs(t, auth.Verify(signature, profile, body), ErrTrustedCallerAuthInvalid)
+}
+
+func TestTrustedCallerAuth_VerifyRoutingHeadersErrors(t *testing.T) {
+	t.Parallel()
+	const profile = "decode"
+	body := []byte("request body")
+	auth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey1)}, 0)
+	require.NoError(t, err)
+	proof := auth.SignRoutingHeaders(profile, "x-rollout-revision=ready-revision", body)
+	_, signature, _ := strings.Cut(proof, ";")
+
+	tests := []struct {
 		name    string
 		proof   string
 		profile string
 		body    []byte
+		wantErr error
 	}{
-		{name: "header_name", proof: "x-other-revision=ready-revision;" + signature, profile: profile, body: body},
-		{name: "header_value", proof: "x-rollout-revision=other-revision;" + signature, profile: profile, body: body},
-		{name: "profile", proof: proof, profile: "prefill", body: body},
-		{name: "body", proof: proof, profile: profile, body: []byte("different body")},
-	} {
+		{name: "empty_proof", proof: "", profile: profile, body: body, wantErr: ErrTrustedCallerAuthMalformed},
+		{name: "missing_separator", proof: "x-rollout-revision=ready-revision" + signature, profile: profile, body: body, wantErr: ErrTrustedCallerAuthMalformed},
+		{name: "empty_header_list", proof: ";" + signature, profile: profile, body: body, wantErr: ErrTrustedCallerAuthMalformed},
+		{name: "header_name", proof: "x-other-revision=ready-revision;" + signature, profile: profile, body: body, wantErr: ErrTrustedCallerAuthInvalid},
+		{name: "header_value", proof: "x-rollout-revision=other-revision;" + signature, profile: profile, body: body, wantErr: ErrTrustedCallerAuthInvalid},
+		{name: "profile", proof: proof, profile: "prefill", body: body, wantErr: ErrTrustedCallerAuthInvalid},
+		{name: "body", proof: proof, profile: profile, body: []byte("different body"), wantErr: ErrTrustedCallerAuthInvalid},
+	}
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			_, err := auth.VerifyRoutingHeaders(tt.proof, tt.profile, tt.body)
-			require.ErrorIs(t, err, ErrTrustedCallerAuthInvalid)
+			require.ErrorIs(t, err, tt.wantErr)
 		})
 	}
-	require.ErrorIs(t, auth.Verify(signature, profile, body), ErrTrustedCallerAuthInvalid)
 }
 
 func TestTrustedCallerAuth_SignAndVerify(t *testing.T) {

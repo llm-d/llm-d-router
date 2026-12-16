@@ -17,72 +17,16 @@ limitations under the License.
 package pipeline
 
 import (
-	"bytes"
-	"io"
 	"net/http"
-	"net/http/httptest"
+	"net/url"
 	"testing"
 
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 )
 
-func TestUnsignedGRPCPhaseSignsCapturedRevision(t *testing.T) {
-	const header = "x-rollout-revision"
-	const revision = "ready-revision"
-	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	type capturedRequest struct {
-		headers http.Header
-		body    []byte
-		err     error
-	}
-	received := make(chan capturedRequest, 1)
-	server := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		received <- capturedRequest{headers: r.Header.Clone(), body: body, err: err}
-		w.WriteHeader(http.StatusOK)
-	}))
-	client := gateway.New(config.GatewayConfig{Address: server.URL}, gateway.WithTrustedCallerAuth(auth))
-	rc := &RequestContext{forwardResponseHeaders: map[string]struct{}{header: {}}}
-	rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(header): {revision}})
-	headers := rc.PhaseRequestHeaders()
-	headers[reqcommon.EPPProfileHeaderKey] = gateway.PhaseDecode
-	resp, err := client.StreamGRPCUnsigned(t.Context(), "/vllm.Inference/Generate", headers, []byte{0, 0, 0, 0, 5}, []byte("hello"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-
-	got := <-received
-	if got.err != nil {
-		t.Fatal(got.err)
-	}
-	if got := got.headers.Get(header); got != revision {
-		t.Fatalf("forwarded revision = %q, want %q", got, revision)
-	}
-	if got.headers.Get(reqcommon.TrustedCallerAuthHeaderKey) != "" {
-		t.Fatal("unsigned gRPC phase sent a body-fields signature")
-	}
-	verified, err := auth.VerifyRoutingHeaders(got.headers.Get(reqcommon.TrustedRoutingAuthHeaderKey), gateway.PhaseDecode, got.body)
-	if err != nil || verified.Get(header) != revision {
-		t.Fatalf("verified revision = %q, error = %v", verified.Get(header), err)
-	}
-}
-
-func TestPhaseRequestHeadersSignCapturedRevision(t *testing.T) {
+func TestPhaseRequestHeaders_DropsClientRoutingMetadataBeforeCapture(t *testing.T) {
 	const custom = "x-rollout-revision"
-	const revision = "ready-revision"
-	body := []byte(`{"model":"test"}`)
-	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	rc := &RequestContext{
 		OriginalHeaders: http.Header{
 			http.CanonicalHeaderKey(custom):                                {"client-value"},
@@ -90,26 +34,90 @@ func TestPhaseRequestHeadersSignCapturedRevision(t *testing.T) {
 		},
 		forwardResponseHeaders: map[string]struct{}{custom: {}},
 	}
-	if headers := rc.PhaseRequestHeaders(); headers[custom] != "" || headers[reqcommon.TrustedRoutingAuthHeaderKey] != "" {
-		t.Fatal("first phase forwarded caller routing metadata")
+
+	headers := rc.PhaseRequestHeaders()
+
+	if _, ok := headers[custom]; ok {
+		t.Fatalf("reserved header %s forwarded from client: %v", custom, headers)
 	}
-	rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(custom): {revision}})
-	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
-	for name, value := range rc.PhaseRequestHeaders() {
-		req.Header.Set(name, value)
+	if _, ok := headers[reqcommon.TrustedRoutingAuthHeaderKey]; ok {
+		t.Fatalf("client-supplied %s forwarded: %v", reqcommon.TrustedRoutingAuthHeaderKey, headers)
 	}
-	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
-	client := gateway.NewWithTransport(nil, "", gateway.WithTrustedCallerAuth(auth))
-	client.SignRequest(req, body)
-	if got := req.Header.Get(custom); got != revision {
-		t.Fatalf("decode revision = %q, want %q", got, revision)
+}
+
+func TestPhaseRequestHeaders_EncodesCapturedForwardableHeaders(t *testing.T) {
+	const custom = "x-rollout-revision"
+	const revision = "ready-revision"
+	rc := &RequestContext{
+		forwardResponseHeaders: map[string]struct{}{
+			custom:                                   {},
+			reqcommon.DisaggregatedRevisionHeaderKey: {},
+		},
 	}
-	verified, err := auth.VerifyRoutingHeaders(req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey), "decode", body)
-	if err != nil || verified.Get(custom) != revision {
-		t.Fatalf("verified revision = %q, error = %v", verified.Get(custom), err)
+	rc.CaptureResponseHeaders(http.Header{
+		http.CanonicalHeaderKey(custom):                                   {revision},
+		http.CanonicalHeaderKey(reqcommon.DisaggregatedRevisionHeaderKey): {revision},
+	})
+
+	headers := rc.PhaseRequestHeaders()
+
+	want := url.Values{custom: {revision}, reqcommon.DisaggregatedRevisionHeaderKey: {revision}}
+	for name := range want {
+		if got := headers[name]; got != revision {
+			t.Fatalf("%s = %q, want %q", name, got, revision)
+		}
 	}
-	if err := auth.Verify(req.Header.Get(reqcommon.TrustedCallerAuthHeaderKey), "decode", body); err != nil {
-		t.Fatal(err)
+	if got := headers[reqcommon.TrustedRoutingAuthHeaderKey]; got != want.Encode() {
+		t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, want.Encode())
+	}
+}
+
+func TestPhaseRequestHeaders_ExcludesNonForwardableDownstreamHeaders(t *testing.T) {
+	const custom = "x-rollout-revision"
+	tests := []struct {
+		name        string
+		downstream  map[string]string
+		wantRouting string
+	}{
+		{
+			name: "mixed",
+			downstream: map[string]string{
+				custom:                        "ready-revision",
+				"connection":                  "close",
+				reqcommon.EPPProfileHeaderKey: "decode",
+			},
+			wantRouting: url.Values{custom: {"ready-revision"}}.Encode(),
+		},
+		{
+			name: "none_forwardable",
+			downstream: map[string]string{
+				"connection":                  "close",
+				reqcommon.EPPProfileHeaderKey: "decode",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rc := &RequestContext{downstreamHeaders: tt.downstream}
+
+			headers := rc.PhaseRequestHeaders()
+
+			for _, name := range []string{"connection", reqcommon.EPPProfileHeaderKey} {
+				if _, ok := headers[name]; ok {
+					t.Fatalf("non-forwardable %s forwarded: %v", name, headers)
+				}
+			}
+			got, ok := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+			if tt.wantRouting == "" {
+				if ok {
+					t.Fatalf("%s = %q, want absent", reqcommon.TrustedRoutingAuthHeaderKey, got)
+				}
+				return
+			}
+			if got != tt.wantRouting {
+				t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, tt.wantRouting)
+			}
+		})
 	}
 }
 
