@@ -337,6 +337,10 @@ func (s *Server) runConcurrentPD(
 			decodeStatus.writeFailed = true
 		}
 	}
+	// A prefill failure cancels decode and relays the prefill response in
+	// place of decode's, so decode's outcome is not charged to the decode stage.
+	var prefillFailure *prefillFailedError
+	prefillReplacedDecode := errors.As(context.Cause(ctx), &prefillFailure)
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
@@ -394,13 +398,18 @@ func (s *Server) runConcurrentPD(
 		// Decode's trailers, such as a gRPC status, are buffered when decode
 		// finished before the commit.
 		deferred.flushTrailers()
+		// Prefill fails a stream only while decode output is still held, so
+		// decode output that finished before prefill failed is discarded too.
+		prefillReplacedDecode = errors.As(context.Cause(ctx), &prefillFailure)
 	}
 
 	decodeDuration := time.Since(decodeStart)
-	observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
-	if decodeFailed() {
-		observeStageError(r.Context(), routing.StageDecode)
-		decodeSpan.SetStatus(codes.Error, "decode request failed")
+	if !prefillReplacedDecode {
+		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
+		if decodeFailed() {
+			observeStageError(r.Context(), routing.StageDecode)
+			decodeSpan.SetStatus(codes.Error, "decode request failed")
+		}
 	}
 	decodeSpan.SetAttributes(
 		semconv.LLMDPDProxyDecodeDurationMs(float64(decodeDuration.Milliseconds())),
