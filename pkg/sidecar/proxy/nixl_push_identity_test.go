@@ -46,9 +46,9 @@ func testNIXLPushIdentity(engineID string) nixlPushIdentity {
 	}
 }
 
-func newTestNIXLPushIdentityCache(t *testing.T, size int) *nixlPushIdentityCache {
+func newTestNIXLPushIdentityCache(t *testing.T) *nixlPushIdentityCache {
 	t.Helper()
-	cache, err := newNIXLPushIdentityCache(size)
+	cache, err := newNIXLPushIdentityCache(4)
 	require.NoError(t, err)
 	return cache
 }
@@ -106,7 +106,7 @@ func TestExtractNIXLPushIdentity(t *testing.T) {
 }
 
 func TestNIXLPushIdentityCache_PutReplaces(t *testing.T) {
-	cache := newTestNIXLPushIdentityCache(t, 4)
+	cache := newTestNIXLPushIdentityCache(t)
 	cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine"))
 	require.False(t, cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("restarted-engine")))
 
@@ -117,7 +117,7 @@ func TestNIXLPushIdentityCache_PutReplaces(t *testing.T) {
 }
 
 func TestNIXLPushIdentityCache_DropIfMatches(t *testing.T) {
-	cache := newTestNIXLPushIdentityCache(t, 4)
+	cache := newTestNIXLPushIdentityCache(t)
 	older := testNIXLPushIdentity("prefill-engine")
 	newer := testNIXLPushIdentity("restarted-engine")
 	cache.put(testNIXLPushEndpoint, newer)
@@ -175,7 +175,7 @@ func TestNIXLPushIdentityCache_FindsMultipleEngines(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cache := newTestNIXLPushIdentityCache(t, 4)
+			cache := newTestNIXLPushIdentityCache(t)
 			found := make([]bool, 0, len(tt.answers))
 			for _, identity := range tt.answers {
 				found = append(found, cache.put(testNIXLPushEndpoint, identity))
@@ -195,7 +195,7 @@ func TestNIXLPushIdentityCache_FindsMultipleEngines(t *testing.T) {
 }
 
 func TestNIXLPushIdentityCache_ForgetsOldestReplacedIdentity(t *testing.T) {
-	cache := newTestNIXLPushIdentityCache(t, 4)
+	cache := newTestNIXLPushIdentityCache(t)
 	cache.put(testNIXLPushEndpoint, testNIXLPushIdentity("prefill-engine"))
 	// Restart enough times to remove the original engine from the history.
 	for i := range nixlPushReplacedIdentities + 1 {
@@ -232,7 +232,7 @@ func TestNIXLPushCacheKey(t *testing.T) {
 }
 
 func TestNIXLPushIdentityCache_ConcurrentUse(t *testing.T) {
-	cache := newTestNIXLPushIdentityCache(t, 4)
+	cache := newTestNIXLPushIdentityCache(t)
 	identity := testNIXLPushIdentity("prefill-engine")
 	restarted := testNIXLPushIdentity("restarted-engine")
 	// Start all cache users together to help the race detector catch missing locks.
