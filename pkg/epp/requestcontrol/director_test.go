@@ -2334,6 +2334,84 @@ func TestDirector_HandleRequest(t *testing.T) {
 			rewrites: []*v1alpha2.InferenceModelRewrite{genericRewrite},
 		},
 		{
+			name:                    "native SGLang batched text without model",
+			reqBodyMap:              map[string]any{"text": []any{"one", "two"}},
+			requestPath:             "/generate",
+			parser:                  sglanghttp.NewSGLangHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			wantReqCtx: &handlers.RequestContext{
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantRawBodyUnchanged: true,
+		},
+		{
+			name:                    "native SGLang batched text resolved by generic rewrite",
+			reqBodyMap:              map[string]any{"text": []any{"one", "two"}},
+			requestPath:             "/generate",
+			parser:                  sglanghttp.NewSGLangHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			wantReqCtx: &handlers.RequestContext{
+				TargetModelName: genericRewriteTarget,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantMutatedBody: map[string]any{
+				"model": genericRewriteTarget,
+				"text":  []any{"one", "two"},
+			},
+			rewrites: []*v1alpha2.InferenceModelRewrite{genericRewrite},
+		},
+		{
+			name: "native SGLang batched input_ids with priority propagation",
+			reqBodyMap: map[string]any{
+				"model":     model,
+				"input_ids": []any{[]any{1, 2}, []any{3}},
+				"priority":  float64(100),
+			},
+			requestPath:             "/generate",
+			parser:                  sglanghttp.NewSGLangHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			propagatePriority:      true,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantMutatedBody: map[string]any{
+				"model":     model,
+				"input_ids": []any{[]any{float64(1), float64(2)}, []any{float64(3)}},
+				"priority":  float64(2),
+			},
+			inferenceObjectiveName: objectiveName,
+		},
+		{
 			name:                    "missing model field resolved by generic rewrite",
 			reqBodyMap:              map[string]any{"prompt": "p"},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},

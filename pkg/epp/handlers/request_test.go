@@ -63,6 +63,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -2169,6 +2170,80 @@ func (d *requestIntegrityDirector) HandleRequest(ctx context.Context, reqCtx *Re
 		d.checkInboundBuffer()
 	}
 	return reqCtx, d.err
+}
+
+func TestProcessSGLangGenerate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantBatch bool
+	}{
+		{name: "batched_text", body: `{"text":["one", "two"],"stream":true}`, wantBatch: true},
+		{name: "batched_input_ids", body: `{"input_ids":[ [1,2], [3,4] ]}`, wantBatch: true},
+		{name: "batched_text_with_per_prompt_cache_salt", body: `{"text":["one","two"],"cache_salt":["a","b"]}`, wantBatch: true},
+		{name: "single_text", body: `{"text":"one"}`},
+		{name: "single_input_ids", body: `{"input_ids":[1,2]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, director := processGenerate(t, tc.body)
+
+			require.Len(t, srv.sentResponses, 2)
+			require.Equal(t, tc.body, string(srv.sentResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()))
+			require.NotNil(t, director.body)
+			require.NotNil(t, director.body.Generate)
+			require.IsType(t, fwkrequest.PayloadMap{}, director.body.Payload)
+			hasPrompt := len(director.body.Generate.TokenIDs) > 0 || director.body.Generate.Text != ""
+			require.Equal(t, !tc.wantBatch, hasPrompt)
+			require.Equal(t, tc.wantBatch, director.reqCtx.opaqueResponse)
+		})
+	}
+}
+
+func TestProcessSGLangGenerateRejectsRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "mixed_input_ids", body: `{"input_ids":[[1,2],3]}`},
+		{name: "null_batched_token_id", body: `{"input_ids":[[1,null],[2]]}`},
+		{name: "overflowing_batched_token_id", body: `{"input_ids":[[4294967296]]}`},
+		{name: "mixed_text_batch", body: `{"text":["one",1]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, director := processGenerate(t, tc.body)
+
+			require.Len(t, srv.sentResponses, 1)
+			require.Equal(t, envoyTypePb.StatusCode_BadRequest, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
+			require.Nil(t, director.body)
+		})
+	}
+}
+
+func processGenerate(t *testing.T, body string) (*scriptedProcessServer, *generateRequestDirector) {
+	t.Helper()
+	director := &generateRequestDirector{}
+	srv := &scriptedProcessServer{
+		ctx: t.Context(),
+		reqs: []*extProcPb.ProcessingRequest{
+			newRequestHeaders(map[string]string{":path": "/generate"}),
+			requestBodyMsg([]byte(body)),
+		},
+	}
+	registry := NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
+	require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+	return srv, director
+}
+
+type generateRequestDirector struct {
+	mockDirector
+	reqCtx *RequestContext
+	body   *fwkrequest.InferenceRequestBody
+}
+
+func (d *generateRequestDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.reqCtx = reqCtx
+	d.body = body
+	return reqCtx, nil
 }
 
 func TestRequestParserJSONValidation(t *testing.T) {
