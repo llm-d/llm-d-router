@@ -340,8 +340,9 @@ passthrough, because workers and EPP read the value that a Loopback frontend sid
 sends.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
-every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
-`bootstrap_room` that an SGLang decode worker reads. The fields name the pod a model
+every inference route, and the top-level `bootstrap_host`, `bootstrap_port`,
+`bootstrap_room`, `routed_dp_rank`, `data_parallel_rank`, and `disagg_prefill_dp_rank`
+that an SGLang decode worker reads. The fields name the pod a model
 server pulls KV blocks or encoder outputs from, and `p2p-source-producer` treats a request
 that carries `remote_prefiller` as a decode request.
 A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
@@ -355,6 +356,11 @@ With `server.body_fields_sanitization_policy: reject`, a text request that carri
 these fields gets HTTP 400 (the default is `strip`). Setting `trustCaller` preserves
 caller-supplied fields when a trusted ingress sits in front of the coordinator. The token
 routes keep client token IDs under `strip` and `reject`.
+
+The coordinator strips `x-data-parallel-rank` from HTTP inference and passthrough
+requests under `strip` and `reject`. It preserves the header under `trustCaller`.
+This policy leaves gRPC rank metadata unchanged.
+
 Under `strip` and `reject`, the passthrough forwards the body verbatim and sets
 `x-llm-d-unsanitized-body: true`. That header instructs EPP to sanitize passthrough
 requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`,
@@ -369,6 +375,7 @@ gRPC call only for a health check (`/grpc.health.v1.Health/Check`,
 and answers every other gRPC method with `PERMISSION_DENIED`. Passthrough traffic routes
 through the gateway to the EPP, so each method in `server.grpc_allowed_methods` must also
 appear in `requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
+
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each

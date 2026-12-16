@@ -73,6 +73,12 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+	// SGLang can override the request body's bootstrap and rank fields from headers.
+	"x-override-bootstrap-host":         true,
+	"x-override-bootstrap-port":         true,
+	"x-override-bootstrap-room":         true,
+	"x-override-routed-dp-rank":         true,
+	"x-override-disagg-prefill-dp-rank": true,
 }
 
 func isForwardableHeader(name string) bool {

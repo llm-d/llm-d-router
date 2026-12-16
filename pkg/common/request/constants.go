@@ -174,6 +174,8 @@ const (
 	// FieldRoutedDPRank is the SGLang request field naming the target
 	// data-parallel rank of a request leg.
 	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDataParallelRank is SGLang's deprecated alias for routed_dp_rank.
+	FieldDataParallelRank = "data_parallel_rank"
 	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
 	// rank of the prefill worker in a P/D pair.
 	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
