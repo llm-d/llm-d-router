@@ -416,55 +416,6 @@ func TestSubCanonicalStores_ChildOfMappedTierStoreKeepsTheImageKey(t *testing.T)
 	}
 }
 
-// A mapped CPU store records the request key the index mapped its partial
-// block to. When that mapping is evicted before the child store arrives, the
-// child compares its request key with the recorded one: a key without the
-// image is not indexed, and a text-only key that matches is.
-func TestSubCanonicalStores_ChildOfMappedTierStoreAfterEviction(t *testing.T) {
-	for _, image := range []bool{true, false} {
-		for _, tier := range []string{"CPU", "GPU"} {
-			t.Run(fmt.Sprintf("image=%t/%s", image, tier), func(t *testing.T) {
-				pool, idx, tp := newTestPool(t, 16)
-				ctx := logging.NewTestLoggerIntoContext(context.Background())
-				conversation := makeTokens(32)
-				whole := radixNodeStore(conversation, 0, 32, 4, trunkHashBase)
-				var features []*kvblock.BlockExtraFeatures
-				if image {
-					whole.ExtraKeys = make([][]any, len(whole.BlockHashes))
-					whole.ExtraKeys[4] = []any{"img-1"}
-					features = []*kvblock.BlockExtraFeatures{nil, {MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}}
-				}
-				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{whole}}, "pod-b", anchorTestModel)
-
-				parent := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
-				parent.DeviceTier = "CPU"
-				processStores(t, pool, parent)
-				// Pod B evicts its second canonical block, which drops the engine
-				// mapping of the blocks the child completes.
-				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
-					&BlockRemovedEvent{BlockHashes: whole.BlockHashes[4:]},
-				}}, "pod-b", anchorTestModel)
-				child := radixNodeStore(conversation, 24, 32, 4, trunkHashBase)
-				child.DeviceTier = tier
-				if tier == "GPU" {
-					child.ExtraKeys = make([][]any, len(child.BlockHashes))
-				}
-				processStores(t, pool, child)
-
-				imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel, nil)
-				require.NoError(t, err)
-				if image {
-					assert.Empty(t, entryTiers(t, idx, imageless[1]), "the child indexed the image-less key")
-					return
-				}
-				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel, features)
-				require.NoError(t, err)
-				assert.True(t, entryTiers(t, idx, keys[1])[strings.ToLower(tier)], "the child did not index the text-only key")
-			})
-		}
-	}
-}
-
 // A store that carries extra keys replaces the anchor a mapped store left for
 // the same blocks, so its child completes the image's request key.
 func TestSubCanonicalStores_StoreWithFeaturesReplacesMappedAnchor(t *testing.T) {

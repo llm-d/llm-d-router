@@ -936,9 +936,7 @@ func (p *Pool) addToMappedRequestKeys(
 // canonical block completes that block, which the index maps from the engine
 // block that ends it: podEntries are added to it as well, as the token path
 // does. Such a store carries no extra keys, so the extra features of its
-// blocks are unknown and its anchor is marked mapped. The anchor also keeps
-// the request key the index maps its trailing engine blocks to, for a child
-// that completes that block after the mapping is evicted. The store stays
+// blocks are unknown and its anchor is marked mapped. The store stays
 // unanchored when its parent, or that block, does not resolve.
 func (p *Pool) anchorMappedStore(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys, requestKeys []kvblock.BlockHash,
@@ -979,14 +977,6 @@ func (p *Pool) anchorMappedStore(
 	if len(requestKeys) != (len(head.tokens)+len(ev.Tokens))/canonical {
 		return
 	}
-	tail := kvblock.EmptyBlockHash
-	if (len(head.tokens)+len(ev.Tokens))%canonical != 0 {
-		// The trailing engine block is interior to its canonical block, which
-		// GetRequestKey refuses; GetRequestKeys still names the request key.
-		if groups, err := p.index.GetRequestKeys(ctx, engineKeys[len(engineKeys)-1:]); err == nil && len(groups[0]) == 1 {
-			tail = groups[0][0]
-		}
-	}
 	p.anchors.record(scope.podIdentifier, &anchorNode{
 		tokens:     ev.Tokens,
 		blockSize:  size,
@@ -994,7 +984,6 @@ func (p *Pool) anchorMappedStore(
 		head:       head,
 		keys:       requestKeys,
 		mapped:     true,
-		tail:       tail,
 	}, canonical)
 }
 
@@ -1112,15 +1101,10 @@ func (p *Pool) anchoredStore(
 	}
 	if head.unverified && len(requestKeys) > 0 {
 		// The residual may hold extra features its store did not carry. The
-		// first request key is wrong when the index maps the engine block that
-		// completes it to another one, or, once that mapping is evicted, when
-		// the residual's blocks were mapped to another one at anchor time.
+		// first request key is wrong when the index already maps the engine
+		// block that completes it to another one.
 		last := (canonical-len(head.tokens))/size - 1
-		expected := head.expected
-		if mapped, err := p.index.GetRequestKey(ctx, engineKeys[last]); err == nil {
-			expected = mapped
-		}
-		if expected != kvblock.EmptyBlockHash && expected != requestKeys[0] {
+		if mapped, err := p.index.GetRequestKey(ctx, engineKeys[last]); err == nil && mapped != requestKeys[0] {
 			logUnresolvedSubCanonicalParent(ctx, ev, specKind, podIdentifier)
 			return
 		}

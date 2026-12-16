@@ -45,10 +45,6 @@ type anchorNode struct {
 	// keys the index maps its engine keys to. The extra features of its blocks
 	// are unknown, not empty.
 	mapped bool
-	// tail is the request key the index mapped the engine blocks after the
-	// last canonical boundary to when a mapped store was anchored, or
-	// EmptyBlockHash when those blocks had no mapping.
-	tail kvblock.BlockHash
 }
 
 // residual is a run of engine blocks that follows a canonical boundary and
@@ -64,10 +60,6 @@ type residual struct {
 	// features are then unknown. A request key computed over the run yields to
 	// the one the index maps the same engine blocks to.
 	unverified bool
-	// expected is the request key the index mapped the run's engine blocks to
-	// when their mapped store was anchored, or EmptyBlockHash if none. It
-	// stands in for that mapping once the index has evicted it.
-	expected kvblock.BlockHash
 }
 
 // headBlocks returns how many of the event's leading engine blocks fall in the
@@ -101,7 +93,6 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 			engineKeys: slices.Clone(n.engineKeys[first:blocks]),
 			features:   trimFeatures(featureRange(n.features, first, blocks)),
 			unverified: n.mapped && first < blocks,
-			expected:   n.expectedKey(completed),
 		}
 	}
 	if len(n.head.tokens) == 0 {
@@ -111,7 +102,6 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 			engineKeys: slices.Clone(n.engineKeys[:blocks]),
 			features:   trimFeatures(featureRange(n.features, 0, blocks)),
 			unverified: n.mapped,
-			expected:   n.expectedKey(0),
 		}
 	}
 	return residual{
@@ -121,22 +111,6 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 		features: trimFeatures(joinFeatures(n.head.features, len(n.head.engineKeys),
 			featureRange(n.features, 0, blocks), blocks)),
 		unverified: n.head.unverified || n.mapped,
-		expected:   n.expectedKey(0),
-	}
-}
-
-// expectedKey returns the request key the index mapped canonical block i of a
-// mapped node to, counted from the boundary head starts at: one of its keys,
-// or tail for the block it leaves incomplete. A node that is not mapped passes
-// on what its head expects.
-func (n *anchorNode) expectedKey(i int) kvblock.BlockHash {
-	switch {
-	case !n.mapped:
-		return n.head.expected
-	case i < len(n.keys):
-		return n.keys[i]
-	default:
-		return n.tail
 	}
 }
 
