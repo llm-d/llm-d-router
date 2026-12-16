@@ -287,6 +287,22 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
 	require.Equal(t, int64(500), load2.Tokens)
 }
 
+func TestInFlightLoadProducer_LocalInFlightLoadExcludesPeers(t *testing.T) {
+	t.Parallel()
+	producer := newTestProducer(t)
+	endpointID := fullEndpointName("local-endpoint")
+	producer.requestTracker.add(endpointID, 2)
+	producer.tokenTracker.add(endpointID, 20)
+
+	spec := producer.CrossReplicaState()
+	aggregate := spec.Aggregate([]any{spec.Read(endpointID), &attrconcurrency.InFlightLoad{Requests: 3, Tokens: 30}})
+	require.Equal(t, int64(5), aggregate.(*attrconcurrency.InFlightLoad).Requests)
+
+	requests, tokens := producer.LocalInFlightLoad(endpointID)
+	require.Equal(t, int64(2), requests)
+	require.Equal(t, int64(20), tokens)
+}
+
 func TestInFlightLoadProducer_Lifecycle(t *testing.T) {
 	t.Parallel()
 
@@ -440,7 +456,7 @@ func TestInFlightLoadProducer_DumpState(t *testing.T) {
 			{Endpoint: podA, Requests: 0, Tokens: 10},
 		},
 		TotalEndpoints: 2,
-		MaxEndpoints:   maxDebugDumpEndpoints,
+		MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 	}, state)
 }
 
@@ -451,7 +467,7 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 		requestTracker: newConcurrencyTracker(),
 		tokenTracker:   newConcurrencyTracker(),
 	}
-	for i := range maxDebugDumpEndpoints + 5 {
+	for i := range fwkplugin.MaxDebugDumpEndpoints + 5 {
 		endpointID := fullEndpointName(fmt.Sprintf("pod-%03d", i))
 		producer.requestTracker.add(endpointID, int64(i))
 	}
@@ -462,9 +478,9 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 	var state inFlightLoadState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	require.True(t, state.Truncated)
-	require.Equal(t, maxDebugDumpEndpoints+5, state.TotalEndpoints)
-	require.Equal(t, maxDebugDumpEndpoints, state.MaxEndpoints)
-	require.Len(t, state.Endpoints, maxDebugDumpEndpoints)
+	require.Equal(t, fwkplugin.MaxDebugDumpEndpoints+5, state.TotalEndpoints)
+	require.Equal(t, fwkplugin.MaxDebugDumpEndpoints, state.MaxEndpoints)
+	require.Len(t, state.Endpoints, fwkplugin.MaxDebugDumpEndpoints)
 	require.Equal(t, fullEndpointName("pod-104"), state.Endpoints[0].Endpoint)
 	require.Equal(t, int64(104), state.Endpoints[0].Requests)
 }

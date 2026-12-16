@@ -70,6 +70,9 @@ type Runtime struct {
 
 	pendingMu            sync.Mutex
 	pendingRegistrations []fwkdl.PendingRegistration // code-registered (source-type, extractor) pairs, resolved by Configure()
+	// notificationOwners holds the owners of code-registered extractors that
+	// Configure bound to a NotificationSource. Written only by Configure.
+	notificationOwners map[fwkplugin.TypedName]struct{}
 
 	collectors *collectorManager // per-endpoint poller, keyed by namespaced name
 	logger     logr.Logger       // Set in Configure; used where no context is available (e.g. ReleaseEndpoint).
@@ -226,6 +229,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 
 	// Resolve code-registered pending registrations after processing user config.
+	r.notificationOwners = make(map[fwkplugin.TypedName]struct{})
 	for _, pending := range r.pendingRegistrations {
 		var gvkFilter *schema.GroupVersionKind
 		if ns, ok := pending.DefaultSource.(fwkdl.NotificationSource); ok {
@@ -272,6 +276,9 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 			}
 		} else {
 			r.extractors.Append(srcName, pending.Extractor)
+			if _, ok := matchedSrc.(fwkdl.NotificationSource); ok {
+				r.notificationOwners[pending.Owner] = struct{}{}
+			}
 		}
 	}
 
@@ -284,6 +291,15 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		"notifiers", r.notification.Count(),
 		"endpointSources", r.endpoint.Count())
 	return nil
+}
+
+// HasNotificationExtractor reports whether Configure bound an extractor that
+// owner registered (see Register) to a NotificationSource, so owner receives
+// Kubernetes notification events once Start binds the sources to a manager.
+// Call it after Configure.
+func (r *Runtime) HasNotificationExtractor(owner fwkplugin.TypedName) bool {
+	_, ok := r.notificationOwners[owner]
+	return ok
 }
 
 // Register stores a pending source/extractor dependency declared by a plugin.
@@ -423,6 +439,21 @@ func (r *Runtime) findSourceByType(sourceType string, gvkFilter *schema.GroupVer
 	return matched.name, matched.src, nil
 }
 
+// StartPollingSources starts polling sources' background work (e.g. cert reload).
+func (r *Runtime) StartPollingSources(ctx context.Context) error {
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if err := s.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
+			}
+		}
+	}
+	return nil
+}
+
 // Start is called to enable the Runtime to start processing data collection. It wires
 // Kubernetes notifications into the manager, starts cross-replica syncing and starts
 // the background work of polling sources that have any.
@@ -434,16 +465,8 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 	if err := r.StartCrossReplicaSync(ctx); err != nil {
 		return err
 	}
-
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = id.PollingDispatcher
-		}
-		if s, ok := d.(fwkdl.StartablePollingSource); ok {
-			if err := s.Start(ctx); err != nil {
-				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
-			}
-		}
+	if err := r.StartPollingSources(ctx); err != nil {
+		return err
 	}
 
 	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())

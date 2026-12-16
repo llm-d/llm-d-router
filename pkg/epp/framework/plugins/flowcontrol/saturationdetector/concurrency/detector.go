@@ -70,6 +70,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -198,6 +199,13 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	}
 	d.pendingDispatches.Add(-1)
 	return true
+}
+
+// ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
+// reservations, and hybrid mode evaluates token and per-endpoint ratios that reservations do not
+// update.
+func (d *detector) ReservationsBoundSaturation() bool {
+	return d.config.mode == modeRequests
 }
 
 // getIncomingTokens returns the uncached tokens the current request would add to the endpoint.

@@ -586,5 +586,6 @@ func (fr *FlowRegistry) buildFlowComponents(
 	if !ok {
 		return nil, nil, fmt.Errorf("priority band %d not found: %w", key.Priority, contracts.ErrPriorityBandNotFound)
 	}
-	return bandConfig.OrderingPolicy, queue.New(bandConfig.OrderingPolicy), nil
+	policy := queue.NewOrderingPolicy(bandConfig.OrderingPolicy)
+	return policy, queue.New(policy), nil
 }

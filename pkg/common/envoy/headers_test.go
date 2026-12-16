@@ -50,6 +50,15 @@ func TestExtractHeaderValue(t *testing.T) {
 			expected: "456",
 		},
 		{
+			name: "ignores_nil_entry",
+			headers: []*corev3.HeaderValue{
+				nil,
+				{Key: "x-request-id", RawValue: []byte("123")},
+			},
+			key:      "x-request-id",
+			expected: "123",
+		},
+		{
 			name: "Non-existent key",
 			headers: []*corev3.HeaderValue{
 				{Key: "other-header", RawValue: []byte("abc")},
@@ -80,6 +89,20 @@ func TestExtractHeaderValue(t *testing.T) {
 			result := ExtractHeaderValue(req, tt.key)
 			if result != tt.expected {
 				t.Errorf("ExtractHeaderValue() = %v, want %v", result, tt.expected)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		req  *extProcPb.ProcessingRequest_RequestHeaders
+	}{
+		{name: "nil_request"},
+		{name: "nil_request_headers", req: &extProcPb.ProcessingRequest_RequestHeaders{}},
+		{name: "nil_header_map", req: &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ExtractHeaderValue(tt.req, "x-request-id"); got != "" {
+				t.Errorf("ExtractHeaderValue() = %q, want empty", got)
 			}
 		})
 	}
@@ -174,6 +197,9 @@ func TestGetHeaderValue(t *testing.T) {
 		header   *corev3.HeaderValue
 		expected string
 	}{
+		{
+			name: "nil_header",
+		},
 		{
 			name: "Prefers RawValue when present",
 			header: &corev3.HeaderValue{

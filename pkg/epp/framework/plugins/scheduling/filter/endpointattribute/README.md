@@ -6,7 +6,7 @@ This plugin filters candidate endpoints by a single configured numeric endpoint 
 
 ## What it does
 
-For each scheduling cycle, the plugin reads the configured attribute (`attribute`) from each candidate endpoint and keeps only the endpoints whose value satisfies the configured algorithm. Four algorithms are supported:
+For each scheduling cycle, the plugin reads the configured attribute (`attributeKey`) from each candidate endpoint and keeps only the endpoints whose value satisfies the configured algorithm. Four algorithms are supported:
 
 | Algorithm | Description |
 |-----------|-------------|
@@ -61,14 +61,14 @@ The attribute is a numeric `ScalarMetricValue` endpoint attribute. With `produce
 
 The plugin consumes:
 
-- the configured `attribute` (`ScalarMetricValue`)
+- the configured `attributeKey` (`ScalarMetricValue`)
 
 ## Configuration
 
 | Parameter                       | Required | Description                                                                              |
 |---------------------------------|----------|------------------------------------------------------------------------------------------|
-| `attribute`                     | yes      | Endpoint attribute to read, e.g. `RunningRequestsSize` or `custom.queue_depth`.          |
-| `producer`                      | no       | Plugin publishing the attribute. Omitted defaults to the core metrics extractor; set to e.g. `dcgm-extractor` to read another producer's attribute, or to `""` for a producer-agnostic attribute. An `attribute` containing `/` is rejected unless `producer` is set explicitly. |
+| `attributeKey`                  | yes      | Endpoint attribute to read, e.g. `RunningRequestsSize` or `custom.queue_depth`.          |
+| `producer`                      | no       | Plugin publishing the attribute. Omitted defaults to the core metrics extractor; set to e.g. `dcgm-extractor` to read another producer's attribute, or to `""` for a producer-agnostic attribute. An `attributeKey` containing `/` is rejected unless `producer` is set explicitly. |
 | `onMissing`                     | no       | `Pass` (default) or `Fail` — keep or drop endpoints missing the attribute.                |
 | `fallbackOnEmpty`               | no       | When `true`, return the unfiltered candidates if every endpoint was dropped. Default `false`. |
 | `algorithm.type`                | yes      | One of `threshold`, `range`, `topK`, or `percentile`.                                     |
@@ -107,7 +107,7 @@ plugins:
   - type: endpoint-attribute-filter
     name: drop-loaded-endpoints
     parameters:
-      attribute: "RunningRequestsSize"
+      attributeKey: "RunningRequestsSize"
       onMissing: "Fail"
       fallbackOnEmpty: true
       algorithm:
@@ -127,7 +127,7 @@ plugins:
   - type: endpoint-attribute-filter
     name: context-length-window
     parameters:
-      attribute: "max_context_length"
+      attributeKey: "max_context_length"
       onMissing: "Fail"
       fallbackOnEmpty: true
       algorithm:
@@ -147,7 +147,7 @@ plugins:
   - type: endpoint-attribute-filter
     name: top-cache-hits
     parameters:
-      attribute: "cache_hit_rate"
+      attributeKey: "cache_hit_rate"
       onMissing: "Fail"
       algorithm:
         type: "topK"
@@ -166,7 +166,7 @@ plugins:
   - type: endpoint-attribute-filter
     name: least-loaded-quartile
     parameters:
-      attribute: "waiting_queue"
+      attributeKey: "waiting_queue"
       onMissing: "Fail"
       fallbackOnEmpty: true
       algorithm:

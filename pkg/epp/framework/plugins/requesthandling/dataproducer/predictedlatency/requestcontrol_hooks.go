@@ -36,6 +36,7 @@ import (
 var _ fwkrh.PreRequest = &PredictedLatency{}
 var _ fwkrh.ResponseHeaderProcessor = &PredictedLatency{}
 var _ fwkrh.ResponseBodyProcessor = &PredictedLatency{}
+var _ fwkrh.RequestAbandoned = &PredictedLatency{}
 
 // --- RequestControl Hooks ---
 
@@ -177,7 +178,18 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 
 		if predictedLatencyCtx.ttft > 0 && predictedLatencyCtx.generatedTokenCount > 1 {
 			e2eMs := float64(predictedLatencyCtx.lastTokenTimestamp.Sub(predictedLatencyCtx.requestReceivedTimestamp).Milliseconds())
-			predictedLatencyCtx.avgTPOT = (e2eMs - predictedLatencyCtx.ttft) / float64(predictedLatencyCtx.generatedTokenCount-1)
+			// A chunk can carry several tokens, so the token count reported when the
+			// model server ends the stream replaces the chunk count.
+			// Without it, the count of stream data events is a closer
+			// approximation than the chunks.
+			decodeSteps := predictedLatencyCtx.generatedTokenCount - 1
+			switch {
+			case response.TerminationCause == fwkrh.TerminationCauseNatural && response.Usage.CompletionTokens > 1:
+				decodeSteps = response.Usage.CompletionTokens - 1
+			case response.StreamedEvents > 1:
+				decodeSteps = response.StreamedEvents - 1
+			}
+			predictedLatencyCtx.avgTPOT = (e2eMs - predictedLatencyCtx.ttft) / float64(decodeSteps)
 		}
 
 		if predictedLatencyCtx.avgTPOT > 0 {
@@ -218,6 +230,18 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 		pl.removeRequestFromQueue(id, predictedLatencyCtx)
 		pl.deletePredictedLatencyContextForRequest(request)
 	}
+}
+
+// RequestAbandoned releases the SLO context stored by Produce when the request
+// leaves before PreRequest, so it does not stay in the store until contextTTL.
+func (pl *PredictedLatency) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" {
+		return
+	}
+	if predictedLatencyCtx, err := pl.getPredictedLatencyContextForRequest(request); err == nil {
+		pl.removeRequestFromQueue(request.RequestID, predictedLatencyCtx)
+	}
+	pl.deletePredictedLatencyContextForRequest(request)
 }
 
 func (pl *PredictedLatency) checkPredictor(logger logr.Logger, metadata *fwkdl.EndpointMetadata) bool {
