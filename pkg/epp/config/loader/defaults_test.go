@@ -169,6 +169,29 @@ func TestEnsureDataLayer(t *testing.T) {
 		require.Equal(t, "customMetricsExtractor", cfg.DataLayer.Sources[0].Extractors[0].PluginRef)
 	})
 
+	t.Run("multi-cluster metrics source gets no pod metrics source", func(t *testing.T) {
+		cfg := &configapiv1.EndpointPickerConfig{
+			DataLayer: &configapiv1.DataLayerConfig{
+				Sources: []configapiv1.DataLayerSource{
+					{
+						PluginRef:  "metrics-source",
+						Extractors: []configapiv1.DataLayerExtractor{{PluginRef: "metrics-extractor"}},
+					},
+				},
+			},
+		}
+		handle := testutils.NewTestHandle(context.Background())
+		handle.AddPlugin("metrics-source", &mockPlugin{t: fwkplugin.TypedName{Type: sourcemetrics.MultiClusterMetricsDataSourceType, Name: "metrics-source"}})
+		handle.AddPlugin("metrics-extractor", &mockPlugin{t: fwkplugin.TypedName{Type: extractormetrics.MultiClusterMetricsExtractorType, Name: "metrics-extractor"}})
+
+		err := ensureDataLayer(cfg, handle, handle.GetAllPluginsWithNames())
+
+		require.NoError(t, err)
+		require.Len(t, cfg.DataLayer.Sources, 1, "the pod metrics source must not be injected next to the multi-cluster one")
+		require.Equal(t, "metrics-source", cfg.DataLayer.Sources[0].PluginRef)
+		require.Nil(t, handle.Plugin(sourcemetrics.MetricsDataSourceType))
+	})
+
 	t.Run("injectDefaults: false suppresses injection", func(t *testing.T) {
 		cfg := &configapiv1.EndpointPickerConfig{
 			DataLayer: &configapiv1.DataLayerConfig{
