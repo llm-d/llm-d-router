@@ -1028,27 +1028,37 @@ dataLayer:
 	runErr := make(chan error, 1)
 	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
 
-	select {
-	case <-src.started:
-	case err := <-runErr:
-		t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("polling source was not started")
-	}
-
-	// A source that cannot start stops startup instead of serving without its background work.
-	if startErr == nil {
-		cancel()
-	}
-	select {
-	case err := <-runErr:
-		if startErr != nil {
+	if startErr != nil {
+		// A source that cannot start stops startup instead of serving without its background work.
+		// The runner returns as soon as Start fails, so started is checked only after that.
+		select {
+		case err := <-runErr:
 			require.ErrorIs(t, err, startErr)
-		} else if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("runWithFileDiscovery did not return")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("runWithFileDiscovery did not return")
+		select {
+		case <-src.started:
+		default:
+			t.Fatal("runWithFileDiscovery returned without starting the polling source")
+		}
+	} else {
+		select {
+		case <-src.started:
+		case err := <-runErr:
+			t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("polling source was not started")
+		}
+		cancel()
+		select {
+		case err := <-runErr:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("runWithFileDiscovery did not return")
+		}
 	}
 	// The source runs on the serving context, which ends when the runner returns.
 	require.Same(t, r.servingCtx, src.startCtx)
