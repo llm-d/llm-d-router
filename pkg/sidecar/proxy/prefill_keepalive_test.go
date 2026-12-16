@@ -105,29 +105,83 @@ func TestNIXLV2PrefillKeepalive(t *testing.T) {
 	}
 }
 
-// A prefill that fails after a keepalive sent the status reaches the client as
-// an SSE error event, and the failure status is still recorded.
-func TestNIXLV2PrefillKeepaliveThenPrefillError(t *testing.T) {
-	const prefillError = `{"error":{"message":"prefill busy","type":"ServiceUnavailable","param":null,"code":503}}`
-	s := newKeepaliveTestProxy(t, keepaliveTestInterval, 25*time.Second, statusHandler(http.StatusServiceUnavailable, prefillError+"\n"))
-	r := keepaliveTestRequest(t, true)
-	rec := httptest.NewRecorder()
-	w, status := captureResponseStatus(rec)
-	synctest.Test(t, func(*testing.T) {
-		s.handleNIXLV2(w, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
-	})
+// An error status written after a keepalive sent the status reaches the client
+// as the error event of the request's API, and the failure status is still
+// recorded.
+func TestNIXLV2PrefillKeepaliveThenError(t *testing.T) {
+	const (
+		chatBody      = `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		messagesBody  = `{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+		responsesBody = `{"model":"m","input":"hi","stream":true}`
+		openAIBusy    = `{"error":{"message":"prefill busy","type":"ServiceUnavailable","param":null,"code":503}}`
+		anthropicBusy = `{"type":"error","error":{"type":"overloaded_error","message":"prefill busy"}}`
+		openAITooLong = `{"error":{"message":"prompt too long","type":"BadRequestError","param":null,"code":400}}`
+	)
+	for _, tc := range []struct {
+		name          string
+		apiType       reqcommon.APIType
+		path          string
+		body          string
+		prefillStatus int
+		prefillBody   string
+		// decodeStatus is 0 when decode streams keepaliveTestStream.
+		decodeStatus int
+		decodeBody   string
+		wantStatus   int
+		wantEvent    string
+	}{
+		{name: "chat_prefill_error", apiType: reqcommon.APITypeChatCompletions,
+			path: reqcommon.PathChatCompletions, body: chatBody,
+			prefillStatus: http.StatusServiceUnavailable, prefillBody: openAIBusy + "\n",
+			wantStatus: http.StatusServiceUnavailable,
+			wantEvent:  reqcommon.SSEDataPrefix + openAIBusy + "\n\n" + reqcommon.SSEDone + "\n\n"},
+		{name: "messages_prefill_error", apiType: reqcommon.APITypeMessages,
+			path: reqcommon.PathMessages, body: messagesBody,
+			prefillStatus: http.StatusServiceUnavailable, prefillBody: anthropicBusy + "\n",
+			wantStatus: http.StatusServiceUnavailable,
+			wantEvent:  "event: error\ndata: " + anthropicBusy + "\n\n"},
+		{name: "messages_decode_rejection", apiType: reqcommon.APITypeMessages,
+			path: reqcommon.PathMessages, body: messagesBody,
+			prefillStatus: http.StatusOK, prefillBody: `{"kv_transfer_params":{}}`,
+			decodeStatus: http.StatusBadRequest, decodeBody: openAITooLong + "\n",
+			wantStatus: http.StatusBadRequest,
+			wantEvent:  "event: error\ndata: " + `{"type":"error","error":{"type":"invalid_request_error","message":"prompt too long"}}` + "\n\n"},
+		{name: "messages_plain_text_error", apiType: reqcommon.APITypeMessages,
+			path: reqcommon.PathMessages, body: messagesBody,
+			prefillStatus: http.StatusInternalServerError, prefillBody: "upstream connect error\n",
+			wantStatus: http.StatusInternalServerError,
+			wantEvent:  "event: error\ndata: " + `{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}` + "\n\n"},
+		{name: "responses_prefill_error", apiType: reqcommon.APITypeResponses,
+			path: reqcommon.PathResponses, body: responsesBody,
+			prefillStatus: http.StatusServiceUnavailable, prefillBody: openAIBusy + "\n",
+			wantStatus: http.StatusServiceUnavailable,
+			wantEvent:  "event: error\ndata: " + `{"type":"error","code":"server_error","message":"prefill busy","param":null,"sequence_number":0}` + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newKeepaliveTestProxy(t, keepaliveTestInterval, 25*time.Second, statusHandler(tc.prefillStatus, tc.prefillBody))
+			if tc.decodeStatus != 0 {
+				s.decoderProxy = statusHandler(tc.decodeStatus, tc.decodeBody)
+			}
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			w, status := captureResponseStatus(rec)
+			synctest.Test(t, func(*testing.T) {
+				s.handleNIXLV2(w, r, "prefill:8000", p2pRouting{}, tc.apiType)
+			})
 
-	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, http.StatusServiceUnavailable, status.statusCode)
-	require.Equal(t, reqcommon.MediaTypeEventStream, rec.Header().Get(reqcommon.HeaderContentType))
-	require.Equal(t, sseKeepalive+sseKeepalive+reqcommon.SSEDataPrefix+prefillError+"\n\n"+reqcommon.SSEDone+"\n\n", rec.Body.String())
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, tc.wantStatus, status.statusCode)
+			require.Equal(t, reqcommon.MediaTypeEventStream, rec.Header().Get(reqcommon.HeaderContentType))
+			require.Equal(t, sseKeepalive+sseKeepalive+tc.wantEvent, rec.Body.String())
+		})
+	}
 }
 
 // No keepalive goes into a response the handler started.
 func TestPrefillKeepaliveWriterStopsWhenResponseStarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		w, finish := startPrefillKeepalive(rec, keepaliveTestInterval)
+		w, finish := startPrefillKeepalive(rec, reqcommon.APITypeChatCompletions, keepaliveTestInterval)
 		w.Header().Set(reqcommon.HeaderContentType, reqcommon.MediaTypeEventStream)
 		w.WriteHeader(http.StatusOK)
 		_, err := io.WriteString(w, "data: 1\n\n")
@@ -161,7 +215,7 @@ func (w *failingResponseWriter) Flush() {}
 func TestPrefillKeepaliveWriterStopsWhenClientIsGone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dst := &failingResponseWriter{header: http.Header{}}
-		_, finish := startPrefillKeepalive(dst, keepaliveTestInterval)
+		_, finish := startPrefillKeepalive(dst, reqcommon.APITypeChatCompletions, keepaliveTestInterval)
 		time.Sleep(5 * keepaliveTestInterval)
 		require.NoError(t, finish())
 
