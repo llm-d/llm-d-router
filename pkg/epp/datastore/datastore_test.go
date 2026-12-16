@@ -1758,22 +1758,24 @@ func TestEndpointUpsert_UpdateExisting(t *testing.T) {
 }
 
 func TestEndpointUpsert_UpdateExistingNotifiesEndpointFactory(t *testing.T) {
-	const addr1, addr2 = "10.0.0.1", "10.0.0.2"
+	const addr = "10.0.0.1"
+	labels1 := map[string]string{"role": "a"}
+	labels2 := map[string]string{"role": "b"}
 	ctx := context.Background()
 	factory := &mockEndpointFactory{}
 	ds := NewDatastore(ctx, factory)
 	id := types.NamespacedName{Name: "ep1", Namespace: "default"}
 
-	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr1})
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr, Labels: labels1})
 	assert.Empty(t, factory.updateEvents())
 
-	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr2})
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr, Labels: labels2})
 
 	updates := factory.updateEvents()
 	assert.Len(t, updates, 1)
-	assert.Equal(t, addr2, updates[0].GetMetadata().Address)
+	assert.Equal(t, labels2, updates[0].GetMetadata().Labels)
 
-	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr2})
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr, Labels: labels2})
 	assert.Len(t, factory.updateEvents(), 1)
 }
 
