@@ -28,6 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -225,14 +226,53 @@ func TestLoopbackFrontendErrors(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathCompletions, strings.NewReader(`{"model":"m","prompt":"hi"}`))
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
-			srv.httpServer.Handler.ServeHTTP(rec, req)
+			lines := handlerLogLines(t, func() { srv.httpServer.Handler.ServeHTTP(rec, req) })
 			require.Equal(t, tc.status, rec.Code)
 			require.JSONEq(t, tc.wantBody, rec.Body.String())
-			labels := map[string]string{"model_name": "m", "error_code": tc.wantCode}
-			require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", labels)))
-			require.Equal(t, 1, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+			requireFrontendError(t, reg, lines, "req-1", tc.wantCode, "frontend request failed")
 		})
 	}
+}
+
+func requireFrontendError(t *testing.T, reg *prometheus.Registry, lines []string, requestID, code, wantLog string) {
+	t.Helper()
+	labels := map[string]string{"model_name": "m", "error_code": code}
+	require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", labels)))
+	require.Equal(t, 1, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+	for _, line := range lines {
+		if strings.Contains(line, wantLog) && strings.Contains(line, requestID) {
+			return
+		}
+	}
+	t.Fatalf("missing %q for %s in %v", wantLog, requestID, lines)
+}
+
+func TestLoopbackInterruptedResponse(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(reqcommon.HeaderContentType, "text/event-stream")
+		_, _ = io.WriteString(w, "data: start\n\n")
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(frontend.Close)
+	srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()))
+	public := httptest.NewServer(srv.httpServer.Handler)
+	t.Cleanup(public.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, public.URL+reqcommon.PathCompletions, strings.NewReader(`{"model":"m","prompt":"hi","stream":true}`))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.RequestIDHeaderKey, "req-stream")
+	lines := handlerLogLines(t, func() {
+		resp, err := public.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, "data: start\n\n", string(body))
+	})
+	requireFrontendError(t, reg, lines, "req-stream", coordmetrics.ErrorCodeUpstreamTransport, "frontend response interrupted")
 }
 
 func TestLoopbackExcludesFrontendTimeFromOverhead(t *testing.T) {

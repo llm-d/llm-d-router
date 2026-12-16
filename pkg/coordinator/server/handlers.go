@@ -67,12 +67,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	var parseDuration time.Duration
 	var stream bool
 	var reqCtx *pipeline.RequestContext
+	var forwarding bool
+	var logger logr.Logger
 	defer func() {
-		// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
-		// below; recovering here records the panic under error_code=internal
-		// and re-panics so chi Recoverer at the server edge still answers 500.
 		r := recover()
-		if r != nil {
+		if forwarding && r == http.ErrAbortHandler {
+			// ReverseProxy aborts a partial response without calling ErrorHandler.
+			logger.Error(http.ErrAbortHandler, "frontend response interrupted", "status", cw.status, "bytesWritten", cw.BytesWritten())
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
+		} else if r != nil {
+			// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
+			// below; recovering here records the panic under error_code=internal
+			// and re-panics so chi Recoverer at the server edge still answers 500.
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
 		}
 		coordmetrics.IncRequestTotal(model)
@@ -253,7 +259,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	logger := ctrl.Log.WithName("handler").WithValues(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
+	logger = ctrl.Log.WithName("handler").WithValues(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
 	ctx := log.IntoContext(r.Context(), logger)
 	ctx = tracing.LoggerWithSpanContext(ctx, trace.SpanFromContext(ctx))
 
@@ -270,7 +276,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	if s.frontend != nil && textRoute && !steps.HasMedia(reqCtx) {
+	forwarding = s.frontend != nil && textRoute && !steps.HasMedia(reqCtx)
+	if forwarding {
 		s.frontend.forward(ctx, r, reqCtx)
 		if cw.transportErr != nil {
 			if ctx.Err() != nil {
@@ -280,7 +287,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
 			rejectInference(logger, cw, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
 		} else if cw.status >= http.StatusBadRequest {
-			err := &pipeline.UpstreamError{StatusCode: cw.status}
+			err := &pipeline.UpstreamError{Step: "frontend", StatusCode: cw.status}
+			logger.Error(err, "frontend request failed")
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		}
 		return
