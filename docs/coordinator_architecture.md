@@ -229,7 +229,7 @@ completions prompt is already a token array). See
 | Entry server | [pkg/coordinator/server/](../pkg/coordinator/server/) | chi server, TLS unless `secure_serving` is false. Accepts `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`. It builds the `RequestContext`, runs the pipeline, exposes `/healthz` and `/readyz`, and forwards [allowed passthrough paths](api-routing.md#client-http-paths) to the gateway. |
 | Pipeline | [pkg/coordinator/pipeline/](../pkg/coordinator/pipeline/) | The `Step` abstraction, the ordered executor, the step registry, and the `RequestContext`. |
 | Steps | [pkg/coordinator/steps/](../pkg/coordinator/steps/) | The built-in steps. Each registers itself with the pipeline registry in an `init()` function. |
-| Gateway client | [pkg/coordinator/gateway/](../pkg/coordinator/gateway/) | HTTP client with a keep-alive pool to the configured Inference Gateway, path/format helpers, and the `x-llm-d-epp-profile` header constants. |
+| Gateway client | [pkg/coordinator/gateway/](../pkg/coordinator/gateway/) | HTTP client with a keep-alive pool to the configured Inference Gateway, request signing, empty-5xx detection, log redaction, and the `x-llm-d-epp-profile` header constants. |
 | Connectors | [pkg/coordinator/connectors/](../pkg/coordinator/connectors/) | KV and EC transfer protocols. Selected by name at config time; control the `kv_transfer_params` / `ec_transfer_params` wire shapes. |
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
@@ -240,7 +240,7 @@ completions prompt is already a token array). See
    parses it into a `map[string]any`, extracts `model` and `stream`, assigns or reuses
    the request ID, and constructs a `RequestContext`. Malformed input is rejected before
    the pipeline runs: an unreadable body or invalid JSON returns `400 Bad Request`, and a
-   body exceeding the fixed built-in size limit returns `413 Request Entity Too Large`.
+   body exceeding `server.max_request_body_size` (default 64 MB) returns `413 Request Entity Too Large`.
 2. The server calls `pipeline.Execute(ctx, reqCtx)`.
 3. [pkg/coordinator/pipeline/pipeline.go](../pkg/coordinator/pipeline/pipeline.go) runs each step in order. A
    step returning an error aborts the request, and the server maps the error to a
@@ -297,6 +297,9 @@ routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
 and answers `Prefer: if-available`, the `conditional-decode` step's signal, with 412 on
 any other leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
+A client-provided `x-render-fingerprint` is discarded on the pipeline and on the
+passthrough, because workers and EPP read the value that a Loopback frontend sidecar
+sends.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
 every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
@@ -861,9 +864,10 @@ func (s *ExampleStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 }
 ```
 
-Because the file lives in `pkg/steps`, its `init()` runs whenever the binary imports the
-package (the entrypoint already does, via `cmd/coordinator/main.go`). No central list to
-edit: registration is the only wiring step.
+Because the file lives in `pkg/coordinator/steps`, its `init()` runs whenever the binary
+imports the package (the entrypoint `cmd/coordinator/main.go` already does, via
+`pkg/coordinator/pipeline/builder`). No central list to edit: registration is the only
+wiring step.
 
 ### Parameter parsing notes
 
@@ -888,11 +892,11 @@ The registry passes the shared gateway client to every `StepFactory` alongside i
 func Build(typeName string, gwClient *gateway.Client, params map[string]any) (Step, error)
 ```
 
-The four Gateway-facing steps (`encode`, `prefill`, `decode`, `conditional-decode`) keep
-the `gwClient` and reject a nil client; a step that does not call the gateway (`render`,
-`replace-media-urls`) takes the argument as `_` and ignores it. Any other dependency that
-is not config is resolved inside the factory (for example, KV/EC connectors are looked up
-by name; see [Using a connector from a step](#using-a-connector-from-a-step)).
+The five Gateway-facing steps (`encode`, `prefill`, `decode`, `conditional-decode`,
+`omni-stage`) keep the `gwClient` and reject a nil client; a step that does not call
+the gateway (`async-broker`, `render`, `replace-media-urls`) takes the argument as `_`
+and ignores it. Any other dependency that is not config is resolved inside the factory
+(for example, KV/EC connectors are looked up by name; see [Using a connector from a step](#using-a-connector-from-a-step)).
 
 ### Using a connector from a step
 
@@ -915,7 +919,7 @@ switch; the decode/prefill/encode steps pick it up by name with no further chang
 
 ### Tests
 
-Tests in `pkg/steps` describe each step's contract. Add a table-driven test next to the
+Tests in `pkg/coordinator/steps` describe each step's contract. Add a table-driven test next to the
 new step covering its parameter validation and its `Execute` behavior, mirroring the
 existing `*_test.go` files. Run `make presubmit` (or the targeted package test) and
 confirm the output before claiming the step works.
@@ -1101,12 +1105,13 @@ adds load, so use a small value.
 | `type` | Purpose | Key params |
 | :---- | :---- | :---- |
 | `async-broker` | Optional, first when enabled. Bridge to the [llm-d-async](https://github.com/llm-d/llm-d-async) broker: requests carrying the mode header are labeled and passed through (`passthrough`) or queued (`enqueue`, `wait`); requests without it are untouched. Also registers `GET/DELETE /v1/requests/{id}` on the listener. Full doc: [coordinator_async_broker.md](coordinator_async_broker.md). | `redis_url` (required), `routes`, `objectives`, `quota`, `wait_cap_seconds` |
-| `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions) or `input_image` references (Responses) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
+| `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
 | `render` | Tokenize via the render service; populate `TokenIDs` and each entry's hash/placeholder/kwargs from the per-modality `mm_hashes` / `mm_placeholders` / `kwargs_data` maps. | `address` (required), `timeout`, `max_total_tokens`, `max_total_placeholder_tokens`, `mm_payload` |
 | `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
 | `encode` | Parallel fan-out, one request per multimodal entry; merge EC descriptors. | `max_parallel`, `worker_format`, `ec_connector` |
 | `prefill` | Single prefill call with tokens + EC/KV hints; capture `kv_transfer_params`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `worker_format`, `kv_connector`, `ec_connector`, `forward_prompt_token_ids` |
 | `decode` | Stream the final completion to the client. With `pipeline.force_stream`, a non-streaming request is streamed upstream and reassembled into one reply. Checks that the worker's prompt token count matches the rendered one (`prompt_token_parity`). Optionally sends the rendered token IDs in `kv_transfer_params.prompt_token_ids` so the worker skips tokenization (`forward_prompt_token_ids`). | `kv_connector`, `prompt_token_parity`, `forward_prompt_token_ids` |
+| `omni-stage` | Drive one stage of a multi-stage Omni pipeline via `POST /v1/run` over the gateway (`x-llm-d-epp-profile`); stage 0 sends the request body and later stages thread the `stage_input` handoff token until a stage returns the final output. | `stage_id` (required), `profile` (required), `terminal` |
 
 Parameter semantics and defaults are documented inline in
 [config/coordinator/coordinator.yaml](../config/coordinator/coordinator.yaml). The wire formats each step

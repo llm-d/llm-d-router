@@ -167,6 +167,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 
 			pipeline.StripInternalHeaders(pr.Out.Header)
 			pr.Out.Header.Del(reqcommon.DisaggregatedRevisionHeaderKey)
+			pr.Out.Header.Del(reqcommon.RenderFingerprintHeaderKey)
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
 			if markUnsanitizedBody {

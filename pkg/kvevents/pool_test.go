@@ -250,6 +250,7 @@ func TestSubscriberManager_RemoveSubscriberResetsQueuedPodState(t *testing.T) {
 
 	manager := NewSubscriberManager(pool)
 	manager.subscribers[podIdentifier] = &subscriberEntry{
+		releaseMetrics: metrics.RetainSubscriberMetrics(podIdentifier).Release,
 		subscriber:     subscriber,
 		cancel:         func() {},
 		sourceEndpoint: sourceEndpoint,
@@ -327,6 +328,7 @@ func TestSubscriberManager_RemoveSubscriberKeepsSharedSourceUntilLastSubscriber(
 	}
 	for i, podIdentifier := range []string{"ns/pod-rank-0", "ns/pod-rank-1"} {
 		manager.subscribers[podIdentifier] = &subscriberEntry{
+			releaseMetrics: metrics.RetainSubscriberMetrics(podIdentifier).Release,
 			subscriber:     subscribers[i],
 			cancel:         func() {},
 			sourceEndpoint: sourceEndpoint,

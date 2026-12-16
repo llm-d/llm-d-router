@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -387,6 +388,8 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
 	var tools []byte
 	if len(chat.Tools) > 0 {
+		// Marshaling the raw elements only compacts them; the tool schemas
+		// are never decoded.
 		if raw, err := json.Marshal(chat.Tools); err == nil {
 			tools = raw
 		}
@@ -590,7 +593,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 // is a string or an array of items (see appendResponsesItem for per-item
 // coverage).
 func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
-	if r.Tools != nil {
+	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if raw, err := json.Marshal(r.Tools); err == nil {
 			p.WriteBytes(raw)
 		}

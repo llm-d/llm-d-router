@@ -414,6 +414,10 @@ FlowControl:
 - `fcfs-ordering-policy`, `global-strict-fairness-policy`, `static-usage-limit-policy`, and
   `strict-band-selection-policy` are configured when absent.
 - `utilization-detector` is configured as the saturation detector when none is set.
+- With the `flowControl` feature gate enabled and a `utilization-detector` gating dispatch, directly
+  or as a child of a `max-saturation-detector`, `inflight-load-producer` is added when the detector
+  reads the default producer and it is not configured. A detector whose `inFlightLoadProducerName`
+  names a producer that is not configured fails the configuration load.
 - When the saturation detector implements the scheduling filter interface, as `utilization-detector`
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`

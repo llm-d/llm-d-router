@@ -68,7 +68,6 @@ import (
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -364,7 +363,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 	switch {
 	case tenantID != "" && d.requestControlPlugins.ComposeFairnessIDs():
-		tenantID = escapeFairnessTenant(tenantID)
+		tenantID = metadata.EscapeTenantID(tenantID)
 		if programID != "" {
 			reqCtx.SchedulingRequest.FairnessID = tenantID + metadata.FairnessIDTenantSeparator + programID
 		} else {
@@ -866,17 +865,6 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.
 	return nil
 }
 
-// escapeFairnessTenant percent-encodes the characters that would otherwise make
-// the tenant/session split ambiguous: "%" and the separator. A tenant with
-// neither is returned unchanged without allocating.
-func escapeFairnessTenant(id string) string {
-	if !strings.ContainsAny(id, "%"+metadata.FairnessIDTenantSeparator) {
-		return id
-	}
-	id = strings.ReplaceAll(id, "%", "%25")
-	return strings.ReplaceAll(id, metadata.FairnessIDTenantSeparator, "%2F")
-}
-
 // maxFairnessIDBytes is the longest fairness ID flow control keys a flow on.
 // It matches the metric label limit, so a bounded ID keeps its own label.
 const maxFairnessIDBytes = metricsutil.MaxLabelValueLength
@@ -911,6 +899,12 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.Re
 		reqCtx.TargetModelName = reqCtx.IncomingModelName
 	}
 	logger := log.FromContext(ctx)
+	if reqCtx.Parser == nil {
+		// A bodyless request (e.g. a WebSocket upgrade) resolves no parser
+		// and has no payload to rewrite; this is expected, not a config gap.
+		logger.V(logutil.DEBUG).Info("No parser resolved; skipping model rewrite")
+		return nil
+	}
 	rewriter, ok := reqCtx.Parser.(fwkrh.ModelNameRewriter)
 	if !ok {
 		logger.Info("Warning: parser does not implement ModelNameRewriter, skipping model rewrite")
@@ -1176,7 +1170,12 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	}
 
 	multiEndpointString := strings.Join(targetEndpoints, ",")
-	logger.V(logutil.VERBOSE).Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString)
+	// Guarded because prepareRequest runs on every request, and
+	// profileEndpointsForLog allocates even when VERBOSE is off.
+	if verbose := logger.V(logutil.VERBOSE); verbose.Enabled() {
+		verbose.Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString,
+			"profileEndpoints", profileEndpointsForLog(result))
+	}
 
 	reqCtx.TargetPod = targets[0].GetMetadata()
 	reqCtx.TargetEndpoint = multiEndpointString
@@ -1410,34 +1409,6 @@ func (d *Director) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive
 	pod := pods[number]
 	return pod.GetMetadata()
-}
-
-// GetRandomDecodeEndpoint returns a random endpoint that can serve a decode
-// session, for requests routed without a scheduling profile. A nil metadata
-// with a non-empty pool means no endpoint is decode-capable.
-func (d *Director) GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata {
-	pods := d.datastore.PodList(decodeCapableEndpoint)
-	if len(pods) == 0 {
-		return nil
-	}
-	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive
-	return pods[number].GetMetadata()
-}
-
-// decodeCapableEndpoint follows the bylabel role filters: an endpoint without
-// the role label counts as decode-capable, prefill-only, encode-only, and
-// unrecognized roles do not.
-func decodeCapableEndpoint(ep fwkdl.Endpoint) bool {
-	meta := ep.GetMetadata()
-	if meta == nil || meta.Labels == nil {
-		return true
-	}
-	switch meta.Labels[bylabel.RoleLabel] {
-	case "", bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
-		return true
-	default:
-		return false
-	}
 }
 
 // runPreRequestPlugins invokes every registered PreRequest plugin, wraps each non-nil
@@ -1763,4 +1734,34 @@ func (d *Director) processResponseBodyQueue(q *responseBodyQueue) {
 	for work := range q.ch {
 		d.runResponseBodyPlugins(work.ctx, q.plugins, work.response, work.targetEndpoint)
 	}
+}
+
+// profileEndpointsForLog names each profile's target endpoints by endpoint ID
+// rather than address. Data-parallel ranks behind one port share an address, so
+// the address alone does not tell which rank was picked; a rank endpoint also
+// shows its rank.
+func profileEndpointsForLog(result *fwksched.SchedulingResult) map[string][]string {
+	out := make(map[string][]string, len(result.ProfileResults))
+	for name, profileResult := range result.ProfileResults {
+		if profileResult == nil {
+			continue
+		}
+		names := make([]string, 0, len(profileResult.TargetEndpoints))
+		for _, endpoint := range profileResult.TargetEndpoints {
+			if endpoint == nil {
+				continue
+			}
+			md := endpoint.GetMetadata()
+			if md == nil {
+				continue
+			}
+			id := md.ID.String()
+			if md.RankByHeader {
+				id += " (dataParallelRank=" + strconv.Itoa(md.RankIndex) + ")"
+			}
+			names = append(names, id)
+		}
+		out[name] = names
+	}
+	return out
 }

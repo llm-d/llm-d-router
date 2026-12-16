@@ -2778,97 +2778,6 @@ func TestGetRandomEndpoint(t *testing.T) {
 	}
 }
 
-func TestGetRandomDecodeEndpoint(t *testing.T) {
-	tests := []struct {
-		name      string
-		storePods []*corev1.Pod
-		wantNil   bool
-	}{
-		{
-			name:      "No pods available",
-			storePods: []*corev1.Pod{},
-			wantNil:   true,
-		},
-		{
-			name: "Prefill-only pool",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-prefill", Labels: map[string]string{"llm-d.ai/role": "prefill"}}},
-			},
-			wantNil: true,
-		},
-		{
-			name: "Unlabeled pods count as decode",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-plain"}},
-			},
-			wantNil: false,
-		},
-		{
-			name: "Mixed pool picks a decode pod",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-prefill", Labels: map[string]string{"llm-d.ai/role": "prefill"}}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-decode", Labels: map[string]string{"llm-d.ai/role": "decode"}}},
-			},
-			wantNil: false,
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = v1alpha2.Install(scheme)
-	_ = v1.Install(scheme)
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		Build()
-	pool := &v1.InferencePool{
-		Spec: v1.InferencePoolSpec{
-			TargetPorts: []v1.Port{
-				{Number: 8000},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		period := time.Millisecond
-		factories := []datalayer.EndpointFactory{
-			datalayer.NewTestRuntime(t, period),
-		}
-		for _, epf := range factories {
-			t.Run(test.name, func(t *testing.T) {
-				endpointPool := poolutil.InferencePoolToEndpointPool(pool)
-				ds := datastore.NewDatastore(t.Context(), epf)
-				err := ds.PoolSet(t.Context(), fakeClient, endpointPool)
-				if err != nil {
-					t.Errorf("unexpected error setting pool: %s", err)
-				}
-				for _, pod := range test.storePods {
-					_ = ds.PodUpdateOrAddIfNotExist(context.Background(), pod)
-				}
-				d := &Director{datastore: ds}
-				// The pick is random, so every draw over a mixed pool must
-				// avoid the prefill pod.
-				for range 20 {
-					gotEndpoint := d.GetRandomDecodeEndpoint()
-					if test.wantNil {
-						if gotEndpoint != nil {
-							t.Errorf("expected nil pod, got: %v", gotEndpoint)
-						}
-						break
-					}
-					if gotEndpoint == nil {
-						t.Errorf("expected non-nil pod, got nil")
-						break
-					}
-					if role := gotEndpoint.Labels["llm-d.ai/role"]; role == "prefill" {
-						t.Errorf("picked a prefill pod: %+v", gotEndpoint)
-						break
-					}
-				}
-			})
-		}
-	}
-}
-
 func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 	_ = logutil.NewTestLoggerIntoContext(context.Background())
 
@@ -4766,28 +4675,6 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 	}
 }
 
-func TestEscapeFairnessTenant(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{name: "no special characters", in: "tenant-1", want: "tenant-1"},
-		{name: "separator", in: "tenant-1/eu", want: "tenant-1%2Feu"},
-		{name: "percent sign", in: "tenant-1%2F", want: "tenant-1%252F"},
-		{name: "separator and percent sign", in: "a%/b", want: "a%25%2Fb"},
-		{name: "multiple separators", in: "a/b/c", want: "a%2Fb%2Fc"},
-		{name: "leading separator", in: "/tenant", want: "%2Ftenant"},
-		{name: "empty", in: "", want: ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, escapeFairnessTenant(tt.in))
-		})
-	}
-}
-
 func TestBoundFairnessID(t *testing.T) {
 	atLimit := strings.Repeat("a", maxFairnessIDBytes)
 	assert.Equal(t, atLimit, boundFairnessID(atLimit), "an ID at the limit is kept as sent")
@@ -5244,6 +5131,24 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 			encTargets = append(encTargets, ep.GetMetadata().ID.Name)
 		}
 		assert.Equal(t, []string{"enc1-rank-0", "enc2-rank-0"}, encTargets)
+	})
+
+	// The log names endpoints by ID, since ranks behind one port share an address.
+	t.Run("profile endpoints for the log name each rank picked", func(t *testing.T) {
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("dec-rank-5", "10.0.0.1", 5, 8)}},
+				"prefill": {TargetEndpoints: []fwksched.Endpoint{endpoint("pre-rank-3", "10.0.0.2", 3, 8)}},
+				"encode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("enc", "10.0.0.3", 0, 0)}},
+				"skipped": nil,
+			},
+		}
+		assert.Equal(t, map[string][]string{
+			"decode":  {"default/dec-rank-5 (dataParallelRank=5)"},
+			"prefill": {"default/pre-rank-3 (dataParallelRank=3)"},
+			"encode":  {"default/enc"},
+		}, profileEndpointsForLog(res))
 	})
 }
 

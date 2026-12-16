@@ -53,6 +53,11 @@ var ErrExtractorTypeMismatch = errors.New("extractor type mismatch")
 // extractor cannot starve sibling extractors of their tick budget.
 const defaultStepTimeout = time.Second
 
+// filterFallbackReprobeInterval is how long a base scrape URL stays on
+// unfiltered fallback after returning an empty 200 payload for a filtered
+// query, before re-probing with extra query parameters.
+const filterFallbackReprobeInterval = 5 * time.Minute
+
 // HTTPDataSource is a typed polling dispatcher. T is the data type the source
 // produces; bound extractors must implement Extractor[PollInput[T]].
 type HTTPDataSource[T any] struct {
@@ -80,6 +85,18 @@ type HTTPDataSource[T any] struct {
 	interval time.Duration
 	// onExtractor, when set, observes each extractor bound to the source.
 	onExtractor func(fwkplugin.Plugin)
+	// rawQueryProvider, when set, returns a pre-encoded extra query string
+	// appended to every scraped URL (for example Prometheus ?name[]=... filters).
+	rawQueryProvider func() string
+	// retryUnfilteredOnEmpty, when set alongside rawQueryProvider, retries a
+	// filtered scrape once without extra query parameters if the response
+	// parses as empty (e.g. legacy multiprocess Prometheus endpoints that return
+	// an empty 200 body for ?name[]=) and memoizes the fallback per base scrape
+	// URL for filterFallbackReprobeInterval so subsequent ticks do not double-fetch.
+	retryUnfilteredOnEmpty func(any) bool
+	filterFallbackMu       sync.RWMutex
+	filterFallbackUntil    map[string]time.Time
+	filterFallbackSweepAt  time.Time
 
 	client Client
 	// parser converts the response body to T. MUST NOT return (zero, nil) for nilable T;
@@ -92,6 +109,10 @@ type HTTPDataSource[T any] struct {
 	// certWatcher, when set, hot-reloads the mTLS client certificate. Start runs it.
 	certWatcher *certwatcher.CertWatcher
 	startOnce   sync.Once
+
+	// shared, when set, lets endpoints that resolve to the same URL share one
+	// fetch per TTL (see WithSharedScrape).
+	shared *sharedScrape
 }
 
 // TLSOptions configures the https transport. The zero value verifies the target
@@ -121,14 +142,17 @@ type TLSOptions struct {
 type Option func(*options)
 
 type options struct {
-	portOverride         int
-	useNodeAddress       bool
-	useInferenceEndpoint bool
-	interval             time.Duration
-	proxyURL             *url.URL
-	onExtractor          func(fwkplugin.Plugin)
-	pathsLabel           string
-	merge                func(parts []any, paths []string) any
+	portOverride           int
+	useNodeAddress         bool
+	useInferenceEndpoint   bool
+	interval               time.Duration
+	proxyURL               *url.URL
+	onExtractor            func(fwkplugin.Plugin)
+	rawQueryProvider       func() string
+	retryUnfilteredOnEmpty func(any) bool
+	pathsLabel             string
+	merge                  func(parts []any, paths []string) any
+	sharedScrapeTTL        time.Duration
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -192,6 +216,19 @@ func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 	return func(o *options) { o.onExtractor = fn }
 }
 
+// WithRawQueryProvider attaches a function returning a pre-encoded extra query
+// string (without leading '?') to append to each scraped URL while preserving
+// any existing path query string verbatim. Returning "" leaves the URL unchanged.
+func WithRawQueryProvider(fn func() string) Option {
+	return func(o *options) { o.rawQueryProvider = fn }
+}
+
+// WithRetryUnfilteredOnEmpty instructs Poll to retry a scrape once without the
+// extra query string when isEmpty(parsed) reports an empty filtered payload.
+func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
+	return func(o *options) { o.retryUnfilteredOnEmpty = isEmpty }
+}
+
 // WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
 // merge gets each payload with the path it came from.
 func WithEndpointPaths(label string, merge func(parts []any, paths []string) any) Option {
@@ -213,6 +250,34 @@ func ParseIntervalOption(raw string) (Option, error) {
 		return nil, fmt.Errorf("invalid interval %q: %w", raw, err)
 	}
 	return WithInterval(d), nil
+}
+
+// WithSharedScrape lets the source's endpoints that resolve to the same URL
+// share one fetch: a result is reused by any endpoint that polls the same URL
+// within ttl, and concurrent requests for it are coalesced. Use it when one
+// model server is split into several endpoints behind one address, such as one
+// endpoint per data-parallel rank, so the server is fetched once per ttl rather
+// than once per endpoint. The source must set an explicit interval, and ttl
+// must be shorter than it, or an endpoint would reuse its own previous result.
+// Extractors bound to the source, and a WithEndpointPaths merge function, must
+// treat the payloads as read-only: the cache holds each path's payload before
+// merge. Zero disables sharing.
+func WithSharedScrape(ttl time.Duration) Option {
+	return func(o *options) { o.sharedScrapeTTL = ttl }
+}
+
+// ParseSharedScrapeOption parses a duration string from plugin parameters and
+// returns a WithSharedScrape Option. An empty string returns a no-op Option so
+// callers can always append the result.
+func ParseSharedScrapeOption(raw string) (Option, error) {
+	if raw == "" {
+		return func(*options) {}, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid sharedScrapeTTL %q: %w", raw, err)
+	}
+	return WithSharedScrape(d), nil
 }
 
 // NewHTTPDataSource constructs a typed polling dispatcher. For https, tlsOpts configures
@@ -242,6 +307,20 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	}
 	if cfg.interval < 0 {
 		return nil, fmt.Errorf("interval must be non-negative, got %s", cfg.interval)
+	}
+	if cfg.sharedScrapeTTL < 0 {
+		return nil, fmt.Errorf("sharedScrapeTTL must be non-negative, got %s", cfg.sharedScrapeTTL)
+	}
+	if cfg.sharedScrapeTTL > 0 {
+		// Without an explicit interval the source runs every base tick (as
+		// short as 50ms), so a longer ttl would silently stretch each
+		// endpoint's refresh period to the ttl.
+		if cfg.interval == 0 {
+			return nil, fmt.Errorf("sharedScrapeTTL %s requires an explicit interval", cfg.sharedScrapeTTL)
+		}
+		if cfg.sharedScrapeTTL >= cfg.interval {
+			return nil, fmt.Errorf("sharedScrapeTTL %s must be shorter than interval %s", cfg.sharedScrapeTTL, cfg.interval)
+		}
 	}
 	target, err := parsePath(path)
 	if err != nil {
@@ -286,22 +365,32 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		}
 	}
 	return &HTTPDataSource[T]{
-		typedName:            fwkplugin.TypedName{Type: pluginType, Name: pluginName},
-		scheme:               scheme,
-		path:                 target.Path,
-		rawPath:              target.RawPath,
-		rawQuery:             target.RawQuery,
-		portOverride:         cfg.portOverride,
-		useNodeAddress:       cfg.useNodeAddress,
-		useInferenceEndpoint: cfg.useInferenceEndpoint,
-		interval:             cfg.interval,
-		onExtractor:          cfg.onExtractor,
-		client:               cl,
-		parser:               parser,
-		certWatcher:          watcher,
-		pathsLabel:           cfg.pathsLabel,
-		merge:                cfg.merge,
+		typedName:              fwkplugin.TypedName{Type: pluginType, Name: pluginName},
+		scheme:                 scheme,
+		path:                   target.Path,
+		rawPath:                target.RawPath,
+		rawQuery:               target.RawQuery,
+		portOverride:           cfg.portOverride,
+		useNodeAddress:         cfg.useNodeAddress,
+		useInferenceEndpoint:   cfg.useInferenceEndpoint,
+		interval:               cfg.interval,
+		onExtractor:            cfg.onExtractor,
+		rawQueryProvider:       cfg.rawQueryProvider,
+		retryUnfilteredOnEmpty: cfg.retryUnfilteredOnEmpty,
+		client:                 cl,
+		parser:                 parser,
+		certWatcher:            watcher,
+		pathsLabel:             cfg.pathsLabel,
+		merge:                  cfg.merge,
+		shared:                 newSharedScrapeOrNil(cfg.sharedScrapeTTL),
 	}, nil
+}
+
+func newSharedScrapeOrNil(ttl time.Duration) *sharedScrape {
+	if ttl <= 0 {
+		return nil
+	}
+	return newSharedScrape(ttl)
 }
 
 func (s *HTTPDataSource[T]) endpointPaths(meta *fwkdl.EndpointMetadata) ([]*url.URL, error) {
@@ -436,6 +525,14 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	if err != nil {
 		return zero, err
 	}
+	var extraRawQuery string
+	var fallbackNow time.Time
+	if s.rawQueryProvider != nil {
+		extraRawQuery = s.rawQueryProvider()
+		if extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil {
+			fallbackNow = time.Now()
+		}
+	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
 	results, errs := make([]any, len(paths)), make([]error, len(paths))
 	var wg sync.WaitGroup
@@ -447,14 +544,46 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			if p != nil {
 				u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
 			}
-			if results[i], errs[i] = s.client.Get(ctx, &u, ep.GetMetadata(), parse); errs[i] != nil && p != nil {
+			var baseURLKey string
+			origRawQuery := u.RawQuery
+			applyFilter := extraRawQuery != ""
+			if applyFilter && s.retryUnfilteredOnEmpty != nil {
+				baseURLKey = u.String()
+				if s.isFilterFallbackActive(baseURLKey, fallbackNow) {
+					applyFilter = false
+				}
+			}
+			if applyFilter {
+				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
+			}
+			fetch := func(reqURL url.URL) (any, error) {
+				reqCopy := reqURL
+				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parse) }
+				if s.shared != nil {
+					return s.shared.get(ctx, reqCopy.String(), get)
+				}
+				return get(ctx)
+			}
+			res, err := fetch(u)
+			if err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil && s.retryUnfilteredOnEmpty(res) {
+				// Endpoint returned an empty 200 payload for filtered query (e.g.
+				// multiprocess Prometheus without support_collectors_without_names);
+				// fall back to an unfiltered scrape and memoize per base scrape URL.
+				s.recordFilterFallback(baseURLKey, time.Now())
+				u.RawQuery = origRawQuery
+				res, err = fetch(u)
+			}
+			results[i], errs[i] = res, err
+			if errs[i] != nil && p != nil {
 				errs[i] = fmt.Errorf("%s: %w", p.Path, errs[i])
 			}
 		}()
 	}
 	wg.Wait()
+	// The client's errors name the URL, not the endpoint, because endpoints
+	// that share a scrape also share its error.
 	if err := errors.Join(errs...); err != nil {
-		return zero, err
+		return zero, fmt.Errorf("%s: %w", ep.GetMetadata().GetID(), err)
 	}
 	raw := results[0]
 	if len(paths) > 1 {
@@ -553,4 +682,53 @@ func (s *HTTPDataSource[T]) getEndpoint(ep Addressable) *url.URL {
 		host = net.JoinHostPort(ep.GetIPAddress(), ep.GetPort())
 	}
 	return &url.URL{Scheme: s.scheme, Host: host, Path: s.path, RawPath: s.rawPath, RawQuery: s.rawQuery}
+}
+
+func appendRawQuery(existing, extra string) string {
+	if existing == "" {
+		return extra
+	}
+	return existing + "&" + extra
+}
+
+func (s *HTTPDataSource[T]) isFilterFallbackActive(key string, now time.Time) bool {
+	if key == "" {
+		return false
+	}
+	s.filterFallbackMu.RLock()
+	until, ok := s.filterFallbackUntil[key]
+	s.filterFallbackMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	s.filterFallbackMu.Lock()
+	if cur, exists := s.filterFallbackUntil[key]; exists && !now.Before(cur) {
+		delete(s.filterFallbackUntil, key)
+	}
+	s.filterFallbackMu.Unlock()
+	return false
+}
+
+func (s *HTTPDataSource[T]) recordFilterFallback(key string, now time.Time) {
+	if key == "" {
+		return
+	}
+	s.filterFallbackMu.Lock()
+	defer s.filterFallbackMu.Unlock()
+	if s.filterFallbackUntil == nil {
+		s.filterFallbackUntil = make(map[string]time.Time)
+	}
+	s.filterFallbackUntil[key] = now.Add(filterFallbackReprobeInterval)
+	if now.Before(s.filterFallbackSweepAt) {
+		return
+	}
+	for k, exp := range s.filterFallbackUntil {
+		if !now.Before(exp) {
+			delete(s.filterFallbackUntil, k)
+		}
+	}
+	s.filterFallbackSweepAt = now.Add(filterFallbackReprobeInterval)
 }

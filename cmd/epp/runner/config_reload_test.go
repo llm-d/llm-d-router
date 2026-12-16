@@ -40,6 +40,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -82,6 +83,21 @@ func TestConfigFileReloadChangesPicker(t *testing.T) {
 
 	reloadConfigWithSecondPicker(t, r, path)
 	require.Equal(t, "endpoint-b", selectedEndpoint())
+}
+
+// TestConfigFileReloadKeepsDecisionRecorder checks that a scheduler built by a
+// config reload records into the same decision history as the startup one.
+func TestConfigFileReloadKeepsDecisionRecorder(t *testing.T) {
+	r, path, selectedEndpoint := runConfigWatcherForTest(t)
+	require.Equal(t, "endpoint-a", selectedEndpoint())
+	require.Len(t, r.decisionRecorder.Snapshot(), 1)
+
+	reloadConfigWithSecondPicker(t, r, path)
+	require.Equal(t, "endpoint-b", selectedEndpoint())
+	decisions := r.decisionRecorder.Snapshot()
+	require.Len(t, decisions, 2)
+	require.Equal(t, "/endpoint-b", decisions[0].TargetEndpoint)
+	require.Equal(t, "/endpoint-a", decisions[1].TargetEndpoint)
 }
 
 func TestConfigFileReloadFallsBackToPolling(t *testing.T) {
@@ -246,13 +262,15 @@ func newConfigWatcherTestRunner(ctx context.Context, t *testing.T, path string) 
 	profileHandler := single.NewSingleProfileHandler()
 	handle.AddPlugin("handler", profileHandler)
 	initialProfile := scheduling.NewSchedulerProfile().WithPicker(pickerA)
+	recorder := decisionhistory.NewRecorder(8, 1)
 	initial := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(profileHandler,
-		map[string]fwksched.SchedulerProfile{"default": initialProfile}))
+		map[string]fwksched.SchedulerProfile{"default": initialProfile})).WithDecisionRecorder(recorder)
 	r := &Runner{
 		rawConfig:           startup,
 		startupSourceConfig: startup.DeepCopy(),
 		startupConfigBytes:  []byte(reloadTestConfig),
 		PluginHandle:        handle,
+		decisionRecorder:    recorder,
 	}
 	opts := runserver.NewOptions()
 	opts.ConfigFile = path
