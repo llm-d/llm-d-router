@@ -420,10 +420,19 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 		b.Run(bm.name, func(b *testing.B) {
 			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			server := NewStreamingServer(nil, &retainingDirector{}, registry, 0)
-			startStreams := func(reqs []*extProcPb.ProcessingRequest) []*inFlightProcessServer {
+			// Process clears the body of each message it buffers, so every stream
+			// gets messages of its own. They share the body's memory.
+			streamMessages := func(body []byte) [][]*extProcPb.ProcessingRequest {
+				reqs := make([][]*extProcPb.ProcessingRequest, streams)
+				for i := range reqs {
+					reqs[i] = requestMessages(reqcommon.PathChatCompletions, body, chunkSize)
+				}
+				return reqs
+			}
+			startStreams := func(reqs [][]*extProcPb.ProcessingRequest) []*inFlightProcessServer {
 				srvs := make([]*inFlightProcessServer, streams)
 				for i := range srvs {
-					srvs[i] = newInFlightProcessServer(reqs)
+					srvs[i] = newInFlightProcessServer(reqs[i])
 					srvs[i].start(b, server)
 				}
 				return srvs
@@ -435,10 +444,10 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 					}
 				}
 			}
-			reqs := requestMessages(reqcommon.PathChatCompletions, chatCompletionsBody(bm.body), chunkSize)
-			var warmup []*extProcPb.ProcessingRequest
+			body := chatCompletionsBody(bm.body)
+			var warmupBody []byte
 			if bm.warmupBody > 0 {
-				warmup = requestMessages(reqcommon.PathChatCompletions, chatCompletionsBody(bm.warmupBody), chunkSize)
+				warmupBody = chatCompletionsBody(bm.warmupBody)
 			}
 
 			var retained, allocated float64
@@ -446,6 +455,12 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 			for range b.N {
 				b.StopTimer()
 				var base, start, opened, live runtime.MemStats
+				// Built before the base reading, so the messages count in neither metric.
+				reqs := streamMessages(body)
+				var warmup [][]*extProcPb.ProcessingRequest
+				if warmupBody != nil {
+					warmup = streamMessages(warmupBody)
+				}
 				runtime.GC()
 				runtime.GC()
 				runtime.ReadMemStats(&base)
@@ -460,6 +475,9 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 				runtime.GC()
 				runtime.GC()
 				runtime.ReadMemStats(&live)
+				// The messages are live at the base reading, so they stay live for this one.
+				runtime.KeepAlive(reqs)
+				runtime.KeepAlive(warmup)
 				retained += float64(live.HeapAlloc) - float64(base.HeapAlloc)
 				allocated += float64(opened.TotalAlloc) - float64(start.TotalAlloc)
 				finishStreams(srvs)

@@ -554,9 +554,14 @@ func TestSharedStorage_ReportsPrefillCachedTokens(t *testing.T) {
 			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 49, wantCreated: 1920, passthrough: true,
 		},
 		{
-			// 1e400 overflows float64 after usage is decoded.
+			name: "unrelated_fields_are_skipped", request: jsonRequest,
+			prefillBody: `{"usage":{"prompt_tokens_details":{"cached_tokens":7}},"x":1e400}`,
+			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 7, wantCreated: 1920,
+		},
+		{
+			// The invalid number follows the count inside the decoded usage block.
 			name: "prefill response that fails to decode", request: jsonRequest,
-			prefillBody: `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}},"x":1e400}`,
+			prefillBody: `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7},"x":1e400}}`,
 			decodeBody:  decodeUsage, wantPrefill: true, wantCached: 49, wantCreated: 1920,
 		},
 		{

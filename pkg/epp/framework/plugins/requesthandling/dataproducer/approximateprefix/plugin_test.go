@@ -280,6 +280,23 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 			"a stream torn down before its first chunk leaves no cached prefix")
 	})
 
+	t.Run("answered_request_removes_the_entries", func(t *testing.T) {
+		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		// The EPP answered the request itself, so no endpoint received the prompt.
+		p.ResponseBody(context.Background(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			StartOfStream:    true,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseAnswered,
+		}, nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"a request the EPP answered leaves no cached prefix on either endpoint")
+	})
+
 	t.Run("stream terminated after its first chunk keeps the entries", func(t *testing.T) {
 		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
 		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
@@ -1543,6 +1560,70 @@ func TestPrefixPluginMultiModalPrefixMatch(t *testing.T) {
 			prefixInfo := info.(*attrprefix.PrefixCacheMatchInfo)
 			assert.Equal(t, tc.wantMatched, prefixInfo.MatchBlocks())
 			assert.Equal(t, 3, prefixInfo.TotalBlocks())
+		})
+	}
+}
+
+func TestProduce_ExceedsStackCandidateLimitAndColdCache(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		numPods int
+	}{
+		{name: "at_stack_limit", numPods: stackCandidateLimit},
+		{name: "one_over_stack_limit", numPods: stackCandidateLimit + 1},
+		{name: "above_stack_limit", numPods: stackCandidateLimit + 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+			assert.NoError(t, err)
+
+			pods, endpoints := benchPods(tc.numPods)
+			tokens := benchTokens(7, 4*benchBlockSize)
+			req := &fwksched.InferenceRequest{
+				RequestID:   "cold-then-warm-" + tc.name,
+				TargetModel: "bench-model",
+				Body:        tokenizedBody(tokens),
+			}
+
+			// Cold cache: every endpoint receives 0-block match info and maps stay nil.
+			assert.NoError(t, p.Produce(t.Context(), req, endpoints))
+			state, err := plugin.ReadPluginStateKey[*SchedulingContextState](p.PluginState(), req.RequestID, plugin.StateKey(ApproxPrefixCachePluginType))
+			assert.NoError(t, err)
+			assert.Empty(t, state.PrefixCacheServers)
+			assert.Empty(t, state.PredictedCachedTokens)
+			for i, ep := range endpoints {
+				raw, ok := ep.Get(p.dk)
+				assert.True(t, ok, "endpoint %d missing match info", i)
+				info := raw.(*attrprefix.PrefixCacheMatchInfo)
+				assert.Equal(t, 0, info.MatchBlocks())
+				assert.Equal(t, 4, info.TotalBlocks())
+			}
+
+			// Warm two pods across the candidate slice with distinct prefix depths.
+			hashes := benchHashes(p, tokens)
+			p.indexerInst.Add(hashes[:2], pods[1])
+			p.indexerInst.Add(hashes[:4], pods[tc.numPods-1])
+
+			req2 := &fwksched.InferenceRequest{
+				RequestID:   "warm-boundary-" + tc.name,
+				TargetModel: "bench-model",
+				Body:        tokenizedBody(tokens),
+			}
+			assert.NoError(t, p.Produce(t.Context(), req2, endpoints))
+			for i, ep := range endpoints {
+				raw, ok := ep.Get(p.dk)
+				assert.True(t, ok)
+				info := raw.(*attrprefix.PrefixCacheMatchInfo)
+				want := 0
+				switch i {
+				case 1:
+					want = 2
+				case tc.numPods - 1:
+					want = 4
+				}
+				assert.Equal(t, want, info.MatchBlocks(), "endpoint %d match blocks", i)
+				assert.Equal(t, 4, info.TotalBlocks())
+			}
 		})
 	}
 }

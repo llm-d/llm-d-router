@@ -208,6 +208,7 @@ func convertRequestHandler(in *configapiv1alpha1.RequestHandlerConfig) *configap
 		ForwardInputControlHeaders:   in.ForwardInputControlHeaders,
 		BodyFieldsSanitizationPolicy: configapiv1.BodyFieldsSanitizationPolicy(in.BodyFieldsSanitizationPolicy),
 		TrustedCallerAuth:            convertTrustedCallerAuth(in.TrustedCallerAuth),
+		HTTPAllowedPaths:             slices.Clone(in.HTTPAllowedPaths),
 		GRPCAllowedMethods:           slices.Clone(in.GRPCAllowedMethods),
 	}
 	if in.Parsers != nil {
