@@ -325,6 +325,24 @@ func TestLoopbackClientDisconnect(t *testing.T) {
 	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
 }
 
+func TestLoopbackCancelBeforeHeaders(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	frontend := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		cancel()
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(frontend.Close)
+	srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()))
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathCompletions, strings.NewReader(`{"prompt":"hi"}`))
+	rec := httptest.NewRecorder()
+	srv.handleInference(rec, req)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Empty(t, rec.Body.String())
+	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
+}
+
 func TestLoopbackCallbackFailure(t *testing.T) {
 	public, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
