@@ -56,14 +56,39 @@ type vLLMError struct {
 	Code    int    `json:"code"`
 }
 
-// writeStreamError sends errorBody, the body of an error response, to a stream
-// whose status already went out. It is sent the way vLLM reports a failure in a
-// stream: as a data event before [DONE]. It returns an error only when the
-// flat vLLM error cannot be re-nested.
-func writeStreamError(w io.Writer, errorBody []byte) error {
+// sseErrorEvent names the error event of the Messages and Responses streams.
+const sseErrorEvent = "event: error\n"
+
+// responsesErrorEvent is the error event of a Responses stream.
+type responsesErrorEvent struct {
+	Type           string  `json:"type"`
+	Code           string  `json:"code"`
+	Message        string  `json:"message"`
+	Param          *string `json:"param"`
+	SequenceNumber int     `json:"sequence_number"`
+}
+
+// writeStreamError sends errorBody, the body of an error response with status,
+// to a stream of apiType whose status already went out. A Messages or Responses
+// stream gets the error event of its API. Any other stream gets the error the
+// way vLLM reports a failure in a stream: as a data event before [DONE]. It
+// returns an error only when the event cannot be marshaled.
+func writeStreamError(w io.Writer, apiType reqcommon.APIType, status int, errorBody []byte) error {
 	// The writer appends a newline to the JSON body, which would break the
 	// SSE event framing, so trim it.
 	errorBody = bytes.TrimSpace(errorBody)
+	switch apiType {
+	case reqcommon.APITypeMessages:
+		return writeSSEErrorEvent(w, reqcommon.ErrorEnvelope(apiType, status, streamErrorMessage(status, errorBody)))
+	case reqcommon.APITypeResponses:
+		// Only a keepalive sends a Responses status before the stream starts, so
+		// the error is the first event of the stream and its sequence number is 0.
+		return writeSSEErrorEvent(w, responsesErrorEvent{
+			Type:    "error",
+			Code:    reqcommon.OpenAIErrorType(status),
+			Message: streamErrorMessage(status, errorBody),
+		})
+	}
 	var flatError vLLMError
 	if json.Unmarshal(errorBody, &flatError) == nil && flatError.Object == "error" {
 		var err error
@@ -78,6 +103,24 @@ func writeStreamError(w io.Writer, errorBody []byte) error {
 	}
 	fmt.Fprintf(w, "%s%s\n\n%s\n\n", reqcommon.SSEDataPrefix, errorBody, reqcommon.SSEDone)
 	return nil
+}
+
+func writeSSEErrorEvent(w io.Writer, event any) error {
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "%s%s%s\n\n", sseErrorEvent, reqcommon.SSEDataPrefix, data)
+	return nil
+}
+
+// streamErrorMessage returns the message of an error body, or the status text
+// when the body holds no error envelope, such as a proxy's plain-text error.
+func streamErrorMessage(status int, errorBody []byte) string {
+	if msg := reqcommon.APIErrorMessage(errorBody); msg != "" {
+		return msg
+	}
+	return http.StatusText(status)
 }
 
 // dispatchDecode routes a fully-prepared decode request to either chunked
@@ -325,7 +368,7 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 			w.WriteHeader(bw.statusCode)
 			if streamingEnabled && chunkIndex > 0 {
 				// The status went out with the first chunk.
-				if err := writeStreamError(w, bw.bodyBytes()); err != nil {
+				if err := writeStreamError(w, reqcommon.APITypeChatCompletions, bw.statusCode, bw.bodyBytes()); err != nil {
 					logger.Error(err, "failed to marshal SSE error")
 				}
 				return

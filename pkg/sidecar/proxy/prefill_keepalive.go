@@ -41,17 +41,20 @@ const sseKeepalive = ": keepalive\n\n"
 // The handler writes its headers to a map of its own, which goes out with its
 // status when no keepalive went out first.
 type prefillKeepaliveWriter struct {
-	dst    http.ResponseWriter
-	header http.Header
+	dst     http.ResponseWriter
+	header  http.Header
+	apiType reqcommon.APIType
 
 	mu sync.Mutex
 	// committed reports that a keepalive sent the status.
 	committed bool
 	// responding reports that the handler started the response.
 	responding bool
-	// errorBody holds the body of an error status the handler wrote after a
-	// keepalive sent the status; nil when it wrote none.
-	errorBody *bytes.Buffer
+	// errorStatus and errorBody hold an error status the handler wrote after a
+	// keepalive sent the status, and its body; errorBody is nil when it wrote
+	// none.
+	errorStatus int
+	errorBody   *bytes.Buffer
 
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -61,13 +64,15 @@ type prefillKeepaliveWriter struct {
 // startPrefillKeepalive wraps dst. The handler writes its response to the
 // returned writer and calls finish before it returns: finish stops the
 // keepalives and sends an error event for an error status written after a
-// keepalive. finish returns an error only when that event cannot be built.
-func startPrefillKeepalive(dst http.ResponseWriter, interval time.Duration) (w *prefillKeepaliveWriter, finish func() error) {
+// keepalive, in the format of apiType's stream. finish returns an error only
+// when that event cannot be built.
+func startPrefillKeepalive(dst http.ResponseWriter, apiType reqcommon.APIType, interval time.Duration) (w *prefillKeepaliveWriter, finish func() error) {
 	w = &prefillKeepaliveWriter{
-		dst:    dst,
-		header: dst.Header().Clone(),
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		dst:     dst,
+		header:  dst.Header().Clone(),
+		apiType: apiType,
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	go w.run(interval)
 	return w, w.finish
@@ -119,7 +124,7 @@ func (w *prefillKeepaliveWriter) finish() error {
 	if w.errorBody == nil {
 		return nil
 	}
-	if err := writeStreamError(w.dst, w.errorBody.Bytes()); err != nil {
+	if err := writeStreamError(w.dst, w.apiType, w.errorStatus, w.errorBody.Bytes()); err != nil {
 		return err
 	}
 	_ = http.NewResponseController(w.dst).Flush()
@@ -152,6 +157,7 @@ func (w *prefillKeepaliveWriter) WriteHeader(statusCode int) {
 		return
 	}
 	if isHTTPError(statusCode) {
+		w.errorStatus = statusCode
 		w.errorBody = &bytes.Buffer{}
 		// net/http does not send a second status, but the wrappers below
 		// record the failure.
