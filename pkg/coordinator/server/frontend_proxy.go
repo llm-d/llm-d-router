@@ -76,8 +76,6 @@ func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipel
 	out := r.WithContext(ctx)
 	out.Header = req.OriginalHeaders
 	out.Header.Set(reqcommon.RequestIDHeaderKey, req.RequestID)
-	// Sanitization may have changed the body length.
-	out.Header.Del("Content-Length")
 	reqcommon.SetSegmentedBody(out, [][]byte{req.OriginalBody})
 	out.TransferEncoding = nil
 	out.Trailer = nil
