@@ -1082,6 +1082,20 @@ InferenceModelRewrite. Both share the model label cap described in [Metrics cata
 the histograms and the violation counter fold names past the cap into `other`, and the
 `inference_request_metric` gauges skip them.
 
+### Self-calibrating latency producer
+
+These alpha metrics are registered and recorded by `self-calibrating-latency-producer` when configured.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_self_calibrating_latency_fleet_throughput_tokens_per_second` | Gauge | `plugin_name` | Fleet-wide P85 calibrated prefill compute throughput (`C_max`) in tokens/second. |
+| `llm_d_epp_self_calibrating_latency_fleet_request_rate_per_second` | Gauge | `plugin_name` | Fleet-wide P85 calibrated prefill request service rate (`R_req`) in requests/second. |
+| `llm_d_epp_self_calibrating_latency_fleet_fixed_overhead_seconds` | Gauge | `plugin_name` | Fleet-wide median calibrated fixed non-compute TTFT overhead (`T_prep`) in seconds. |
+| `llm_d_epp_self_calibrating_latency_calibrated_endpoints_ratio` | Gauge | `plugin_name` | Fraction of tracked prefill-capable endpoints with independent `C_max` calibration. |
+| `llm_d_epp_self_calibrating_latency_predictions_total` | Counter | `plugin_name`, `source`, `outcome` | Per-endpoint TTFT predictions emitted (`source`: `metrics_loads`, `metrics`; `outcome`: `within_slo`, `exceeds_slo`, `no_slo`). |
+| `llm_d_epp_self_calibrating_latency_predicted_ttft_seconds` | Histogram | `plugin_name` | Distribution of analytically predicted TTFT in seconds. |
+| `llm_d_epp_self_calibrating_latency_ttft_error_seconds` | Histogram | `plugin_name`, `direction` | Absolute TTFT prediction error in seconds on streaming responses (`direction`: `over` when predicted exceeds observed, `under` otherwise). |
+
 ### Disaggregation
 
 The EPP disaggregation metrics come from two different plugins.
