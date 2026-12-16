@@ -77,6 +77,17 @@ var (
 		},
 		[]string{"plugin_type", "plugin_name", "revision", "source"},
 	)
+	revisionStickyTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      metricsPrefix + "_revision_sticky_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Sticky revision assignment events that are not selections: full shards, failed first assignments, failed publishes and sessions served before the table loaded.",
+				compbasemetrics.ALPHA,
+			),
+		},
+		[]string{"plugin_type", "plugin_name", "outcome"},
+	)
 	revisionCacheAffinityTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -110,6 +121,24 @@ const (
 	sourceRandom selectionSource = "random"
 	// sourceSingle is the only covered revision, so no draw was made.
 	sourceSingle selectionSource = "single"
+	// sourceSticky is the revision already assigned to the session by sticky
+	// affinity.
+	sourceSticky selectionSource = "sticky"
+)
+
+// stickyOutcome labels sticky assignment events that are not selections.
+type stickyOutcome string
+
+const (
+	// stickyFull is a new session not stored because its shard is full.
+	stickyFull stickyOutcome = "full"
+	// stickyCoordinationError is a first assignment whose GetOrSet failed.
+	stickyCoordinationError stickyOutcome = "coordination_error"
+	// stickyPublishError is a publish of the table that failed.
+	stickyPublishError stickyOutcome = "publish_error"
+	// stickyNotLoaded is a session served by rendezvous, and not stored,
+	// because the table had not loaded the peers' assignments.
+	stickyNotLoaded stickyOutcome = "not_loaded"
 )
 
 var registerMetricsOnce sync.Once
@@ -122,12 +151,17 @@ func registerMetrics() {
 			revisionGatingShare,
 			revisionSelectionTotal,
 			revisionCacheAffinityTotal,
+			revisionStickyTotal,
 		)
 	})
 }
 
 func recordCacheOutcome(pluginName string, outcome cacheOutcome) {
 	revisionCacheAffinityTotal.WithLabelValues(PluginType, pluginName, string(outcome)).Inc()
+}
+
+func recordSticky(pluginName string, outcome stickyOutcome) {
+	revisionStickyTotal.WithLabelValues(PluginType, pluginName, string(outcome)).Inc()
 }
 
 func recordStrictRevisionNoMatch(pluginName string) {

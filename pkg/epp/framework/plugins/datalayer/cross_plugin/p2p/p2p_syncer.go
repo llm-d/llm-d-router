@@ -66,11 +66,14 @@ const (
 	// it has sent nothing for refreshInterval, so peers can tell it is
 	// reachable.
 	heartbeatKey = ""
-	// sendQueueLimit and maxQueuedBytes bound the messages queued for one
-	// peer. Messages beyond either are dropped; each value is resent within
+	// sendQueueLimit and MaxQueuedBytes bound the messages queued for one
+	// peer.
+	// Messages beyond either are dropped; each value is resent within
 	// refreshInterval.
+	// MaxQueuedBytes is exported so a plugin can bound what it sends at once
+	// to fit in it.
 	sendQueueLimit = 256
-	maxQueuedBytes = 8 * maxMessageBytes
+	MaxQueuedBytes = 8 * maxMessageBytes
 	// maxMessageBytes bounds one message in both directions. Values that do
 	// not fit in one message are split across several.
 	maxMessageBytes = 1 << 20
@@ -520,7 +523,7 @@ func (s *P2PSyncer) enqueue(msg []byte) {
 	s.lastSend.Store(time.Now().UnixNano())
 	size := int64(len(msg))
 	for _, link := range *s.linkList.Load() {
-		if link.queuedBytes.Add(size) > maxQueuedBytes {
+		if link.queuedBytes.Add(size) > MaxQueuedBytes {
 			link.queuedBytes.Add(-size)
 			s.logQueueFull(link)
 			continue

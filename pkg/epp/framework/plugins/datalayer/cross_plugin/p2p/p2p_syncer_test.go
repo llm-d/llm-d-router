@@ -894,11 +894,11 @@ func TestLinkQueueHoldsAtMostMaxQueuedBytes(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	link := &peerLink{queue: make(chan []byte, sendQueueLimit)}
 	a.syncer.linkList.Store(&[]*peerLink{link})
-	for range maxQueuedBytes/maxMessageBytes + 2 {
+	for range MaxQueuedBytes/maxMessageBytes + 2 {
 		a.syncer.enqueue(make([]byte, maxMessageBytes))
 	}
-	assert.Len(t, link.queue, maxQueuedBytes/maxMessageBytes)
-	assert.Equal(t, int64(maxQueuedBytes), link.queuedBytes.Load())
+	assert.Len(t, link.queue, MaxQueuedBytes/maxMessageBytes)
+	assert.Equal(t, int64(MaxQueuedBytes), link.queuedBytes.Load())
 }
 
 func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {

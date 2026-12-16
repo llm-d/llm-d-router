@@ -28,7 +28,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
@@ -134,7 +136,51 @@ type RevisionAffinity struct {
 	// longest cached prefix for requests that resolve no session identifier
 	// and no text conversation prefix, such as pre-tokenized requests.
 	PrefixCache *RevisionPrefixCache `json:"prefixCache,omitempty"`
+	// Sticky optionally keeps each keyed session on the revision first
+	// assigned to it while that revision stays covered; see the README's
+	// Sticky Assignment.
+	Sticky *RevisionStickyAffinity `json:"sticky,omitempty"`
 }
+
+// RevisionStickyAffinity configures sticky assignment of affinity keys.
+type RevisionStickyAffinity struct {
+	// IdleTTL is how long an assignment is kept after the last request of its
+	// session on any replica.
+	// Defaults to 30m.
+	IdleTTL *metav1.Duration `json:"idleTTL,omitempty"`
+	// MaxSessions bounds the assignments one replica holds.
+	// A new session beyond it is served by rendezvous and not stored.
+	// Defaults to 16384.
+	MaxSessions int `json:"maxSessions,omitempty"`
+	// Timeout bounds the syncer calls that arbitrate a session's first
+	// assignment and any replacement of it, together.
+	// Defaults to 50ms.
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+}
+
+// Sticky assignment defaults and bounds.
+const (
+	DefaultStickyIdleTTL     = 30 * time.Minute
+	DefaultStickyMaxSessions = 1 << 14
+	DefaultStickyTimeout     = 50 * time.Millisecond
+	// MinStickyIdleTTL is the shortest idleTTL accepted.
+	// A use reaches peers only with the next refresh of the table, once a
+	// second, and a p2p-syncer peer drops a value 2s after the last one it
+	// received by default.
+	// A peer's copy of a session's last use can therefore lag by a few
+	// seconds, and a shorter idleTTL would expire a busy session there.
+	// 10s covers five refreshes plus the p2p state TTL, with margin.
+	MinStickyIdleTTL = 10 * time.Second
+	// MaxStickyIdleTTL bounds how long an idle session keeps its revision.
+	// A gap of more than a day between turns is not a live session.
+	MaxStickyIdleTTL = 24 * time.Hour
+	// MaxStickyMaxSessions keeps a full publish of the table, at most about
+	// 115 bytes an entry, under half of p2p.MaxQueuedBytes, the p2p syncer's
+	// queue per peer.
+	MaxStickyMaxSessions = 1 << 15
+	// MaxStickyTimeout bounds the wait a keyed request can spend on the syncer.
+	MaxStickyTimeout = time.Second
+)
 
 // RevisionPrefixCache configures cache-aware revision selection from
 // PrefixCacheMatchInfo; see the README's Prefix Cache Affinity.
@@ -169,6 +215,14 @@ const (
 	// the request's cached prefix, falling back to a random draw.
 	AffinityModePrefix AffinityMode = "prefix"
 )
+
+// sticky returns the sticky assignment config, or nil when it is off.
+func (g *RevisionGating) sticky() *RevisionStickyAffinity {
+	if g.affinityMode() != AffinityModePrefix {
+		return nil
+	}
+	return g.Affinity.Sticky
+}
 
 func (g *RevisionGating) affinityMode() AffinityMode {
 	if g == nil || g.Affinity == nil || g.Affinity.Mode == "" {
@@ -365,11 +419,17 @@ func (c *Config) Validate() error {
 			if affinity.PrefixCache != nil {
 				return fmt.Errorf("revisionGating.affinity.prefixCache requires revisionGating.affinity.mode=%s", AffinityModePrefix)
 			}
+			if affinity.Sticky != nil {
+				return fmt.Errorf("revisionGating.affinity.sticky requires revisionGating.affinity.mode=%s", AffinityModePrefix)
+			}
 		case AffinityModePrefix:
 			if err := sessionaffinity.ValidateSources(affinity.Sources); err != nil {
 				return fmt.Errorf("revisionGating.affinity.%w", err)
 			}
 			if err := c.RevisionGating.validatePrefixCache(); err != nil {
+				return err
+			}
+			if err := c.RevisionGating.validateSticky(); err != nil {
 				return err
 			}
 		default:
@@ -437,4 +497,36 @@ func (r TrafficRoute) targets(class string) bool {
 		return class != ""
 	}
 	return class == r.To
+}
+
+// validateSticky checks affinity.sticky and fills in its defaults.
+func (g *RevisionGating) validateSticky() error {
+	sticky := g.Affinity.Sticky
+	if sticky == nil {
+		return nil
+	}
+	if !g.Active() {
+		return fmt.Errorf("revisionGating.affinity.sticky requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
+	}
+	if sticky.IdleTTL == nil {
+		sticky.IdleTTL = &metav1.Duration{Duration: DefaultStickyIdleTTL}
+	}
+	if ttl := sticky.IdleTTL.Duration; ttl < MinStickyIdleTTL || ttl > MaxStickyIdleTTL {
+		return fmt.Errorf("revisionGating.affinity.sticky.idleTTL must be in [%s, %s], got %s: "+
+			"a use reaches peers only with the table's next refresh, once a second, so a shorter idleTTL can expire a busy session on a peer",
+			MinStickyIdleTTL, MaxStickyIdleTTL, ttl)
+	}
+	if sticky.MaxSessions == 0 {
+		sticky.MaxSessions = DefaultStickyMaxSessions
+	}
+	if sticky.MaxSessions < 0 || sticky.MaxSessions > MaxStickyMaxSessions {
+		return fmt.Errorf("revisionGating.affinity.sticky.maxSessions must be in [1, %d], got %d", MaxStickyMaxSessions, sticky.MaxSessions)
+	}
+	if sticky.Timeout == nil {
+		sticky.Timeout = &metav1.Duration{Duration: DefaultStickyTimeout}
+	}
+	if timeout := sticky.Timeout.Duration; timeout <= 0 || timeout > MaxStickyTimeout {
+		return fmt.Errorf("revisionGating.affinity.sticky.timeout must be in (0, %s], got %s", MaxStickyTimeout, timeout)
+	}
+	return nil
 }

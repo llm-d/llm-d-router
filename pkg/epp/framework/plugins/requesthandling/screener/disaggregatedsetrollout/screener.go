@@ -103,9 +103,11 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 		if routed := routedShares(request, distribution, allowedRevisions); routed != nil {
 			// A routed request draws, and overflows, only within its route's
 			// revisions, so no cap applies.
-			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed, nil)
+			// A sticky assignment outside the route serves this request by
+			// rendezvous within it and stays for the session's other turns.
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed, nil, distribution.shares)
 		} else {
-			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.capped)
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.capped, distribution.shares)
 		}
 		if drawn == "" {
 			// Every covered revision is at share 0: unheaded traffic has no
@@ -185,13 +187,20 @@ func (c *Screener) recordSelection(ctx context.Context, request *fwksched.Infere
 // draw first; otherwise the prefix cache step may pick a revision before the
 // weighted random draw. Overflow and the cache step never move a request into
 // a capped revision.
+// poolShares are the pool-wide shares of the snapshot that shares came from.
 func (c *Screener) chooseRevision(
 	ctx context.Context,
 	request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 	shares map[string]float64,
 	capped map[string]struct{},
+	poolShares map[string]float64,
 ) (string, string, selectionSource) {
+	if c.sticky != nil && len(shares) > 0 {
+		if key, source := c.affinityKey(ctx, request); source != sourceRandom {
+			return c.chooseStickyRevision(ctx, request, endpoints, shares, capped, poolShares, key, source)
+		}
+	}
 	if len(shares) <= 1 {
 		for revision := range shares {
 			return revision, revision, sourceSingle
