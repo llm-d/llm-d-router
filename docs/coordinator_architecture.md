@@ -755,21 +755,25 @@ On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-st
 `encode` receives the client prompt and full media and requests the prepared
 prompt: expanded `PromptInfo.token_ids` and `PromptInfo.media` with CPU-only
 kwargs. When the encoder returns both, `prefill` and `decode` receive them
-without `media_io_kwargs`. Otherwise, and in the fallbacks below, they receive
-the client prompt and full media. Each fallback logs at `V(DEFAULT)`.
+without `media_io_kwargs`, except as listed below. Otherwise they receive the
+client prompt and full media. Each fallback logs at `V(DEFAULT)`.
 
 - The leg that loads the encoder cache (`prefill`, or `decode` without
   prefill) falls back with `ec-nixl` when a media item has no descriptor, and
   still sends the descriptors it has.
 - After prefill, `decode` loads KV and never receives `ec_transfer_params`. It
-  falls back with `kv-nixl` when prefill returns no `remote_block_ids`.
+  receives the prepared prompt only with `kv-nixl`, whose remote blocks cover
+  the whole prompt, and falls back when prefill returns no `remote_block_ids`.
+  `kv-shared-storage` and `kv-offloading` transfer whole blocks only and leave
+  the prompt tail for decode to compute.
 
 Decode workers started with `--language-model-only --enable-mm-embeds` reject
-full media, so a fallback fails on them, and `conditional-decode`, which sends
-full media, must not run ahead of `encode` for such pools. The coordinator
-chooses the prepared prompt from the `encode` response alone, so `prefill` and
-`decode` workers must run a vLLM version at least as new as the `encode`
-workers; during an upgrade, upgrade them before `encode`.
+full media, so they need `kv-nixl` and fail on any fallback, and
+`conditional-decode`, which sends full media, must not run ahead of `encode`
+for such pools. The coordinator chooses the prepared prompt from the `encode`
+response alone, so `prefill` and `decode` workers must run a vLLM version at
+least as new as the `encode` workers; during an upgrade, upgrade them before
+`encode`.
 
 ### Cross-phase metadata
 

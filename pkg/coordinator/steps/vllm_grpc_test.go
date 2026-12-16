@@ -279,11 +279,11 @@ func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
 		},
 		{
 			name: "shared_storage", ecName: ec.SharedStorage, kvName: kv.SharedStorage, prompt: f.prompt,
-			wantPrefill: f.expanded, wantDecode: f.expanded, wantKV: true,
+			wantPrefill: f.expanded, wantDecode: f.client, wantKV: true,
 		},
 		{
 			name: "offloading", ecName: ec.NIXL, kvName: kv.Offloading, prompt: f.prompt, ecOut: f.full,
-			wantPrefill: f.expanded, wantDecode: f.expanded, wantEC: f.full, wantKV: true,
+			wantPrefill: f.expanded, wantDecode: f.client, wantEC: f.full, wantKV: true,
 		},
 	}
 	for _, tc := range tests {

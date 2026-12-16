@@ -479,13 +479,15 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 
 	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
 	if vllmReq.PrefillRan {
-		// KV consumers must not attempt an EC lookup. Without NIXL blocks,
-		// decode needs the client media to recompute the prompt locally.
+		// KV consumers must not attempt an EC lookup. Decode computes the prompt
+		// tokens the KV does not cover, which needs the client media; only
+		// kv-nixl remote blocks cover the whole prompt.
 		opts.KVTransferParams = s.kv.PrepareDecodeKVParams(ctx, reqCtx)
-		recomputesPrompt := s.kv.Name() == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
-		if !recomputesPrompt {
+		switch {
+		case s.kv.Name() != kv.NIXL:
+		case kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams):
 			opts.PreparedPrompt = vllmReq.PreparedPrompt
-		} else if vllmReq.PreparedPrompt != nil {
+		case vllmReq.PreparedPrompt != nil:
 			logger.V(logutil.DEFAULT).Info("KV-NIXL prefill returned no remote blocks, falling back to full media")
 		}
 	} else if vllmReq.EncodeRan || len(reqCtx.ECTransferParams) > 0 {
