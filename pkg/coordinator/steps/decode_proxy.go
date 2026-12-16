@@ -129,10 +129,9 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 // Status is the upstream HTTP status observed via ModifyResponse (0 if the
 // round trip failed before headers). TransportErr carries a round-trip failure
 // (connection refused, timeout, TCP reset) after the ErrorHandler has already
-// answered 502. Both fields let the caller emit error metrics without another
-// write to the client, which is already committed by the proxy. Cancelled
-// carries the request context's error when the round trip failed because the
-// client's request ended.
+// answered 502 or 504. Both fields let the caller emit error metrics without
+// writing another response. Cancelled carries the request context's error
+// when the round trip failed because the client's request ended.
 type decodeOutcome struct {
 	Status       int
 	TransportErr error
@@ -143,17 +142,15 @@ type decodeOutcome struct {
 // and a decodeOutcome the caller reads after ServeHTTP returns. modifyResponse,
 // when non-nil, inspects each upstream response (the conditional cache probe
 // uses it to detect a miss) and runs after the outcome captures the status.
-// Transport errors are logged and answered 502, except errCacheMiss, which is
-// swallowed so the miss falls through. An upstream 5xx with no body is also
-// answered 502, but is not logged or recorded as a transport error (see
-// gateway.ErrEmptyServerError). A round trip ended by the client's request
-// context is recorded on the outcome and answered with nothing.
+// Transport timeouts get 504 and other transport errors get 502. A cache
+// miss falls through. An empty upstream 5xx gets 502 without being logged
+// or recorded as a transport error (see gateway.ErrEmptyServerError).
+// A round trip ended by the client's request context is recorded on the
+// outcome and answered with nothing.
 //
-// A failure after the upstream response has started streaming cannot become a
-// 502: the 200 status and partial body are already on the wire, so the proxy
-// aborts the connection (the client sees a truncated response). The stdlib only
-// surfaces that case through its ErrorLog, so ErrorLog is wired to the
-// request-scoped logger to make the truncation observable with the request id.
+// Once the 200 status and a partial body are on the wire, a failure causes
+// the proxy to abort the connection. The client sees a truncated response.
+// The stdlib only reports this through ErrorLog, which logs the request id.
 func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyResponse func(*http.Response) error) (*httputil.ReverseProxy, *decodeOutcome) {
 	out := &decodeOutcome{}
 	proxy := &httputil.ReverseProxy{
@@ -192,26 +189,30 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 				logger.V(logutil.VERBOSE).Info("decode proxy: client cancelled", "error", proxyErr)
 				return
 			}
+			status := http.StatusBadGateway
 			if !errors.Is(proxyErr, gateway.ErrEmptyServerError) {
+				if coordmetrics.IsTransportTimeout(proxyErr) {
+					status = http.StatusGatewayTimeout
+				}
 				out.TransportErr = proxyErr
 				logger.Error(proxyErr, "proxy error")
 			}
-			writeGatewayError(logger, w, reqcommon.DetectAPIType(req.URL.Path), req.Header.Get(reqcommon.RequestIDHeaderKey))
+			writeGatewayError(logger, w, reqcommon.DetectAPIType(req.URL.Path), status, req.Header.Get(reqcommon.RequestIDHeaderKey))
 		},
 	}
 	return proxy, out
 }
 
-// writeGatewayError answers 502 in the error envelope of apiType with the
+// writeGatewayError answers in the error envelope of apiType with the
 // request id, or with no body on a route that has no envelope.
-func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcommon.APIType, requestID string) {
+func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcommon.APIType, status int, requestID string) {
 	switch apiType {
 	case reqcommon.APITypeChatCompletions, reqcommon.APITypeCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
-		if err := reqcommon.WriteAPIError(w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)); err != nil {
+		if err := reqcommon.WriteAPIError(w, apiType, status, reqcommon.InternalErrorMessage(requestID)); err != nil {
 			logger.Error(err, "failed to write error response")
 		}
 	default:
-		w.WriteHeader(http.StatusBadGateway)
+		w.WriteHeader(status)
 	}
 }
 

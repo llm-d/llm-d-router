@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -328,17 +329,20 @@ func TestTimedRoundTripper_RecordsWithStepSpan(t *testing.T) {
 	require.Equal(t, span.SpanContext().SpanID(), recordedSpanID)
 }
 
+var proxyTransportErrors = []struct {
+	name       string
+	err        error
+	wantStatus int
+}{
+	{name: "connection_failure", err: errors.New("connection refused at private gateway"), wantStatus: http.StatusBadGateway},
+	{name: "response_header_timeout", err: backendTimeoutErr{}, wantStatus: http.StatusGatewayTimeout},
+}
+
 func TestNewDecodeProxy_TransportErrorsUseOpenAIEnvelope(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-	}{
-		{name: "connection failure", err: errors.New("connection refused at private gateway")},
-		{name: "response header timeout", err: backendTimeoutErr{}},
-	} {
+	for _, tc := range proxyTransportErrors {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, path := range []string{reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathResponses} {
-				t.Run(path, func(t *testing.T) {
+				t.Run(reqcommon.DetectAPIType(path).String(), func(t *testing.T) {
 					transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 						return nil, tc.err
 					})
@@ -349,10 +353,10 @@ func TestNewDecodeProxy_TransportErrorsUseOpenAIEnvelope(t *testing.T) {
 
 					proxy.ServeHTTP(rec, req)
 
-					require.Equal(t, http.StatusBadGateway, rec.Code)
+					require.Equal(t, tc.wantStatus, rec.Code)
 					require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 					require.Equal(t, reqcommon.ContentTypeOptionsNoSniff, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
-					require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":502}}`, rec.Body.String())
+					require.JSONEq(t, fmt.Sprintf(`{"error":{"message":"internal error (request_id: req-1)","type":"server_error","code":%d}}`, tc.wantStatus), rec.Body.String())
 					require.ErrorIs(t, outcome.TransportErr, tc.err)
 				})
 			}
@@ -361,13 +365,7 @@ func TestNewDecodeProxy_TransportErrorsUseOpenAIEnvelope(t *testing.T) {
 }
 
 func TestNewDecodeProxy_TransportErrorsUseAnthropicEnvelope(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-	}{
-		{name: "connection failure", err: errors.New("connection refused at private gateway")},
-		{name: "response header timeout", err: backendTimeoutErr{}},
-	} {
+	for _, tc := range proxyTransportErrors {
 		t.Run(tc.name, func(t *testing.T) {
 			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 				return nil, tc.err
@@ -379,7 +377,7 @@ func TestNewDecodeProxy_TransportErrorsUseAnthropicEnvelope(t *testing.T) {
 
 			proxy.ServeHTTP(rec, req)
 
-			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, tc.wantStatus, rec.Code)
 			require.Equal(t, reqcommon.ContentTypeJSON, rec.Header().Get(reqcommon.HeaderContentType))
 			require.Equal(t, reqcommon.ContentTypeOptionsNoSniff, rec.Header().Get(reqcommon.HeaderContentTypeOptions))
 			require.JSONEq(t, `{"type":"error","error":{"type":"api_error","message":"internal error (request_id: req-1)"}}`, rec.Body.String())
@@ -389,28 +387,31 @@ func TestNewDecodeProxy_TransportErrorsUseAnthropicEnvelope(t *testing.T) {
 }
 
 func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
-	for _, path := range []string{reqcommon.PathVLLMGenerate, reqcommon.PathSGLangGenerate} {
-		t.Run(path, func(t *testing.T) {
-			transportErr := errors.New("connection refused")
-			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
-				return nil, transportErr
-			})
-			proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
-			req := httptest.NewRequest(http.MethodPost, path, nil)
-			rec := httptest.NewRecorder()
+	for _, tc := range proxyTransportErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, path := range []string{reqcommon.PathVLLMGenerate, reqcommon.PathSGLangGenerate} {
+				t.Run(reqcommon.DetectAPIType(path).String(), func(t *testing.T) {
+					transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+						return nil, tc.err
+					})
+					proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+					req := httptest.NewRequest(http.MethodPost, path, nil)
+					rec := httptest.NewRecorder()
 
-			proxy.ServeHTTP(rec, req)
+					proxy.ServeHTTP(rec, req)
 
-			require.Equal(t, http.StatusBadGateway, rec.Code)
-			require.Empty(t, rec.Body.String())
-			require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
-			require.ErrorIs(t, outcome.TransportErr, transportErr)
+					require.Equal(t, tc.wantStatus, rec.Code)
+					require.Empty(t, rec.Body.String())
+					require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+					require.ErrorIs(t, outcome.TransportErr, tc.err)
+				})
+			}
 		})
 	}
 }
 
 // The vLLM generate route has no error envelope, so an empty 5xx gets a bare
-// 502, as a transport failure does, without being recorded as one.
+// 502 without being recorded as a transport failure.
 func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
 	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -664,7 +665,7 @@ func TestNewDecodeProxy_ClientCancelNotLoggedAsError(t *testing.T) {
 				return context.Background(), func() {}
 			},
 			err:           backendTimeoutErr{},
-			wantStatus:    http.StatusBadGateway,
+			wantStatus:    http.StatusGatewayTimeout,
 			wantErrorLogs: 1,
 		},
 		{
