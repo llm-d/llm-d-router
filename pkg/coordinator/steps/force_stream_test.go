@@ -3868,10 +3868,46 @@ func TestForceStreamIncremental_RelayedBytesTripCeiling(t *testing.T) {
 		Body:             map[string]any{"model": "m", "stream": false, "max_tokens": 1000, "messages": []any{map[string]any{"role": "user", "content": "hi"}}},
 		ResponseWriter:   httptest.NewRecorder(),
 	}
-	_, aborted := executeRecovering(context.Background(), step, reqCtx)
+	aborted, _ := executeRecovering(context.Background(), step, reqCtx)
 	require.True(t, aborted, "the relayed-bytes ceiling cuts a committed reply that passes it")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
 		"the ceiling past the commit is error_after_commit, not an unbounded relay")
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the reservation is released")
+}
+
+// TestForceStreamIncremental_MessagesRelayedBytesTripCeiling is the Messages
+// counterpart: its text leaves the reassembler through the Messages drain branch,
+// so a stream of small content_delta frames past the buffered estimate must trip
+// the relayed-bytes ceiling rather than relay without bound.
+func TestForceStreamIncremental_MessagesRelayedBytesTripCeiling(t *testing.T) {
+	// max_tokens 1000 reserves about 18KiB; 40 content_delta frames of 1000 bytes
+	// are 40KiB, each under a frame.
+	delta := fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":%q}}`, strings.Repeat("x", 1000))
+	frames := append(append([]string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":3,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+	}, slices.Repeat([]string{delta}, 40)...),
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}`,
+		`{"type":"message_stop"}`)
+	stream := sse(frames...)
+
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, stream, deliveryPassthrough, &calls)
+	step, reg := newDeliveryStep(t, upstream.URL, forceStreamDeliveryIncremental)
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-messages-relayed-ceiling",
+		OriginalPath:     reqcommon.PathMessages,
+		Model:            "m",
+		Stream:           false,
+		KVTransferParams: map[string]any{},
+		Body:             map[string]any{"model": "m", "stream": false, "max_tokens": 1000, "messages": []any{map[string]any{"role": "user", "content": "hi"}}},
+		ResponseWriter:   httptest.NewRecorder(),
+	}
+	aborted, _ := executeRecovering(context.Background(), step, reqCtx)
+	require.True(t, aborted, "the relayed-bytes ceiling cuts a committed Messages reply that passes it")
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
+		"the ceiling past the commit is error_after_commit")
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the reservation is released")
 }
@@ -3901,7 +3937,7 @@ func TestForceStreamIncremental_FailedClientWriteAborts(t *testing.T) {
 		ResponseWriter: w,
 	}
 
-	err, aborted := executeRecovering(context.Background(), step, reqCtx)
+	aborted, err := executeRecovering(context.Background(), step, reqCtx)
 	require.True(t, aborted, "a failed write after the commit aborts the connection, got %v", err)
 	require.True(t, w.committed, "the reply had reached the client before the failed write")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
@@ -3936,7 +3972,7 @@ func TestForceStreamIncremental_ClientGoneAfterCommitIsCancellation(t *testing.T
 		ResponseWriter: w,
 	}
 
-	err, aborted := executeRecovering(ctx, step, reqCtx)
+	aborted, err := executeRecovering(ctx, step, reqCtx)
 	require.False(t, aborted, "a client that left is a cancellation, not an abort")
 	require.ErrorIs(t, err, context.Canceled, "a client that left mid-reply is a cancellation, got %v", err)
 	require.True(t, w.committed, "the reply had reached the client before the client left")
@@ -3949,7 +3985,7 @@ func TestForceStreamIncremental_ClientGoneAfterCommitIsCancellation(t *testing.T
 // executeRecovering runs step.Execute and reports the error returned and
 // whether the call aborted the connection with http.ErrAbortHandler, which the
 // coordinator server recovers as the server does for the pass-through.
-func executeRecovering(ctx context.Context, step *DecodeStep, reqCtx *pipeline.RequestContext) (err error, aborted bool) {
+func executeRecovering(ctx context.Context, step *DecodeStep, reqCtx *pipeline.RequestContext) (aborted bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if r == http.ErrAbortHandler {
@@ -3959,7 +3995,7 @@ func executeRecovering(ctx context.Context, step *DecodeStep, reqCtx *pipeline.R
 			panic(r)
 		}
 	}()
-	return step.Execute(ctx, reqCtx), false
+	return false, step.Execute(ctx, reqCtx)
 }
 
 // TestForceStreamIncremental_TruncatedWithEndedContextAborts pins the fault
@@ -3992,7 +4028,7 @@ func TestForceStreamIncremental_TruncatedWithEndedContextAborts(t *testing.T) {
 		ResponseWriter: w,
 	}
 
-	_, aborted := executeRecovering(ctx, step, reqCtx)
+	aborted, _ := executeRecovering(ctx, step, reqCtx)
 	require.True(t, aborted, "a truncated stream past the commit aborts, even with an ended context")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorAfterCommit), 1e-9,
 		"a non-write fault is error_after_commit, not a client cancellation")

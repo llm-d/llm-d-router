@@ -449,8 +449,10 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	// ceiling bounds the content a reply has relayed, held or already sent:
 	// incremental delivery releases what it sends, so a held-bytes check alone
 	// would let a stream of small frames relay without bound. The buffered
-	// estimate is that bound; a request with no estimate is bounded by the
-	// per-request cap, which is what a buffered reservation would take.
+	// estimate is that bound. A declared estimate past the per-request cap,
+	// which buffered delivery refuses as fallback_unbounded, is instead bounded
+	// by the cap: an incremental reply holds one frame rather than the body, so
+	// it can serve within the cap.
 	ceiling := generated
 	if !ok {
 		ceiling = budget.perRequestMax

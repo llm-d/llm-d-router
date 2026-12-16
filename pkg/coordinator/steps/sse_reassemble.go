@@ -640,6 +640,7 @@ func (s *replyStream) drain(final bool) {
 		}
 		if hasText {
 			s.e.stringBody(r.messageText.String())
+			r.releasedBytes += int64(r.messageText.Len())
 			r.contentBytes -= int64(r.messageText.Len())
 			r.messageText.Reset()
 		}
