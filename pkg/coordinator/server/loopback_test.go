@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -55,6 +56,10 @@ func TestGenerationCallbackMetrics(t *testing.T) {
 		require.NotNil(t, step.captured)
 		require.Equal(t, path, step.captured.OriginalPath)
 	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, nil))
+	require.True(t, grpcframe.HasErrorStatus(rec.Header()))
+	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
 	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_duration_seconds"))
 }
 
