@@ -147,9 +147,10 @@ func requireVLLMPrompt(t *testing.T, want, got *vllmpb.GenerateRequest) {
 // preparedPromptFixture holds a client request, the prompt an encoder prepares
 // for it, and the transfer params the legs report.
 type preparedPromptFixture struct {
-	client, expanded                        *vllmpb.GenerateRequest
-	prompt, legacy, repeated, mediaOnly     *vllmpb.PromptInfo
-	single, full, partial, blocks, noBlocks *structpb.Struct
+	client, expanded                    *vllmpb.GenerateRequest
+	prompt, legacy, repeated, mediaOnly *vllmpb.PromptInfo
+	single, full, partial, partialSent  *structpb.Struct
+	blocks, noBlocks                    *structpb.Struct
 }
 
 func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
@@ -192,6 +193,8 @@ func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
 	f.single = newStruct(map[string]any{"hash-1": desc})
 	f.full = newStruct(map[string]any{"hash-1": desc, "hash-2": desc})
 	f.partial = newStruct(map[string]any{"hash-1": desc, "other": desc, "hash-2": map[string]any{}})
+	// PreparePrefillECParams drops the empty hash-2 descriptor.
+	f.partialSent = newStruct(map[string]any{"hash-1": desc, "other": desc})
 	f.blocks = newStruct(map[string]any{"remote_block_ids": []any{[]any{1}}})
 	f.noBlocks = newStruct(map[string]any{"remote_host": "10.0.0.2"})
 	return f
@@ -272,7 +275,7 @@ func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
 		},
 		{
 			name: "partial_ec", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, ecOut: f.partial, kvOut: f.blocks,
-			wantPrefill: f.client, wantDecode: f.expanded, wantKV: true,
+			wantPrefill: f.client, wantDecode: f.expanded, wantEC: f.partialSent, wantKV: true,
 		},
 		{
 			name: "shared_storage", ecName: ec.SharedStorage, kvName: kv.SharedStorage, prompt: f.prompt,
@@ -333,7 +336,7 @@ func TestVLLMGRPC_PreparedPromptEncodeDecode(t *testing.T) {
 		},
 		{name: "legacy_encoder", ecName: ec.NIXL, prompt: f.legacy, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
 		{name: "missing_ids", ecName: ec.NIXL, prompt: f.mediaOnly, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
-		{name: "partial_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.partial, wantDecode: f.client},
+		{name: "partial_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.partial, wantDecode: f.client, wantEC: f.partialSent},
 		{name: "shared_storage", ecName: ec.SharedStorage, prompt: f.prompt, wantDecode: f.expanded},
 	}
 	for _, tc := range tests {

@@ -387,7 +387,9 @@ func nixlCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bo
 
 // ecConsumerLegOptions returns the prompt, media, and ec_transfer_params for the
 // leg that loads the encoder cache. An ec-nixl leg falls back to the client
-// prompt and media when the descriptors do not cover the prepared prompt.
+// prompt and media when the descriptors do not cover the prepared prompt. It
+// still sends the descriptors it has, so the consumer loads those items and
+// encodes the rest.
 func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, connector ec.Connector, prompt *vllmwire.PreparedPrompt) (vllmwire.LegOptions, error) {
 	params, err := connector.PreparePrefillECParams(ctx, reqCtx)
 	if err != nil {
@@ -395,7 +397,7 @@ func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipel
 	}
 	if prompt != nil && connector.Name() == ec.NIXL && !nixlCoversPrompt(params, prompt) {
 		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
-		return vllmwire.LegOptions{Media: vllmwire.MediaAll}, nil
+		prompt = nil
 	}
 	return vllmwire.LegOptions{Media: vllmwire.MediaAll, PreparedPrompt: prompt, ECTransferParams: params}, nil
 }

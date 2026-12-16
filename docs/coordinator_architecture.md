@@ -760,7 +760,7 @@ the client prompt and full media. Each fallback logs at `V(DEFAULT)`.
 
 - The leg that loads the encoder cache (`prefill`, or `decode` without
   prefill) falls back with `ec-nixl` when a media item has no descriptor, and
-  then omits `ec_transfer_params`.
+  still sends the descriptors it has.
 - After prefill, `decode` loads KV and never receives `ec_transfer_params`. It
   falls back with `kv-nixl` when prefill returns no `remote_block_ids`.
 
