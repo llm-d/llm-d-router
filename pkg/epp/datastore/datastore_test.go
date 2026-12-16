@@ -1779,6 +1779,36 @@ func TestEndpointUpsert_UpdateExistingNotifiesEndpointFactory(t *testing.T) {
 	assert.Len(t, factory.updateEvents(), 1)
 }
 
+func TestEndpointUpsert_AddressChangeReleasesThenRecreates(t *testing.T) {
+	const addr1, addr2 = "10.0.0.1", "10.0.0.2"
+	ctx := context.Background()
+
+	var calls []string
+	factory := &datalayer.FakeEndpointFactory{
+		NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+			calls = append(calls, "new "+meta.Address)
+			return fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())
+		},
+		UpdateEndpointFn: func(_ context.Context, ep fwkdl.Endpoint) {
+			calls = append(calls, "update "+ep.GetMetadata().Address)
+		},
+		ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+			calls = append(calls, "release "+ep.GetMetadata().Address)
+		},
+	}
+	ds := NewDatastore(ctx, factory)
+	id := types.NamespacedName{Name: "ep1", Namespace: "default"}
+
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr1})
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr2})
+
+	assert.Equal(t, []string{"new 10.0.0.1", "release 10.0.0.1", "new 10.0.0.2"}, calls)
+
+	eps := ds.PodList(AllPodsPredicate)
+	assert.Len(t, eps, 1)
+	assert.Equal(t, addr2, eps[0].GetMetadata().Address)
+}
+
 func TestEndpointUpsert_SemanticallyEqualMetadataDoesNotNotify(t *testing.T) {
 	const addr = "10.0.0.1"
 	ctx := context.Background()
