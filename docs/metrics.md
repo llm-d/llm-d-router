@@ -558,6 +558,17 @@ All three `outcome` series and the duration histogram are created at zero when a
 starts for a source type, so a first `error` or `timeout` after a healthy run is a 0 to 1
 increment that `rate()` and `increase()` can see, not a series that first appears at `1`.
 
+### Load snapshot source
+
+These alpha metrics are registered and recorded by `load-snapshot-source` when configured.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_load_snapshot_source_active_subscribers` | Gauge | `plugin_name` | Number of endpoints with an active ZMQ load-snapshot subscriber. |
+| `llm_d_epp_load_snapshot_source_frames_received_total` | Counter | `plugin_name` | Total valid ZMQ load-snapshot frames received and published. |
+| `llm_d_epp_load_snapshot_source_frames_dropped_total` | Counter | `plugin_name`, `reason` | Dropped frames by reason (`decode_error`, `duplicate_sequence`, `conflated`). |
+| `llm_d_epp_load_snapshot_source_reconnects_total` | Counter | `plugin_name`, `reason` | Subscriber reconnect attempts by reason (`dial_error`, `recv_error`, `idle_timeout`). |
+
 ### Cross-replica state sync
 
 These metrics are emitted only when a cross-replica syncer is configured and at least one
