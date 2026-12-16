@@ -105,9 +105,9 @@ func (d *lifecycleDirector) HandleResponseBody(_ context.Context, reqCtx *Reques
 	d.terminalCalls++
 	d.causes = append(d.causes, reqCtx.TerminationCause)
 	d.usage = reqCtx.Usage
-	d.responseSize = reqCtx.ResponseSize()
-	d.firstByte = reqCtx.FirstTokenTimestamp()
-	d.completed = reqCtx.ResponseCompleteTimestamp()
+	d.responseSize = reqCtx.ResponseSize
+	d.firstByte = reqCtx.FirstTokenTimestamp
+	d.completed = reqCtx.ResponseCompleteTimestamp
 	reqCtx.Response.DynamicMetadata = &structpb.Struct{Fields: map[string]*structpb.Value{
 		finalMetadataKey: structpb.NewNumberValue(float64(d.terminalCalls)),
 	}}

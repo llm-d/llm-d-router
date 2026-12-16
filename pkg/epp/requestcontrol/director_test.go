@@ -3452,7 +3452,7 @@ func TestDirector_HandleResponseBody_ResponseSizeBytes(t *testing.T) {
 		sizes = append(sizes, resp.ResponseSizeBytes)
 	}
 	assert.Equal(t, []int{0, 0, 10}, sizes)
-	assert.Equal(t, 10, reqCtx.ResponseSize())
+	assert.Equal(t, 10, reqCtx.ResponseSize)
 }
 
 func TestDirector_HandleResponseBody_ChunkOrdering(t *testing.T) {
@@ -5080,9 +5080,9 @@ func TestDirector_HandleResponseBody_LifecycleTimestamps(t *testing.T) {
 	require.Len(t, ps.respsOnStreaming, 1)
 	resp := ps.respsOnStreaming[0]
 	assert.Equal(t, received, resp.ReceivedTimestamp)
-	assert.Equal(t, reqCtx.FirstTokenTimestamp(), resp.FirstTokenTimestamp)
-	assert.Equal(t, reqCtx.ResponseCompleteTimestamp(), resp.CompleteTimestamp)
-	assert.Equal(t, reqCtx.ModelServerStreaming(), resp.Streaming)
+	assert.Equal(t, reqCtx.FirstTokenTimestamp, resp.FirstTokenTimestamp)
+	assert.Equal(t, reqCtx.ResponseCompleteTimestamp, resp.CompleteTimestamp)
+	assert.Equal(t, reqCtx.ModelServerStreaming, resp.Streaming)
 }
 
 func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
