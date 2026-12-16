@@ -280,6 +280,23 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 			"a stream torn down before its first chunk leaves no cached prefix")
 	})
 
+	t.Run("answered_request_removes_the_entries", func(t *testing.T) {
+		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		// The EPP answered the request itself, so no endpoint received the prompt.
+		p.ResponseBody(context.Background(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			StartOfStream:    true,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseAnswered,
+		}, nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"a request the EPP answered leaves no cached prefix on either endpoint")
+	})
+
 	t.Run("stream terminated after its first chunk keeps the entries", func(t *testing.T) {
 		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
 		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
