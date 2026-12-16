@@ -83,24 +83,26 @@ func newLoopbackServer(t *testing.T, cfg config.ServerConfig, steps ...pipeline.
 func TestNew_RejectsInvalidLoopback(t *testing.T) {
 	gw := gateway.NewWithTransport(nil, stubGatewayURL)
 	for _, tc := range []struct {
-		name, engine, frontend, callback, protocol string
+		name, engine, frontend, callback, protocol, wantErr string
 	}{
-		{"missing_callback", "vllm", "127.0.0.1:8000", "", "grpc"},
-		{"missing_engine", "", "127.0.0.1:8000", "127.0.0.1:8081", "grpc"},
-		{"unknown_engine", "unknown", "127.0.0.1:8000", "127.0.0.1:8081", "grpc"},
-		{"remote_frontend", "vllm", "192.0.2.1:8000", "127.0.0.1:8081", "grpc"},
-		{"public_callback", "vllm", "127.0.0.1:8000", "0.0.0.0:8081", "grpc"},
-		{"same_port", "vllm", "127.0.0.1:8000", "127.0.0.1:8000", "grpc"},
-		{"frontend_on_metrics_port", "vllm", "127.0.0.1:9090", "127.0.0.1:8081", "grpc"},
-		{"http_workers", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "http"},
+		{"missing_callback", "vllm", "127.0.0.1:8000", "", "grpc", "callback_addr"},
+		{"missing_engine", "", "127.0.0.1:8000", "127.0.0.1:8081", "grpc", "loopback.engine"},
+		{"unknown_engine", "unknown", "127.0.0.1:8000", "127.0.0.1:8081", "grpc", "loopback.engine"},
+		{"remote_frontend", "vllm", "192.0.2.1:8000", "127.0.0.1:8081", "grpc", "frontend_addr"},
+		{"public_callback", "vllm", "127.0.0.1:8000", "0.0.0.0:8081", "grpc", "callback_addr"},
+		{"zero_port", "vllm", "127.0.0.1:0", "127.0.0.1:8081", "grpc", "frontend_addr"},
+		{"same_port", "vllm", "127.0.0.1:8000", "127.0.0.1:8000", "grpc", "distinct"},
+		{"frontend_on_metrics_port", "vllm", "127.0.0.1:9090", "127.0.0.1:8081", "grpc", "metrics_port"},
+		{"http_workers", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "http", "worker_protocol"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.ServerConfig{
 				Loopback:    config.FrontendLoopbackConfig{Engine: tc.engine, FrontendAddr: tc.frontend, CallbackAddr: tc.callback},
+				ListenAddr:  ":8080",
 				MetricsPort: 9090,
 			}
 			_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(tc.protocol))
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }
