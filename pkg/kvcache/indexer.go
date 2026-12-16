@@ -218,7 +218,7 @@ func (k *Indexer) ScoreTokens(
 	}
 	traceLogger.Info("found tokens", "tokens", tokens, "block-keys", blockKeys)
 
-	matches, err := k.MatchBlockKeys(ctx, blockKeys, sets.New(podIdentifiers...))
+	matches, err := k.MatchPromptBlockKeys(ctx, blockKeys, sets.New(podIdentifiers...), len(tokens))
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, fmt.Errorf("failed to match block keys: %w", err)

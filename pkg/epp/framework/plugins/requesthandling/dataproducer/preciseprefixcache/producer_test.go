@@ -76,7 +76,7 @@ func (f *fakeKVCacheIndexer) ComputeBlockKeysForFormat(ctx context.Context, toke
 	return f.ComputeBlockKeysFromTokens(ctx, tokens, model, extra)
 }
 
-func (f *fakeKVCacheIndexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash, podFilter sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+func (f *fakeKVCacheIndexer) MatchPromptBlockKeys(ctx context.Context, keys []kvblock.BlockHash, podFilter sets.Set[string], _ int) (map[string]kvcache.PodMatch, error) {
 	if f.matchBlockKeys != nil {
 		return f.matchBlockKeys(ctx, keys, podFilter)
 	}
@@ -201,7 +201,7 @@ func TestMatchEndpointBlockKeys_ReusesPodID(t *testing.T) {
 			results, err := p.matchEndpointBlockKeys(ctx, trace.SpanFromContext(ctx),
 				tokenizedRequest("reuse-pod-id", 12),
 				[]endpointWithPodID{{endpoint: endpoint, podID: podID}},
-				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil}, []int{2},
+				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil}, []promptBounds{{servable: 2, tokens: 12}},
 				kvblock.CacheFormat{Bigram: bigram, BlockSize: 4})
 			require.NoError(t, err)
 			require.Len(t, results, 1)
@@ -2234,4 +2234,53 @@ func TestWindowMatchConfig(t *testing.T) {
 	config.SpeculativeIndexing = true
 	_, err = New(t.Context(), "speculative", config)
 	require.Error(t, err)
+}
+
+func TestProduce_DraftWindowSuffix(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: testBlockSize})
+	require.NoError(t, err)
+	cfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	idx, err := kvcache.NewKVCacheIndexer(ctx, cfg, tp)
+	require.NoError(t, err)
+	ec := kvevents.DefaultConfig()
+	ec.IndexSlidingWindowGroups = true
+	pool, err := kvevents.NewPool(ec, idx.KVBlockIndex(), tp, nil)
+	require.NoError(t, err)
+	full, draft, window := 0, 1, 2*testBlockSize
+	require.NoError(t, idx.SetWindowIndex(pool.WindowIndex(), pool.WindowLayout, 2))
+	require.NoError(t, idx.SetDraftWindowGroup(draft))
+
+	// Only the full-attention group holds the fourth block.
+	src := kvevents.EventSource{Endpoint: "10.0.0.1:8080", ModelName: "test-model"}
+	prefix := make([]uint32, 4*testBlockSize)
+	hashes := []uint64{1, 2, 3, 4}
+	require.NoError(t, pool.ProcessEvents(ctx, src, kvevents.EventBatch{Events: []kvevents.GenericEvent{
+		&kvevents.BlockStoredEvent{GroupIdx: &full, BlockSize: testBlockSize, Tokens: prefix,
+			BlockHashes: hashes, KVCacheSpecKind: kvevents.KVCacheSpecKindFullAttention},
+		&kvevents.BlockStoredEvent{GroupIdx: &draft, BlockSize: testBlockSize, Tokens: prefix[:3*testBlockSize],
+			BlockHashes: hashes[:3], KVCacheSpecKind: kvevents.KVCacheSpecKindSlidingWindow, KVCacheSpecSlidingWindowSize: &window},
+	}}))
+	p := newProducerWithIndexer(ctx, idx)
+	for _, tt := range []struct {
+		name         string
+		suffix, want int
+	}{
+		{"one_token_short", window - 2, 3},
+		{"exact_history", window - 1, 4},
+		{"whole_blocks", window, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := tokenizedRequest(tt.name, len(prefix)+tt.suffix)
+			req.TargetModel = src.ModelName
+			endpoints := freshEndpoints()
+			require.NoError(t, p.Produce(ctx, req, endpoints))
+			value, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			info := value.(*attrprefix.PrefixCacheMatchInfo)
+			assert.Equal(t, tt.want, info.CachedBlockCount())
+			assert.Equal(t, (len(prefix)+tt.suffix)/testBlockSize, info.TotalBlocks())
+		})
+	}
 }

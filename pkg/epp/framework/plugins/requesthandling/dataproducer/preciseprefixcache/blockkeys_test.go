@@ -69,10 +69,11 @@ func TestComputeBlockKeys_PerPromptMMContent(t *testing.T) {
 		},
 	}
 
-	keys, mmContent, servable, err := computeBlockKeys(ctx, idx, req, kvblock.CacheFormat{BlockSize: testBlockSize})
+	keys, mmContent, bounds, err := computeBlockKeys(ctx, idx, req, kvblock.CacheFormat{BlockSize: testBlockSize})
 	require.NoError(t, err)
 	require.Len(t, keys, 3, "the short prompt yields no keys and is skipped")
-	assert.Equal(t, []int{1, 1, 1}, servable,
+	want := promptBounds{servable: 1, tokens: len(twoBlocks)}
+	assert.Equal(t, []promptBounds{want, want, want}, bounds,
 		"a prompt that ends on a block boundary cannot be served its last block")
 	assert.Equal(t, []*mmPromptContent{
 		{blockIndices: []int{0}, features: []fwkrequest.MultiModalFeature{img}},

@@ -110,9 +110,10 @@ history in one block. This mode excludes speculative hits and other tiers.
 
 Set `draftWindowGroup` only when the engine cache plan identifies a DFlash
 or DSpark sliding-window group. Use its zero-based group ID. The drafter
-reads its window at the end of the prompt, so each complete block in the
-uncached suffix reduces the history it needs from cache. Without this
-setting, every window must be present at the prefix boundary.
+needs the last `window size - 1` tokens before generation. The uncached
+suffix supplies part or all of that history, including the last prompt token
+and any partial block. Without this setting, every window must be present
+at the prefix boundary.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
 vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)

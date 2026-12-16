@@ -531,7 +531,7 @@ func (p *Producer) Produce(ctx context.Context,
 
 	var keysByFormat map[kvblock.CacheFormat][][]kvblock.BlockHash
 	if multiGroups == nil {
-		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, firstFormat)
+		perPromptKeys, perPromptMMContent, perPromptBounds, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, firstFormat)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -546,7 +546,7 @@ func (p *Producer) Produce(ctx context.Context,
 			keysByFormat = map[kvblock.CacheFormat][][]kvblock.BlockHash{firstFormat: perPromptKeys}
 		}
 		state, totalBlocks, maxMatch, maxMMMatch, mmTracked, err := p.matchAndPublishFormat(ctx, span, request, all,
-			perPromptKeys, perPromptMMContent, perPromptServable, firstFormat)
+			perPromptKeys, perPromptMMContent, perPromptBounds, firstFormat)
 		if err != nil {
 			return err
 		}
@@ -560,7 +560,7 @@ func (p *Producer) Produce(ctx context.Context,
 	hasKeys := false
 	results := make([]endpointResult, 0, len(endpoints))
 	for format, group := range multiGroups {
-		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
+		perPromptKeys, perPromptMMContent, perPromptBounds, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -573,7 +573,7 @@ func (p *Producer) Produce(ctx context.Context,
 			keysByFormat[format] = perPromptKeys
 		}
 		groupResults, err := p.matchEndpointBlockKeys(ctx, span, request, group,
-			perPromptKeys, perPromptMMContent, perPromptServable, format)
+			perPromptKeys, perPromptMMContent, perPromptBounds, format)
 		if err != nil {
 			return err
 		}
@@ -661,7 +661,7 @@ type formatMatchAggregate struct {
 func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	perPromptServable []int, format kvblock.CacheFormat,
+	perPromptBounds []promptBounds, format kvblock.CacheFormat,
 ) (formatMatchAggregate, error) {
 	blockSizeTokens := format.BlockSize
 	endpointSet := extractEndpointSet(endpoints)
@@ -678,9 +678,9 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 		// every block of the prompt.
 		agg.totalBlocks += len(blockKeys)
 		var promptMatches map[string]kvcache.PodMatch
-		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+		if servable := blockKeys[:perPromptBounds[i].servable]; len(servable) > 0 {
 			var err error
-			promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
+			promptMatches, err = p.kvCacheIndexer.MatchPromptBlockKeys(ctx, servable, endpointSet, perPromptBounds[i].tokens)
 			if err != nil {
 				span.SetStatus(codes.Error, err.Error())
 				return agg, fmt.Errorf("failed to match block keys: %w", err)
@@ -751,10 +751,10 @@ func populateMatchInfo(info *attrprefix.PrefixCacheMatchInfo, podKey string, agg
 func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	perPromptServable []int, format kvblock.CacheFormat,
+	perPromptBounds []promptBounds, format kvblock.CacheFormat,
 ) (*bestAvailableState, int, int, int, bool, error) {
 	agg, err := p.matchFormatPrompts(ctx, span, request, endpoints,
-		perPromptKeys, perPromptMMContent, perPromptServable, format)
+		perPromptKeys, perPromptMMContent, perPromptBounds, format)
 	if err != nil {
 		return nil, 0, 0, 0, false, err
 	}
@@ -789,10 +789,10 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	perPromptServable []int, format kvblock.CacheFormat,
+	perPromptBounds []promptBounds, format kvblock.CacheFormat,
 ) ([]endpointResult, error) {
 	agg, err := p.matchFormatPrompts(ctx, span, request, endpoints,
-		perPromptKeys, perPromptMMContent, perPromptServable, format)
+		perPromptKeys, perPromptMMContent, perPromptBounds, format)
 	if err != nil {
 		return nil, err
 	}

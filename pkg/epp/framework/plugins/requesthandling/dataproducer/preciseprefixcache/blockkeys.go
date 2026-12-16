@@ -45,7 +45,7 @@ type kvCacheIndexer interface {
 	ComputeBlockKeysForFormat(ctx context.Context, tokens []uint32, modelName string, extraFeatures []*kvblock.BlockExtraFeatures, format kvblock.CacheFormat) ([]kvblock.BlockHash, error)
 	CacheFormat(podID string) kvblock.CacheFormat
 	KVBlockIndex() kvblock.Index
-	MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash, podFilter sets.Set[string]) (map[string]kvcache.PodMatch, error)
+	MatchPromptBlockKeys(ctx context.Context, keys []kvblock.BlockHash, podFilter sets.Set[string], promptTokens int) (map[string]kvcache.PodMatch, error)
 }
 
 // mmPromptContent carries one prompt's multimodal content for match
@@ -55,20 +55,22 @@ type mmPromptContent struct {
 	features     []fwkrequest.MultiModalFeature
 }
 
+type promptBounds struct {
+	servable int
+	tokens   int
+}
+
 // computeBlockKeys hashes the request's TokenizedRequest into per-prompt
 // KV-block keys, folding CacheSalt into each prompt's first block. The second
 // return value holds one MM content value per returned prompt (nil for
 // text-only prompts), aligned positionally with the keys.
 //
-// The third return value holds, per returned prompt, how many leading keys an
-// engine can serve from cache. vLLM caps a prefix hit at prompt_len - 1 tokens
-// because it must compute the last prompt token's logits, so a prompt that ends
-// on a block boundary never gets its last block from cache; SGLang caps at
-// prompt_len - 1 raw tokens before taking the bigram view (see
-// servableBlockKeys).
+// The third return value keeps the servable key count and the original token
+// length together for each prompt that produced keys. Draft windows end at the
+// prompt boundary, even when the final block cannot be served from cache.
 func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 	request *scheduling.InferenceRequest, format kvblock.CacheFormat,
-) ([][]kvblock.BlockHash, []*mmPromptContent, []int, error) {
+) ([][]kvblock.BlockHash, []*mmPromptContent, []promptBounds, error) {
 	if request == nil || request.Body == nil {
 		return nil, nil, nil, nil
 	}
@@ -79,7 +81,7 @@ func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 
 	result := make([][]kvblock.BlockHash, 0, len(tp.Prompts))
 	mmContent := make([]*mmPromptContent, 0, len(tp.Prompts))
-	servable := make([]int, 0, len(tp.Prompts))
+	bounds := make([]promptBounds, 0, len(tp.Prompts))
 	for _, p := range tp.Prompts {
 		if len(p.TokenIDs) == 0 {
 			continue
@@ -93,9 +95,12 @@ func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 		}
 		result = append(result, keys)
 		mmContent = append(mmContent, mm)
-		servable = append(servable, servableBlockKeys(len(keys), len(p.TokenIDs), format))
+		bounds = append(bounds, promptBounds{
+			servable: servableBlockKeys(len(keys), len(p.TokenIDs), format),
+			tokens:   len(p.TokenIDs),
+		})
 	}
-	return result, mmContent, servable, nil
+	return result, mmContent, bounds, nil
 }
 
 // servableBlockKeys returns how many of a prompt's numKeys leading block keys

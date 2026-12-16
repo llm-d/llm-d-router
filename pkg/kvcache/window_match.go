@@ -27,15 +27,15 @@ import (
 
 type windowMatcher struct {
 	index  kvblock.KeyWalker
-	layout func(string) []int
+	layout func(string, int) ([]int, int)
 	groups int
 	draft  int
 }
 
 // SetWindowIndex enables GPU prefix and CPU offload matching before serving.
 // layout returns the number of trailing blocks each group requires, or zero
-// for groups that require the entire prefix.
-func (k *Indexer) SetWindowIndex(index kvblock.Index, layout func(string) []int, groups int) error {
+// for groups that require the entire prefix, and the draft history in tokens.
+func (k *Indexer) SetWindowIndex(index kvblock.Index, layout func(string, int) ([]int, int), groups int) error {
 	walker, ok := index.(kvblock.KeyWalker)
 	if !ok || k.keyWalker == nil || layout == nil || groups < 2 {
 		return errors.New("window matching requires two walkable indexes and a hybrid group layout")
@@ -58,10 +58,11 @@ func (k *Indexer) SetDraftWindowGroup(group int) error {
 }
 
 type windowPod struct {
-	layout   []int
-	full     int
-	gpu, cpu windowTier
-	matched  int
+	layout     []int
+	draftStart int
+	full       int
+	gpu, cpu   windowTier
+	matched    int
 }
 
 type windowTail struct{ last, run int }
@@ -75,7 +76,7 @@ type windowTier struct {
 }
 
 // advance tracks consecutive full blocks and each window group's run length. A hole in a window expires when it falls outside the tail.
-func (t *windowTier) advance(end int, layout []int, draft, remaining int) int {
+func (t *windowTier) advance(end int, layout []int, draft, draftStart int) int {
 	if t.dense[end-1] {
 		t.run++
 	} else {
@@ -92,10 +93,9 @@ func (t *windowTier) advance(end int, layout []int, draft, remaining int) int {
 		} else {
 			tail.run = 0
 		}
-		// The drafter reads the window before the end of the prompt.
-		// Complete uncached blocks in that window will be recomputed.
+		// Only the part of the draft window before this hit must be cached.
 		if g == draft {
-			need = max(0, need-remaining)
+			need = max(0, end-draftStart)
 		}
 		if tail.run < need {
 			available = min(available, tail.run)
@@ -118,7 +118,11 @@ func (p *windowPod) tier(e kvblock.EntryRef) *windowTier {
 	}
 }
 
-func (k *Indexer) matchWindows(ctx context.Context, keys []kvblock.BlockHash, filter sets.Set[string]) (map[string]PodMatch, error) {
+func (k *Indexer) matchWindows(ctx context.Context, keys []kvblock.BlockHash, filter sets.Set[string], promptTokens int) (map[string]PodMatch, error) {
+	size := k.tokenProcessor.BlockSize()
+	if promptTokens == 0 {
+		promptTokens = len(keys) * size
+	}
 	pods := map[string]*windowPod{}
 	// Walk independently. A window can be absent at the first key, and a
 	// KeyWalker holds the current key's lock during its callback.
@@ -131,11 +135,11 @@ func (k *Indexer) matchWindows(ctx context.Context, keys []kvblock.BlockHash, fi
 			id := e.PodIdentifier
 			p, seen := pods[id]
 			if pos == 0 && !seen && (len(filter) == 0 || filter.Has(id)) {
-				layout := k.windows.layout(id)
+				layout, draftHistory := k.windows.layout(id, k.windows.draft)
 				if len(layout) != k.windows.groups {
 					continue
 				}
-				p = &windowPod{layout: layout}
+				p = &windowPod{layout: layout, draftStart: max(0, promptTokens-draftHistory) / size}
 				for _, v := range layout {
 					if v == 0 {
 						p.full++
@@ -181,8 +185,8 @@ func (k *Indexer) matchWindows(ctx context.Context, keys []kvblock.BlockHash, fi
 			}
 		}
 		for _, p := range pods {
-			gpu := p.gpu.advance(end, p.layout, k.windows.draft, len(keys)-end)
-			cpu := p.cpu.advance(end, p.layout, k.windows.draft, len(keys)-end)
+			gpu := p.gpu.advance(end, p.layout, k.windows.draft, p.draftStart)
+			cpu := p.cpu.advance(end, p.layout, k.windows.draft, p.draftStart)
 			if gpu == end {
 				p.gpu.hit = end
 			}

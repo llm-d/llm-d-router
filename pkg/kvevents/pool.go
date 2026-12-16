@@ -494,33 +494,39 @@ func (p *Pool) singleBlockTail(pod string, group int, size int) bool {
 }
 
 // WindowLayout gives the required trailing blocks per group, zero for
-// full attention. An unsupported layout earns no prefix credit.
-func (p *Pool) WindowLayout(pod string) []int {
+// full attention, and the draft history in tokens. A negative draft ID disables
+// the draft check. An unsupported layout earns no prefix credit.
+func (p *Pool) WindowLayout(pod string, draft int) ([]int, int) {
+	var draftHistory int
 	groups := p.groupCatalog.Groups(pod)
 	layout := make([]int, len(groups))
 	size := p.tokenProcessor.BlockSize()
 	for id, meta := range groups {
 		if id < 0 || int(id) >= len(groups) {
-			return nil
+			return nil, 0
 		}
 		switch KVCacheSpecKind(meta.Kind) {
 		case KVCacheSpecKindFullAttention:
 			if meta.BlockSize != size {
-				return nil
+				return nil, 0
 			}
 		case KVCacheSpecKindSlidingWindow:
 			if meta.SlidingWindowSize == nil || *meta.SlidingWindowSize <= 1 || meta.BlockSize <= 0 || size%meta.BlockSize != 0 {
-				return nil
+				return nil, 0
 			}
-			layout[id] = 1 + (*meta.SlidingWindowSize-2)/meta.BlockSize
+			history := *meta.SlidingWindowSize - 1
+			if int(id) == draft {
+				draftHistory = history
+			}
+			layout[id] = 1 + (history-1)/meta.BlockSize
 			if meta.BlockSize < size && layout[id] != 1 {
-				return nil
+				return nil, 0
 			}
 		default:
-			return nil
+			return nil, 0
 		}
 	}
-	return layout
+	return layout, draftHistory
 }
 
 // windowStoreBlockSize is the engine block size of a sliding-window store. A
