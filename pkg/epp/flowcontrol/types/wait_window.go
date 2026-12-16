@@ -22,3 +22,15 @@ import "time"
 // exports it and on the multi-cluster hub that scrapes it. Scrapes are seconds apart and most see
 // no request leave a busy band, so a per-scrape mean would be 0 between departures and hide the backlog.
 const RecentWaitWindow = 30 * time.Second
+
+// RecentWaitTotals returns the sum and count of a band's recent wait from those of all the requests
+// that left its queue and of the cancelled ones among them. A cancel shows only that the request
+// waited at least that long, so cancels count only when they raise the mean: clients that give up
+// after a long wait show an overloaded band, but many that give up fast would hide it.
+// Long and fast cancels mixed are counted together, so fast ones can still pull long ones down.
+func RecentWaitTotals(sum, count, cancelledSum, cancelledCount float64) (float64, float64) {
+	if kept := count - cancelledCount; cancelledCount > 0 && kept > 0 && cancelledSum/cancelledCount < (sum-cancelledSum)/kept {
+		return sum - cancelledSum, kept
+	}
+	return sum, count
+}

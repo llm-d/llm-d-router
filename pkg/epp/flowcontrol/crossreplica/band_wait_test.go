@@ -98,6 +98,11 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	w.refresh(t0.Add(2*time.Second), []int{60})
 	assert.Equal(t, dispatched, w.values[60].LastDispatch, "an expiry or a cancellation is not progress")
 
+	record(types.QueueOutcomeEvictedContextCancelled, 50*time.Millisecond, 300)
+	w.refresh(t0.Add(2500*time.Millisecond), []int{60})
+	band = w.values[60]
+	assert.Greater(t, band.WaitSum/float64(band.WaitCount), 10.0, "cancels of 50 ms do not pull the wait down (#5335)")
+
 	metrics.RecordFlowControlRequestQueueDuration(context.Background(), "f", "70", types.QueueOutcomeEvictedTTL.String(), "pool", "m", "m", time.Second)
 	w.refresh(t0.Add(3*time.Second), []int{60, 70})
 	assert.Zero(t, w.values[70].LastDispatch, "a band that never dispatched has no last dispatch")

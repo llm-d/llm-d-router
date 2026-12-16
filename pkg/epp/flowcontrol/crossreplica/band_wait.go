@@ -34,11 +34,14 @@ const (
 )
 
 // waitTotals are the queue time and count of the requests that left the queue since this process
-// started, dispatched or expired, and when the last one was dispatched.
+// started, dispatched, expired or cancelled, the part of them cancelled by clients, and when the last
+// one was dispatched.
 type waitTotals struct {
-	sum   float64
-	count uint64
-	last  time.Time
+	sum            float64
+	count          uint64
+	cancelledSum   float64
+	cancelledCount uint64
+	last           time.Time
 }
 
 // waitSample is a band's totals at one publish cycle.
@@ -107,7 +110,10 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 		for len(samples) > 2 && !samples[1].at.After(now.Add(-types.RecentWaitWindow)) {
 			samples = samples[1:]
 		}
-		value.WaitSum, value.WaitCount = cur.sum-samples[0].sum, cur.count-samples[0].count
+		base := samples[0]
+		sum, count := types.RecentWaitTotals(cur.sum-base.sum, float64(cur.count-base.count),
+			cur.cancelledSum-base.cancelledSum, float64(cur.cancelledCount-base.cancelledCount))
+		value.WaitSum, value.WaitCount = sum, uint64(count)
 		w.history[priority], values[priority] = samples, value
 	}
 	w.values = values
