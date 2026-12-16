@@ -244,6 +244,14 @@ at `frontend_addr`. The frontend tokenizes the prompt
 and formats the HTTP response. Media requests, token-array completions,
 `/inference/v1/generate` and native gRPC requests enter the pipeline directly.
 
+Remote generation requires [vLLM v0.35.0](https://github.com/vllm-project/vllm/pull/70224)
+or later. `/v1/messages` requires a frontend build that includes
+[vllm#64998](https://github.com/vllm-project/vllm/pull/64998).
+
+`gateway.timeout` (60s by default) also limits how long the coordinator waits
+for frontend response headers. For non-streaming requests, this includes
+generation time.
+
 Both addresses use distinct ports on `127.0.0.1`. Set the frontend's
 `--remote-generation-url` to `http://<callback_addr>`. This private listener
 runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
