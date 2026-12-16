@@ -28,6 +28,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
@@ -204,8 +206,9 @@ type Director struct {
 	poolName string
 
 	// warnedCoordinatorStrip tracks a bitmask of distinct misconfiguration
-	// reasons already warned for sanitized Coordinator transfer parameters,
-	// ensuring each reason logs at most once per Director.
+	// reasons already warned for sanitized Coordinator transfer parameters and
+	// dropped routing headers, ensuring each reason logs at most once per
+	// Director.
 	warnedCoordinatorStrip atomic.Uint32
 }
 
@@ -268,6 +271,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	d.sanitizeRoutingHeaders(ctx, reqCtx)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -523,6 +527,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		reservationPending = false
 	}
 	reachedPreRequest = true
+	// An answered request is not forwarded, so its body is not rewritten.
+	if reqCtx.HasAnswer() {
+		return reqCtx, nil
+	}
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
@@ -588,6 +596,66 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	return nil
 }
 
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *handlers.RequestContext) {
+	headers := reqCtx.Request.Headers
+	unsanitized := hasUnsanitizedBodyHeader(headers)
+	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		return
+	}
+
+	var verified url.Values
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	proof := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+	hasProof := proof != ""
+	var (
+		verifyAttempted bool
+		recordedFailure bool
+		dropped         []string
+	)
+	// Several screeners can protect headers on one request; count one failure.
+	recordFailure := func(reason string) {
+		if recordedFailure {
+			return
+		}
+		recordedFailure = true
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
+	}
+	for _, screener := range d.requestControlPlugins.screeners {
+		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
+		}
+		name := protected.TrustedRoutingHeaderName()
+		if name == "" || headers[name] == "" {
+			continue
+		}
+		if !unsanitized && auth != nil && !verifyAttempted {
+			verifyAttempted = true
+			if !hasProof {
+				recordFailure(metrics.TrustedCallerAuthFailureMissing)
+			} else {
+				var err error
+				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				if err != nil {
+					recordFailure(trustedCallerAuthFailureReason(err))
+					verified = nil
+				}
+			}
+		}
+		if headers[name] != verified.Get(name) {
+			delete(headers, name)
+			dropped = append(dropped, name)
+			if !unsanitized && auth != nil {
+				// Also covers a valid proof signed for a different value.
+				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
+			}
+		}
+	}
+	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
+		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
+	}
+}
+
 // verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
 // profile and unmodified wire body when trustedCallerAuth is configured and the
 // caller did not mark the body as unsanitized passthrough traffic. It runs only
@@ -603,7 +671,7 @@ func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, e
 		reqCtx.Request.RawBody,
 	)
 	if err != nil {
-		metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
 		return false, err
 	}
 	return true, nil
@@ -631,6 +699,7 @@ const (
 	warnCoordinatorAuthExpired
 	warnCoordinatorAuthInvalid
 	warnCoordinatorAuthOther
+	warnCoordinatorRoutingAuthMissing
 )
 
 func coordinatorStripWarnBit(authErr error) uint32 {
@@ -703,6 +772,21 @@ func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, 
 	}
 	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
 		"fields", found)
+}
+
+// emitCoordinatorRoutingAuthMissingWarning logs at most once per Director when
+// a protected routing header on a request carrying x-llm-d-epp-profile is
+// dropped because x-llm-d-trusted-routing-auth is missing. Only header names
+// are logged: the values are caller-controlled.
+func (d *Director) emitCoordinatorRoutingAuthMissingWarning(ctx context.Context, headers map[string]string, dropped []string) {
+	if len(dropped) == 0 || len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	if d.warnedCoordinatorStrip.Or(warnCoordinatorRoutingAuthMissing)&warnCoordinatorRoutingAuthMissing != 0 {
+		return
+	}
+	log.FromContext(ctx).Info("WARNING: dropped protected routing headers on a request carrying x-llm-d-epp-profile because x-llm-d-trusted-routing-auth is missing. Upgrade Coordinator before EPP so it signs forwarded routing headers, and check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator.",
+		"headers", dropped)
 }
 
 // rejectClientFields records the rejection metric, logs the field names and
@@ -1233,11 +1317,18 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	// claimed the header. Ensures a missing gate plugin surfaces as a 412 so
 	// the coordinator's cache-miss fallback runs, instead of a silent forward.
 	if routing.IsConditionalDecode(reqCtx.SchedulingRequest.Headers) {
-		if _, handled := reqCtx.SchedulingRequest.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey); !handled {
+		decision, handled := reqCtx.SchedulingRequest.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
+		if !handled {
 			return reqCtx, errcommon.Error{
 				Code: errcommon.PreconditionFailed,
 				Msg:  "conditional-decode request received but no gate plugin is configured",
 			}
+		}
+		if decision == fwkrh.ConditionalDecodeMiss {
+			// An answered request is not forwarded, so it is not tracked for eviction.
+			reqCtx.AnswerStatus = envoyTypePb.StatusCode_NoContent
+			reqCtx.AnswerReason = handlers.AnswerReasonCacheMiss
+			return reqCtx, nil
 		}
 	}
 
@@ -1301,8 +1392,9 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 	}
 
 	// The eviction tracker must observe stream termination even when no streaming plugins are
-	// registered, so this runs before the early return below.
-	if endOfStream && d.requestEvictor != nil {
+	// registered, so this runs before the early return below. It does not track an answered
+	// request.
+	if endOfStream && d.requestEvictor != nil && !reqCtx.HasAnswer() {
 		d.requestEvictor.ResponseBody(ctx, reqCtx.SchedulingRequest, &fwkrh.Response{
 			RequestID:        reqCtx.Request.ID,
 			EndOfStream:      true,
@@ -1328,12 +1420,12 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	if endOfStream {
 		response.TerminationCause = cause
-		response.ResponseSizeBytes = reqCtx.ResponseSize()
+		response.ResponseSizeBytes = reqCtx.ResponseSize
 		response.Completion = reqCtx.Completion
 		response.ReceivedTimestamp = reqCtx.RequestReceivedTimestamp
-		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp()
-		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp()
-		response.Streaming = reqCtx.ModelServerStreaming()
+		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp
+		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp
+		response.Streaming = reqCtx.ModelServerStreaming
 		// Drain the async queue: close the channel and wait for the goroutine to finish
 		// processing all previously queued chunks before running the final chunk synchronously.
 		var plugins []scopedResponseStreamingPlugin

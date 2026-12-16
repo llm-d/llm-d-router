@@ -176,16 +176,16 @@ sequenceDiagram
     Note over Coordinator,Decode: conditional-decode — try decode alone first
     Coordinator->>Gateway: Call (x-llm-d-epp-profile: decode)
     Gateway->>EPP: ext_proc: pick pod (profile=decode)
-    EPP-->>Gateway: Chosen decode pod
-    Gateway->>Decode: Forward request
 
     alt Decode can serve the request
+        EPP-->>Gateway: Chosen decode pod
+        Gateway->>Decode: Forward request
         Decode-->>Gateway: 200 OK (tokens)
         Gateway-->>Coordinator: Response
         Coordinator-->>Client: Final response
     else Decode cannot serve it (e.g. no KV cache for this prompt)
-        Decode-->>Gateway: 412 Precondition Failed
-        Gateway-->>Coordinator: 412
+        EPP-->>Gateway: 204 No Content, request not forwarded
+        Gateway-->>Coordinator: 204
         Note over Coordinator: Fall back to the full pipeline
 
         opt request has multimodal entries
@@ -233,6 +233,44 @@ completions prompt is already a token array). See
 | Connectors | [pkg/coordinator/connectors/](../pkg/coordinator/connectors/) | KV and EC transfer protocols. Selected by name at config time; control the `kv_transfer_params` / `ec_transfer_params` wire shapes. |
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
+
+### Pod-local vLLM frontend
+
+With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
+the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
+to the [vLLM Rust frontend](../config/manifests/vllm/patch-vllm-frontend.yaml)
+at `frontend_addr`. The frontend tokenizes the prompt
+and formats the HTTP response. Media requests, token-array completions,
+`/inference/v1/generate` and native gRPC requests enter the pipeline directly.
+
+Remote generation requires [vLLM v0.35.0](https://github.com/vllm-project/vllm/pull/70224)
+or later. `/v1/messages` requires a frontend build that includes
+[vllm#64998](https://github.com/vllm-project/vllm/pull/64998).
+
+`gateway.timeout` (60s by default) also limits how long the coordinator waits
+for frontend response headers. For non-streaming requests, this includes
+generation time.
+
+Both addresses use distinct ports on `127.0.0.1`. Set the frontend's
+`--remote-generation-url` to `http://<callback_addr>`. This private listener
+runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
+Only the public request contributes to request metrics.
+
+The coordinator does not associate the callback with the original HTTP
+request. Callers cannot rely on the client request ID, fairness and priority
+headers, or trace context reaching the worker. See
+[#4829](https://github.com/llm-d/llm-d-router/issues/4829).
+
+The gateway must route both methods to the workers over HTTP/2 gRPC.
+Point the `InferencePool` at the workers' gRPC listener. For prefix-aware
+scheduling, the EPP needs `vllminference-parser` to extract token IDs from
+generation requests. Allowlisting the methods alone permits passthrough
+without parsing the payload.
+
+Use the frontend's `/health_generate` as its readiness probe. It watches
+`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
+until public requests finish draining.
 
 ## Request lifecycle
 
@@ -294,8 +332,8 @@ request. Client-provided values of the coordinator-owned headers are discarded: 
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
 `x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
-and answers `Prefer: if-available`, the `conditional-decode` step's signal, with 412 on
-any other leg. The same headers are removed from the upstream response before it
+and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
+forwarding the request on any leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
 A client-provided `x-render-fingerprint` is discarded on the pipeline and on the
 passthrough, because workers and EPP read the value that a Loopback frontend sidecar
@@ -389,8 +427,8 @@ requestHandler:
 The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
 (`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
 the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
-The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
-`conditional-decode` probes. The EPP verifies the signature only when
+Passthrough requests, gRPC `encode` legs, and gRPC `conditional-decode` probes
+omit the body-fields signature. The EPP verifies that signature only when
 router-owned fields appear in the body and removes the header before forwarding
 upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
 downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
@@ -427,9 +465,43 @@ Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the field
 before the request reaches the worker and logs a one-time warning per distinct
 failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
 is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
-verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
+verification by `check` and `reason`. `check` is `body_fields` for
+`x-llm-d-trusted-caller-auth` and `routing_headers` for
+`x-llm-d-trusted-routing-auth`. `reason` is `missing`, `malformed`, `expired`,
+or `invalid`.
 Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
 sanitizes them under both modes.
+
+### Rollout revision proofs
+
+When a phase relays values captured through `pipeline.forward_response_headers`
+and Coordinator signing is configured, the Coordinator sends
+`x-llm-d-trusted-routing-auth`. The proof covers the forwarded header names and
+values, the request profile, and the SHA-256 digest of the wire body. An unsigned
+gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
+wire body when it attaches a routing proof. It continues to omit the
+body-fields signature.
+
+On shared ingress, the EPP preserves the rollout revision pin only when
+`requestHandler.trustedCallerAuth` verifies a proof covering the configured
+revision header and value. Under `strip` and `reject`, a missing verifier or
+missing or invalid proof makes the Director drop the revision header and leave
+revision selection to the screener. For a dedicated ingress that external
+clients cannot reach, `trustCaller` preserves the revision pin without a proof.
+The Director strips the pin from requests marked as unsanitized passthrough in
+either mode.
+
+Upgrade the Coordinator first to preserve pins during the rollout. Older EPPs
+continue to use the forwarded revision header and can also pass the new proof
+metadata through to workers if the downstream path leaves the proof header
+intact. The upgraded EPP strips that proof before forwarding upstream,
+including when it acts as a hub for another EPP.
+
+If the EPP upgrades first, it drops pins from older Coordinators on shared
+ingress until the Coordinators send valid proofs. This can leave prefill and
+decode on different revisions. For a rollback, roll back the EPPs that receive
+phase calls first, then the Coordinators. During that interval, older EPPs can
+again forward proof metadata to workers.
 
 ### Per-phase scheduling profiles
 
@@ -519,25 +591,33 @@ decode serve this directly" question. The step sends the decode request with the
   example because the prompt is cached or too short to disaggregate; the worker computes
   any missing prefill itself. The response (SSE or JSON) is streamed back to the client
   and the pipeline stops.
-- Otherwise the router returns a cache miss: `412 Precondition Failed`. The coordinator
-  treats the cache miss as a deferral, swallows it, and continues the pipeline to encode,
-  prefill, and decode. The coordinator also handles `204 No Content` as a cache miss (see
-  [communication.md](communication.md#response-handling)).
+- Otherwise the router answers `204 No Content` and forwards nothing. The coordinator
+  treats the 204 as a cache miss, swallows it, and continues the pipeline to encode,
+  prefill, and decode.
 
-The coordinator captures the cache-miss response headers listed in `forward_response_headers`
-and sends them on the later phases, as it does for encode and prefill responses. Hints in
-the cache-miss body are not consumed.
+The coordinator captures the 204 response headers listed in `forward_response_headers`
+and sends them on the later phases, as it does for encode and prefill responses.
 
-The 412 is enforced router-side by the `prefix-based-pd-decider` plugin's conditional-decode
-gate when configured. When no gate plugin is configured, the router still returns 412 by
-default for any `Prefer: if-available` request so a missing gate surfaces as a deferral
-rather than a silent forward. See
+The 204 is answered router-side by the `prefix-based-pd-decider` plugin's conditional-decode
+gate when configured. The router does not count it as an error: the request ends with
+`outcome="deferred"`, `reason="cache_miss"` in `llm_d_epp_request_outcome_total`, stays out of
+`llm_d_epp_request_error_total`, and its span status is not set to Error.
+
+When no gate plugin is configured, the router returns `412 Precondition Failed` for any
+`Prefer: if-available` request and counts it as an error, because the configuration is
+wrong. The coordinator also treats that 412 as a cache miss, so the request runs the full
+pipeline instead of a silent forward, and it logs a warning for each such probe. See
 [disaggregation.md](disaggregation.md#prefix-based-pd-decider) for configuration.
+
+**Upgrade the coordinator before the router.** A coordinator whose `conditional-decode`
+step accepts only 412 as a cache miss handles the 204 as a served response: it returns an
+empty response to the client and does not run the full pipeline. Coordinator releases up
+to and including v1.1.0 accept only 412.
 
 `conditional-decode` is not supported with `kv-sglang`. The step sends the decode
 request without bootstrap fields, and an SGLang decode server rejects such a request
 with HTTP 400 instead of serving it. When the router forwards the request (the gate
-does not answer 412), the client gets that error. The coordinator does not reject the
+does not answer 204), the client gets that error. The coordinator does not reject the
 combination at startup. When `kv_connector` is `kv-sglang`, leave the step out and keep
 the `prefill` step. Every request then runs remote prefill and a KV transfer, including
 short or already-cached prompts.
@@ -558,7 +638,9 @@ client that asks for one response, they call `Generate`, unless the pipeline set
 `force_stream_max_request_size`; a request that does not fit, or whose response options
 ask for prompt token ids, logprobs, or candidates, calls `Generate`. A merge that outgrows
 its reservation fails the request. On `conditional-decode`, the coordinator sends `Prefer: if-available`
-to decode and treats gRPC `FAILED_PRECONDITION`, or a bare HTTP cache-miss status (see
+to decode. The router's cache-miss answer (HTTP 204, or 412 without a gate plugin) reaches a
+gRPC request as the gRPC status `FAILED_PRECONDITION`. The coordinator treats that status,
+or a bare HTTP cache-miss status (see
 [communication.md](communication.md#response-handling)), as a deferral. On a
 deferral, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
 step runs only when the request carries `media` items. The `render`,
@@ -1057,10 +1139,14 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 `grpc`, the coordinator translates HTTP `/inference/v1/generate` JSON and SSE streams
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
-`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`. The
-coordinator still requires a `render` step when `worker_format` is `tokens`, because
-OpenAI text routes continue to call HTTP workers. Native gRPC routes always call
-upstream gRPC methods regardless of `worker_protocol`.
+`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
+
+With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
+the frontend's gRPC generation callback. Media requests on the text routes and
+`/v1/completions` requests with token-array prompts bypass the frontend and
+still require an HTTP route to the workers. The coordinator requires a `render`
+step when `worker_format` is `tokens`.
 
 ### Step re-runs
 
