@@ -360,6 +360,7 @@ request. Do not add it to a scheduling profile.
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
+| `revisionGating.waiveScaledToZero` | boolean | No | `false` | With `sum` or `max-role`, drops a required role from the coverage check while its DisaggregatedSet reports a desired replica count of exactly `0`; see [Roles Scaled to Zero](#roles-scaled-to-zero). Ignored with `disabled`. |
 | `revisionGating.revisionHeaderName` | string | No | `x-llm-d-disagg-revision` | Request and response header carrying the rollout revision. A supplied value is a strict constraint. |
 | `revisionGating.revisionLabelKey` | string | No | `disaggregatedset.x-k8s.io/revision` | Label identifying a rollout revision. |
 | `revisionGating.roleLabelKey` | string | No | `disaggregatedset.x-k8s.io/role` | Label identifying a Pod role. |
@@ -655,6 +656,37 @@ the role is Ready again.
 
 A strict header with no matching endpoint also returns HTTP 503. The plugin
 never silently substitutes another revision or crosses revisions.
+
+### Roles Scaled to Zero
+
+A required role can sit at zero replicas while the others serve, for example
+a prefill role under External scaling whose DisaggregatedSetRoleScaler targets
+`0`. Unpartitioned roles without External scaling are all at zero or all
+above zero. A role at zero never has a Ready Pod, so by default every
+revision fails closed. With `revisionGating.waiveScaledToZero: true` the Screener also watches
+DisaggregatedSet objects (`disaggregatedset.x-k8s.io/v1`) and drops a required
+role while the DisaggregatedSet named by the in-scope Pods'
+`disaggregatedset.x-k8s.io/name` label reports
+`status.roleStatuses[].desiredReplicas: 0` for it.
+
+- An unknown desired count keeps the role required: no DisaggregatedSet
+  object seen, no status entry for the role, `desiredReplicas` unset, an
+  unreadable `status.roleStatuses`, or an in-scope Pod without the
+  `disaggregatedset.x-k8s.io/name` label.
+- When the in-scope Pods name several DisaggregatedSets, the role is dropped
+  only if every one reports `0`.
+- The waiver follows the DisaggregatedSet status. After a scale from `0` to
+  `1`, the role is required again once the status reports a non-zero or unset
+  count, and requests fail closed until its first Pod is Ready.
+- While a role is waived, revision weights come from the other required
+  roles only. Ready Pods of that role that are still draining do not count.
+- Once no Pod of a waived `overflow.role` remains, overflow finds no endpoint
+  of that role in any revision and the request keeps the drawn revision.
+- The watch is cluster-wide. The EPP service account needs a ClusterRole with
+  `list` and `watch` on `disaggregatedsets` in the
+  `disaggregatedset.x-k8s.io` group, and the CRD must be installed. Without
+  the CRD or the RBAC rule the EPP does not become ready. The Helm chart does
+  not add this rule.
 
 ## Metrics
 
