@@ -434,6 +434,16 @@ func (in *RequestHandlerConfig) DeepCopyInto(out *RequestHandlerConfig) {
 		*out = new(TrustedCallerAuthConfig)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.HTTPAllowedPaths != nil {
+		in, out := &in.HTTPAllowedPaths, &out.HTTPAllowedPaths
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.GRPCAllowedMethods != nil {
+		in, out := &in.GRPCAllowedMethods, &out.GRPCAllowedMethods
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.DataProducers != nil {
 		in, out := &in.DataProducers, &out.DataProducers
 		*out = make([]DataProducerConfig, len(*in))

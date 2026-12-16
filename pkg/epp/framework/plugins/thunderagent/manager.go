@@ -147,13 +147,17 @@ func (m *sessionManager) reclaimableLocked(s *session, now time.Time) bool {
 		now.Sub(s.lastResponseAt) >= m.idleGracePeriod
 }
 
+func (m *sessionManager) sessionQueuedLocked(id string, queued map[string]bool) bool {
+	return m.pendingBySession[id] > 0 || queued[id]
+}
+
 // idleSessionsLocked returns the endpoint's sessions whose room can be
 // reclaimed. Sessions with a turn queued are skipped: they are about to be
 // active.
 func (m *sessionManager) idleSessionsLocked(p *endpointState, now time.Time, queued map[string]bool) []*session {
 	var idle []*session
 	for id, s := range p.sessions {
-		if m.reclaimableLocked(s, now) && !queued[id] {
+		if m.reclaimableLocked(s, now) && !m.sessionQueuedLocked(id, queued) {
 			idle = append(idle, s)
 		}
 	}
@@ -163,7 +167,7 @@ func (m *sessionManager) idleSessionsLocked(p *endpointState, now time.Time, que
 func (m *sessionManager) reclaimableTokensLocked(p *endpointState, now time.Time, queued map[string]bool) float64 {
 	var total float64
 	for id, s := range p.sessions {
-		if m.reclaimableLocked(s, now) && !queued[id] {
+		if m.reclaimableLocked(s, now) && !m.sessionQueuedLocked(id, queued) {
 			total += s.size()
 		}
 	}
@@ -198,6 +202,11 @@ type sessionManager struct {
 	mu        sync.Mutex
 	sessions  map[string]*session
 	endpoints map[string]*endpointState
+	// pendingByReq maps the RequestID of a request between RequestHeader and
+	// PreRequest or RequestAbandoned to its session id; pendingBySession
+	// counts those entries per session.
+	pendingByReq     map[string]string
+	pendingBySession map[string]int
 
 	ttl time.Duration
 	// idleGracePeriod is how long a session keeps its room after its last response.
@@ -206,10 +215,48 @@ type sessionManager struct {
 
 func newSessionManager(cfg Config) *sessionManager {
 	return &sessionManager{
-		sessions:        make(map[string]*session),
-		endpoints:       make(map[string]*endpointState),
-		ttl:             2 * max(cfg.ForceAdmitTimeout.Duration, defaultForceAdmitTimeout),
-		idleGracePeriod: cfg.IdleGracePeriod.Duration,
+		sessions:         make(map[string]*session),
+		endpoints:        make(map[string]*endpointState),
+		pendingByReq:     make(map[string]string),
+		pendingBySession: make(map[string]int),
+		ttl:              2 * max(cfg.ForceAdmitTimeout.Duration, defaultForceAdmitTimeout),
+		idleGracePeriod:  cfg.IdleGracePeriod.Duration,
+	}
+}
+
+func (m *sessionManager) recordPending(sessionID, requestID string) {
+	if sessionID == "" || requestID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releasePendingLocked(requestID)
+	m.pendingByReq[requestID] = sessionID
+	m.pendingBySession[sessionID]++
+}
+
+func (m *sessionManager) releasePending(requestID string) {
+	if requestID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releasePendingLocked(requestID)
+}
+
+func (m *sessionManager) releasePendingLocked(requestID string) {
+	if requestID == "" {
+		return
+	}
+	id, ok := m.pendingByReq[requestID]
+	if !ok {
+		return
+	}
+	delete(m.pendingByReq, requestID)
+	if n := m.pendingBySession[id] - 1; n > 0 {
+		m.pendingBySession[id] = n
+	} else {
+		delete(m.pendingBySession, id)
 	}
 }
 
@@ -280,8 +327,8 @@ type endpointGauge struct {
 	capacity   float64
 }
 
-// sweep drops sessions with no turn in flight that have been idle past the
-// TTL, and empty endpoints not seen for endpointStaleAfter.
+// sweep drops sessions with no turn in flight or pending that have been idle
+// past the TTL, and empty endpoints not seen for endpointStaleAfter.
 func (m *sessionManager) sweep(now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -291,7 +338,7 @@ func (m *sessionManager) sweep(now time.Time) {
 		if now.Before(s.reservedUntil) {
 			continue
 		}
-		if s.inflightTokens > 0 {
+		if s.inflightTokens > 0 || m.pendingBySession[id] > 0 {
 			continue
 		}
 		if now.Sub(s.lastActivity) <= m.ttl {

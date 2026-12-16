@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -33,10 +32,6 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
-
-// validAsyncRequestID mirrors the server's x-request-id validation, so the
-// fetch routes accept exactly the ids the inference path can produce.
-var validAsyncRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 // resultFetchGraceTTL is the default mailbox expiry applied after a
 // successful fetch delivery, overridable via fetch_grace_seconds. The full
@@ -71,7 +66,7 @@ func (s *Step) checkFetchParams(w http.ResponseWriter, tenant, id string) bool {
 			fmt.Sprintf("%s must not contain %q", s.cfg.TenantHeader, ":"))
 		return false
 	}
-	if !validAsyncRequestID.MatchString(id) {
+	if !reqcommon.ValidRequestID(id) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
 			"request id must be 1-128 alphanumeric or dash characters")
 		return false

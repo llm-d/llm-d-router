@@ -434,6 +434,42 @@ func TestSGLangGRPCParser_RewritePriority(t *testing.T) {
 	require.Equal(t, 1, bytes.Count(rawPayload, protowire.AppendTag(nil, prioFieldNum, protowire.VarintType)))
 }
 
+func TestSGLangGRPCParser_DropTransferFields(t *testing.T) {
+	parser := NewSGLangGRPCParser()
+
+	t.Run("non-PayloadBytes payload fails closed", func(t *testing.T) {
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadMap{"a": 1})
+		require.ErrorContains(t, err, "unexpected payload type")
+		require.Nil(t, rewritten)
+		require.Nil(t, dropped)
+	})
+
+	t.Run("drops bootstrap and dp rank fields and reports names", func(t *testing.T) {
+		framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateRequest{
+			Text:                &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
+			BootstrapHost:       &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{One: &sglangapiv1.OptionalString{Value: proto.String("10.0.0.1")}}},
+			RoutedDpRank:        proto.Int64(2),
+			DisaggPrefillDpRank: proto.Int64(4),
+		})
+		require.NoError(t, err)
+
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadBytes(framed))
+		require.NoError(t, err)
+		require.Equal(t, []string{"bootstrap_host", "routed_dp_rank", "disagg_prefill_dp_rank"}, dropped)
+
+		wireBytes, err := rewritten.Marshal()
+		require.NoError(t, err)
+		rawPayload, err := grpcframe.ParsePayload(wireBytes)
+		require.NoError(t, err)
+		var out sglangapiv1.GenerateRequest
+		require.NoError(t, proto.Unmarshal(rawPayload, &out))
+		require.Nil(t, out.BootstrapHost)
+		require.Nil(t, out.RoutedDpRank)
+		require.Nil(t, out.DisaggPrefillDpRank)
+		require.Equal(t, "hello", out.GetText().GetOne())
+	})
+}
+
 func TestParseResponseTokenFrameDoesNotDecode(t *testing.T) {
 	ids := make([]int64, 256)
 	framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
@@ -503,6 +539,32 @@ func TestSGLangGRPCParser_ParseResponse(t *testing.T) {
 				CachedTokens: 8,
 			},
 		}, res.Usage)
+	})
+
+	t.Run("terminal frames of parallel samples are listed by index", func(t *testing.T) {
+		var body []byte
+		for _, sample := range []struct {
+			index      uint32
+			completion uint64
+			finished   bool
+		}{{2, 1, false}, {1, 4, true}, {0, 6, true}} {
+			meta := &sglangapiv1.GenerateMetaInfo{PromptTokens: 12, CompletionTokens: sample.completion}
+			if sample.finished {
+				meta.FinishReason = &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{
+					Length: &sglangapiv1.FinishLength{Length: proto.Uint64(sample.completion)},
+				}}
+			}
+			framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{
+				Frame: &sglangapiv1.GenerateResponse{Index: proto.Uint32(sample.index), MetaInfo: meta},
+			}})
+			require.NoError(t, err)
+			body = append(body, framed...)
+		}
+
+		res, err := parser.ParseResponse(context.Background(), body, nil, false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, map[int]int{0: 6, 1: 4}, res.SampleCompletionTokens)
 	})
 
 	t.Run("in-stream error frame is tolerated without usage", func(t *testing.T) {

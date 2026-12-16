@@ -18,7 +18,6 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -173,7 +172,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
@@ -181,6 +180,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	headers := r.Header.Clone()
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
+	headers.Del(reqcommon.RenderFingerprintHeaderKey)
 
 	reqCtx = &pipeline.RequestContext{
 		RequestID:        requestID,
@@ -233,7 +233,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 
 func classifyGRPCPipelineError(err error, requestID string) (codes.Code, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
-		return codes.InvalidArgument, fmt.Sprintf("bad request (request_id: %s)", requestID)
+		return codes.InvalidArgument, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.As(err, &upstream) && upstream.StatusCode > 0 {

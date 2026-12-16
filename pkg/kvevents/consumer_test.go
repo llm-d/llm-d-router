@@ -24,6 +24,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 type recordingConsumer struct {
@@ -88,7 +90,7 @@ func TestConsumerSubscriberReconnectKeepsReplayState(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { p.Shutdown(t.Context()) })
 	// The endpoint has no transport, so every connection attempt returns at once.
-	z := newZMQSubscriber(p, "pod", "serving:8000", "unreachable", "", "", "", true)
+	z := newZMQSubscriber(p, "pod", "serving:8000", "unreachable", "", "", true)
 	failed := time.Now()
 	z.lastSeq, z.hasLastSeq = 7, true
 	z.lastLiveSeq, z.hasLastLiveSeq = 7, true
@@ -120,8 +122,9 @@ func TestConsumerSubscriberDetachDrainsBeforeReset(t *testing.T) {
 	sm := NewSubscriberManager(p)
 	done := make(chan struct{})
 	sm.subscribers["pod"] = &subscriberEntry{
+		releaseMetrics: metrics.RetainSubscriberMetrics("pod").Release,
 		sourceEndpoint: "serving:8000", done: done,
-		subscriber: newZMQSubscriber(p, "pod", "serving:8000", "", "", "", "", true),
+		subscriber: newZMQSubscriber(p, "pod", "serving:8000", "", "", "", true),
 		cancel: func() {
 			p.AddTask(&RawMessage{Payload: []byte{1}, SourceEndpoint: "serving:8000"})
 			close(done)
@@ -145,7 +148,7 @@ func TestConsumerSubscriberAttachInvalidatesRetainedState(t *testing.T) {
 	t.Cleanup(func() { p.Shutdown(t.Context()) })
 	sm := NewSubscriberManager(p)
 	// A bound socket waits without producing connection errors.
-	require.NoError(t, sm.EnsureSubscriber(t.Context(), "pod", "serving:8000", "tcp://127.0.0.1:0", "", "", "", false))
+	require.NoError(t, sm.EnsureSubscriber(t.Context(), "pod", "serving:8000", "tcp://127.0.0.1:0", "", "", false))
 	require.Equal(t, 1, p.queues[0].Len())
 	msg, shutdown := p.queues[0].Get()
 	require.False(t, shutdown)
@@ -171,9 +174,10 @@ func TestConsumerSubscriberRetirementDoesNotWaitForSocketClose(t *testing.T) {
 			t.Cleanup(func() { sm.Shutdown(t.Context()) })
 			done := make(chan struct{})
 			t.Cleanup(func() { close(done) })
-			old := newZMQSubscriber(p, "pod", "serving:8000", "old", "", "", "", true)
+			old := newZMQSubscriber(p, "pod", "serving:8000", "old", "", "", true)
 			sm.subscribers["pod"] = &subscriberEntry{
-				subscriber: old, endpoint: "old", sourceEndpoint: "serving:8000",
+				releaseMetrics: metrics.RetainSubscriberMetrics("pod").Release,
+				subscriber:     old, endpoint: "old", sourceEndpoint: "serving:8000",
 				done: done, cancel: func() {},
 			}
 			old.addTask(t.Context(), "topic", 1, []byte{1})
@@ -181,7 +185,7 @@ func TestConsumerSubscriberRetirementDoesNotWaitForSocketClose(t *testing.T) {
 			go func() {
 				if replace {
 					// A bound socket waits without generating reconnect resets.
-					completed <- sm.EnsureSubscriber(t.Context(), "pod", "serving:8000", "tcp://127.0.0.1:0", "", "", "", false)
+					completed <- sm.EnsureSubscriber(t.Context(), "pod", "serving:8000", "tcp://127.0.0.1:0", "", "", false)
 				} else {
 					sm.RemoveSubscriber(t.Context(), "pod")
 					completed <- nil
@@ -196,7 +200,7 @@ func TestConsumerSubscriberRetirementDoesNotWaitForSocketClose(t *testing.T) {
 			// Late events and reconnect resets from the retired subscriber must
 			// not alter residency after its removal or replacement.
 			old.addTask(t.Context(), "topic", 2, []byte{2})
-			old.invalidateReplay("topic")
+			old.resetForSource("topic")
 			want := []bool{false, true}
 			if replace {
 				sm.subscribers["pod"].subscriber.addTask(t.Context(), "topic", 3, []byte{3})

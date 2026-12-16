@@ -61,7 +61,7 @@ func TestResolveConfiguredKey(t *testing.T) {
 			name:      "combined Attribute/Producer spelling is rejected",
 			attribute: "GPUUtilization/dcgm-extractor",
 			producer:  nil,
-			wantErr:   `split it into attribute: "GPUUtilization" and producer: "dcgm-extractor"`,
+			wantErr:   `split it into attributeKey: "GPUUtilization" and producer: "dcgm-extractor"`,
 		},
 	}
 

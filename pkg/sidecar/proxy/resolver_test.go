@@ -19,7 +19,9 @@ package proxy
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +29,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 )
 
 func TestHostResolver_RawIPPassthrough(t *testing.T) {
@@ -80,6 +84,10 @@ func TestResolveTTLFromEnv(t *testing.T) {
 
 	t.Setenv(envMoRIIODNSResolveTTLSeconds, "notanumber")
 	require.Equal(t, defaultResolveTTL, resolveTTLFromEnv())
+
+	// A value too large for a time.Duration is clamped, not wrapped negative.
+	t.Setenv(envMoRIIODNSResolveTTLSeconds, strconv.Itoa(math.MaxInt))
+	require.Equal(t, clamp.Seconds(math.MaxInt), resolveTTLFromEnv())
 }
 
 func TestResolveTimeoutFromEnv(t *testing.T) {
@@ -94,6 +102,10 @@ func TestResolveTimeoutFromEnv(t *testing.T) {
 
 	t.Setenv(envMoRIIODNSResolveTimeoutSeconds, "notanumber")
 	require.Equal(t, defaultResolveTimeout, resolveTimeoutFromEnv())
+
+	// A value too large for a time.Duration is clamped, not wrapped negative.
+	t.Setenv(envMoRIIODNSResolveTimeoutSeconds, strconv.Itoa(math.MaxInt))
+	require.Equal(t, clamp.Seconds(math.MaxInt), resolveTimeoutFromEnv())
 }
 
 // TestHostResolver_SingleflightDedupe verifies that a cold-start stampede of

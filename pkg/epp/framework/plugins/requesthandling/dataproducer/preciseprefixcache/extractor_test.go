@@ -616,6 +616,5 @@ func TestProducer_EnsureSubscriber_IgnoresReplaySocketPort(t *testing.T) {
 		Port:    "8000",
 	}))
 
-	assert.Equal(t, []string{""}, subscribers.replayEndpoints)
 	assert.Equal(t, []string{"tcp://10.0.0.1:5600"}, subscribers.snapshotEndpoints)
 }

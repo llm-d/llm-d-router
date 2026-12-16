@@ -93,7 +93,7 @@ func TestProcessLogsRequestErrorOnce(t *testing.T) {
 	}{
 		{
 			name:       "parser not resolved",
-			path:       "/v1/unclaimed",
+			path:       "/v1/models",
 			body:       validBody,
 			wantStatus: envoyTypePb.StatusCode_BadRequest,
 		},

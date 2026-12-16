@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -36,8 +37,11 @@ import (
 	. "github.com/onsi/gomega"    //nolint:revive
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -642,4 +646,92 @@ func TestMooncakeEngineMapKeptAfterAbandonedStreamThatDeliveredData(t *testing.T
 		_, cached := server.mooncakeEngineIDs.Get(prefillHost)
 		return !cached
 	}, 500*time.Millisecond, 20*time.Millisecond, "a stream that delivered body bytes must keep the cached engine map")
+}
+
+// The bootstrap server runs inside the prefill engine, so a bootstrap /query
+// that cannot reach it is a prefill failure: the 502 must carry the prefill
+// stage marker, or the endpoint-health filter charges it to the decode
+// endpoint. A client that disconnected cancelled the query itself, which is
+// not a prefill failure.
+func TestMooncakeBootstrapQueryFailureMarksPrefill(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	prefillHostPort := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedPort))
+
+	generate, err := proto.Marshal(&vllmpb.GenerateRequest{
+		RequestId: "mc-bootstrap-fail",
+		Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+	})
+	require.NoError(t, err)
+	grpcBody, err := grpcframe.FramePayload(generate)
+	require.NoError(t, err)
+
+	newRequest := map[string]func() *http.Request{
+		"http": func() *http.Request {
+			return httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(chatCompletionsRequestBody))
+		},
+		"grpc": func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpcBody))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			return req
+		},
+	}
+	for name, newReq := range newRequest {
+		for _, clientGone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/client_gone=%t", name, clientGone), func(t *testing.T) {
+				decodeURL, err := url.Parse("http://127.0.0.1:1")
+				require.NoError(t, err)
+				s := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake, MooncakeBootstrapPort: closedPort})
+				s.logger = log.Log
+				s.allowlistValidator = &AllowlistValidator{}
+				s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					t.Error("decode must not run without the prefill engine_id")
+				})
+
+				req := newReq()
+				req.Header.Set(routing.PrefillEndpointHeader, prefillHostPort)
+				if clientGone {
+					ctx, cancel := context.WithCancel(req.Context())
+					cancel()
+					req = req.WithContext(ctx)
+				}
+				rec := httptest.NewRecorder()
+				before := snapshotStageMetrics(t)
+				s.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(rec, req)
+				delta := snapshotStageMetrics(t).delta(before)
+
+				if name == "grpc" {
+					code, ok := grpcframe.Status(rec.Header())
+					require.True(t, ok, "expected a grpc-status")
+					require.Equal(t, strconv.Itoa(int(codes.Unavailable)), code)
+				} else {
+					require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+				}
+				if clientGone {
+					require.Equal(t, routing.StageNone, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, stageMetrics{}, delta)
+				} else {
+					require.Equal(t, routing.StagePrefill, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, stageMetrics{prefillErrors: 1}, delta)
+				}
+			})
+		}
+	}
+}
+
+func TestMooncakeBootstrapRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer source.Close()
+
+	fx := newMooncakeEngineMapTest(t)
+	_, err := fx.proxy.fetchMooncakeEngineMap(t.Context(), fx.prefillHost, source.URL)
+	require.ErrorContains(t, err, "status 302")
+	_, cached := fx.proxy.mooncakeEngineIDs.Get(fx.prefillHost)
+	require.False(t, cached)
 }
