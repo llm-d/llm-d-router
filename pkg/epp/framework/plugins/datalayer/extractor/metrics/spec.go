@@ -405,14 +405,26 @@ func lowerReplicaRank(a, b [3]int) bool {
 // any matching series is NaN, infinite, or beyond the int range: the largest
 // of the remaining series can be lower than the true maximum.
 func (spec *Spec) maxValue(families sourcemetrics.PrometheusMetricMap, labelName string, rank rankFilter) (value int, ok bool) {
+	value, ok, _ = spec.maxValueReason(families, labelName, rank)
+	return value, ok
+}
+
+// maxValueReason behaves like maxValue and also returns a non-nil skipErr when
+// extraction is skipped due to an absent family, unmatched series, missing
+// labelName, or non-finite/out-of-range value. Healthy zero or "None" values
+// on a matched series return skipErr == nil.
+func (spec *Spec) maxValueReason(families sourcemetrics.PrometheusMetricMap, labelName string, rank rankFilter) (value int, ok bool, skipErr error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
+	matched := 0
+	labelFound := false
 	for _, metric := range family.GetMetric() {
 		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
 			continue
 		}
+		matched++
 		var v float64
 		if labelName == "" {
 			v = extractValue(metric)
@@ -421,6 +433,7 @@ func (spec *Spec) maxValue(families sourcemetrics.PrometheusMetricMap, labelName
 			if !found {
 				continue
 			}
+			labelFound = true
 			parsed, err := strconv.ParseFloat(raw, 64)
 			if err != nil {
 				continue
@@ -429,7 +442,7 @@ func (spec *Spec) maxValue(families sourcemetrics.PrometheusMetricMap, labelName
 		}
 		// float64(math.MaxInt) rounds up to 2^63, which does not fit an int.
 		if math.IsNaN(v) || math.IsInf(v, 0) || v >= float64(math.MaxInt) {
-			return 0, false
+			return 0, false, fmt.Errorf("non-finite or out-of-range metric value %v for %q", v, spec.Name)
 		}
 		if v <= 0 {
 			continue
@@ -438,30 +451,49 @@ func (spec *Spec) maxValue(families sourcemetrics.PrometheusMetricMap, labelName
 			value, ok = int(v), true
 		}
 	}
-	return value, ok
+	if matched == 0 {
+		return 0, false, spec.noMatchError(rank)
+	}
+	if labelName != "" && !labelFound {
+		return 0, false, fmt.Errorf("label %q not found on %q", labelName, spec.Name)
+	}
+	return value, ok, nil
 }
 
 // hasPositiveValue reports whether a series matching Spec has a value above
 // zero. A family that is absent or has no matching series has none. ok is
 // false when a matching series is NaN or infinite.
 func (spec *Spec) hasPositiveValue(families sourcemetrics.PrometheusMetricMap, rank rankFilter) (detected, ok bool) {
+	detected, ok, _ = spec.hasPositiveValueReason(families, rank)
+	return detected, ok
+}
+
+// hasPositiveValueReason behaves like hasPositiveValue and also returns a
+// non-nil skipErr when the family is absent, no series matches, or a matched
+// series is non-finite. Healthy zero series return skipErr == nil.
+func (spec *Spec) hasPositiveValueReason(families sourcemetrics.PrometheusMetricMap, rank rankFilter) (detected, ok bool, skipErr error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
-		return false, true
+		return false, true, err
 	}
+	matched := 0
 	for _, metric := range family.GetMetric() {
 		if !rank.matches(metric) || !spec.labelsMatch(metric.GetLabel()) {
 			continue
 		}
+		matched++
 		v := extractValue(metric)
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return false, false
+			return false, false, fmt.Errorf("non-finite metric value %v for %q", v, spec.Name)
 		}
 		if v > 0 {
 			detected = true
 		}
 	}
-	return detected, true
+	if matched == 0 {
+		return false, true, spec.noMatchError(rank)
+	}
+	return detected, true, nil
 }
 
 // labelValue returns the value of the named label on metric.

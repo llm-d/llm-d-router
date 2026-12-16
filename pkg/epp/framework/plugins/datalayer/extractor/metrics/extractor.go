@@ -164,6 +164,8 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()
+	logger := log.FromContext(ctx)
+	trace := logger.V(logutil.TRACE)
 
 	if spec := mapping.TotalQueuedRequests; spec != nil { // extract queued requests
 		if value, err := spec.aggregateSeries(families, aggregateSum, rank, dedupShardLabel); err != nil {
@@ -176,9 +178,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 				deferredValue, err := deferred.aggregateSeries(families, aggregateSum, rank, dedupShardLabel)
 				if err != nil {
 					deferredValue = 0
-					if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
-						trace.Info("Deferred queue series not reported", "reason", err.Error())
-					}
+					ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "DeferredQueuedRequests", deferred, err)
 				}
 				putBuiltinScalarAttribute(ep, mapping, attrmetrics.DeferredQueueSizeKey, deferredValue)
 			}
@@ -221,8 +221,6 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// (logging once at DEFAULT verbosity to aid config debugging), while
 	// malformed values (such as NaN/Inf, unsupported types, or invalid labels)
 	// still fail extraction.
-	logger := log.FromContext(ctx)
-	trace := logger.V(logutil.TRACE)
 	if spec := mapping.CacheInfo; spec != nil { // extract CacheInfo-specific metrics (labels)
 		metric, err := spec.getLatestMetric(families, rank)
 		if err != nil {
@@ -275,16 +273,22 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// reports them only when offloading is configured, and some only after the
 	// first request, so an absent family is neither an error nor a reset.
 	if spec := mapping.CacheTotalTokens; spec != nil {
-		if tokens, ok := spec.maxValue(families, mapping.CacheTotalTokensLabel, rank); ok {
+		if tokens, ok, skipErr := spec.maxValueReason(families, mapping.CacheTotalTokensLabel, rank); ok {
 			clone.KvCacheMaxTokenCapacity = tokens
 			updated = true
+		} else if skipErr != nil {
+			ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheTotalTokens", spec, skipErr)
 		}
 	}
 
 	if spec := mapping.CacheOffloadDetection; spec != nil {
 		// A positive value rather than the family's presence: vLLM registers its
 		// transfer counters at zero on startup, before the capacity label exists.
-		if detected, ok := spec.hasPositiveValue(families, rank); ok && detected != clone.KvCacheOffloadDetected {
+		detected, ok, skipErr := spec.hasPositiveValueReason(families, rank)
+		if skipErr != nil {
+			ext.logSkippedOptionalMetric(logger, trace, ep, engineType, "CacheOffloadDetection", spec, skipErr)
+		}
+		if ok && detected != clone.KvCacheOffloadDetected {
 			clone.KvCacheOffloadDetected = detected
 			updated = true
 		}
@@ -353,23 +357,21 @@ func (ext *Extractor) logSkippedOptionalMetric(
 	err error,
 ) {
 	if spec != nil {
-		if _, loaded := ext.skippedMetricLogged.Load(spec); !loaded {
-			if _, loaded = ext.skippedMetricLogged.LoadOrStore(spec, struct{}{}); !loaded {
-				if defaultLog := logger.V(logutil.DEFAULT); defaultLog.Enabled() {
-					endpointID := ""
-					if md := ep.GetMetadata(); md != nil {
-						endpointID = md.ID.String()
-					}
-					defaultLog.Info("Optional metric not extracted; suppressing further logs for this spec",
-						"engine", engineType,
-						"endpoint", endpointID,
-						"field", field,
-						"spec", spec.Name,
-						"reason", err.Error(),
-					)
+		if _, loaded := ext.skippedMetricLogged.LoadOrStore(spec, struct{}{}); !loaded {
+			if defaultLog := logger.V(logutil.DEFAULT); defaultLog.Enabled() {
+				endpointID := ""
+				if md := ep.GetMetadata(); md != nil {
+					endpointID = md.ID.String()
 				}
-				return
+				defaultLog.Info("Optional metric not extracted; suppressing further logs for this spec",
+					"engine", engineType,
+					"endpoint", endpointID,
+					"field", field,
+					"spec", spec.Name,
+					"reason", err.Error(),
+				)
 			}
+			return
 		}
 	}
 	if trace.Enabled() {

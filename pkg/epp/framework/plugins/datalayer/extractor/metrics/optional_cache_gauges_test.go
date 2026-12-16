@@ -226,7 +226,7 @@ func TestCacheInfoMalformedStillErrors(t *testing.T) {
 		wantSub   string
 	}{
 		{
-			name: "non-finite gauge value",
+			name: "non_finite_gauge_value",
 			cacheInfo: &dto.MetricFamily{
 				Type:   dto.MetricType_GAUGE.Enum(),
 				Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(math.NaN())}}},
@@ -234,7 +234,7 @@ func TestCacheInfoMalformedStillErrors(t *testing.T) {
 			wantSub: "non-finite",
 		},
 		{
-			name: "unsupported metric type",
+			name: "unsupported_metric_type",
 			cacheInfo: &dto.MetricFamily{
 				Type:   dto.MetricType_HISTOGRAM.Enum(),
 				Metric: []*dto.Metric{{Histogram: &dto.Histogram{SampleCount: proto.Uint64(1)}}},
@@ -242,7 +242,7 @@ func TestCacheInfoMalformedStillErrors(t *testing.T) {
 			wantSub: "unsupported metric type",
 		},
 		{
-			name: "non-integer block_size label",
+			name: "non_integer_block_size_label",
 			cacheInfo: &dto.MetricFamily{
 				Type: dto.MetricType_GAUGE.Enum(),
 				Metric: []*dto.Metric{{
@@ -277,13 +277,16 @@ func TestSkippedOptionalMetricsLoggedOnceAtDefaultVerbosity(t *testing.T) {
 	params := &modelServerExtractorParams{
 		DefaultEngine: "sglang",
 		EngineConfigs: []engineConfigParams{{
-			Name:                "sglang",
-			QueuedRequestsSpec:  "sglang:num_queue_reqs",
-			RunningRequestsSpec: "sglang:num_running_reqs",
-			KVUsageSpec:         "sglang:token_usage",
-			CacheInfoSpec:       "sglang:cache_config_info",
-			CacheBlockSizeSpec:  "sglang:page_size",
-			CacheNumBlocksSpec:  "sglang:num_pages",
+			Name:                      "sglang",
+			QueuedRequestsSpec:        "sglang:num_queue_reqs",
+			DeferredRequestsSpec:      "sglang:num_deferred_reqs",
+			RunningRequestsSpec:       "sglang:num_running_reqs",
+			KVUsageSpec:               "sglang:token_usage",
+			CacheInfoSpec:             "sglang:cache_config_info",
+			CacheBlockSizeSpec:        "sglang:page_size",
+			CacheNumBlocksSpec:        "sglang:num_pages",
+			CacheTotalTokensSpec:      "sglang:hicache_host_total_tokens",
+			CacheOffloadDetectionSpec: "sglang:kv_offload_total_bytes_total",
 			CustomMetrics: []customMetricConfigParams{{
 				AttributeKey: "custom_opt_typo",
 				MetricSpec:   `sglang:custom_queue{priority="typo"}`,
@@ -317,16 +320,23 @@ func TestSkippedOptionalMetricsLoggedOnceAtDefaultVerbosity(t *testing.T) {
 		},
 	}
 
-	// Scrape repeatedly across two endpoints (including one with nil metadata).
+	// Scrape concurrently across multiple goroutines and endpoints (including
+	// one with nil metadata) to exercise concurrent LoadOrStore deduplication.
 	ep1 := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 		Labels: map[string]string{DefaultEngineTypeLabelKey: "sglang"},
 	}, fwkdl.NewMetrics())
 	ep2 := fwkdl.NewEndpoint(nil, fwkdl.NewMetrics())
 
-	for range 5 {
-		require.NoError(t, ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: families, Endpoint: ep1}))
-		require.NoError(t, ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: families, Endpoint: ep2}))
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 5 {
+				assert.NoError(t, ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: families, Endpoint: ep1}))
+				assert.NoError(t, ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: families, Endpoint: ep2}))
+			}
+		})
 	}
+	wg.Wait()
 
 	mu.Lock()
 	captured := append([]string(nil), lines...)
@@ -342,10 +352,13 @@ func TestSkippedOptionalMetricsLoggedOnceAtDefaultVerbosity(t *testing.T) {
 		return n
 	}
 
-	assert.Equal(t, 4, len(captured), "expected exactly one DEFAULT-verbosity log per missing optional spec, got: %v", captured)
+	assert.Equal(t, 7, len(captured), "expected exactly one DEFAULT-verbosity log per missing optional spec, got: %v", captured)
+	assert.Equal(t, 1, countMatching(`"spec"="sglang:num_deferred_reqs"`))
 	assert.Equal(t, 1, countMatching(`"spec"="sglang:cache_config_info"`))
 	assert.Equal(t, 1, countMatching(`"spec"="sglang:page_size"`))
 	assert.Equal(t, 1, countMatching(`"spec"="sglang:num_pages"`))
+	assert.Equal(t, 1, countMatching(`"spec"="sglang:hicache_host_total_tokens"`))
+	assert.Equal(t, 1, countMatching(`"spec"="sglang:kv_offload_total_bytes_total"`))
 	assert.Equal(t, 1, countMatching(`"field"="custom_opt_typo"`))
 	assert.Equal(t, 1, countMatching(`"spec"="sglang:custom_queue"`))
 
@@ -368,5 +381,97 @@ func TestSkippedOptionalMetricsLoggedOnceAtDefaultVerbosity(t *testing.T) {
 			skippedAtTrace++
 		}
 	}
-	assert.Equal(t, 4, skippedAtTrace, "expected subsequent skips to log at TRACE verbosity, got: %v", traceCaptured)
+	assert.Equal(t, 7, skippedAtTrace, "expected subsequent skips to log at TRACE verbosity, got: %v", traceCaptured)
+}
+
+func TestCacheOffloadDetectionZeroValueDoesNotLogSkipped(t *testing.T) {
+	params := &modelServerExtractorParams{
+		DefaultEngine: "vllm",
+		EngineConfigs: []engineConfigParams{{
+			Name:                      "vllm",
+			QueuedRequestsSpec:        "vllm:num_requests_waiting",
+			RunningRequestsSpec:       "vllm:num_requests_running",
+			KVUsageSpec:               "vllm:kv_cache_usage_perc",
+			CacheTotalTokensSpec:      "vllm:kv_offload_config_info",
+			CacheTotalTokensLabelName: "cpu_kv_cache_size_typo",
+			CacheOffloadDetectionSpec: "vllm:kv_offload_total_bytes_total",
+		}},
+	}
+	ext, err := newCoreMetricsExtractorPlugin(t.Context(), "core-metrics-extractor", params)
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var lines []string
+	logger := funcr.New(func(_, args string) {
+		mu.Lock()
+		lines = append(lines, args)
+		mu.Unlock()
+	}, funcr.Options{Verbosity: logutil.DEFAULT})
+	ctx := log.IntoContext(t.Context(), logger)
+
+	families := sourcemetrics.PrometheusMetricMap{
+		"vllm:num_requests_waiting": {Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(0.0)}}}},
+		"vllm:num_requests_running": {Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(0.0)}}}},
+		"vllm:kv_cache_usage_perc":  {Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(0.0)}}}},
+		// Present family with a different label name than configured -> logs label mismatch once.
+		"vllm:kv_offload_config_info": {
+			Type: dto.MetricType_GAUGE.Enum(),
+			Metric: []*dto.Metric{{
+				Label: []*dto.LabelPair{{Name: proto.String("cpu_kv_cache_size_tokens"), Value: proto.String("10000")}},
+				Gauge: &dto.Gauge{Value: ptr.To(1.0)},
+			}},
+		},
+		// Present zero counter on startup -> valid series, must NOT log as skipped.
+		"vllm:kv_offload_total_bytes_total": {Type: dto.MetricType_COUNTER.Enum(), Metric: []*dto.Metric{{Counter: &dto.Counter{Value: ptr.To(0.0)}}}},
+	}
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		Labels: map[string]string{DefaultEngineTypeLabelKey: "vllm"},
+	}, fwkdl.NewMetrics())
+
+	require.NoError(t, ext.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: families, Endpoint: ep}))
+	assert.False(t, ep.GetMetrics().KvCacheOffloadDetected)
+
+	mu.Lock()
+	captured := append([]string(nil), lines...)
+	mu.Unlock()
+	require.Len(t, captured, 1, "only CacheTotalTokens label mismatch should log, got: %v", captured)
+	assert.Contains(t, captured[0], `"field"="CacheTotalTokens"`)
+	assert.Contains(t, captured[0], `cpu_kv_cache_size_typo`)
+
+	// Verify healthy "None" label value on a matching label name does NOT log as skipped.
+	paramsValidLabel := &modelServerExtractorParams{
+		DefaultEngine: "vllm",
+		EngineConfigs: []engineConfigParams{{
+			Name:                      "vllm",
+			QueuedRequestsSpec:        "vllm:num_requests_waiting",
+			RunningRequestsSpec:       "vllm:num_requests_running",
+			KVUsageSpec:               "vllm:kv_cache_usage_perc",
+			CacheTotalTokensSpec:      "vllm:kv_offload_config_info",
+			CacheTotalTokensLabelName: "cpu_kv_cache_size_tokens",
+			CacheOffloadDetectionSpec: "vllm:kv_offload_total_bytes_total",
+		}},
+	}
+	extValid, err := newCoreMetricsExtractorPlugin(t.Context(), "core-metrics-extractor", paramsValidLabel)
+	require.NoError(t, err)
+	familiesNone := sourcemetrics.PrometheusMetricMap{
+		"vllm:num_requests_waiting": {Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(0.0)}}}},
+		"vllm:num_requests_running": {Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(0.0)}}}},
+		"vllm:kv_cache_usage_perc":  {Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(0.0)}}}},
+		"vllm:kv_offload_config_info": {
+			Type: dto.MetricType_GAUGE.Enum(),
+			Metric: []*dto.Metric{{
+				Label: []*dto.LabelPair{{Name: proto.String("cpu_kv_cache_size_tokens"), Value: proto.String("None")}},
+				Gauge: &dto.Gauge{Value: ptr.To(1.0)},
+			}},
+		},
+		"vllm:kv_offload_total_bytes_total": {Type: dto.MetricType_COUNTER.Enum(), Metric: []*dto.Metric{{Counter: &dto.Counter{Value: ptr.To(0.0)}}}},
+	}
+	mu.Lock()
+	lines = nil
+	mu.Unlock()
+	require.NoError(t, extValid.Extract(ctx, fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: familiesNone, Endpoint: ep}))
+	mu.Lock()
+	afterNone := append([]string(nil), lines...)
+	mu.Unlock()
+	assert.Empty(t, afterNone, "present None/zero offload metrics must not log as skipped, got: %v", afterNone)
 }
