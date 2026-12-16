@@ -39,7 +39,7 @@ No configuration parameters.
 ## EPP config example
 
 Use the generic `endpoint-attribute-filter` and `endpoint-attribute-scorer`
-to consume the produced attribute. Their `attribute`/`attributeKey` and
+to consume the produced attribute. Their `attributeKey` and
 `producer` parameters must match the pair above; `producer` defaults to the
 core metrics extractor, so it must be set explicitly here.
 
@@ -56,7 +56,7 @@ plugins:
 - type: endpoint-attribute-filter
   name: gpu-utilization-filter
   parameters:
-    attribute: "GPUUtilization"
+    attributeKey: "GPUUtilization"
     producer: "dcgm-extractor"
     onMissing: "Pass"
     fallbackOnEmpty: true

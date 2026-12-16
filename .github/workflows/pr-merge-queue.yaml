@@ -1,7 +1,8 @@
 # Automatically adds open, non-draft PRs to the GitHub merge queue once all required
 # status checks pass, the PR has an APPROVED review decision, and no blocking labels
 # (`hold`, `do-not-merge/hold`, `do-not-merge/work-in-progress`, `needs-rebase`,
-# `re-approve`) are present. Runs on PR/check events and on an hourly schedule to
+# `re-approve`) are present. An approving review on the head commit satisfies `re-approve`, and
+# the label is removed. Runs on PR/check events and on an hourly schedule to
 # catch PRs that missed an event trigger or were evicted from the merge queue.
 
 name: Auto Merge Queue

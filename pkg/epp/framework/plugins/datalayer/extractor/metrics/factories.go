@@ -81,6 +81,9 @@ type (
 		// RankLabelName is the label naming the data-parallel rank of a series. An endpoint
 		// with several ranks behind its port reads only the series of its own rank.
 		RankLabelName string `json:"rankLabelName,omitempty"`
+		// dedupReplicas is set only on built-in engine configs that emit per-worker
+		// replicas for the same logical scheduler shard (not exposed in JSON config).
+		dedupReplicas bool
 	}
 
 	customMetricConfigParams struct {
@@ -187,7 +190,18 @@ var defaultEngineConfigs = []engineConfigParams{
 		// larger than the device pool, and the host pool holds a copy of every
 		// device page, so this gauge alone is the cache's total capacity.
 		CacheTotalTokensSpec: "sglang:hicache_host_total_tokens",
-		RankLabelName:        "dp_rank",
+		// SGLang disaggregated decode workers report the prealloc queue gauge;
+		// unified and prefill-only workers omit it.
+		CustomMetrics: []customMetricConfigParams{
+			{
+				AttributeKey: attrmetrics.SGLangDecodePreallocQueueReqsKey,
+				MetricSpec:   `sglang:num_decode_prealloc_queue_reqs{priority=""}`,
+				Aggregation:  metricAggregationSum,
+				Optional:     true,
+			},
+		},
+		RankLabelName: "dp_rank",
+		dedupReplicas: true,
 	},
 	{
 		Name:                "atom",
@@ -336,6 +350,7 @@ func newCoreMetricsExtractorPlugin(ctx context.Context, name string, params *mod
 			CacheOffloadDetection: engineConfig.CacheOffloadDetectionSpec,
 			CustomMetrics:         customMetrics,
 			RankLabel:             engineConfig.RankLabelName,
+			dedupReplicas:         engineConfig.dedupReplicas,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create mapping for engine %q: %w", engineConfig.Name, err)
