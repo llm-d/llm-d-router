@@ -869,10 +869,10 @@ func initialScanBuf(frameCap int) int {
 // reservation for the generated reply, which the frame cap enforces; echoBytes
 // adds the Responses terminal-frame allowance (see maxFrameBytes); ceiling bounds
 // the content the reply has relayed, held or sent. onFrame, when set, runs after
-// each frame that passes the error and lossy checks and before the ceiling, so a
-// frame that fills a frame of content is sent and released before the held-bytes
-// total is checked; the ceiling still counts that sent content, so sending does
-// not let the reply exceed it. onFrame's error ends the scan.
+// each frame that passes the error, lossy and ceiling checks, so a reply never
+// writes a piece from a frame that then falls back: the ceiling is checked first
+// and counts relayed content, so a flush could not lower it anyway. onFrame's
+// error ends the scan.
 func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStreamSizes, onFrame func() error) error {
 	scanner := bufio.NewScanner(r)
 	// The frame cap follows the relayed-content ceiling, not the smaller one-frame

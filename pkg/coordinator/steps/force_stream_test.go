@@ -3570,9 +3570,9 @@ func requireSameOutcome(t *testing.T, result string, buffered, incremental deliv
 }
 
 // TestForceStreamDelivery_SameReply runs each upstream stream through both
-// deliveries. The reply carries more than a frame of content, so the incremental
-// response commits mid-stream: it has no Content-Length, and is otherwise what
-// buffered delivery writes.
+// deliveries. The reply carries content, so the incremental response commits at
+// its first piece: it has no Content-Length, and is otherwise what buffered
+// delivery writes.
 func TestForceStreamDelivery_SameReply(t *testing.T) {
 	const tokenIDs = "1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234," +
 		"1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234," +
@@ -3689,9 +3689,9 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 }
 
 // TestForceStreamDelivery_SameReplyBeforeCommit covers replies that end, or
-// fail, before an incremental reply's first send, so its response never commits:
-// it falls back, forwards the error, or writes the buffered reply, the same in
-// every byte as buffered delivery, Content-Length included.
+// fail, before any content folds, so its response never commits: it falls back,
+// forwards the error, or writes the buffered reply, the same in every byte as
+// buffered delivery, Content-Length included.
 func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
