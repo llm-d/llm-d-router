@@ -917,16 +917,19 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 		if reassembler.lossyFrame {
 			return errForceStreamLossyFrame
 		}
+		// The ceiling is charged against relayed content, held or already sent, so
+		// an incremental reply cannot relay a stream of unbounded length; for
+		// buffered delivery nothing is released, so this is the held-bytes check.
+		// It runs before the flush so a frame past the ceiling falls back with
+		// nothing written; relayedBytes counts sent content, so flushing first
+		// would not lower the total anyway.
+		if reassembler.relayedBytes() > sizes.ceiling {
+			return errForceStreamCeiling
+		}
 		if onFrame != nil {
 			if err := onFrame(); err != nil {
 				return err
 			}
-		}
-		// The ceiling is charged against relayed content, held or already sent,
-		// so an incremental reply cannot relay a stream of unbounded length; for
-		// buffered delivery nothing is released, so this is the held-bytes check.
-		if reassembler.relayedBytes() > sizes.ceiling {
-			return errForceStreamCeiling
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -1014,12 +1017,14 @@ func forcedReplyPayload(step string, reply *incrementalReply, reassembler *sseRe
 
 // incrementalReply sends a forced reply to the client in pieces as its frames
 // fold. The content accumulates in the reassembler, as it does for buffered
-// delivery, and is sent each time a frame of it (forceStreamFrameBytes) has
-// accumulated, and the rest once the stream ends (see finish). The response
-// commits with the first piece. A reply that ends or fails before then, a
-// reply shorter than a frame among them, takes the buffered delivery's path.
+// delivery. The first content piece is sent as soon as it folds, so the client
+// sees the reply start at the first token; later pieces are sent each time a
+// frame of content (forceStreamFrameBytes) has accumulated, and the rest once
+// the stream ends (see finish). The response commits with the first piece, so
+// the chunked body carries no Content-Length. A reply that ends or fails before
+// any content folds takes the buffered delivery's path, with a Content-Length.
 // Every frame before the commit passed the error and lossy checks buffered
-// delivery applies. A committed reply carries no Content-Length.
+// delivery applies.
 type incrementalReply struct {
 	w              http.ResponseWriter
 	rc             *http.ResponseController
@@ -1032,18 +1037,21 @@ func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *s
 	return &incrementalReply{w: w, rc: http.NewResponseController(w), upstreamHeader: upstreamHeader, stream: newReplyStream(r)}
 }
 
-// flush sends the folded content once a frame of it has accumulated. Content
-// shorter than a frame is not sent here: it waits for the stream to end (see
-// finish), so a reply shorter than one frame reaches the client no earlier
-// than buffered delivery's.
+// flush sends the first content piece as soon as it folds, and later pieces
+// once a frame of content has accumulated.
 func (ir *incrementalReply) flush() error {
-	// Encode every frame so the bytes the reply holds sit in the buffer, then send
-	// once a frame has accumulated. The gate measures the encoded bytes:
-	// encoding/json escapes <, > and & to six bytes each, so the decoded content
-	// pendingBytes reports would understate what the reply holds and the
-	// reservation accounts for.
+	// Encode every frame so the bytes the reply holds sit in the buffer. The gate
+	// measures the encoded bytes: encoding/json escapes <, > and & to six bytes
+	// each, so the decoded content pendingBytes reports would understate what the
+	// reply holds and the reservation accounts for.
 	ir.stream.drain(false)
-	if len(ir.stream.e.buf) < forceStreamFrameBytes {
+	if len(ir.stream.e.buf) == 0 {
+		return nil
+	}
+	// The first piece goes out as soon as it folds, so the client sees the reply
+	// start at the first content byte rather than after a whole frame; later
+	// pieces wait for a frame.
+	if ir.committed && len(ir.stream.e.buf) < forceStreamFrameBytes {
 		return nil
 	}
 	return ir.write()

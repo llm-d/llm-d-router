@@ -3647,6 +3647,17 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 				"[DONE]"),
 		},
 		{
+			// Less than a frame of content, so only the first piece is sent early.
+			name:        "short_reply",
+			path:        reqcommon.PathChatCompletions,
+			body:        deliveryChatBody,
+			incremental: true,
+			stream: sse(
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`,
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}`,
+				"[DONE]"),
+		},
+		{
 			name:        "messages",
 			path:        reqcommon.PathMessages,
 			incremental: true,
@@ -3696,17 +3707,6 @@ func TestForceStreamDelivery_SameReplyBeforeCommit(t *testing.T) {
 			stream: sse(
 				`{"type":"response.output_text.delta","delta":"Hi"}`,
 				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}`),
-			result: coordmetrics.ForceStreamResultForced,
-		},
-		{
-			// Less than a frame of content, so it is sent when the stream ends.
-			name: "short_reply",
-			path: reqcommon.PathChatCompletions,
-			body: deliveryChatBody,
-			stream: sse(
-				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}`,
-				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":"stop"}]}`,
-				"[DONE]"),
 			result: coordmetrics.ForceStreamResultForced,
 		},
 		{
@@ -4260,22 +4260,31 @@ func TestForceStreamIncremental_FramePastCeiling(t *testing.T) {
 	require.Equal(t, deliveryPassthrough, outcome.body)
 }
 
-// TestIncrementalReply_SendsWhenFrameFills verifies content shorter than a frame
-// waits, and is sent once a frame of it has accumulated.
-func TestIncrementalReply_SendsWhenFrameFills(t *testing.T) {
+// TestIncrementalReply_FirstContentSendsThenFrames verifies the first content
+// piece goes out as soon as it folds, so the client sees the reply start, and
+// that later pieces wait until a frame of content has accumulated.
+func TestIncrementalReply_FirstContentSendsThenFrames(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	r := newSSEReassembler(sseShapeChat, 1)
 	reply := newIncrementalReply(recorder, http.Header{}, r)
 	half := strings.Repeat("x", forceStreamFrameBytes/2)
 
-	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
+	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, "Hi")))
 	require.NoError(t, reply.flush())
-	require.False(t, reply.committed, "half a frame waits")
+	require.True(t, reply.committed, "the first content piece is sent at once")
+	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hi`, recorder.Body.String())
 
+	// Less than a frame of further content waits.
 	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
 	require.NoError(t, reply.flush())
-	require.True(t, reply.committed, "a full frame is sent")
-	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"`+half+half, recorder.Body.String())
+	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hi`, recorder.Body.String(),
+		"less than a frame after the first piece waits")
+
+	// A full frame of further content is sent.
+	r.add(frame(t, fmt.Sprintf(`{"choices":[{"index":0,"delta":{"content":%q}}]}`, half)))
+	require.NoError(t, reply.flush())
+	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"message":{"content":"Hi`+half+half, recorder.Body.String(),
+		"a full frame of further content is sent")
 }
 
 // TestForceStreamIncremental_CommittedAppliesForcedUsage guards the usage work

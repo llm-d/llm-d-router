@@ -281,8 +281,9 @@ pipeline:
   # written as buffered delivery writes them.
   # buffered (default) holds the whole reply and writes it once the
   # upstream stream ends, with its Content-Length. incremental sends the
-  # content as it folds, without a Content-Length, each time 16KiB of it has
-  # accumulated, and the rest when the stream ends.
+  # first content as soon as it folds, so the client sees the reply start at
+  # the first token, then each further 16KiB as it accumulates, without a
+  # Content-Length, and the rest when the stream ends.
   # The response commits with the first piece sent. Before that a fault
   # falls back or forwards the upstream error as buffered does; after it the
   # connection is aborted and the request is counted error_after_commit.
