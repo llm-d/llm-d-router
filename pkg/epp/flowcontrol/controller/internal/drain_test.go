@@ -506,3 +506,17 @@ func TestDrainEstimator_PrunesRemovedBands(t *testing.T) {
 	est.syncBusy([]int{0}, reg, false, t1.Add(time.Second))
 	assert.Zero(t, est.retryAfterHint(band10, 10, 100, t1.Add(time.Second)))
 }
+
+// TestDrainEstimator_QueueWaits: a band holding requests projects their dispatches at its pace, a
+// band stalled with no dispatch yet projects its stall, and a band holding nothing is left out.
+func TestDrainEstimator_QueueWaits(t *testing.T) {
+	est, now := seedEstimator(2 * time.Second)
+	reg := newFakeDrainRegistry(map[int]contracts.CapacitySnapshot{0: reqSnap(5, 10, 8, 20), 1: reqSnap(3, 10, 8, 20), 2: reqSnap(0, 10, 8, 20)})
+	est.syncBusy([]int{0, 1, 2}, reg, false, now)
+	now = now.Add(time.Second)
+
+	waits := est.queueWaits([]int{0, 1, 2}, reg, now)
+	assert.InDelta(t, 10, waits[0], 1e-9, "5 dispatches at the 2 s mean")
+	assert.InDelta(t, 3, waits[1], 1e-9, "3 dispatches at the 1 s stall")
+	assert.NotContains(t, waits, 2)
+}
