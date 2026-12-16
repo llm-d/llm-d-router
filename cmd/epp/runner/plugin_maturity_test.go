@@ -19,6 +19,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -27,9 +28,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/yaml"
@@ -42,7 +45,6 @@ const (
 	betaGrandfatherRelPath   = "test/testdata/plugins/beta_grandfather.txt"
 	stableGrandfatherRelPath = "test/testdata/plugins/stable_grandfather.txt"
 	betaMaturityRelPath      = "test/testdata/plugins/beta_maturity.yaml"
-	stableConfigsRelGlob     = "test/testdata/plugins/stable/v*/*.yaml"
 )
 
 type betaMaturityManifest struct {
@@ -68,6 +70,7 @@ type betaMaturityEntry struct {
 //     test/testdata/plugins/stable/v*/<plugin-type>.yaml.
 func TestPluginMaturity(t *testing.T) {
 	metadata := snapshotInTreeRegistryMetadata(t)
+	require.NotEmpty(t, metadata, "expected in-tree plugins to be registered")
 
 	betaGrandfather, err := loadPluginList(filepath.Join(repoRootFromRunner, betaGrandfatherRelPath))
 	require.NoError(t, err, "load %s", betaGrandfatherRelPath)
@@ -105,7 +108,18 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		require.Empty(t, errs)
+	})
+
+	t.Run("promoted_beta_with_aliased_testing_import", func(t *testing.T) {
+		root := t.TempDir()
+		entry := writeValidArtifacts(t, root)
+		mustWriteRepoFile(t, root, entry.BehavioralTest, "package demo\nimport mytest \"testing\"\nfunc TestAliased(t *mytest.T) {}\n")
+		meta := map[string]fwkplugin.PluginMetadata{
+			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
+		}
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
 		require.Empty(t, errs)
 	})
 
@@ -116,7 +130,7 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityStable},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
 		require.Empty(t, errs)
 	})
 
@@ -125,7 +139,7 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			"brand-new-beta": {Type: "brand-new-beta", Stability: fwkplugin.StabilityBeta},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{})
 		require.NotEmpty(t, errs)
 		require.Contains(t, errs[0], "brand-new-beta")
 	})
@@ -135,7 +149,7 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			"brand-new-stable": {Type: "brand-new-stable", Stability: fwkplugin.StabilityStable},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{})
 		require.Len(t, errs, 2)
 	})
 
@@ -151,9 +165,69 @@ func TestValidatePluginMaturity(t *testing.T) {
 			meta,
 			[]string{"deleted-plugin", "demoted-plugin", "promoted-plugin"},
 			[]string{"promoted-plugin"},
-			&betaMaturityManifest{},
+			betaMaturityManifest{},
 		)
 		require.Len(t, errs, 3)
+	})
+
+	t.Run("stale_stable_grandfather_entries_fail", func(t *testing.T) {
+		root := t.TempDir()
+		meta := map[string]fwkplugin.PluginMetadata{
+			"demoted-to-beta": {Type: "demoted-to-beta", Stability: fwkplugin.StabilityBeta},
+		}
+		errs := validatePluginMaturity(
+			root,
+			meta,
+			[]string{"demoted-to-beta"},
+			[]string{"deleted-stable", "demoted-to-beta"},
+			betaMaturityManifest{},
+		)
+		require.Len(t, errs, 2)
+		require.Contains(t, errs[0], "deleted-stable")
+		require.Contains(t, errs[1], "demoted-to-beta")
+	})
+
+	t.Run("stale_beta_maturity_manifest_entries_fail", func(t *testing.T) {
+		root := t.TempDir()
+		deletedEntry := writeValidArtifacts(t, root)
+		deletedEntry.Type = "deleted-manifest-plugin"
+
+		alphaEntry := writeValidArtifacts(t, root)
+		alphaEntry.Type = "demoted-to-alpha"
+
+		meta := map[string]fwkplugin.PluginMetadata{
+			alphaEntry.Type: {Type: alphaEntry.Type, Stability: fwkplugin.StabilityAlpha},
+		}
+		errs := validatePluginMaturity(
+			root,
+			meta,
+			nil,
+			nil,
+			betaMaturityManifest{Plugins: []betaMaturityEntry{alphaEntry, deletedEntry}},
+		)
+		require.Len(t, errs, 2)
+		require.Contains(t, errs[0], "deleted-manifest-plugin")
+		require.Contains(t, errs[1], "demoted-to-alpha")
+	})
+
+	t.Run("unsorted_and_duplicate_grandfather_lists_fail", func(t *testing.T) {
+		root := t.TempDir()
+		meta := map[string]fwkplugin.PluginMetadata{
+			"alpha-beta":   {Type: "alpha-beta", Stability: fwkplugin.StabilityBeta},
+			"zulu-beta":    {Type: "zulu-beta", Stability: fwkplugin.StabilityBeta},
+			"alpha-stable": {Type: "alpha-stable", Stability: fwkplugin.StabilityStable},
+		}
+		mustWriteRepoFile(t, root, "test/testdata/plugins/stable/v1/alpha-stable.yaml", "apiVersion: llm-d.ai/v1\n")
+		errs := validatePluginMaturity(
+			root,
+			meta,
+			[]string{"zulu-beta", "alpha-beta"},
+			[]string{"alpha-stable", "alpha-stable"},
+			betaMaturityManifest{},
+		)
+		require.Len(t, errs, 2)
+		require.Contains(t, errs[0], "sorted alphabetically")
+		require.Contains(t, errs[1], "duplicate entry")
 	})
 
 	t.Run("missing_benchmark_func_fails", func(t *testing.T) {
@@ -163,7 +237,7 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
 		require.Len(t, errs, 1)
 		require.Contains(t, errs[0], "func Benchmark")
 	})
@@ -175,9 +249,103 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
 		require.Len(t, errs, 1)
 		require.Contains(t, errs[0], "func Test")
+	})
+
+	invalidFuncCases := []struct {
+		name     string
+		field    string
+		src      string
+		wantText string
+	}{
+		{
+			name:     "benchmark_wrong_param_type_fails",
+			field:    "benchmark",
+			src:      "package demo\nimport \"testing\"\nfunc BenchmarkFoo(t *testing.T) {}\n",
+			wantText: "func Benchmark",
+		},
+		{
+			name:     "benchmark_lowercase_suffix_fails",
+			field:    "benchmark",
+			src:      "package demo\nimport \"testing\"\nfunc Benchmarkfoo(b *testing.B) {}\n",
+			wantText: "func Benchmark",
+		},
+		{
+			name:     "test_multi_name_non_testing_param_fails",
+			field:    "behavioral_test",
+			src:      "package demo\nimport \"testing\"\nfunc TestHelper(a, b int) {}\n",
+			wantText: "func Test",
+		},
+		{
+			name:     "test_multi_name_testing_param_fails",
+			field:    "behavioral_test",
+			src:      "package demo\nimport \"testing\"\nfunc TestHelper(a, b *testing.T) {}\n",
+			wantText: "func Test",
+		},
+		{
+			name:     "test_non_empty_results_fails",
+			field:    "behavioral_test",
+			src:      "package demo\nimport \"testing\"\nfunc TestHelper(t *testing.T) error { return nil }\n",
+			wantText: "func Test",
+		},
+		{
+			name:     "test_generic_type_params_fails",
+			field:    "behavioral_test",
+			src:      "package demo\nimport \"testing\"\nfunc TestFoo[T any](t *testing.T) {}\n",
+			wantText: "func Test",
+		},
+		{
+			name:     "test_non_stdlib_testing_import_fails",
+			field:    "behavioral_test",
+			src:      "package demo\nimport testing \"example.com/testing\"\nfunc TestFake(t *testing.T) {}\n",
+			wantText: "func Test",
+		},
+	}
+	for _, tc := range invalidFuncCases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			entry := writeValidArtifacts(t, root)
+			if tc.field == "benchmark" {
+				mustWriteRepoFile(t, root, entry.Benchmark, tc.src)
+			} else {
+				mustWriteRepoFile(t, root, entry.BehavioralTest, tc.src)
+			}
+			meta := map[string]fwkplugin.PluginMetadata{
+				entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
+			}
+			errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+			require.Len(t, errs, 1)
+			require.Contains(t, errs[0], tc.wantText)
+		})
+	}
+
+	t.Run("non_test_go_artifact_fails", func(t *testing.T) {
+		root := t.TempDir()
+		entry := writeValidArtifacts(t, root)
+		entry.Benchmark = "pkg/demo/demo_bench.go"
+		mustWriteRepoFile(t, root, entry.Benchmark, "package demo\nimport \"testing\"\nfunc BenchmarkDemo(b *testing.B) {}\n")
+		meta := map[string]fwkplugin.PluginMetadata{
+			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
+		}
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		require.Len(t, errs, 1)
+		require.Contains(t, errs[0], "*_test.go")
+	})
+
+	t.Run("empty_artifact_files_fail", func(t *testing.T) {
+		root := t.TempDir()
+		entry := writeValidArtifacts(t, root)
+		mustWriteRepoFile(t, root, entry.UserGuide, "   \n\t\n")
+		mustWriteRepoFile(t, root, entry.ConfigExample, "")
+		meta := map[string]fwkplugin.PluginMetadata{
+			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
+		}
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		require.Len(t, errs, 2)
+		require.Contains(t, errs[0], "is empty")
+		require.Contains(t, errs[1], "is empty")
 	})
 
 	t.Run("path_traversal_fails", func(t *testing.T) {
@@ -187,7 +355,7 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
 		}
-		errs := validatePluginMaturity(root, meta, nil, nil, &betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		errs := validatePluginMaturity(root, meta, nil, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
 		require.Len(t, errs, 1)
 		require.Contains(t, errs[0], "repo-relative")
 	})
@@ -198,9 +366,58 @@ func TestValidatePluginMaturity(t *testing.T) {
 		meta := map[string]fwkplugin.PluginMetadata{
 			entry.Type: {Type: entry.Type, Stability: fwkplugin.StabilityBeta},
 		}
-		errs := validatePluginMaturity(root, meta, []string{entry.Type}, nil, &betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
+		errs := validatePluginMaturity(root, meta, []string{entry.Type}, nil, betaMaturityManifest{Plugins: []betaMaturityEntry{entry}})
 		require.Len(t, errs, 1)
 		require.Contains(t, errs[0], "both")
+	})
+}
+
+func TestLoadBetaMaturityManifest(t *testing.T) {
+	t.Run("populated_yaml", func(t *testing.T) {
+		root := t.TempDir()
+		mustWriteRepoFile(t, root, betaMaturityRelPath, `plugins:
+  - type: demo-plugin
+    benchmark: pkg/demo/demo_bench_test.go
+    behavioral_test: pkg/demo/demo_test.go
+    user_guide: docs/demo.md
+    config_example: config/demo.yaml
+`)
+		manifest, err := loadBetaMaturityManifest(filepath.Join(root, betaMaturityRelPath))
+		require.NoError(t, err)
+		require.Equal(t, betaMaturityManifest{
+			Plugins: []betaMaturityEntry{
+				{
+					Type:           "demo-plugin",
+					Benchmark:      "pkg/demo/demo_bench_test.go",
+					BehavioralTest: "pkg/demo/demo_test.go",
+					UserGuide:      "docs/demo.md",
+					ConfigExample:  "config/demo.yaml",
+				},
+			},
+		}, manifest)
+	})
+
+	t.Run("comment_only_yaml", func(t *testing.T) {
+		root := t.TempDir()
+		mustWriteRepoFile(t, root, betaMaturityRelPath, "# No promoted plugins yet.\n")
+		manifest, err := loadBetaMaturityManifest(filepath.Join(root, betaMaturityRelPath))
+		require.NoError(t, err)
+		require.Empty(t, manifest.Plugins)
+	})
+
+	t.Run("unknown_key_rejected", func(t *testing.T) {
+		root := t.TempDir()
+		mustWriteRepoFile(t, root, betaMaturityRelPath, `plugins:
+  - type: demo-plugin
+    extra_key: not-allowed
+`)
+		_, err := loadBetaMaturityManifest(filepath.Join(root, betaMaturityRelPath))
+		require.Error(t, err)
+	})
+
+	t.Run("missing_file_fails", func(t *testing.T) {
+		_, err := loadBetaMaturityManifest(filepath.Join(t.TempDir(), betaMaturityRelPath))
+		require.Error(t, err)
 	})
 }
 
@@ -247,16 +464,16 @@ func loadPluginList(path string) ([]string, error) {
 	return entries, nil
 }
 
-func loadBetaMaturityManifest(path string) (*betaMaturityManifest, error) {
+func loadBetaMaturityManifest(path string) (betaMaturityManifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return betaMaturityManifest{}, err
 	}
 	var manifest betaMaturityManifest
 	if err := yaml.UnmarshalStrict(data, &manifest); err != nil {
-		return nil, err
+		return betaMaturityManifest{}, err
 	}
-	return &manifest, nil
+	return manifest, nil
 }
 
 func validatePluginMaturity(
@@ -264,7 +481,7 @@ func validatePluginMaturity(
 	metadata map[string]fwkplugin.PluginMetadata,
 	betaGrandfather []string,
 	stableGrandfather []string,
-	manifest *betaMaturityManifest,
+	manifest betaMaturityManifest,
 ) []string {
 	var errs []string
 
@@ -296,7 +513,7 @@ func validatePluginMaturity(
 	}
 
 	// Verify no stale grandfather or manifest entries.
-	for _, pluginType := range sortedKeys(betaGFSet) {
+	for _, pluginType := range slices.Sorted(maps.Keys(betaGFSet)) {
 		meta, ok := metadata[pluginType]
 		if !ok {
 			errs = append(errs, fmt.Sprintf("%s: stale entry %q is no longer registered (remove it)", betaGrandfatherRelPath, pluginType))
@@ -306,7 +523,7 @@ func validatePluginMaturity(
 			errs = append(errs, fmt.Sprintf("%s: stale entry %q has stability %s, expected Beta (remove it)", betaGrandfatherRelPath, pluginType, meta.Stability))
 		}
 	}
-	for _, pluginType := range sortedKeys(stableGFSet) {
+	for _, pluginType := range slices.Sorted(maps.Keys(stableGFSet)) {
 		meta, ok := metadata[pluginType]
 		if !ok {
 			errs = append(errs, fmt.Sprintf("%s: stale entry %q is no longer registered (remove it)", stableGrandfatherRelPath, pluginType))
@@ -316,7 +533,7 @@ func validatePluginMaturity(
 			errs = append(errs, fmt.Sprintf("%s: stale entry %q has stability %s, expected Stable (remove it)", stableGrandfatherRelPath, pluginType, meta.Stability))
 		}
 	}
-	for _, pluginType := range sortedKeys(manifestSet) {
+	for _, pluginType := range slices.Sorted(maps.Keys(manifestSet)) {
 		meta, ok := metadata[pluginType]
 		if !ok {
 			errs = append(errs, fmt.Sprintf("%s: entry %q is no longer registered", betaMaturityRelPath, pluginType))
@@ -333,7 +550,7 @@ func validatePluginMaturity(
 	}
 
 	// Verify every registered Beta and Stable plugin satisfies its tier requirements.
-	for _, pluginType := range sortedKeys(metadata) {
+	for _, pluginType := range slices.Sorted(maps.Keys(metadata)) {
 		meta := metadata[pluginType]
 		switch meta.Stability {
 		case fwkplugin.StabilityAlpha:
@@ -382,7 +599,7 @@ func validateMaturityEntry(repoRoot string, entry betaMaturityEntry) []string {
 func resolveRepoFile(repoRoot, rel string) (string, error) {
 	trimmed := strings.TrimSpace(rel)
 	if trimmed == "" {
-		return "", fmt.Errorf("path must not be empty")
+		return "", errors.New("path must not be empty")
 	}
 	if filepath.IsAbs(trimmed) {
 		return "", fmt.Errorf("path %q must be repo-relative, not absolute", trimmed)
@@ -418,6 +635,16 @@ func validateNonEmptyRepoFile(repoRoot, rel string) error {
 }
 
 func validateRepoGoTestFunc(repoRoot, rel, funcPrefix string) error {
+	var expectedParamType string
+	switch funcPrefix {
+	case "Benchmark":
+		expectedParamType = "B"
+	case "Test":
+		expectedParamType = "T"
+	default:
+		return fmt.Errorf("unsupported test function prefix %q", funcPrefix)
+	}
+
 	abs, err := resolveRepoFile(repoRoot, rel)
 	if err != nil {
 		return err
@@ -430,19 +657,88 @@ func validateRepoGoTestFunc(repoRoot, rel, funcPrefix string) error {
 	if err != nil {
 		return fmt.Errorf("parse %q: %w", rel, err)
 	}
+
+	testingIdents, hasDotTesting := collectTestingImports(file)
+	if len(testingIdents) == 0 && !hasDotTesting {
+		return fmt.Errorf("file %q must define at least one runnable top-level func %s*(*testing.%s)", rel, funcPrefix, expectedParamType)
+	}
+
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil {
 			continue
 		}
-		if fn.Name.Name == "TestMain" {
-			continue
-		}
-		if strings.HasPrefix(fn.Name.Name, funcPrefix) && fn.Type.Params != nil && len(fn.Type.Params.List) == 1 {
+		if isRunnableGoTestFunc(fn, funcPrefix, expectedParamType, testingIdents, hasDotTesting) {
 			return nil
 		}
 	}
-	return fmt.Errorf("file %q must define at least one top-level func %s*", rel, funcPrefix)
+	return fmt.Errorf("file %q must define at least one runnable top-level func %s*(*testing.%s)", rel, funcPrefix, expectedParamType)
+}
+
+func collectTestingImports(file *ast.File) (map[string]bool, bool) {
+	idents := make(map[string]bool)
+	hasDot := false
+	for _, imp := range file.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || importPath != "testing" {
+			continue
+		}
+		if imp.Name == nil {
+			idents["testing"] = true
+			continue
+		}
+		switch imp.Name.Name {
+		case "_":
+			// Blank imports cannot be referenced in parameter types.
+		case ".":
+			hasDot = true
+		default:
+			idents[imp.Name.Name] = true
+		}
+	}
+	return idents, hasDot
+}
+
+func isRunnableGoTestFunc(
+	fn *ast.FuncDecl,
+	funcPrefix string,
+	expectedParamType string,
+	testingIdents map[string]bool,
+	hasDotTesting bool,
+) bool {
+	name := fn.Name.Name
+	if name == "TestMain" || !strings.HasPrefix(name, funcPrefix) {
+		return false
+	}
+	if len(name) > len(funcPrefix) {
+		r, _ := utf8.DecodeRuneInString(name[len(funcPrefix):])
+		if unicode.IsLower(r) {
+			return false
+		}
+	}
+	if fn.Type.TypeParams != nil || fn.Type.Results.NumFields() > 0 {
+		return false
+	}
+	if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return false
+	}
+	param := fn.Type.Params.List[0]
+	if len(param.Names) > 1 {
+		return false
+	}
+	star, ok := param.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		pkgIdent, ok := x.X.(*ast.Ident)
+		return ok && testingIdents[pkgIdent.Name] && x.Sel.Name == expectedParamType
+	case *ast.Ident:
+		return hasDotTesting && x.Name == expectedParamType
+	default:
+		return false
+	}
 }
 
 func discoverFrozenStablePlugins(repoRoot string) (map[string]bool, error) {
@@ -461,7 +757,7 @@ func indexUniqueNames(items []string, source string) (map[string]struct{}, []str
 	set := make(map[string]struct{}, len(items))
 	var errs []string
 	if !slices.IsSorted(items) {
-		errs = append(errs, fmt.Sprintf("%s: entries must be sorted alphabetically", source))
+		errs = append(errs, source+": entries must be sorted alphabetically")
 	}
 	for _, item := range items {
 		if _, dup := set[item]; dup {
@@ -471,15 +767,6 @@ func indexUniqueNames(items []string, source string) (map[string]struct{}, []str
 		set[item] = struct{}{}
 	}
 	return set, errs
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func mustWriteRepoFile(t *testing.T, root, rel, content string) {

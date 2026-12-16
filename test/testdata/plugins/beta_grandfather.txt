@@ -1,4 +1,4 @@
-# Grandfathered StabilityBeta plugins predating Phase 1 Alpha-to-Beta graduation criteria.
+# Grandfathered StabilityBeta plugins predating the Alpha-to-Beta graduation manifest.
 # Do NOT add new plugins here; new plugins must start at StabilityAlpha and graduate via
 # test/testdata/plugins/beta_maturity.yaml. Remove entries when deleted, demoted, or promoted.
 active-request-scorer
