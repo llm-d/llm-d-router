@@ -55,7 +55,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 	ln := s.HTTPListener
 	var err error
 	if ln == nil {
-		ln, err = net.Listen("tcp", ":"+s.config.Port)
+		ln, err = net.Listen("tcp", net.JoinHostPort(s.config.ListenHost, s.config.Port))
 		if err != nil {
 			s.logger.Error(err, "Failed to start")
 			return err

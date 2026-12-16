@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -101,7 +102,7 @@ func registerDNSMetrics() {
 // MORIIO_METRICS_ADDR env var is a backward-compatible fallback.
 func (s *Server) metricsAddr() string {
 	if s.config.MetricsPort > 0 {
-		return fmt.Sprintf(":%d", s.config.MetricsPort)
+		return net.JoinHostPort(s.config.ListenHost, strconv.Itoa(s.config.MetricsPort))
 	}
 	return strings.TrimSpace(os.Getenv(envMoRIIOMetricsAddr))
 }

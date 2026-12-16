@@ -58,6 +58,7 @@ const (
 
 	// Flags
 	port                      = "port"
+	listenHost                = "listen-host"
 	healthPath                = "health-path"
 	modelServerPort           = "model-server-port"
 	dataParallelSize          = "data-parallel-size"
@@ -123,6 +124,7 @@ const (
 // yamlConfiguration represents structure of YAML configuration for sidecar proxy
 type yamlConfiguration struct {
 	Port                       int      `json:"port,omitempty"`
+	ListenHost                 string   `json:"listen-host,omitempty"`
 	HealthPath                 string   `json:"health-path,omitempty"`
 	ModelServerPort            int      `json:"model-server-port,omitempty"`
 	MooncakeBootstrapPort      int      `json:"mooncake-bootstrap-port,omitempty"`
@@ -289,6 +291,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	// Add Go flags to pflag (for zap options compatibility)
 	fs.AddGoFlagSet(goFlagSet)
 	fs.StringVar(&opts.Port, port, opts.Port, "the port the sidecar is listening on")
+	fs.StringVar(&opts.ListenHost, listenHost, opts.ListenHost, "the address the sidecar's listeners bind to, such as 127.0.0.1; empty (the default) binds every interface")
 	fs.StringVar(&opts.HealthPath, healthPath, opts.HealthPath,
 		"HTTP path for the sidecar's own GET/HEAD health check (200 OK). "+
 			"Setting a path other than /health (e.g. /proxy/health) lets GET/HEAD /health pass through to the local decoder model server. "+
@@ -958,6 +961,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	}
 	if cfg.MetricsPort != 0 && !opts.isFlagSet(metricsPort) {
 		opts.MetricsPort = cfg.MetricsPort
+	}
+	if cfg.ListenHost != "" && !opts.isFlagSet(listenHost) {
+		opts.ListenHost = cfg.ListenHost
 	}
 	if cfg.MetricsCertDir != "" && !opts.isFlagSet(metricsCertDir) {
 		opts.MetricsCertDir = cfg.MetricsCertDir

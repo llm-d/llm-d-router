@@ -819,6 +819,7 @@ the sidecar's outbound connections to the encode, prefill and decode stages.
 
 | Flag | Env var | Values | Default | Description |
 |---|---|---|---|---|
+| `--listen-host` | — | IP address or host name | empty (every interface) | Address the sidecar's listeners bind to: the proxy, each data-parallel rank's proxy, and `--metrics-port`. Set `127.0.0.1` when only a gateway on the same host reaches the sidecar. YAML: `listen-host`. |
 | `--enable-tls` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Enable TLS for the specified stages. Example: `--enable-tls=prefiller,decoder` |
 | `--tls-insecure-skip-verify` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Skip TLS certificate verification for the specified stages. Example: `--tls-insecure-skip-verify=prefiller` |
 | `--enable-prefiller-sampling` | `ENABLE_PREFILLER_SAMPLING` | `true` / `false` | `false` | If true, the prefill instance is selected randomly from the provided prefill host values. |
@@ -869,6 +870,10 @@ chooses the target. That includes any client that reaches the sidecar port witho
 going through the EPP. Behind the EPP, client values of the headers are dropped on
 ingress. A client-supplied `remote_kv_source` is not: `p2p-source-producer` overwrites
 it when it writes a source, and otherwise it reaches vLLM on the decode-only path.
+
+Outside Kubernetes, where there is no InferencePool to check against, a sidecar
+reached only through a gateway on the same host can be bound to loopback with
+`--listen-host=127.0.0.1` so that no other host reaches its port.
 
 Set `--enable-ssrf-protection=true` in deployments reachable by untrusted
 clients. The sidecar then accepts a prefill or encoder target only when it is the

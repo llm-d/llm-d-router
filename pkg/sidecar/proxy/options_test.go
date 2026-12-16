@@ -1851,3 +1851,21 @@ func TestWideEPScenarios(t *testing.T) {
 		require.Contains(t, err.Error(), "dp-size-local")
 	})
 }
+
+func TestListenHostFlag(t *testing.T) {
+	opts := NewOptions()
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	if err := fs.Parse([]string{"--listen-host=127.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if opts.ListenHost != "127.0.0.1" {
+		t.Fatalf("ListenHost = %q, want 127.0.0.1", opts.ListenHost)
+	}
+}
+
+func TestListenHostDefaultsToEveryInterface(t *testing.T) {
+	if host := NewOptions().ListenHost; host != "" {
+		t.Fatalf("default ListenHost = %q, want empty", host)
+	}
+}

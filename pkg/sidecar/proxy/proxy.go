@@ -56,6 +56,9 @@ const (
 type Config struct {
 	// Port is the port the sidecar is listening on.
 	Port string
+	// ListenHost is the address the sidecar's listeners bind to, such as
+	// 127.0.0.1. Empty (the default) binds every interface.
+	ListenHost string
 	// HealthPath is the path of the sidecar's own health check. Empty means "/health".
 	HealthPath string
 	// DecoderURL is the URL of the local decoder (vLLM) instance.
