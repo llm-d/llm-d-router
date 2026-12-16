@@ -149,8 +149,10 @@ func requireVLLMPrompt(t *testing.T, want, got *vllmpb.GenerateRequest) {
 type preparedPromptFixture struct {
 	client, expanded                    *vllmpb.GenerateRequest
 	prompt, legacy, repeated, mediaOnly *vllmpb.PromptInfo
+	endsInMedia, endsInEmbed            *vllmpb.PromptInfo
+	endsInNonEmbed, crossedKeys         *vllmpb.PromptInfo
 	single, full, partial, partialSent  *structpb.Struct
-	blocks, noBlocks                    *structpb.Struct
+	crossedEC, blocks, noBlocks         *structpb.Struct
 }
 
 func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
@@ -183,18 +185,29 @@ func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
 		mediaOnly: &vllmpb.PromptInfo{Media: media},
 	}
 	f.repeated = proto.CloneOf(f.prompt)
-	f.repeated.Media[1].GetFeatures().MmHash = proto.String("hash-1")
+	f.repeated.Media[1].GetFeatures().Identifier = "image-1"
+	// The last prompt token falls inside the second item.
+	f.endsInMedia = proto.CloneOf(f.prompt)
+	f.endsInMedia.Media[1].GetFeatures().Length = 2
+	f.endsInNonEmbed = proto.CloneOf(f.endsInMedia)
+	f.endsInNonEmbed.Media[1].GetFeatures().IsEmbed = []bool{true, false}
+	f.endsInEmbed = proto.CloneOf(f.endsInMedia)
+	f.endsInEmbed.Media[1].GetFeatures().IsEmbed = []bool{false, true}
+	// The second item's identifier equals the first item's mm_hash.
+	f.crossedKeys = proto.CloneOf(f.prompt)
+	f.crossedKeys.Media[1].GetFeatures().Identifier = "hash-1"
 	newStruct := func(m map[string]any) *structpb.Struct {
 		s, err := structpb.NewStruct(m)
 		require.NoError(t, err)
 		return s
 	}
 	desc := map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555}
-	f.single = newStruct(map[string]any{"hash-1": desc})
-	f.full = newStruct(map[string]any{"hash-1": desc, "hash-2": desc})
-	f.partial = newStruct(map[string]any{"hash-1": desc, "other": desc, "hash-2": map[string]any{}})
+	f.single = newStruct(map[string]any{"image-1": desc})
+	f.full = newStruct(map[string]any{"image-1": desc, "hash-2": desc})
+	f.partial = newStruct(map[string]any{"image-1": desc, "other": desc, "hash-2": map[string]any{}})
 	// PreparePrefillECParams drops the empty hash-2 descriptor.
-	f.partialSent = newStruct(map[string]any{"hash-1": desc, "other": desc})
+	f.partialSent = newStruct(map[string]any{"image-1": desc, "other": desc})
+	f.crossedEC = newStruct(map[string]any{"hash-1": desc})
 	f.blocks = newStruct(map[string]any{"remote_block_ids": []any{[]any{1}}})
 	f.noBlocks = newStruct(map[string]any{"remote_host": "10.0.0.2"})
 	return f
@@ -278,6 +291,21 @@ func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
 			wantPrefill: f.client, wantDecode: f.expanded, wantEC: f.partialSent, wantKV: true,
 		},
 		{
+			name: "ends_in_media", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInMedia, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInMedia.Media},
+			wantDecode:  f.client, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "ends_in_embed", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInEmbed, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInEmbed.Media},
+			wantDecode:  f.client, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "ends_in_non_embed", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInNonEmbed, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInNonEmbed.Media},
+			wantDecode:  &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInNonEmbed.Media}, wantEC: f.full, wantKV: true,
+		},
+		{
 			name: "shared_storage", ecName: ec.SharedStorage, kvName: kv.SharedStorage, prompt: f.prompt,
 			wantPrefill: f.expanded, wantDecode: f.client, wantKV: true,
 		},
@@ -331,12 +359,13 @@ func TestVLLMGRPC_PreparedPromptEncodeDecode(t *testing.T) {
 	}{
 		{name: "nixl", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.full, wantDecode: f.expanded, wantEC: f.full},
 		{
-			name: "repeated_hash", ecName: ec.NIXL, prompt: f.repeated, ecOut: f.single,
+			name: "repeated_identifier", ecName: ec.NIXL, prompt: f.repeated, ecOut: f.single,
 			wantDecode: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.repeated.Media}, wantEC: f.single,
 		},
 		{name: "legacy_encoder", ecName: ec.NIXL, prompt: f.legacy, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
 		{name: "missing_ids", ecName: ec.NIXL, prompt: f.mediaOnly, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
 		{name: "partial_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.partial, wantDecode: f.client, wantEC: f.partialSent},
+		{name: "crossed_keys", ecName: ec.NIXL, prompt: f.crossedKeys, ecOut: f.crossedEC, wantDecode: f.client, wantEC: f.crossedEC},
 		{name: "shared_storage", ecName: ec.SharedStorage, prompt: f.prompt, wantDecode: f.expanded},
 	}
 	for _, tc := range tests {

@@ -1132,7 +1132,6 @@ func TestFrameSegmentsAllocations(t *testing.T) {
 
 func TestEncoderSubFrame(t *testing.T) {
 	orig := sampleGenerateRequest(t)
-	orig.MediaIoKwargs = mustStruct(t, map[string]any{"image": "rgb"})
 	scanned, err := ScanGenerateRequest(mustMarshal(t, orig))
 	require.NoError(t, err)
 	items, err := scanned.MediaItems()
@@ -1140,15 +1139,14 @@ func TestEncoderSubFrame(t *testing.T) {
 
 	ec := map[string]any{"consumer": "zmq://x", "items": []map[string]any{{"transfer_id": "t-1"}}}
 	offset := uint64(1)
-	opts := EncoderSubFrameOptions{
+	frame, err := scanned.EncoderSubFrame(EncoderSubFrameOptions{
 		RequestID:        "req-123-mm-2",
 		TokenIDs:         []uint32{128000, 9906, 1917},
 		Item:             items[2],
 		UUIDOverride:     "uuid-override",
 		FeaturesOffset:   &offset,
 		ECTransferParams: ec,
-	}
-	frame, err := scanned.EncoderSubFrame(opts)
+	})
 	require.NoError(t, err)
 
 	want := proto.Clone(orig).(*vllmpb.GenerateRequest)
@@ -1163,12 +1161,6 @@ func TestEncoderSubFrame(t *testing.T) {
 	want.Response = nil
 	want.Kv.KvTransferParamsEncoding = nil
 	want.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: mustStruct(t, map[string]any{"consumer": "zmq://x", "items": []any{map[string]any{"transfer_id": "t-1"}}})}
-	requireProtoEqual(t, want, decodeRequestFrame(t, frame))
-
-	opts.RequestPromptMedia = true
-	frame, err = scanned.EncoderSubFrame(opts)
-	require.NoError(t, err)
-	want.Response = &vllmpb.ResponseOptions{PromptMedia: true}
 	requireProtoEqual(t, want, decodeRequestFrame(t, frame))
 
 	// Minimal request: no stopping, no kv, raw item, empty token list, zero offset drops the field.

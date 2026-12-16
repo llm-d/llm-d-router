@@ -104,7 +104,7 @@ func writeLegOK(t *testing.T, w http.ResponseWriter, phase string, attempt int) 
 		prompt.Media = []*vllmpb.MediaItem{{
 			Modality: vllmpb.Modality_MODALITY_IMAGE,
 			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
-				Identifier: host, MmHash: proto.String(rerunMediaHash), Offset: 1, Length: 2, Kwargs: []byte{0x80},
+				Identifier: rerunMediaHash, MmHash: proto.String(host), Offset: 1, Length: 2, Kwargs: []byte{0x80},
 			}},
 		}}
 		finish.EcTransferParams, err = structpb.NewStruct(map[string]any{
@@ -288,7 +288,7 @@ func TestVLLMGRPCRerun_DecodeUnavailableBeforeFirstToken(t *testing.T) {
 				require.Len(t, prefills, 2)
 				require.Equal(t, []uint32{1, 32000, 32000, 2}, prefills[0].GetTokenIds().GetIds())
 				require.Len(t, prefills[0].GetMedia(), 1)
-				require.Equal(t, attemptHost(gateway.PhaseEncode, 1), prefills[0].GetMedia()[0].GetFeatures().GetIdentifier())
+				require.Equal(t, attemptHost(gateway.PhaseEncode, 1), prefills[0].GetMedia()[0].GetFeatures().GetMmHash())
 				requireVLLMPrompt(t, prefills[0], prefills[1])
 				decodes := gw.requests(gateway.PhaseDecode)
 				require.Len(t, decodes, 2)
@@ -329,7 +329,7 @@ func TestVLLMGRPCRerun_PrefillUnavailable(t *testing.T) {
 			prefills := gw.requests(gateway.PhasePrefill)
 			require.Len(t, prefills, 2)
 			require.Len(t, prefills[1].GetMedia(), 1)
-			require.Equal(t, attemptHost(gateway.PhaseEncode, 2), prefills[1].GetMedia()[0].GetFeatures().GetIdentifier())
+			require.Equal(t, attemptHost(gateway.PhaseEncode, 2), prefills[1].GetMedia()[0].GetFeatures().GetMmHash())
 			require.Equal(t,
 				map[string]any{rerunMediaHash: map[string]any{"remote_host": attemptHost(gateway.PhaseEncode, 2)}},
 				prefills[1].GetKv().GetEcTransferParams().AsMap(),

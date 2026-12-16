@@ -35,7 +35,7 @@ const (
 	MediaNone
 	// MediaMetadataOnly keeps uuid, modality, mime_type, and features
 	// {identifier, offset, length, mm_hash, is_embed} and drops raw_bytes,
-	// data_uri, url, and features.kwargs. Use it for prefill after encode.
+	// data_uri, url, and features.kwargs.
 	MediaMetadataOnly
 )
 
@@ -82,7 +82,14 @@ type legPlan struct {
 	payloadLen      int
 }
 
-func (r *Request) planTail(opts LegOptions, p *legPlan) error {
+func (r *Request) plan(opts LegOptions) (legPlan, error) {
+	var p legPlan
+	var err error
+
+	if opts.RequestID != "" {
+		p.requestIDLen = protowire.SizeTag(reqRequestID) + protowire.SizeBytes(len(opts.RequestID))
+	}
+
 	if opts.RequestPromptTokenIDs {
 		p.responseBodyLen += protowire.SizeTag(respOptPromptTokenIDs) + protowire.SizeVarint(1)
 	}
@@ -98,25 +105,13 @@ func (r *Request) planTail(opts LegOptions, p *legPlan) error {
 		p.tailLen += protowire.SizeTag(reqStopping) + protowire.SizeBytes(p.stopBodyLen)
 	}
 
-	var err error
 	p.kvBodyLen, p.kvStructLen, p.ecStructLen, err = r.kvBodySize(opts.KVTransferParams, opts.ECTransferParams)
 	if err != nil {
-		return err
+		return legPlan{}, err
 	}
 	p.emitKV = r.hasKV || p.kvBodyLen > 0
 	if p.emitKV {
 		p.tailLen += protowire.SizeTag(reqKV) + protowire.SizeBytes(p.kvBodyLen)
-	}
-	return nil
-}
-
-func (r *Request) plan(opts LegOptions) (legPlan, error) {
-	var p legPlan
-	if err := r.planTail(opts, &p); err != nil {
-		return legPlan{}, err
-	}
-	if opts.RequestID != "" {
-		p.requestIDLen = protowire.SizeTag(reqRequestID) + protowire.SizeBytes(len(opts.RequestID))
 	}
 
 	if pp := opts.PreparedPrompt; pp != nil {
@@ -126,7 +121,6 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 		}
 	}
 	// vLLM rejects media_io_kwargs alongside preprocessed features.
-	var err error
 	p.base, err = r.baseSpans(len(p.packed) > 0, len(p.mediaBodies) > 0)
 	if err != nil {
 		return legPlan{}, err
@@ -458,8 +452,6 @@ type EncoderSubFrameOptions struct {
 	UUIDOverride string
 	// FeaturesOffset, when set, replaces features.offset.
 	FeaturesOffset *uint64
-	// RequestPromptMedia requests the encoded item in prompt_info.media.
-	RequestPromptMedia bool
 	// ECTransferParams sets kv.ec_transfer_params when non-empty.
 	ECTransferParams map[string]any
 }
@@ -470,9 +462,13 @@ type EncoderSubFrameOptions struct {
 // stopping, and kv. It sets stopping.max_new_tokens to 1 and keeps the
 // sanitized client kv fields (cache_salt, bypass_prefix_cache).
 func (r *Request) EncoderSubFrame(opts EncoderSubFrameOptions) ([]byte, error) {
-	base, err := r.baseSpans(true, false)
-	if err != nil {
-		return nil, err
+	keptLen := 0
+	for i := 0; i < r.base.count; i++ {
+		n, err := protoscan.SizeWithout(r.base.at(i), reqText, reqTokenIDs)
+		if err != nil {
+			return nil, err
+		}
+		keptLen += n
 	}
 
 	requestIDLen := 0
@@ -484,18 +480,29 @@ func (r *Request) EncoderSubFrame(opts EncoderSubFrameOptions) ([]byte, error) {
 	for _, id := range opts.TokenIDs {
 		packedLen += protowire.SizeVarint(uint64(id))
 	}
-	tokenIDsLen := tokenIDsFieldSize(packedLen)
+	tokenIDsBodyLen := 0
+	if packedLen > 0 {
+		tokenIDsBodyLen = protowire.SizeTag(tokenIDsIDs) + protowire.SizeBytes(packedLen)
+	}
+	tokenIDsLen := protowire.SizeTag(reqTokenIDs) + protowire.SizeBytes(tokenIDsBodyLen)
 
 	mediaBody := opts.Item.RewrittenBody(opts.UUIDOverride, opts.FeaturesOffset)
 	mediaLen := mediaFieldSize(len(mediaBody))
 
-	leg := LegOptions{CapSingleToken: true, RequestPromptMedia: opts.RequestPromptMedia, ECTransferParams: opts.ECTransferParams}
-	var p legPlan
-	if err := r.planTail(leg, &p); err != nil {
+	stopBodyLen, _ := r.stoppingBodySize(true)
+	stopLen := protowire.SizeTag(reqStopping) + protowire.SizeBytes(stopBodyLen)
+
+	kvBodyLen, _, ecStructLen, err := r.kvBodySize(nil, opts.ECTransferParams)
+	if err != nil {
 		return nil, err
 	}
+	kvLen := 0
+	emitKV := r.hasKV || kvBodyLen > 0
+	if emitKV {
+		kvLen = protowire.SizeTag(reqKV) + protowire.SizeBytes(kvBodyLen)
+	}
 
-	payloadLen := requestIDLen + base.bytes + tokenIDsLen + mediaLen + p.tailLen
+	payloadLen := requestIDLen + keptLen + tokenIDsLen + mediaLen + stopLen + kvLen
 	if payloadLen > grpcframe.MaxPayloadLen {
 		return nil, fmt.Errorf("vllmwire: encoder sub-request: %w", grpcframe.ErrTooLarge)
 	}
@@ -505,15 +512,27 @@ func (r *Request) EncoderSubFrame(opts EncoderSubFrameOptions) ([]byte, error) {
 		frame = protowire.AppendTag(frame, reqRequestID, protowire.BytesType)
 		frame = protowire.AppendString(frame, opts.RequestID)
 	}
-	for i := 0; i < base.count; i++ {
-		frame = append(frame, base.at(i)...)
+	for i := 0; i < r.base.count; i++ {
+		frame, _ = protoscan.AppendWithout(frame, r.base.at(i), reqText, reqTokenIDs)
 	}
-	frame = appendTokenIDsHeader(frame, packedLen)
-	for _, id := range opts.TokenIDs {
-		frame = protowire.AppendVarint(frame, uint64(id))
+	frame = protowire.AppendTag(frame, reqTokenIDs, protowire.BytesType)
+	frame = protoscan.AppendLen(frame, tokenIDsBodyLen)
+	if packedLen > 0 {
+		frame = protowire.AppendTag(frame, tokenIDsIDs, protowire.BytesType)
+		frame = protoscan.AppendLen(frame, packedLen)
+		for _, id := range opts.TokenIDs {
+			frame = protowire.AppendVarint(frame, uint64(id))
+		}
 	}
 	frame = protowire.AppendTag(frame, reqMedia, protowire.BytesType)
 	frame = protowire.AppendBytes(frame, mediaBody)
-	frame = r.appendTail(frame, leg, &p)
+	frame = protowire.AppendTag(frame, reqStopping, protowire.BytesType)
+	frame = protoscan.AppendLen(frame, stopBodyLen)
+	frame = r.appendStoppingBody(frame, true)
+	if emitKV {
+		frame = protowire.AppendTag(frame, reqKV, protowire.BytesType)
+		frame = protoscan.AppendLen(frame, kvBodyLen)
+		frame = r.appendKVBody(frame, nil, 0, opts.ECTransferParams, ecStructLen)
+	}
 	return grpcframe.FinishFrame(frame)
 }
