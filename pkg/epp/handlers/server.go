@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -147,7 +148,6 @@ type Director interface {
 	HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext
 	HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext
 	GetRandomEndpoint() *fwkdl.EndpointMetadata
-	GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata
 }
 
 type Datastore interface {
@@ -196,6 +196,19 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 // Exported fields are read and written by the request-control layers (director and
 // admission control). Unexported fields are private to this package.
 type RequestContext struct {
+	// AnswerStatus, when set after HandleRequest, is the status of a bodiless
+	// immediate response sent to the caller in place of forwarding the request.
+	// The handler sends each answer with the conditional-decode contract: gRPC
+	// status FAILED_PRECONDITION and outcome "deferred" on
+	// llm_d_epp_request_outcome_total. A second use of AnswerStatus must first
+	// carry these two values with the answer.
+	AnswerStatus envoyTypePb.StatusCode
+	// AnswerReason says why the EPP answers. It is the reason label of the
+	// deferred outcome on llm_d_epp_request_outcome_total.
+	AnswerReason string
+	// answered reports that the AnswerStatus response reached Envoy.
+	answered bool
+
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
@@ -385,6 +398,13 @@ type Response struct {
 	duplicateInbound sets.Set[string]
 	inboundPopulated bool
 }
+
+// HasAnswer reports whether the EPP answers the caller itself in place of
+// forwarding the request to a model server.
+func (r *RequestContext) HasAnswer() bool {
+	return r.AnswerStatus != envoyTypePb.StatusCode_Empty
+}
+
 type streamRequestState int
 
 const (
@@ -566,6 +586,8 @@ func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCau
 	switch {
 	case reqCtx.requestState == requestEvicted:
 		return fwkrh.TerminationCauseEvicted
+	case reqCtx.answered:
+		return fwkrh.TerminationCauseAnswered
 	case reqCtx.requestState == requestResponseProcessingSkipped:
 		return fwkrh.TerminationCauseNotObserved
 	case ctxErr != nil:
@@ -573,6 +595,21 @@ func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCau
 	default:
 		return fwkrh.TerminationCauseError
 	}
+}
+
+// sendImmediateResponse sends resp, which ends the request at Envoy. A send that fails on a
+// cancelled stream returns the context error. Any other failure is logged and returned as
+// an Unknown status.
+func sendImmediateResponse(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, logger logr.Logger, resp *extProcPb.ProcessingResponse) error {
+	if err := srv.Send(resp); err != nil {
+		if ctx.Err() == context.Canceled {
+			logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
+			return ctx.Err()
+		}
+		logger.Error(err, "Send failed")
+		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+	}
+	return nil
 }
 
 // grpcStatusFromTrailers returns the grpc-status value the response trailers
@@ -604,7 +641,12 @@ const (
 	outcomeEvicted   = "evicted"
 	outcomeCancelled = "cancelled"
 	outcomeFailed    = "failed"
+	outcomeDeferred  = "deferred"
 )
+
+// AnswerReasonCacheMiss is the AnswerReason of a conditional-decode request
+// that no decode worker can serve from its KV cache.
+const AnswerReasonCacheMiss = "cache_miss"
 
 // requestOutcome reports how a request ended. ok is false when the EPP did not
 // see the ending: no body was received, or the route skipped response processing.
@@ -629,6 +671,8 @@ func requestOutcome(reqCtx *RequestContext, err, ctxErr error) (outcome, reason 
 		return outcomeFailed, errcommon.CanonicalCode(err), true
 	case reqCtx.responseStatusCode != "":
 		return outcomeFailed, reqCtx.responseStatusCode, true
+	case reqCtx.answered:
+		return outcomeDeferred, reqCtx.AnswerReason, true
 	case reqCtx.responseComplete:
 		if reqCtx.TerminationCause == fwkrh.TerminationCauseError {
 			return outcomeFailed, errcommon.ModelServerError, true
@@ -1091,6 +1135,28 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					}
 				}
 
+				if reqCtx.HasAnswer() {
+					recordRequestProcessing()
+					// TargetPod stays set and the response is not marked complete, so the
+					// deferred cleanup releases per-request plugin state on return, with
+					// TerminationCauseAnswered. request_total does not count the answer.
+					// Envoy applies grpc_status to a gRPC request only. Without it Envoy
+					// derives UNKNOWN from the HTTP status, which a gRPC caller reads as a
+					// failure.
+					resp := envoy.BuildImmediateResponse(reqCtx.AnswerStatus, nil, nil,
+						&extProcPb.GrpcStatus{Status: uint32(codes.FailedPrecondition)})
+					if sendErr := sendImmediateResponse(ctx, srv, logger, resp); sendErr != nil {
+						// A cancelled stream ends as cancelled, so it is not a request error.
+						if !errors.Is(sendErr, context.Canceled) {
+							err = sendErr
+						}
+						return sendErr
+					}
+					reqCtx.answered = true
+					logger.V(logutil.DEFAULT).Info("Answered request without forwarding", "status", reqCtx.AnswerStatus, "reason", reqCtx.AnswerReason)
+					return nil
+				}
+
 				// After scheduling, look up the eviction channel for eviction support.
 				// Setting evictCh from nil to a real channel dynamically enables the
 				// eviction case in the main select.
@@ -1291,15 +1357,7 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 	if err != nil {
 		return err
 	}
-	if err := srv.Send(resp); err != nil {
-		if ctx.Err() == context.Canceled {
-			logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
-			return ctx.Err()
-		}
-		logger.Error(err, "Send failed")
-		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
-	}
-	return nil
+	return sendImmediateResponse(ctx, srv, logger, resp)
 }
 
 // finishResponse ensures all post-response logic, such as metric recording

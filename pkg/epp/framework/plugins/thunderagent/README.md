@@ -32,7 +32,7 @@ cannot drift apart:
 | scheduling profile (`Scorer`) | pin a session to the pod that holds its KV; abstain otherwise |
 | `flowControl.saturationDetector` | refresh the per-pod ledger each dispatch cycle; reports unsaturated, because the controller's own gate would also block admitted sessions' turns, except for an empty pool, which reads 1.0 so queued requests wait for a pod |
 | `defaultPriorityBand.fairnessPolicyRef` | the admission gate |
-| request lifecycle (`PreRequest`, `ResponseBody`) | token accounting, pod binding |
+| request lifecycle (`RequestHeader`, `RequestAbandoned`, `PreRequest`, `ResponseBody`) | pending-turn tracking, token accounting, pod binding |
 
 Ledger: each session's KV footprint is the larger of the
 `usage.total_tokens` of its last completed turn and the sum of the byte

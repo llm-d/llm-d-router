@@ -244,7 +244,7 @@ var (
 					"The fallback outcomes and error_ceiling take the non-forced pass-through (with a vLLM gRPC worker, error_ceiling fails the request); when the forced attempt already "+
 					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
 					"error_upstream and error_transport are also classified generically by step_errors_total. "+
-					"A conditional-decode probe the worker defers (HTTP 204 or 412) records no outcome; decode records the request's.",
+					"A conditional-decode probe the router defers (HTTP 204 or 412) records no outcome; decode records the request's.",
 				compbasemetrics.ALPHA),
 		},
 		forceStreamLabels,

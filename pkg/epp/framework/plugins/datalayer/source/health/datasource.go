@@ -73,6 +73,10 @@ type healthDatasourceParams struct {
 	// Interval is the probe period (e.g. "2s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
+	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
+	// probe URL, such as the data-parallel ranks of one model server, share one
+	// probe per TTL. Must be shorter than Interval. Empty disables sharing.
+	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
 // NewHTTPHealthDataSource constructs a health data source with the given
@@ -108,9 +112,14 @@ func HealthDataSourceFactory(name string, parameters *json.Decoder, _ fwkplugin.
 		return nil, err
 	}
 
+	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	if err != nil {
+		return nil, err
+	}
+
 	// Probe the model server's inference address, not MetricsHost, which some
 	// discovery modes point at a separate metrics listener.
-	opts := []http.Option{http.WithUseInferenceEndpoint(), intervalOpt, proxyOpt}
+	opts := []http.Option{http.WithUseInferenceEndpoint(), intervalOpt, proxyOpt, sharedOpt}
 	if cfg.Port != nil {
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}

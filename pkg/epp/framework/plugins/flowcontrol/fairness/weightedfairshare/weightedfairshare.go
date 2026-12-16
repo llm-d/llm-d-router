@@ -31,11 +31,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
 
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
-	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -120,6 +118,11 @@ type weightedFairShare struct {
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
 	state sync.Map // flowcontrol.FlowKey -> *flowState
 
+	// Keyed by band priority and kept here rather than in the band's PolicyState, so the floor
+	// lives as long as the flow state it is compared with. A band that is removed and provisioned
+	// again gets a new PolicyState, while its flows keep their virtual service until the idle TTL.
+	floors sync.Map // int -> *minVirtualService
+
 	// Unix-nano time of the last idle sweep, run from Pick.
 	lastSweep atomic.Int64
 
@@ -186,8 +189,22 @@ type minVirtualService struct {
 	virtualService float64
 }
 
-// NewState returns the band's minVirtualService.
-func (p *weightedFairShare) NewState(_ context.Context) any { return &minVirtualService{} }
+// NewState returns nil: the band's minVirtualService is kept by the policy, keyed by priority.
+func (p *weightedFairShare) NewState(_ context.Context) any { return nil }
+
+func (p *weightedFairShare) floorFor(priority int) *minVirtualService {
+	if v, ok := p.floors.Load(priority); ok {
+		if floor, ok := v.(*minVirtualService); ok {
+			return floor
+		}
+	}
+	candidate := &minVirtualService{}
+	actual, _ := p.floors.LoadOrStore(priority, candidate)
+	if floor, ok := actual.(*minVirtualService); ok {
+		return floor
+	}
+	return candidate
+}
 
 // Pick serves the flow with the smallest virtual service (charged cost divided by weight), with
 // head wait as the tie-break. Candidates below the band's minVirtualService are first raised to
@@ -199,11 +216,7 @@ func (p *weightedFairShare) Pick(
 	if band == nil {
 		return nil, nil //nolint:nilnil
 	}
-	minVS, ok := band.PolicyState().(*minVirtualService)
-	if !ok || minVS == nil {
-		return nil, fmt.Errorf("invalid state type for %s policy: expected *minVirtualService, got %T",
-			WeightedFairShareFairnessPolicyType, band.PolicyState())
-	}
+	minVS := p.floorFor(band.Priority())
 	minVS.mu.Lock()
 	defer minVS.mu.Unlock()
 
@@ -249,29 +262,7 @@ func (p *weightedFairShare) ResponseBody(
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
-	promptTokens := response.Usage.PromptTokens
-	completionTokens := response.Usage.CompletionTokens
-	if completionTokens <= 0 && response.StreamedEvents > 0 {
-		completionTokens = response.StreamedEvents
-		// The token producer runs after flow control, so the policy cannot declare
-		// TokenizedPrompt as a dependency. At end of stream the body carries its count when one ran.
-		if promptTokens <= 0 && request.Body != nil {
-			promptTokens = request.Body.TokenizedRequest.TokenCount()
-		}
-	} else if promptTokens <= 0 && completionTokens <= 0 && response.ResponseSizeBytes > 0 && !isErrorResponse(response.Headers) {
-		// A response no parser reads, such as one on a passthrough route, reports neither usage nor
-		// events. Its observed size stands in for the output, and the request size for the prompt
-		// when no tokenized prompt exists. An error response is not charged, since its body is not output.
-		completionTokens = max(response.ResponseSizeBytes/fwkrequest.BytesPerToken, 1)
-		// A negative reported count must not reduce the cost when no prompt size is known.
-		promptTokens = 0
-		if request.Body != nil {
-			promptTokens = request.Body.TokenizedRequest.TokenCount()
-		}
-		if promptTokens <= 0 && request.RequestSizeBytes > 0 {
-			promptTokens = max(request.RequestSizeBytes/fwkrequest.BytesPerToken, 1)
-		}
-	}
+	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
 	cost := p.cfg.CostPerRequest +
 		p.cfg.CostPerInputToken*float64(promptTokens) +
 		p.cfg.CostPerOutputToken*float64(completionTokens)
@@ -281,22 +272,6 @@ func (p *weightedFairShare) ResponseBody(
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
 	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
 	setFlowGauge(p.vserviceGauge, key, vs)
-}
-
-// isErrorResponse reports whether the response headers carry a status other than a 2xx HTTP
-// status or an OK gRPC status. A status that is not a number counts as an error.
-func isErrorResponse(headers map[string]string) bool {
-	status := headers[reqcommon.PseudoHeaderStatus]
-	if status == "" {
-		status = headers[reqcommon.HeaderStatus]
-	}
-	if status != "" {
-		if code, err := strconv.Atoi(status); err != nil || code < 200 || code >= 300 {
-			return true
-		}
-	}
-	grpcStatus := headers[grpcframe.HeaderStatus]
-	return grpcStatus != "" && grpcStatus != grpcframe.StatusOK
 }
 
 // flowState is one flow's virtual service; lastSeen drives idle pruning.
