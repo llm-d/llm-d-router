@@ -198,7 +198,7 @@ func WithWorkerProtocol(protocol string) Option {
 }
 
 type Server struct {
-	frontend                     *httputil.ReverseProxy
+	frontendProxy                *httputil.ReverseProxy
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -283,7 +283,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}
-		s.frontend = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
+		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
 	}
 
 	r := chi.NewRouter()
