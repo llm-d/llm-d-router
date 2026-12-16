@@ -565,12 +565,26 @@ func (ds *datastore) pruneSchedulerAttempts(stale staleSeries) {
 // overlapped an in-flight delete that removed the entry before deregistering the collector,
 // or the collector failed to start), the endpoint is untracked and the caller must retry.
 func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMetadata, stale *staleSeries) (bool, error) {
+	replaced := false
 	for {
 		if existing, ok := ds.pods.Load(meta.ID); ok {
 			ep := existing.(fwkdl.Endpoint)
 			old := ep.GetMetadata()
 			if old.Equal(meta) {
 				return false, nil
+			}
+			if old.Address != meta.Address && !replaced {
+				// A new address under the same ID is a different server. Release the old
+				// endpoint so that plugins drop the state they keep for it, then register
+				// the new one through the create path below. This is done at most once per
+				// call so that the loop always ends: if a concurrent upsert stores another
+				// address meanwhile, the metadata is applied in place as before.
+				replaced = true
+				if ds.pods.CompareAndDelete(meta.ID, existing) {
+					ds.podsVersion.Add(1)
+					ds.releaseEndpoint(ep, stale)
+				}
+				continue
 			}
 			if schedulerAttemptKeyOf(old) != schedulerAttemptKeyOf(meta) {
 				// An in-place change of name, namespace or port leaves the old series behind.
