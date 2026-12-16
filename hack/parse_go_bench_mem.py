@@ -43,9 +43,8 @@ def parse_go_bench_mem(text):
     seen_pkgs = set()
 
     for line in (text or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("pkg:"):
-            current_pkg = stripped[4:].strip()
+        if line.startswith("pkg:"):
+            current_pkg = line[4:].strip()
             if current_pkg:
                 seen_pkgs.add(current_pkg)
             continue

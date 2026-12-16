@@ -207,12 +207,65 @@ class InferencePerfExtractionTests(unittest.TestCase):
             self.assertAlmostEqual(record["client_metrics"]["tpot_ms"]["p50"], 10.0)
             self.assertAlmostEqual(record["client_metrics"]["throughput"]["requests_per_sec"], 9.5112)
 
+    def test_run_benchmark_prefers_succeeded_pod_after_retry_and_falls_back(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            job_path = tmp_dir / "job.yaml"
+            job_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "config": {"server": {"base_url": "http://old:80"}},
+                        "token": {"hfSecret": {"name": "old", "key": "old"}},
+                        "job": {"serviceAccountName": "old"},
+                    }
+                )
+            )
+            out_job_path = tmp_dir / "temp-job-values.yaml"
+            real_open = open
+
+            def local_open(path, *args, **open_kwargs):
+                if os.fspath(path) == "/tmp/temp-job-values.yaml":
+                    path = out_job_path
+                return real_open(path, *args, **open_kwargs)
+
+            def fake_run_cmd_retry(cmd, check=True):
+                if "--field-selector=status.phase=Succeeded" in cmd:
+                    return perf.subprocess.CompletedProcess(cmd, 0, stdout="inference-perf-job-retry2\n", stderr="")
+                if "get pods" in cmd:
+                    return perf.subprocess.CompletedProcess(cmd, 0, stdout="inference-perf-job-failed1\n", stderr="")
+                return perf.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(perf, "open", local_open, create=True),
+                mock.patch.object(perf, "print"),
+                mock.patch.object(perf, "run_cmd", side_effect=fake_run_cmd_retry),
+            ):
+                pod = perf.run_benchmark("test-ns", str(job_path), "/chart", "my-release")
+            self.assertEqual(pod, "inference-perf-job-retry2")
+
+            def fake_run_cmd_fallback(cmd, check=True):
+                if "--field-selector=status.phase=Succeeded" in cmd:
+                    return perf.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "get pods" in cmd:
+                    return perf.subprocess.CompletedProcess(cmd, 0, stdout="inference-perf-job-first\n", stderr="")
+                return perf.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(perf, "open", local_open, create=True),
+                mock.patch.object(perf, "print"),
+                mock.patch.object(perf, "run_cmd", side_effect=fake_run_cmd_fallback),
+            ):
+                pod = perf.run_benchmark("test-ns", str(job_path), "/chart", "my-release")
+            self.assertEqual(pod, "inference-perf-job-first")
+
 
 class ClientMetricsTrendTests(unittest.TestCase):
     TARGET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "targets", "optimized-baseline-job1.yaml")
     CONFIG = trend.load_trend_config(TARGET)
 
-    def make_record(self, day, with_client=True, ttft_p95=95.0, rps=9.5):
+    def make_record(self, day, with_client=True, ttft_p95=95.0, rps=9.5, success_rate_pct=100.0, success_count=3000, failure_count=0):
         record = {
             "schema_version": trend.RUN_RECORD_SCHEMA_VERSION,
             "test_name": self.CONFIG.target_id,
@@ -233,7 +286,7 @@ class ClientMetricsTrendTests(unittest.TestCase):
                 "tpot_ms": {"p50": 10.0, "p95": 16.0, "p99": 19.0, "mean": 11.0},
                 "itl_ms": {"p50": 10.0, "p95": 15.0, "p99": 18.0},
                 "throughput": {"requests_per_sec": rps, "output_tokens_per_sec": rps * 1000.0},
-                "requests": {"success_count": 3000, "failure_count": 0, "success_rate_pct": 100.0},
+                "requests": {"success_count": success_count, "failure_count": failure_count, "success_rate_pct": success_rate_pct},
             }
         return record
 
@@ -258,6 +311,56 @@ class ClientMetricsTrendTests(unittest.TestCase):
         by_name = {m["name"]: m for m in verdict["metrics"]}
         self.assertEqual(by_name["client TTFT p95 (ms)"]["verdict"], "over threshold, report only")
         self.assertEqual(by_name["client throughput (req/s)"]["verdict"], "over threshold, report only")
+
+    def test_zero_percent_success_rate_is_preserved_and_flagged(self):
+        zero_summary = {
+            "successes": {
+                "count": 0,
+                "latency": {},
+                "throughput": {"requests_per_sec": 0.0, "output_tokens_per_sec": 0.0},
+            },
+            "failures": {"count": 10},
+        }
+        with mock.patch.object(perf.sys, "stderr", io.StringIO()):
+            extracted = perf.extract_client_metrics(zero_summary)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted["requests"], {"success_count": 0, "failure_count": 10, "success_rate_pct": 0.0})
+
+        records = [self.make_record(day, with_client=True) for day in range(9, 16)]
+        for day in (16, 17):
+            rec = self.make_record(day, with_client=False)
+            rec["client_metrics"] = extracted
+            records.append(rec)
+        verdict = trend.evaluate(records, self.CONFIG)
+        by_name = {m["name"]: m for m in verdict["metrics"]}
+        self.assertEqual(by_name["client success rate (%)"]["tonight"], 0.0)
+        self.assertEqual(by_name["client success rate (%)"]["previous"], 0.0)
+        self.assertAlmostEqual(by_name["client success rate (%)"]["delta"], -1.0)
+        self.assertEqual(by_name["client success rate (%)"]["verdict"], "over threshold, report only")
+        self.assertEqual(by_name["client throughput (req/s)"]["tonight"], 0.0)
+        self.assertEqual(by_name["client throughput (req/s)"]["verdict"], "over threshold, report only")
+
+        # Non-client metrics continue to treat 0 as missing data, and negative client_metrics values remain invalid.
+        negative_record = self.make_record(18, with_client=True, success_rate_pct=-1.0)
+        success_metric = next(m for m in self.CONFIG.metrics if m.name == "client success rate (%)")
+        self.assertIsNone(trend.metric_value(negative_record, success_metric))
+        zero_sched = self.make_record(18, with_client=True)
+        zero_sched["scheduler_latency_ms"]["p95"] = 0
+        sched_metric = next(m for m in self.CONFIG.metrics if m.name == "scheduler p95 latency (ms)")
+        self.assertIsNone(trend.metric_value(zero_sched, sched_metric))
+
+    def test_zero_baseline_guard_returns_no_data_without_zero_division(self):
+        baseline_records = [
+            self.make_record(day, with_client=True, rps=0.0, success_rate_pct=0.0, success_count=0, failure_count=10)
+            for day in range(9, 16)
+        ]
+        candidate = self.make_record(17, with_client=True, rps=9.5, success_rate_pct=100.0, success_count=3000, failure_count=0)
+        success_metric = next(m for m in self.CONFIG.metrics if m.name == "client success rate (%)")
+        result = trend.compare_metric(success_metric, baseline_records, candidate, self.CONFIG.min_baseline_runs)
+        self.assertEqual(result["verdict"], "no data")
+        self.assertEqual(result["tonight"], 100.0)
+        self.assertIsNone(result["baseline"])
+        self.assertIsNone(result["delta"])
 
 
 if __name__ == "__main__":

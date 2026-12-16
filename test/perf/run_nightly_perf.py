@@ -567,6 +567,12 @@ def run_benchmark(ns, job_values_path, chart_path, release_name, service_name=No
     print(f"Found benchmark job pod: {job_pod_name}. Waiting for completion...")
     run_cmd(f"kubectl wait --for=condition=complete job/inference-perf-job -n {ns} --timeout=60m")
     print("Benchmark job completed.")
+    res = run_cmd(
+        f"kubectl get pods -n {ns} -l app=inference-perf --field-selector=status.phase=Succeeded -o jsonpath='{{.items[0].metadata.name}}'",
+        check=False,
+    )
+    if res.returncode == 0 and (res.stdout or "").strip():
+        job_pod_name = res.stdout.strip()
     return job_pod_name
 
 

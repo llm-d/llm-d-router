@@ -103,6 +103,21 @@ class ParseGoBenchMemTests(unittest.TestCase):
         self.assertEqual(len(allocs_entries), 1)
         self.assertEqual(allocs_entries[0]["value"], 2.0)
 
+    def test_ignores_indented_pkg_lines_from_test_logs(self):
+        output = (
+            "pkg: github.com/llm-d/llm-d-router/pkg/epp/handlers\n"
+            "    foo_test.go:12: pkg: fake\n"
+            "    pkg: fake\n"
+            "BenchmarkReal-8\t100\t10 ns/op\t64 B/op\t1 allocs/op\n"
+        )
+        bytes_entries, allocs_entries = parser.parse_go_bench_mem(output)
+        self.assertEqual(len(bytes_entries), 1)
+        self.assertEqual(bytes_entries[0]["name"], "BenchmarkReal")
+        self.assertEqual(bytes_entries[0]["value"], 64.0)
+        self.assertEqual(len(allocs_entries), 1)
+        self.assertEqual(allocs_entries[0]["name"], "BenchmarkReal")
+        self.assertEqual(allocs_entries[0]["value"], 1.0)
+
     def test_cli_writes_json_and_github_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
