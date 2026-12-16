@@ -279,13 +279,26 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   echo "Test case ${key} passed validation."
 done
 
-echo "Verifying an invalid image digest fails the render..."
-for bad_digest in "sha256:abc" "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef" "not-a-digest"; do
-  if ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway \
-      --set router.epp.image.digest="${bad_digest}" > /dev/null 2>&1; then
-    echo "Invalid router.epp.image.digest ${bad_digest} rendered without an error"
+# Fails unless rendering the chart fails with <message> in the error.
+# Usage: expect_reject <chart> <message> <helm args...>
+expect_reject() {
+  local chart="$1" message="$2"
+  shift 2
+  if "${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" "$@" > /dev/null 2> "${TEMP_DIR}/reject.log"; then
+    echo "Helm template (${chart}) unexpectedly succeeded: $*"
     exit 1
   fi
+  if ! grep -Fq -- "${message}" "${TEMP_DIR}/reject.log"; then
+    echo "Helm template (${chart}) failed for '$*' without '${message}':"
+    cat "${TEMP_DIR}/reject.log"
+    exit 1
+  fi
+}
+
+echo "Verifying an invalid image digest fails the render..."
+for bad_digest in "sha256:abc" "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef" "not-a-digest"; do
+  expect_reject llm-d-router-gateway "router.epp.image.digest must be" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest="${bad_digest}"
 done
 
 echo "Verifying latency predictor service mode keeps EPP config checksum and scheduling..."
@@ -919,90 +932,31 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
 done
 
 echo "Running llm-d-router-standalone negative validation tests..."
-missing_endpoint_selector_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.inferencePool.create=false --set router.modelServers.type=vllm --set 'router.modelServers.targetPorts[0].number=8000' >/dev/null"
-echo "Executing: ${missing_endpoint_selector_command}"
-if eval "${missing_endpoint_selector_command}"; then
-  echo "Helm template unexpectedly succeeded for inferencePool.create=false without modelServers.matchLabels"
-  exit 1
-fi
+standalone_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
+agentgateway_args=(--set router.proxy.proxyType=agentgateway "${standalone_args[@]}" --set 'router.modelServers.targetPorts[0].number=8000')
 
-invalid_proxy_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.proxyType=bogus >/dev/null"
-echo "Executing: ${invalid_proxy_command}"
-if eval "${invalid_proxy_command}"; then
-  echo "Helm template unexpectedly succeeded for invalid proxyType"
-  exit 1
-fi
-
-invalid_latency_predictor_mode_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.latencyPredictor.mode=bogus >/dev/null"
-echo "Executing: ${invalid_latency_predictor_mode_command}"
-if eval "${invalid_latency_predictor_mode_command}"; then
-  echo "Helm template unexpectedly succeeded for invalid latencyPredictor.mode"
-  exit 1
-fi
-
-deprecated_agentgateway_service_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.proxyType=agentgateway --set router.proxy.agentgateway.service.name=foo >/dev/null"
-echo "Executing: ${deprecated_agentgateway_service_command}"
-if eval "${deprecated_agentgateway_service_command}"; then
-  echo "Helm template unexpectedly succeeded for deprecated agentgateway.service configuration"
-  exit 1
-fi
-
-unsupported_agentgateway_llm_d_router_gateway_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=true --set router.modelServers.matchLabels.app=llm-instance-gateway >/dev/null"
-echo "Executing: ${unsupported_agentgateway_llm_d_router_gateway_command}"
-if eval "${unsupported_agentgateway_llm_d_router_gateway_command}"; then
-  echo "Helm template unexpectedly succeeded for unsupported agentgateway createInferencePool=true configuration"
-  exit 1
-fi
-
-unsupported_agentgateway_listener_port_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.proxy.proxyType=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000' --set 'router.extraServicePorts[0].name=proxy' --set 'router.extraServicePorts[0].port=9000' --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=9000' >/dev/null"
-echo "Executing: ${unsupported_agentgateway_listener_port_command}"
-if eval "${unsupported_agentgateway_listener_port_command}"; then
-  echo "Helm template unexpectedly succeeded without an agentgateway listener Service port named http"
-  exit 1
-fi
-
-mismatched_agentgateway_listener_target_port_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.proxy.proxyType=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set 'router.modelServers.targetPorts[0].number=8000' --set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=9000' --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=9001' >/dev/null"
-echo "Executing: ${mismatched_agentgateway_listener_target_port_command}"
-if eval "${mismatched_agentgateway_listener_target_port_command}"; then
-  echo "Helm template unexpectedly succeeded for an agentgateway listener targetPort that does not match port"
-  exit 1
-fi
-
-invalid_failopen_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.failOpen=notabool >/dev/null"
-echo "Executing: ${invalid_failopen_command}"
-if eval "${invalid_failopen_command}"; then
-  echo "Helm template unexpectedly succeeded for non-boolean router.proxy.failOpen"
-  exit 1
-fi
-
-invalid_priority_routing_enabled_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set-string router.proxy.priorityRouting.enabled=false >/dev/null"
-echo "Executing: ${invalid_priority_routing_enabled_command}"
-if eval "${invalid_priority_routing_enabled_command}"; then
-  echo "Helm template unexpectedly succeeded for non-boolean router.proxy.priorityRouting.enabled"
-  exit 1
-fi
-
-invalid_priority_routing_health_checking_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set-string router.epp.flags.health-checking=false >/dev/null"
-echo "Executing: ${invalid_priority_routing_health_checking_command}"
-if eval "${invalid_priority_routing_health_checking_command}"; then
-  echo "Helm template unexpectedly succeeded for non-boolean router.epp.flags.health-checking with priority routing"
-  exit 1
-fi
-
-invalid_tokenizer_flavor_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.flavor=invalid >/dev/null"
-echo "Executing: ${invalid_tokenizer_flavor_command}"
-if eval "${invalid_tokenizer_flavor_command}"; then
-  echo "Helm template unexpectedly succeeded for invalid router.tokenizer.flavor"
-  exit 1
-fi
-
+expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' \
+  --set router.inferencePool.create=false --set router.modelServers.type=vllm --set 'router.modelServers.targetPorts[0].number=8000'
+expect_reject llm-d-router-standalone 'router.proxy.proxyType must be one of' "${standalone_args[@]}" --set router.proxy.proxyType=bogus
+expect_reject llm-d-router-standalone 'router.latencyPredictor.mode must be one of' "${standalone_args[@]}" --set router.latencyPredictor.mode=bogus
+expect_reject llm-d-router-standalone 'router.proxy.agentgateway is no longer supported' \
+  "${standalone_args[@]}" --set router.proxy.proxyType=agentgateway --set router.proxy.agentgateway.service.name=foo
+expect_reject llm-d-router-standalone 'router.inferencePool.create=false is required when proxyType=agentgateway' \
+  --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=true --set router.modelServers.matchLabels.app=llm-instance-gateway
+expect_reject llm-d-router-standalone 'must contain exactly one port named "http"' "${agentgateway_args[@]}" \
+  --set 'router.extraServicePorts[0].name=proxy' --set 'router.extraServicePorts[0].port=9000' --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=9000'
+expect_reject llm-d-router-standalone 'targetPort must be omitted, "9000", or "http"' "${agentgateway_args[@]}" \
+  --set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=9000' --set 'router.extraServicePorts[0].protocol=TCP' --set 'router.extraServicePorts[0].targetPort=9001'
+expect_reject llm-d-router-standalone 'router.proxy.failOpen must be a boolean' "${standalone_args[@]}" --set router.proxy.failOpen=notabool
+expect_reject llm-d-router-standalone 'priorityRouting.enabled must be a boolean' \
+  "${standalone_args[@]}" --set router.proxy.mode=service --set-string router.proxy.priorityRouting.enabled=false
+expect_reject llm-d-router-standalone 'router.epp.flags.health-checking must be a boolean' \
+  "${standalone_args[@]}" --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set-string router.epp.flags.health-checking=false
+expect_reject llm-d-router-standalone 'router.tokenizer.flavor must be one of' \
+  "${standalone_args[@]}" --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.flavor=invalid
 for label_path in router.epp.podLabels.llm-d-router-standalone router.proxy.podLabels.llm-d-router-proxy; do
-  invalid_pod_labels_command="${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set ${label_path}=override"
-  echo "Executing: ${invalid_pod_labels_command}"
-  if eval "${invalid_pod_labels_command}"; then
-    echo "Helm template unexpectedly succeeded for chart-owned label ${label_path}"
-    exit 1
-  fi
+  expect_reject llm-d-router-standalone 'must not set chart-owned label' \
+    "${standalone_args[@]}" --set router.proxy.mode=service --set "${label_path}=override"
 done
 
 echo "Verifying llm-d-router-standalone extra flags render as --flag=value..."
@@ -1057,10 +1011,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     fi
   done
   for bad_metrics_port in 0 -1 65536 abc; do
-    if ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway --set "router.epp.metricsDataSource.port=${bad_metrics_port}" >/dev/null 2>&1; then
-      echo "${chart} accepted invalid router.epp.metricsDataSource.port=${bad_metrics_port}"
-      exit 1
-    fi
+    expect_reject "${chart}" 'router.epp.metricsDataSource.port must be' \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway --set "router.epp.metricsDataSource.port=${bad_metrics_port}"
   done
 done
 
@@ -1771,10 +1723,8 @@ for expected in 'address: "collector.example"' 'port_value: 4318' 'service_name:
     exit 1
   fi
 done
-if ${HELM} template proxy-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.tracing.enabled=true --set router.tracing.otelExporterEndpoint= >/dev/null 2>&1; then
-  echo "Helm template unexpectedly succeeded for Envoy tracing without a collector endpoint"
-  exit 1
-fi
+expect_reject llm-d-router-standalone 'router.proxy.tracing.enabled requires' \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.tracing.enabled=true --set router.tracing.otelExporterEndpoint=
 envoy_tracing_agentgateway_output="${TEMP_DIR}/llm-d-router-standalone-envoy-tracing-agentgateway-render.yaml"
 ${HELM} template ag-trace ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --set router.proxy.proxyType=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.tracing.enabled=true > "${envoy_tracing_agentgateway_output}"
 if grep -q -- 'envoy.tracers.opentelemetry\|otel_collector' "${envoy_tracing_agentgateway_output}"; then
@@ -2345,12 +2295,12 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 
-  for override in config-file=/config/other.yaml config-text=inline watch-config-file=false; do
-    if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "router.epp.flags.${override}" >/dev/null 2>&1; then
-      echo "${chart}: watchConfigFile must reject the conflicting EPP flag ${override}"
-      exit 1
-    fi
+  for override in config-file=/config/other.yaml config-text=inline; do
+    expect_reject "${chart}" 'remove the config-file and config-text flag overrides' \
+      "${reload_args[@]}" --set "router.epp.flags.${override}"
   done
+  expect_reject "${chart}" 'router.epp.flags.watch-config-file conflicts with router.epp.watchConfigFile' \
+    "${reload_args[@]}" --set router.epp.flags.watch-config-file=false
 
   for env_source in epp latency-predictor latency-predictor-padded-name; do
     case "${env_source}" in
@@ -2383,12 +2333,10 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     echo "${chart}: watchConfigFile must support the bundled config"
     exit 1
   fi
-  if "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
+  expect_reject "${chart}" 'router.epp.watchConfigFile requires a bundled config' \
+    --set router.modelServers.matchLabels.app=test-app \
     --set router.epp.watchConfigFile=true --set router.epp.pluginsConfigFile=raw.yaml \
-    --set-json 'router.epp.pluginsCustomConfig={"raw.yaml":"apiVersion: llm-d.ai/v1"}' >/dev/null 2>&1; then
-    echo "${chart}: watchConfigFile must reject a raw selected config"
-    exit 1
-  fi
+    --set-json 'router.epp.pluginsCustomConfig={"raw.yaml":"apiVersion: llm-d.ai/v1"}'
 done
 
 reload_chart="${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
