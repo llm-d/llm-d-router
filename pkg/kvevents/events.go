@@ -16,6 +16,8 @@ package kvevents
 
 import (
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // KVCacheSpecKind identifies vLLM KV cache group semantics.
@@ -57,6 +59,9 @@ type EventBatch struct {
 	Timestamp        float64
 	Events           []GenericEvent
 	DataParallelRank *int
+	// SkippedTags holds the tag of each event the adapter dropped because it
+	// does not know the tag.
+	SkippedTags []string
 }
 
 // RawMessage holds the raw transport-level data from a received pub/sub message.
@@ -70,14 +75,18 @@ type RawMessage struct {
 	Payload []byte
 	// SourceEndpoint is the serving endpoint associated with the subscriber.
 	SourceEndpoint string
+	// PodIdentifier is the subscriber key passed to EnsureSubscriber and CleanupSubscriber.
+	PodIdentifier string
+	// subscriberMetrics guards decode-error writes after the receiver exits.
+	subscriberMetrics *metrics.SubscriberMetrics
 	// reset clears the message's pod before later messages on the same queue.
 	reset bool
 	// retire marks a final reset: the source endpoint has no subscribers left.
 	retire bool
 	// resync limits a reset or batch to the consumers that requested a resync.
 	resync bool
-	// resyncAbort marks a resync reset that drops a partial rebuild.
-	resyncAbort bool
+	// replayed marks batches delivered from a snapshot rebuild.
+	replayed bool
 	// SpanContext links processing back to the span that received the message,
 	// bridging the worker-queue boundary. Only the span identity crosses, never
 	// the subscriber's context: a subscriber reconnect cancels that context, and
@@ -124,6 +133,10 @@ type BlockStoredEvent struct {
 	KVCacheSpecKind KVCacheSpecKind
 	// KVCacheSpecSlidingWindowSize carries the SWA window size when applicable.
 	KVCacheSpecSlidingWindowSize *int
+	// MaskMMTokens reports that this engine replaces multimodal placeholder
+	// tokens with content-derived pad sentinels in KV events, so request hashing
+	// must mask labeled multimodal spans to kvblock.CanonicalMMToken.
+	MaskMMTokens bool
 }
 
 // Type returns the event type.

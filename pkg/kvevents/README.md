@@ -21,6 +21,11 @@ engines.
 - **Subscription.** A ZMQ subscriber receives messages from the engine pods.
   `SubscriberManager` maintains one subscription per engine endpoint and tears
   them down as pods come and go.
+  Subscribers sharing an identifier retain the same metric series across
+  replacement, including across managers. Removal releases a receiver's metric
+  reference after its receive loop exits. Queued decode failures use the
+  receiver's metric handle and cannot recreate series after release. The final
+  release deletes the series.
 - **Decoding.** Each message is parsed by the engine adapter for its topic,
   producing canonical block-stored / block-removed / all-blocks-cleared events.
 - **Worker pool.** `Pool` fans messages out to workers keyed by a sharding key
@@ -30,6 +35,18 @@ engines.
   model in the pod's KV-events topic and the engine hash, so pods of different
   models keep separate mappings even when their engines report the same block
   hashes.
+- **Partial-block anchors.** An engine whose blocks are smaller than the
+  canonical block and divide it evenly (SGLang with `--page-size 1`, for
+  example) can store a block whose parent ends mid canonical block. The pool
+  keeps, per pod and engine block, the request key of the last completed
+  canonical block and the tokens after it, so such a store continues the chain
+  from those tokens. An anchor lives until the engine removes the block on
+  every device tier that announced it, or the pod is cleared. A store whose
+  parent has no anchor, such as one stored before the pool started on a
+  persisted index, resumes from the request key the index maps the parent
+  to. The index maps one only to an engine block that ends a canonical block,
+  so a store whose unanchored parent ends mid canonical block is skipped.
+  Engine block sizes that do not divide the canonical block are not anchored.
 - **Reference-count dedup.** A dedup filter reference-counts block hashes so a
   removal is forwarded to the index only once no remaining announcement
   references the block, preventing premature eviction of blocks that multiple

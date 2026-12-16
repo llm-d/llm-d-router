@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -181,7 +183,8 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 	params := base()
 	params[steps.ParamKVConnector] = "kv-shared-storage"
 	params[steps.ParamECConnector] = "ec-shared-storage"
-	params["use_openai_format"] = true
+	params[config.ParamWorkerFormat] = config.WorkerFormatPassthrough
+	params[config.ParamUseOpenAIFormat] = true
 	_, err := New(nil, params)
 	require.NoError(t, err)
 }
@@ -513,16 +516,18 @@ func TestAsyncBrokerWaitDeliversResult(t *testing.T) {
 	require.NoError(t, err)
 	key := resultKey("team-a", "req-test-1")
 	require.NoError(t, rdb.LPush(t.Context(), key, string(res)).Err())
+	require.NoError(t, rdb.Expire(t.Context(), key, time.Hour).Err())
 
 	err = step.Execute(t.Context(), reqCtx)
 	require.True(t, errors.Is(err, pipeline.ErrPipelineDone))
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "chat.completion")
 
-	// Delivered on the held connection: the mailbox is reclaimed.
-	exists, err := rdb.Exists(t.Context(), key).Result()
+	// Delivery shrinks the mailbox to the grace window, which other attached
+	// waiters and retries read within.
+	ttl, err := rdb.TTL(t.Context(), key).Result()
 	require.NoError(t, err)
-	assert.Equal(t, int64(0), exists)
+	assert.Equal(t, resultFetchGraceTTL, ttl)
 }
 
 func TestAsyncBrokerWaitDeliversStoredError(t *testing.T) {
@@ -605,6 +610,11 @@ func TestAsyncBrokerWaitDeliversStoredError(t *testing.T) {
 			assert.Equal(t, tc.wantCode, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 			assert.Equal(t, tc.wantStatus, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.wantBody)
+
+			// The first delivery of an error leaves it the wait floor.
+			ttl, err := rdb.TTL(t.Context(), resultKey("team-a", "req-test-1")).Result()
+			require.NoError(t, err)
+			assert.Equal(t, 5*time.Second, ttl)
 		})
 	}
 }
@@ -634,6 +644,26 @@ func TestAsyncBrokerWaitDeadlineAnswersTimeout(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, errors.Is(err, pipeline.ErrPipelineDone), "want a step error, got %v", err)
 	assert.Equal(t, coordmetrics.ErrorCodeUpstream5xx, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+	assert.GreaterOrEqual(t, time.Since(start), time.Second)
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
+}
+
+// TestAsyncBrokerWaitHugeCapAnswersTimeout checks that a wait_cap_seconds too
+// large for a time.Duration does not wrap negative and end the hold at once
+// with a 202: the request deadline is shorter, so the hold must end in a 504.
+func TestAsyncBrokerWaitHugeCapAnswersTimeout(t *testing.T) {
+	step, _ := newAsyncTestStep(t, map[string]any{
+		"wait_cap_seconds": int64(math.MaxInt64),
+		"timeouts":         map[string]any{"wait": map[string]any{"default_seconds": 1}},
+	})
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+		map[string]string{defaultModeHeader: "wait", defaultTenantHeader: "team-a"})
+
+	start := time.Now()
+	err := step.Execute(t.Context(), reqCtx)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, pipeline.ErrPipelineDone), "want a step error, got %v", err)
 	assert.GreaterOrEqual(t, time.Since(start), time.Second)
 	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
 	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
@@ -921,9 +951,8 @@ func TestWriteResultReportsWriteFailure(t *testing.T) {
 	}
 }
 
-// TestAsyncBrokerUndeliveredErrorResultIsRetained covers the cleanup paths
-// that reclaim the mailbox only after confirmed delivery: a stored error
-// result whose body write fails must stay fetchable by id.
+// TestAsyncBrokerUndeliveredErrorResultIsRetained covers a stored error
+// result whose body write fails: it must stay fetchable by id.
 func TestAsyncBrokerUndeliveredErrorResultIsRetained(t *testing.T) {
 	seed := func(t *testing.T, rdb *redis.Client, id string) string {
 		t.Helper()
@@ -953,6 +982,10 @@ func TestAsyncBrokerUndeliveredErrorResultIsRetained(t *testing.T) {
 		assert.Equal(t, coordmetrics.ErrorCodeUpstream4xx, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		assert.Equal(t, http.StatusTooManyRequests, w.status)
 		assertRetained(t, rdb, key)
+		// An undelivered result keeps its full TTL.
+		ttl, err := rdb.TTL(t.Context(), key).Result()
+		require.NoError(t, err)
+		assert.Equal(t, time.Hour, ttl)
 	})
 
 	t.Run("fetch with zero grace", func(t *testing.T) {
@@ -1118,4 +1151,19 @@ func TestAsyncBrokerRetryReattaches(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "chat.completion")
 		assert.Equal(t, int64(0), queueLen(t, rdb), "no enqueue for a completed request")
 	})
+}
+
+// TestAsyncBrokerConfigHugeSecondsDoNotOverflow checks that very large
+// fetch_grace_seconds and wait_cap_seconds values are clamped instead of
+// wrapping to a negative time.Duration.
+func TestAsyncBrokerConfigHugeSecondsDoNotOverflow(t *testing.T) {
+	huge := int64(math.MaxInt64)
+	cfg := &asyncBrokerConfig{FetchGraceSeconds: &huge, WaitCapSeconds: huge}
+
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.fetchGrace())
+	assert.Equal(t, cfg.fetchGrace(), cfg.waitGrace())
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.waitCap())
+
+	assert.Equal(t, time.Duration(0), (&asyncBrokerConfig{}).waitCap())
+	assert.Equal(t, 30*time.Second, (&asyncBrokerConfig{WaitCapSeconds: 30}).waitCap())
 }

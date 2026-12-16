@@ -57,9 +57,6 @@ const (
 	TTFTSLOHeaderKey = metadata.TTFTSLOHeaderKey
 	// TPOTSLOHeaderKey is the header key for the TPOT SLO.
 	TPOTSLOHeaderKey = metadata.TPOTSLOHeaderKey
-
-	// ExperimentalDefaultPrefillProfile is the default profile name for prefill endpoints in disaggregated serving.
-	ExperimentalDefaultPrefillProfile = "prefill"
 )
 
 // PredictedLatency is the latency data provider plugin. It handles:
@@ -102,8 +99,6 @@ func (pl *PredictedLatency) endpointInFlightLoad(endpoint fwksched.Endpoint) (*a
 	}
 	return nil, false
 }
-
-const maxDebugDumpEndpoints = 100
 
 var _ plugin.StateDumper = &PredictedLatency{}
 
@@ -185,7 +180,7 @@ func (pl *PredictedLatency) snapshotState() predictedLatencyState {
 	state := predictedLatencyState{
 		Endpoints:       make([]endpointPredictedLatencyState, 0, len(endpoints)),
 		TotalEndpoints:  len(endpoints),
-		MaxEndpoints:    maxDebugDumpEndpoints,
+		MaxEndpoints:    plugin.MaxDebugDumpEndpoints,
 		TrackedRequests: trackedRequests,
 	}
 	for id, a := range endpoints {
@@ -202,8 +197,8 @@ func (pl *PredictedLatency) snapshotState() predictedLatencyState {
 		}
 		return state.Endpoints[i].Endpoint < state.Endpoints[j].Endpoint
 	})
-	if len(state.Endpoints) > maxDebugDumpEndpoints {
-		state.Endpoints = state.Endpoints[:maxDebugDumpEndpoints]
+	if len(state.Endpoints) > plugin.MaxDebugDumpEndpoints {
+		state.Endpoints = state.Endpoints[:plugin.MaxDebugDumpEndpoints]
 		state.Truncated = true
 	}
 
@@ -416,6 +411,9 @@ type predictedLatencyCtx struct {
 
 	ttftSLO    float64
 	avgTPOTSLO float64
+	// elapsedMs is the time from the request's arrival at the EPP until its
+	// predictions returned, which counts against its TTFT SLO.
+	elapsedMs float64
 
 	predictionsForScheduling map[string]endpointPredictionResult
 
@@ -429,13 +427,18 @@ type predictedLatencyCtx struct {
 
 func newPredictedLatencyContext(request *fwksched.InferenceRequest) *predictedLatencyCtx {
 	inputTokenCount := 0
+	incomingModelName := ""
 	if request.Body != nil {
 		if tp := request.Body.TokenizedRequest; tp != nil {
 			inputTokenCount = tp.TokenCount()
 		}
+		// Body.Model is the model the client asked for. A rewrite changes TargetModel
+		// and the payload but not Body.Model, so this is the director's IncomingModelName.
+		incomingModelName = request.Body.Model
 	}
 	return &predictedLatencyCtx{
 		targetModel:                    request.TargetModel,
+		incomingModelName:              incomingModelName,
 		inputTokenCount:                inputTokenCount,
 		lastSeenMetrics:                make(map[string]*fwkdl.Metrics),
 		prefixCacheScoresForEndpoints:  make(map[string]float64),
@@ -443,6 +446,15 @@ func newPredictedLatencyContext(request *fwksched.InferenceRequest) *predictedLa
 		inFlightLoadForEndpoints:       make(map[string]inFlightLoadSnapshot),
 		predictionsForScheduling:       make(map[string]endpointPredictionResult),
 	}
+}
+
+// msSinceReceived returns the time from the request's arrival at the EPP to t, in
+// milliseconds. It is 0 when the request carries no received time.
+func msSinceReceived(request *fwksched.InferenceRequest, t time.Time) float64 {
+	if request.ReceivedTimestamp.IsZero() {
+		return 0
+	}
+	return float64(t.Sub(request.ReceivedTimestamp)) / float64(time.Millisecond)
 }
 
 func (pl *PredictedLatency) getPredictedLatencyContextForRequest(request *fwksched.InferenceRequest) (*predictedLatencyCtx, error) {

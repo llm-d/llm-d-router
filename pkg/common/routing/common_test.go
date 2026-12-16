@@ -447,3 +447,48 @@ func TestRankPort(t *testing.T) {
 		})
 	}
 }
+
+func TestParseDataParallelRank(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		want   int
+		wantOK bool
+	}{
+		{"rank 0", "0", 0, true},
+		{"positive rank", "2", 2, true},
+		{"whitespace trimmed", " 3 ", 3, true},
+		{"empty", "", 0, false},
+		{"none sentinel", NoDataParallelRank, 0, false},
+		{"negative", "-1", 0, false},
+		{"non-integer", "one", 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := ParseDataParallelRank(tt.raw)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("ParseDataParallelRank(%q) = %d, %v, want %d, %v", tt.raw, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestExtractHost(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"10.244.1.100:8000", "10.244.1.100"},
+		{"valid-pod:8000", "valid-pod"},
+		{"valid-pod", "valid-pod"},
+		{"[::1]:8000", "::1"},
+		{"::1", "::1"},
+		{"http://10.0.0.5:8000", "10.0.0.5"},
+		{"https://pod.ns.svc:8443", "pod.ns.svc"},
+	}
+	for _, tt := range tests {
+		if got := ExtractHost(tt.input); got != tt.want {
+			t.Errorf("ExtractHost(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}

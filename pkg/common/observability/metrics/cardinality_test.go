@@ -107,6 +107,7 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 		in       string
 		want     string
 		overflow bool
+		pinned   bool
 	}
 	tests := []struct {
 		name  string
@@ -119,7 +120,7 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 			{in: "b", want: OverflowValue, overflow: true},
 			{in: "a", want: "a"},
 			{in: OverflowValue, want: OverflowValue},
-			{in: "pinned", want: "pinned"},
+			{in: "pinned", want: "pinned", pinned: true},
 		}},
 		{name: "literal overflow value after the cap fills", steps: []step{
 			{in: "a", want: "a"},
@@ -135,6 +136,9 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 				got, overflow := b.BoundWithOverflow(s.in)
 				require.Equal(t, s.want, got, "value %q", s.in)
 				require.Equal(t, s.overflow, overflow, "overflow for %q", s.in)
+				got, pinned := b.BoundWithPinned(s.in)
+				require.Equal(t, s.want, got, "value %q", s.in)
+				require.Equal(t, s.pinned, pinned, "pin for %q", s.in)
 			}
 		})
 	}
@@ -187,4 +191,97 @@ func TestFairnessIDLimitPinsDefaultFlow(t *testing.T) {
 
 	SetFairnessIDLabelLimit(0)
 	require.Equal(t, OverflowValue, BoundFairnessID(request.DefaultFairnessID))
+}
+
+// An operator-configured fairness ID stays visible once client IDs fill the cap
+// and takes no cap slot, whether it is pinned before or after the limit is set.
+func TestPinFairnessID(t *testing.T) {
+	resetFairnessPins(t)
+
+	SetFairnessIDLabelLimit(1)
+	PinFairnessID("configured")
+	require.Equal(t, "first", BoundFairnessID("first"), "pin does not consume the cap slot")
+	require.Equal(t, OverflowValue, BoundFairnessID("second"))
+	got, overflow := BoundFairnessIDWithOverflow("configured")
+	require.Equal(t, "configured", got)
+	require.False(t, overflow)
+
+	// Startup builds plugins, which pin, before it applies the flag's limit.
+	SetFairnessIDLabelLimit(1)
+	require.Equal(t, "first", BoundFairnessID("first"))
+	require.Equal(t, OverflowValue, BoundFairnessID("second"))
+	require.Equal(t, "configured", BoundFairnessID("configured"))
+
+	// A limit of 0 turns per-ID labels off for pinned IDs too.
+	SetFairnessIDLabelLimit(0)
+	require.Equal(t, OverflowValue, BoundFairnessID("configured"))
+	PinFairnessID("pinned-at-zero")
+	require.Equal(t, OverflowValue, BoundFairnessID("pinned-at-zero"))
+
+	// A pin made at 0 takes effect once the limit is raised.
+	SetFairnessIDLabelLimit(1)
+	require.Equal(t, "first", BoundFairnessID("first"))
+	require.Equal(t, "pinned-at-zero", BoundFairnessID("pinned-at-zero"))
+}
+
+// A fairness ID that equals the overflow value is not pinned, so it still counts
+// as overflow once the cap is full.
+func TestPinFairnessIDSkipsOverflowValue(t *testing.T) {
+	resetFairnessPins(t)
+
+	SetFairnessIDLabelLimit(1)
+	PinFairnessID(OverflowValue)
+	require.Equal(t, "first", BoundFairnessID("first"))
+	_, overflow := BoundFairnessIDWithOverflow(OverflowValue)
+	require.True(t, overflow)
+}
+
+// PinFairnessID records only IDs the cap can emit as their own label value.
+func TestPinFairnessIDIgnoresUnemittableIDs(t *testing.T) {
+	resetFairnessPins(t)
+
+	SetFairnessIDLabelLimit(1)
+	long := strings.Repeat("a", MaxLabelValueLength+1)
+	for _, id := range []string{"", OverflowValue, long, "bad-\xff"} {
+		PinFairnessID(id)
+	}
+	require.Equal(t, 0, PinnedFairnessIDCount())
+	require.Equal(t, OverflowValue, BoundFairnessID(long))
+}
+
+// FairnessIDAdmitted reports the IDs that keep their own label and takes no cap slot itself.
+func TestFairnessIDAdmitted(t *testing.T) {
+	resetFairnessPins(t)
+
+	SetFairnessIDLabelLimit(1)
+	PinFairnessID("configured")
+	require.False(t, FairnessIDAdmitted("probe"), "an ID not seen yet is not admitted")
+	require.Equal(t, "first", BoundFairnessID("first"), "checking an ID takes no cap slot")
+	require.Equal(t, OverflowValue, BoundFairnessID("second"))
+
+	require.True(t, FairnessIDAdmitted("first"), "an ID holding a cap slot is admitted")
+	require.False(t, FairnessIDAdmitted("second"), "an ID the cap folded is not admitted")
+	require.True(t, FairnessIDAdmitted("configured"), "a pinned ID is admitted without a cap slot")
+}
+
+// PinnedFairnessIDCount counts each pinned ID once.
+func TestPinnedFairnessIDCountCountsDistinctIDs(t *testing.T) {
+	resetFairnessPins(t)
+
+	PinFairnessID("a")
+	PinFairnessID("a")
+	PinFairnessID("b")
+	require.Equal(t, 2, PinnedFairnessIDCount())
+}
+
+// resetFairnessPins drops the pins a test made, which otherwise last for the
+// rest of the test binary.
+func resetFairnessPins(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		fairnessPinsMu.Lock()
+		fairnessPins = map[string]struct{}{}
+		fairnessPinsMu.Unlock()
+		SetFairnessIDLabelLimit(DefaultFairnessIDLabelLimit)
+	})
 }

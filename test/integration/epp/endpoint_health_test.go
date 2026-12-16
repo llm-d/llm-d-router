@@ -94,7 +94,7 @@ func setupHealthHarness(t *testing.T, configText string) (*eppharness.TestHarnes
 	}
 	h := eppharness.NewTestHarness(t.Context(), t, eppharness.WithStandardMode(), eppharness.WithConfigText(configText)).WithBaseResources()
 	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
-	return h, "192.168.1.2:8000", types.NamespacedName{Namespace: h.Namespace, Name: "pod-1-rank-0"}
+	return h, churnSecondAddr, types.NamespacedName{Namespace: h.Namespace, Name: "pod-1-rank-0"}
 }
 
 // routeAndRespond sends one request and answers it with the status that
@@ -103,6 +103,15 @@ func routeAndRespond(t *testing.T, h *eppharness.TestHarness, respond func(endpo
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	client, endpoint := sendRouted(ctx, t, h)
+	answer(t, client, respond(endpoint))
+	return endpoint
+}
+
+// sendRouted sends one request and returns its stream and the endpoint the EPP
+// picked.
+func sendRouted(ctx context.Context, t *testing.T, h *eppharness.TestHarness) (extProcPb.ExternalProcessor_ProcessClient, string) {
+	t.Helper()
 	client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(ctx)
 	require.NoError(t, err)
 
@@ -115,8 +124,12 @@ func routeAndRespond(t *testing.T, h *eppharness.TestHarness, respond func(endpo
 	require.NotEmpty(t, endpoint, "request headers response must set the destination endpoint")
 	_, err = client.Recv()
 	require.NoError(t, err)
+	return client, endpoint
+}
 
-	status := respond(endpoint)
+// answer completes a routed request with a response of the given status.
+func answer(t *testing.T, client extProcPb.ExternalProcessor_ProcessClient, status string) {
+	t.Helper()
 	body := `{"error":{"message":"upstream unavailable"}}`
 	if status == "200" {
 		body = `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"hi","role":"assistant"}}],"model":"` +
@@ -126,11 +139,10 @@ func routeAndRespond(t *testing.T, h *eppharness.TestHarness, respond func(endpo
 		require.NoError(t, client.Send(req))
 	}
 	for range 2 {
-		_, err = client.Recv()
+		_, err := client.Recv()
 		require.NoError(t, err)
 	}
 	require.NoError(t, client.CloseSend())
-	return endpoint
 }
 
 func respondOK(string) string { return "200" }
@@ -259,6 +271,74 @@ func TestEndpointHealth_FailedResponsesEject(t *testing.T) {
 		return routeAndRespond(t, h, respond) == failingAddr
 	}, ejection+10*time.Second, 50*time.Millisecond, "the endpoint was not readmitted after the ejection")
 	assert.InDelta(t, readmissionsBefore+1, healthCounter(t, "llm_d_epp_endpoint_health_readmissions_total", "response"), 0)
+}
+
+// routeAndHold sends one request. When the EPP picks stalledAddr, it answers
+// with the headers of a streaming response and nothing else, as a server whose
+// engine has stopped does, and keeps the stream open until the test ends. Any
+// other endpoint answers 200. It reports whether the request was held.
+func routeAndHold(t *testing.T, h *eppharness.TestHarness, stalledAddr string) bool {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	client, endpoint := sendRouted(ctx, t, h)
+	if endpoint != stalledAddr {
+		defer cancel()
+		answer(t, client, "200")
+		return false
+	}
+	t.Cleanup(cancel)
+	for _, req := range ReqResponseOnly(map[string]string{"content-type": "text/event-stream", ":status": "200"}) {
+		require.NoError(t, client.Send(req))
+	}
+	_, err := client.Recv()
+	require.NoError(t, err)
+	return true
+}
+
+// TestEndpointHealth_StalledEndpointEjects ejects an endpoint that accepts
+// requests and answers their headers but returns no body while its polls keep
+// succeeding. Once the ejection ends it routes to the endpoint again, and the
+// requests still waiting from before do not eject it a second time.
+func TestEndpointHealth_StalledEndpointEjects(t *testing.T) {
+	const (
+		ejection = 3 * time.Second
+		tick     = 50 * time.Millisecond
+	)
+	h, stalledAddr, _ := setupHealthHarness(t, endpointHealthConfig(fmt.Sprintf(`
+      pollFailureThreshold: 0
+      responseFailureThreshold: 0
+      stallDuration: 300ms
+      stallMinRequests: 2
+      ejectionDuration: %s
+      maxEjectionDuration: %s`, ejection, ejection)))
+	ejectionsBefore := healthCounter(t, "llm_d_epp_endpoint_health_ejections_total", "stall")
+	readmissionsBefore := healthCounter(t, "llm_d_epp_endpoint_health_readmissions_total", "stall")
+
+	held := 0
+	deadline := time.Now().Add(10 * time.Second)
+	for healthCounter(t, "llm_d_epp_endpoint_health_ejections_total", "stall") != ejectionsBefore+1 {
+		require.True(t, time.Now().Before(deadline), "the stalled endpoint was not ejected")
+		if routeAndHold(t, h, stalledAddr) {
+			held++
+		}
+		time.Sleep(tick)
+	}
+	ejectedAt := time.Now()
+	require.GreaterOrEqual(t, held, 2, "at least stallMinRequests requests waited on the endpoint")
+
+	for range 20 {
+		require.NotEqual(t, stalledAddr, routeAndRespond(t, h, respondOK))
+	}
+	require.Less(t, time.Since(ejectedAt), ejection, "the requests must run inside the ejection window")
+
+	deadline = time.Now().Add(ejection + 10*time.Second)
+	for routeAndRespond(t, h, respondOK) != stalledAddr {
+		require.True(t, time.Now().Before(deadline), "the endpoint was not readmitted after the ejection")
+		time.Sleep(tick)
+	}
+	assert.InDelta(t, readmissionsBefore+1, healthCounter(t, "llm_d_epp_endpoint_health_readmissions_total", "stall"), 0)
+	assert.InDelta(t, ejectionsBefore+1, healthCounter(t, "llm_d_epp_endpoint_health_ejections_total", "stall"), 0,
+		"the requests held since before the readmission did not eject the endpoint again")
 }
 
 // TestEndpointHealth_FailsOpenWhenEveryEndpointFails keeps routing when every

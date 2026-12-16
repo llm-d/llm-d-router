@@ -24,9 +24,11 @@ import (
 
 const (
 	// SubsetFilterNamespace is the key for the outer namespace struct in the metadata field of the extproc request that is used to wrap the subset filter.
+	// Endpoint subsetting is deprecated and will be removed.
 	SubsetFilterNamespace = "envoy.lb.subset_hint"
 	// SubsetFilterKey is the metadata key used by Envoy to specify an array candidate pods for serving the request.
 	// If not specified, all the pods that are associated with the pool are candidates.
+	// Endpoint subsetting is deprecated and will be removed.
 	SubsetFilterKey = "x-gateway-destination-endpoint-subset"
 	// DestinationEndpointNamespace is the key for the outer namespace struct in the metadata field of the extproc response that is used to wrap the target endpoint.
 	DestinationEndpointNamespace = "envoy.lb"
@@ -40,6 +42,10 @@ const (
 	DestinationEndpointServedKey = "x-gateway-destination-endpoint-served"
 	// FlowFairnessIDKey is the header key used to pass the fairness ID to be used in Flow Control.
 	FlowFairnessIDKey = "x-llm-d-inference-fairness-id"
+
+	// FlowUserIDKey is the header key carrying the user identity inside the tenant that
+	// FlowFairnessIDKey names. Heavy-hitter tracking keys on the pair.
+	FlowUserIDKey = "x-llm-d-user-id"
 	// InferenceTTLHeaderKey is the header key used to set a request-specific flow control queue TTL.
 	InferenceTTLHeaderKey = "x-llm-d-inference-ttl"
 	// OldFlowFairnessIDKey is the deprecated alias for FlowFairnessIDKey.

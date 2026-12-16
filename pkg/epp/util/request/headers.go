@@ -34,6 +34,7 @@ var (
 	// We must extract these, then strip them so they don't leak to the backend.
 	InputControlHeaders = lowerHeaderNames(
 		metadata.FlowFairnessIDKey,
+		metadata.FlowUserIDKey,
 		metadata.InferenceTTLHeaderKey,
 		metadata.ObjectiveKey,
 		metadata.ModelNameRewriteKey,
@@ -46,6 +47,7 @@ var (
 		metadata.AudioDurationHeaderKey,
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.UnsanitizedBodyHeaderKey,
 	)
 
 	// OutputInjectionHeaders are headers EPP injects for the backend.
@@ -70,6 +72,7 @@ var (
 		routing.PrefillEndpointHeader,
 		routing.KVCachePrefillHeader,
 		routing.KVCacheSourceHeader,
+		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 	)...)
@@ -80,6 +83,15 @@ var (
 	// server does not see them.
 	ScreeningHeaders = sets.New(
 		routing.EndpointPinHeader,
+	)
+
+	// CallerAuthHeaders carry per-hop caller authentication tokens verified by
+	// EPP. They stay on the request on ingress for verification and are always
+	// removed before forwarding upstream, even when ForwardInputControlHeaders
+	// is enabled on a multi-cluster hub.
+	CallerAuthHeaders = sets.New(
+		reqcommon.TrustedCallerAuthHeaderKey,
+		reqcommon.TrustedRoutingAuthHeaderKey,
 	)
 
 	// TracePropagationHeaders are the W3C Trace Context and Baggage headers.
@@ -93,11 +105,17 @@ var (
 
 	// ProtocolHeaders are managed by the proxy layer (Envoy/EPP).
 	ProtocolHeaders = sets.New("content-length").Union(TracePropagationHeaders)
+
+	// systemOwnedHeaders is the precomputed union checked by IsSystemOwnedHeader.
+	systemOwnedHeaders = InputControlHeaders.
+				Union(ScreeningHeaders).
+				Union(CallerAuthHeaders).
+				Union(OutputInjectionHeaders).
+				Union(ProtocolHeaders)
 )
 
 func IsSystemOwnedHeader(key string) bool {
-	k := strings.ToLower(key)
-	return InputControlHeaders.Has(k) || ScreeningHeaders.Has(k) || OutputInjectionHeaders.Has(k) || ProtocolHeaders.Has(k)
+	return systemOwnedHeaders.Has(strings.ToLower(key))
 }
 
 func lowerHeaderNames(keys ...string) sets.Set[string] {

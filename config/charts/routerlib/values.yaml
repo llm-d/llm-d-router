@@ -1,10 +1,17 @@
 extraServicePorts: []
 
+# Port used by the EPP metrics endpoint, container port, and Service.
+# An explicit router.epp.flags.metrics-port takes precedence.
+metricsPort: 9090
+
 # Kubernetes cluster DNS domain, used to build in-cluster Service FQDNs.
 clusterDomain: cluster.local
 
 # Secrets holding credentials for pulling images from private registries
 imagePullSecrets: []
+
+# Additional exact client-facing paths for built-in EPP configs and generated routes.
+clientHTTPAdditionalPaths: []
 
 epp:
   replicas: 1
@@ -90,12 +97,29 @@ epp:
     registry: ghcr.io/llm-d
     repository: llm-d-router-endpoint-picker
     tag: main
+    # Pins the image by digest (sha256:<64 hex characters>). When set, the image renders as
+    # registry/repository@digest and the tag is ignored.
+    digest: ""
     pullPolicy: Always
   extProcPort: 9002
   # gRPC port serving EPP liveness and readiness checks, 9003 if unset.
   # grpcHealthPort: 9003
 
   parsers: [] # e.g. ["openai-parser", "anthropic-parser"], or empty for auto-selection
+  # gRPC methods that a client may call in addition to the methods that a
+  # parser claims and the health checks. The EPP answers each other gRPC method
+  # with PERMISSION_DENIED. Each entry is a full method name. Applies to the
+  # built-in configs (default-plugins.yaml, payload-agnostic.yaml).
+  # grpcAllowedMethods:
+  #   - /vllm.Control/GetModelInfo
+  grpcAllowedMethods: []
+  # How the EPP handles client copies of router-owned body fields: strip (the
+  # EPP default), reject, or trustCaller. Use trustCaller when only the
+  # Coordinator can send requests to the gateway or standalone proxy in front
+  # of this EPP. For authenticated Coordinator calls, set
+  # requestHandler.trustedCallerAuth in pluginsConfig. Applies to the built-in
+  # configs.
+  bodyFieldsSanitizationPolicy: ""
 
   # Metrics DataSource Configuration
   # These values configure how the EPP scrapes metrics from model server pods.
@@ -121,11 +145,17 @@ epp:
   env: []
   
   pluginsConfigFile: "default-plugins.yaml"
+  # Enable hot reload of scheduling profiles from the mounted EPP config.
+  watchConfigFile: false
   # Structured EPP configuration rendered into pluginsConfigFile. Maps merge
   # across values files; lists are replaced according to Helm's merge rules.
   pluginsConfig: {}
   # Additional raw ConfigMap entries keyed by file name.
   pluginsCustomConfig: {}
+  # Plugins appended to pluginsConfigFile, keyed by plugin name:
+  # {<name>: {type, parameters}}. Maps merge across values files, so one values
+  # file can hold plugins shared by several releases. A null entry is skipped.
+  sharedPlugins: {}
   
   # Define additional container ports
   extraContainerPorts: []
@@ -241,6 +271,8 @@ tokenizer:
     registry: docker.io
     repository: vllm/vllm-openai-cpu
     tag: v0.31.0
+    # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
+    digest: ""
     pullPolicy: IfNotPresent
   port: 8000
   command: []
@@ -292,7 +324,8 @@ monitoring:
       # When true, the chart creates cluster-scoped RBAC for the EPP. See docs/metrics.md.
       enabled: true
       # Service account token Secret the ServiceMonitor authenticates with.
-      # Empty means <release>-metrics-reader-secret. Set a name to override it.
+      # Empty means <base>-metrics-reader-secret, where <base> is router.fullnameOverride
+      # in the standalone chart when set, else the release name. Set a name to override it.
       secretName: ""
     # additional labels for the ServiceMonitor
     extraLabels: {}
@@ -319,10 +352,10 @@ modelServers:
   protocol: http # http, grpc
   targetPorts:
     - number: 8000
-  # Service name for GKE gRPC HealthCheckPolicy when type=vllm and protocol=grpc.
-  # Set to "" to query overall server health, or "vllm.grpc.engine.VllmEngine"
-  # for legacy VllmEngine servers.
-  grpcServiceName: vllm.Inference
+  # Optional service name for GKE gRPC HealthCheckPolicy when protocol=grpc.
+  # Empty omits grpcServiceName so grpc.health.v1.Health/Check queries overall
+  # server health.
+  grpcServiceName: ""
   # matchLabels: # REQUIRED in parent charts if creating inference pool
   #   app: vllm-qwen3-32b
 
@@ -350,6 +383,8 @@ latencyPredictor:
       registry: ghcr.io/llm-d
       repository: llm-d-latency-predictor-training-server
       tag: "0.9.0"
+      # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
+      digest: ""
       pullPolicy: Always
     command: []
     args: []
@@ -398,6 +433,8 @@ latencyPredictor:
       registry: ghcr.io/llm-d
       repository: llm-d-latency-predictor-prediction-server
       tag: "0.9.0"
+      # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
+      digest: ""
       pullPolicy: Always
     command: ["uvicorn"]
     args: ["prediction.prediction_server:app", "--host", "0.0.0.0", "--port", "$(PREDICT_PORT)", "--workers", "$(UVICORN_WORKERS)"]

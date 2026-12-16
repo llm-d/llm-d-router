@@ -33,6 +33,7 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -55,6 +56,8 @@ const (
 type Config struct {
 	// Port is the port the sidecar is listening on.
 	Port string
+	// HealthPath is the path of the sidecar's own health check. Empty means "/health".
+	HealthPath string
 	// DecoderURL is the URL of the local decoder (vLLM) instance.
 	DecoderURL *url.URL
 
@@ -81,6 +84,14 @@ type Config struct {
 	PrefillMaxRetries int
 	// PrefillRetryBackoff is the delay between prefill retry attempts.
 	PrefillRetryBackoff time.Duration
+	// PrefillTimeout bounds the first prefill attempt and each retry
+	// separately. 0 means no timeout.
+	PrefillTimeout time.Duration
+	// PrefillerPathRewrites rewrite the path of prefill requests, so the
+	// prefill leg can reach a proxy in front of the prefill engine that routes
+	// only its own paths. Rules apply in order and the first match wins; a
+	// request no rule matches keeps its path. Decode requests are unchanged.
+	PrefillerPathRewrites []PathRewrite
 
 	// UseTLSForPrefiller indicates whether to use TLS when sending requests to prefillers.
 	UseTLSForPrefiller bool
@@ -272,12 +283,15 @@ type Server struct {
 	prefillerURLPrefix string
 	encoderURLPrefix   string
 
-	decoderProxy        http.Handler                          // decoder proxy handler
-	prefillerProxies    *lru.Cache[string, http.Handler]      // cached prefiller proxy handlers
-	encoderProxies      *lru.Cache[string, http.Handler]      // cached encoder proxy handlers
-	mooncakeEngineIDs   *lru.Cache[string, map[string]string] // cached mooncake dp_rank->engine_id per prefill host:port
-	dataParallelProxies map[string]http.Handler               // Proxies to other vLLM servers
-	forwardDataParallel bool                                  // Use special Data Parallel work around
+	decoderProxy            http.Handler                          // decoder proxy handler
+	prefillerProxies        *lru.Cache[string, http.Handler]      // cached prefiller proxy handlers
+	encoderProxies          *lru.Cache[string, http.Handler]      // cached encoder proxy handlers
+	mooncakeEngineIDs       *lru.Cache[string, map[string]string] // cached mooncake dp_rank->engine_id per prefill host:port
+	mooncakeRefreshGroup    *singleflight.Group                   // coalesces concurrent mooncake bootstrap queries per prefill host:port
+	mooncakeRefreshAt       *lru.Cache[string, time.Time]         // last miss-triggered mooncake bootstrap refresh time per prefill host:port
+	mooncakeRefreshCooldown time.Duration                         // minimum interval between miss-triggered mooncake bootstrap refreshes
+	dataParallelProxies     map[string]http.Handler               // Proxies to other vLLM servers
+	forwardDataParallel     bool                                  // Use special Data Parallel work around
 
 	prefillSamplerFn func(n int) int        // allow test override
 	nixlRequestIDFn  func() (string, error) // allow test override
@@ -375,19 +389,23 @@ func NewProxy(config Config) *Server {
 	prefillerCache, _ := lru.New[string, http.Handler](1024)
 	encoderCache, _ := lru.New[string, http.Handler](1024)
 	mooncakeEngineIDs, _ := lru.New[string, map[string]string](1024)
+	mooncakeRefreshAt, _ := lru.New[string, time.Time](1024)
 
 	server := &Server{
-		readyCh:             make(chan struct{}),
-		prefillerProxies:    prefillerCache,
-		encoderProxies:      encoderCache,
-		mooncakeEngineIDs:   mooncakeEngineIDs,
-		prefillerURLPrefix:  "http://",
-		encoderURLPrefix:    "http://",
-		config:              config,
-		dataParallelProxies: map[string]http.Handler{},
-		forwardDataParallel: true,
-		prefillSamplerFn:    rand.IntN,
-		nixlRequestIDFn:     newNIXLV2RequestID,
+		readyCh:                 make(chan struct{}),
+		prefillerProxies:        prefillerCache,
+		encoderProxies:          encoderCache,
+		mooncakeEngineIDs:       mooncakeEngineIDs,
+		mooncakeRefreshGroup:    &singleflight.Group{},
+		mooncakeRefreshAt:       mooncakeRefreshAt,
+		mooncakeRefreshCooldown: mooncakeBootstrapRefreshCooldown,
+		prefillerURLPrefix:      "http://",
+		encoderURLPrefix:        "http://",
+		config:                  config,
+		dataParallelProxies:     map[string]http.Handler{},
+		forwardDataParallel:     true,
+		prefillSamplerFn:        rand.IntN,
+		nixlRequestIDFn:         newNIXLV2RequestID,
 	}
 
 	server.setKVConnector()
@@ -459,19 +477,22 @@ func (s *Server) Start(ctx context.Context) error {
 // callers initialize them after setting the clone's serving and decoder addresses.
 func (s *Server) Clone() *Server {
 	return &Server{
-		addr:                s.addr,
-		readyCh:             make(chan struct{}),
-		allowlistValidator:  s.allowlistValidator,
-		prefillerURLPrefix:  s.prefillerURLPrefix,
-		encoderURLPrefix:    s.encoderURLPrefix,
-		prefillerProxies:    s.prefillerProxies,
-		encoderProxies:      s.encoderProxies,
-		mooncakeEngineIDs:   s.mooncakeEngineIDs,
-		dataParallelProxies: s.dataParallelProxies,
-		forwardDataParallel: s.forwardDataParallel,
-		prefillSamplerFn:    s.prefillSamplerFn,
-		nixlRequestIDFn:     s.nixlRequestIDFn,
-		config:              s.config,
+		addr:                    s.addr,
+		readyCh:                 make(chan struct{}),
+		allowlistValidator:      s.allowlistValidator,
+		prefillerURLPrefix:      s.prefillerURLPrefix,
+		encoderURLPrefix:        s.encoderURLPrefix,
+		prefillerProxies:        s.prefillerProxies,
+		encoderProxies:          s.encoderProxies,
+		mooncakeEngineIDs:       s.mooncakeEngineIDs,
+		mooncakeRefreshGroup:    s.mooncakeRefreshGroup,
+		mooncakeRefreshAt:       s.mooncakeRefreshAt,
+		mooncakeRefreshCooldown: s.mooncakeRefreshCooldown,
+		dataParallelProxies:     s.dataParallelProxies,
+		forwardDataParallel:     s.forwardDataParallel,
+		prefillSamplerFn:        s.prefillSamplerFn,
+		nixlRequestIDFn:         s.nixlRequestIDFn,
+		config:                  s.config,
 	}
 }
 
@@ -505,25 +526,7 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 		}
 		return otelhttp.NewTransport(t)
 	}
-	h2c := t.Clone()
-	h2cProtocols := new(http.Protocols)
-	h2cProtocols.SetUnencryptedHTTP2(true)
-	h2c.Protocols = h2cProtocols
-	return otelhttp.NewTransport(&h2cAwareTransport{http1: t, h2c: h2c})
-}
-
-// h2cAwareTransport dispatches plaintext gRPC requests over unencrypted HTTP/2
-// while keeping HTTP/1.1 for standard HTTP backends.
-type h2cAwareTransport struct {
-	http1 http.RoundTripper
-	h2c   http.RoundTripper
-}
-
-func (rt *h2cAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if grpcframe.IsContentType(req.Header.Get(reqcommon.HeaderContentType)) {
-		return rt.h2c.RoundTrip(req)
-	}
-	return rt.http1.RoundTrip(req)
+	return otelhttp.NewTransport(grpcframe.NewH2CAwareTransport(t))
 }
 
 func (s *Server) setKVConnector() {
@@ -601,10 +604,16 @@ func (s *Server) createRoutes() http.Handler {
 	// Configure handlers
 	mux := http.NewServeMux()
 
-	// Intercept chat requests
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+	// The sidecar's own health check. GET patterns also match HEAD.
+	hp := s.config.HealthPath
+	if hp == "" {
+		hp = defaultHealthPath
+	}
+	mux.HandleFunc("GET "+hp, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+
+	// Intercept inference requests for disaggregated prefill.
 	registerInferenceRoute := func(routePath string, apiType reqcommon.APIType) {
 		handler := s.disaggregatedPrefillHandler(apiType)
 		mux.HandleFunc("POST "+routePath, handler)
@@ -617,12 +626,11 @@ func (s *Server) createRoutes() http.Handler {
 	}
 	// DetectAPIType owns the HTTP path-to-API mapping; deriving it here keeps
 	// the HTTP routes from drifting away from it.
-	httpPaths := []string{reqcommon.PathChatCompletions, reqcommon.PathCompletions, reqcommon.PathMessages, reqcommon.PathResponses, reqcommon.PathVLLMGenerate, reqcommon.PathSGLangGenerate}
-	for _, path := range httpPaths {
+	for _, path := range routing.PDHTTPPaths {
 		registerInferenceRoute(path, reqcommon.DetectAPIType(path))
 	}
-	grpcPaths := make([]string, 0, len(grpcMethodRoutes)+1)
-	for grpcMethod, apiType := range grpcMethodRoutes {
+	grpcPaths := make([]string, 0, len(routing.PDVLLMGRPCMethods)+1)
+	for grpcMethod, apiType := range routing.PDVLLMGRPCMethods {
 		grpcPaths = append(grpcPaths, grpcMethod)
 		registerInferenceRoute(grpcMethod, apiType)
 	}
@@ -638,7 +646,7 @@ func (s *Server) createRoutes() http.Handler {
 
 	mux.Handle("/", s.decoderProxy)
 
-	return redirectEncodedInferencePath(mux, httpPaths, grpcPaths)
+	return redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
 }
 
 // createProxyHandler creates a reverse proxy handler for the given host:port.
@@ -687,12 +695,16 @@ func (s *Server) createProxyHandler(
 }
 
 func (s *Server) prefillerProxyHandler(hostPort string) (http.Handler, error) {
-	return s.createProxyHandler(
+	proxy, err := s.createProxyHandler(
 		hostPort,
 		s.prefillerProxies,
 		s.prefillerURLPrefix,
 		s.config.InsecureSkipVerifyForPrefiller,
 	)
+	if err != nil || len(s.config.PrefillerPathRewrites) == 0 {
+		return proxy, err
+	}
+	return rewritePrefillPath(proxy, s.config.PrefillerPathRewrites), nil
 }
 
 func (s *Server) encoderProxyHandler(hostPort string) (http.Handler, error) {

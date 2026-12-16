@@ -33,12 +33,22 @@ the vLLM MoRI-IO connector:
   KV metadata. The decode HTTP header uses its pod-local equivalent. A missing or
   invalid rank uses the selected prefill pod's position in `--moriio-remote-hosts`
   and the local rank sent to prefill: `pod_index * dp_size_local + local_rank`.
-  Single-pod deployments use the request-ID hash fallback. Multi-pod requests fail
-  with HTTP 502 if the fallback cannot identify the selected prefill pod.
+  Single-pod deployments with `--moriio-dp-size` above 1 use the request-ID hash
+  fallback. Multi-pod requests fail with HTTP 502 if the fallback cannot identify
+  the selected prefill pod.
   `is_request_leader=true` allows the selected decode worker to notify prefill
   when their global ranks differ.
-- **Parallel**: the sidecar pins the rank itself and sets `remote_dp_rank_override=true`;
-  the connector honors that pin on both requests.
+- **Parallel**: with `--moriio-dp-size` above 1, the sidecar pins the rank itself
+  and sets `remote_dp_rank_override=true`; the connector honors that pin on both
+  requests.
+- **`--moriio-dp-size` 1**: the sidecar picks no rank. Each request keeps the
+  `x-data-parallel-rank` header described in
+  [Routing headers](../../../docs/disaggregation.md#routing-headers), and
+  `remote_dp_rank` on both requests is the prefill request's rank, or 0 when it
+  has none. On the serial decode request, a valid rank returned by the prefill
+  response replaces it. The prefill request's `remote_dp_size` is 1, so the
+  connector connects only to decode rank 0. When decode workers serve more
+  ranks, set `--moriio-dp-size` to their data-parallel size.
 
 READ-mode prefill HTTP headers also use pod-local ranks. READ decode requests
 forward prefill transfer metadata without injecting rank overrides or leader flags.

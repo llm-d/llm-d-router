@@ -134,6 +134,8 @@ func MaxSaturationDetectorFactory(
 var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -178,6 +180,16 @@ func (d *detector) TypedName() fwkplugin.TypedName {
 	return d.typedName
 }
 
+// ChildDetectors returns the child detectors. A caller that reads endpoint
+// attributes on behalf of this detector forwards each child's Consumes
+// declarations. This plugin does not implement ConsumerPlugin, so those
+// declarations are not visible on it.
+func (d *detector) ChildDetectors() []flowcontrol.SaturationDetector {
+	children := make([]flowcontrol.SaturationDetector, len(d.children))
+	copy(children, d.children)
+	return children
+}
+
 // Saturation returns the maximum saturation reported by the child detectors for the given
 // candidate endpoints, so the pool gates as saturated when any single signal is exhausted.
 // Each child's value is also exported through the per-detector saturation gauge, labeled by
@@ -216,6 +228,15 @@ func (d *detector) ReserveDispatch(requestID string) bool {
 	return reserved
 }
 
+// SetPeerDemand forwards the peer view to every child that reads it, for the same reason ReserveDispatch forwards.
+func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
+	for _, child := range d.children {
+		if consumer, ok := child.(flowcontrol.PeerDemandConsumer); ok {
+			consumer.SetPeerDemand(peers)
+		}
+	}
+}
+
 // ReleaseDispatch forwards the release to every child that tracks reservations.
 func (d *detector) ReleaseDispatch(requestID string) bool {
 	released := false
@@ -225,4 +246,19 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 		}
 	}
 	return released
+}
+
+// ReservationsBoundSaturation is true when at least one child is configured and every child's
+// reservations bound its Saturation, since the composite reports the largest child signal.
+func (d *detector) ReservationsBoundSaturation() bool {
+	if len(d.children) == 0 {
+		return false
+	}
+	for _, child := range d.children {
+		bounded, ok := child.(flowcontrol.ReservationBoundedDetector)
+		if !ok || !bounded.ReservationsBoundSaturation() {
+			return false
+		}
+	}
+	return true
 }

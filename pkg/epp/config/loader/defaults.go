@@ -18,18 +18,23 @@ limitations under the License.
 package loader
 
 import (
+	"errors"
 	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
@@ -169,13 +174,23 @@ func ensureSchedulingLayer(
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
+	return ensureSchedulingLayerWithRegistration(cfg, handle, allPlugins, true)
+}
+
+func ensureSchedulingLayerWithRegistration(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	registerDefaults bool,
+) error {
 	if len(cfg.SchedulingProfiles) == 0 {
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
-		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins found.
-		for name, p := range allPlugins {
-			switch p.(type) {
+		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins, in
+		// configuration order since filters run in profile order.
+		for _, spec := range cfg.Plugins {
+			switch allPlugins[spec.Name].(type) {
 			case fwksched.Filter, fwksched.Scorer, fwksched.Picker:
-				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: name})
+				defaultProfile.Plugins = append(defaultProfile.Plugins, configapiv1.SchedulingPlugin{PluginRef: spec.Name})
 			}
 		}
 		cfg.SchedulingProfiles = []configapiv1.SchedulingProfile{defaultProfile}
@@ -191,28 +206,16 @@ func ensureSchedulingLayer(
 			}
 		}
 		if !hasHandler {
+			if !registerDefaults {
+				return errors.New("no startup profile handler is available")
+			}
 			if err := registerDefaultPlugin(cfg, handle, single.SingleProfileHandlerType); err != nil {
 				return err
 			}
 		}
 	}
 
-	// Find or Create a default MaxScorePicker to reuse across profiles.
-	var maxScorePickerName string
-	for name, p := range allPlugins {
-		if _, ok := p.(fwksched.Picker); ok {
-			maxScorePickerName = name
-			break
-		}
-	}
-
-	if maxScorePickerName == "" {
-		if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
-			return err
-		}
-		maxScorePickerName = maxscore.MaxScorePickerType
-	}
-
+	var defaultPicker string
 	for i, prof := range cfg.SchedulingProfiles {
 		hasPicker := false
 		for j, pluginRef := range prof.Plugins {
@@ -228,14 +231,52 @@ func ensureSchedulingLayer(
 		}
 
 		if !hasPicker {
+			if defaultPicker == "" {
+				name, err := defaultPickerName(cfg, handle, allPlugins, registerDefaults)
+				if err != nil {
+					return err
+				}
+				defaultPicker = name
+			}
 			cfg.SchedulingProfiles[i].Plugins = append(
 				cfg.SchedulingProfiles[i].Plugins,
-				configapiv1.SchedulingPlugin{PluginRef: maxScorePickerName},
+				configapiv1.SchedulingPlugin{PluginRef: defaultPicker},
 			)
 		}
 	}
 
 	return nil
+}
+
+// defaultPickerName returns the picker appended to profiles that list none:
+// the first max-score-picker in configuration order, else the first picker in
+// configuration order, else the system default max-score-picker.
+func defaultPickerName(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin, registerDefaults bool) (string, error) {
+	firstPicker := ""
+	for _, spec := range cfg.Plugins {
+		if _, ok := allPlugins[spec.Name].(fwksched.Picker); !ok {
+			continue
+		}
+		if spec.Type == maxscore.MaxScorePickerType {
+			return spec.Name, nil
+		}
+		if firstPicker == "" {
+			firstPicker = spec.Name
+		}
+	}
+	if firstPicker != "" {
+		return firstPicker, nil
+	}
+	if !registerDefaults {
+		if _, ok := allPlugins[maxscore.MaxScorePickerType].(fwksched.Picker); ok {
+			return maxscore.MaxScorePickerType, nil
+		}
+		return "", errors.New("no startup picker is available")
+	}
+	if err := registerDefaultPlugin(cfg, handle, maxscore.MaxScorePickerType); err != nil {
+		return "", err
+	}
+	return maxscore.MaxScorePickerType, nil
 }
 
 // ensureFlowControlLayer guarantees that the flow control subsystem is structurally complete.
@@ -265,9 +306,8 @@ func ensureFlowControlLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplu
 
 // ensureParsers guarantees that at least one parser is configured.
 // If no parsers are configured, the openAI, anthropic, vllmHTTP and systemone
-// parsers are configured by default, followed by the passthrough parser so a
-// path claimed by none of them is forwarded without interpretation instead of
-// rejected. The passthrough parser is last because the registry stops at the
+// parsers are configured by default, followed by the passthrough parser for
+// allowed paths none of them claims. The registry stops at the
 // first parser claiming no paths.
 func ensureParsers(
 	cfg *configapiv1.EndpointPickerConfig,
@@ -303,6 +343,15 @@ func ensureSaturationDetector(
 	handle fwkplugin.Handle,
 	allPlugins map[string]fwkplugin.Plugin,
 ) error {
+	return ensureSaturationDetectorWithRegistration(cfg, handle, allPlugins, true)
+}
+
+func ensureSaturationDetectorWithRegistration(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	registerDefaults bool,
+) error {
 	if cfg.FlowControl == nil {
 		cfg.FlowControl = &configapiv1.FlowControlConfig{}
 	}
@@ -317,11 +366,17 @@ func ensureSaturationDetector(
 		sdConfig.PluginRef = utilization.UtilizationDetectorType
 	}
 
-	if sdConfig.PluginRef == utilization.UtilizationDetectorType {
+	if registerDefaults && sdConfig.PluginRef == utilization.UtilizationDetectorType {
 		if _, ok := allPlugins[sdConfig.PluginRef]; !ok {
 			if err := registerDefaultPlugin(cfg, handle, utilization.UtilizationDetectorType); err != nil {
 				return err
 			}
+		}
+	}
+
+	if registerDefaults {
+		if err := ensureInFlightLoadProducer(cfg, handle, allPlugins, sdConfig.PluginRef); err != nil {
+			return err
 		}
 	}
 
@@ -331,6 +386,89 @@ func ensureSaturationDetector(
 		}
 	}
 	return nil
+}
+
+// ensureInFlightLoadProducer makes sure that each utilization-detector flow control gates on,
+// directly or as a child of a composite detector, has a producer for the InFlightLoad key it reads.
+// The detector corrects its scraped queue depth for scrape lag only with InFlightLoad, which it
+// consumes as optional, so no producer is created for it otherwise. A detector that reads the
+// default key gets the default inflight-load-producer; one that names a producer the configuration
+// does not define fails the load.
+func ensureInFlightLoadProducer(
+	cfg *configapiv1.EndpointPickerConfig,
+	handle fwkplugin.Handle,
+	allPlugins map[string]fwkplugin.Plugin,
+	detectorRef string,
+) error {
+	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("failed to load feature gates: %w", err)
+	}
+	sd, ok := allPlugins[detectorRef]
+	if !ok || !featureGates[flowcontrol.FeatureGate] {
+		return nil
+	}
+	for _, detector := range utilizationDetectors(sd) {
+		key, ok := inFlightLoadKey(detector)
+		if !ok || isProduced(handle, key) {
+			continue
+		}
+		// Only the default key has a default producer, and a plugin of another type configured
+		// under the default name is kept rather than replaced.
+		if key != attrconcurrency.InFlightLoadDataKey || handle.Plugin(inflightloadconstants.InFlightLoadProducerType) != nil {
+			return fmt.Errorf("%s reads %s, which no configured plugin produces", detector.TypedName(), key)
+		}
+		if err := registerDefaultPlugin(cfg, handle, inflightloadconstants.InFlightLoadProducerType); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// childDetectors is implemented by a composite saturation detector.
+type childDetectors interface {
+	ChildDetectors() []fwkfc.SaturationDetector
+}
+
+// utilizationDetectors returns p when it is a utilization-detector, and the utilization-detectors
+// among its children, at any depth, when it is a composite detector.
+func utilizationDetectors(p fwkplugin.Plugin) []fwkplugin.Plugin {
+	if p.TypedName().Type == utilization.UtilizationDetectorType {
+		return []fwkplugin.Plugin{p}
+	}
+	var detectors []fwkplugin.Plugin
+	if composite, ok := p.(childDetectors); ok {
+		for _, child := range composite.ChildDetectors() {
+			detectors = append(detectors, utilizationDetectors(child)...)
+		}
+	}
+	return detectors
+}
+
+// inFlightLoadKey returns the InFlightLoad key p consumes as optional, under whichever producer
+// name p is configured to read.
+func inFlightLoadKey(p fwkplugin.Plugin) (fwkplugin.DataKey, bool) {
+	consumer, ok := p.(fwkplugin.ConsumerPlugin)
+	if !ok {
+		return fwkplugin.DataKey{}, false
+	}
+	for key := range consumer.Consumes().Optional {
+		if key.WithNonEmptyProducerName(inflightloadconstants.InFlightLoadProducerType) == attrconcurrency.InFlightLoadDataKey {
+			return key, true
+		}
+	}
+	return fwkplugin.DataKey{}, false
+}
+
+func isProduced(handle fwkplugin.Handle, key fwkplugin.DataKey) bool {
+	for _, p := range handle.GetAllPlugins() {
+		if producer, ok := p.(fwkplugin.ProducerPlugin); ok {
+			if _, ok := producer.Produces()[key]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRef string) {
@@ -350,12 +488,13 @@ func injectFilterIntoProfiles(profiles []configapiv1.SchedulingProfile, pluginRe
 
 // ensureDataLayer additively injects the default metrics source and extractor unless opted out.
 // Unlike other ensureXxx functions, it checks for explicit opt-out via InjectDefaults and avoids
-// double-injection when the metrics source is already present in a user-supplied config.
+// double-injection when a metrics source (pod or multi-cluster) is already in a user-supplied config.
 func ensureDataLayer(cfg *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle, allPlugins map[string]fwkplugin.Plugin) error {
 	if cfg.DataLayer != nil && cfg.DataLayer.InjectDefaults != nil && !*cfg.DataLayer.InjectDefaults {
 		return nil
 	}
-	if cfg.DataLayer != nil && hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MetricsDataSourceType) {
+	if cfg.DataLayer != nil && (hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MetricsDataSourceType) ||
+		hasSourceOfType(cfg.DataLayer, handle, sourcemetrics.MultiClusterMetricsDataSourceType)) {
 		return nil
 	}
 
@@ -405,7 +544,7 @@ func registerDefaultPlugin(
 		return fmt.Errorf("plugin type '%s' not found in registry", pluginType)
 	}
 
-	plugin, err := factory(name, nil, handle) // default plugins have no parameters
+	plugin, err := factory(name, fwkplugin.StrictDecoder(nil), handle) // default plugins have no parameters
 	if err != nil {
 		return fmt.Errorf("failed to instantiate default plugin '%s': %w", name, err)
 	}

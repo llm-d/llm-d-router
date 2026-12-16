@@ -38,7 +38,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${IMAGE_REGISTRY:=ghcr.io/llm-d}"
 
 # Set a default VLLM_SIMULATOR_TAG if not provided
-export VLLM_SIMULATOR_TAG="${VLLM_SIMULATOR_TAG:-v1.2.0}"
+export VLLM_SIMULATOR_TAG="${VLLM_SIMULATOR_TAG:-v1.1.0}"
 
 # VLLM_IMAGE: the vLLM container image to deploy. Can be a simulator or real vLLM image
 # (e.g., vllm/vllm-openai:v0.16.0 for production). Defaults to the simulator image.
@@ -444,6 +444,8 @@ kubectl kustomize --enable-helm ${KUSTOMIZE_DIR} \
     # is split here; any other value is substituted unchanged, as envsubst would.
     /^[[:space:]]*-[[:space:]]+"?[$][{]VLLM_EXTRA_ARGS_[EPD][}]"?[[:space:]]*$/ {
       match($0, /VLLM_EXTRA_ARGS_[EPD]/); name = substr($0, RSTART, RLENGTH); v = ENVIRON[name]
+      # An unquoted item with an empty value would render as a null arg, so it is dropped.
+      if (v ~ /^[[:space:]]*$/ && $0 !~ /"/) next
       tok = "--[A-Za-z0-9_=.,/:+@%-]+"
       if (v ~ ("^[[:blank:]]*" tok "([[:blank:]]+" tok ")+[[:blank:]]*$") && v !~ /:[[:blank:]]/) {
         match($0, /^[[:space:]]*/); indent = substr($0, 1, RLENGTH)

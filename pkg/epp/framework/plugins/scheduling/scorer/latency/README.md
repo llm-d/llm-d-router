@@ -10,7 +10,8 @@ scores and are more likely to be selected by the picker. For negative headroom
 ## Inputs
 
 - `LatencyPredictionInfo` endpoint attribute:
-  - `TTFTHeadroom` / `TPOTHeadroom` - `SLO - predicted` (positive = meets SLO, negative = violates)
+  - `TTFTHeadroom` / `TPOTHeadroom` - `SLO - predicted` (positive = meets SLO, negative = violates).
+    `TTFTHeadroom` also subtracts the time since the EPP received the request
   - `DispatchedRequestCount` - in-flight requests tracked by the EPP
 - `PrefixCacheMatchInfo` endpoint attribute:
   - Prefix cache score (0.0-1.0), used in composite fallback
@@ -87,3 +88,5 @@ combination of KV cache utilization, queue depth, and prefix cache score.
 | `compositeKVWeight` | `float64` | No | `1` | KV cache weight in composite fallback. Range: [0, ∞) |
 | `compositeQueueWeight` | `float64` | No | `1` | Queue depth weight in composite fallback. Range: [0, ∞) |
 | `compositePrefixWeight` | `float64` | No | `1` | Prefix cache weight in composite fallback. Range: [0, ∞) |
+| `latencyPredictionInfoProducerName` | `string` | No | `"predicted-latency-producer"` | Instance name of the `predicted-latency-producer` plugin to read `LatencyPredictionInfo` from. Empty uses the default |
+| `prefixMatchInfoProducerName` | `string` | No | `"approx-prefix-cache-producer"` | Instance name of the prefix cache producer to read `PrefixCacheMatchInfo` from. Empty uses the default |

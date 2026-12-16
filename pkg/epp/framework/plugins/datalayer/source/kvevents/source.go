@@ -47,19 +47,40 @@ type consumer struct {
 // the endpoint-notification-source and opens one subscriber per matching
 // endpoint.
 type Source struct {
-	typedName   plugin.TypedName
-	ctx         context.Context
-	config      *events.Config
-	selector    labels.Selector
-	pool        *events.Pool
-	subscribers *events.SubscriberManager
-	mu          sync.RWMutex
-	started     bool
-	consumers   []consumer
+	typedName      plugin.TypedName
+	ctx            context.Context
+	config         *events.Config
+	stampSessionID *bool
+	selector       labels.Selector
+	pool           *events.Pool
+	subscribers    *events.SubscriberManager
+	mu             sync.RWMutex
+	started        bool
+	consumers      []consumer
 	// resyncMu guards resyncs. Each endpoint's entry is read and written by
 	// the pool worker that owns the endpoint.
 	resyncMu sync.Mutex
 	resyncs  map[string]*resyncState
+}
+
+// Option configures optional behavior on a Source.
+type Option func(*Source)
+
+// WithStampSessionID overrides whether consumers bound to the source may stamp
+// a request-id session onto dispatched requests that carry no client session
+// id. When omitted, vLLM sources default to true and SGLang sources default to
+// false.
+func WithStampSessionID(enabled bool) Option {
+	return func(s *Source) {
+		v := enabled
+		s.stampSessionID = &v
+	}
+}
+
+// sourceParams extends events.Config with kv-events-source-only parameters.
+type sourceParams struct {
+	events.Config
+	StampSessionID *bool `json:"stampSessionID,omitempty"`
 }
 
 // resyncState tracks the consumers of one endpoint that dropped their state
@@ -99,21 +120,31 @@ var (
 )
 
 func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
-	cfg := events.DefaultConfig()
+	params := sourceParams{Config: *events.DefaultConfig()}
 	if parameters != nil {
-		if err := parameters.Decode(cfg); err != nil {
+		if err := parameters.Decode(&params); err != nil {
 			return nil, fmt.Errorf("parse %s config: %w", PluginType, err)
 		}
 	}
-	return New(handle.Context(), name, cfg)
+	var opts []Option
+	if params.StampSessionID != nil {
+		opts = append(opts, WithStampSessionID(*params.StampSessionID))
+	}
+	return New(handle.Context(), name, &params.Config, opts...)
 }
 
-func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) {
+func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (*Source, error) {
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
 		return nil, errors.New("kv-events-source requires per-endpoint pod discovery without a global zmqEndpoint")
 	}
 	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
 		return nil, fmt.Errorf("kv-events-source socketPort must be positive, got %d", cfg.PodDiscoveryConfig.SocketPort)
+	}
+	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
+	if port := cfg.PodDiscoveryConfig.ReplaySocketPort; port > 0 {
+		log.FromContext(ctx).Info("podDiscoveryConfig.replaySocketPort is deprecated and ignored: "+
+			"without snapshotSocketPort a sequence gap or engine restart is not recovered and the pod is indexed from live events only",
+			"replaySocketPort", port)
 	}
 	selector, err := labels.Parse(cfg.PodDiscoveryConfig.PodLabelSelector)
 	if err != nil {
@@ -124,6 +155,11 @@ func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) 
 		return nil, err
 	}
 	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg, selector: selector}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.pool, err = events.NewConsumerPool(cfg, adapter, s)
 	if err != nil {
 		return nil, err
@@ -139,6 +175,27 @@ func New(ctx context.Context, name string, cfg *events.Config) (*Source, error) 
 }
 
 func (s *Source) TypedName() plugin.TypedName { return s.typedName }
+
+// EngineType returns the engine type the source decodes events for, defaulting
+// an empty configured value to vLLM to match New.
+func (s *Source) EngineType() string {
+	if s.config == nil || s.config.EngineType == "" {
+		return engineadapter.EngineTypeVLLM
+	}
+	return s.config.EngineType
+}
+
+// StampSessionID reports whether consumers may stamp a request-id session onto
+// dispatched requests that carry no client session id. When unset, vLLM
+// defaults to true (X-Session-ID header) and SGLang defaults to false (top-level
+// body session_id, which opens a radix-native session under
+// --enable-session-radix-cache).
+func (s *Source) StampSessionID() bool {
+	if s.stampSessionID != nil {
+		return *s.stampSessionID
+	}
+	return s.EngineType() != engineadapter.EngineTypeSGLang
+}
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.
 func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
@@ -222,19 +279,39 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
-	cfg := s.config.PodDiscoveryConfig
-	socket := func(port int) string {
-		return "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(port+meta.GetRankIndex()))
+	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
+	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
+		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// PodIdentifier returns the per-endpoint KV-block index key for pod-discovery
+// subscriptions. Each engine publishes KV events on its own socket; when a pod
+// serves several ranks behind one port, the rank suffix keeps each rank's
+// blocks distinct in the index.
+func PodIdentifier(meta *fwkdl.EndpointMetadata) string {
+	if meta.RankByHeader {
+		return meta.Address + ":" + meta.Port + "/rank-" + strconv.Itoa(meta.RankIndex)
 	}
-	replay, snapshot := "", ""
-	if port := cfg.EffectiveReplayPort(); port > 0 {
-		replay = socket(port)
+	return meta.Address + ":" + meta.Port
+}
+
+// SubscriberEndpoints returns the endpoint's KV-events and snapshot socket
+// addresses; an empty snapshot address disables snapshot recovery. An
+// endpoint with ZMQPort gets no snapshot address: that port follows the
+// configured port plus rank offset and can belong to another engine on the
+// same address.
+func SubscriberEndpoints(meta *fwkdl.EndpointMetadata, cfg *events.PodDiscoveryConfig) (zmqEndpoint, snapshotEndpoint string) {
+	if meta.ZMQPort > 0 {
+		return "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(meta.ZMQPort)), ""
 	}
-	if cfg.SnapshotSocketPort > 0 {
-		snapshot = socket(cfg.SnapshotSocketPort)
+	// vLLM offsets each engine's publisher ports by its data-parallel rank,
+	// which RankIndex holds (global when a data-parallel group spans pods).
+	offset := meta.GetRankIndex()
+	zmqEndpoint = "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(cfg.SocketPort+offset))
+	if snapshotPort := cfg.SnapshotSocketPort; snapshotPort > 0 {
+		snapshotEndpoint = "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(snapshotPort+offset))
 	}
-	return s.subscribers.EnsureSubscriber(s.ctx, key, fmt.Sprintf("%s:%s", meta.Address, meta.Port),
-		socket(cfg.SocketPort), replay, snapshot, s.config.TopicFilter, true)
+	return zmqEndpoint, snapshotEndpoint
 }
 
 // ProcessEvents delivers a batch to every consumer. A resync batch reaches
@@ -268,26 +345,16 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 
 // Reset resets every consumer of the endpoint. A resync reset resets the
 // consumers that requested the resync and starts delivering the rebuild to
-// them. An aborted resync resets the consumers that hold its partial rebuild
-// and returns them to pending.
+// them.
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var targets map[int]bool
 	if source.Resync {
 		state := s.resyncState(source.Endpoint, true)
-		if source.ResyncAborted {
-			targets, state.active = state.active, map[int]bool{}
-		} else {
-			targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
-		}
+		targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
 		for i := range targets {
-			if source.ResyncAborted {
-				state.pending[i] = true
-				delete(state.skipThrough, i)
-			} else {
-				state.skipThrough[i] = source.Sequence
-			}
+			state.skipThrough[i] = source.Sequence
 		}
 	} else {
 		s.resyncMu.Lock()

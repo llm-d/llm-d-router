@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -30,6 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -47,6 +50,10 @@ import (
 
 const (
 	testPodPort = "8000"
+
+	// DefaultPrefillProfile is the scheduling default these tests configure
+	// handlers with.
+	DefaultPrefillProfile = scheduling.DefaultPrefillProfile
 
 	// Custom profile names for testing user-defined configurations.
 	customDecodeProfile  = "my-decode"
@@ -773,6 +780,106 @@ func TestHandler_PrefillFirst_PrefillUnavailableNotCounted(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// The sidecar runs P/D only on the generation API paths and forwards every
+// other request to its decoder, so a request on another path must complete
+// decode-only, without a prefill pod, in both stage orders.
+func TestHandler_PD_PathWithoutPDRoute(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+	newRequest := func(path string) *scheduling.InferenceRequest {
+		req := completionsRequest(testLongPrompt)
+		req.Headers = map[string]string{}
+		if path != "" {
+			req.Headers[":path"] = path
+		}
+		return req
+	}
+	decodeOnlyCount := func() float64 {
+		return testutil.ToFloat64(LlmdDisaggDecisionCount.WithLabelValues(
+			"", DisaggProfileHandlerType, "unknown", metricsutil.DisaggPathDecodeOnly))
+	}
+
+	tests := []struct {
+		path        string
+		wantPrefill bool
+	}{
+		{path: reqcommon.PathEmbeddings},
+		{path: reqcommon.PathImagesGenerations},
+		{path: reqcommon.PathImagesEdits},
+		{path: reqcommon.PathAudioSpeech},
+		{path: reqcommon.PathAudioGenerate},
+		{path: reqcommon.PathVideos},
+		{path: reqcommon.PathConversations},
+		{path: reqcommon.PathMessages + "/count_tokens"},
+		{path: reqcommon.PathChatCompletions + "/render"},
+		{path: reqcommon.PathChatCompletions, wantPrefill: true},
+		{path: reqcommon.PathChatCompletions + "/", wantPrefill: true},
+		{path: reqcommon.PathCompletions, wantPrefill: true},
+		{path: reqcommon.PathResponses, wantPrefill: true},
+		{path: reqcommon.PathMessages, wantPrefill: true},
+		{path: reqcommon.PathVLLMGenerate, wantPrefill: true},
+		{path: reqcommon.PathSGLangGenerate, wantPrefill: true},
+		{path: vllmpb.Inference_Generate_FullMethodName, wantPrefill: true},
+		{path: vllmpb.Inference_GenerateStream_FullMethodName, wantPrefill: true},
+		{path: sglangapiv1.SglangService_Generate_FullMethodName, wantPrefill: true},
+		{path: sglangapiv1.SglangService_HealthCheck_FullMethodName},
+		// GetRequestPath reads a request without a path as /v1/completions.
+		{path: "", wantPrefill: true},
+	}
+
+	for _, tt := range tests {
+		t.Run("decode-first "+tt.path, func(t *testing.T) {
+			req := newRequest(tt.path)
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "",
+				newAlwaysDisaggPDDecider(), nil)
+			results := map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile: makeProfileRunResult("pod1"),
+			}
+
+			LlmdDisaggDecisionCount.Reset()
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.ElementsMatch(t, []string{}, profileNames(got), "prefill must not run")
+			assert.InDelta(t, 1, decodeOnlyCount(), 0)
+
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err, "a request without a P/D route must not need a prefill pod")
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+
+		t.Run("prefill-first "+tt.path, func(t *testing.T) {
+			req := newRequest(tt.path)
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", nil, nil).
+				WithStageOrder(StageOrderPrefillFirst)
+			results := map[string]*scheduling.ProfileRunResult{}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.ElementsMatch(t, []string{defaultDecodeProfile}, profileNames(got), "prefill must not run")
+
+			results[defaultDecodeProfile] = makeProfileRunResult("pod1")
+			LlmdDisaggDecisionCount.Reset()
+			got = h.Pick(ctx, req, profiles, results)
+			assert.ElementsMatch(t, []string{}, profileNames(got))
+			assert.InDelta(t, 1, decodeOnlyCount(), 0)
+
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err, "a request without a P/D route must not need a prefill pod")
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+	}
+}
+
 func TestHandler_ProcessResults_NilRequest(t *testing.T) {
 	h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "",
 		nil, nil)
@@ -1471,7 +1578,7 @@ func TestHandler_Factory_NilDeciders(t *testing.T) {
 		description string
 	}{
 		{
-			name: "prefillProfile set, no pdDecider → valid (decider optional)",
+			name: "DefaultPrefillProfile set, no pdDecider → valid (decider optional)",
 			params: map[string]any{
 				"profiles": map[string]any{"prefill": "prefill"},
 			},
@@ -1537,6 +1644,91 @@ func TestHandler_PreRequest_EncodeMultipleEndpoints(t *testing.T) {
 
 	want := net.JoinHostPort("10.0.0.1", "8000") + "," + net.JoinHostPort("10.0.0.2", "8000")
 	assert.Equal(t, want, request.Headers[routing.EncoderEndpointsHeader])
+}
+
+func TestHandler_PreRequest_PrefillDataParallelRank(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	h := NewDisaggProfileHandler("decode", "prefill", "", nil, nil)
+	resultWith := func(decodeMD, prefillMD *fwkdl.EndpointMetadata) *scheduling.SchedulingResult {
+		results := map[string]*scheduling.ProfileRunResult{
+			"prefill": {TargetEndpoints: []scheduling.Endpoint{scheduling.NewEndpoint(prefillMD, nil, nil)}},
+		}
+		if decodeMD != nil {
+			results["decode"] = &scheduling.ProfileRunResult{
+				TargetEndpoints: []scheduling.Endpoint{scheduling.NewEndpoint(decodeMD, nil, nil)},
+			}
+		}
+		return &scheduling.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults:     results,
+		}
+	}
+
+	t.Run("rank endpoint sends its rank", func(t *testing.T) {
+		request := &scheduling.InferenceRequest{Headers: map[string]string{}}
+		_ = h.PreRequest(ctx, request, resultWith(nil, &fwkdl.EndpointMetadata{
+			Address: "10.0.0.1", Port: "8000", RankIndex: 1, RankByHeader: true,
+		}))
+		assert.Equal(t, "10.0.0.1:8000", request.Headers[routing.PrefillEndpointHeader])
+		assert.Equal(t, "1", request.Headers[routing.PrefillDataParallelRankHeader])
+	})
+
+	t.Run("rank endpoint of a group spanning pods sends its global rank", func(t *testing.T) {
+		request := &scheduling.InferenceRequest{Headers: map[string]string{}}
+		_ = h.PreRequest(ctx, request, resultWith(nil, &fwkdl.EndpointMetadata{
+			Address: "10.0.0.2", Port: "8000", RankIndex: 3, RankByHeader: true,
+		}))
+		assert.Equal(t, "3", request.Headers[routing.PrefillDataParallelRankHeader])
+	})
+
+	t.Run("decode rank endpoint with non-rank prefill sends none", func(t *testing.T) {
+		request := &scheduling.InferenceRequest{Headers: map[string]string{}}
+		_ = h.PreRequest(ctx, request, resultWith(
+			&fwkdl.EndpointMetadata{Address: "10.0.0.3", Port: "8000", RankIndex: 1, RankByHeader: true},
+			&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"},
+		))
+		assert.Equal(t, "10.0.0.1:8000", request.Headers[routing.PrefillEndpointHeader])
+		assert.Equal(t, routing.NoDataParallelRank, request.Headers[routing.PrefillDataParallelRankHeader])
+	})
+
+	t.Run("non-rank decode and prefill endpoints send no rank and drop a client value", func(t *testing.T) {
+		request := &scheduling.InferenceRequest{Headers: map[string]string{routing.PrefillDataParallelRankHeader: "3"}}
+		_ = h.PreRequest(ctx, request, resultWith(
+			&fwkdl.EndpointMetadata{Address: "10.0.0.3", Port: "8000"},
+			&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"},
+		))
+		assert.Equal(t, "10.0.0.1:8000", request.Headers[routing.PrefillEndpointHeader])
+		assert.NotContains(t, request.Headers, routing.PrefillDataParallelRankHeader)
+	})
+
+	t.Run("reportPrefillRank sends multi-port prefill rank including rank 0", func(t *testing.T) {
+		parsed, err := DisaggProfileHandlerConfigParser(
+			json.NewDecoder(strings.NewReader(`{"reportPrefillRank":true}`)),
+			nil,
+		)
+		assert.NoError(t, err)
+		params, ok := parsed.(DisaggProfileHandlerParameters)
+		assert.True(t, ok)
+		assert.True(t, params.ReportPrefillRank)
+
+		reportingHandler := NewDisaggProfileHandler("decode", "prefill", "", nil, nil).WithReportPrefillRank(true)
+		for _, tc := range []struct {
+			port     string
+			rank     int
+			wantRank string
+		}{
+			{port: "30010", rank: 0, wantRank: "0"},
+			{port: "30011", rank: 1, wantRank: "1"},
+		} {
+			request := &scheduling.InferenceRequest{Headers: map[string]string{}}
+			_ = reportingHandler.PreRequest(ctx, request, resultWith(
+				&fwkdl.EndpointMetadata{Address: "10.0.0.3", Port: "30010", RankIndex: 0, RankByHeader: false},
+				&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: tc.port, RankIndex: tc.rank, RankByHeader: false},
+			))
+			assert.Equal(t, "10.0.0.1:"+tc.port, request.Headers[routing.PrefillEndpointHeader])
+			assert.Equal(t, tc.wantRank, request.Headers[routing.PrefillDataParallelRankHeader])
+		}
+	})
 }
 
 func TestHandler_Pick_PD_StampsPeerEndpointBeforePrefill(t *testing.T) {
@@ -1938,4 +2130,106 @@ func TestHandler_ProcessResults_PrefillFirst(t *testing.T) {
 	assert.Equal(t, defaultDecodeProfile, res.PrimaryProfileName)
 	assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
 	assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
+}
+
+func TestHandler_Pick_EnvelopeParsedPath(t *testing.T) {
+	ctx := t.Context()
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+
+	tests := []struct {
+		name        string
+		headers     map[string]string
+		body        *fwkrequest.InferenceRequestBody
+		wantPrefill bool
+	}{
+		{
+			name:        "vertex_chat_completions_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathChatCompletions},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_stream_raw_predict_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1beta1.PredictionService/StreamRawPredict"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathResponses},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_raw_predict_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/RawPredict"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathResponses},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_unsupported_method_decode_only",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/Predict"},
+			body:        &fwkrequest.InferenceRequestBody{},
+			wantPrefill: false,
+		},
+		{
+			name:        "vertex_nil_body_decode_only",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions"},
+			body:        nil,
+			wantPrefill: false,
+		},
+		{
+			name:        "non_pd_parsed_path_overrides_empty_wire_path",
+			headers:     map[string]string{},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathEmbeddings},
+			wantPrefill: false,
+		},
+	}
+
+	for _, tt := range tests {
+		newReq := func() *scheduling.InferenceRequest {
+			return &scheduling.InferenceRequest{
+				RequestID: "req-vertex-pd",
+				Headers:   tt.headers,
+				Body:      tt.body,
+			}
+		}
+
+		t.Run("decode_first_"+tt.name, func(t *testing.T) {
+			req := newReq()
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "",
+				newAlwaysDisaggPDDecider(), nil)
+			results := map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile: makeProfileRunResult("decode-pod"),
+			}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.Empty(t, got)
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+
+		t.Run("prefill_first_"+tt.name, func(t *testing.T) {
+			req := newReq()
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", nil, nil).
+				WithStageOrder(StageOrderPrefillFirst)
+			results := map[string]*scheduling.ProfileRunResult{}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.ElementsMatch(t, []string{defaultDecodeProfile}, profileNames(got))
+			results[defaultDecodeProfile] = makeProfileRunResult("decode-pod")
+			assert.Empty(t, h.Pick(ctx, req, profiles, results))
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+	}
 }

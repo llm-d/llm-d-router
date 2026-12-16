@@ -41,18 +41,52 @@ const (
 // DataProducerPhaseRequestHandling.
 const RequestHandlingDataProducerExtensionPoint = "RequestHandlingDataProducer"
 
+// TrustedRoutingHeaderScreener declares a header that requires caller trust
+// before the Director lets it reach scheduling.
+type TrustedRoutingHeaderScreener interface {
+	TrustedRoutingHeaderName() string
+}
+
 // ConditionalDecodeHandledAttributeKey is the request-attribute key a
-// PreRequest plugin sets when it has evaluated the "Prefer: if-available"
-// preference for a request. The director consults this after PreRequest
-// plugins run: a conditional-decode request that no plugin claimed is
-// rejected with 412 so misconfigurations (gate plugin forgotten) surface as a
-// fast fallback rather than a silent forward.
+// PreRequest plugin sets, to a ConditionalDecodeDecision, when it has
+// evaluated the "Prefer: if-available" preference for a request. The director
+// consults this after PreRequest plugins run: a conditional-decode request
+// that no plugin claimed is rejected with 412 so misconfigurations (gate
+// plugin forgotten) surface as a fast fallback rather than a silent forward.
+// A claimed request is forwarded unless the value is ConditionalDecodeMiss.
+// Plugins write the decision with PutConditionalDecodeDecision.
 var ConditionalDecodeHandledAttributeKey = plugin.NewDataKey("conditional-decode.handled", "")
+
+// ConditionalDecodeDecision is the value of ConditionalDecodeHandledAttributeKey.
+type ConditionalDecodeDecision string
+
+const (
+	// ConditionalDecodeForward forwards the request to the chosen decode worker.
+	ConditionalDecodeForward ConditionalDecodeDecision = "forward"
+	// ConditionalDecodeMiss reports that no decode worker can serve the request
+	// from its KV cache. The director answers the caller with 204 and forwards
+	// nothing.
+	ConditionalDecodeMiss ConditionalDecodeDecision = "miss"
+)
+
+// PutConditionalDecodeDecision records a plugin's decision under
+// ConditionalDecodeHandledAttributeKey. It keeps a ConditionalDecodeMiss that
+// an earlier plugin recorded, so one miss among several deciding plugins is
+// enough for the director to answer 204. The plugin declares the key in
+// Produces(), which also lets it read the earlier decision.
+func PutConditionalDecodeDecision(request *fwksched.InferenceRequest, decision ConditionalDecodeDecision) {
+	if prior, _ := request.GetAttribute(ConditionalDecodeHandledAttributeKey); prior == ConditionalDecodeMiss {
+		return
+	}
+	request.PutAttribute(ConditionalDecodeHandledAttributeKey, decision)
+}
 
 // Screener performs preliminary filtering of located endpoints after
 // DataProducerPhaseRequestHandling producers and before DataProducerPhaseScheduling
 // producers, admission, and scheduling profiles run. Every screener sees the
 // same input set, and the framework intersects their results.
+// Do not retain the endpoints slice or its Endpoint elements after Screen
+// returns. The framework may reuse them across invocations.
 type Screener interface {
 	plugin.Plugin
 	Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint
@@ -113,6 +147,9 @@ type ResponseBodyProcessor interface {
 // DataProducer is implemented by data producers which produce data from different sources.
 // Produce is called by the director before scheduling requests, in the phase
 // the producer is assigned to; see DataProducerPhase.
+// Produce implementations must treat request.Headers and request.Body.Payload as
+// read-only. Producers publish data through declared attributes; PreRequest
+// plugins edit headers and payloads for forwarding.
 type DataProducer interface {
 	plugin.ProducerPlugin
 	Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error
@@ -138,21 +175,26 @@ type TimeoutAwareProducer interface {
 	ProduceTimeout() time.Duration
 }
 
-// RequestAbandoned is an optional interface for DataProducer implementations that
-// keep per-request state between RequestHeader or Produce and PreRequest. The
-// Director calls it when a request leaves HandleRequest after RequestHeader
-// without reaching PreRequest, including a flow-control rejection, so the
-// producer can release that state immediately instead of waiting for the
-// staleness janitor.
+// RequestAbandoned is an optional interface for DataProducer and
+// RequestHeaderProcessor implementations that keep per-request state between
+// RequestHeader or Produce and PreRequest. The Director calls it when a request
+// leaves HandleRequest after RequestHeader without reaching PreRequest,
+// including a flow-control rejection, so the plugin can release that state
+// immediately instead of waiting for the staleness janitor. A request that
+// reaches PreRequest has been dispatched, and its end of stream, which the
+// handler forces when the stream ends early, is where the state is released.
 type RequestAbandoned interface {
 	// RequestAbandoned releases any per-request state written by RequestHeader or
-	// Produce for the given request. It must be safe to call when no state exists.
+	// Produce for the given request. It must be safe to call when no state exists,
+	// and may be called more than once for a request.
 	RequestAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
 }
 
 // Admitter is called by the director after the data producer and before scheduling.
 // When a request has to go through multiple Admitter,
 // the request is admitted only if all plugins say that the request should be admitted.
+// Do not retain the pods slice or its Endpoint elements after Admit returns.
+// The framework may reuse them across invocations.
 type Admitter interface {
 	plugin.Plugin
 	// Admit returns the denial reason, wrapped as error if the request is denied.
@@ -162,7 +204,11 @@ type Admitter interface {
 
 // RequestHeaderProcessor runs after InferenceRequest creation but before admission control.
 // It processes request metadata (headers, path, method) to attach attributes to the request
-// via request.PutAttribute().
+// via request.PutAttribute(). A processor changes the request priority or tenant only by
+// producing PriorityKey or TenantKey; it cannot reassign Objectives or FairnessID directly. The
+// processors run one after another, ordered by the data keys they declare (Produces and
+// Consumes) and then by plugin name. A processor that relies on another's priority or tenant
+// must consume the key, which orders it after the producer.
 type RequestHeaderProcessor interface {
 	plugin.Plugin
 	RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error

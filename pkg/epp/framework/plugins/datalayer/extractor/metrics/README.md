@@ -26,10 +26,16 @@ The Core Metrics Extractor is a data layer plugin responsible for extracting mod
 
 A model server that runs several engines in one Pod exposes one series per engine, distinguished by a label such as `engine`. vLLM data parallelism with internal load balancing is one example. The pod-level attributes cover every series that matches the metric spec:
 
--   `WaitingQueueSize` and `RunningRequestsSize` are the sum over the matching series, so both count requests for the whole Pod. The utilization detector's scrape-lag credit compares their sum with the Pod's in-flight request count, and queue-depth thresholds apply to the Pod total.
+-   `WaitingQueueSize` and `RunningRequestsSize` are the sum over the matching series, so both count requests for the whole Pod. The utilization detector's scrape-lag credit compares their sum with the Pod's in-flight request count, and queue-depth thresholds apply to the Pod total. For the built-in `sglang` config, when matching series carry `dp_rank` alongside intra-shard parallelism labels (`pp_rank`, `tp_rank`, `moe_ep_rank`, such as with `--enable-metrics-for-all-schedulers`), summing collapses replicas sharing all other labels to the lowest `(pp_rank, tp_rank, moe_ep_rank)` tuple so each logical data-parallel shard is counted once while preserving distinct shards on Attention-DP builds that omit `dp_rank`.
 -   `KVCacheUsagePercent` is the maximum over the matching series: the engine closest to its limit describes the Pod, and the value stays a fraction.
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
+-   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
+-   The SGLang decode prealloc queue attribute (`sglang_decode_prealloc_queue_reqs`) is the sum over the matching series, so it covers every engine rank of the Pod.
+
+An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
+
+Multi-port pools whose ranks share one scraped `/metrics` port can enable per-rank filtering with `filterByRank: true`. For example, an SGLang Rust server pool serves gRPC on per-rank ports and exposes all ranks on rank 0's HTTP port. Pair `metrics-data-source` `port` with `filterByRank: true` so each rank endpoint reads only its own `dp_rank` series.
 
 A family with a single matching series yields that series' value. A NaN or infinite value on any matching series fails the extraction of that attribute, which keeps its previous value. LoRA, cache configuration, and `customMetrics` entries without `aggregation` read one series. A `customMetrics` entry with `aggregation: sum` adds every matching series.
 
@@ -46,6 +52,8 @@ The plugin populates several standard fields on the endpoint's `Metrics` struct:
 -   `UpdateTime` (time.Time)
 
 The three scalar load and utilization metrics (`WaitingQueueSize`, `RunningRequestsSize`, and `KVCacheUsagePercent`) are also published to the endpoint's attribute map (`ep.GetAttributes()`) as `ScalarMetricValue` under `ScalarMetricDataKey`, so `endpoint-attribute-scorer` and `endpoint-attribute-filter` can consume them directly without duplicating them in `customMetrics`. When a `customMetrics` entry uses one of those built-in keys as its `attributeKey`, that entry exclusively owns the attribute on `ep.GetAttributes()` while the built-in spec continues to populate `Metrics`.
+
+An engine config may name a `deferredRequestsSpec`: the queued requests that wait on a KV transfer in progress. The extractor publishes it as the `DeferredQueueSize` scalar attribute, 0 on a scrape without the series or with a non-finite one, and leaves `WaitingQueueSize` as the queue total. The `utilization-detector` subtracts `DeferredQueueSize` from its queue-depth term. The built-in `vllm` config reads `vllm:num_requests_kv_fetch_by_stage{stage="in_progress"}`, which vLLM publishes from v0.32.0 on engines with a KV consumer role (`kv_consumer` or `kv_both`); on other vLLM engines the attribute is 0. Requests whose transfer has not started or has finished, and requests that wait on a LoRA slot or a grammar compile, are not counted and stay in the queue-depth term. An `engineConfigs` entry named `vllm` replaces the built-in config, so set `deferredRequestsSpec` there to keep the attribute.
 
 ### Scalar samples
 
@@ -77,7 +85,11 @@ When tiered offloading metrics are detected, the following scalar metric attribu
 
 vLLM 0.28.0 or later reports these counters, and only when it runs with `TieringOffloadingSpec`. vLLM creates each series on its first event, so an endpoint that offloads can still lack some of them, for example the failure counters until the first failure. An attribute without a series stays unset, or keeps its last value if its series was reported before. A plugin sees an unset attribute as missing: `endpoint-attribute-scorer` scores the endpoint `0.0`, and `endpoint-attribute-filter` keeps or drops it according to `onMissing`.
 
-No built-in plugin reads these attributes by default. `endpoint-attribute-scorer` reads them through `attributeKey`; `endpoint-attribute-filter` reads them through `attribute`. The values are cumulative counters.
+No built-in plugin reads these attributes by default. `endpoint-attribute-scorer` and `endpoint-attribute-filter` read them through `attributeKey`. The values are cumulative counters.
+
+The built-in `vllm` config stores the number of open WebSocket connections as the `ActiveWebSockets` scalar attribute, read from `vllm:websocket_connections_active`. vLLM reports this metric only when the served model supports the realtime endpoint (`/v1/realtime`). An endpoint that has never reported it has no `ActiveWebSockets` attribute. To drop endpoints above a connection limit, use the [endpoint attribute filter](../../../scheduling/filter/endpointattribute/README.md) with `attributeKey: ActiveWebSockets`.
+
+The built-in `sglang` config stores the number of decode requests waiting on KV preallocation as the `sglang_decode_prealloc_queue_reqs` scalar attribute (`SGLangDecodePreallocQueueReqsDataKey`), read from `sglang:num_decode_prealloc_queue_reqs{priority=""}` with `aggregation: sum` and `optional: true`. SGLang reports this metric only on disaggregated decode workers; unified and prefill-only workers omit it without an extraction error, and an endpoint that has never reported it has no `sglang_decode_prealloc_queue_reqs` attribute. Consumers can read it via `endpoint-attribute-scorer` (`attributeKey: sglang_decode_prealloc_queue_reqs`) or `endpoint-attribute-filter` (`attribute: sglang_decode_prealloc_queue_reqs`).
 
 ## Configuration
 
@@ -85,7 +97,9 @@ The plugin config supports:
 
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
+-   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
 -   `engineConfigs`: A list of engine-specific metric specifications.
+    Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.
     Each entry maps a scalar metric selector to an endpoint attribute key.
     Gauge, counter, and untyped samples are supported. Histogram and summary
@@ -95,7 +109,9 @@ The plugin config supports:
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
-    A selector supports exact label matching (`label="value"`) and excluding one label value (`label!="value"`).
+    A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    Configuration fails to load if a selector repeats the same label and operator with different values.
+    As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.
     With `aggregation: sum`, the extractor adds the values of every Prometheus series that matches metricSpec.
     An engineConfig named after a built-in engine replaces that built-in config, including its `customMetrics`.
@@ -105,6 +121,7 @@ The plugin config supports:
 
 The plugin comes with built-in support for the following engines:
 -   `vllm`
+-   `vllm-omni`
 -   `sglang`
 -   `atom`
 -   `trtllm-serve`
@@ -115,7 +132,7 @@ To correctly establish the mapping, model server Pods should be labeled using th
 ```yaml
 metadata:
   labels:
-    llm-d.ai/engine-type: vllm # other options: sglang, atom, trtllm-serve, triton-tensorrt-llm, triton 
+    llm-d.ai/engine-type: vllm # other options: vllm-omni, sglang, atom, trtllm-serve, triton-tensorrt-llm, triton 
 
 ```
 
@@ -178,6 +195,7 @@ parameters:
     - name: "vllm"
       # Standard specs (required, since overriding replaces the built-in config)
       queuedRequestsSpec: "vllm:num_requests_waiting"
+      deferredRequestsSpec: 'vllm:num_requests_kv_fetch_by_stage{stage="in_progress"}'
       runningRequestsSpec: "vllm:num_requests_running"
       kvUsageSpec: "vllm:kv_cache_usage_perc"
       loraSpec: "vllm:lora_requests_info"
@@ -218,6 +236,7 @@ parameters:
     - name: "vllm"
       # Standard specs (required, overriding replaces the built-in config)
       queuedRequestsSpec: "vllm:num_requests_waiting"
+      deferredRequestsSpec: 'vllm:num_requests_kv_fetch_by_stage{stage="in_progress"}'
       runningRequestsSpec: "vllm:num_requests_running"
       kvUsageSpec: "vllm:kv_cache_usage_perc"
       loraSpec: "vllm:lora_requests_info"
@@ -232,4 +251,12 @@ parameters:
 
 ## Multi-cluster support
 
-`multicluster-metrics-extractor` is the cluster-scoped variant. It reads only a pool's aggregate metrics (`llm_d_epp_average_kv_cache_utilization`, `llm_d_epp_average_queue_size`) into the `llm-d.ai/multicluster-*` attributes the multicluster scorers read, rather than running per-pod engine extraction. Pair it with `multicluster-metrics-data-source`. See the [wiring example](../../../README.md#example).
+`multicluster-metrics-extractor` is the cluster-scoped variant. It reads only a pool's aggregate metrics into the `llm-d.ai/multicluster-*` attributes that the multicluster scorers and `multicluster-rendezvous-filter` read, rather than running per-pod engine extraction. Pair it with `multicluster-metrics-data-source`. See the [wiring example](../../../README.md#example).
+
+| Pool metric (parameter) | Attribute | Notes |
+| --- | --- | --- |
+| `llm_d_epp_average_kv_cache_utilization` (`kvCacheUtilizationMetric`) | `llm-d.ai/multicluster-kv-cache-utilization` | |
+| `llm_d_epp_average_queue_size` (`queueSizeMetric`) | `llm-d.ai/multicluster-queue-size` | |
+| `llm_d_epp_ready_endpoints` (`readyEndpointsMetric`) | `llm-d.ai/multicluster-ready-endpoints` | Optional. A new count applies after holding 5 min (from 0: 30 s); a drop to 0 at once; missing for 5 min: -1 (not reported) |
+| `llm_d_epp_flow_control_queue_size` (`flowControlQueueMetric`), `llm_d_epp_flow_control_request_queue_duration_seconds` (`flowControlWaitMetric`) | `llm-d.ai/multicluster-flow-control` | Optional. Per priority: requests held, mean wait of requests dispatched, expired (`EvictedTTL`) or cancelled while queued (`EvictedContextCancelled`) in the last 30 s, predicted wait (see `FlowControlBand.PredictedWait`), last dispatch time. Each series is diffed on its own, so a deleted idle flow is not a counter reset. When the pool exports the `llm_d_epp_flow_control_replicas_*` gauges (its EPP replicas share flow control state through `flowControl.crossReplica`), the bands come from those instead, so any replica's scrape reads the whole pool; the predicted wait stays the scraped replica's own |
+| (written on every scrape that reads a pool aggregate) | `llm-d.ai/multicluster-metrics-updated-at` | Unix seconds; readers treat an old value as a cluster that stopped answering |

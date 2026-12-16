@@ -19,6 +19,8 @@ package endpointhealth
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -79,6 +82,12 @@ func failFrom(f *EndpointHealthFilter, name, address, served string) {
 	f.ResponseHeader(context.Background(), nil,
 		&fwkrh.Response{Headers: map[string]string{reqcommon.PseudoHeaderStatus: "502"}, ReqMetadata: reqMetadata},
 		&fwkdl.EndpointMetadata{ID: id(name), Address: address, Port: "8000"})
+}
+
+// hostPort returns the endpoint's address in the host:port form the proxy
+// reports the endpoint that served a request in.
+func hostPort(md *fwkdl.EndpointMetadata) string {
+	return net.JoinHostPort(md.GetIPAddress(), md.GetPort())
 }
 
 func failing(count int, since time.Time) *fwkdl.PollStatus {
@@ -357,8 +366,8 @@ func TestDecodeStageMarkerChargesDecodeEndpoint(t *testing.T) {
 }
 
 // TestMarkedResponseOutsideFailureCodesResetsNothing covers a marked response
-// whose status is outside responseFailureCodes, such as the 504 of a prefill
-// KV-wait timeout: it is neither a failure nor a reset for any endpoint.
+// whose status is outside responseFailureCodes (other than a prefill 504
+// timeout): it is neither a failure nor a reset for any endpoint.
 func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 	f, _ := newTestFilter(t, parameters{})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
@@ -367,7 +376,7 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
 
 	for range 10 {
-		pdRespond(f, request, decode, "504", routing.StagePrefill)
+		pdRespond(f, request, decode, "500", routing.StagePrefill)
 	}
 	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)),
 		"a status outside the failure codes ejects no endpoint")
@@ -376,11 +385,51 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 		pdRespond(f, request, decode, "503", routing.StagePrefill)
 	}
 	for range 10 {
-		pdRespond(f, request, decode, "504", routing.StagePrefill)
+		pdRespond(f, request, decode, "500", routing.StagePrefill)
 	}
 	pdRespond(f, request, decode, "503", routing.StagePrefill)
 	assert.Equal(t, []string{"decode"}, names(f.Filter(context.Background(), nil, candidates)),
 		"a status outside the failure codes does not reset the failure run")
+}
+
+// TestPrefillTimeoutChargesPrefillEndpoint covers a 504 response attributed to
+// the prefill stage: it charges and ejects the prefill endpoint even when 504
+// is outside responseFailureCodes, while non-PD and decode 504s still follow
+// responseFailureCodes.
+func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+	request := pdRequest(decode, prefill)
+	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+	for range 5 {
+		f.ResponseHeader(t.Context(), nil,
+			&fwkrh.Response{Headers: map[string]string{reqcommon.PseudoHeaderStatus: "504"}}, decode)
+	}
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"non-PD 504s do not eject when 504 is outside responseFailureCodes")
+	require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
+
+	for _, stage := range []string{routing.StageDecode, routing.StageNone, routing.StageNonePrefilled} {
+		for range 5 {
+			pdRespond(f, request, decode, "504", stage)
+		}
+		require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+			"stage %q 504s do not eject when 504 is outside responseFailureCodes", stage)
+		require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
+	}
+
+	for range 2 {
+		pdRespond(f, request, decode, "504", routing.StagePrefill)
+	}
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"two prefill timeouts are below the threshold")
+
+	pdRespond(f, request, decode, "504", routing.StagePrefill)
+	assert.Equal(t, []string{"decode"}, names(f.Filter(t.Context(), nil, candidates)),
+		"the third prefill 504 ejects the prefill endpoint while decode stays healthy")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
 }
 
 // TestMarkerIgnoredWithoutDisaggregatedStage covers a pool without the sidecar,
@@ -460,13 +509,16 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
+				maxEjectionPercent:       100,
+				stallMinRequests:         2,
 			},
 		},
 		{
 			name: "all parameters",
 			params: `{"pollSource": "vllm-metrics", "pollFailureThreshold": 5, "pollFailureDuration": "30s",
 				"responseFailureThreshold": 2, "responseFailureCodes": [500, 502],
-				"ejectionDuration": "1m", "maxEjectionDuration": "10m"}`,
+				"ejectionDuration": "1m", "maxEjectionDuration": "10m", "maxEjectionPercent": 34,
+				"stallDuration": "5s", "stallMinRequests": 3}`,
 			want: config{
 				pollSource:               "vllm-metrics",
 				pollFailureThreshold:     5,
@@ -475,6 +527,9 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{500: {}, 502: {}},
 				ejectionDuration:         time.Minute,
 				maxEjectionDuration:      10 * time.Minute,
+				maxEjectionPercent:       34,
+				stallDuration:            5 * time.Second,
+				stallMinRequests:         3,
 			},
 		},
 		{
@@ -486,6 +541,36 @@ func TestFactory(t *testing.T) {
 				pollFailureDuration:  10 * time.Second,
 				responseFailureCodes: map[int]struct{}{502: {}, 503: {}},
 				maxEjectionDuration:  5 * time.Minute,
+				maxEjectionPercent:   100,
+				stallMinRequests:     2,
+			},
+		},
+		{
+			name:   "stall health alone validates ejection but not response codes",
+			params: `{"pollFailureThreshold": 0, "responseFailureThreshold": 0, "responseFailureCodes": [], "stallDuration": "5s"}`,
+			want: config{
+				pollSource:           sourcemetrics.MetricsDataSourceType,
+				pollFailureDuration:  10 * time.Second,
+				responseFailureCodes: map[int]struct{}{},
+				ejectionDuration:     30 * time.Second,
+				maxEjectionDuration:  5 * time.Minute,
+				maxEjectionPercent:   100,
+				stallDuration:        5 * time.Second,
+				stallMinRequests:     2,
+			},
+		},
+		{
+			name:   "stall health disabled skips stallMinRequests validation",
+			params: `{"stallMinRequests": 0}`,
+			want: config{
+				pollSource:               sourcemetrics.MetricsDataSourceType,
+				pollFailureThreshold:     3,
+				pollFailureDuration:      10 * time.Second,
+				responseFailureThreshold: 5,
+				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
+				ejectionDuration:         30 * time.Second,
+				maxEjectionDuration:      5 * time.Minute,
+				maxEjectionPercent:       100,
 			},
 		},
 		{name: "malformed", params: `{"pollFailureThreshold": "three"}`, wantErr: "failed to parse"},
@@ -493,11 +578,17 @@ func TestFactory(t *testing.T) {
 		{name: "negative poll threshold", params: `{"pollFailureThreshold": -1}`, wantErr: "pollFailureThreshold must be non-negative"},
 		{name: "negative poll duration", params: `{"pollFailureDuration": "-1s"}`, wantErr: "pollFailureDuration must be non-negative"},
 		{name: "negative response threshold", params: `{"responseFailureThreshold": -1}`, wantErr: "responseFailureThreshold must be non-negative"},
-		{name: "both disabled", params: `{"pollFailureThreshold": 0, "responseFailureThreshold": 0}`, wantErr: "both zero"},
+		{name: "all disabled", params: `{"pollFailureThreshold": 0, "responseFailureThreshold": 0}`, wantErr: "all zero"},
+		{name: "negative stall duration", params: `{"stallDuration": "-1s"}`, wantErr: "stallDuration must be non-negative"},
+		{name: "zero stall min requests", params: `{"stallDuration": "5s", "stallMinRequests": 0}`, wantErr: "stallMinRequests must be at least 1, got 0"},
+		{name: "stall health alone validates ejection", params: `{"pollFailureThreshold": 0, "responseFailureThreshold": 0, "stallDuration": "5s", "ejectionDuration": "0s"}`,
+			wantErr: "ejectionDuration must be positive"},
 		{name: "non-5xx code", params: `{"responseFailureCodes": [429]}`, wantErr: "must be 5xx statuses, got 429"},
 		{name: "empty codes", params: `{"responseFailureCodes": []}`, wantErr: "responseFailureCodes must not be empty"},
 		{name: "zero ejection", params: `{"ejectionDuration": "0s"}`, wantErr: "ejectionDuration must be positive"},
 		{name: "max below base", params: `{"ejectionDuration": "1m", "maxEjectionDuration": "30s"}`, wantErr: "must be at least ejectionDuration"},
+		{name: "zero max ejection percent", params: `{"maxEjectionPercent": 0}`, wantErr: "maxEjectionPercent must be between 1 and 100, got 0"},
+		{name: "max ejection percent above 100", params: `{"maxEjectionPercent": 101}`, wantErr: "maxEjectionPercent must be between 1 and 100, got 101"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -655,6 +746,255 @@ func TestResponseEjectionCountsOnlyConsecutiveFailures(t *testing.T) {
 		respond(f, "b", status)
 	}
 	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// grpcRespond delivers the end of a gRPC response stream whose grpc-status
+// the director wrote onto the response headers, mapped to no HTTP status:
+// the filter classifies it by the HTTP status the code corresponds to.
+func grpcRespond(f *EndpointHealthFilter, name, grpcStatus string) {
+	f.ResponseBody(context.Background(), nil,
+		&fwkrh.Response{
+			Headers: map[string]string{
+				reqcommon.HeaderContentType: grpcframe.MediaType,
+				grpcframe.HeaderStatus:      grpcStatus,
+			},
+			EndOfStream: true,
+		},
+		&fwkdl.EndpointMetadata{ID: id(name)})
+}
+
+// grpcHeaders delivers a gRPC response's headers. The stream's status is not
+// final yet, so the headers alone must charge nothing.
+func grpcHeaders(f *EndpointHealthFilter, name, grpcStatus string) {
+	headers := map[string]string{
+		reqcommon.PseudoHeaderStatus: "200",
+		reqcommon.HeaderContentType:  grpcframe.MediaType,
+	}
+	if grpcStatus != "" {
+		headers[grpcframe.HeaderStatus] = grpcStatus
+	}
+	f.ResponseHeader(context.Background(), nil,
+		&fwkrh.Response{Headers: headers},
+		&fwkdl.EndpointMetadata{ID: id(name)})
+}
+
+// A gRPC failure ejected at the end of the stream: UNAVAILABLE maps to 503,
+// which the default responseFailureCodes count.
+func TestGRPCFailureEjectsAtEndOfStream(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+	filter := func() []string { return names(f.Filter(context.Background(), nil, candidates)) }
+
+	for range 4 {
+		grpcRespond(f, "b", "14")
+	}
+	require.Equal(t, []string{"a", "b"}, filter(), "four failures are below the threshold")
+
+	grpcRespond(f, "b", "14")
+	require.Equal(t, []string{"a"}, filter(), "the fifth consecutive failure ejects")
+
+	clock.advance(30 * time.Second)
+	require.Equal(t, []string{"a", "b"}, filter(), "the ejection ends after ejectionDuration")
+}
+
+// A gRPC response's headers carry :status 200 whatever the stream's outcome,
+// and the grpc-status of a trailers-only response is final only once the
+// stream ends, so header delivery charges neither a failure nor a reset.
+func TestGRPCResponseHeadersChargeNothing(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	for range 4 {
+		grpcRespond(f, "b", "14")
+	}
+	for range 10 {
+		grpcHeaders(f, "a", "")
+		grpcHeaders(f, "b", "")
+		grpcHeaders(f, "b", "14")
+	}
+	grpcRespond(f, "b", "14")
+	assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)),
+		"header deliveries neither eject nor reset the failure run")
+}
+
+// A gRPC stream that ends OK resets the failure run, like an HTTP 200.
+func TestGRPCSuccessResetsFailureRun(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	for range 4 {
+		grpcRespond(f, "a", "14")
+	}
+	grpcRespond(f, "a", grpcframe.StatusOK)
+	for range 4 {
+		grpcRespond(f, "a", "14")
+	}
+	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// A gRPC status outside responseFailureCodes behaves like the HTTP status it
+// maps to: INVALID_ARGUMENT maps to 400, which resets the failure run.
+func TestGRPCStatusOutsideFailureCodesResetsRun(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	for range 4 {
+		grpcRespond(f, "a", "14")
+	}
+	grpcRespond(f, "a", "3")
+	for range 4 {
+		grpcRespond(f, "a", "14")
+	}
+	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// A gRPC stream that ends without a status the EPP could see, such as a
+// disconnect before the trailers arrived, and a stream still in progress
+// both count nothing.
+// A gRPC response Envoy served from a fallback endpoint says nothing about the
+// endpoint the EPP picked, so its status neither charges nor resets the target.
+func TestGRPCResponsesServedByAnotherEndpointAreIgnored(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.2")}
+	respondFrom := func(served, grpcStatus string) {
+		f.ResponseBody(context.Background(), nil,
+			&fwkrh.Response{
+				Headers: map[string]string{
+					reqcommon.HeaderContentType: grpcframe.MediaType,
+					grpcframe.HeaderStatus:      grpcStatus,
+				},
+				EndOfStream: true,
+				ReqMetadata: map[string]any{metadata.DestinationEndpointNamespace: map[string]any{
+					metadata.DestinationEndpointServedKey: served,
+				}},
+			},
+			&fwkdl.EndpointMetadata{ID: id("a"), Address: "10.0.0.1", Port: "8000"})
+	}
+
+	for range 5 {
+		respondFrom("10.0.0.2:8000", "14")
+	}
+	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)),
+		"failures served by a fallback endpoint do not count toward the target")
+
+	for range 5 {
+		respondFrom("10.0.0.1:8000", "14")
+	}
+	assert.Equal(t, []string{"b"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+func TestGRPCStreamWithoutStatusCountsNothing(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	for range 4 {
+		grpcRespond(f, "b", "14")
+	}
+	// An intermediate chunk of a gRPC stream.
+	f.ResponseBody(context.Background(), nil,
+		&fwkrh.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
+		&fwkdl.EndpointMetadata{ID: id("b")})
+	// The stream ends with no grpc-status the EPP saw.
+	f.ResponseBody(context.Background(), nil,
+		&fwkrh.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}, EndOfStream: true},
+		&fwkdl.EndpointMetadata{ID: id("b")})
+	grpcRespond(f, "b", "14")
+	assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)),
+		"the status-less end neither ejects nor resets the failure run")
+}
+
+// streamRespond delivers an event-stream response that the model server
+// answered with 200 headers: the headers, then the end of the stream carrying
+// endStatus, the status the director writes for a stream that ended in an
+// error event, or 200.
+func streamRespond(f *EndpointHealthFilter, request *fwksched.InferenceRequest,
+	target *fwkdl.EndpointMetadata, endStatus, stage string, cause fwkrh.TerminationCause) {
+	headers := map[string]string{
+		reqcommon.PseudoHeaderStatus: "200",
+		reqcommon.HeaderContentType:  "text/event-stream; charset=utf-8",
+	}
+	if stage != "" {
+		headers[routing.FailedStageHeader] = stage
+	}
+	f.ResponseHeader(context.Background(), request, &fwkrh.Response{Headers: headers}, target)
+	end := maps.Clone(headers)
+	end[reqcommon.PseudoHeaderStatus] = endStatus
+	f.ResponseBody(context.Background(), request, &fwkrh.Response{Headers: end, EndOfStream: true, TerminationCause: cause}, target)
+}
+
+// The 200 headers of an event stream do not reset the failure run: a stream
+// is counted by its end-of-stream status, so consecutive streams that end in
+// an error event eject the endpoint as the same failures without streaming do.
+func TestEventStreamFailureEjectsAtEndOfStream(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+	b := &fwkdl.EndpointMetadata{ID: id("b")}
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	require.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// An event stream that ends with its 200 status resets the failure run.
+func TestEventStreamSuccessResetsFailureRun(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+	b := &fwkdl.EndpointMetadata{ID: id("b")}
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	streamRespond(f, nil, b, "200", "", fwkrh.TerminationCauseNatural)
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// An event stream cut short after its 200 headers neither succeeded nor
+// carried an error status, so it leaves the failure run as it was. An error
+// event that arrived before the stream was cut still counts.
+func TestAbortedEventStreamKeepsFailureRun(t *testing.T) {
+	tests := []struct {
+		name      string
+		endStatus string
+		cause     fwkrh.TerminationCause
+		want      []string
+	}{
+		{"client_disconnect", "200", fwkrh.TerminationCauseClientDisconnect, []string{"a"}},
+		{"stream_error", "200", fwkrh.TerminationCauseError, []string{"a"}},
+		{"error_event_then_disconnect", "500", fwkrh.TerminationCauseClientDisconnect, []string{"a"}},
+		{"natural_success", "200", fwkrh.TerminationCauseNatural, []string{"a", "b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+			b := &fwkdl.EndpointMetadata{ID: id("b")}
+			candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+
+			streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+			streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+			streamRespond(f, nil, b, tt.endStatus, "", tt.cause)
+			streamRespond(f, nil, b, "500", "", fwkrh.TerminationCauseNatural)
+			assert.Equal(t, tt.want, names(f.Filter(context.Background(), nil, candidates)))
+		})
+	}
+}
+
+// A disaggregated stream that the decode endpoint failed after the prefill
+// completed carries the sidecar's none-prefilled marker on its 200 headers,
+// so its end-of-stream failure is charged to the decode endpoint.
+func TestPrefilledEventStreamFailureChargesDecodeEndpoint(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), ResponseFailureCodes: []int{500}})
+	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+	request := pdRequest(decode, prefill)
+	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+	for range 3 {
+		streamRespond(f, request, decode, "500", routing.StageNonePrefilled, fwkrh.TerminationCauseNatural)
+	}
+	assert.Equal(t, []string{"prefill"}, names(f.Filter(context.Background(), nil, candidates)))
 }
 
 func TestResponseEjectionBackoff(t *testing.T) {
@@ -936,6 +1276,88 @@ func TestIncidentReplay(t *testing.T) {
 			clock.advance(75 * time.Minute)
 			status = &fwkdl.PollStatus{}
 			assert.Len(t, f.Filter(context.Background(), nil, candidates()), 4)
+		})
+	}
+}
+
+// TestOneCallerCannotEjectMostOfThePool replays issue 4427: three working
+// endpoints, with 500 counted as a failure, and one caller whose requests
+// every engine answers with 500. Without a cap the caller ejects two of the
+// three endpoints, and every other request goes to the one left.
+func TestOneCallerCannotEjectMostOfThePool(t *testing.T) {
+	codes := []int{500, 502, 503}
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil), endpoint("c", nil)}
+	failAAndB := func(f *EndpointHealthFilter) []string {
+		f.Filter(context.Background(), nil, candidates)
+		for _, name := range []string{"a", "b"} {
+			for range 5 {
+				respond(f, name, "500")
+			}
+		}
+		return names(f.Filter(context.Background(), nil, candidates))
+	}
+
+	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	require.Equal(t, []string{"c"}, failAAndB(f), "without a cap two of three endpoints are ejected")
+
+	f, clock := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(50)})
+	require.Equal(t, []string{"b", "c"}, failAAndB(f), "50% of three endpoints caps the ejections at one")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
+
+	clock.advance(30 * time.Second)
+	require.Equal(t, []string{"a", "b", "c"}, names(f.Filter(context.Background(), nil, candidates)))
+	respond(f, "b", "500")
+	assert.Equal(t, []string{"a", "c"}, names(f.Filter(context.Background(), nil, candidates)),
+		"a failure run held back by the cap ejects on its next failure once the cap allows")
+}
+
+func TestMaxEjectionPercentAlwaysAllowsOne(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(1)})
+	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil), endpoint("c", nil)}
+	f.Filter(context.Background(), nil, candidates)
+	for _, name := range []string{"a", "b"} {
+		for range 5 {
+			respond(f, name, "502")
+		}
+	}
+	assert.Equal(t, []string{"b", "c"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+func TestMaxEjectionPercentIgnoresPollHealth(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	candidates := []fwksched.Endpoint{endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil), endpoint("d", nil)}
+	f.Filter(context.Background(), nil, candidates)
+	for _, name := range []string{"b", "c"} {
+		for range 5 {
+			respond(f, name, "502")
+		}
+	}
+	assert.Equal(t, []string{"d"}, names(f.Filter(context.Background(), nil, candidates)),
+		"an endpoint marked unhealthy by poll health does not count toward the cap")
+}
+
+func TestEndpointAddressIs(t *testing.T) {
+	tests := []struct {
+		name     string
+		address  endpointAddress
+		hostPort string
+		want     bool
+	}{
+		{name: "ipv4", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.1:8000", want: true},
+		{name: "ipv6", address: endpointAddress{ip: "fd00::1", port: "8000"}, hostPort: "[fd00::1]:8000", want: true},
+		{name: "other_ip", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.2:8000"},
+		{name: "other_port", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.1:8001"},
+		{name: "no_port", address: endpointAddress{ip: "10.0.0.1", port: "8000"}, hostPort: "10.0.0.1"},
+		{name: "empty", address: endpointAddress{ip: "10.0.0.1", port: "8000"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.address.is(tt.hostPort))
+			if tt.want {
+				md := &fwkdl.EndpointMetadata{Address: tt.address.ip, Port: tt.address.port}
+				assert.Equal(t, hostPort(md), tt.hostPort, "the form matches the proxy's")
+			}
 		})
 	}
 }

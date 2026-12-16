@@ -18,6 +18,8 @@ package pipeline
 
 import (
 	"net/http"
+	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -31,29 +33,46 @@ var hopByHopHeaders = map[string]bool{
 	"keep-alive":          true,
 	"proxy-authenticate":  true,
 	"proxy-authorization": true,
+	"proxy-connection":    true,
 	"te":                  true,
 	"trailer":             true,
 	"transfer-encoding":   true,
 	"upgrade":             true,
 }
 
+var canonicalHopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
 // internalForwardingHeaders are set by the coordinator on outbound phase calls
 // or stamped by EPP or the gateway and read by the coordinator from a phase
 // response; a client copy is dropped, and so is a value of
 // forward_response_headers under these names. EPP routes on epp-profile and
-// x-llm-d-pin-host-port, and answers Prefer: if-available, the
-// conditional-decode probe's signal, with 412 on any other leg. The prefill
+// x-llm-d-pin-host-port, and can answer Prefer: if-available, the
+// conditional-decode probe's signal, without forwarding the request on any leg. The prefill
 // P2P address and prefill endpoint headers name the prefill pod a decode
 // request pulls from, so a client cannot choose them.
 var internalForwardingHeaders = map[string]bool{
 	reqcommon.EPPProfileHeaderKey:         true,
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
+	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.TrustedCallerAuthHeaderKey:  true,
+	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
+	routing.PrefillDataParallelRankHeader: true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -75,8 +94,16 @@ func StripInternalHeaders(headers http.Header) {
 // StripHopByHopHeaders removes the hop-by-hop headers, which describe one
 // connection and must not be relayed to the next.
 func StripHopByHopHeaders(headers http.Header) {
-	for key := range hopByHopHeaders {
-		headers.Del(key)
+	for _, val := range headers["Connection"] {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = textproto.TrimString(token); token != "" {
+				headers.Del(token)
+			}
+		}
+	}
+
+	for _, key := range canonicalHopByHopHeaders {
+		delete(headers, key)
 	}
 }
 
@@ -87,9 +114,11 @@ func StripHopByHopHeaders(headers http.Header) {
 // stamped explicitly by forwarding steps (e.g. x-request-id).
 func (rc *RequestContext) ForwardedHeaders() map[string]string {
 	out := make(map[string]string)
+	nominated := ConnectionTokens(rc.OriginalHeaders)
+
 	for key, vals := range rc.OriginalHeaders {
 		lower := strings.ToLower(key)
-		if !isForwardableHeader(lower) {
+		if !isForwardableHeader(lower) || nominated[lower] {
 			continue
 		}
 		if _, reserved := rc.forwardResponseHeaders[lower]; reserved {
@@ -109,6 +138,24 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 		out[reqcommon.RevisionDecisionIDHeaderKey] = rc.RevisionDecisionID
 	}
 	return out
+}
+
+// PhaseRequestHeaders is for the gateway client, which replaces the captured
+// routing metadata with its signed proof or removes it when signing is disabled.
+func (rc *RequestContext) PhaseRequestHeaders() map[string]string {
+	headers := rc.ForwardedHeaders()
+	routing := make(url.Values, len(rc.downstreamHeaders))
+	for name, value := range rc.downstreamHeaders {
+		// Match ForwardedHeaders so the proof covers only headers that are sent.
+		if !isForwardableHeader(name) {
+			continue
+		}
+		routing.Set(name, value)
+	}
+	if len(routing) > 0 {
+		headers[reqcommon.TrustedRoutingAuthHeaderKey] = routing.Encode()
+	}
+	return headers
 }
 
 // CaptureResponseHeaders records configured response headers for subsequent
@@ -191,7 +238,7 @@ type RequestContext struct {
 	// run, was skipped, or found no multimodal entries.
 	EncodeFanout int
 
-	TokenIDs          []int
+	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
@@ -207,6 +254,10 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
+	// OmniStageInput is the opaque handoff token the previous omni-stage step
+	// returned; the next omni-stage step sends it as stage_input. Empty before
+	// the first downstream stage.
+	OmniStageInput string
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
 	// reported, read from the details object its route documents:
 	// usage.prompt_tokens_details.cached_tokens, or
@@ -216,16 +267,27 @@ type RequestContext struct {
 	// prompt-cache hits of its own, so its count describes the handoff rather
 	// than the prompt cache.
 	//
-	// A zero value is a measurement, not an absent one: vLLM sends the details
-	// object as null when nothing hit the prompt cache. nil means no prefill
-	// measurement applies to this request, and the decode worker's own count
-	// must reach the client unchanged. PrefillStep leaves it nil when prefill
-	// did not run, when the prefill response carried no usage block at all, and
-	// when a kv-nixl handoff returned no transfer params, since decode then
-	// recomputes the prompt and nothing inflates the count it reports. A
-	// consumer that treats nil as zero reports no cache hits for a request that
-	// had them.
+	// A non-nil value, zero included, is a measurement: the details object
+	// carried the number. nil means no prefill measurement applies to this
+	// request, and the decode worker's own usage must reach the client
+	// unchanged. PrefillStep leaves it nil when prefill did not run, when the
+	// prefill response carried no usage block, when that block's details object
+	// carried no number (vLLM without --enable-prompt-tokens-details sends no
+	// details however many tokens were cached), and when a kv-nixl handoff
+	// returned no transfer params, since decode then recomputes the prompt and
+	// nothing inflates the count it reports. A consumer that treats nil as zero
+	// reports no cache hits for a request that had them.
 	PrefillCachedTokens *int
+	// PrefillCreatedCacheTokens is the KV/prefix-cache write count the prefill
+	// worker reported: at prompt_tokens_details.created_cache_tokens on the
+	// chat, completions, and generate routes, at
+	// input_tokens_details.cache_write_tokens on the Responses routes. The
+	// decode step substitutes it into the usage block it streams to the
+	// client, because a decode worker never runs the prefill, so the count it
+	// reports describes nothing rather than the cache writes. It follows the
+	// nil semantics of PrefillCachedTokens and is left nil under the same
+	// conditions, including a prefiller that measured no write count.
+	PrefillCreatedCacheTokens *int
 	// PeerTopology carries the prefill endpoint's encoded topology from the
 	// prefill response to the decode request, for topology-affinity-filter
 	// and topology-affinity-scorer running in the decode EPP's profile.
@@ -243,6 +305,9 @@ type RequestContext struct {
 
 	forwardResponseHeaders map[string]struct{}
 	downstreamHeaders      map[string]string
+	// stepRerunsLeft counts the StepRerunError requests that the pipeline
+	// still honors for this request. Pipeline.Execute sets it.
+	stepRerunsLeft int
 
 	// ResponseWriter is used by decode steps to stream the final response to the client.
 	ResponseWriter http.ResponseWriter
@@ -338,6 +403,13 @@ func (rc *RequestContext) IsNativeGRPC() bool {
 	return rc != nil && rc.GRPC != nil && rc.GRPC.isNativeGRPC()
 }
 
+// CanRerunStep reports whether the pipeline still honors a StepRerunError for
+// this request. A step checks it before it holds back an upstream error from
+// the client.
+func (rc *RequestContext) CanRerunStep() bool {
+	return rc != nil && rc.stepRerunsLeft > 0
+}
+
 // ClosePrefillStream cancels and releases any active concurrent prefill stream.
 func (rc *RequestContext) ClosePrefillStream() {
 	if rc != nil && rc.GRPC != nil {
@@ -376,4 +448,25 @@ type MultimodalEntry struct {
 type PlaceholderRange struct {
 	Offset int `json:"offset"`
 	Length int `json:"length"`
+}
+
+// ConnectionTokens returns the lowercase header names nominated by Connection.
+func ConnectionTokens(headers http.Header) map[string]bool {
+	vals := headers["Connection"]
+	if len(vals) == 0 {
+		return nil
+	}
+
+	var tokens map[string]bool
+	for _, val := range vals {
+		for token := range strings.SplitSeq(val, ",") {
+			if token = strings.ToLower(textproto.TrimString(token)); token != "" {
+				if tokens == nil {
+					tokens = make(map[string]bool)
+				}
+				tokens[token] = true
+			}
+		}
+	}
+	return tokens
 }

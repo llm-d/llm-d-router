@@ -29,6 +29,22 @@ import (
 // Every discovery source must set it uniquely.
 type ID = types.NamespacedName
 
+const (
+	// DataParallelSizeLocalAnnotation sets the number of data-parallel ranks a
+	// model server serves behind its single target port. Discovery that reads
+	// it (Pod discovery and endpointslice-discovery) turns each such server
+	// into one endpoint per rank, with the rank in RankIndex and RankByHeader
+	// set.
+	// Example: "4"
+	DataParallelSizeLocalAnnotation = "llm-d.ai/data-parallel-size-local"
+
+	// MaxDataParallelSizeLocal is the largest accepted
+	// DataParallelSizeLocalAnnotation value. Each rank is an endpoint with its
+	// own metrics collector, so a mistyped value must not create thousands of
+	// them.
+	MaxDataParallelSizeLocal = 64
+)
+
 // EndpointMetadata describes an inference endpoint.
 type EndpointMetadata struct {
 	// ID is the endpoint's unique identity, and the datastore key.
@@ -51,9 +67,15 @@ type EndpointMetadata struct {
 	// separate from Labels so request-shaping data never becomes a
 	// selector key — and selector labels are never stamped onto requests.
 	Attributes map[string]string
-	// RankIndex is this endpoint's position in the pool's TargetPorts,
-	// identifying the pod-local rank in multi-port deployments.
+	// RankIndex is this endpoint's rank: its position in the pool's TargetPorts,
+	// or its data-parallel rank when RankByHeader is set (global when a
+	// data-parallel group spans pods).
 	RankIndex int
+	// RankByHeader reports that the model server serves several data-parallel
+	// ranks behind Port and runs a request on the rank that the
+	// x-data-parallel-rank request header names. The EPP sends RankIndex in
+	// that header.
+	RankByHeader bool
 	// ZMQPort is the exact KV-events socket port, overriding the
 	// configured socket port plus RankIndex. Zero means unset.
 	ZMQPort int
@@ -82,15 +104,16 @@ func (epm *EndpointMetadata) Clone() *EndpointMetadata {
 			Name:      epm.ID.Name,
 			Namespace: epm.ID.Namespace,
 		},
-		Name:        epm.Name,
-		Address:     epm.Address,
-		NodeAddress: epm.NodeAddress,
-		Port:        epm.Port,
-		MetricsHost: epm.MetricsHost,
-		Labels:      clonedLabels,
-		Attributes:  clonedAttributes,
-		RankIndex:   epm.RankIndex,
-		ZMQPort:     epm.ZMQPort,
+		Name:         epm.Name,
+		Address:      epm.Address,
+		NodeAddress:  epm.NodeAddress,
+		Port:         epm.Port,
+		MetricsHost:  epm.MetricsHost,
+		Labels:       clonedLabels,
+		Attributes:   clonedAttributes,
+		RankIndex:    epm.RankIndex,
+		RankByHeader: epm.RankByHeader,
+		ZMQPort:      epm.ZMQPort,
 	}
 }
 
@@ -107,6 +130,7 @@ func (epm *EndpointMetadata) Equal(other *EndpointMetadata) bool {
 		epm.Port == other.Port &&
 		epm.MetricsHost == other.MetricsHost &&
 		epm.RankIndex == other.RankIndex &&
+		epm.RankByHeader == other.RankByHeader &&
 		epm.ZMQPort == other.ZMQPort &&
 		maps.Equal(epm.Labels, other.Labels) &&
 		maps.Equal(epm.Attributes, other.Attributes)

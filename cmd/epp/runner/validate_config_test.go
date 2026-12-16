@@ -18,6 +18,7 @@ package runner
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/labels"
 
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
@@ -54,6 +56,9 @@ func TestValidateConfig(t *testing.T) {
 	// k8s-peer-discovery rejects a namespace that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "")
 	require.NoError(t, os.Unsetenv("NAMESPACE"))
+	// --validate-config runs offline without POD_NAME (including with --endpoint-selector).
+	t.Setenv("POD_NAME", "")
+	require.NoError(t, os.Unsetenv("POD_NAME"))
 
 	endpointsFile := filepath.Join(t.TempDir(), "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsFile, []byte(`endpoints:
@@ -82,18 +87,35 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: ` + ref + "\n"
 	}
 
+	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
+			"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: slices
+`
+
 	tests := []struct {
-		name           string
-		configText     string
-		poolName       string
-		poolNamespace  string
-		objectivesFile string
-		wantErr        string
+		name                string
+		configText          string
+		poolName            string
+		poolNamespace       string
+		endpointSelector    string
+		endpointTargetPorts []int
+		objectivesFile      string
+		allowAlpha          bool
+		wantErr             string
 	}{
 		{
 			name:       "valid config",
 			configText: validateConfigBase,
 			poolName:   "epp",
+		},
+		{
+			name:                "valid config with endpoint selector offline without POD_NAME",
+			configText:          validateConfigBase,
+			endpointSelector:    "app=vllm",
+			endpointTargetPorts: []int{8000},
 		},
 		{
 			name:       "valid config with file discovery",
@@ -154,6 +176,13 @@ func TestValidateConfig(t *testing.T) {
 			poolNamespace: "pool-ns",
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
+		{
+			// A Kubernetes-backed discovery plugin runs under the controller
+			// manager, so validation accepts it without pool-name.
+			name:       "kubernetes_backed_discovery_plugin",
+			configText: kubernetesDiscoveryConfig,
+			allowAlpha: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -165,7 +194,14 @@ func TestValidateConfig(t *testing.T) {
 			opts.ConfigText = tc.configText
 			opts.PoolName = tc.poolName
 			opts.PoolNamespace = tc.poolNamespace
+			if tc.endpointSelector != "" {
+				sel, err := labels.Parse(tc.endpointSelector)
+				require.NoError(t, err)
+				opts.EndpointSelector = sel
+			}
+			opts.EndpointTargetPorts = tc.endpointTargetPorts
 			opts.ObjectivesFile = tc.objectivesFile
+			opts.AllowExperimentalPlugins = tc.allowAlpha
 			opts.ValidateConfig = true
 
 			r := NewRunner()
@@ -226,6 +262,29 @@ func TestRunValidateConfig(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+}
+
+// A running EPP holds the p2p-syncer port, so validating the same
+// configuration next to it must not open that port.
+func TestRunValidateConfigP2PSyncerPortInUse(t *testing.T) {
+	held, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Close() })
+	_, port, err := net.SplitHostPort(held.Addr().String())
+	require.NoError(t, err)
+
+	peers := "- name: peers\n  type: k8s-peer-discovery\n  parameters:\n    selector: app=epp\n    namespace: default\n    port: \"" + port + "\"\n"
+	syncer := "- name: p2p\n  type: p2p-syncer\n  parameters:\n    port: \"" + port + "\"\n"
+	configText := editBase(t, "plugins:\n- type: approx-prefix-cache-producer", "plugins:\n"+peers+syncer+"- type: approx-prefix-cache-producer") +
+		"dataLayer:\n  discovery:\n    peers:\n      pluginRef: peers\n  crossReplica:\n    syncerPluginRef: p2p\n"
+
+	origArgs, origFlags := os.Args, pflag.CommandLine
+	t.Cleanup(func() { os.Args, pflag.CommandLine = origArgs, origFlags })
+	os.Args = []string{"epp", "--validate-config", "--tracing=false", "--allow-experimental-plugins=true",
+		"--pool-name=epp", "--config-text=" + configText}
+	pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
+
+	require.NoError(t, NewRunner().Run(context.Background()))
 }
 
 // editBase replaces old in validateConfigBase, which must contain it exactly once.

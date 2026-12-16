@@ -53,6 +53,21 @@ const (
 	// kv_transfer_params.remote_kv_source. It has no pre-convention alias.
 	KVCacheSourceHeader = "x-llm-d-kv-cache-source-p2p-host-port"
 
+	// DataParallelRankHeader names the vLLM data-parallel rank that serves the request,
+	// for a model server that runs several ranks behind one port.
+	DataParallelRankHeader = "x-data-parallel-rank"
+
+	// PrefillDataParallelRankHeader carries the data-parallel rank of the Prefill worker
+	// in PrefillEndpointHeader: on requests to the sidecar when the Prefill worker is a
+	// rank endpoint (or port-per-rank with reportPrefillRank enabled), or NoDataParallelRank
+	// when only the Decode worker is a rank endpoint; and on prefill responses to the
+	// coordinator so it can set disagg_prefill_dp_rank on the decode request.
+	PrefillDataParallelRankHeader = "x-llm-d-prefiller-data-parallel-rank"
+
+	// NoDataParallelRank tells the sidecar to remove DataParallelRankHeader from
+	// the prefill request when only the decode worker is a rank endpoint.
+	NoDataParallelRank = "none"
+
 	// LegacyPrefillEndpointHeader is the pre-convention name of PrefillEndpointHeader.
 	LegacyPrefillEndpointHeader = "x-prefiller-host-port"
 
@@ -68,8 +83,8 @@ const (
 
 	// PreferIfAvailable is the preference token the coordinator sets to mark a
 	// request as a speculative early-decode attempt: route to a decode worker
-	// only if its KV cache already covers the prompt (at least partially); otherwise EPP surfaces
-	// 412 Precondition Failed so the coordinator restarts the pipeline.
+	// only if its KV cache already covers the prompt (at least partially); otherwise EPP answers
+	// 204 No Content so the coordinator continues the pipeline.
 	PreferIfAvailable = "if-available"
 
 	// EndpointPinHeader carries the worker <ip:port> a request must be scheduled
@@ -135,6 +150,17 @@ func RankPort(base, rank int) (int, bool) {
 	return port, rank >= 0 && IsTCPPort(port)
 }
 
+// ParseDataParallelRank parses a non-negative integer data-parallel rank from
+// raw after trimming whitespace. It returns (0, false) for empty, negative,
+// non-integer, or NoDataParallelRank values.
+func ParseDataParallelRank(raw string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // StripScheme removes the scheme from an endpoint URL, returning host:port.
 // This is useful for gRPC clients that expect host:port format only.
 func StripScheme(endpoint string) string {
@@ -143,6 +169,22 @@ func StripScheme(endpoint string) string {
 		return endpoint // not a valid URL, return as-is
 	}
 	return u.Host
+}
+
+// ExtractHost returns the host portion of a host:port endpoint string,
+// stripping a leading http:// or https:// scheme when present. When
+// hostWithPort has no port, the scheme-stripped input is returned as-is.
+func ExtractHost(hostWithPort string) string {
+	if after, ok := strings.CutPrefix(hostWithPort, "http://"); ok {
+		hostWithPort = after
+	} else if after, ok := strings.CutPrefix(hostWithPort, "https://"); ok {
+		hostWithPort = after
+	}
+	host, _, err := net.SplitHostPort(hostWithPort)
+	if err != nil {
+		return hostWithPort
+	}
+	return host
 }
 
 // HasPreference reports whether the request headers carry the given Prefer

@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,10 +46,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller/internal"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -470,7 +474,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			h := newUnitHarness(ctx, t, &Config{}, nil, nil)
-			item := internal.NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), logr.Discard())
+			item := internal.NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
 
 			result := make(chan error, 1)
 			go func() {
@@ -494,7 +498,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			h := newUnitHarness(ctx, t, &Config{}, nil, nil)
 			reqCtx, reqCancel := context.WithCancel(context.Background())
-			item := internal.NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), logr.Discard())
+			item := internal.NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
 
 			reqCancel()
 			cancel()
@@ -510,7 +514,7 @@ func TestFlowController_EnqueueAndWait(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			h := newUnitHarness(ctx, t, &Config{}, nil, nil)
-			item := internal.NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), logr.Discard())
+			item := internal.NewItem(context.Background(), newTestRequest(defaultFlowKey), 0, time.Now(), nil, logr.Discard())
 			item.SetHandle(&fwkfcmocks.MockQueueItemHandle{})
 
 			cancel()
@@ -1244,16 +1248,70 @@ func TestFlowController_Concurrency_Backpressure(t *testing.T) {
 // processor looks up a managed queue at the missing band and rejects the request.
 func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T) {
 	t.Parallel()
+	metrics.Register()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	const originalPriority = 100
+	const (
+		flowID           = "batch"
+		poolName         = "fallback-pool"
+		originalPriority = 100
+	)
 
-	var capturedKey flowcontrol.FlowKey
+	gaugeValue := func(metricName, priority string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != metricName {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"fairness_id":    flowID,
+					"priority":       priority,
+					"inference_pool": poolName,
+				}) {
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+	counterValue := func(priority string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_requests_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"outcome":        types.QueueOutcomeDispatched.String(),
+					"priority":       priority,
+					"inference_pool": poolName,
+				}) {
+					return m.GetCounter().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	var (
+		capturedKey       flowcontrol.FlowKey
+		inFlightQueueSize float64
+		inFlightBytes     float64
+		unprovisionedSize bool
+		unprovisionedByte bool
+	)
 	processor := &mockProcessor{
 		SubmitFunc: func(item *internal.FlowItem) error {
 			capturedKey = item.OriginalRequest().FlowKey()
+			inFlightQueueSize, _ = gaugeValue("llm_d_epp_flow_control_queue_size", "0")
+			inFlightBytes, _ = gaugeValue("llm_d_epp_flow_control_queue_bytes", "0")
+			_, unprovisionedSize = gaugeValue("llm_d_epp_flow_control_queue_size", "100")
+			_, unprovisionedByte = gaugeValue("llm_d_epp_flow_control_queue_bytes", "100")
 			go item.FinalizeWithError(nil)
 			return nil
 		},
@@ -1270,13 +1328,251 @@ func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T
 
 	h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
 
-	outcome, err := h.fc.EnqueueAndWait(ctx, newTestRequest(flowcontrol.FlowKey{ID: "batch", Priority: originalPriority}))
+	req := newTestRequest(flowcontrol.FlowKey{ID: flowID, Priority: originalPriority})
+	req.InferencePoolNameV = poolName
+	outcome, err := h.fc.EnqueueAndWait(ctx, req)
 
 	require.NoError(t, err, "fallback request should be dispatched, not rejected")
 	assert.Equal(t, types.QueueOutcomeDispatched, outcome)
 	assert.Equal(t, 0, capturedKey.Priority,
 		"fallback request must be enqueued at priority 0, not its original unprovisioned priority")
-	assert.Equal(t, "batch", capturedKey.ID, "fallback must preserve the flow ID")
+	assert.Equal(t, flowID, capturedKey.ID, "fallback must preserve the flow ID")
+
+	assert.Equal(t, float64(1), inFlightQueueSize, "QueueSize must be incremented at priority 0 while queued")
+	assert.Equal(t, float64(req.ByteSize()), inFlightBytes, "QueueBytes must be incremented at priority 0 while queued")
+	assert.False(t, unprovisionedSize, "QueueSize must not record a series at the unprovisioned priority")
+	assert.False(t, unprovisionedByte, "QueueBytes must not record a series at the unprovisioned priority")
+
+	postQueueSize, ok := gaugeValue("llm_d_epp_flow_control_queue_size", "0")
+	require.True(t, ok, "QueueSize series for fallback priority 0 should exist")
+	assert.Zero(t, postQueueSize, "QueueSize for fallback priority 0 must return to 0 after completion")
+
+	postQueueBytes, ok := gaugeValue("llm_d_epp_flow_control_queue_bytes", "0")
+	require.True(t, ok, "QueueBytes series for fallback priority 0 should exist")
+	assert.Zero(t, postQueueBytes, "QueueBytes for fallback priority 0 must return to 0 after completion")
+
+	_, hasOrphanedSize := gaugeValue("llm_d_epp_flow_control_queue_size", "100")
+	assert.False(t, hasOrphanedSize, "QueueSize must not leave an orphaned series at unprovisioned priority 100")
+	_, hasOrphanedBytes := gaugeValue("llm_d_epp_flow_control_queue_bytes", "100")
+	assert.False(t, hasOrphanedBytes, "QueueBytes must not leave an orphaned series at unprovisioned priority 100")
+
+	dispatchedAtZero, ok := counterValue("0")
+	require.True(t, ok, "RequestsTotal series for fallback priority 0 should exist")
+	assert.Equal(t, float64(1), dispatchedAtZero, "RequestsTotal must be recorded under fallback priority 0")
+
+	_, hasOrphanedTotal := counterValue("100")
+	assert.False(t, hasOrphanedTotal, "RequestsTotal must not record a series at unprovisioned priority 100")
+}
+
+// TestFlowController_EnqueueAndWait_ResumedMetrics verifies that resumed requests emit
+// band-scoped resumed queue size, outcome counter, and queue duration metrics under the leased
+// priority (including on fallback to priority 0), while fresh requests emit no resumed series.
+//
+// Sequential because this test reads the process-global Prometheus registry.
+func TestFlowController_EnqueueAndWait_ResumedMetrics(t *testing.T) {
+	metrics.Register()
+
+	const (
+		resumedPool      = "resumed-fallback-metrics-pool"
+		freshPool        = "fresh-no-resumed-metrics-pool"
+		originalPriority = 100
+	)
+
+	resumedGauge := func(pool, priority string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_queue_size" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{"priority": priority, "inference_pool": pool}) {
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+	resumedCounter := func(pool, priority, outcome string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_requests_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"outcome":        outcome,
+					"priority":       priority,
+					"inference_pool": pool,
+				}) {
+					return m.GetCounter().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+	resumedDurationCount := func(pool, priority, outcome string) (uint64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_resumed_request_queue_duration_seconds" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"priority":       priority,
+					"outcome":        outcome,
+					"inference_pool": pool,
+				}) {
+					return m.GetHistogram().GetSampleCount(), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	var (
+		inFlightResumedZero float64
+		inFlightResumedOrig bool
+	)
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			if item.OriginalRequest().InferencePoolName() == resumedPool {
+				inFlightResumedZero, _ = resumedGauge(resumedPool, "0")
+				_, inFlightResumedOrig = resumedGauge(resumedPool, "100")
+			}
+			go item.FinalizeWithError(nil)
+			return nil
+		},
+	}
+
+	reg := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+	reg.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+		if key.Priority != 0 {
+			return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+		}
+		return fn(&mockActiveFlowConnection{RegistryV: reg, FlowKeyV: key})
+	}
+
+	h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, reg, processor)
+
+	resumedReq := newTestRequest(flowcontrol.FlowKey{ID: "batch", Priority: originalPriority})
+	resumedReq.InferencePoolNameV = resumedPool
+	resumedReq.ResumedV = true
+	outcome, err := h.fc.EnqueueAndWait(t.Context(), resumedReq)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+
+	assert.Equal(t, float64(1), inFlightResumedZero, "resumed queue size must be 1 at fallback priority 0 while queued")
+	assert.False(t, inFlightResumedOrig, "resumed queue size must not emit a series at unprovisioned priority 100")
+
+	postGauge, ok := resumedGauge(resumedPool, "0")
+	require.True(t, ok)
+	assert.Zero(t, postGauge, "resumed queue size must return to 0 after dispatch")
+	_, orphanedGauge := resumedGauge(resumedPool, "100")
+	assert.False(t, orphanedGauge)
+
+	cnt, ok := resumedCounter(resumedPool, "0", types.QueueOutcomeDispatched.String())
+	require.True(t, ok)
+	assert.Equal(t, float64(1), cnt)
+	_, orphanedCnt := resumedCounter(resumedPool, "100", types.QueueOutcomeDispatched.String())
+	assert.False(t, orphanedCnt)
+
+	durCnt, ok := resumedDurationCount(resumedPool, "0", types.QueueOutcomeDispatched.String())
+	require.True(t, ok)
+	assert.Equal(t, uint64(1), durCnt)
+	_, orphanedDur := resumedDurationCount(resumedPool, "100", types.QueueOutcomeDispatched.String())
+	assert.False(t, orphanedDur)
+
+	// A fresh request must not emit any resumed metrics series.
+	freshReq := newTestRequest(flowcontrol.FlowKey{ID: "batch", Priority: 0})
+	freshReq.InferencePoolNameV = freshPool
+	outcome, err = h.fc.EnqueueAndWait(t.Context(), freshReq)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+
+	_, hasFreshGauge := resumedGauge(freshPool, "0")
+	_, hasFreshCounter := resumedCounter(freshPool, "0", types.QueueOutcomeDispatched.String())
+	_, hasFreshDur := resumedDurationCount(freshPool, "0", types.QueueOutcomeDispatched.String())
+	assert.False(t, hasFreshGauge)
+	assert.False(t, hasFreshCounter)
+	assert.False(t, hasFreshDur)
+}
+
+// TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPriority verifies that a request whose
+// fallback connection fails before the callback runs is still counted under priority 0.
+func TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPriority(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	const (
+		poolName         = "fallback-conn-failure-pool"
+		originalPriority = 100
+	)
+
+	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+	registry.WithConnectionFunc = func(key flowcontrol.FlowKey, _ func(conn contracts.ActiveFlowConnection) error) error {
+		if key.Priority != 0 {
+			return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+		}
+		return errors.New("fallback connection failed")
+	}
+
+	h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, registry, &mockProcessor{})
+
+	req := newTestRequest(flowcontrol.FlowKey{ID: "batch", Priority: originalPriority})
+	req.InferencePoolNameV = poolName
+	outcome, err := h.fc.EnqueueAndWait(t.Context(), req)
+
+	require.ErrorIs(t, err, types.ErrRejected)
+	assert.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	priorities := map[string]float64{}
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if !hasLabels(m, map[string]string{"inference_pool": poolName}) {
+				continue
+			}
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "priority" {
+					priorities[lp.GetValue()] += m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	assert.Equal(t, map[string]float64{"0": 1}, priorities,
+		"RequestsTotal must be recorded only under fallback priority 0")
+}
+
+func TestFlowController_EnqueueAndWait_CountsDispatchingUntilReleased(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			go item.FinalizeWithError(nil)
+			return nil
+		},
+	}
+	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
+	h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute}, registry, processor)
+	h.fc.dispatching = crossreplica.NewDispatching()
+
+	req := newTestRequest(flowcontrol.FlowKey{ID: "chat", Priority: 60})
+	outcome, err := h.fc.EnqueueAndWait(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+	assert.Equal(t, uint64(1), h.fc.dispatching.Count(60), "a dispatched request is band demand until it is placed")
+
+	h.fc.ReleaseDispatchReservation(req.ID())
+	assert.Zero(t, h.fc.dispatching.Count(60))
 }
 
 // TestFlowController_EnqueueAndWait_QueueDurationCarriesTraceExemplar checks that the queue duration exemplar links
@@ -1386,4 +1682,204 @@ func queueDurationHistogram(t *testing.T, flowID string) *dto.Histogram {
 	}
 	require.FailNow(t, "no queue duration series recorded", "fairness_id %q", flowID)
 	return nil
+}
+
+func hasLabels(m *dto.Metric, want map[string]string) bool {
+	matched := 0
+	for _, lp := range m.GetLabel() {
+		if v, ok := want[lp.GetName()]; ok && lp.GetValue() == v {
+			matched++
+		}
+	}
+	return matched == len(want)
+}
+
+// setRecordingSyncer reports each published state key and ID, and answers Get with the live local value alone, as
+// a syncer with no peers does. Only TypedName, Set and Get are implemented.
+type setRecordingSyncer struct {
+	datalayer.CrossReplicaSyncer
+	sets chan string
+}
+
+func (s *setRecordingSyncer) TypedName() plugin.TypedName {
+	return plugin.TypedName{Type: "set-recording-syncer", Name: "set-recording-syncer"}
+}
+
+func (s *setRecordingSyncer) Set(_ context.Context, spec datalayer.CrossReplicaSpec, id string) error {
+	select {
+	case s.sets <- string(spec.StateKey) + ":" + id:
+	default:
+	}
+	return nil
+}
+
+func (s *setRecordingSyncer) Get(_ context.Context, spec datalayer.CrossReplicaSpec, id string) (any, bool, error) {
+	return spec.Read(id), true, nil
+}
+
+func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+		AllOrderedPriorityLevelsFunc: func() []int { return []int{5} },
+	}}
+	syncer := &setRecordingSyncer{sets: make(chan string, 1)}
+	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
+		Registry:            registry,
+		SaturationDetector:  &mockSaturationDetector{},
+		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		UsageLimitPolicy:    usagelimits.DefaultPolicy(),
+		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+		CrossReplica:        CrossReplicaConfig{Syncer: syncer, SyncInterval: time.Millisecond, Scope: "test-ns/test-pool"},
+	})
+
+	select {
+	case key := <-syncer.sets:
+		assert.Equal(t, "flowcontrol-priorityband-demand:test-ns/test-pool:5", key)
+	case <-time.After(time.Second):
+		t.Fatal("band demand was not published")
+	}
+}
+
+// peerDemandRecordingPolicy is a usage limit policy that reads peer demand.
+type peerDemandRecordingPolicy struct {
+	flowcontrol.UsageLimitPolicy
+	got chan flowcontrol.PeerDemand
+}
+
+func (p *peerDemandRecordingPolicy) SetPeerDemand(d flowcontrol.PeerDemand) { p.got <- d }
+
+func TestNewFlowController_GivesPeerDemandToAConsumingPolicy(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+		AllOrderedPriorityLevelsFunc: func() []int { return []int{5} },
+	}}
+	policy := &peerDemandRecordingPolicy{UsageLimitPolicy: usagelimits.DefaultPolicy(), got: make(chan flowcontrol.PeerDemand, 1)}
+	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
+		Registry:            registry,
+		SaturationDetector:  &mockSaturationDetector{},
+		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		UsageLimitPolicy:    policy,
+		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+		CrossReplica: CrossReplicaConfig{
+			Syncer:       &setRecordingSyncer{sets: make(chan string, 1)},
+			SyncInterval: time.Millisecond,
+		},
+	})
+
+	var peers flowcontrol.PeerDemand
+	select {
+	case peers = <-policy.got:
+	case <-time.After(time.Second):
+		t.Fatal("the policy was not given peer demand")
+	}
+	require.Eventually(t, func() bool {
+		queued, ok := peers.QueuedRequests(5)
+		return ok && queued == 0
+	}, time.Second, time.Millisecond, "the publisher refreshes the view")
+}
+
+// peerDemandRecordingDetector is a saturation detector that reads peer demand.
+type peerDemandRecordingDetector struct {
+	flowcontrol.SaturationDetector
+	got chan flowcontrol.PeerDemand
+}
+
+func (d *peerDemandRecordingDetector) SetPeerDemand(p flowcontrol.PeerDemand) { d.got <- p }
+
+func (d *peerDemandRecordingDetector) TypedName() plugin.TypedName {
+	return plugin.TypedName{Type: "recording-detector", Name: "recording-detector"}
+}
+
+func TestNewFlowController_GivesPeerDemandToAConsumingDetector(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	detector := &peerDemandRecordingDetector{SaturationDetector: &mockSaturationDetector{}, got: make(chan flowcontrol.PeerDemand, 1)}
+	policy := &peerDemandRecordingPolicy{UsageLimitPolicy: usagelimits.DefaultPolicy(), got: make(chan flowcontrol.PeerDemand, 1)}
+	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
+		Registry:            &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}},
+		SaturationDetector:  detector,
+		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		UsageLimitPolicy:    policy,
+		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+		CrossReplica: CrossReplicaConfig{
+			Syncer:       &setRecordingSyncer{sets: make(chan string, 1)},
+			SyncInterval: time.Millisecond,
+		},
+	})
+
+	var fromDetector, fromPolicy flowcontrol.PeerDemand
+	select {
+	case fromDetector = <-detector.got:
+	case <-time.After(time.Second):
+		t.Fatal("the detector was not given peer demand")
+	}
+	select {
+	case fromPolicy = <-policy.got:
+	case <-time.After(time.Second):
+		t.Fatal("the policy was not given peer demand")
+	}
+	require.Same(t, fromPolicy, fromDetector, "the policy and the detector read one view")
+}
+
+func TestNewFlowController_NoPeerDemandWithoutCrossReplica(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	detector := &peerDemandRecordingDetector{SaturationDetector: &mockSaturationDetector{}, got: make(chan flowcontrol.PeerDemand, 1)}
+	policy := &peerDemandRecordingPolicy{UsageLimitPolicy: usagelimits.DefaultPolicy(), got: make(chan flowcontrol.PeerDemand, 1)}
+	NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, Deps{
+		Registry:            &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}},
+		SaturationDetector:  detector,
+		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		UsageLimitPolicy:    policy,
+		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		ProcessorFactory:    (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+	})
+
+	select {
+	case <-policy.got:
+		t.Fatal("the policy was given peer demand without a syncer")
+	case <-detector.got:
+		t.Fatal("the detector was given peer demand without a syncer")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestEnqueueAndWait_ReleasesRequestBodyOnControllerShutdownRace(t *testing.T) {
+	t.Parallel()
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+
+	// Simulate Submit succeeding right as the controller shuts down, without the processor draining the item.
+	processor := &mockProcessor{
+		SubmitFunc: func(_ *internal.FlowItem) error {
+			cancelParent()
+			return nil
+		},
+	}
+	h := newUnitHarness(parentCtx, t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+
+	var refs atomic.Int32
+	reqCtx := fwkrequest.WithRequestBodyRetention(context.Background(), func() func() {
+		refs.Add(1)
+		return sync.OnceFunc(func() { refs.Add(-1) })
+	})
+
+	outcome, err := h.fc.EnqueueAndWait(reqCtx, newTestRequest(flowcontrol.FlowKey{ID: "shutdown-race", Priority: 100}))
+	require.ErrorIs(t, err, types.ErrFlowControllerNotRunning)
+	require.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+	require.Zero(t, refs.Load(), "controller shutdown must release the item's request body reservation")
 }

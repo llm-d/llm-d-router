@@ -18,6 +18,7 @@ package file
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -79,6 +80,7 @@ func newFD(path string, watch bool) *FileDiscovery {
 		path:            path,
 		watchFile:       watch,
 		validateAddress: validateIPv4Address,
+		pollInterval:    defaultPollInterval,
 		endpoints:       make(map[types.NamespacedName]struct{}),
 		ready:           make(chan struct{}),
 	}
@@ -257,6 +259,68 @@ endpoints:
 	assert.Equal(t, 0, notifier.upserted[0].RankIndex)
 	assert.Equal(t, "10.0.0.1", notifier.upserted[1].Address)
 	assert.Equal(t, 1, notifier.upserted[1].RankIndex)
+}
+
+// Ranks behind one port are one entry for each rank, with the same address
+// and port. The marker tells them from the ports of a multi-port server.
+func TestStart_RankByHeader(t *testing.T) {
+	path := writeTemp(t, `
+endpoints:
+  - name: decode-rank-0
+    address: "10.0.0.1"
+    port: "8000"
+    rankByHeader: true
+  - name: decode-rank-1
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+  - name: other-port
+    address: "10.0.0.2"
+    port: "8001"
+    rankIndex: 1
+`)
+	notifier := &recordingNotifier{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.NoError(t, newFD(path, false).Start(ctx, notifier))
+	require.Len(t, notifier.upserted, 3)
+	for i, want := range []struct {
+		rankIndex    int
+		rankByHeader bool
+	}{{0, true}, {1, true}, {1, false}} {
+		assert.Equal(t, want.rankIndex, notifier.upserted[i].RankIndex, "entry %d", i)
+		assert.Equal(t, want.rankByHeader, notifier.upserted[i].RankByHeader, "entry %d", i)
+	}
+}
+
+func TestStart_DuplicateRankByHeaderRejected(t *testing.T) {
+	path := writeTemp(t, `
+endpoints:
+  - name: decode-rank-0
+    address: "10.0.0.1"
+    port: "8000"
+    rankByHeader: true
+  - name: decode-rank-0-dup
+    address: "10.0.0.1"
+    port: "8000"
+    rankByHeader: true
+  - name: decode-rank-1
+    address: "10.0.0.1"
+    port: "8000"
+    rankIndex: 1
+    rankByHeader: true
+`)
+	notifier := &recordingNotifier{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := newFD(path, false).Start(ctx, notifier)
+	require.ErrorContains(t, err, `endpoint "decode-rank-0-dup": duplicate rank 0 for 10.0.0.1:8000`)
+	require.Len(t, notifier.upserted, 2)
+	assert.Equal(t, "decode-rank-0", notifier.upserted[0].Name)
+	assert.Equal(t, "decode-rank-1", notifier.upserted[1].Name)
 }
 
 func TestStart_NegativeRankIndex(t *testing.T) {
@@ -486,6 +550,142 @@ func TestStart_WatchFileReloadsAfterAtomicReplace(t *testing.T) {
 	assert.NoError(t, <-done)
 }
 
+func TestStart_WatchFileReloadsAfterRenameAway(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+
+	upserted := func(name string) bool {
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		for _, m := range notifier.upserted {
+			if m.ID.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	endpointYAML := func(name string) []byte {
+		return []byte("endpoints:\n  - name: " + name + "\n    address: \"10.0.0.9\"\n    port: \"9000\"\n")
+	}
+
+	// An in-place write confirms the watcher is attached. Wait for the initial load first, so
+	// it cannot read this write before the watch exists.
+	<-fd.Ready()
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("in-place-1"), 0o600); err != nil {
+			return false
+		}
+		return upserted("in-place-1")
+	}, 2*time.Second, 50*time.Millisecond)
+
+	// Move the file aside as a backup, write a new one at the watched path, then send one poll
+	// tick: the poll re-attaches the lost watch and loads the new file.
+	require.NoError(t, os.Rename(path, path+".bak"))
+	require.NoError(t, os.WriteFile(path, endpointYAML("replaced"), 0o600))
+	ticks <- time.Now()
+	require.Eventually(t, func() bool { return upserted("replaced") },
+		2*time.Second, 50*time.Millisecond, "reload missed after renaming the file away")
+
+	// No poll tick is sent, so only a re-attached watch can deliver this write.
+	require.NoError(t, os.WriteFile(path, endpointYAML("in-place-2"), 0o600))
+	require.Eventually(t, func() bool { return upserted("in-place-2") },
+		2*time.Second, 50*time.Millisecond, "reload missed for in-place write after renaming the file away")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
+func TestStart_PollSkipsUnchangedFile(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	fd.pollInterval = 10 * time.Millisecond
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+	<-fd.Ready()
+
+	notifier.mu.Lock()
+	loaded := len(notifier.upserted)
+	notifier.mu.Unlock()
+	require.Never(t, func() bool {
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		return len(notifier.upserted) > loaded
+	}, 300*time.Millisecond, 20*time.Millisecond, "unchanged file was reloaded")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
+func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+
+	upserted := func(name string) bool {
+		notifier.mu.Lock()
+		defer notifier.mu.Unlock()
+		for _, m := range notifier.upserted {
+			if m.ID.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	endpointYAML := func(name string) []byte {
+		return []byte("endpoints:\n  - name: " + name + "\n    address: \"10.0.0.9\"\n    port: \"9000\"\n")
+	}
+
+	// An in-place write confirms the watcher is attached. Wait for the initial load first, so
+	// it cannot read this write before the watch exists.
+	<-fd.Ready()
+	require.Eventually(t, func() bool {
+		if err := os.WriteFile(path, endpointYAML("in-place-1"), 0o600); err != nil {
+			return false
+		}
+		return upserted("in-place-1")
+	}, 2*time.Second, 50*time.Millisecond)
+
+	// Delete the file and give the Remove event time to be handled while no file exists, so its
+	// own re-attach fails and only the poll can recover the watch. Then create a new file and
+	// send one poll tick, which re-attaches the watch and loads it.
+	require.NoError(t, os.Remove(path))
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, os.WriteFile(path, endpointYAML("recreated"), 0o600))
+	ticks <- time.Now()
+	require.Eventually(t, func() bool { return upserted("recreated") },
+		2*time.Second, 50*time.Millisecond, "reload missed after deleting and creating the file")
+
+	// No poll tick is sent, so only a re-attached watch can deliver this write.
+	require.NoError(t, os.WriteFile(path, endpointYAML("in-place-2"), 0o600))
+	require.Eventually(t, func() bool { return upserted("in-place-2") },
+		2*time.Second, 50*time.Millisecond, "reload missed for in-place write after deleting and creating the file")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
 // TestStart_WatchFileReloadsAfterConfigMapSwap reproduces the kubelet ConfigMap
 // volume layout, where the endpoints file is a symlink through ..data into a
 // timestamped directory and an update swaps ..data without touching the file
@@ -610,18 +810,18 @@ func TestDumpState(t *testing.T) {
 	payload, err := f.DumpState()
 	require.NoError(t, err)
 
-	var state discoveryState
+	var state fwkplugin.EndpointIdentitiesDump
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, []string{"default/pod-a", "default/pod-b"}, state.Endpoints)
 	assert.Equal(t, 2, state.TotalEndpoints)
-	assert.Equal(t, maxDebugDumpEndpoints, state.MaxEndpoints)
+	assert.Equal(t, fwkplugin.MaxDebugDumpEndpoints, state.MaxEndpoints)
 	// The full set fits, so the dump is complete (TotalEndpoints does not exceed MaxEndpoints).
 	assert.LessOrEqual(t, state.TotalEndpoints, state.MaxEndpoints)
 }
 
 func TestDumpStateCaps(t *testing.T) {
-	eps := make(map[types.NamespacedName]struct{}, maxDebugDumpEndpoints+5)
-	for i := 0; i < maxDebugDumpEndpoints+5; i++ {
+	eps := make(map[types.NamespacedName]struct{}, fwkplugin.MaxDebugDumpEndpoints+5)
+	for i := 0; i < fwkplugin.MaxDebugDumpEndpoints+5; i++ {
 		eps[types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod-%03d", i)}] = struct{}{}
 	}
 	f := &FileDiscovery{endpoints: eps}
@@ -629,15 +829,15 @@ func TestDumpStateCaps(t *testing.T) {
 	payload, err := f.DumpState()
 	require.NoError(t, err)
 
-	var state discoveryState
+	var state fwkplugin.EndpointIdentitiesDump
 	require.NoError(t, json.Unmarshal(payload, &state))
 	// The dump is partial: TotalEndpoints exceeds the returned count, capped at MaxEndpoints.
-	assert.Equal(t, maxDebugDumpEndpoints+5, state.TotalEndpoints)
+	assert.Equal(t, fwkplugin.MaxDebugDumpEndpoints+5, state.TotalEndpoints)
 	assert.Greater(t, state.TotalEndpoints, state.MaxEndpoints)
-	assert.Len(t, state.Endpoints, maxDebugDumpEndpoints)
-	// Sorted ascending, then capped, so the first maxDebugDumpEndpoints names are kept.
+	assert.Len(t, state.Endpoints, fwkplugin.MaxDebugDumpEndpoints)
+	// Sorted ascending, then capped, so the first fwkplugin.MaxDebugDumpEndpoints names are kept.
 	assert.Equal(t, "default/pod-000", state.Endpoints[0])
-	assert.Equal(t, fmt.Sprintf("default/pod-%03d", maxDebugDumpEndpoints-1), state.Endpoints[maxDebugDumpEndpoints-1])
+	assert.Equal(t, fmt.Sprintf("default/pod-%03d", fwkplugin.MaxDebugDumpEndpoints-1), state.Endpoints[fwkplugin.MaxDebugDumpEndpoints-1])
 }
 
 func TestDumpStateConcurrentWithLoad(t *testing.T) {
@@ -650,7 +850,8 @@ func TestDumpStateConcurrentWithLoad(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			_ = f.load(notifier)
+			f.lastHash = [sha256.Size]byte{} // force a full load each time, not the unchanged-file skip
+			_, _ = f.load(notifier)
 		}
 	}()
 	go func() {
@@ -671,9 +872,9 @@ func TestDumpStateEmpty(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, json.Valid(payload))
 
-	var state discoveryState
+	var state fwkplugin.EndpointIdentitiesDump
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Empty(t, state.Endpoints)
 	assert.Equal(t, 0, state.TotalEndpoints)
-	assert.Equal(t, maxDebugDumpEndpoints, state.MaxEndpoints)
+	assert.Equal(t, fwkplugin.MaxDebugDumpEndpoints, state.MaxEndpoints)
 }

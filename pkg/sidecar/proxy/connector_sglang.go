@@ -18,14 +18,12 @@ package proxy
 
 import (
 	"encoding/json"
-	"errors"
 	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
@@ -38,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -79,8 +78,47 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 
 	// Inject bootstrap info for both prefill and decode
 	bootstrapInfo := s.addSGLangBootstrapInfo(logger, requestData, prefillPodHostPort, roomID)
+	delete(bootstrapInfo, reqcommon.FieldDisaggPrefillDPRank)
+	delete(bootstrapInfo, reqcommon.FieldRoutedDPRank)
 
-	body, err := json.Marshal(bootstrapInfo)
+	streaming, _ := requestData[reqcommon.FieldStream].(bool)
+	// Write both disagg_prefill_dp_rank and routed_dp_rank in the JSON body so
+	// native /generate and OpenAI routes agree on each leg's rank.
+	prefillRank, decodeRank := sglangLegDPRanks(r)
+	if prefillRank != nil {
+		bootstrapInfo[reqcommon.FieldDisaggPrefillDPRank] = *prefillRank
+	}
+	if equalRank(prefillRank, decodeRank) {
+		if prefillRank != nil {
+			bootstrapInfo[reqcommon.FieldRoutedDPRank] = *prefillRank
+		}
+		body, err := json.Marshal(bootstrapInfo)
+		if err != nil {
+			if err := errorJSONInvalid(w, r, err); err != nil {
+				logger.Error(err, "failed to send error response to client")
+			}
+			return
+		}
+		s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields)
+		return
+	}
+
+	prefillData := maps.Clone(bootstrapInfo)
+	if prefillRank != nil {
+		prefillData[reqcommon.FieldRoutedDPRank] = *prefillRank
+	}
+	if decodeRank != nil {
+		bootstrapInfo[reqcommon.FieldRoutedDPRank] = *decodeRank
+	}
+
+	prefillBody, err := json.Marshal(prefillData)
+	if err != nil {
+		if err := errorJSONInvalid(w, r, err); err != nil {
+			logger.Error(err, "failed to send error response to client")
+		}
+		return
+	}
+	decodeBody, err := json.Marshal(bootstrapInfo)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
 			logger.Error(err, "failed to send error response to client")
@@ -89,27 +127,17 @@ func (s *Server) handleSGLang(w http.ResponseWriter, r *http.Request, prefillPod
 	}
 
 	// Send concurrent prefill and decode requests
-	s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, nil, toolFields)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, streaming, nil, toolFields)
 }
 
 func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefillPodHostPort string) {
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running SGLang gRPC protocol", "url", prefillPodHostPort)
 
-	defer r.Body.Close()
-	// ReadMessage rejects a declared length over the limit before it
-	// allocates, and data after the one frame of a unary request.
-	frame, err := grpcframe.ReadMessage(r.Body, grpcframe.MaxPayloadLen)
+	frame, code, err := grpcframe.ReadUnaryRequest(r, grpcframe.MaxPayloadLen)
 	if err != nil {
 		logger.V(logging.DEBUG).Info("invalid gRPC request frame", "error", err)
-		code, msg := codes.InvalidArgument, "invalid GenerateRequest frame"
-		switch {
-		case errors.Is(err, grpcframe.ErrCompressed):
-			code, msg = codes.Unimplemented, err.Error()
-		case errors.Is(err, grpcframe.ErrTooLarge):
-			code, msg = codes.ResourceExhausted, err.Error()
-		}
-		grpcframe.WriteError(w, code, msg)
+		grpcframe.WriteError(w, code, grpcframe.ReadErrorMessage(err))
 		return
 	}
 	scanned, err := sglangwire.ScanGenerateRequest(frame[grpcframe.HeaderLen:])
@@ -122,31 +150,76 @@ func (s *Server) handleSGLangGRPC(w http.ResponseWriter, r *http.Request, prefil
 	roomID := s.generateSGLangRoomID()
 	trace.SpanFromContext(r.Context()).SetAttributes(semconv.LLMDPDProxyBootstrapRoom(roomID))
 
-	bootstrapHost := extractHost(prefillPodHostPort)
-	head, tail, err := sglangwire.LegEnvelope(len(scanned.Payload), &sglangwire.Bootstrap{
-		Host: bootstrapHost,
-		Port: int64(sglangBootstrapPort),
-		Room: roomID,
+	bootstrapHost := routing.ExtractHost(prefillPodHostPort)
+	prefillRank, decodeRank := sglangLegDPRanks(r)
+	prefillHead, prefillTail, err := sglangwire.LegEnvelope(len(scanned.Payload), &sglangwire.Bootstrap{
+		Host:                bootstrapHost,
+		Port:                int64(sglangBootstrapPort),
+		Room:                roomID,
+		RoutedDPRank:        prefillRank,
+		DisaggPrefillDPRank: prefillRank,
 	})
 	if err != nil {
 		logger.Error(err, "failed to encode GenerateRequest")
 		grpcframe.WriteError(w, codes.ResourceExhausted, err.Error())
 		return
 	}
+	prefillBody := slices.Concat(prefillHead, scanned.Payload, prefillTail)
+	decodeBody := prefillBody
+	if !equalRank(prefillRank, decodeRank) {
+		decodeHead, decodeTail, err := sglangwire.LegEnvelope(len(scanned.Payload), &sglangwire.Bootstrap{
+			Host:                bootstrapHost,
+			Port:                int64(sglangBootstrapPort),
+			Room:                roomID,
+			RoutedDPRank:        decodeRank,
+			DisaggPrefillDPRank: prefillRank,
+		})
+		if err != nil {
+			logger.Error(err, "failed to encode GenerateRequest")
+			grpcframe.WriteError(w, codes.ResourceExhausted, err.Error())
+			return
+		}
+		decodeBody = slices.Concat(decodeHead, scanned.Payload, decodeTail)
+	}
+
 	logger.V(logging.TRACE).Info("bootstrap info added",
 		"bootstrap_host", bootstrapHost,
 		"bootstrap_port", sglangBootstrapPort,
 		"bootstrap_room", roomID)
 
-	body := slices.Concat(head, scanned.Payload, tail)
-	s.runConcurrentPD(w, r, body, body, prefillPodHostPort, constants.KVConnectorSGLang, nil, nil)
+	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorSGLang, scanned.Stream, nil, nil)
+}
+
+// parseDPRank returns the data-parallel rank in raw, or nil when raw is not a
+// non-negative integer.
+func parseDPRank(raw string) *int64 {
+	n, ok := routing.ParseDataParallelRank(raw)
+	if !ok {
+		return nil
+	}
+	v := int64(n)
+	return &v
+}
+
+func equalRank(a, b *int64) bool {
+	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
+}
+
+// sglangLegDPRanks returns the rank the EPP picked on the prefill worker and the
+// rank of the decode request, each nil when absent. Prefill rank comes only from
+// prefillDPRankKey so a client x-data-parallel-rank header on a non-rank pool is
+// never copied into disagg_prefill_dp_rank or prefill routed_dp_rank.
+func sglangLegDPRanks(r *http.Request) (prefillRank, decodeRank *int64) {
+	decodeRank = parseDPRank(r.Header.Get(routing.DataParallelRankHeader))
+	raw, _ := r.Context().Value(prefillDPRankKey).(string)
+	return parseDPRank(raw), decodeRank
 }
 
 func (s *Server) addSGLangBootstrapInfo(logger logr.Logger, requestData map[string]interface{}, prefillHostPort string, roomID int64) map[string]interface{} {
 	modifiedRequest := maps.Clone(requestData)
 
 	// Generate bootstrap host from prefill host
-	bootstrapHost := extractHost(prefillHostPort)
+	bootstrapHost := routing.ExtractHost(prefillHostPort)
 
 	// Add bootstrap information
 	modifiedRequest[reqcommon.FieldBootstrapHost] = bootstrapHost
@@ -161,6 +234,9 @@ func (s *Server) addSGLangBootstrapInfo(logger logr.Logger, requestData map[stri
 	return modifiedRequest
 }
 
+// generateSGLangRoomID draws the room uniformly below 2^53: prefill pods key
+// transfers by room across every decode sidecar, and the room must stay exact
+// through gateways that decode JSON numbers as float64.
 func (s *Server) generateSGLangRoomID() int64 {
-	return time.Now().UnixNano() + int64(rand.IntN(1000)) //#nosec G404 -- non-crypto use, a room ID disambiguator
+	return rand.Int64N(1 << 53) //#nosec G404 -- non-crypto use, a room ID disambiguator
 }

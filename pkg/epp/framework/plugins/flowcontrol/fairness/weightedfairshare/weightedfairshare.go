@@ -33,6 +33,7 @@ import (
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -75,12 +76,14 @@ func DefaultConfig() Config {
 	}
 }
 
+// pruneDurations returns the idle TTL and sweep interval. A zero TTL turns
+// pruning off.
+func (c Config) pruneDurations() (idleTTL, sweep time.Duration, err error) {
+	return duration.TTLAndSweep("idleTtlSeconds", c.IdleTTLSeconds, "sweepSeconds", c.SweepSeconds)
+}
+
 func (c Config) validate() error {
 	switch {
-	case c.IdleTTLSeconds < 0:
-		return fmt.Errorf("idleTtlSeconds must be >= 0, got %v", c.IdleTTLSeconds)
-	case c.SweepSeconds <= 0:
-		return fmt.Errorf("sweepSeconds must be > 0, got %v", c.SweepSeconds)
 	case c.CostPerRequest < 0:
 		return fmt.Errorf("costPerRequest must be >= 0, got %v", c.CostPerRequest)
 	case c.CostPerInputToken < 0:
@@ -109,8 +112,16 @@ type weightedFairShare struct {
 	name string
 	cfg  Config
 
+	idleTTL time.Duration // zero turns pruning off
+	sweep   time.Duration
+
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
 	state sync.Map // flowcontrol.FlowKey -> *flowState
+
+	// Keyed by band priority and kept here rather than in the band's PolicyState, so the floor
+	// lives as long as the flow state it is compared with. A band that is removed and provisioned
+	// again gets a new PolicyState, while its flows keep their virtual service until the idle TTL.
+	floors sync.Map // int -> *minVirtualService
 
 	// Unix-nano time of the last idle sweep, run from Pick.
 	lastSweep atomic.Int64
@@ -132,6 +143,10 @@ func WeightedFairShareFairnessPolicyFactory(
 			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
 		}
 	}
+	idleTTL, sweep, err := cfg.pruneDurations()
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", WeightedFairShareFairnessPolicyType, name, err)
 	}
@@ -150,7 +165,18 @@ func WeightedFairShareFairnessPolicyFactory(
 			}
 		}
 	}
-	return &weightedFairShare{name: name, cfg: cfg, vserviceGauge: vservice, weightGauge: weight}, nil
+	// A fairness ID the operator gave a weight keeps its own metric label after the label cap fills.
+	for id := range cfg.FlowWeights {
+		metricsutil.PinFairnessID(id)
+	}
+	return &weightedFairShare{
+		name:          name,
+		cfg:           cfg,
+		idleTTL:       idleTTL,
+		sweep:         sweep,
+		vserviceGauge: vservice,
+		weightGauge:   weight,
+	}, nil
 }
 
 func (p *weightedFairShare) TypedName() fwkplugin.TypedName {
@@ -163,8 +189,22 @@ type minVirtualService struct {
 	virtualService float64
 }
 
-// NewState returns the band's minVirtualService.
-func (p *weightedFairShare) NewState(_ context.Context) any { return &minVirtualService{} }
+// NewState returns nil: the band's minVirtualService is kept by the policy, keyed by priority.
+func (p *weightedFairShare) NewState(_ context.Context) any { return nil }
+
+func (p *weightedFairShare) floorFor(priority int) *minVirtualService {
+	if v, ok := p.floors.Load(priority); ok {
+		if floor, ok := v.(*minVirtualService); ok {
+			return floor
+		}
+	}
+	candidate := &minVirtualService{}
+	actual, _ := p.floors.LoadOrStore(priority, candidate)
+	if floor, ok := actual.(*minVirtualService); ok {
+		return floor
+	}
+	return candidate
+}
 
 // Pick serves the flow with the smallest virtual service (charged cost divided by weight), with
 // head wait as the tie-break. Candidates below the band's minVirtualService are first raised to
@@ -176,11 +216,7 @@ func (p *weightedFairShare) Pick(
 	if band == nil {
 		return nil, nil //nolint:nilnil
 	}
-	minVS, ok := band.PolicyState().(*minVirtualService)
-	if !ok || minVS == nil {
-		return nil, fmt.Errorf("invalid state type for %s policy: expected *minVirtualService, got %T",
-			WeightedFairShareFairnessPolicyType, band.PolicyState())
-	}
+	minVS := p.floorFor(band.Priority())
 	minVS.mu.Lock()
 	defer minVS.mu.Unlock()
 
@@ -226,16 +262,7 @@ func (p *weightedFairShare) ResponseBody(
 	if request == nil || response == nil || !response.EndOfStream {
 		return
 	}
-	promptTokens := response.Usage.PromptTokens
-	completionTokens := response.Usage.CompletionTokens
-	if completionTokens <= 0 && response.StreamedEvents > 0 {
-		completionTokens = response.StreamedEvents
-		// The token producer runs after flow control, so the policy cannot declare
-		// TokenizedPrompt as a dependency. At end of stream the body carries its count when one ran.
-		if promptTokens <= 0 && request.Body != nil {
-			promptTokens = request.Body.TokenizedRequest.TokenCount()
-		}
-	}
+	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
 	cost := p.cfg.CostPerRequest +
 		p.cfg.CostPerInputToken*float64(promptTokens) +
 		p.cfg.CostPerOutputToken*float64(completionTokens)
@@ -311,12 +338,11 @@ func (p *weightedFairShare) weightFor(key flowcontrol.FlowKey) float64 {
 
 // maybePrune runs an idle sweep at most once per sweepSeconds.
 func (p *weightedFairShare) maybePrune(now time.Time) {
-	if p.cfg.IdleTTLSeconds <= 0 {
+	if p.idleTTL <= 0 {
 		return
 	}
-	interval := int64(p.cfg.SweepSeconds * float64(time.Second))
 	last := p.lastSweep.Load()
-	if last != 0 && now.UnixNano()-last < interval {
+	if last != 0 && now.UnixNano()-last < int64(p.sweep) {
 		return
 	}
 	if !p.lastSweep.CompareAndSwap(last, now.UnixNano()) {
@@ -327,7 +353,6 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 
 // prune drops flows untouched for longer than the idle TTL, with their metric series.
 func (p *weightedFairShare) prune(now time.Time) {
-	ttl := time.Duration(p.cfg.IdleTTLSeconds * float64(time.Second))
 	p.state.Range(func(key, value any) bool {
 		st, ok := value.(*flowState)
 		if !ok {
@@ -335,7 +360,7 @@ func (p *weightedFairShare) prune(now time.Time) {
 			return true
 		}
 		// A zero timestamp is a freshly created entry Pick has not read yet.
-		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= ttl {
+		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= p.idleTTL {
 			return true
 		}
 		p.state.Delete(key)

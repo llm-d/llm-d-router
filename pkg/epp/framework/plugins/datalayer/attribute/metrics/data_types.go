@@ -29,6 +29,10 @@ const (
 	// MetricsExtractorType is the plugin type for the core metrics extractor,
 	// which publishes the custom scalar metric attributes.
 	MetricsExtractorType = "core-metrics-extractor"
+
+	// VLLMOmniStageWaitingRequestsKey holds the total waiting requests across
+	// all stages of a vLLM-Omni pipeline.
+	VLLMOmniStageWaitingRequestsKey = "vllm_omni_stage_waiting_requests"
 )
 
 // ScalarMetricValue is a numeric endpoint attribute extracted from a configured scalar metric.
@@ -45,6 +49,10 @@ func (v ScalarMetricValue) Clone() fwkdl.Cloneable {
 func ScalarMetricDataKey(attributeKey string) plugin.DataKey {
 	return plugin.NewDataKey(attributeKey, MetricsExtractorType)
 }
+
+// VLLMOmniStageWaitingRequestsDataKey reads the summed per-stage waiting count
+// extracted for a vLLM-Omni endpoint.
+var VLLMOmniStageWaitingRequestsDataKey = ScalarMetricDataKey(VLLMOmniStageWaitingRequestsKey)
 
 const (
 	scalarSampleKeyPrefix       = "ScalarSample:"
@@ -95,9 +103,9 @@ func ResolveConfiguredKey(pluginDesc, attribute string, producer *string) (plugi
 	}
 	if idx := strings.LastIndex(attribute, "/"); idx != -1 {
 		return plugin.DataKey{}, fmt.Errorf(
-			"%s: attribute %q contains %q but no producer is set. The attribute and its producer are "+
+			"%s: attributeKey %q contains %q but no producer is set. The attributeKey and its producer are "+
 				"separate parameters; if this is the combined \"Attribute/Producer\" spelling, split it into "+
-				"attribute: %q and producer: %q. If the attribute name itself contains %q, set producer explicitly",
+				"attributeKey: %q and producer: %q. If the attribute name itself contains %q, set producer explicitly",
 			pluginDesc, attribute, "/", attribute[:idx], attribute[idx+1:], "/")
 	}
 	return ScalarMetricDataKey(attribute), nil

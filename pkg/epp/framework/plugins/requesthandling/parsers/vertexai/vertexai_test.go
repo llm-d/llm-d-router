@@ -27,6 +27,7 @@ import (
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"google.golang.org/genproto/googleapis/api/httpbody"
@@ -96,9 +97,10 @@ func TestParseRequest(t *testing.T) {
 							{Role: "user", Content: fwkrequest.Content{Raw: "Hello"}},
 						},
 					},
-					Stream:  true,
-					Payload: fwkrequest.PayloadProto{Message: reqMsg},
-					RawBody: reqMsg.GetHttpBody().GetData(),
+					Stream:     true,
+					Payload:    fwkrequest.PayloadProto{Message: reqMsg},
+					RawBody:    reqMsg.GetHttpBody().GetData(),
+					ParsedPath: reqcommon.PathChatCompletions,
 				},
 				SkipResponseProcessing: false,
 			},
@@ -115,8 +117,9 @@ func TestParseRequest(t *testing.T) {
 					Responses: &fwkrequest.ResponsesRequest{
 						Input: "Hello from stream raw predict",
 					},
-					Payload: fwkrequest.PayloadProto{Message: streamRawPredictReqMsg},
-					RawBody: streamRawPredictReqMsg.GetHttpBody().GetData(),
+					Payload:    fwkrequest.PayloadProto{Message: streamRawPredictReqMsg},
+					RawBody:    streamRawPredictReqMsg.GetHttpBody().GetData(),
+					ParsedPath: reqcommon.PathResponses,
 				},
 				SkipResponseProcessing: false,
 			},
@@ -133,8 +136,9 @@ func TestParseRequest(t *testing.T) {
 					Responses: &fwkrequest.ResponsesRequest{
 						Input: "Hello from raw predict",
 					},
-					Payload: fwkrequest.PayloadProto{Message: rawPredictReqMsg},
-					RawBody: rawPredictReqMsg.GetHttpBody().GetData(),
+					Payload:    fwkrequest.PayloadProto{Message: rawPredictReqMsg},
+					RawBody:    rawPredictReqMsg.GetHttpBody().GetData(),
+					ParsedPath: reqcommon.PathResponses,
 				},
 				SkipResponseProcessing: false,
 			},

@@ -64,9 +64,15 @@ type Runtime struct {
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
 	notificationSyncs []*notificationInitialSync
+	// notificationsOnNonLeaders runs the notification controllers on every
+	// replica instead of only on the elected leader. Set before Start.
+	notificationsOnNonLeaders bool
 
 	pendingMu            sync.Mutex
 	pendingRegistrations []fwkdl.PendingRegistration // code-registered (source-type, extractor) pairs, resolved by Configure()
+	// notificationOwners holds the owners of code-registered extractors that
+	// Configure bound to a NotificationSource. Written only by Configure.
+	notificationOwners map[fwkplugin.TypedName]struct{}
 
 	collectors *collectorManager // per-endpoint poller, keyed by namespaced name
 	logger     logr.Logger       // Set in Configure; used where no context is available (e.g. ReleaseEndpoint).
@@ -94,6 +100,44 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 	}
 }
 
+// baseTick lowers pollingInterval to the smallest polling source interval in
+// cfg, so that no source is forced to run slower than its configured cadence,
+// and never below defaultRefreshInterval.
+func baseTick(cfg *Config, pollingInterval time.Duration) time.Duration {
+	tick := pollingInterval
+	for _, srcCfg := range cfg.Sources {
+		if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
+			if iv := disp.Interval(); iv > 0 && iv < tick {
+				tick = iv
+			}
+		}
+	}
+	return max(tick, defaultRefreshInterval)
+}
+
+// PollingIntervals returns the interval at which a Runtime created with
+// pollingInterval dispatches each polling source of cfg, keyed by source name.
+func PollingIntervals(cfg *Config, pollingInterval time.Duration) map[string]time.Duration {
+	tick := baseTick(cfg, pollingInterval)
+	intervals := make(map[string]time.Duration)
+	for _, srcCfg := range cfg.Sources {
+		if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
+			// tick is at least defaultRefreshInterval, so periodTicks cannot fail.
+			period, _ := periodTicks(disp.Interval(), tick)
+			intervals[disp.TypedName().Name] = time.Duration(period) * tick
+		}
+	}
+	return intervals
+}
+
+// RunNotificationsOnNonLeaders sets whether Start binds the notification
+// sources to controllers that run on every replica. A notification source
+// serves every extractor bound to its GVK, so the setting applies to all of
+// them. By default the controllers run only on the elected leader.
+func (r *Runtime) RunNotificationsOnNonLeaders(run bool) {
+	r.notificationsOnNonLeaders = run
+}
+
 // Configure is called to transform the configuration information into the Runtime's
 // internal fields.
 func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
@@ -109,19 +153,8 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 	logger.Info("Configuring datalayer runtime", "numSources", numSources)
 
-	// Lower the base tick to the smallest source interval so that no
-	// source is forced to run slower than its configured cadence.
 	if cfg != nil {
-		for _, srcCfg := range cfg.Sources {
-			if disp, ok := srcCfg.Plugin.(fwkdl.PollingDispatcher); ok {
-				if iv := disp.Interval(); iv > 0 && iv < r.pollingInterval {
-					r.pollingInterval = iv
-				}
-			}
-		}
-		if r.pollingInterval < defaultRefreshInterval {
-			r.pollingInterval = defaultRefreshInterval
-		}
+		r.pollingInterval = baseTick(cfg, r.pollingInterval)
 	}
 
 	// boundTypes tracks (srcName, extractor type) pairs bound by user config.
@@ -196,6 +229,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 
 	// Resolve code-registered pending registrations after processing user config.
+	r.notificationOwners = make(map[fwkplugin.TypedName]struct{})
 	for _, pending := range r.pendingRegistrations {
 		var gvkFilter *schema.GroupVersionKind
 		if ns, ok := pending.DefaultSource.(fwkdl.NotificationSource); ok {
@@ -242,6 +276,9 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 			}
 		} else {
 			r.extractors.Append(srcName, pending.Extractor)
+			if _, ok := matchedSrc.(fwkdl.NotificationSource); ok {
+				r.notificationOwners[pending.Owner] = struct{}{}
+			}
 		}
 	}
 
@@ -254,6 +291,15 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		"notifiers", r.notification.Count(),
 		"endpointSources", r.endpoint.Count())
 	return nil
+}
+
+// HasNotificationExtractor reports whether Configure bound an extractor that
+// owner registered (see Register) to a NotificationSource, so owner receives
+// Kubernetes notification events once Start binds the sources to a manager.
+// Call it after Configure.
+func (r *Runtime) HasNotificationExtractor(owner fwkplugin.TypedName) bool {
+	_, ok := r.notificationOwners[owner]
+	return ok
 }
 
 // Register stores a pending source/extractor dependency declared by a plugin.
@@ -393,14 +439,35 @@ func (r *Runtime) findSourceByType(sourceType string, gvkFilter *schema.GroupVer
 	return matched.name, matched.src, nil
 }
 
+// StartPollingSources starts polling sources' background work (e.g. cert reload).
+func (r *Runtime) StartPollingSources(ctx context.Context) error {
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if err := s.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
+			}
+		}
+	}
+	return nil
+}
+
 // Start is called to enable the Runtime to start processing data collection. It wires
-// Kubernetes notifications into the manager and starts cross-replica syncing.
+// Kubernetes notifications into the manager, starts cross-replica syncing and starts
+// the background work of polling sources that have any.
 func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 	r.notificationSyncMu.Lock()
 	r.notificationSyncs = nil
 	r.notificationSyncMu.Unlock()
 
-	r.StartCrossReplicaSync(ctx)
+	if err := r.StartCrossReplicaSync(ctx); err != nil {
+		return err
+	}
+	if err := r.StartPollingSources(ctx); err != nil {
+		return err
+	}
 
 	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())
 	err := r.notification.ForEach(func(srcName string, src fwkdl.NotificationSource) error {
@@ -411,7 +478,7 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 				extractors[i] = e.(fwkdl.NotificationExtractor)
 			}
 		}
-		initialSync, err := bindNotificationSource(src, extractors, mgr)
+		initialSync, err := bindNotificationSource(src, extractors, mgr, !r.notificationsOnNonLeaders)
 		if err != nil {
 			return fmt.Errorf("failed to bind notification source %s: %w", src.TypedName(), err)
 		}
@@ -449,12 +516,19 @@ func (*Runtime) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "datalayer", Name: "runtime"}
 }
 
-// StartCrossReplicaSync starts the shared cross-replica publishing loop.
-func (r *Runtime) StartCrossReplicaSync(ctx context.Context) {
+// StartCrossReplicaSync starts the configured cross-replica syncer, when it
+// implements CrossReplicaStarter, and the shared cross-replica publishing loop.
+func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
 	if r.crossReplicaPub == nil {
-		return
+		return nil
+	}
+	if starter, ok := r.crossReplicaPub.syncer.(fwkdl.CrossReplicaStarter); ok {
+		if err := starter.Start(ctx); err != nil {
+			return fmt.Errorf("failed to start cross-replica syncer: %w", err)
+		}
 	}
 	r.crossReplicaPub.start(ctx)
+	return nil
 }
 
 // NewEndpoint sets up data polling on the provided endpoint.
@@ -511,6 +585,10 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 func (r *Runtime) ReleaseEndpoint(ep fwkdl.Endpoint) {
 	key := ep.GetMetadata().GetID()
 	if r.crossReplicaPub != nil {
+		gen := r.crossReplicaPub.beginDelete(r.logger, key)
+		// Deferred so a panic below cannot leave key draining, which would
+		// block every later registration of the same key.
+		defer r.crossReplicaPub.finishDelete(key, gen)
 		_, err := r.crossReplicaPub.delete(context.Background(), key)
 		if err != nil {
 			r.logger.Error(err, "failed to delete cross-replica state", "endpoint", key)

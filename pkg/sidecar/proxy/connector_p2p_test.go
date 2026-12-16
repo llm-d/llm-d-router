@@ -45,7 +45,7 @@ const p2pConnectorPort = 7777
 // prefillP2PHostPort returns the P2P tier address EPP sets for the prefill pod
 // at prefillHostPort: the same host on the rank-0 tier port.
 func prefillP2PHostPort(prefillHostPort string) string {
-	return net.JoinHostPort(extractHost(prefillHostPort), strconv.Itoa(p2pConnectorPort))
+	return net.JoinHostPort(routing.ExtractHost(prefillHostPort), strconv.Itoa(p2pConnectorPort))
 }
 
 // addPrefillRouting routes req to prefillHostPort with the P2P tier address the
@@ -122,7 +122,7 @@ var _ = Describe("P2P Connector", func() {
 		decodePrefill, ok := decodeKVParams[reqcommon.FieldRemotePrefiller].(map[string]any)
 		Expect(ok).To(BeTrue())
 		Expect(decodePrefill[reqcommon.FieldKVRequestID]).To(Equal(prefillKVRequestID))
-		Expect(decodePrefill[reqcommon.FieldRemoteHost]).To(Equal(extractHost(prefillHostPort)))
+		Expect(decodePrefill[reqcommon.FieldRemoteHost]).To(Equal(routing.ExtractHost(prefillHostPort)))
 		Expect(decodePrefill[reqcommon.FieldRemotePort]).To(BeNumerically("==", p2pConnectorPort))
 
 		// Decode preserves the caller's original token limits.
@@ -168,7 +168,7 @@ var _ = Describe("P2P Connector", func() {
 			}
 
 			decodePrefill := decodeRemotePrefiller(testInfo)
-			Expect(decodePrefill[reqcommon.FieldRemoteHost]).To(Equal(extractHost(prefillHostPort)))
+			Expect(decodePrefill[reqcommon.FieldRemoteHost]).To(Equal(routing.ExtractHost(prefillHostPort)))
 			Expect(decodePrefill[reqcommon.FieldRemotePort]).To(BeNumerically("==", p2pConnectorPort))
 
 			testInfo.cancelFn()
@@ -517,14 +517,22 @@ var _ = Describe("P2P Connector cached token usage", func() {
 		return string(b), resp.Header
 	}
 
-	cachedTokens := func(body string) any {
+	// usageDetail reads the field a chat completion response's
+	// prompt_tokens_details carries.
+	usageDetail := func(body string, field string) any {
 		var response map[string]any
 		Expect(json.Unmarshal([]byte(body), &response)).To(Succeed())
 		usage, ok := response["usage"].(map[string]any)
 		Expect(ok).To(BeTrue(), body)
 		details, ok := usage["prompt_tokens_details"].(map[string]any)
 		Expect(ok).To(BeTrue(), body)
-		return details["cached_tokens"]
+		return details[field]
+	}
+	cachedTokens := func(body string) any {
+		return usageDetail(body, "cached_tokens")
+	}
+	createdCacheTokens := func(body string) any {
+		return usageDetail(body, "created_cache_tokens")
 	}
 
 	It("reports the prefill cached tokens in a JSON decode response", func() {
@@ -534,6 +542,26 @@ var _ = Describe("P2P Connector cached token usage", func() {
 		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
 
 		Expect(cachedTokens(body)).To(BeNumerically("==", 7))
+	})
+
+	It("reports the prefill created cache tokens in a JSON decode response", func() {
+		testInfo.prefillHandler.RawResponse = `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponse = decodeUsage49
+
+		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
+
+		Expect(createdCacheTokens(body)).To(BeNumerically("==", 4608))
+	})
+
+	It("keeps the decode created cache tokens when the prefill usage reports no count", func() {
+		// The prefill usage carries hits only: the write count was never
+		// measured, so the decoder's own count is the only one there is.
+		testInfo.prefillHandler.RawResponse = prefillUsage7
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49,"created_cache_tokens":1920}}}`
+
+		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
+
+		Expect(createdCacheTokens(body)).To(BeNumerically("==", 1920))
 	})
 
 	It("reports the prefill cached tokens in a streamed decode response", func() {
@@ -549,13 +577,34 @@ var _ = Describe("P2P Connector cached token usage", func() {
 		Expect(body).To(ContainSubstring("data: [DONE]"))
 	})
 
-	It("reports a measured zero when the prefill usage has no cached tokens", func() {
+	It("keeps the decode cached tokens when the prefill usage reports no count", func() {
+		// A null or absent details object carries no number: vLLM without
+		// --enable-prompt-tokens-details never sends one, so the count was
+		// never measured and the decoder's own count is the only one there is.
 		testInfo.prefillHandler.RawResponse = `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":null}}`
 		testInfo.decodeHandler.RawResponse = decodeUsage49
 
 		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
 
-		Expect(cachedTokens(body)).To(BeNumerically("==", 0))
+		Expect(cachedTokens(body)).To(BeNumerically("==", 49))
+	})
+
+	It("keeps the decode cached tokens when the prefill usage has no details", func() {
+		testInfo.prefillHandler.RawResponse = `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65}}`
+		testInfo.decodeHandler.RawResponse = decodeUsage49
+
+		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
+
+		Expect(cachedTokens(body)).To(BeNumerically("==", 49))
+	})
+
+	It("leaves a decode usage without details unchanged", func() {
+		testInfo.prefillHandler.RawResponse = `{"id":"cmpl-prefill","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65}}`
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65}}`
+
+		body, _ := send(chatCompletionsRequestBodyWithMaxCompletionCap)
+
+		Expect(body).ToNot(ContainSubstring(`prompt_tokens_details`))
 	})
 
 	It("streams the decode chunks as they arrive while rewriting the usage", func() {
@@ -620,10 +669,10 @@ var _ = Describe("P2P Connector cached token usage", func() {
 	})
 
 	It("keeps the decode cached tokens when the prefill response does not parse", func() {
-		// 1e400 overflows float64 after usage is decoded, so the map holds usage.
+		// The invalid number follows the count inside the decoded usage block.
 		testInfo.prefillBackend.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}},"x":1e400}`))
+			_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7},"x":1e400}}`))
 		})
 		testInfo.decodeHandler.RawResponse = decodeUsage49
 

@@ -19,6 +19,7 @@ In file-discovery mode, the metrics/admin server does not apply metrics endpoint
   "timestamp": "2025-01-01T00:00:00Z",
   "plugins": {
     "inflight-load-producer": {
+      "name": "inflight-load-producer",
       "type": "inflight-load-producer",
       "state": {
         "endpoints": [],
@@ -28,6 +29,7 @@ In file-discovery mode, the metrics/admin server does not apply metrics endpoint
       }
     },
     "max-score-picker": {
+      "name": "max-score-picker",
       "type": "max-score-picker",
       "message": "plugin does not support state collection"
     }
@@ -35,10 +37,10 @@ In file-discovery mode, the metrics/admin server does not apply metrics endpoint
 }
 ```
 
-Each `plugins` key is the configured plugin name. Entries include the plugin type and either:
+Each `plugins` key is the configured plugin name. Entries include the plugin `name`, `type`, and either:
 
 - `state`: plugin-defined JSON state for plugins that implement `StateDumper`.
-- `message`: an explanation for plugins that do not expose debug state.
+- `message`: an explanation when a plugin does not implement `StateDumper`, `DumpState` returns an error (`failed to dump plugin state: <err>`), or `DumpState` returns invalid JSON (`plugin returned invalid JSON state`).
 
 ## Implementing StateDumper
 

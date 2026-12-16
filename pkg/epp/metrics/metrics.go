@@ -19,8 +19,11 @@ package metrics
 
 import (
 	"context"
+	"errors"
+	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -42,6 +45,23 @@ var (
 )
 
 var registerMetrics sync.Once
+
+var requestBodyBufferedBytesProvider atomic.Pointer[func() int64]
+
+// SetRequestBodyBufferedBytesProvider registers the scrape-time reader for
+// llm_d_epp_request_body_buffered_bytes. Passing nil clears the provider.
+func SetRequestBodyBufferedBytesProvider(fn func() int64) {
+	if fn == nil {
+		requestBodyBufferedBytesProvider.Store(nil)
+		return
+	}
+	requestBodyBufferedBytesProvider.Store(&fn)
+}
+
+// RecordRequestBodyBudgetRejection counts a rejection at the shared request-body budget.
+func RecordRequestBodyBudgetRejection() {
+	llmdRequestBodyBudgetRejections.Inc()
+}
 
 // RegisterOptions carries the parts of the EPP configuration that change how
 // collectors are built rather than how they are observed. The zero value keeps
@@ -83,8 +103,12 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
+		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
+		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
+		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
+		metrics.Registry.MustRegister(llmdRequestBodyBudgetRejections)
 		metrics.Registry.MustRegister(llmdResponseSizes)
 		metrics.Registry.MustRegister(llmdInputTokens)
 		metrics.Registry.MustRegister(llmdOutputTokens)
@@ -114,17 +138,25 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlDispatchCycleDuration)
 		metrics.Registry.MustRegister(llmdFlowControlQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlQueueBytes)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasQueueSize)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasRecentWait)
+		metrics.Registry.MustRegister(llmdFlowControlReplicasLastDispatch)
 		metrics.Registry.MustRegister(llmdFlowControlPoolSaturation)
+		metrics.Registry.MustRegister(llmdFlowControlPeerQueuedRequests)
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
+		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlRequestEnqueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlResumedQueueSize)
+		metrics.Registry.MustRegister(llmdFlowControlResumedRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlResumedRequestQueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlReclaimTarget)
@@ -139,6 +171,9 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(LlmdCrossReplicaLastPublishTimestamp)
 		metrics.Registry.MustRegister(LlmdCrossReplicaPublishCycleDuration)
 		metrics.Registry.MustRegister(llmdToolCallingFieldStatusTotal)
+		metrics.Registry.MustRegister(configReloadTotal)
+		metrics.Registry.MustRegister(configActiveGeneration)
+		metrics.Registry.MustRegister(configLastReloadSuccess)
 		for _, collector := range customCollectors {
 			metrics.Registry.MustRegister(collector)
 		}
@@ -147,12 +182,23 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 
 // Just for integration test
 func Reset() {
+	requestCombinations.Lock()
+	clear(requestCombinations.seen)
+	requestCombinations.Unlock()
+	flowSeries.Lock()
+	clear(flowSeries.active)
+	flowSeries.Unlock()
 	// Reset other metrics
+	configReloadTotal.Reset()
+	configActiveGeneration.Set(0)
+	configLastReloadSuccess.Set(0)
 	llmdRequestCounter.Reset()
 	llmdRequestErrCounter.Reset()
 	llmdFairnessIDResolvedCounter.Reset()
 	llmdFairnessIDOverflowCounter.Reset()
 	llmdRequestOutcomeCounter.Reset()
+	llmdBodyFieldsSanitizedTotal.Reset()
+	llmdTrustedCallerAuthFailuresTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
 	llmdResponseSizes.Reset()
@@ -183,9 +229,17 @@ func Reset() {
 	llmdFlowControlRequestQueueDuration.Reset()
 	llmdFlowControlQueueSize.Reset()
 	llmdFlowControlQueueBytes.Reset()
+	flowControlWaits.Lock()
+	flowControlWaits.totals = map[string]map[int]FlowControlWaitTotals{}
+	flowControlWaits.Unlock()
+	llmdFlowControlReplicasQueueSize.Reset()
+	llmdFlowControlReplicasRecentWait.Reset()
+	llmdFlowControlReplicasLastDispatch.Reset()
 	llmdFlowControlPoolSaturation.Reset()
+	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
+	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -193,6 +247,9 @@ func Reset() {
 	llmdFlowControlRequestEnqueueDuration.Reset()
 	llmdFlowControlDispatchCycleDuration.Reset()
 	llmdFlowControlRequestsTotal.Reset()
+	llmdFlowControlResumedQueueSize.Reset()
+	llmdFlowControlResumedRequestsTotal.Reset()
+	llmdFlowControlResumedRequestQueueDuration.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
 	llmdFlowControlReclaimTarget.Reset()
@@ -211,8 +268,7 @@ func Reset() {
 
 // RecordRequestCounter records the number of requests.
 func RecordRequestCounter(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID string, priority int) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	prioStr := strconv.Itoa(priority)
 	llmdRequestCounter.WithLabelValues(modelName, targetModelName, fairnessID, prioStr, apiSurface.String()).Inc()
 }
@@ -221,8 +277,7 @@ func RecordRequestCounter(modelName, targetModelName string, apiSurface reqcommo
 // trace is attached as an exemplar, so an error-rate spike links to a failing
 // request.
 func RecordRequestErrCounter(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, code string) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if code != "" {
 		metricsutil.AddWithTraceExemplar(ctx,
 			llmdRequestErrCounter.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), code),
@@ -238,6 +293,7 @@ func InitFairnessIDResolutionMetrics(inferencePool string) {
 		tracing.AttributionSourceHeader,
 		tracing.AttributionSourceAgentIdentity,
 		tracing.AttributionSourceDerivedRoot,
+		tracing.AttributionSourceTenantKey,
 		tracing.AttributionSourceDefault,
 	} {
 		llmdFairnessIDOverflowCounter.WithLabelValues(source, inferencePool)
@@ -256,22 +312,68 @@ func RecordFairnessIDResolution(inferencePool, fairnessID, source string) {
 
 // RecordRequestOutcome records how a request ended.
 func RecordRequestOutcome(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority, outcome, reason string) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdRequestOutcomeCounter.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), outcome, reason).Inc()
+}
+
+// RecordBodyFieldsSanitized increments body_fields_sanitized_total when EPP
+// strips or rejects forbidden client-supplied fields on an external text route.
+func RecordBodyFieldsSanitized(route, action string) {
+	llmdBodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentEPP, route, action).Inc()
+}
+
+// Bounded reason label values for trusted_caller_auth_failures_total.
+const (
+	TrustedCallerAuthFailureMissing   = "missing"
+	TrustedCallerAuthFailureMalformed = "malformed"
+	TrustedCallerAuthFailureExpired   = "expired"
+	TrustedCallerAuthFailureInvalid   = "invalid"
+	TrustedCallerAuthFailureUnknown   = "unknown"
+)
+
+// Bounded check label values for trusted_caller_auth_failures_total.
+const (
+	// TrustedCallerAuthCheckBodyFields identifies x-llm-d-trusted-caller-auth
+	// verification of router-owned body fields.
+	TrustedCallerAuthCheckBodyFields = "body_fields"
+	// TrustedCallerAuthCheckRoutingHeaders identifies
+	// x-llm-d-trusted-routing-auth verification of protected routing headers.
+	TrustedCallerAuthCheckRoutingHeaders = "routing_headers"
+	// TrustedCallerAuthCheckUnknown bounds unrecognized check values.
+	TrustedCallerAuthCheckUnknown = "unknown"
+)
+
+// RecordTrustedCallerAuthFailure increments trusted_caller_auth_failures_total
+// when a trusted caller authentication check (router-owned body fields or
+// protected routing headers) fails. Unrecognized checks map to
+// TrustedCallerAuthCheckUnknown and unrecognized reasons map to
+// TrustedCallerAuthFailureUnknown to bound series cardinality.
+func RecordTrustedCallerAuthFailure(check, reason string) {
+	switch check {
+	case TrustedCallerAuthCheckBodyFields, TrustedCallerAuthCheckRoutingHeaders:
+	default:
+		check = TrustedCallerAuthCheckUnknown
+	}
+	switch reason {
+	case TrustedCallerAuthFailureMissing,
+		TrustedCallerAuthFailureMalformed,
+		TrustedCallerAuthFailureExpired,
+		TrustedCallerAuthFailureInvalid:
+	default:
+		reason = TrustedCallerAuthFailureUnknown
+	}
+	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(check, reason).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
 func RecordRequestSizes(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, reqSize int) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdRequestSizes.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Observe(float64(reqSize))
 }
 
 // RecordRequestLatencies records duration of request.
 func RecordRequestLatencies(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, received time.Time, complete time.Time) bool {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if !complete.After(received) {
 		log.FromContext(ctx).V(logutil.DEFAULT).Error(nil, "Request latency values are invalid",
 			"modelName", modelName, "targetModelName", targetModelName, "completeTime", complete, "receivedTime", received)
@@ -286,15 +388,13 @@ func RecordRequestLatencies(ctx context.Context, modelName, targetModelName stri
 
 // RecordResponseSizes records the response sizes.
 func RecordResponseSizes(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, size int) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdResponseSizes.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Observe(float64(size))
 }
 
 // RecordInputTokens records input tokens count.
 func RecordInputTokens(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, size int) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if size > 0 {
 		llmdInputTokens.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Observe(float64(size))
 	}
@@ -302,8 +402,7 @@ func RecordInputTokens(modelName, targetModelName string, apiSurface reqcommon.A
 
 // RecordOutputTokens records output tokens count.
 func RecordOutputTokens(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, size int) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if size > 0 {
 		llmdOutputTokens.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Observe(float64(size))
 	}
@@ -311,15 +410,13 @@ func RecordOutputTokens(modelName, targetModelName string, apiSurface reqcommon.
 
 // RecordPromptCachedTokens records prompt cached tokens count.
 func RecordPromptCachedTokens(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, size int) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdPromptCachedTokens.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Observe(float64(size))
 }
 
 // RecordNormalizedTimePerOutputToken (NTPOT) records the normalized time per output token.
 func RecordNormalizedTimePerOutputToken(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, received time.Time, complete time.Time, outputTokenCount int) bool {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if outputTokenCount <= 0 {
 		return false
 	}
@@ -339,8 +436,7 @@ func RecordNormalizedTimePerOutputToken(ctx context.Context, modelName, targetMo
 
 // RecordRequestTTFT records the time to first token.
 func RecordRequestTTFT(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, streaming bool, received time.Time, firstToken time.Time) bool {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if firstToken.IsZero() {
 		return false
 	}
@@ -369,8 +465,7 @@ func RecordRequestTPOT(ctx context.Context, modelName, targetModelName string, a
 	if !streaming {
 		return false
 	}
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	if firstToken.IsZero() || outputTokenCount <= 1 {
 		return false
 	}
@@ -388,35 +483,69 @@ func RecordRequestTPOT(ctx context.Context, modelName, targetModelName string, a
 	return true
 }
 
+// InterTokenLatencyObserver returns the histogram observer for a streaming
+// request's inter-token latency with bounded model and fairness labels.
+// Retain the returned observer only for a single request so Reset can clear
+// the collector between runs.
+func InterTokenLatencyObserver(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) prometheus.Observer {
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
+	return llmdInterTokenLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String())
+}
+
+// ObserveInterTokenLatency records one inter-token latency sample on observer
+// with trace exemplar attachment when sampled.
+func ObserveInterTokenLatency(ctx context.Context, observer prometheus.Observer, itlSeconds float64) bool {
+	if !(itlSeconds >= 0) || math.IsInf(itlSeconds, 1) {
+		log.FromContext(ctx).Error(nil, "Inter-token latency value must be non-negative",
+			"itlSeconds", itlSeconds)
+		return false
+	}
+	if observer == nil {
+		return false
+	}
+	metricsutil.ObserveWithTraceExemplar(ctx, observer, itlSeconds)
+	return true
+}
+
 // RecordInterTokenLatency records the time between consecutive response body chunks for streaming requests.
 func RecordInterTokenLatency(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, itlSeconds float64) bool {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
-	if itlSeconds < 0 {
+	if !(itlSeconds >= 0) || math.IsInf(itlSeconds, 1) {
+		modelName, targetModelName = boundModels(modelName, targetModelName)
 		log.FromContext(ctx).Error(nil, "Inter-token latency value must be non-negative",
 			"modelName", modelName, "targetModelName", targetModelName, "itlSeconds", itlSeconds)
 		return false
 	}
-	metricsutil.ObserveWithTraceExemplar(ctx, llmdInterTokenLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()), itlSeconds)
-	return true
+	return ObserveInterTokenLatency(ctx, InterTokenLatencyObserver(modelName, targetModelName, apiSurface, fairnessID, priority), itlSeconds)
+}
+
+// TrackRunningRequest returns the incremented gauge, or nil for requests
+// without a model. Retain the gauge across model rewrite configuration changes.
+func TrackRunningRequest(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) prometheus.Gauge {
+	gauge := runningRequestGauge(modelName, targetModelName, apiSurface, fairnessID, priority)
+	if gauge != nil {
+		gauge.Inc()
+	}
+	return gauge
 }
 
 // IncRunningRequests increases the current running requests.
 func IncRunningRequests(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
-	if modelName != "" {
-		llmdRunningRequests.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Inc()
-	}
+	TrackRunningRequest(modelName, targetModelName, apiSurface, fairnessID, priority)
 }
 
 // DecRunningRequests decreases the current running requests.
 func DecRunningRequests(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
-	if modelName != "" {
-		llmdRunningRequests.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Dec()
+	if gauge := runningRequestGauge(modelName, targetModelName, apiSurface, fairnessID, priority); gauge != nil {
+		gauge.Dec()
 	}
+}
+
+func runningRequestGauge(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) prometheus.Gauge {
+	if modelName == "" {
+		return nil
+	}
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
+	return llmdRunningRequests.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String())
 }
 
 func RecordInferencePoolAvgKVCache(name string, utilization float64) {
@@ -490,6 +619,20 @@ func RecordSchedulerAttempt(err error, targetModelName string, result *fwksched.
 	llmdSchedulerAttemptsTotal.WithLabelValues(SchedulerStatusSuccess, targetModelName, "", "", "").Inc()
 }
 
+// DeleteSchedulerAttemptsEndpoint removes the scheduler attempt series of every target model
+// for an endpoint that left the pool. All-empty labels are skipped: failures and endpoint-less
+// successes are recorded with them.
+func DeleteSchedulerAttemptsEndpoint(endpointName, namespace, port string) {
+	if endpointName == "" && namespace == "" && port == "" {
+		return
+	}
+	llmdSchedulerAttemptsTotal.DeletePartialMatch(prometheus.Labels{
+		"endpoint_name": endpointName,
+		"namespace":     namespace,
+		"port":          port,
+	})
+}
+
 const (
 	SchedulerStatusSuccess = "success"
 	SchedulerStatusFailure = "failure"
@@ -513,9 +656,16 @@ func RecordSchedulerFailure(reason string) {
 	llmdSchedulerFailuresTotal.WithLabelValues(reason).Inc()
 }
 
+// PluginProcessingLatencyObserver returns the histogram observer for a plugin
+// at an extension point. Retain the returned observer only for a single
+// request so Reset can clear the collector between runs.
+func PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName string) prometheus.Observer {
+	return llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName)
+}
+
 // RecordPluginProcessingLatency records the processing latency for a plugin.
 func RecordPluginProcessingLatency(extensionPoint, pluginType, pluginName string, duration time.Duration) {
-	llmdPluginProcessingLatencies.WithLabelValues(extensionPoint, pluginType, pluginName).Observe(duration.Seconds())
+	PluginProcessingLatencyObserver(extensionPoint, pluginType, pluginName).Observe(duration.Seconds())
 }
 
 // Access kinds for RecordPluginDataScopeViolation.
@@ -542,13 +692,81 @@ func RecordFlowControlRequestQueueDuration(
 	modelName, targetModelName string,
 	duration time.Duration,
 ) {
-	fairnessID = boundFairnessID(fairnessID)
-	modelName, targetModelName = boundModels(modelName, targetModelName)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
+	flowSeries.RLock()
 	metricsutil.ObserveWithTraceExemplar(ctx, llmdFlowControlRequestQueueDuration.WithLabelValues(
 		fairnessID, priority, outcome,
 		inferencePool,
 		modelName, targetModelName,
 	), duration.Seconds())
+	flowSeries.RUnlock()
+	addFlowControlWait(priority, outcome, duration)
+}
+
+// FlowControlWaitTotals are the total queue time and count of finalized requests, and for the
+// Dispatched outcome, when the last one was recorded.
+type FlowControlWaitTotals struct {
+	Sum   float64
+	Count uint64
+	Last  time.Time
+}
+
+// flowControlWaits accumulates FlowControlWaitTotals per outcome and priority as requests are recorded.
+var flowControlWaits = struct {
+	sync.Mutex
+	totals map[string]map[int]FlowControlWaitTotals
+}{totals: map[string]map[int]FlowControlWaitTotals{}}
+
+func addFlowControlWait(priority, outcome string, duration time.Duration) {
+	p, err := strconv.Atoi(priority)
+	if err != nil {
+		return
+	}
+	// Only a dispatch's time is read, and outside the lock it does not lengthen the critical section.
+	var now time.Time
+	if outcome == "Dispatched" {
+		now = time.Now()
+	}
+	flowControlWaits.Lock()
+	defer flowControlWaits.Unlock()
+	byPriority := flowControlWaits.totals[outcome]
+	if byPriority == nil {
+		byPriority = map[int]FlowControlWaitTotals{}
+		flowControlWaits.totals[outcome] = byPriority
+	}
+	t := byPriority[p]
+	t.Sum += duration.Seconds()
+	t.Count++
+	if !now.IsZero() {
+		t.Last = now
+	}
+	byPriority[p] = t
+}
+
+// FlowControlWaitTotalsByPriority returns, per priority, the queue time and count of the requests with
+// outcome this process recorded since it started.
+func FlowControlWaitTotalsByPriority(outcome string) map[int]FlowControlWaitTotals {
+	flowControlWaits.Lock()
+	defer flowControlWaits.Unlock()
+	totals := make(map[int]FlowControlWaitTotals, len(flowControlWaits.totals[outcome]))
+	for p, t := range flowControlWaits.totals[outcome] {
+		totals[p] = t
+	}
+	return totals
+}
+
+// RecordFlowControlReplicas sets the flow control state of one band summed over the EPP replicas.
+func RecordFlowControlReplicas(priority, inferencePool string, held, recentWait, lastDispatch float64) {
+	llmdFlowControlReplicasQueueSize.WithLabelValues(priority, inferencePool).Set(held)
+	llmdFlowControlReplicasRecentWait.WithLabelValues(priority, inferencePool).Set(recentWait)
+	llmdFlowControlReplicasLastDispatch.WithLabelValues(priority, inferencePool).Set(lastDispatch)
+}
+
+// DeleteFlowControlReplicas removes the replicas gauges of a band that no longer exists.
+func DeleteFlowControlReplicas(priority, inferencePool string) {
+	llmdFlowControlReplicasQueueSize.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasRecentWait.DeleteLabelValues(priority, inferencePool)
+	llmdFlowControlReplicasLastDispatch.DeleteLabelValues(priority, inferencePool)
 }
 
 // RecordFlowControlDispatchCycleDuration records the duration of a dispatch cycle in the Flow Control layer.
@@ -561,37 +779,91 @@ func RecordFlowControlRequestEnqueueDuration(
 	fairnessID string, priority string, outcome string,
 	duration time.Duration,
 ) {
-	fairnessID = boundFairnessID(fairnessID)
+	fairnessID = metricsutil.BoundFairnessID(fairnessID)
+	flowSeries.RLock()
+	defer flowSeries.RUnlock()
 	llmdFlowControlRequestEnqueueDuration.WithLabelValues(
 		fairnessID, priority, outcome,
 	).Observe(duration.Seconds())
 }
 
+// Flow GC runs asynchronously after the flow lease has been released.
+// Keep a count of queued requests in case the flow is revived before pruning.
+type flowSeriesKey struct {
+	fairnessID, priority string
+}
+
+var flowSeries = struct {
+	sync.RWMutex
+	active map[flowSeriesKey]*atomic.Int64
+}{active: make(map[flowSeriesKey]*atomic.Int64)}
+
+func retainFlowSeries(key flowSeriesKey) *atomic.Int64 {
+	flowSeries.RLock()
+	active := flowSeries.active[key]
+	if active != nil {
+		active.Add(1)
+		flowSeries.RUnlock()
+		return active
+	}
+	flowSeries.RUnlock()
+	flowSeries.Lock()
+	defer flowSeries.Unlock()
+	active = flowSeries.active[key]
+	if active == nil {
+		active = new(atomic.Int64)
+		flowSeries.active[key] = active
+	}
+	active.Add(1)
+	return active
+}
+
+// FlowControlQueueHandle holds the exact gauges incremented at enqueue time.
+type FlowControlQueueHandle struct {
+	size, bytes prometheus.Gauge
+	byteCount   float64
+	active      *atomic.Int64
+}
+
+// Stop releases a queued request. Call once after TrackFlowControlQueue.
+func (h FlowControlQueueHandle) Stop() {
+	h.bytes.Sub(h.byteCount)
+	h.size.Dec()
+	h.active.Add(-1)
+}
+
+// TrackFlowControlQueue accounts for a request until it leaves the queue.
+func TrackFlowControlQueue(fairnessID, priority, inferencePool, modelName, targetModelName string, bytes uint64) FlowControlQueueHandle {
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
+	active := retainFlowSeries(flowSeriesKey{fairnessID, priority})
+	size := llmdFlowControlQueueSize.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName)
+	queuedBytes := llmdFlowControlQueueBytes.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName)
+	size.Inc()
+	queuedBytes.Add(float64(bytes))
+	return FlowControlQueueHandle{size: size, bytes: queuedBytes, byteCount: float64(bytes), active: active}
+}
+
 // IncFlowControlQueueSize increments the Flow Control queue size gauge.
 func IncFlowControlQueueSize(fairnessID, priority, inferencePool, modelName, targetModelName string) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdFlowControlQueueSize.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Inc()
 }
 
 // DecFlowControlQueueSize decrements the Flow Control queue size gauge.
 func DecFlowControlQueueSize(fairnessID, priority, inferencePool, modelName, targetModelName string) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdFlowControlQueueSize.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Dec()
 }
 
 // AddFlowControlQueueBytes increments the Flow Control queue bytes gauge.
 func AddFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, targetModelName string, bytes uint64) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdFlowControlQueueBytes.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Add(float64(bytes))
 }
 
 // SubFlowControlQueueBytes decrements the Flow Control queue bytes gauge.
 func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, targetModelName string, bytes uint64) {
-	modelName, targetModelName = boundModels(modelName, targetModelName)
-	fairnessID = boundFairnessID(fairnessID)
+	modelName, targetModelName, fairnessID = boundRequestLabels(modelName, targetModelName, fairnessID)
 	llmdFlowControlQueueBytes.WithLabelValues(fairnessID, priority, inferencePool, modelName, targetModelName).Sub(float64(bytes))
 }
 
@@ -599,6 +871,11 @@ func SubFlowControlQueueBytes(fairnessID, priority, inferencePool, modelName, ta
 // partitioned by pipeline stage ("prefill", "decode", or "effective").
 func RecordFlowControlPoolSaturation(inferencePool, stage string, saturation float64) {
 	llmdFlowControlPoolSaturation.WithLabelValues(inferencePool, stage).Set(saturation)
+}
+
+// RecordFlowControlPeerQueuedRequests records the requests queued in a priority band on peer replicas.
+func RecordFlowControlPeerQueuedRequests(priority, inferencePool string, queued float64) {
+	llmdFlowControlPeerQueuedRequests.WithLabelValues(priority, inferencePool).Set(queued)
 }
 
 // DeleteFlowControlPoolSaturation removes the saturation gauge series for a pool/stage pair.
@@ -629,6 +906,18 @@ func RecordFlowControlDetectorSaturation(detector, stage string, saturation floa
 // detector for a pipeline stage.
 func DeleteFlowControlDetectorSaturationStage(stage string) {
 	llmdFlowControlDetectorSaturation.DeletePartialMatch(prometheus.Labels{"stage": stage})
+}
+
+// RecordFlowControlDetectorCapacity records the aggregate capacity, in the given unit, of the
+// endpoints a concurrency detector evaluated for a pipeline stage.
+func RecordFlowControlDetectorCapacity(detector, stage, unit string, capacity int64) {
+	llmdFlowControlDetectorCapacity.WithLabelValues(detector, stage, unit).Set(float64(capacity))
+}
+
+// DeleteFlowControlDetectorCapacityStage removes the per-detector capacity series of every
+// detector for a pipeline stage.
+func DeleteFlowControlDetectorCapacityStage(stage string) {
+	llmdFlowControlDetectorCapacity.DeletePartialMatch(prometheus.Labels{"stage": stage})
 }
 
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio
@@ -664,6 +953,34 @@ func IncFlowControlRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
 }
 
+// IncFlowControlResumedQueueSize increments the resumed Flow Control queue size gauge.
+func IncFlowControlResumedQueueSize(priority, inferencePool string) {
+	llmdFlowControlResumedQueueSize.WithLabelValues(priority, inferencePool).Inc()
+}
+
+// DecFlowControlResumedQueueSize decrements the resumed Flow Control queue size gauge.
+func DecFlowControlResumedQueueSize(priority, inferencePool string) {
+	llmdFlowControlResumedQueueSize.WithLabelValues(priority, inferencePool).Dec()
+}
+
+// IncFlowControlResumedRequestsTotal increments the resumed request counter for a given outcome.
+func IncFlowControlResumedRequestsTotal(outcome, priority, inferencePool string) {
+	llmdFlowControlResumedRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// RecordFlowControlResumedRequestQueueDuration records the queue residency duration of a resumed request.
+func RecordFlowControlResumedRequestQueueDuration(
+	ctx context.Context,
+	priority, outcome, inferencePool string,
+	duration time.Duration,
+) {
+	metricsutil.ObserveWithTraceExemplar(
+		ctx,
+		llmdFlowControlResumedRequestQueueDuration.WithLabelValues(priority, outcome, inferencePool),
+		duration.Seconds(),
+	)
+}
+
 // Terminal revocation outcomes for the flow control revocations counter. Every issued revocation
 // eventually increments exactly one outcome.
 const (
@@ -697,20 +1014,21 @@ func RecordFlowControlRevocationConfirmationDuration(inferencePool string, durat
 	llmdFlowControlRevocationConfirmationDuration.WithLabelValues(inferencePool).Observe(duration.Seconds())
 }
 
-// DeleteFlowControlFlowSeries removes every flow-control series labeled with the given fairness ID
-// and priority. The fairness ID is derived from client input, so its cardinality is unbounded; the
-// flow registry calls this when it garbage-collects an idle flow so that the metric vectors track
-// live flows instead of growing monotonically with every fairness ID ever observed.
-//
-// Pruning is not synchronized with recording: a request reviving the flow concurrently with GC can
-// have a queue gauge increment deleted here while its paired decrement lands afterwards, leaving
-// the queue size/bytes gauges negative until the flow's next collection deletes the series again.
+// DeleteFlowControlFlowSeries prunes idle metrics when the registry collects a flow.
 func DeleteFlowControlFlowSeries(fairnessID, priority string) {
 	// The overflow value aggregates every capped-out fairness ID, so a flow whose client-chosen ID
-	// equals it must not delete the shared series.
-	if fairnessID == metricsutil.OverflowValue {
+	// equals it must not delete the shared series. Any other ID the cap did not admit was recorded
+	// under the overflow value and has no series to scan for.
+	if fairnessID == metricsutil.OverflowValue || !metricsutil.FairnessIDAdmitted(fairnessID) {
 		return
 	}
+	flowSeries.Lock()
+	defer flowSeries.Unlock()
+	key := flowSeriesKey{fairnessID, priority}
+	if active := flowSeries.active[key]; active != nil && active.Load() > 0 {
+		return
+	}
+	delete(flowSeries.active, key)
 	labels := prometheus.Labels{"fairness_id": fairnessID, "priority": priority}
 	llmdFlowControlRequestQueueDuration.DeletePartialMatch(labels)
 	llmdFlowControlRequestEnqueueDuration.DeletePartialMatch(labels)
@@ -777,6 +1095,17 @@ const (
 	// syncer that refuses writes shows under error.
 	CrossReplicaPublishOutcomeTimeout = "timeout"
 )
+
+// IsCrossReplicaPublishTimeout reports whether a publish error counts under
+// CrossReplicaPublishOutcomeTimeout: either a context deadline or a network
+// timeout from the syncer's client.
+func IsCrossReplicaPublishTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
 
 // InitCrossReplicaPublishMetrics creates every outcome series for a state key at
 // zero, so the first failed publish is an increment on an existing series that

@@ -1,0 +1,54 @@
+name: Merge PR onto live base branch
+description: >-
+  Resolves or re-merges a pull_request checkout onto the current tip of the base
+  branch when GitHub's synthetic refs/pull/<n>/merge commit is behind (for
+  example on workflow re-runs). No-op on non-pull_request events or when HEAD
+  already merges the PR head onto the target base commit.
+inputs:
+  mode:
+    description: >-
+      Operation mode: 'merge' (default) resolves and merges HEAD onto the target
+      base commit; 'resolve' outputs base_sha and pinned_base_sha without
+      modifying HEAD.
+    required: false
+    default: 'merge'
+  base-sha:
+    description: >-
+      Optional target base commit SHA, or the pinned_base_sha output from an
+      upstream resolve step.
+    required: false
+    default: ''
+  on-attempt-mismatch:
+    description: >-
+      Behavior when base-sha was pinned during an earlier run_attempt (for
+      example on "Re-run failed jobs"): 'resolve' (default) ignores the cached
+      SHA and resolves the live base tip; 'use-cached' keeps the earlier base
+      SHA so jobs sharing upstream build artifacts stay on one tree.
+    required: false
+    default: 'resolve'
+outputs:
+  base_sha:
+    description: Base branch commit SHA that HEAD is merged onto (empty outside pull_request).
+    value: ${{ steps.merge.outputs.base_sha }}
+  pinned_base_sha:
+    description: Attempt-tagged base commit token for downstream jobs (empty outside pull_request).
+    value: ${{ steps.merge.outputs.pinned_base_sha }}
+  merged:
+    description: "'true' when a new local merge commit was created, 'false' otherwise."
+    value: ${{ steps.merge.outputs.merged || 'false' }}
+runs:
+  using: composite
+  steps:
+    - name: Merge PR head onto live base commit
+      id: merge
+      if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        ON_ATTEMPT_MISMATCH: ${{ inputs.on-attempt-mismatch }}
+        INPUT_BASE_SHA: ${{ inputs.base-sha }}
+        BASE_REF: ${{ github.base_ref }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: bash "${GITHUB_ACTION_PATH}/../../scripts/merge-pr-onto-base.sh"

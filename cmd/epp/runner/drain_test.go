@@ -113,6 +113,7 @@ func waitErr(t *testing.T, done <-chan error) error {
 // arriving before the proxy sees the new leader, for the drain window. Its
 // health server keeps answering liveness until ext_proc has finished its streams.
 func TestServeWithDrainAfterLeaseLoss(t *testing.T) {
+	t.Parallel()
 	const drain = 300 * time.Millisecond
 	errLost := errors.New("leader election lost")
 	lose := make(chan struct{})
@@ -159,6 +160,7 @@ func TestServeWithDrainAfterLeaseLoss(t *testing.T) {
 // A manager that fails before this instance was ever elected has no traffic to
 // drain: both servers stop at once and the error is returned.
 func TestServeWithDrainManagerFailsBeforeElection(t *testing.T) {
+	t.Parallel()
 	errStart := errors.New("cache sync failed")
 	extProc, health := newFakeServer(), newFakeServer()
 	close(extProc.release)
@@ -183,6 +185,7 @@ func TestServeWithDrainManagerFailsBeforeElection(t *testing.T) {
 // With leader election disabled there is no lease to lose, so a manager failure
 // stops both servers at once and the error is returned.
 func TestServeWithDrainManagerFailsWithoutLeaderElection(t *testing.T) {
+	t.Parallel()
 	errMgr := errors.New("controller failed")
 	extProc, health := newFakeServer(), newFakeServer()
 	close(extProc.release)
@@ -206,6 +209,7 @@ func TestServeWithDrainManagerFailsWithoutLeaderElection(t *testing.T) {
 
 // On SIGTERM the manager returns nil; the servers drain the same way.
 func TestServeWithDrainOnSIGTERM(t *testing.T) {
+	t.Parallel()
 	const drain = 300 * time.Millisecond
 	ctx, sigterm := context.WithCancel(context.Background())
 	startManager := func(c context.Context) error {
@@ -281,7 +285,7 @@ featureGates:
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			candidates := &drainEndpointCandidates{}
-			_, admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates)
+			_, admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates, "", "")
 
 			admit := func(id string) error {
 				reqCtx := &handlers.RequestContext{
@@ -413,7 +417,7 @@ schedulingProfiles:
 	listener, err := fwknet.ReserveListener()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	stopping, done := startDrainTestServer(ctx, t, r, listener, 3*time.Second)
+	stopping, done := startDrainTestServer(ctx, t, r, listener, 800*time.Millisecond)
 	queuedStream, queued := sendDrainTestRequest(t, listener, "queued-before-sigterm")
 	if flowControl {
 		select {
@@ -676,13 +680,22 @@ func drainTestFileDiscoveryConfig(t *testing.T, modelServer *httptest.Server) (s
 
 func setupDrainTestRunner(ctx context.Context, t *testing.T, opts *runserver.Options) (*Runner, fwkdl.Endpoint) {
 	t.Helper()
+	r, _, endpoint := setupDrainTestRunnerWithManager(ctx, t, opts)
+	return r, endpoint
+}
+
+// setupDrainTestRunnerWithManager is setupDrainTestRunner that also returns the
+// controller manager setup built and applies managerOverrides after its own.
+func setupDrainTestRunnerWithManager(ctx context.Context, t *testing.T, opts *runserver.Options,
+	managerOverrides ...func(*ctrl.Options)) (*Runner, ctrl.Manager, fwkdl.Endpoint) {
+	t.Helper()
 	r := NewRunner()
 	servingCtx, cancelServing := context.WithCancel(context.WithoutCancel(ctx))
 	r.cancelServing = cancelServing
 	t.Cleanup(r.stopServing)
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{corev1.SchemeGroupVersion})
 	mapper.Add(corev1.SchemeGroupVersion.WithKind("Pod"), meta.RESTScopeNamespace)
-	_, ds, err := r.setup(ctx, servingCtx, &rest.Config{Host: "http://127.0.0.1"}, opts, []func(*ctrl.Options){
+	overrides := append([]func(*ctrl.Options){
 		func(o *ctrl.Options) {
 			skipNameValidation := true
 			o.Controller.SkipNameValidation = &skipNameValidation
@@ -691,7 +704,8 @@ func setupDrainTestRunner(ctx context.Context, t *testing.T, opts *runserver.Opt
 				return mapper, nil
 			}
 		},
-	})
+	}, managerOverrides...)
+	mgr, ds, err := r.setup(ctx, servingCtx, &rest.Config{Host: "http://127.0.0.1"}, opts, overrides)
 	require.NoError(t, err)
 	require.Nil(t, r.servingCtx, "setup must not require a serving context stored on Runner")
 	require.Same(t, servingCtx, r.PluginHandle.Context())
@@ -705,7 +719,7 @@ func setupDrainTestRunner(ctx context.Context, t *testing.T, opts *runserver.Opt
 	})
 	endpoints := ds.PodList(func(fwkdl.Endpoint) bool { return true })
 	require.Len(t, endpoints, 1)
-	return r, endpoints[0]
+	return r, mgr, endpoints[0]
 }
 
 func startDrainTestServer(ctx context.Context, t *testing.T, r *Runner, listener net.Listener, drain time.Duration) (<-chan struct{}, <-chan error) {

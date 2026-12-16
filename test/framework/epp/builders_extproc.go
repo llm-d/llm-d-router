@@ -445,6 +445,7 @@ func NewImmediateErrorResponse(code envoyTypePb.StatusCode, body string, headers
 // except the destination endpoint, which EPP always sets.
 var unsetRoutingHeaders = sets.List(request.InputControlHeaders.
 	Union(request.ScreeningHeaders).
+	Union(request.CallerAuthHeaders).
 	Union(request.OutputInjectionHeaders).
 	Union(request.InternalRoutingHeaders).
 	Union(request.TracePropagationHeaders).

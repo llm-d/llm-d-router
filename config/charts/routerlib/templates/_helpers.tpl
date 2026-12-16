@@ -9,10 +9,30 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 
 {{/*
+Base of the standalone resource names. router.fullnameOverride lets one release
+hold several aliased instances of the standalone chart.
+*/}}
+{{- define "llm-d-router.baseName" -}}
+{{- (.Values.router.fullnameOverride | default "" | trim) | default .Release.Name | default "default-pool" | lower | trim -}}
+{{- end -}}
+
+{{/*
+Whether the current chart is llm-d-router-standalone. Helm replaces .Chart.Name
+with the dependency alias, so the chart declares its kind in its values.
+*/}}
+{{- define "llm-d-router.isStandaloneChart" -}}
+{{- if eq (.Values.router.chartKind | default "") "standalone" -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
 Router deployment name
 */}}
 {{- define "llm-d-router.name" -}}
-{{- $base := .Release.Name | default "default-pool" | lower | trim | trunc 40 -}}
+{{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
 {{ $base }}-epp
 {{- end -}}
 
@@ -20,7 +40,7 @@ Router deployment name
 Cluster RBAC unique name
 */}}
 {{- define "llm-d-router.cluster-rbac-name" -}}
-{{- $release := .Release.Name | default "default-pool" | lower | trim }}
+{{- $release := include "llm-d-router.baseName" . }}
 {{- $ns := .Release.Namespace | default "default" | lower | trim }}
 {{- if and (le (len $release) 40) (le (len $ns) 40) }}
 {{- printf "%s-%s-epp" $release $ns | quote }}
@@ -113,7 +133,7 @@ pod) or "service" (proxy runs as its own horizontally scalable Deployment).
 Name of the standalone proxy Deployment and Service used in service mode.
 */}}
 {{- define "llm-d-router.proxyName" -}}
-{{- $base := .Release.Name | default "default-pool" | lower | trim | trunc 40 -}}
+{{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
 {{ $base }}-proxy
 {{- end -}}
 
@@ -136,7 +156,7 @@ it must use this helper.
 {{- $configMap := index $proxy "configMap" | default dict -}}
 {{- $name := index $configMap "name" | default "" -}}
 {{- if empty $name -}}
-{{- $base := .Release.Name | default "default-pool" | lower | trim | trunc 40 -}}
+{{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
 {{- $name = printf "%s-%s" $base (include "llm-d-router.proxyType" .) -}}
 {{- end -}}
 {{- $name -}}
@@ -145,11 +165,12 @@ it must use this helper.
 {{/*
 Effective name of the metrics reader token Secret. A user-supplied
 router.monitoring.prometheus.auth.secretName wins; otherwise the name is
-release-scoped so two releases can share a namespace. Both the Secret and the
+scoped to llm-d-router.baseName so two releases, or two aliased instances in
+one release, can share a namespace. Both the Secret and the
 ServiceMonitor that reads it must use this helper.
 */}}
 {{- define "llm-d-router.metricsReaderSecretName" -}}
-{{- .Values.router.monitoring.prometheus.auth.secretName | default (printf "%s-metrics-reader-secret" .Release.Name) -}}
+{{- .Values.router.monitoring.prometheus.auth.secretName | default (printf "%s-metrics-reader-secret" (include "llm-d-router.baseName" .)) -}}
 {{- end -}}
 
 {{/* Headless Service for active-active Envoy endpoint discovery. */}}
@@ -160,6 +181,53 @@ ServiceMonitor that reads it must use this helper.
   {{- if eq (include "llm-d-router.epp.allActive" .) "true" -}}
     {{- printf "%s-discovery" (include "llm-d-router.name" .) -}}
   {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.extProcPort" -}}
+{{- $flags := .Values.router.epp.flags | default dict -}}
+{{- if hasKey $flags "grpc-port" -}}
+{{- index $flags "grpc-port" -}}
+{{- else -}}
+{{- .Values.router.epp.extProcPort | default 9002 -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.metricsPort" -}}
+{{- $flags := .Values.router.epp.flags | default dict -}}
+{{- $portStr := "" -}}
+{{- $source := "" -}}
+{{- if hasKey $flags "metrics-port" -}}
+  {{- $flagVal := index $flags "metrics-port" -}}
+  {{- if not (kindIs "invalid" $flagVal) -}}
+    {{- $trimmed := trim (toString $flagVal) -}}
+    {{- if ne $trimmed "" -}}
+      {{- $portStr = $trimmed -}}
+      {{- $source = ".Values.router.epp.flags.metrics-port" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $portStr "") (hasKey .Values.router "metricsPort") -}}
+  {{- $val := index .Values.router "metricsPort" -}}
+  {{- if not (kindIs "invalid" $val) -}}
+    {{- $trimmed := trim (toString $val) -}}
+    {{- if ne $trimmed "" -}}
+      {{- $portStr = $trimmed -}}
+      {{- $source = ".Values.router.metricsPort" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $portStr "" -}}
+9090
+{{- else -}}
+  {{- if not (regexMatch "^[0-9]+$" $portStr) -}}
+    {{- fail (printf "%s must be numeric, got %q" $source $portStr) -}}
+  {{- end -}}
+  {{- $port := atoi $portStr -}}
+  {{- if or (lt $port 1) (gt $port 65535) -}}
+    {{- fail (printf "%s must be between 1 and 65535, got %d" $source $port) -}}
+  {{- end -}}
+  {{- $port -}}
 {{- end -}}
 {{- end -}}
 
@@ -215,7 +283,7 @@ Service instead.
 */}}
 {{- define "llm-d-router.proxy.failOpenFallback.enabled" -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
-{{- if and (hasPrefix "llm-d-router-standalone" .Chart.Name) $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxy.failOpen" .) "true") -}}
+{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxy.failOpen" .) "true") -}}
 true
 {{- else -}}
 false
@@ -398,7 +466,7 @@ Return the standalone EPP model-server target ports.
 {{/*
 Return the agentgateway standalone logical backend service name.
 Derives the name from .Values.router.modelServers.matchLabels.app,
-falling back to .Release.Name if not set.
+falling back to llm-d-router.baseName if not set.
 */}}
 {{- define "llm-d-router.agentgateway.logicalBackendName" -}}
 {{- $appLabel := "" -}}
@@ -408,7 +476,7 @@ falling back to .Release.Name if not set.
 {{- if not (empty $appLabel) -}}
   {{- $appLabel -}}
 {{- else -}}
-  {{- .Release.Name -}}
+  {{- include "llm-d-router.baseName" . -}}
 {{- end -}}
 {{- end -}}
 
@@ -419,7 +487,7 @@ Standalone uses proxy presets merged with explicit proxy overrides.
 {{- define "llm-d-router.proxy" -}}
 {{- $proxy := deepCopy (.Values.router.proxy | default dict) -}}
 {{- $resolved := $proxy -}}
-{{- if hasPrefix "llm-d-router-standalone" .Chart.Name -}}
+{{- if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
   {{- $proxyType := include "llm-d-router.proxyType" . -}}
   {{- $presets := index $proxy "presets" | default dict -}}
   {{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
@@ -452,7 +520,7 @@ Return the rendered proxy ConfigMap data.
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
 {{- $configMap := index $proxy "configMap" | default dict -}}
 {{- $data := deepCopy ((index $configMap "data") | default dict) -}}
-{{- if hasPrefix "llm-d-router-standalone" .Chart.Name -}}
+{{- if eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
   {{- $proxyType := include "llm-d-router.proxyType" . -}}
   {{- if eq $proxyType "agentgateway" -}}
     {{- $generated := dict "config.yaml" (include "llm-d-router.proxy.agentgatewayConfig" .) -}}
@@ -479,6 +547,7 @@ Render the default standalone agentgateway proxy config template.
 {{- $servicePorts := splitList "," (include "llm-d-router.standaloneEndpointTargetPorts" .) -}}
 {{- $backendPort := index $servicePorts 0 -}}
 {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
+{{- $clientHTTPPaths := include "llm-d-router.clientHTTPMatches" . | fromYamlArray -}}
 config:
   statsAddr: "0.0.0.0:15020"
   readinessAddr: "0.0.0.0:15021"
@@ -487,11 +556,14 @@ binds:
   listeners:
   - name: default
     protocol: HTTP
+    {{- if $clientHTTPPaths }}
     routes:
     - name: standalone-epp
       matches:
+      {{- range $clientHTTPPaths }}
       - path:
-          pathPrefix: /
+          {{ ternary "exact" "pathPrefix" (eq .type "Exact") }}: {{ .value | quote }}
+      {{- end }}
       backends:
       - service:
           name: {{ printf "%s/%s" $serviceNamespace $serviceName | quote }}
@@ -499,8 +571,11 @@ binds:
         policies:
           inferenceRouting:
             endpointPicker:
-              host: {{ printf "%s:%v" (include "llm-d-router.proxy.extProcHost" .) (.Values.router.epp.extProcPort | default 9002) | quote }}
+              host: {{ printf "%s:%v" (include "llm-d-router.proxy.extProcHost" .) (include "llm-d-router.epp.extProcPort" .) | quote }}
             destinationMode: passthrough
+    {{- else }}
+    routes: []
+    {{- end }}
 services:
 - name: {{ $serviceName | quote }}
   namespace: {{ $serviceNamespace | quote }}
@@ -510,6 +585,33 @@ services:
     {{- range $servicePort := $servicePorts }}
     {{ $servicePort }}: {{ $servicePort }}
     {{- end }}
+{{- end -}}
+
+{{/*
+Container image reference for an image values block with registry, repository, tag and an
+optional digest. Called with (dict "image" <block> "path" "<values path>"); the path names the
+block in render errors.
+
+A non-empty digest pins the image and replaces the tag: registry/repository@digest. The tag is
+dropped rather than kept as registry/repository:tag@digest because CRI-O (containers/image)
+rejects references that carry both. The digest must follow the OCI grammar
+(algorithm:encoded), and a sha256 digest must be 64 lowercase hex characters, so a typo fails the
+render instead of the image pull.
+*/}}
+{{- define "llm-d-router.image" -}}
+{{- $image := .image -}}
+{{- $digest := toString ($image.digest | default "") -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^[a-z0-9]+([+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$" $digest) -}}
+{{- fail (printf ".Values.%s.digest must be an OCI digest such as sha256:<64 hex characters>, got %q" .path $digest) -}}
+{{- end -}}
+{{- if and (hasPrefix "sha256:" $digest) (not (regexMatch "^sha256:[a-f0-9]{64}$" $digest)) -}}
+{{- fail (printf ".Values.%s.digest must be sha256: followed by 64 lowercase hex characters, got %q" .path $digest) -}}
+{{- end -}}
+{{- printf "%s/%s@%s" $image.registry $image.repository $digest -}}
+{{- else -}}
+{{- printf "%s/%s:%s" $image.registry $image.repository (toString $image.tag) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -607,7 +709,7 @@ Helper to check if priorityRouting is enabled across chart contexts.
 
 {{- define "llm-d-router.epp.healthCheckingRequired" -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
-{{- if or (eq (include "llm-d-router.priorityRouting.enabled" .) "true") (include "llm-d-router.proxy.discoveryServiceName" .) (and (hasPrefix "llm-d-router-standalone" .Chart.Name) $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy")) -}}
+{{- if or (eq (include "llm-d-router.priorityRouting.enabled" .) "true") (include "llm-d-router.proxy.discoveryServiceName" .) (and (eq (include "llm-d-router.isStandaloneChart" .) "true") $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy")) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -679,6 +781,7 @@ true
 {{- include "llm-d-router.validations.epp.preferredBackends" . }}
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
 {{- include "llm-d-router.validations.epp.podLabels" . }}
+{{- include "llm-d-router.validations.epp.requestHandler" . }}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
 {{- if and $isPriorityRouting (ne (include "llm-d-router.proxyMode" .) "service") -}}
 {{- fail "priorityRouting is only supported when proxy mode is set to 'service' (router.proxy.mode=service)" -}}
@@ -697,6 +800,47 @@ true
 {{- else -}}
 {{- fail "Envoy active health checks require EPP's gRPC health service (router.epp.flags.health-checking cannot be false)" -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+requestHandler validations: reject a policy or a gRPC method name that the EPP
+rejects at startup. The values edit the built-in configs, so a selected config
+that the chart does not write would ignore them.
+*/}}
+{{- define "llm-d-router.validations.epp.requestHandler" -}}
+{{- $policy := .Values.router.epp.bodyFieldsSanitizationPolicy -}}
+{{- $paths := .Values.router.clientHTTPAdditionalPaths -}}
+{{- if not (or (kindIs "invalid" $paths) (kindIs "slice" $paths)) -}}
+  {{- fail "router.clientHTTPAdditionalPaths must be a list of exact URL paths" -}}
+{{- end -}}
+{{- range $index, $path := $paths -}}
+  {{- if not (kindIs "string" $path) -}}
+    {{- fail (printf "router.clientHTTPAdditionalPaths[%d] must be a string" $index) -}}
+  {{- end -}}
+  {{- if or (gt (len $path) 1024) (not (regexMatch `^(/|(/[A-Za-z0-9._~!$&'()+,;=:@-]+)+/?)$` $path)) (regexMatch `/\.{1,2}(/|$)` $path) -}}
+    {{- fail (printf "router.clientHTTPAdditionalPaths[%d] must be a literal URL path without encoding or dot segments" $index) -}}
+  {{- end -}}
+{{- end -}}
+{{- $methods := .Values.router.epp.grpcAllowedMethods -}}
+{{- $policySet := and (not (kindIs "invalid" $policy)) (or (not (kindIs "string" $policy)) (ne $policy "")) -}}
+{{- if and $policySet (not (and (kindIs "string" $policy) (has $policy (list "strip" "reject" "trustCaller")))) -}}
+{{- fail (printf ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of [strip, reject, trustCaller], got %q" (toString $policy)) -}}
+{{- end -}}
+{{- if and (not (kindIs "invalid" $methods)) (not (kindIs "slice" $methods)) -}}
+{{- fail (printf ".Values.router.epp.grpcAllowedMethods must be a list, got %s" (kindOf $methods)) -}}
+{{- end -}}
+{{- range $methods -}}
+{{- if not (regexMatch "^/[^/?[:space:]]+/[^/?[:space:]]+$" (toString .)) -}}
+{{- fail (printf ".Values.router.epp.grpcAllowedMethods entries must have the form /package.Service/Method, got %q" (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- if or $policySet $methods $paths -}}
+{{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+{{- $custom := .Values.router.epp.pluginsCustomConfig | default dict -}}
+{{- if or (not (has $file (list "default-plugins.yaml" "payload-agnostic.yaml"))) .Values.router.epp.pluginsConfig (hasKey $custom $file) -}}
+{{- fail (printf "router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.httpAllowedPaths, requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -779,20 +923,16 @@ Deprecation validations
 {{/*
 Annotations for the EPP pod template.
 
-The EPP parses its plugin configuration once at startup and never re-reads the
-mounted file, so a helm upgrade that touches only a ConfigMap has to change the
-pod template or the running pod keeps its old configuration. Hash the whole
-config partial rather than one ConfigMap: it renders the plugins, proxy and
-latency-predictor ConfigMaps. In service mode the latency-predictor ConfigMaps
-belong to the predictor Deployments, so they are left out and a
-predictor-only change does not restart EPP.
+The checksum rolls EPP for startup config changes. With file watching enabled,
+the structured config's existing profiles can reload their plugin lists.
+In service mode, separate Deployments own the latency predictor ConfigMaps.
 */}}
 {{- define "llm-d-epp.podAnnotations" -}}
-{{- if eq (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
-checksum/config: {{ include "llm-d-epp.router-config" . | sha256sum }}
-{{- else -}}
-checksum/config: {{ include "llm-d-epp.config" . | sha256sum }}
-{{- end }}
+{{- $config := include "llm-d-epp.router-config" (dict "root" . "checksum" .Values.router.epp.watchConfigFile) -}}
+{{- if ne (include "llm-d-router.latencyPredictor.mode" .) "service" -}}
+  {{- $config = print $config (include "llm-d-epp.latency-predictor-config" .) -}}
+{{- end -}}
+checksum/config: {{ $config | sha256sum }}
 {{- with .Values.router.epp.podAnnotations }}
 {{- toYaml . | nindent 0 }}
 {{- end }}

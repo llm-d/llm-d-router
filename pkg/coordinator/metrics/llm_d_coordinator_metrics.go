@@ -64,6 +64,16 @@ var (
 		modelLabel,
 	)
 
+	requestTTFT = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "request_ttft_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Time to first token in seconds for streamed client requests, measured from request received to the first response body byte written to the client with a 2xx status.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		modelLabel,
+	)
+
 	requestSize = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
@@ -92,6 +102,15 @@ var (
 		},
 		modelLabel,
 	)
+
+	bodyFieldsSanitizedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "body_fields_sanitized_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.", compbasemetrics.ALPHA),
+		},
+		[]string{"component", "route", "action"},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every
@@ -115,6 +134,15 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Total number of pipeline-step failures.", compbasemetrics.ALPHA),
 		},
 		withLabel(stepLabel, "error_code"),
+	)
+
+	stepRerunTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "step_reruns_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of re-runs that a pipeline step requested after a retryable upstream failure.", compbasemetrics.ALPHA),
+		},
+		stepLabel,
 	)
 
 	stepRunning = prometheus.NewGaugeVec(
@@ -173,26 +201,26 @@ var (
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
 			Name:      "conditional_decode_probes_total",
-			Help:      metricsutil.HelpMsgWithStability("Total number of conditional-decode probes by the worker's answer: served inline (2xx/3xx), deferred (HTTP 412) to the full pipeline, error (any other 4xx/5xx), or transport_error (no response received).", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Total number of conditional-decode probes by the answer: served inline (2xx/3xx except 204), deferred (HTTP 204 or 412) to the full pipeline, error (any other 4xx/5xx), or transport_error (no response received).", compbasemetrics.ALPHA),
 		},
 		[]string{"result"},
 	)
 )
 
-// Force-stream family. Recorded by the decode step when force-streaming is
-// enabled: it streams the upstream response and reassembles it into one
-// non-streaming reply. The gauge tracks bytes reserved against the shared
-// buffer budget by in-flight forced requests, so an operator can see how close
-// they run to the limit; the counter records each candidate's outcome, as the
-// Help string defines.
+// Force-stream family. Recorded by the decode and conditional-decode steps when
+// force-streaming is enabled: they stream the upstream response and reassemble
+// it into one non-streaming reply. The gauge tracks bytes reserved against the
+// shared buffer budget by in-flight forced requests, so an operator can see how
+// close they run to the limit; the counter records each candidate's outcome, as
+// the Help string defines.
 var (
 	forceStreamBufferedBytes = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterCoordinatorSubsystem,
 			Name:      "force_stream_buffered_bytes",
-			Help:      metricsutil.HelpMsgWithStability("Bytes currently reserved against the force-stream buffer budget by in-flight forced requests.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Bytes currently reserved against the force-stream buffer budget by in-flight forced requests, by step; the steps share one budget.", compbasemetrics.ALPHA),
 		},
-		[]string{},
+		stepLabel,
 	)
 
 	forceStreamTotal = prometheus.NewCounterVec(
@@ -200,12 +228,12 @@ var (
 			Subsystem: LLMDRouterCoordinatorSubsystem,
 			Name:      "force_stream_total",
 			Help: metricsutil.HelpMsgWithStability(
-				"Total number of force-stream candidate requests by model and outcome: "+
+				"Total number of force-stream candidate requests by model, step and outcome: "+
 					"forced (reassembled from a streamed upstream into one reply and written to the client), "+
 					"fallback_budget (budget full), "+
 					"fallback_unbounded (the reply estimate exceeds the per-request cap: a declared token limit too large for it, or an n whose per-choice overhead alone exceeds it), "+
 					"fallback_unsupported (declined before any upstream call: the request declares a field the reassembler drops, the engine would not serve it as a stream, "+
-					"or the kv-sglang connector, whose decode server cannot recompute a prompt on fallback), "+
+					"or, on the decode step, the kv-sglang connector, whose decode server cannot recompute a prompt on fallback), "+
 					"fallback_lossy_frame (a streamed frame carried a field the reassembler drops, such as reasoning from a server-side parser, so the request is re-sent after one upstream attempt; "+
 					"with a one-shot KV handoff the decode pod recomputes the prompt), "+
 					"fallback_oversize (Responses completed frame larger than the reservation plus the request body), "+
@@ -213,12 +241,13 @@ var (
 					"error_ceiling (buffered reply exceeded its reserved budget, usually a short byte estimate), "+
 					"error_upstream (upstream 4xx/5xx, or an error frame streamed after the 200, forwarded to the client), "+
 					"or error_transport (no upstream response). "+
-					"The fallback outcomes and error_ceiling take the non-forced pass-through; when the forced attempt already "+
+					"The fallback outcomes and error_ceiling take the non-forced pass-through (with a vLLM gRPC worker, error_ceiling fails the request); when the forced attempt already "+
 					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
-					"error_upstream and error_transport are also classified generically by step_errors_total.",
+					"error_upstream and error_transport are also classified generically by step_errors_total. "+
+					"A conditional-decode probe the router defers (HTTP 204 or 412) records no outcome; decode records the request's.",
 				compbasemetrics.ALPHA),
 		},
-		withLabel(modelLabel, "result"),
+		forceStreamLabels,
 	)
 )
 
@@ -279,16 +308,17 @@ var (
 )
 
 // Prompt-token parity. Recorded by the decode step, and by conditional-decode
-// on a served hit, when the worker's usage reports a prompt token count
-// different from the number of token IDs the render step produced. A hit is
-// counted in upstream_request_total under upstream="conditional-decode", so
-// the rate's denominator is upstream_request_total{upstream="decode"} plus
+// on a served hit, when the worker's reported prompt token count differs from
+// the expected count (the render step's count on HTTP legs, or the client or
+// prefill worker's count on gRPC legs). A hit is counted in
+// upstream_request_total under upstream="conditional-decode", so the rate's
+// denominator is upstream_request_total{upstream="decode"} plus
 // conditional_decode_probes_total{result="served"}.
 var promptTokenMismatchTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Subsystem: LLMDRouterCoordinatorSubsystem,
 		Name:      "prompt_token_mismatch_total",
-		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the rendered token count.", compbasemetrics.ALPHA),
+		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the expected token count.", compbasemetrics.ALPHA),
 	},
 	parityLabels,
 )

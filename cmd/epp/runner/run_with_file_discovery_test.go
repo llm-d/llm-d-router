@@ -33,6 +33,7 @@ import (
 
 	pb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr/funcr"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -42,9 +43,11 @@ import (
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	datasourcemocks "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -408,6 +411,73 @@ dataLayer:
 	}
 }
 
+// TestRunWithFileDiscovery_LogsDataLayerError is a regression test for
+// https://github.com/llm-d/llm-d-router/issues/4395: a data layer that fails
+// to configure made the EPP exit with status 1 and no log line naming the
+// error, because the file-discovery path returned the error without logging it.
+func TestRunWithFileDiscovery_LogsDataLayerError(t *testing.T) {
+	dir := t.TempDir()
+	endpointsPath := filepath.Join(dir, "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	// injectDefaults: false with no sources makes dlRuntime.Configure fail
+	// with "data layer enabled but no data sources configured".
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+kind: EndpointPickerConfig
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: %q
+      watchFile: false
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+`, endpointsPath)
+
+	var mu sync.Mutex
+	var logged strings.Builder
+	previous := setupLog
+	setupLog = funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		logged.WriteString(prefix + " " + args + "\n")
+	}, funcr.Options{})
+	t.Cleanup(func() { setupLog = previous })
+
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.SecureServing = false
+	opts.PoolName = testPoolName
+	opts.PoolNamespace = "test-ns"
+	opts.ConfigText = configText
+
+	r := NewRunner()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+
+	err = r.runFileDiscovery(ctx, opts, rawConfig)
+	require.ErrorContains(t, err, "data layer enabled but no data sources configured")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Contains(t, logged.String(), "File discovery mode failed")
+	assert.Contains(t, logged.String(), "data layer enabled but no data sources configured")
+}
+
 // TestRunWithFileDiscovery_LogsRunnableError is a regression test for
 // https://github.com/llm-d/llm-d-router/issues/4045: a server that failed to
 // start made the EPP exit with status 1 and no log line naming the error,
@@ -454,8 +524,9 @@ dataLayer:
 	require.NoError(t, err)
 	defer healthListener.Close()
 
-	// The metrics server binds its port by number on the wildcard address, so
-	// a listener already holding that address makes it fail to start.
+	// With no --metrics-bind-address the metrics server binds its port on the
+	// wildcard address, so a listener already holding that address makes it
+	// fail to start.
 	heldListener, err := net.Listen("tcp", ":0") //#nosec -- wildcard address, the one serveMetrics binds
 	require.NoError(t, err)
 	defer heldListener.Close()
@@ -491,18 +562,18 @@ dataLayer:
 	require.NoError(t, err)
 
 	runErr := make(chan error, 1)
-	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+	go func() { runErr <- r.runFileDiscovery(ctx, opts, rawConfig) }()
 
 	select {
 	case err := <-runErr:
 		require.ErrorContains(t, err, "metrics server")
 	case <-time.After(10 * time.Second):
-		t.Fatal("runWithFileDiscovery did not return after the metrics server failed to bind")
+		t.Fatal("runFileDiscovery did not return after the metrics server failed to bind")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, logged.String(), "EPP stopped")
+	assert.Contains(t, logged.String(), "File discovery mode failed")
 	assert.Contains(t, logged.String(), "address already in use")
 }
 
@@ -537,7 +608,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -563,6 +634,53 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 
 	cancel()
 	require.NoError(t, <-errCh)
+}
+
+// TestServeMetrics_EndpointsAPIOptIn checks the endpoints API is only served
+// on the metrics server when a handler is passed (--enable-endpoints-api).
+func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
+	tests := []struct {
+		name       string
+		enabled    bool
+		wantStatus int
+	}{
+		{name: "disabled by default", enabled: false, wantStatus: http.StatusNotFound},
+		{name: "enabled", enabled: true, wantStatus: http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var endpointsAPI http.Handler
+			if tc.enabled {
+				endpointsAPI = runserver.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
+			}
+			port, err := fwknet.GetFreePort()
+			require.NoError(t, err)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
+			}()
+
+			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
+			client := &http.Client{Timeout: 2 * time.Second}
+			var status int
+			require.Eventually(t, func() bool {
+				resp, err := client.Get(url)
+				if err != nil {
+					return false
+				}
+				defer resp.Body.Close()
+				status = resp.StatusCode
+				return true
+			}, 2*time.Second, 20*time.Millisecond, "metrics server should accept connections")
+			assert.Equal(t, tc.wantStatus, status)
+
+			cancel()
+			require.NoError(t, <-errCh)
+		})
+	}
 }
 
 // TestRunWithFileDiscovery_InvalidObjectivesFile checks that --objectives-file is
@@ -603,6 +721,42 @@ dataLayer:
 
 	err = r.runWithFileDiscovery(ctx, opts, rawConfig)
 	require.ErrorContains(t, err, "objective 0: name is required")
+}
+
+// TestRunWithFileDiscovery_RejectsSchedulingDecisionsHistory checks that
+// --scheduling-decisions-history stops startup on the file-discovery path
+// instead of being accepted with no endpoint served.
+func TestRunWithFileDiscovery_RejectsSchedulingDecisionsHistory(t *testing.T) {
+	dir := t.TempDir()
+	endpointsPath := filepath.Join(dir, "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	opts := runserver.NewOptions()
+	opts.SchedulingDecisionsHistory = 10
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: %q
+      watchFile: false
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+`, endpointsPath)
+
+	r := NewRunner()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+
+	err = r.runWithFileDiscovery(ctx, opts, rawConfig)
+	require.ErrorContains(t, err, `flag "scheduling-decisions-history" is not supported in file-discovery mode`)
 }
 
 func TestRunWithFileDiscovery_AlphaPluginBlockedByDefault(t *testing.T) {
@@ -710,5 +864,168 @@ dataLayer:
 	case <-time.After(300 * time.Millisecond):
 		// Clean shutdown
 		cancel()
+	}
+}
+
+// TestRun_FileDiscoveryConfigRunsWithoutKubernetes drives Run, not
+// runWithFileDiscovery, with a file-discovery configuration and no
+// --validate-config: Run must take the file-discovery path and serve, and a
+// canceled context must end it cleanly. Reading a Kubernetes rest config fails
+// in this test, so a Run that took the Kubernetes path returns that error.
+func TestRun_FileDiscoveryConfigRunsWithoutKubernetes(t *testing.T) {
+	// Any attempt to read a Kubernetes rest config fails: no kubeconfig is
+	// readable and the process is not in a cluster.
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing-kubeconfig"))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte(
+		"endpoints:\n  - name: stub\n    address: 127.0.0.1\n    port: \"19999\"\n"), 0o644))
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: %q
+      watchFile: false
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+  - name: metrics-source
+    type: metrics-data-source
+  - name: metrics-extractor
+    type: core-metrics-extractor
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+  sources:
+    - pluginRef: metrics-source
+      extractors:
+        - pluginRef: metrics-extractor
+`, endpointsPath)
+
+	grpcPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+	healthPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+
+	// Run parses os.Args into the global pflag.CommandLine.
+	origArgs, origFlags := os.Args, pflag.CommandLine
+	t.Cleanup(func() { os.Args, pflag.CommandLine = origArgs, origFlags })
+	os.Args = []string{"epp", "--tracing=false", "--secure-serving=false", "--metrics-port=0",
+		fmt.Sprintf("--grpc-port=%d", grpcPort), fmt.Sprintf("--grpc-health-port=%d", healthPort),
+		"--config-text=" + configText}
+	pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- NewRunner().Run(ctx) }()
+
+	healthAddr := fmt.Sprintf("127.0.0.1:%d", healthPort)
+	var earlyErr error
+	returnedEarly := false
+	require.Eventually(t, func() bool {
+		select {
+		case earlyErr = <-done:
+			returnedEarly = true
+			return true
+		default:
+		}
+		return checkHealthServing(healthAddr)
+	}, 30*time.Second, 50*time.Millisecond, "file-discovery health server never reported SERVING")
+	require.False(t, returnedEarly, "Run returned before serving: %v", earlyErr)
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return after the context was canceled")
+	}
+}
+
+// startableSource records that the runner called its Start.
+type startableSource struct {
+	*datasourcemocks.MetricsDataSource
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *startableSource) Start(context.Context) error {
+	s.once.Do(func() { close(s.started) })
+	return nil
+}
+
+// File-discovery mode must start polling sources (e.g. HTTP cert reload) like Kubernetes mode does.
+func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	const srcType = "startable-polling-source"
+	src := &startableSource{
+		MetricsDataSource: datasourcemocks.NewDataSource(fwkplugin.TypedName{Type: srcType, Name: "src"}),
+		started:           make(chan struct{}),
+	}
+	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return src, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - {name: file-discovery, type: file-discovery, parameters: {path: %q, watchFile: false}}
+  - {name: src, type: %s}
+  - {name: extractor, type: core-metrics-extractor}
+dataLayer:
+  injectDefaults: false
+  discovery: {endpoints: {pluginRef: file-discovery}}
+  sources: [{pluginRef: src, extractors: [{pluginRef: extractor}]}]
+`, endpointsPath, srcType)
+
+	r := NewRunner()
+	var err error
+	r.grpcListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.grpcListener.Close()
+	r.healthListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.healthListener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	select {
+	case <-src.started:
+	case err := <-runErr:
+		t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("polling source was not started")
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runWithFileDiscovery did not return after context cancel")
 	}
 }

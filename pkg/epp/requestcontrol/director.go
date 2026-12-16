@@ -21,24 +21,39 @@ package requestcontrol
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/cespare/xxhash/v2"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/genproto/googleapis/api/httpbody"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -52,9 +67,10 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -110,6 +126,11 @@ type responseBodyWork struct {
 	targetEndpoint *fwkdl.EndpointMetadata
 }
 
+type scopedResponseStreamingPlugin struct {
+	request         *fwksched.InferenceRequest
+	latencyObserver prometheus.Observer
+}
+
 // responseBodyQueue is a per-request async queue for processing response body plugin calls.
 // It ensures chunks are processed in order via a channel while keeping plugin execution
 // off the critical streaming path.
@@ -118,9 +139,9 @@ type responseBodyQueue struct {
 	done   chan struct{} // closed when the processing goroutine exits
 	mu     sync.Mutex
 	closed bool
-	// requests holds the request scoped to each ResponseStreaming plugin, in
-	// plugin order, for every chunk of the response.
-	requests []*fwksched.InferenceRequest
+	// plugins holds the per-request scoped input and metric observer for each
+	// ResponseStreaming plugin, in plugin order, for every chunk of the response.
+	plugins []scopedResponseStreamingPlugin
 }
 
 func newResponseBodyQueue() *responseBodyQueue {
@@ -183,6 +204,12 @@ type Director struct {
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
+
+	// warnedCoordinatorStrip tracks a bitmask of distinct misconfiguration
+	// reasons already warned for sanitized Coordinator transfer parameters and
+	// dropped routing headers, ensuring each reason logs at most once per
+	// Director.
+	warnedCoordinatorStrip atomic.Uint32
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -238,9 +265,20 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// Record the client-facing model for every request, including forwarded-unchanged ones.
 	reqCtx.IncomingModelName = inferenceRequestBody.Model
 
+	// Remove untrusted client fields before model rewrite, token-producer, and
+	// PreRequest plugins (p2psource, forwardtokens, selectivekv) run so
+	// untrusted caller fields cannot steer tokenization or KV transfer.
+	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
+		return reqCtx, err
+	}
+	d.sanitizeRoutingHeaders(ctx, reqCtx)
+
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	// Before any DataProducer runs, so the payload is not written while a
+	// timed-out producer can still read it.
+	d.streamUsageRequestIfNeeded(reqCtx, inferenceRequestBody)
 
 	infObjective := d.getInferenceObjective(ctx, reqCtx)
 	priority := int(*infObjective.Spec.Priority)
@@ -252,20 +290,26 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		attribute.Int("request_prio", priority),
 	)
 
+	if reqCtx.Request.Headers == nil {
+		reqCtx.Request.Headers = map[string]string{}
+	}
 	fairnessID, _ := metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.FlowFairnessIDKey)
 
 	// Prepare InferenceRequest (needed for both saturation detection and Scheduler)
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{
-		RequestID:        reqCtx.Request.ID,
-		TargetModel:      reqCtx.TargetModelName,
-		Body:             inferenceRequestBody,
-		Headers:          reqCtx.Request.Headers,
-		FairnessID:       fairnessID,
-		Objectives:       requestObjectives,
-		RequestSizeBytes: reqCtx.RequestSize,
+		RequestID:         reqCtx.Request.ID,
+		TargetModel:       reqCtx.TargetModelName,
+		Body:              inferenceRequestBody,
+		Headers:           reqCtx.Request.Headers,
+		FairnessID:        fairnessID,
+		Objectives:        requestObjectives,
+		RequestSizeBytes:  reqCtx.RequestSize,
+		ReceivedTimestamp: reqCtx.RequestReceivedTimestamp,
 	}
 
-	logger = logger.WithValues("objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModelName", reqCtx.TargetModelName, "priority", infObjective.Spec.Priority)
+	// The served priority is bound before admission, after the RequestHeader phase and the
+	// resolved band, which may change it.
+	logger = logger.WithValues("objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModelName", reqCtx.TargetModelName, "seededPriority", infObjective.Spec.Priority)
 	ctx = log.IntoContext(ctx, logger)
 	logger.V(logutil.DEBUG).Info("LLM request assembled")
 
@@ -282,8 +326,16 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		}
 	}()
 
-	if err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest); err != nil {
+	tenantFromKey, err := d.runRequestHeaderProcessors(ctx, reqCtx.SchedulingRequest)
+	if err != nil {
 		return reqCtx, err
+	}
+	// A RequestHeaderProcessor may set the priority through PriorityKey (e.g. a QoS class
+	// downgrade); admission, metrics, logs and the body priority rewrite all follow it.
+	if p := reqCtx.SchedulingRequest.Objectives.Priority; p != priority {
+		priority = p
+		reqCtx.Priority = p
+		span.SetAttributes(attribute.Int("request_prio", p))
 	}
 	// Derive the FairnessID from the fairness-ID header (tenant identity) and
 	// the derived-root or agent-identity attribute (program/session identity).
@@ -303,6 +355,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	// alone, and a request carrying neither identity falls back to the
 	// default flow.
 	source := tracing.AttributionSourceHeader
+	if tenantFromKey {
+		source = tracing.AttributionSourceTenantKey
+	}
 	tenantID := reqCtx.SchedulingRequest.FairnessID
 	root, _ := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, agentlineage.DerivedRootKey)
 	agentID, _ := fwksched.ReadRequestAttribute[string](reqCtx.SchedulingRequest, agentidentity.AgentIdentityKey)
@@ -312,14 +367,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 	switch {
 	case tenantID != "" && d.requestControlPlugins.ComposeFairnessIDs():
-		tenantID = escapeFairnessTenant(tenantID)
+		tenantID = metadata.EscapeTenantID(tenantID)
 		if programID != "" {
 			reqCtx.SchedulingRequest.FairnessID = tenantID + metadata.FairnessIDTenantSeparator + programID
 		} else {
 			reqCtx.SchedulingRequest.FairnessID = tenantID
 		}
 	case tenantID != "":
-		// Header-only traffic keys the flow on the tenant fairness ID as sent.
+		// A tenant-only request keys the flow on the fairness ID as sent.
 	case root != "":
 		if d.requestControlPlugins.ComposeFairnessIDs() {
 			reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultTenantID + metadata.FairnessIDTenantSeparator + root
@@ -334,9 +389,37 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		reqCtx.SchedulingRequest.FairnessID = reqcommon.DefaultFairnessID
 		source = tracing.AttributionSourceDefault
 	}
+	// Flow control keeps one flow, holding the ID, per distinct fairness ID
+	// until GC, so a client-chosen ID must not set the size of that state.
+	reqCtx.SchedulingRequest.FairnessID = boundFairnessID(reqCtx.SchedulingRequest.FairnessID)
 	tracing.SetRequestAttribution(ctx, reqCtx.SchedulingRequest.FairnessID, source)
 	tracing.AttributeRequest(ctx, span)
 	metrics.RecordFairnessIDResolution(d.poolName, reqCtx.SchedulingRequest.FairnessID, source)
+
+	// A plugin may publish a resolved band: the seeded objective priority, a
+	// parent's band, or the minimum of the two. A priority a RequestHeader
+	// processor declared through PriorityKey (e.g. a qos-contract downgrade) is
+	// a ceiling on that band: the band may lower it, never raise it, so a
+	// declared downgrade holds whatever band a resolver computes. With no
+	// declared priority the band replaces the seeded objective priority, so
+	// inheritance can still raise a child above its own objective. Applying the
+	// result here, before admission, finalizes the request's band: bands resolve
+	// once and queued requests never migrate across them.
+	if resolvedBand, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, agentlineage.ResolvedBandKey); ok {
+		if declared, ok := fwksched.ReadRequestAttribute[int](reqCtx.SchedulingRequest, fwkrh.PriorityKey); ok {
+			// The resolver records the uncapped band for this session, and its
+			// children inherit that band. The cap holds across a tree only
+			// because each child is capped again by its own declared priority,
+			// as qos-contract declares one on every request in enforce-limits.
+			resolvedBand = min(resolvedBand, declared)
+		}
+		priority = resolvedBand
+		reqCtx.Priority = resolvedBand
+		reqCtx.SchedulingRequest.Objectives.Priority = resolvedBand
+		span.SetAttributes(attribute.Int("request_prio", priority))
+	}
+	logger = logger.WithValues("priority", priority)
+	ctx = log.IntoContext(ctx, logger)
 
 	admitting = true
 	// Admit may block until flow control admits the request.
@@ -392,6 +475,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		logger.Error(err, "failed to prepare per request data")
 	}
 
+	// A producer timeout can detach the scheduling headers and body. Keep
+	// forwarding pointed at the copies that PreRequest and repackage update.
+	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
+	inferenceRequestBody = reqCtx.SchedulingRequest.Body
+
 	// Run admit request plugins
 	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
 		// Preserve a typed errcommon.Error from the denying Admitter so the
@@ -439,6 +527,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		reservationPending = false
 	}
 	reachedPreRequest = true
+	// An answered request is not forwarded, so its body is not rewritten.
+	if reqCtx.HasAnswer() {
+		return reqCtx, nil
+	}
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
@@ -448,15 +540,439 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	return reqCtx, nil
 }
 
-// escapeFairnessTenant percent-encodes the characters that would otherwise make
-// the tenant/session split ambiguous: "%" and the separator. A tenant with
-// neither is returned unchanged without allocating.
-func escapeFairnessTenant(id string) string {
-	if !strings.ContainsAny(id, "%"+metadata.FairnessIDTenantSeparator) {
+// sanitizeClientFields removes request fields that only a trusted caller may
+// set, before token-producer or PreRequest plugins run. An EPP behind a
+// Coordinator preserves Coordinator-written fields when
+// requestHandler.trustedCallerAuth verifies x-llm-d-trusted-caller-auth, while
+// keeping sanitization active for direct clients. Alternatively,
+// requestHandler.bodyFieldsSanitizationPolicy: trustCaller disables
+// sanitization globally when clients cannot reach the EPP directly. Under both
+// modes, requests marked with x-llm-d-unsanitized-body: true (passthrough) are
+// always sanitized.
+//
+// On external text routes it strips the client-supplied prompt-token,
+// fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
+// with 400 when bodyFieldsSanitizationPolicy is reject. On all other non-render JSON
+// PayloadMap routes (token routes, audio, embeddings, images, conversations,
+// count_tokens) it keeps any client token IDs and drops kv_transfer_params,
+// ec_transfer_params, and the SGLang bootstrap fields. On native gRPC generate
+// routes it drops the transfer and rank fields that the parser names:
+// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json, and
+// kv.ec_transfer_params_json on vllm.Inference, and bootstrap_host,
+// bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
+// sglang.api.v1.
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	headers := reqCtx.Request.Headers
+	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
+	if policy == reqcommon.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
+		return nil
+	}
+	route, ok := externalTextRouteName(body)
+	if !ok {
+		return d.dropTransferParams(ctx, reqCtx, body)
+	}
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body)
+	}
+	found := reqcommon.FindExternalTextFields(payload)
+	if len(found) == 0 {
+		return nil
+	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, headers, found, authErr)
+	if policy == reqcommon.BodyFieldsSanitizationPolicyReject {
+		return rejectClientFields(ctx, route, found, authErr)
+	}
+	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+		reqcommon.StripExternalTextFields(m)
+	})
+	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionStripped)
+	// Field names only: the values are client-controlled.
+	logSanitizedClientFields(ctx, "dropped client-supplied fields", route, found, authErr)
+	return nil
+}
+
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *handlers.RequestContext) {
+	headers := reqCtx.Request.Headers
+	unsanitized := hasUnsanitizedBodyHeader(headers)
+	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		return
+	}
+
+	var verified url.Values
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	proof := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+	hasProof := proof != ""
+	var (
+		verifyAttempted bool
+		recordedFailure bool
+		dropped         []string
+	)
+	// Several screeners can protect headers on one request; count one failure.
+	recordFailure := func(reason string) {
+		if recordedFailure {
+			return
+		}
+		recordedFailure = true
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
+	}
+	for _, screener := range d.requestControlPlugins.screeners {
+		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
+		}
+		name := protected.TrustedRoutingHeaderName()
+		if name == "" || headers[name] == "" {
+			continue
+		}
+		if !unsanitized && auth != nil && !verifyAttempted {
+			verifyAttempted = true
+			if !hasProof {
+				recordFailure(metrics.TrustedCallerAuthFailureMissing)
+			} else {
+				var err error
+				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				if err != nil {
+					recordFailure(trustedCallerAuthFailureReason(err))
+					verified = nil
+				}
+			}
+		}
+		if headers[name] != verified.Get(name) {
+			delete(headers, name)
+			dropped = append(dropped, name)
+			if !unsanitized && auth != nil {
+				// Also covers a valid proof signed for a different value.
+				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
+			}
+		}
+	}
+	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
+		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
+	}
+}
+
+// verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
+// profile and unmodified wire body when trustedCallerAuth is configured and the
+// caller did not mark the body as unsanitized passthrough traffic. It runs only
+// after protected fields are detected so clean client requests pay no HMAC cost.
+func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, error) {
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
+		return false, nil
+	}
+	err := auth.Verify(
+		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
+		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
+		reqCtx.Request.RawBody,
+	)
+	if err != nil {
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
+		return false, err
+	}
+	return true, nil
+}
+
+func trustedCallerAuthFailureReason(err error) string {
+	switch {
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthMissing):
+		return metrics.TrustedCallerAuthFailureMissing
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthMalformed):
+		return metrics.TrustedCallerAuthFailureMalformed
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthExpired):
+		return metrics.TrustedCallerAuthFailureExpired
+	case errors.Is(err, reqcommon.ErrTrustedCallerAuthInvalid):
+		return metrics.TrustedCallerAuthFailureInvalid
+	default:
+		return metrics.TrustedCallerAuthFailureUnknown
+	}
+}
+
+const (
+	warnCoordinatorUnconfigured uint32 = 1 << iota
+	warnCoordinatorAuthMissing
+	warnCoordinatorAuthMalformed
+	warnCoordinatorAuthExpired
+	warnCoordinatorAuthInvalid
+	warnCoordinatorAuthOther
+	warnCoordinatorRoutingAuthMissing
+)
+
+func coordinatorStripWarnBit(authErr error) uint32 {
+	switch {
+	case authErr == nil:
+		return warnCoordinatorUnconfigured
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthMissing):
+		return warnCoordinatorAuthMissing
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthMalformed):
+		return warnCoordinatorAuthMalformed
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthExpired):
+		return warnCoordinatorAuthExpired
+	case errors.Is(authErr, reqcommon.ErrTrustedCallerAuthInvalid):
+		return warnCoordinatorAuthInvalid
+	default:
+		return warnCoordinatorAuthOther
+	}
+}
+
+func logSanitizedClientFields(ctx context.Context, msg, route string, found []string, authErr error) {
+	kvs := make([]any, 0, 6)
+	if route != "" {
+		kvs = append(kvs, "route", route)
+	}
+	kvs = append(kvs, "fields", found)
+	if authErr != nil {
+		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info(msg, kvs...)
+}
+
+func hasTransferParam(fields []string) bool {
+	for _, f := range fields {
+		if f == reqcommon.FieldKVTransferParams ||
+			f == reqcommon.FieldECTransferParams ||
+			strings.HasSuffix(f, "."+reqcommon.FieldKVTransferParams) ||
+			strings.HasSuffix(f, "."+reqcommon.FieldECTransferParams) {
+			return true
+		}
+	}
+	return false
+}
+
+// warnIfCoordinatorTransferSanitized emits a warning at most once per distinct
+// failure reason when EPP strips or rejects transfer fields on a request that
+// carries x-llm-d-epp-profile without x-llm-d-unsanitized-body: true. Keying
+// by reason ensures an unauthenticated direct client cannot suppress a later
+// warning for a key mismatch or clock skew.
+func (d *Director) warnIfCoordinatorTransferSanitized(ctx context.Context, headers map[string]string, found []string, authErr error) {
+	if !hasTransferParam(found) {
+		return
+	}
+	d.emitCoordinatorTransferSanitizedWarning(ctx, headers, found, authErr)
+}
+
+func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, headers map[string]string, found []string, authErr error) {
+	if len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	bit := coordinatorStripWarnBit(authErr)
+	if d.warnedCoordinatorStrip.Or(bit)&bit != 0 {
+		return
+	}
+	logger := log.FromContext(ctx)
+	if authErr != nil {
+		logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile because trusted caller authentication failed. Check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator, requestHandler.trustedCallerAuth on EPP, and clock synchronization.",
+			"fields", found,
+			"reason", authErr.Error())
+		return
+	}
+	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
+		"fields", found)
+}
+
+// emitCoordinatorRoutingAuthMissingWarning logs at most once per Director when
+// a protected routing header on a request carrying x-llm-d-epp-profile is
+// dropped because x-llm-d-trusted-routing-auth is missing. Only header names
+// are logged: the values are caller-controlled.
+func (d *Director) emitCoordinatorRoutingAuthMissingWarning(ctx context.Context, headers map[string]string, dropped []string) {
+	if len(dropped) == 0 || len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	if d.warnedCoordinatorStrip.Or(warnCoordinatorRoutingAuthMissing)&warnCoordinatorRoutingAuthMissing != 0 {
+		return
+	}
+	log.FromContext(ctx).Info("WARNING: dropped protected routing headers on a request carrying x-llm-d-epp-profile because x-llm-d-trusted-routing-auth is missing. Upgrade Coordinator before EPP so it signs forwarded routing headers, and check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator.",
+		"headers", dropped)
+}
+
+// rejectClientFields records the rejection metric, logs the field names and
+// any caller authentication error, and returns the 400 error. The error
+// message names a field from a fixed list, so it reflects no client-controlled
+// content.
+func rejectClientFields(ctx context.Context, route string, found []string, authErr error) error {
+	metrics.RecordBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
+	// Field names only: the values are client-controlled.
+	logSanitizedClientFields(ctx, "rejected client-supplied fields", route, found, authErr)
+	return errcommon.Error{
+		Code: errcommon.BadRequest,
+		Msg:  fmt.Sprintf("client-supplied field %q is not allowed on %s", found[0], route),
+	}
+}
+
+// httpBodyCarrier is a gRPC request that wraps a JSON body in a
+// google.api.HttpBody, as the Vertex AI ChatCompletions and RawPredict requests
+// do.
+type httpBodyCarrier interface {
+	GetHttpBody() *httpbody.HttpBody
+}
+
+// rejectHTTPBodyFields rejects a gRPC text request whose wrapped JSON body
+// carries a forbidden field. The parser keeps such a request as a proto, and
+// the director strips fields from a PayloadMap only. It therefore rejects the
+// request under both strip and reject unless the request carries a valid
+// trusted caller signature.
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *handlers.RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
+	payload, ok := body.Payload.(fwkrequest.PayloadProto)
+	if !ok {
+		return nil
+	}
+	carrier, ok := payload.Message.(httpBodyCarrier)
+	if !ok || carrier.GetHttpBody() == nil {
+		return nil
+	}
+	// The parser does not keep its decode of this JSON, so the top-level fields
+	// are decoded again. The large string fields stay raw to avoid a copy.
+	fields, err := parserutil.UnmarshalEnvelope(carrier.GetHttpBody().GetData(),
+		reqcommon.FieldPrompt, reqcommon.FieldInput, reqcommon.FieldInstructions)
+	if err != nil {
+		return errcommon.Error{Code: errcommon.BadRequest, Msg: "request body is not a JSON object"}
+	}
+	found := reqcommon.FindExternalTextFields(fields)
+	if len(found) == 0 {
+		return nil
+	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
+	return rejectClientFields(ctx, route, found, authErr)
+}
+
+// externalTextRouteName returns the bounded route label when body represents
+// an external text route (/v1/chat/completions, string /v1/completions,
+// /v1/messages, or /v1/responses).
+func externalTextRouteName(body *fwkrequest.InferenceRequestBody) (string, bool) {
+	if body == nil || body.RenderRequest {
+		return "", false
+	}
+	switch {
+	case body.ChatCompletions != nil:
+		return reqcommon.APITypeChatCompletions.String(), true
+	case body.Messages != nil:
+		return reqcommon.APITypeMessages.String(), true
+	case body.Responses != nil:
+		return reqcommon.APITypeResponses.String(), true
+	case body.Completions != nil && len(body.Completions.Prompt.TokenIDs) == 0:
+		return reqcommon.APITypeCompletions.String(), true
+	default:
+		return "", false
+	}
+}
+
+// hasUnsanitizedBodyHeader reports whether the caller marked the request body
+// as unsanitized passthrough traffic via x-llm-d-unsanitized-body.
+func hasUnsanitizedBodyHeader(headers map[string]string) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	v, ok := headers[reqcommon.UnsanitizedBodyHeaderKey]
+	return ok && strings.EqualFold(strings.TrimSpace(v), "true")
+}
+
+// dropTransferParams removes each client-supplied copy of kv_transfer_params
+// and ec_transfer_params on non-render JSON PayloadMap routes: the top-level
+// fields and the copies in vllm_xargs and sampling_params, from which a vLLM
+// worker also reads them. It also removes the top-level SGLang bootstrap
+// fields. On dedicated token routes, client token IDs stay because sending
+// them is the purpose of the route. The transfer fields tell a model server
+// which pod to pull KV blocks or encoder outputs from, so only the
+// Coordinator, the EPP plugins, and the sidecar may write them. The fields are
+// dropped and never rejected, as in the Coordinator. A payload that is not a
+// map goes to the parser when it implements TransferFieldsDropper.
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	if body == nil || body.RenderRequest {
+		return nil
+	}
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return d.dropWireTransferFields(ctx, reqCtx, body)
+	}
+	found := reqcommon.FindTransferParams(payload)
+	if len(found) == 0 {
+		return nil
+	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	d.warnIfCoordinatorTransferSanitized(ctx, reqCtx.Request.Headers, found, authErr)
+	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+		reqcommon.StripTransferParams(m)
+	})
+	// Field names only: the values carry a host, a port and a request id.
+	logSanitizedClientFields(ctx, "dropped client-supplied fields", "", found, authErr)
+	return nil
+}
+
+// dropWireTransferFields removes the client's transfer fields from a native
+// gRPC generate request through the parser that owns its wire format.
+func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	dropper, ok := reqCtx.Parser.(fwkrh.TransferFieldsDropper)
+	if !ok {
+		return nil
+	}
+	payload, ok := body.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		return nil
+	}
+	rewritten, dropped, err := dropper.DropTransferFields(payload)
+	if err != nil {
+		var e errcommon.Error
+		if errors.As(err, &e) {
+			return e
+		}
+		log.FromContext(ctx).Error(err, "failed to drop client-supplied transfer fields", "parser", reqCtx.Parser.TypedName().Type)
+		return errcommon.Error{Code: errcommon.Internal, Msg: "failed to sanitize request body"}
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	if trusted {
+		return nil
+	}
+	parserType := reqCtx.Parser.TypedName().Type
+	d.emitCoordinatorTransferSanitizedWarning(ctx, reqCtx.Request.Headers, dropped, authErr)
+	body.Payload = rewritten
+	body.Mutated = true
+	kvs := make([]any, 0, 6)
+	kvs = append(kvs, "parser", parserType, "fields", dropped)
+	if authErr != nil {
+		kvs = append(kvs, "trustedCallerAuthError", authErr.Error())
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("dropped client-supplied transfer fields", kvs...)
+	return nil
+}
+
+// maxFairnessIDBytes is the longest fairness ID flow control keys a flow on.
+// It matches the metric label limit, so a bounded ID keeps its own label.
+const maxFairnessIDBytes = metricsutil.MaxLabelValueLength
+
+// fairnessIDDigestMarker joins the kept prefix of an over-long fairness ID to
+// the digest of the whole ID.
+const fairnessIDDigestMarker = "~sha256:"
+
+// boundFairnessID returns id unchanged when it is at most maxFairnessIDBytes
+// long. A longer ID is replaced by a prefix of it (cut on a rune boundary)
+// followed by the SHA-256 of the whole ID, so the result is at most
+// maxFairnessIDBytes long, distinct long IDs keep distinct flows, and the
+// tenant at the start of a composed ID stays readable.
+func boundFairnessID(id string) string {
+	if len(id) <= maxFairnessIDBytes {
 		return id
 	}
-	id = strings.ReplaceAll(id, "%", "%25")
-	return strings.ReplaceAll(id, metadata.FairnessIDTenantSeparator, "%2F")
+	sum := sha256.Sum256([]byte(id))
+	digest := hex.EncodeToString(sum[:])
+	keep := maxFairnessIDBytes - len(fairnessIDDigestMarker) - len(digest)
+	for keep > 0 && !utf8.RuneStart(id[keep]) {
+		keep--
+	}
+	return id[:keep] + fairnessIDDigestMarker + digest
 }
 
 // modelRewriteIfNeeded rewrites the model name in the payload when the resolved target
@@ -467,6 +983,12 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.Re
 		reqCtx.TargetModelName = reqCtx.IncomingModelName
 	}
 	logger := log.FromContext(ctx)
+	if reqCtx.Parser == nil {
+		// A bodyless request (e.g. a WebSocket upgrade) resolves no parser
+		// and has no payload to rewrite; this is expected, not a config gap.
+		logger.V(logutil.DEBUG).Info("No parser resolved; skipping model rewrite")
+		return nil
+	}
 	rewriter, ok := reqCtx.Parser.(fwkrh.ModelNameRewriter)
 	if !ok {
 		logger.Info("Warning: parser does not implement ModelNameRewriter, skipping model rewrite")
@@ -492,6 +1014,30 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.Re
 	inferenceRequestBody.Payload = rewritten
 	inferenceRequestBody.Mutated = true
 	return nil
+}
+
+// streamUsageRequestIfNeeded asks for usage in a streamed response whose client
+// did not ask for it, when requestHandler.requestStreamUsage is enabled, and
+// marks the request so the usage-only frame is removed from the response.
+func (d *Director) streamUsageRequestIfNeeded(reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) {
+	if !d.requestControlPlugins.requestStreamUsage {
+		return
+	}
+	requester, ok := reqCtx.Parser.(fwkrh.StreamUsageRequester)
+	if !ok {
+		return
+	}
+	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		return
+	}
+	requested, changed := requester.RequestStreamUsage(fwkrequest.GetRequestPath(reqCtx.Request.Headers), payload)
+	if !changed {
+		return
+	}
+	inferenceRequestBody.Payload = requested
+	inferenceRequestBody.Mutated = true
+	reqCtx.StreamUsageRequested = true
 }
 
 func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
@@ -555,48 +1101,103 @@ func (d *Director) applyWeightedModelRewrite(ctx context.Context, reqCtx *handle
 	if rewriteRule == nil {
 		return
 	}
-	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets)
+	decisionID := reqCtx.Request.Headers[reqcommon.RevisionDecisionIDHeaderKey]
+	reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets, decisionID)
 	metrics.RecordInferenceModelRewriteDecision(modelRewriteName, reqCtx.IncomingModelName, reqCtx.TargetModelName)
 }
 
-func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel) string {
-	if len(models) == 0 {
+var rewriteSharesPool = sync.Pool{New: func() any { return make(map[string]float64) }}
+
+func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.TargetModel, decisionID string) string {
+	switch len(models) {
+	case 0:
 		return ""
+	case 1:
+		return models[0].ModelRewrite
 	}
 
-	var totalWeight int32
-	var weightedTargets int
+	var totalWeight, weightedTargets, targets int
 	for _, model := range models {
+		if model.ModelRewrite == "" {
+			continue
+		}
+		targets++
 		if model.Weight != nil {
 			weightedTargets++
-			totalWeight += *model.Weight
+			totalWeight += int(*model.Weight)
 		}
 	}
-	if weightedTargets > 0 && weightedTargets < len(models) {
+	if targets == 0 {
+		return ""
+	}
+	if weightedTargets > 0 && weightedTargets < targets {
 		log.FromContext(ctx).Info("Warning: model rewrite target weights are mixed; targets without weights will not be selected",
 			"weightedTargets", weightedTargets,
-			"unweightedTargets", len(models)-weightedTargets,
+			"unweightedTargets", targets-weightedTargets,
 		)
 	}
 
-	if totalWeight == 0 {
-		// If total weight is 0, distribute evenly
-		return models[rand.Intn(len(models))].ModelRewrite //#nosec G404 -- model traffic split, not security-sensitive
+	weight := func(model v1alpha2.TargetModel) int {
+		if totalWeight == 0 {
+			return 1
+		}
+		if model.Weight == nil {
+			return 0
+		}
+		return int(*model.Weight)
+	}
+	if decisionID == "" {
+		total := totalWeight
+		if total == 0 {
+			total = targets
+		}
+		draw := rand.Intn(total) //#nosec G404 -- model traffic split, not security-sensitive
+		for _, model := range models {
+			if model.ModelRewrite != "" {
+				draw -= weight(model)
+				if draw < 0 {
+					return model.ModelRewrite
+				}
+			}
+		}
+		return ""
 	}
 
-	randomNum := rand.Intn(int(totalWeight)) //#nosec G404 -- model traffic split, not security-sensitive
-	var currentWeight int32
-	for _, model := range models {
-		if model.Weight != nil {
-			currentWeight += *model.Weight
+	key := xxhash.Sum64String(decisionID)
+	// Bound the duplicate-name scan for large rules.
+	if len(models) > 8 {
+		shares := rewriteSharesPool.Get().(map[string]float64)
+		for _, model := range models {
+			if model.ModelRewrite != "" {
+				shares[model.ModelRewrite] += float64(weight(model))
+			}
 		}
-		if randomNum < int(currentWeight) {
-			return model.ModelRewrite
-		}
+		target := rendezvous.Pick(shares, key)
+		clear(shares)
+		rewriteSharesPool.Put(shares)
+		return target
 	}
 
-	// Should not happen
-	return models[len(models)-1].ModelRewrite
+	var best string
+	var bestScore float64
+	for i, model := range models {
+		name := model.ModelRewrite
+		share := weight(model)
+		if name == "" || share == 0 {
+			continue
+		}
+		// The last occurrence scores the combined weight and beats earlier occurrences.
+		for _, prev := range models[:i] {
+			if prev.ModelRewrite == name {
+				share += weight(prev)
+			}
+		}
+		score := rendezvous.Score(key, name, float64(share))
+		if best == "" || score < bestScore || (score == bestScore && name < best) {
+			best, bestScore = name, score
+		}
+	}
+	return best
 }
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
@@ -608,27 +1209,70 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	}
 	// primary profile is used to set destination
 	primaryResult := result.ProfileResults[result.PrimaryProfileName]
-	targetMetadatas := []*fwkdl.EndpointMetadata{}
-	targetEndpoints := []string{}
 
-	for _, pod := range primaryResult.TargetEndpoints {
+	targets := primaryResult.TargetEndpoints
+	// A data-parallel rank endpoint is reached through its pod's shared port and
+	// the rank header.
+	rankByHeader := func(endpoint fwksched.Endpoint) bool { return endpoint.GetMetadata().RankByHeader }
+	primaryRankByHeader := len(targets) > 0 && rankByHeader(targets[0])
+	switch {
+	case primaryRankByHeader:
+		// The header applies to every destination, so a fallback would run the
+		// request on a rank the scheduler did not pick.
+		targets = targets[:1:1]
+	case slices.ContainsFunc(targets, rankByHeader):
+		// Without a rank from the EPP, a rank endpoint as fallback would run the
+		// request on the rank the client named, or on a rank its server rejects.
+		targets = slices.DeleteFunc(slices.Clone(targets), rankByHeader)
+	}
+	// PreRequest plugins and the response hooks read the result, so it lists
+	// only the endpoints that get the request.
+	primaryResult.TargetEndpoints = targets
+	for profileName, profileResult := range result.ProfileResults {
+		if profileName == result.PrimaryProfileName || profileResult == nil || !slices.ContainsFunc(profileResult.TargetEndpoints, rankByHeader) {
+			continue
+		}
+		// Ranks of one pod share an address, so deduplicate secondary profiles by
+		// host:port to avoid duplicate addresses in headers such as encoder fan-out.
+		seen := make(map[string]struct{}, len(profileResult.TargetEndpoints))
+		deduped := make([]fwksched.Endpoint, 0, len(profileResult.TargetEndpoints))
+		for _, ep := range profileResult.TargetEndpoints {
+			md := ep.GetMetadata()
+			addr := net.JoinHostPort(md.GetIPAddress(), md.GetPort())
+			if _, dup := seen[addr]; dup {
+				continue
+			}
+			seen[addr] = struct{}{}
+			deduped = append(deduped, ep)
+		}
+		profileResult.TargetEndpoints = deduped
+	}
+	targetEndpoints := make([]string, 0, len(targets))
+	for _, pod := range targets {
 		curMetadata := pod.GetMetadata()
-		curEndpoint := net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort())
-		targetMetadatas = append(targetMetadatas, curMetadata)
-		targetEndpoints = append(targetEndpoints, curEndpoint)
+		targetEndpoints = append(targetEndpoints, net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort()))
 	}
 
 	multiEndpointString := strings.Join(targetEndpoints, ",")
-	logger.V(logutil.VERBOSE).Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString)
+	// Guarded because prepareRequest runs on every request, and
+	// profileEndpointsForLog allocates even when VERBOSE is off.
+	if verbose := logger.V(logutil.VERBOSE); verbose.Enabled() {
+		verbose.Info("Request handled", "objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModel", reqCtx.TargetModelName, "endpoint", multiEndpointString,
+			"profileEndpoints", profileEndpointsForLog(result))
+	}
 
-	reqCtx.TargetPod = targetMetadatas[0]
+	reqCtx.TargetPod = targets[0].GetMetadata()
 	reqCtx.TargetEndpoint = multiEndpointString
 
-	if len(primaryResult.ScoredCandidates) > 0 {
+	if reqCtx.EmitEndpointScores && len(primaryResult.ScoredCandidates) > 0 {
 		scores := make(map[string]float64, len(primaryResult.ScoredCandidates))
 		for _, scoredEndpoint := range primaryResult.ScoredCandidates {
 			curMetadata := scoredEndpoint.GetMetadata()
-			scores[net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort())] = scoredEndpoint.Score
+			address := net.JoinHostPort(curMetadata.GetIPAddress(), curMetadata.GetPort())
+			// The proxy routes by address, so an address shared by data-parallel ranks takes its best rank's score.
+			if score, ok := scores[address]; !ok || scoredEndpoint.Score > score {
+				scores[address] = scoredEndpoint.Score
+			}
 		}
 		reqCtx.TargetEndpointScores = scores
 	}
@@ -651,15 +1295,40 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: err.Error()}
 	}
 
+	if primaryRankByHeader {
+		// Set the rank after the PreRequest plugins, so that a plugin that stamps
+		// or deletes this header cannot change the rank the scheduler picked. The
+		// header mutation is built from Request.Headers. HandleRequest shares that
+		// map with SchedulingRequest.Headers.
+		if reqCtx.Request.Headers == nil {
+			if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Headers != nil {
+				reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
+			} else {
+				reqCtx.Request.Headers = map[string]string{}
+				if reqCtx.SchedulingRequest != nil {
+					reqCtx.SchedulingRequest.Headers = reqCtx.Request.Headers
+				}
+			}
+		}
+		reqCtx.Request.Headers[routing.DataParallelRankHeader] = strconv.Itoa(reqCtx.TargetPod.RankIndex)
+	}
+
 	// Default-deny for "Prefer: if-available" when no PreRequest plugin
 	// claimed the header. Ensures a missing gate plugin surfaces as a 412 so
 	// the coordinator's cache-miss fallback runs, instead of a silent forward.
 	if routing.IsConditionalDecode(reqCtx.SchedulingRequest.Headers) {
-		if _, handled := reqCtx.SchedulingRequest.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey); !handled {
+		decision, handled := reqCtx.SchedulingRequest.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
+		if !handled {
 			return reqCtx, errcommon.Error{
 				Code: errcommon.PreconditionFailed,
 				Msg:  "conditional-decode request received but no gate plugin is configured",
 			}
+		}
+		if decision == fwkrh.ConditionalDecodeMiss {
+			// An answered request is not forwarded, so it is not tracked for eviction.
+			reqCtx.AnswerStatus = envoyTypePb.StatusCode_NoContent
+			reqCtx.AnswerReason = handlers.AnswerReasonCacheMiss
+			return reqCtx, nil
 		}
 	}
 
@@ -723,8 +1392,9 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 	}
 
 	// The eviction tracker must observe stream termination even when no streaming plugins are
-	// registered, so this runs before the early return below.
-	if endOfStream && d.requestEvictor != nil {
+	// registered, so this runs before the early return below. It does not track an answered
+	// request.
+	if endOfStream && d.requestEvictor != nil && !reqCtx.HasAnswer() {
 		d.requestEvictor.ResponseBody(ctx, reqCtx.SchedulingRequest, &fwkrh.Response{
 			RequestID:        reqCtx.Request.ID,
 			EndOfStream:      true,
@@ -741,6 +1411,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 	response := &fwkrh.Response{
 		RequestID:      reqCtx.Request.ID,
 		Headers:        reqCtx.Response.Headers,
+		ReqMetadata:    reqCtx.Request.Metadata,
 		StartOfStream:  startOfStream,
 		EndOfStream:    endOfStream,
 		Usage:          reqCtx.Usage,
@@ -749,22 +1420,46 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	if endOfStream {
 		response.TerminationCause = cause
+		response.ResponseSizeBytes = reqCtx.ResponseSize
+		response.Completion = reqCtx.Completion
 		response.ReceivedTimestamp = reqCtx.RequestReceivedTimestamp
-		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp()
-		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp()
-		response.Streaming = reqCtx.ModelServerStreaming()
+		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp
+		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp
+		response.Streaming = reqCtx.ModelServerStreaming
 		// Drain the async queue: close the channel and wait for the goroutine to finish
 		// processing all previously queued chunks before running the final chunk synchronously.
-		var requests []*fwksched.InferenceRequest
+		var plugins []scopedResponseStreamingPlugin
 		if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
 			q := val.(*responseBodyQueue)
 			q.closeAndWait()
-			requests = q.requests
+			plugins = q.plugins
 		} else {
-			requests = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
+			plugins = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
+		}
+		// A gRPC response's final status arrives in trailers, after the headers
+		// were already reported to the plugins. Write it onto the response
+		// headers here, once the async queue has drained, so the plugins that
+		// classify a response by its status see the final one. The header
+		// response to Envoy is already built, so the write cannot reach the
+		// client.
+		if reqCtx.ResponseGRPCStatus != "" {
+			if response.Headers == nil {
+				response.Headers = map[string]string{}
+			}
+			response.Headers[grpcframe.HeaderStatus] = reqCtx.ResponseGRPCStatus
+		}
+		// See fwkrh.Response.Headers. The copy leaves the request's headers
+		// with the status the client received.
+		if status := reqCtx.ResponseStreamErrorStatus; status != 0 {
+			headers := maps.Clone(response.Headers)
+			if headers == nil {
+				headers = map[string]string{}
+			}
+			headers[reqcommon.PseudoHeaderStatus] = strconv.Itoa(status)
+			response.Headers = headers
 		}
 		// Run the final chunk synchronously so DynamicMetadata is available for the response.
-		d.runResponseBodyPlugins(ctx, requests, response, reqCtx.TargetPod)
+		d.runResponseBodyPlugins(ctx, plugins, response, reqCtx.TargetPod)
 		reqCtx.Response.DynamicMetadata = response.DynamicMetadata
 	} else {
 		// Get or create the async queue for this request.
@@ -789,7 +1484,7 @@ func (d *Director) loadOrCreateResponseBodyQueue(ctx context.Context, reqCtx *ha
 		return val.(*responseBodyQueue)
 	}
 	q := newResponseBodyQueue()
-	q.requests = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
+	q.plugins = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
 	val, loaded := d.responseBodyQueues.LoadOrStore(reqCtx, q)
 	if loaded {
 		return val.(*responseBodyQueue)
@@ -806,34 +1501,6 @@ func (d *Director) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive
 	pod := pods[number]
 	return pod.GetMetadata()
-}
-
-// GetRandomDecodeEndpoint returns a random endpoint that can serve a decode
-// session, for requests routed without a scheduling profile. A nil metadata
-// with a non-empty pool means no endpoint is decode-capable.
-func (d *Director) GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata {
-	pods := d.datastore.PodList(decodeCapableEndpoint)
-	if len(pods) == 0 {
-		return nil
-	}
-	number := rand.Intn(len(pods)) //#nosec G404 -- load spreading across pods, not security-sensitive
-	return pods[number].GetMetadata()
-}
-
-// decodeCapableEndpoint follows the bylabel role filters: an endpoint without
-// the role label counts as decode-capable, prefill-only, encode-only, and
-// unrecognized roles do not.
-func decodeCapableEndpoint(ep fwkdl.Endpoint) bool {
-	meta := ep.GetMetadata()
-	if meta == nil || meta.Labels == nil {
-		return true
-	}
-	switch meta.Labels[bylabel.RoleLabel] {
-	case "", bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
-		return true
-	default:
-		return false
-	}
 }
 
 // runPreRequestPlugins invokes every registered PreRequest plugin, wraps each non-nil
@@ -872,13 +1539,18 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 	return errors.Join(errs...)
 }
 
-func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwksched.InferenceRequest) error {
+// runRequestHeaderProcessors runs the RequestHeaderProcessor plugins. It reports whether one of
+// them set the request's fairness ID by producing a TenantKey.
+func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwksched.InferenceRequest) (bool, error) {
 	if len(d.requestControlPlugins.requestHeaderPlugins) == 0 {
-		return nil
+		return false, nil
 	}
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
+	// The fairness-ID header takes precedence over a produced TenantKey.
+	hadHeaderTenant := request.FairnessID != ""
+	tenantFromKey := false
 	for _, plugin := range d.requestControlPlugins.requestHeaderPlugins {
 		name := plugin.TypedName()
 		if debugEnabled {
@@ -887,17 +1559,46 @@ func (d *Director) runRequestHeaderProcessors(ctx context.Context, request *fwks
 		scopedRequest, violations := datalayer.ScopeRequest(logger, fwkrh.RequestHeaderExtensionPoint, plugin, request)
 		before := time.Now()
 		if err := plugin.RequestHeader(ctx, scopedRequest); err != nil {
-			return err
+			return tenantFromKey, err
 		}
 		metrics.RecordPluginProcessingLatency(fwkrh.RequestHeaderExtensionPoint, name.Type, name.Name, time.Since(before))
 		if err := violations.Write(); err != nil {
-			return errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
+			return tenantFromKey, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("RequestHeader %q failed: %w", name.String(), err).Error()}
+		}
+		if applyDeclaredOverrides(logger, request, hadHeaderTenant) {
+			tenantFromKey = true
 		}
 		if debugEnabled {
 			loggerDebug.Info("Completed running RequestHeaderProcessor plugin successfully", "plugin", name)
 		}
 	}
-	return nil
+	return tenantFromKey, nil
+}
+
+// applyDeclaredOverrides copies the priority and tenant that RequestHeaderProcessors produced
+// through PriorityKey and TenantKey onto the request, so later processors and flow control see
+// them. The scope already rejected undeclared writes. The tenant applies only to a request that
+// arrived without a fairness-ID header. A value of the wrong type is ignored. It reports whether
+// a non-empty tenant was copied from TenantKey.
+func applyDeclaredOverrides(logger logr.Logger, request *fwksched.InferenceRequest, hadHeaderTenant bool) bool {
+	if v, ok := request.GetAttribute(fwkrh.PriorityKey); ok {
+		if priority, ok := v.(int); ok {
+			request.Objectives.Priority = priority
+		} else {
+			logger.Info("Warning: ignoring a request priority that is not an int", "dataKey", fwkrh.PriorityKey.String(), "type", fmt.Sprintf("%T", v))
+		}
+	}
+	if hadHeaderTenant {
+		return false
+	}
+	if v, ok := request.GetAttribute(fwkrh.TenantKey); ok {
+		if tenant, ok := v.(string); ok {
+			request.FairnessID = tenant
+			return tenant != ""
+		}
+		logger.Info("Warning: ignoring a request tenant that is not a string", "dataKey", fwkrh.TenantKey.String(), "type", fmt.Sprintf("%T", v))
+	}
+	return false
 }
 
 // runDataProducers runs one phase's producers. missing holds the keys of
@@ -962,17 +1663,19 @@ func (d *Director) runScreeners(ctx context.Context,
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
 	filteredEndpoints := endpoints
+	var scopeBuf datalayer.ScopeBuffer
 	for _, plugin := range d.requestControlPlugins.screeners {
 		name := plugin.TypedName()
 		if debugEnabled {
 			loggerDebug.Info("Running Screener plugin", "plugin", name)
 		}
 		// Violations dropped: Screen has no error return, so the scope's counter
-		// is the only signal. Scoping builds a fresh slice per screener, so no
-		// screener sees another's edits to its input.
-		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
+		// is the only signal. ScopeInvocation refreshes the buffer from the
+		// untouched endpoints slice before each screener, so no screener sees
+		// another's edits to its input.
+		scopedRequest, scopedEndpoints, _ := scopeBuf.ScopeInvocation(logger, fwkrh.ScreenerExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
-		pluginEndpoints := datalayer.Unscope(plugin.Screen(ctx, scopedRequest, scopedEndpoints))
+		pluginEndpoints := scopeBuf.Unscope(plugin.Screen(ctx, scopedRequest, scopedEndpoints))
 		metrics.RecordPluginProcessingLatency(fwkrh.ScreenerExtensionPoint,
 			name.Type, name.Name, time.Since(before))
 		allowed := make(map[fwksched.Endpoint]struct{}, len(pluginEndpoints))
@@ -999,6 +1702,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 	logger := log.FromContext(ctx)
 	loggerDebug := logger.V(logutil.DEBUG)
 	debugEnabled := loggerDebug.Enabled()
+	var scopeBuf datalayer.ScopeBuffer
 	for _, plugin := range d.requestControlPlugins.admissionPlugins {
 		name := plugin.TypedName()
 		if debugEnabled {
@@ -1006,7 +1710,7 @@ func (d *Director) runAdmissionPlugins(ctx context.Context,
 		}
 		// Violations dropped: Admit returns a denial reason rather than a plugin
 		// error, so a rejected write is not grounds to deny the request.
-		scopedRequest, scopedEndpoints, _ := datalayer.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
+		scopedRequest, scopedEndpoints, _ := scopeBuf.ScopeInvocation(logger, fwkrh.AdmissionExtensionPoint, plugin, request, endpoints)
 		before := time.Now()
 		denyReason := plugin.Admit(ctx, scopedRequest, scopedEndpoints)
 		metrics.RecordPluginProcessingLatency(fwkrh.AdmissionExtensionPoint, name.Type, name.Name, time.Since(before))
@@ -1056,47 +1760,59 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 	}
 }
 
+// releaseProducerState calls RequestAbandoned on every DataProducer and RequestHeaderProcessor
+// that implements it. A plugin registered at both is called twice, which RequestAbandoned allows.
 func (d *Director) releaseProducerState(ctx context.Context, request *fwksched.InferenceRequest) {
+	release := func(p fwkplugin.Plugin) {
+		if abandoner, ok := p.(fwkrh.RequestAbandoned); ok {
+			abandoner.RequestAbandoned(ctx, request)
+		}
+	}
 	for _, plugins := range [][]fwkrh.DataProducer{d.requestControlPlugins.requestHandlingDataProducers, d.requestControlPlugins.dataProducerPlugins} {
 		for _, p := range plugins {
-			if abandoner, ok := p.(fwkrh.RequestAbandoned); ok {
-				abandoner.RequestAbandoned(ctx, request)
-			}
+			release(p)
 		}
+	}
+	for _, p := range d.requestControlPlugins.requestHeaderPlugins {
+		release(p)
 	}
 }
 
 // scopeResponseStreamingPlugins confines each ResponseStreaming plugin to its
-// declarations. It runs once per response rather than per chunk: no request
-// field is written after scheduling, so one scoped copy per plugin serves every
-// chunk without the per-chunk allocation. Violations are dropped: ResponseBody
-// has no error return.
-func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *fwksched.InferenceRequest) []*fwksched.InferenceRequest {
+// declarations and resolves its latency observer once per response. No request
+// field is written after scheduling, so one scoped entry per plugin serves
+// every chunk without per-chunk allocations or metric vector lookups.
+// Violations are dropped: ResponseBody has no error return.
+func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *fwksched.InferenceRequest) []scopedResponseStreamingPlugin {
 	logger := log.FromContext(ctx)
 	plugins := d.requestControlPlugins.responseStreamingPlugins
-	requests := make([]*fwksched.InferenceRequest, len(plugins))
+	scoped := make([]scopedResponseStreamingPlugin, len(plugins))
 	for i, plugin := range plugins {
-		requests[i], _ = datalayer.ScopeRequest(logger, fwkrh.ResponseStreamingExtensionPoint, plugin, request)
+		name := plugin.TypedName()
+		scopedReq, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseStreamingExtensionPoint, plugin, request)
+		scoped[i] = scopedResponseStreamingPlugin{
+			request:         scopedReq,
+			latencyObserver: metrics.PluginProcessingLatencyObserver(fwkrh.ResponseStreamingExtensionPoint, name.Type, name.Name),
+		}
 	}
-	return requests
+	return scoped
 }
 
-// runResponseBodyPlugins runs each ResponseStreaming plugin with its request
-// from scopeResponseStreamingPlugins.
-func (d *Director) runResponseBodyPlugins(ctx context.Context, requests []*fwksched.InferenceRequest, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+// runResponseBodyPlugins runs each ResponseStreaming plugin with its scoped
+// state from scopeResponseStreamingPlugins.
+func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedResponseStreamingPlugin, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
+	traceEnabled := loggerTrace.Enabled()
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		// This loop runs per response chunk, so it caches TypedName and guards
-		// the log calls: passing arguments to a disabled logger still boxes them
-		// into a heap-allocated slice.
-		name := plugin.TypedName()
-		if loggerTrace.Enabled() {
+		var name fwkplugin.TypedName
+		if traceEnabled {
+			name = plugin.TypedName()
 			loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
 		}
 		before := time.Now()
-		plugin.ResponseBody(ctx, requests[i], response, targetEndpoint)
-		metrics.RecordPluginProcessingLatency(fwkrh.ResponseStreamingExtensionPoint, name.Type, name.Name, time.Since(before))
-		if loggerTrace.Enabled() {
+		plugin.ResponseBody(ctx, scoped[i].request, response, targetEndpoint)
+		scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
+		if traceEnabled {
 			loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
 		}
 	}
@@ -1108,6 +1824,36 @@ func (d *Director) runResponseBodyPlugins(ctx context.Context, requests []*fwksc
 func (d *Director) processResponseBodyQueue(q *responseBodyQueue) {
 	defer close(q.done)
 	for work := range q.ch {
-		d.runResponseBodyPlugins(work.ctx, q.requests, work.response, work.targetEndpoint)
+		d.runResponseBodyPlugins(work.ctx, q.plugins, work.response, work.targetEndpoint)
 	}
+}
+
+// profileEndpointsForLog names each profile's target endpoints by endpoint ID
+// rather than address. Data-parallel ranks behind one port share an address, so
+// the address alone does not tell which rank was picked; a rank endpoint also
+// shows its rank.
+func profileEndpointsForLog(result *fwksched.SchedulingResult) map[string][]string {
+	out := make(map[string][]string, len(result.ProfileResults))
+	for name, profileResult := range result.ProfileResults {
+		if profileResult == nil {
+			continue
+		}
+		names := make([]string, 0, len(profileResult.TargetEndpoints))
+		for _, endpoint := range profileResult.TargetEndpoints {
+			if endpoint == nil {
+				continue
+			}
+			md := endpoint.GetMetadata()
+			if md == nil {
+				continue
+			}
+			id := md.ID.String()
+			if md.RankByHeader {
+				id += " (dataParallelRank=" + strconv.Itoa(md.RankIndex) + ")"
+			}
+			names = append(names, id)
+		}
+		out[name] = names
+	}
+	return out
 }

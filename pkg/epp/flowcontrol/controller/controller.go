@@ -31,6 +31,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller/internal"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -88,6 +89,9 @@ type FlowController struct {
 	logger              logr.Logger
 	processorFactory    processorFactory
 	processor           processor
+	// dispatching is set when the band demand publisher runs, so peers count a dispatched request as band demand
+	// until ReleaseDispatchReservation.
+	dispatching *crossreplica.Dispatching
 
 	// --- Lifecycle state ---
 
@@ -110,6 +114,9 @@ type Deps struct {
 	// Satisfied by *eviction.RequestEvictor. The FlowController registers the reclamation
 	// controller's Confirm as the evictor's eviction-terminated listener.
 	InFlightEvictor internal.InFlightEvictor
+
+	// CrossReplica enables publishing this replica's queued work per priority band when its Syncer is set.
+	CrossReplica CrossReplicaConfig
 }
 
 // NewFlowController creates and starts a new FlowController instance.
@@ -218,6 +225,33 @@ func NewFlowController(
 		reclamation,
 	)
 
+	if cr := deps.CrossReplica; cr.Syncer != nil {
+		publisher := crossreplica.NewPublisher(cr.Syncer, fc.flowRegistry, cr.Scope, poolName,
+			cr.SyncInterval, cr.PublishTimeout, fc.clock)
+		fc.dispatching = publisher.Dispatching()
+		consumer, readsPeers := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer)
+		if readsPeers {
+			consumer.SetPeerDemand(publisher.PeerDemand())
+		}
+		detector, detectorReadsPeers := fc.saturationDetector.(flowcontrol.PeerDemandConsumer)
+		if detectorReadsPeers {
+			detector.SetPeerDemand(publisher.PeerDemand())
+		}
+		fc.logger.V(logutil.DEFAULT).Info("Starting the cross-replica band demand publisher.",
+			"syncer", cr.Syncer.TypedName(), "scope", cr.Scope, "peerDemandConsumer", readsPeers,
+			"saturationDetectorPeerDemandConsumer", detectorReadsPeers)
+		go publisher.Run(fc.parentCtx)
+	} else {
+		if _, ok := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer); ok {
+			fc.logger.Info("The usage limit policy reads peer demand, but flowControl.crossReplica is not set; "+
+				"it acts on local state alone.", "policy", fc.usageLimitPolicy.TypedName())
+		}
+		if _, ok := fc.saturationDetector.(flowcontrol.PeerDemandConsumer); ok {
+			fc.logger.Info("The saturation detector reads peer demand, but flowControl.crossReplica is not set; "+
+				"it acts on local state alone.", "detector", fc.saturationDetector.TypedName())
+		}
+	}
+
 	fc.logger.V(logutil.DEFAULT).Info("Starting the Processor.")
 
 	go fc.processor.Run(fc.parentCtx)
@@ -248,25 +282,8 @@ func (fc *FlowController) EnqueueAndWait(
 	ctx context.Context,
 	req flowcontrol.FlowControlRequest,
 ) (types.QueueOutcome, error) {
-	flowKey := req.FlowKey()
-	priority := strconv.Itoa(flowKey.Priority)
 	reqBytes := req.ByteSize()
-	metrics.IncFlowControlQueueSize(
-		flowKey.ID, priority,
-		req.InferencePoolName(),
-		req.ModelName(), req.TargetModelName())
-	defer metrics.DecFlowControlQueueSize(
-		flowKey.ID, priority,
-		req.InferencePoolName(),
-		req.ModelName(), req.TargetModelName())
-	metrics.AddFlowControlQueueBytes(
-		flowKey.ID, priority,
-		req.InferencePoolName(),
-		req.ModelName(), req.TargetModelName(), reqBytes)
-	defer metrics.SubFlowControlQueueBytes(
-		flowKey.ID, priority,
-		req.InferencePoolName(),
-		req.ModelName(), req.TargetModelName(), reqBytes)
+	isResumed := req.Resumed()
 
 	// Capture the logical enqueue time before acquiring the flow. The band's TTL is only available
 	// from the acquired connection, but time spent acquiring it still counts against the queue budget.
@@ -274,7 +291,19 @@ func (fc *FlowController) EnqueueAndWait(
 
 	// 2. Acquire a lease for the Flow.
 	// We hold this lease for the entire duration of the request (Distribution + Queueing).
-	err := fc.withConnectionWithFallback(req, func(conn contracts.ActiveFlowConnection, effectiveReq flowcontrol.FlowControlRequest) error {
+	flowKey, err := fc.withConnectionWithFallback(req, func(conn contracts.ActiveFlowConnection, effectiveReq flowcontrol.FlowControlRequest) error {
+		effectiveFlowKey := effectiveReq.FlowKey()
+		priority := strconv.Itoa(effectiveFlowKey.Priority)
+		queue := metrics.TrackFlowControlQueue(
+			effectiveFlowKey.ID, priority,
+			effectiveReq.InferencePoolName(),
+			effectiveReq.ModelName(), effectiveReq.TargetModelName(), reqBytes)
+		defer queue.Stop()
+		if isResumed {
+			metrics.IncFlowControlResumedQueueSize(priority, effectiveReq.InferencePoolName())
+			defer metrics.DecFlowControlResumedQueueSize(priority, effectiveReq.InferencePoolName())
+		}
+
 		bandDefaultRequestTTL, bandDefaultRequestTTLSet := conn.DefaultRequestTTL()
 		reqCtx, cancel, saturationTTL := fc.createRequestContext(
 			ctx, effectiveReq, bandDefaultRequestTTL, bandDefaultRequestTTLSet, enqueueTime,
@@ -311,12 +340,19 @@ func (fc *FlowController) EnqueueAndWait(
 		err = fmt.Errorf("%w: %w", types.ErrRejected, err)
 	}
 
+	if finalOutcome == types.QueueOutcomeDispatched && fc.dispatching != nil {
+		fc.dispatching.Add(req.ID(), flowKey.Priority)
+	}
 	if finalOutcome != types.QueueOutcomeDispatched {
 		fc.logger.V(logutil.VERBOSE).Info("Request dropped",
 			"requestID", req.ID(), "flowKey", flowKey, "outcome", finalOutcome, "err", err)
 	}
 
-	metrics.IncFlowControlRequestsTotal(finalOutcome.String(), priority, req.InferencePoolName())
+	priorityStr := strconv.Itoa(flowKey.Priority)
+	metrics.IncFlowControlRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
+	if isResumed {
+		metrics.IncFlowControlResumedRequestsTotal(finalOutcome.String(), priorityStr, req.InferencePoolName())
+	}
 
 	return finalOutcome, err
 }
@@ -324,6 +360,9 @@ func (fc *FlowController) EnqueueAndWait(
 // ReleaseDispatchReservation marks the end of the gap between flow-control dispatch and
 // publication by request lifecycle hooks.
 func (fc *FlowController) ReleaseDispatchReservation(requestID string) {
+	if fc.dispatching != nil {
+		fc.dispatching.Remove(requestID)
+	}
 	if tracker, ok := fc.saturationDetector.(flowcontrol.DispatchReservationTracker); ok {
 		tracker.ReleaseDispatch(requestID)
 	}
@@ -347,19 +386,21 @@ func (r fallbackRequest) FlowKey() flowcontrol.FlowKey { return r.key }
 // withConnectionWithFallback acquires a flow connection, falling back to priority 0 when the requested band is not yet
 // provisioned. On fallback, the callback receives a request whose FlowKey reports priority 0, ensuring the item is
 // leased, distributed, and enqueued consistently under priority 0; otherwise it receives the original request.
+// It returns the flow key of the last connection attempt, which is the priority 0 key once fallback starts, even when
+// the fallback connection fails before the callback runs.
 //
 // Note: relative to the requested priority this is a demotion for positive priorities but a promotion for negative
 // ones. It is an availability-first fallback for the brief window before the control plane provisions the band.
 func (fc *FlowController) withConnectionWithFallback(
 	req flowcontrol.FlowControlRequest,
 	fn func(conn contracts.ActiveFlowConnection, effectiveReq flowcontrol.FlowControlRequest) error,
-) error {
+) (flowcontrol.FlowKey, error) {
 	key := req.FlowKey()
 	err := fc.registry.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
 		return fn(conn, req)
 	})
 	if err == nil || !errors.Is(err, contracts.ErrPriorityBandNotFound) || key.Priority == 0 {
-		return err
+		return key, err
 	}
 
 	fc.logger.V(logutil.DEFAULT).Info(
@@ -370,7 +411,7 @@ func (fc *FlowController) withConnectionWithFallback(
 	fallbackKey := key
 	fallbackKey.Priority = 0
 	fallback := fallbackRequest{FlowControlRequest: req, key: fallbackKey}
-	return fc.registry.WithConnection(fallbackKey, func(conn contracts.ActiveFlowConnection) error {
+	return fallbackKey, fc.registry.WithConnection(fallbackKey, func(conn contracts.ActiveFlowConnection) error {
 		return fn(conn, fallback)
 	})
 }
@@ -387,7 +428,13 @@ func (fc *FlowController) tryDistribution(
 	conn contracts.ActiveFlowConnection,
 ) (*internal.FlowItem, error) {
 	// We must create a fresh FlowItem on each attempt as finalization is per-lifecycle.
-	item := internal.NewItem(reqCtx, req, saturationTTL, enqueueTime, fc.logger)
+	item := internal.NewItem(reqCtx, req, saturationTTL, enqueueTime, fc.clock, fc.logger)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			item.ReleaseRequestBody()
+		}
+	}()
 
 	dp := conn.GetDataPlane()
 	_, err := dp.ManagedQueue(conn.FlowKey())
@@ -418,6 +465,7 @@ func (fc *FlowController) tryDistribution(
 	err = fc.distributeRequest(distributeCtx, item)
 	if err == nil {
 		// Success: Ownership of the item has been transferred to the processor.
+		handedOff = true
 		return item, nil
 	}
 
@@ -432,6 +480,7 @@ func (fc *FlowController) tryDistribution(
 
 func finalizeOnControllerShutdown(item *internal.FlowItem) error {
 	item.Finalize(types.ErrFlowControllerNotRunning)
+	item.ReleaseRequestBody()
 	return item.FinalState().Err
 }
 

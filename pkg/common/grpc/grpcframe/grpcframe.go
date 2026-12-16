@@ -48,6 +48,8 @@ const (
 	HeaderStatusDetailsBin = "grpc-status-details-bin"
 	// HeaderEncoding names the gRPC message compression header.
 	HeaderEncoding = "grpc-encoding"
+	// HeaderTE names the HTTP TE header; gRPC over HTTP/2 requires "te: trailers".
+	HeaderTE = "te"
 	// StatusOK is the wire representation of codes.OK ("0").
 	StatusOK = "0"
 	// MaxPayloadLen is the largest payload a frame can carry: the 4-byte length
@@ -62,7 +64,7 @@ const (
 var (
 	// ErrCompressed reports a gRPC frame with the compression flag set.
 	ErrCompressed = errors.New("compressed gRPC payload is not supported")
-	// ErrTooLarge reports a gRPC request body over the size limit.
+	// ErrTooLarge reports a gRPC request body or frame over the size limit.
 	ErrTooLarge = errors.New("gRPC request body too large")
 	// ErrMalformed reports a truncated gRPC frame or data after the frame.
 	ErrMalformed = errors.New("invalid gRPC frame")
@@ -101,6 +103,41 @@ func IsContentType(contentType string) bool {
 	return mediaType == MediaType || strings.HasPrefix(mediaType, MediaType+"+")
 }
 
+// HasTETrailers reports whether value contains the "trailers" TE coding
+// (case-insensitively, ignoring optional parameters). Python grpcio drops
+// content-type without validating it and keys only on te: trailers.
+func HasTETrailers(value string) bool {
+	for token := range strings.SplitSeq(value, ",") {
+		name, _, _ := strings.Cut(token, ";")
+		if strings.EqualFold(strings.TrimSpace(name), "trailers") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasPackageQualifiedMethodPath reports whether path ends with a
+// package-qualified gRPC full method suffix "/package.Service/Method" (two
+// non-empty trailing segments, with "." inside the service segment). Checking
+// the last two segments covers routes where a gateway strips a path prefix
+// after ext_proc runs, while keeping HTTP paths such as /v1/models or
+// /v1/embeddings with "te: trailers" out of the gRPC allowlist.
+func HasPackageQualifiedMethodPath(path string) bool {
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	lastSlash := strings.LastIndexByte(path, '/')
+	if lastSlash <= 0 || lastSlash == len(path)-1 {
+		return false
+	}
+	prevSlash := strings.LastIndexByte(path[:lastSlash], '/')
+	if prevSlash < 0 {
+		return false
+	}
+	service := path[prevSlash+1 : lastSlash]
+	return len(service) >= 3 && service[0] != '.' && service[len(service)-1] != '.' && strings.Contains(service, ".")
+}
+
 // Status extracts the gRPC status code string from an HTTP header or trailer
 // map, including unannounced HTTP/2 trailers prefixed with http.TrailerPrefix.
 func Status(h http.Header) (string, bool) {
@@ -133,6 +170,44 @@ func firstValue(h http.Header, keys *[3]string) string {
 func HasErrorStatus(h http.Header) bool {
 	code, ok := Status(h)
 	return ok && code != StatusOK
+}
+
+// httpStatuses maps each gRPC status code to the HTTP status a gRPC-to-HTTP
+// gateway answers it with, per the mapping the gRPC HTTP/2 specification
+// defines (grpc/grpc PROTOCOL-HTTP2.md, "HTTP to gRPC Status Code Mapping",
+// read in reverse). The EPP uses it to classify a gRPC model server response
+// by the HTTP status its grpc-status corresponds to.
+var httpStatuses = [...]int{
+	codes.OK:                 http.StatusOK,
+	codes.Canceled:           499, // StatusClientClosedRequestName in Envoy; no Go constant
+	codes.Unknown:            http.StatusInternalServerError,
+	codes.InvalidArgument:    http.StatusBadRequest,
+	codes.DeadlineExceeded:   http.StatusGatewayTimeout,
+	codes.NotFound:           http.StatusNotFound,
+	codes.AlreadyExists:      http.StatusConflict,
+	codes.PermissionDenied:   http.StatusForbidden,
+	codes.ResourceExhausted:  http.StatusTooManyRequests,
+	codes.FailedPrecondition: http.StatusBadRequest,
+	codes.Aborted:            http.StatusConflict,
+	codes.OutOfRange:         http.StatusBadRequest,
+	codes.Unimplemented:      http.StatusNotImplemented,
+	codes.Internal:           http.StatusInternalServerError,
+	codes.Unavailable:        http.StatusServiceUnavailable,
+	codes.DataLoss:           http.StatusInternalServerError,
+	codes.Unauthenticated:    http.StatusUnauthorized,
+}
+
+// HTTPStatus returns the HTTP status the grpc-status value corresponds to.
+// A value that does not name a code maps to 500, the status of INTERNAL and
+// UNKNOWN, so an unreadable status is still classified as a server error.
+func HTTPStatus(status string) int {
+	code, err := strconv.ParseUint(status, 10, 32)
+	// The bound is checked on the parsed value: converting to int first could
+	// wrap a value above math.MaxInt32 on a 32-bit platform.
+	if err != nil || code >= uint64(len(httpStatuses)) || httpStatuses[code] == 0 {
+		return http.StatusInternalServerError
+	}
+	return httpStatuses[code]
 }
 
 // CopyTrailers copies gRPC status trailers from src onto dst using
@@ -252,7 +327,7 @@ func checkFrameHeader(header []byte, maxPayloadBytes int) (int, error) {
 		return 0, err
 	}
 	if maxPayloadBytes > 0 && uint64(msgLen) > uint64(maxPayloadBytes) {
-		return 0, fmt.Errorf("gRPC frame payload %d bytes exceeds limit %d", msgLen, maxPayloadBytes)
+		return 0, fmt.Errorf("gRPC frame payload %d bytes exceeds limit %d: %w", msgLen, maxPayloadBytes, ErrTooLarge)
 	}
 	if uint64(msgLen) > uint64(MaxPayloadLen) {
 		return 0, fmt.Errorf("gRPC frame payload %d bytes overflows int", msgLen)
@@ -408,6 +483,83 @@ func ReadUnaryRequest(r *http.Request, maxFrameBytes int64) ([]byte, codes.Code,
 		}
 	}
 	return frame, codes.OK, nil
+}
+
+// ReadErrorMessage returns a client-safe gRPC status message for an error
+// returned by ReadUnaryRequest, hiding internal network read details.
+func ReadErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, ErrCompressed):
+		return ErrCompressed.Error()
+	case errors.Is(err, ErrTooLarge):
+		return ErrTooLarge.Error()
+	case errors.Is(err, ErrMalformed):
+		return ErrMalformed.Error()
+	default:
+		return reqcommon.ReadRequestBodyErrorMessage
+	}
+}
+
+// UpstreamHTTPStatusToCode maps an HTTP status returned by an upstream proxy or
+// gateway leg to a gRPC status code per the gRPC HTTP-to-gRPC specification
+// (for example, 404/405 -> Unimplemented and unmapped 5xx -> Unavailable).
+func UpstreamHTTPStatusToCode(status int) codes.Code {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return codes.InvalidArgument
+	case http.StatusUnauthorized:
+		return codes.Unauthenticated
+	case http.StatusForbidden:
+		return codes.PermissionDenied
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return codes.Unimplemented
+	case http.StatusRequestEntityTooLarge, http.StatusTooManyRequests:
+		return codes.ResourceExhausted
+	case http.StatusGatewayTimeout:
+		return codes.DeadlineExceeded
+	default:
+		return codes.Unavailable
+	}
+}
+
+// LocalHTTPStatusToCode maps an HTTP status produced by a local handler error
+// helper to a gRPC status code. Local 500 errors map to Internal rather than
+// retryable Unavailable, while local 502/503 proxy failures map to Unavailable.
+func LocalHTTPStatusToCode(status int) codes.Code {
+	switch status {
+	case http.StatusBadRequest:
+		return codes.InvalidArgument
+	case http.StatusForbidden:
+		return codes.PermissionDenied
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		return codes.Unavailable
+	case http.StatusGatewayTimeout:
+		return codes.DeadlineExceeded
+	default:
+		return codes.Internal
+	}
+}
+
+// NewH2CAwareTransport wraps base so requests with a gRPC Content-Type use
+// unencrypted HTTP/2 (h2c) while standard HTTP requests keep base.
+func NewH2CAwareTransport(base *http.Transport) http.RoundTripper {
+	h2c := base.Clone()
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	h2c.Protocols = h2cProtocols
+	return &h2cAwareTransport{http1: base, h2c: h2c}
+}
+
+type h2cAwareTransport struct {
+	http1 http.RoundTripper
+	h2c   http.RoundTripper
+}
+
+func (rt *h2cAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if IsContentType(req.Header.Get(reqcommon.HeaderContentType)) {
+		return rt.h2c.RoundTrip(req)
+	}
+	return rt.http1.RoundTrip(req)
 }
 
 // ParsePayload extracts the message payload from a single uncompressed gRPC frame.

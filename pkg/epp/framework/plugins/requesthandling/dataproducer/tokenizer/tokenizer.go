@@ -47,6 +47,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	rhplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -67,13 +68,29 @@ const (
 // Backend identifiers, used by the 'backend' config field and reported on the
 // tokenize span and by Plugin.Backend.
 const (
-	BackendVLLM     = "vllm"
-	BackendEstimate = "estimate"
+	BackendVLLM        = "vllm"
+	BackendEstimate    = "estimate"
+	BackendPassthrough = "passthrough"
+)
+
+// ProducedData attribute keys and values published by token-producer for
+// Level-2 consumer dependency matching.
+const (
+	// AttrBackend names the configured token-producer backend.
+	AttrBackend = "backend"
+	// AttrExactTokens reports whether the configured backend emits exact
+	// engine token IDs ("true") rather than byte-packed estimates ("false").
+	AttrExactTokens  = "exact_tokens"
+	ExactTokensTrue  = "true"
+	ExactTokensFalse = "false"
 )
 
 // resultSkippedNoTokens marks a tokenize span whose backend returned no tokens,
 // distinguishing it from a span missing attributes for any other reason.
 const resultSkippedNoTokens = "skipped_no_tokens"
+
+// resultSkippedCircuitOpen marks a tokenize span whose render call the circuit breaker skipped.
+const resultSkippedCircuitOpen = "skipped_circuit_open"
 
 var TokenizedPromptDataKey = plugin.NewDataKey(tokenizedPromptKeyID, PluginType)
 
@@ -84,8 +101,8 @@ var TokenizedPromptDataKey = plugin.NewDataKey(tokenizedPromptKeyID, PluginType)
 // backend, `estimate` selects the tokenizer-free byte-packing backend, which is
 // also the zero-config default when neither is set.
 type tokenizerPluginConfig struct {
-	// Backend selects the backend ("vllm" or "estimate"); when set, all
-	// backend-specific fields must match it.
+	// Backend selects the backend ("vllm", "passthrough", or "estimate"); when
+	// set, all backend-specific fields must match it.
 	Backend string `json:"backend,omitempty"`
 	// VLLM configures the vLLM /render backend.
 	VLLM *vllmConfig `json:"vllm,omitempty"`
@@ -106,6 +123,40 @@ type estimateConfig struct {
 	Video *videoEstimateConfig `json:"video,omitempty"`
 	// Audio tunes multimodal audio placeholder-token estimation.
 	Audio *audioEstimateConfig `json:"audio,omitempty"`
+	// MaxMultimodalTokens bounds the placeholder tokens of all multimodal assets
+	// in one request. Zero uses defaultMaxMultimodalTokens; it cannot exceed
+	// maxEstimatedPromptTokens.
+	MaxMultimodalTokens int `json:"maxMultimodalTokens,omitempty"`
+}
+
+// maxMMTokens returns the configured multimodal placeholder budget, or zero when
+// unset so the backend applies its default.
+func (c *estimateConfig) maxMMTokens() int {
+	if c == nil {
+		return 0
+	}
+	return c.MaxMultimodalTokens
+}
+
+// validate checks the estimate configuration, returning the first invalid
+// setting. Zero is valid everywhere and selects a built-in default.
+func (c *estimateConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	if c.MaxMultimodalTokens < 0 {
+		return fmt.Errorf("estimate.maxMultimodalTokens must be non-negative, got %d", c.MaxMultimodalTokens)
+	}
+	if c.MaxMultimodalTokens > maxEstimatedPromptTokens {
+		return fmt.Errorf("estimate.maxMultimodalTokens must not exceed %d, got %d", maxEstimatedPromptTokens, c.MaxMultimodalTokens)
+	}
+	if c.Video != nil && c.Video.MaxVideoTokens < 0 {
+		return fmt.Errorf("estimate.video.maxVideoTokens must be non-negative, got %d", c.Video.MaxVideoTokens)
+	}
+	if c.Audio != nil && c.Audio.MaxAudioTokens < 0 {
+		return fmt.Errorf("estimate.audio.maxAudioTokens must be non-negative, got %d", c.Audio.MaxAudioTokens)
+	}
+	return nil
 }
 
 // audioEstimateConfig tunes how an audio's placeholder-token count is estimated:
@@ -129,7 +180,8 @@ type audioEstimateConfig struct {
 	DefaultDuration float64 `json:"defaultDuration,omitempty"`
 	// MaxAudioTokens caps the audio tower's tokens for a clip, before the
 	// overhead is added, so it matches the model's own limit (750 for gemma4).
-	// Zero means uncapped.
+	// Zero means no per-clip cap; estimate.maxMultimodalTokens still bounds the
+	// request.
 	MaxAudioTokens int `json:"maxAudioTokens,omitempty"`
 }
 
@@ -180,7 +232,8 @@ type videoEstimateConfig struct {
 	TokensPerFrame *tokensPerFrameConfig `json:"tokensPerFrame,omitempty"`
 	// Frames configures how many frames are sampled from the video.
 	Frames *framesConfig `json:"frames,omitempty"`
-	// MaxVideoTokens caps the total placeholder count. Zero means uncapped.
+	// MaxVideoTokens caps the total placeholder count. Zero means no per-video
+	// cap; estimate.maxMultimodalTokens still bounds the request.
 	MaxVideoTokens int `json:"maxVideoTokens,omitempty"`
 }
 
@@ -261,8 +314,13 @@ func (c *tokenizerPluginConfig) resolveBackend() (string, error) {
 				return "", fmt.Errorf("'backend' is %q but 'vllm' or 'modelName' is set", BackendEstimate)
 			}
 			return BackendEstimate, nil
+		case BackendPassthrough:
+			if c.VLLM != nil || c.ModelName != "" || c.Estimate != nil {
+				return "", fmt.Errorf("'backend' is %q but 'vllm', 'modelName', or 'estimate' is set", BackendPassthrough)
+			}
+			return BackendPassthrough, nil
 		default:
-			return "", fmt.Errorf("'backend' must be %q or %q, got %q", BackendEstimate, BackendVLLM, c.Backend)
+			return "", fmt.Errorf("'backend' must be %q, %q, or %q, got %q", BackendEstimate, BackendPassthrough, BackendVLLM, c.Backend)
 		}
 	}
 	if c.Estimate != nil && (c.VLLM != nil || c.ModelName != "") {
@@ -327,6 +385,9 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	if err != nil {
 		return nil, fmt.Errorf("invalid configuration for '%s' plugin: %w", PluginType, err)
 	}
+	if err := config.Estimate.validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration for '%s' plugin: %w", PluginType, err)
+	}
 	var backend tokenInputProducer
 	var endpointPicker *discoveredEndpointPicker
 	switch backendName {
@@ -341,6 +402,9 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		}
 		renderer.pluginName = name
 		registerRenderMetrics()
+		for path := range renderer.breakers {
+			renderCircuitOpen.WithLabelValues(PluginType, name, path).Set(0)
+		}
 		legacyMessages, err := configureLegacyMessages(ctx, name, cfg.MessagesRenderMode)
 		if err != nil {
 			return nil, err
@@ -358,8 +422,13 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		if endpointPicker != nil && endpointPicker.config.DiscoverModelLimits {
 			go endpointPicker.watchModelLimits(ctx, renderer.client, config.ModelName)
 		}
+	case BackendPassthrough:
+		backend = passthroughBackend{}
 	default:
-		backend = estimateBackend{img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate), aud: newAudioEstimator(config.Estimate)}
+		backend = estimateBackend{
+			img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate),
+			aud: newAudioEstimator(config.Estimate), maxMMTokens: config.Estimate.maxMMTokens(),
+		}
 	}
 
 	typedName := plugin.TypedName{Type: PluginType, Name: name}
@@ -371,6 +440,11 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	}
 	if endpointPicker != nil {
 		p.endpointDiscovery = newEndpointDiscoveryHandler(typedName, endpointPicker)
+		if lb := endpointPicker.config.LoadBalancer; lb != nil && lb.Type == sessionAffinityLoadBalancerType {
+			sessionConfig := sessionaffinity.SessionIDConfig{Sources: lb.Sources}
+			sessionConfig.ApplyDefaults()
+			p.sessionSources = sessionConfig.Sources
+		}
 	}
 	if w, ok := backend.(warmer); ok {
 		go w.warmup(ctx)
@@ -387,11 +461,13 @@ type Plugin struct {
 	backendName       string
 	dk                plugin.DataKey
 	endpointDiscovery *endpointDiscoveryHandler
+	sessionSources    []sessionaffinity.SessionIDSource
 }
 
 // compile-time assertions.
 var (
 	_ fwkrh.DataProducer         = &Plugin{}
+	_ plugin.ConsumerPlugin      = &Plugin{}
 	_ fwkrh.TimeoutAwareProducer = &Plugin{}
 	_ datalayer.Registrant       = &Plugin{}
 )
@@ -401,19 +477,39 @@ func (p *Plugin) TypedName() plugin.TypedName {
 	return p.typedName
 }
 
-// Backend returns the configured backend identifier (BackendVLLM or BackendEstimate).
+// Backend returns the configured backend identifier (BackendVLLM,
+// BackendPassthrough, or BackendEstimate).
 func (p *Plugin) Backend() string {
 	return p.backendName
 }
 
+// exactTokensAttr returns ExactTokensTrue for backends that emit exact engine
+// token IDs and ExactTokensFalse otherwise (fail-closed for unknown backends).
+func (p *Plugin) exactTokensAttr() string {
+	switch p.backendName {
+	case BackendVLLM, BackendPassthrough:
+		return ExactTokensTrue
+	default:
+		return ExactTokensFalse
+	}
+}
+
+// Consumes declares request attributes used for render session affinity.
+func (p *Plugin) Consumes() plugin.DataDependencies {
+	return sessionaffinity.SourcesConsumes(p.sessionSources)
+}
+
 // Produces returns the data keys this plugin produces, along with the
-// configured tokenization backend attribute ("backend": BackendVLLM or BackendEstimate)
-// for Level-2 consumer dependency validation.
+// configured backend name and exact_tokens capability attribute for Level-2
+// consumer dependency validation.
 func (p *Plugin) Produces() map[plugin.DataKey]any {
 	return map[plugin.DataKey]any{
 		p.dk: plugin.ProducedData{
-			Type:       fwkrequest.TokenizedRequest{},
-			Attributes: map[string]string{"backend": p.backendName},
+			Type: fwkrequest.TokenizedRequest{},
+			Attributes: map[string]string{
+				AttrBackend:     p.backendName,
+				AttrExactTokens: p.exactTokensAttr(),
+			},
 		},
 	}
 }
@@ -475,6 +571,9 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		log.FromContext(ctx).V(logging.DEBUG).Info("ignoring client-supplied prompt token IDs, rendering", "reason", ignored)
 	}
 
+	if session := sessionaffinity.ResolveSessionID(ctx, request, p.sessionSources); session != "" {
+		ctx = context.WithValue(ctx, renderAffinityKeyCtxKey{}, request.TargetModel+"\x00"+session)
+	}
 	ctx = withMMMetadata(ctx, parseMMMetadataHeaders(request.Headers))
 	if auth, ok := metadata.GetLowerCaseHeaderValue(request.Headers, "authorization"); ok {
 		ctx = withAuthHeader(ctx, auth)
@@ -501,6 +600,14 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	}
 
 	tp, err := p.backend.produce(ctx, request.Body)
+	if errors.Is(err, errRenderCircuitOpen) {
+		// Returning no tokens instead of an error lets producers that require
+		// the tokenized prompt run and take their no-token path.
+		if tracingActive {
+			span.SetAttributes(semconv.LLMDEPPTokenProducerResult(resultSkippedCircuitOpen))
+		}
+		return nil
+	}
 	if err != nil && !errors.Is(err, errUnsupportedBody) {
 		span.SetStatus(codes.Error, err.Error())
 		return err

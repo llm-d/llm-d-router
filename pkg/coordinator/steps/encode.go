@@ -18,14 +18,20 @@ package steps
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"net/http"
+	"slices"
+	"strconv"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -43,17 +49,17 @@ func init() {
 }
 
 type EncodeStep struct {
-	useOpenAIFormat bool
-	maxParallel     int
-	gwClient        *gateway.Client
-	ec              ec.Connector
+	workerFormat string
+	maxParallel  int
+	gwClient     *gateway.Client
+	ec           ec.Connector
 }
 
 func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if gwClient == nil {
 		return nil, errors.New("encode: gateway client is required")
 	}
-	useOpenAI, err := parseUseOpenAIFormat(params)
+	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("encode: %w", err)
 	}
@@ -71,10 +77,10 @@ func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 		return nil, fmt.Errorf("encode: %w", err)
 	}
 	return &EncodeStep{
-		useOpenAIFormat: useOpenAI,
-		maxParallel:     maxParallel,
-		gwClient:        gwClient,
-		ec:              ecConn,
+		workerFormat: workerFormat,
+		maxParallel:  maxParallel,
+		gwClient:     gwClient,
+		ec:           ecConn,
 	}, nil
 }
 
@@ -102,12 +108,7 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return nil
 	}
 
-	reqCtx.EncodeFanout = len(reqCtx.MultimodalEntries)
-
-	results := make([]map[string]any, len(reqCtx.MultimodalEntries))
-	responseHeaders := make([]http.Header, len(reqCtx.MultimodalEntries))
-
-	format := resolveFormat(s.useOpenAIFormat, reqCtx.OriginalPath)
+	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
 	var partsByMod map[reqcommon.Modality][]mediaPart
 	if format != reqcommon.APITypeVLLMGenerate || reqCtx.MMPayload != "" {
 		partsByMod = clientMediaParts(reqCtx)
@@ -138,13 +139,19 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		bodies[i] = body
 	}
 
+	requestIndices := selectEncodeRequestIndices(reqCtx.MultimodalEntries, localIdx, format, partsByMod)
+
+	reqCtx.EncodeFanout = len(requestIndices)
+	results := make([]map[string]any, len(requestIndices))
+	responseHeaders := make([]http.Header, len(requestIndices))
+
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(s.maxParallel)
-	for i := range reqCtx.MultimodalEntries {
+	for resultIndex, entryIndex := range requestIndices {
 		g.Go(func() error {
-			result, headers, err := s.executeOne(gCtx, logger, reqCtx, i, bodies[i], format)
-			results[i] = result
-			responseHeaders[i] = headers
+			result, headers, err := s.executeOne(gCtx, logger, reqCtx, entryIndex, bodies[entryIndex], format)
+			results[resultIndex] = result
+			responseHeaders[resultIndex] = headers
 			return err
 		})
 	}
@@ -174,7 +181,7 @@ func (s *EncodeStep) executeOne(
 ) (map[string]any, http.Header, error) {
 	logger = logger.WithValues("index", index)
 
-	bodyBytes, err := json.Marshal(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		err = fmt.Errorf("encode[%d]: marshal: %w", index, err)
 		logger.Error(err, "encode fanout marshal")
@@ -188,7 +195,7 @@ func (s *EncodeStep) executeOne(
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
 		path:     path,
-		body:     bodyBytes,
+		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
 	})
 	if err != nil {
@@ -206,7 +213,7 @@ func (s *EncodeStep) executeOne(
 	defer resp.Body.Close()
 
 	var encResp encodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&encResp); err != nil {
+	if err := decodeWorkerMetadata(resp.Body, &encResp); err != nil {
 		err = fmt.Errorf("encode[%d]: decode response: %w", index, err)
 		if !pipeline.IsClientCancellation(ctx, err) {
 			logger.Error(err, "encode fanout decode")
@@ -219,21 +226,19 @@ func (s *EncodeStep) executeOne(
 // buildEncodeTokenIDs builds the encode sub-request prompt: BOS plus the
 // entry's placeholder span as it sits in the full prompt, so the encoder
 // preprocesses the same token sequence the prefiller expands.
-func (s *EncodeStep) buildEncodeTokenIDs(fullTokenIDs []int, entry pipeline.MultimodalEntry) ([]int, error) {
-	bos := 1
+func (s *EncodeStep) buildEncodeTokenIDs(fullTokenIDs []uint32, entry pipeline.MultimodalEntry) ([]uint32, error) {
+	bos := uint32(1)
 	if len(fullTokenIDs) > 0 {
 		bos = fullTokenIDs[0]
 	}
-	// The render response's spans reach here unvalidated, so check both
-	// signs and compare without adding, which could overflow.
+	// The render response's spans reach here unvalidated, so reject negative
+	// values before delegating bounds-safe slicing to vllmwire.SliceEncoderSpan.
 	span := entry.Placeholder
-	if span.Offset < 0 || span.Length < 0 || span.Offset > len(fullTokenIDs) || span.Length > len(fullTokenIDs)-span.Offset {
+	if span.Offset < 0 || span.Length < 0 {
 		return nil, fmt.Errorf("placeholder (offset %d, length %d) exceeds %d token_ids",
 			span.Offset, span.Length, len(fullTokenIDs))
 	}
-	tokenIDs := make([]int, 0, 1+span.Length)
-	tokenIDs = append(tokenIDs, bos)
-	return append(tokenIDs, fullTokenIDs[span.Offset:span.Offset+span.Length]...), nil
+	return vllmwire.SliceEncoderSpan(fullTokenIDs, bos, uint64(span.Offset), uint64(span.Length), true)
 }
 
 // buildEncodeBody builds one fanout sub-request. localIdx is the entry's
@@ -318,6 +323,11 @@ func (s *EncodeStep) buildEncodeContentPartsBody(reqCtx *pipeline.RequestContext
 		"token_ids":     tokenIDs,
 		"content_parts": []map[string]any{part},
 	}
+	// The worker scopes the item's hash to cache_salt, as the prefill request
+	// that carries the same salt does.
+	if salt, ok := reqCtx.Body[reqcommon.FieldCacheSalt]; ok {
+		body[reqcommon.FieldCacheSalt] = salt
+	}
 	reqcommon.CapSingleToken(body, reqcommon.APITypeVLLMGenerate)
 	return body, nil
 }
@@ -326,4 +336,279 @@ type encodeResponse struct {
 	// ECTransferParams is decoded as any (not map[string]any) so a non-object
 	// value does not fail the decode; coerceParamsMap coerces it.
 	ECTransferParams any `json:"ec_transfer_params"`
+}
+
+type modalityUUID struct {
+	modality reqcommon.Modality
+	uuid     string
+}
+
+type partHashWriter struct {
+	h   hash.Hash
+	buf [4096]byte
+}
+
+func (w *partHashWriter) reset(modality reqcommon.Modality) {
+	if w.h == nil {
+		w.h = sha256.New()
+	} else {
+		w.h.Reset()
+	}
+	w.writeString(string(modality))
+	w.writeByte(0)
+}
+
+func (w *partHashWriter) writeByte(b byte) {
+	w.buf[0] = b
+	_, _ = w.h.Write(w.buf[:1])
+}
+
+func (w *partHashWriter) writeUint64(v uint64) {
+	binary.BigEndian.PutUint64(w.buf[:8], v)
+	_, _ = w.h.Write(w.buf[:8])
+}
+
+func (w *partHashWriter) writeString(s string) {
+	for len(s) > 0 {
+		n := copy(w.buf[:], s)
+		_, _ = w.h.Write(w.buf[:n])
+		s = s[n:]
+	}
+}
+
+func (w *partHashWriter) writeLenString(s string) {
+	w.writeUint64(uint64(len(s)))
+	w.writeString(s)
+}
+
+// writeMessagesImageSource hashes the canonical image URL vLLM derives from an
+// Anthropic Messages image block, ignoring top-level block metadata (such as
+// uuid and cache_control) and unifying url vs base64 source shapes without
+// allocating a concatenated data URL.
+func (w *partHashWriter) writeMessagesImageSource(part map[string]any) bool {
+	source, isMap := part[reqcommon.FieldSource].(map[string]any)
+	if !isMap {
+		return false
+	}
+	sourceType, _ := source[reqcommon.FieldType].(string)
+	rawURL, _ := source[reqcommon.FieldURL].(string)
+	data, _ := source[reqcommon.FieldData].(string)
+	mediaType, _ := source[reqcommon.FieldMediaType].(string)
+
+	// Mirrors reqcommon.AnthropicImageURL without allocating "data:..."+data.
+	if sourceType == reqcommon.ImageSourceTypeURL || rawURL != "" {
+		if rawURL == "" {
+			return false
+		}
+		w.writeByte('U')
+		w.writeLenString(rawURL)
+		return true
+	}
+	if data == "" {
+		return false
+	}
+	if mediaType == "" {
+		mediaType = reqcommon.DefaultImageMediaType
+	}
+	const prefix, mid = "data:", ";base64,"
+	w.writeByte('U')
+	w.writeUint64(uint64(len(prefix) + len(mediaType) + len(mid) + len(data)))
+	w.writeString(prefix)
+	w.writeString(mediaType)
+	w.writeString(mid)
+	w.writeString(data)
+	return true
+}
+
+func (w *partHashWriter) writeValue(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		w.writeByte('n')
+	case bool:
+		if val {
+			w.writeByte('t')
+		} else {
+			w.writeByte('f')
+		}
+	case string:
+		w.writeByte('s')
+		w.writeLenString(val)
+	case float64:
+		if val == 0 {
+			val = 0 // normalize -0 to 0
+		}
+		w.buf[0] = '#'
+		num := strconv.AppendFloat(w.buf[9:9], val, 'g', -1, 64)
+		binary.BigEndian.PutUint64(w.buf[1:9], uint64(len(num)))
+		_, _ = w.h.Write(w.buf[:9+len(num)])
+	case int:
+		w.buf[0] = '#'
+		num := strconv.AppendInt(w.buf[9:9], int64(val), 10)
+		binary.BigEndian.PutUint64(w.buf[1:9], uint64(len(num)))
+		_, _ = w.h.Write(w.buf[:9+len(num)])
+	case int64:
+		w.buf[0] = '#'
+		num := strconv.AppendInt(w.buf[9:9], val, 10)
+		binary.BigEndian.PutUint64(w.buf[1:9], uint64(len(num)))
+		_, _ = w.h.Write(w.buf[:9+len(num)])
+	case uint64:
+		w.buf[0] = '#'
+		num := strconv.AppendUint(w.buf[9:9], val, 10)
+		binary.BigEndian.PutUint64(w.buf[1:9], uint64(len(num)))
+		_, _ = w.h.Write(w.buf[:9+len(num)])
+	case json.Number:
+		w.writeByte('#')
+		w.writeLenString(string(val))
+	case []any:
+		w.writeByte('[')
+		w.writeUint64(uint64(len(val)))
+		for _, elem := range val {
+			if !w.writeValue(elem) {
+				return false
+			}
+		}
+	case []string:
+		w.writeByte('[')
+		w.writeUint64(uint64(len(val)))
+		for _, elem := range val {
+			w.writeByte('s')
+			w.writeLenString(elem)
+		}
+	case []map[string]any:
+		w.writeByte('[')
+		w.writeUint64(uint64(len(val)))
+		for _, elem := range val {
+			if !w.writeValue(elem) {
+				return false
+			}
+		}
+	case map[string]any:
+		w.writeByte('{')
+		w.writeUint64(uint64(len(val)))
+		if len(val) == 0 {
+			return true
+		}
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			w.writeLenString(k)
+			if !w.writeValue(val[k]) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func (w *partHashWriter) sum() [sha256.Size]byte {
+	var digest [sha256.Size]byte
+	w.h.Sum(digest[:0])
+	return digest
+}
+
+// selectEncodeRequestIndices returns the entry indices that need an encoder
+// sub-request. Entries with a render-populated Hash deduplicate on that hash.
+// When Hash is empty on a client-format request (for example a pipeline with
+// use_openai_format enabled and no render step), entries deduplicate locally on
+// the client uuid when vLLM honors it, or on a streaming SHA-256 digest of the
+// media part (canonical image source for Messages) so MultimodalEntry stays
+// free of synthetic hashes and large payloads are hashed without heap copies.
+func selectEncodeRequestIndices(
+	entries []pipeline.MultimodalEntry,
+	localIdx []int,
+	format reqcommon.APIType,
+	partsByMod map[reqcommon.Modality][]mediaPart,
+) []int {
+	if len(entries) <= 1 {
+		if len(entries) == 1 {
+			return []int{0}
+		}
+		return nil
+	}
+
+	clientFormat := format == reqcommon.APITypeChatCompletions ||
+		format == reqcommon.APITypeResponses ||
+		format == reqcommon.APITypeMessages
+
+	var emptyByMod map[reqcommon.Modality]int
+	if clientFormat {
+		for _, entry := range entries {
+			if entry.Hash == "" {
+				if emptyByMod == nil {
+					emptyByMod = make(map[reqcommon.Modality]int)
+				}
+				emptyByMod[entry.Modality]++
+			}
+		}
+	}
+
+	requestIndices := make([]int, 0, len(entries))
+	var (
+		seenHashes map[string]struct{}
+		seenUUIDs  map[modalityUUID]struct{}
+		seenParts  map[[sha256.Size]byte]struct{}
+		partHasher *partHashWriter
+	)
+
+	for i, entry := range entries {
+		if entry.Hash != "" {
+			if _, seen := seenHashes[entry.Hash]; seen {
+				continue
+			}
+			if seenHashes == nil {
+				seenHashes = make(map[string]struct{}, len(entries))
+			}
+			seenHashes[entry.Hash] = struct{}{}
+			requestIndices = append(requestIndices, i)
+			continue
+		}
+		if clientFormat && emptyByMod[entry.Modality] > 1 {
+			parts := partsByMod[entry.Modality]
+			if localIdx[i] >= 0 && localIdx[i] < len(parts) {
+				part := parts[localIdx[i]].part
+				// vLLM's Anthropic conversion ignores uuid on Messages image blocks.
+				if format != reqcommon.APITypeMessages {
+					if id, _ := part[reqcommon.FieldUUID].(string); id != "" {
+						key := modalityUUID{modality: entry.Modality, uuid: id}
+						if _, seen := seenUUIDs[key]; seen {
+							continue
+						}
+						if seenUUIDs == nil {
+							seenUUIDs = make(map[modalityUUID]struct{})
+						}
+						seenUUIDs[key] = struct{}{}
+						requestIndices = append(requestIndices, i)
+						continue
+					}
+				}
+				if partHasher == nil {
+					partHasher = &partHashWriter{}
+				}
+				partHasher.reset(entry.Modality)
+				var hashed bool
+				if format == reqcommon.APITypeMessages {
+					hashed = partHasher.writeMessagesImageSource(part)
+				} else {
+					hashed = partHasher.writeValue(part)
+				}
+				if hashed {
+					digest := partHasher.sum()
+					if _, seen := seenParts[digest]; seen {
+						continue
+					}
+					if seenParts == nil {
+						seenParts = make(map[[sha256.Size]byte]struct{})
+					}
+					seenParts[digest] = struct{}{}
+				}
+			}
+		}
+		requestIndices = append(requestIndices, i)
+	}
+	return requestIndices
 }

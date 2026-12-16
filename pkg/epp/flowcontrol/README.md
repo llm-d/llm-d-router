@@ -104,6 +104,37 @@ flowControl:
     maxBytesPerFlow: "1Mi"
 ```
 
+### Burst drain
+
+Without burst drain, the processor dispatches at most one queued request per arrival and per 1ms
+dispatch tick, which caps backlog draining at about 1,000 requests per second per replica. Burst
+drain runs whenever the saturation detector qualifies. Each tick then runs dispatch steps until one
+of these holds:
+
+* 8 steps have run.
+* The steps have run for 0.5ms. The step that crosses the budget completes, so every burst runs at
+  least one step.
+* A step dispatches nothing because the pool is saturated or the queues are empty.
+* A new request is waiting on the enqueue channel, so it is ranked before the next dispatch.
+
+Each step is a full dispatch cycle: it re-reads saturation and re-selects the band, so priority
+order and usage limits apply to every request in the burst.
+
+Bursting takes effect only when the saturation detector's dispatch reservations bound every signal
+its saturation reports, so each step sees the previous step's reservation:
+
+* `concurrency-detector` in `requests` mode qualifies. `tokens` mode does not count reservations,
+  and `hybrid` mode reports token and per-endpoint ratios that reservations do not change.
+* `max-saturation-detector` qualifies when every child qualifies. A composite that mixes a
+  qualifying child with `utilization-detector` or a non-qualifying `concurrency-detector` keeps one
+  dispatch per tick.
+* Any other detector keeps one dispatch per tick.
+
+Reservations are pool-wide, so bursting does not change pool-level accounting. Per-endpoint load
+is published by the in-flight load producer's `PreRequest`, after the request is scheduled, so
+requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
+cap bounds how many requests can be scheduled against one set of counts.
+
 ### Multiple active replicas
 
 Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue
@@ -126,7 +157,9 @@ counts other replicas' requests only through a synced in-flight load producer.
   producer, the load adds the other replicas' published values to this replica's live count. The
   other replicas' values lag by up to about two publication cycles (`syncInterval`). Requests that
   reach several replicas within that lag can be dispatched against the same free capacity, and a
-  burst that reaches every replica at once can be dispatched up to N times the pool capacity. The
+  burst that reaches every replica at once can be dispatched up to N times the pool capacity.
+  With [burst drain](#burst-drain) enabled, replicas that drain their backlogs within the same lag
+  can overshoot the same way. The
   [Redis syncer](../framework/plugins/datalayer/cross_plugin/redis/README.md) describes which peer
   values count while Redis is unreachable and when a stopped replica drops out.
 
@@ -172,6 +205,73 @@ Fixed shares have these costs:
 * Replicas that share one configuration, as in a Deployment, get equal shares. `maxConcurrency` is a
   positive integer, so the remainder of a limit that the replica count does not divide goes unused,
   and a limit lower than the replica count cannot be enforced.
+
+#### Publishing priority band demand
+
+`flowControl.crossReplica` publishes each replica's queued requests and bytes per priority band to
+the other replicas of the same EPP deployment. It takes the same fields as `dataLayer.crossReplica`
+(`syncerPluginRef`, `syncInterval`, `publishTimeout`) and is configured independently of it; both can
+reference the same syncer instance. If `syncerPluginRef` is unset, nothing is published.
+
+Any `CrossReplicaSyncer` works. The publisher calls `Set`, or `SetBatch` when the syncer
+implements it, and never deletes: a band the registry removes is idle, so its last published value
+is zero and expires after the syncer's state TTL. After each publish that wrote every band it calls
+`Get` once per band to read the peers' demand. A cycle with a failed write reads nothing, since a
+syncer can answer `Get` from a local cache while its store is unreachable, and the peer view ages
+out after five sync intervals without a read. `publishTimeout` bounds one band write, or one
+batch chunk when the syncer batches; each syncer's README describes how it applies the timeout.
+Every priority band is published on each cycle, including idle bands. Values are shared under the
+state key `flowcontrol-priorityband-demand:<namespace>/<name>`, where `<name>` is the InferencePool,
+the EPP Deployment in `--endpoint-selector` mode, or `--pool-name` (default `epp`) in file-discovery
+mode, so separate EPP deployments on one syncer do not mix their demand.
+
+```yaml
+featureGates: ["flowControl"]
+plugins:
+- type: redis-syncer
+  parameters:
+    address: redis.example:6379
+flowControl:
+  crossReplica:
+    syncerPluginRef: redis-syncer
+    syncInterval: 200ms
+    publishTimeout: 1s
+```
+
+Each replica also publishes a snapshot of all its bands under one ID, `all`, in the state key
+`flowcontrol-priorityband-snapshot:<namespace>/<name>`: per band, the requests held, the queue
+time and count of the requests dispatched, expired (`EvictedTTL`) or cancelled while queued
+(`EvictedContextCancelled`) in the last 30 s, and when the
+last one was dispatched.
+Every replica then calls `Get` on that ID once per cycle and exports the sum over the replicas,
+including bands only its peers have, as the `llm_d_epp_flow_control_replicas_*` gauges labeled with
+the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster hub scrapes one
+replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
+last values.
+
+Two plugins read the published peer band demand to coordinate dispatch across replicas:
+[`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)
+gates lower priority bands while any peer replica has higher-priority demand queued or recently
+dispatched, and [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
+counts peer dispatching requests as reservations against pool concurrency capacity. Queues,
+per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
+described above. Publish outcomes and staleness are reported under the state key by the
+[cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
+
+### Per-team QoS classes
+
+Flow control dispatches by priority band, then by fairness flow within a band. Three plugins layer
+per-team service classes onto that hierarchy:
+
+* [`qos-contract`](../framework/plugins/requesthandling/requestheader/qoscontract/README.md) maps
+  each team to a class's band priority and moves traffic outside the team's contract one class down.
+* `program-aware-fairness` with `strategy: las` shares a band between teams by least attained
+  service.
+* `latency-reporter` records TTFT and TPOT per class, prompt-length bucket and prefill/decode
+  path; latency targets are applied in PromQL.
+
+A sample is shipped at
+[`test/e2e/artifacts/config/qos-epp-config.yaml`](../../../test/e2e/artifacts/config/qos-epp-config.yaml).
 
 ### High Level Architecture
 

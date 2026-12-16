@@ -57,10 +57,11 @@ func makeMetricFamily(name string, metrics ...*dto.Metric) *dto.MetricFamily {
 // TestStringToMetricSpec determines parsing of metric's specification.
 func TestStringToMetricSpec(t *testing.T) {
 	tests := []struct {
-		name    string
-		input   string
-		want    *Spec
-		wantErr bool
+		name            string
+		input           string
+		want            *Spec
+		wantErr         bool
+		wantErrContains string
 	}{
 		{
 			name:    "empty string",
@@ -118,6 +119,52 @@ func TestStringToMetricSpec(t *testing.T) {
 				NotLabels: map[string]string{"label1": "value1"},
 			},
 			wantErr: false,
+		},
+		{
+			name:            "distinct_exclusions_for_same_label",
+			input:           `queued{state!="deferred",state!="paused"}`,
+			wantErrContains: `multiple excluded values for label "state"`,
+		},
+		{
+			name:            "empty_and_nonempty_exclusions_for_same_label",
+			input:           `queued{state!="",state!=paused}`,
+			wantErrContains: `multiple excluded values for label "state"`,
+		},
+		{
+			name:  "repeated_exclusion_with_another_label",
+			input: `queued{state!="paused",pool!="b",state!=paused}`,
+			want: &Spec{
+				Name:      "queued",
+				Labels:    map[string]string{},
+				NotLabels: map[string]string{"state": "paused", "pool": "b"},
+			},
+		},
+		{
+			name:            "distinct_exact_matches_for_same_label",
+			input:           `queued{state="deferred",state="waiting"}`,
+			wantErrContains: `multiple required values for label "state"`,
+		},
+		{
+			name:            "empty_and_nonempty_exact_matches_for_same_label",
+			input:           `queued{state="",state=waiting}`,
+			wantErrContains: `multiple required values for label "state"`,
+		},
+		{
+			name:  "repeated_exact_match_with_another_label",
+			input: `queued{state="waiting",pool="a",state=waiting}`,
+			want: &Spec{
+				Name:   "queued",
+				Labels: map[string]string{"state": "waiting", "pool": "a"},
+			},
+		},
+		{
+			name:  "exact_match_and_exclusion_for_same_label",
+			input: `queued{state="waiting",state!="paused"}`,
+			want: &Spec{
+				Name:      "queued",
+				Labels:    map[string]string{"state": "waiting"},
+				NotLabels: map[string]string{"state": "paused"},
+			},
 		},
 		{
 			name:  "multiple labels",
@@ -214,9 +261,13 @@ func TestStringToMetricSpec(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := parseStringToSpec(tt.input)
 
-			if tt.wantErr {
+			switch {
+			case tt.wantErrContains != "":
+				require.ErrorContains(t, err, tt.wantErrContains)
+				assert.ErrorContains(t, err, strconv.Quote(tt.input))
+			case tt.wantErr:
 				assert.Error(t, err, "expected error but got none")
-			} else {
+			default:
 				assert.NoError(t, err, "unexpected error from parseStringToSpec")
 				if tt.want != nil && got != nil {
 					assert.Equal(t, tt.want, got)
@@ -362,7 +413,7 @@ func TestGetMetric(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			metric, err := tt.spec.getLatestMetric(metricFamilies)
+			metric, err := tt.spec.getLatestMetric(metricFamilies, rankFilter{})
 			if tt.wantError {
 				assert.Error(t, err, "expected error but got nil")
 			} else {
@@ -432,7 +483,7 @@ func TestGetLoRAMetric(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			metric := tc.spec.getLatestMetric(tc.metricFamilies)
+			metric := tc.spec.getLatestMetric(tc.metricFamilies, rankFilter{})
 
 			if tc.spec == nil {
 				assert.Nil(t, metric)
@@ -507,6 +558,12 @@ func TestLabelsMatch(t *testing.T) {
 			want:         false,
 		},
 		{
+			name:         "missing label in metric and empty required value",
+			metricLabels: []*dto.LabelPair{{Name: proto.String("a"), Value: proto.String("b")}},
+			spec:         &Spec{Labels: map[string]string{"c": ""}},
+			want:         true,
+		},
+		{
 			name:         "value mismatch",
 			metricLabels: []*dto.LabelPair{{Name: proto.String("a"), Value: proto.String("b")}},
 			spec:         &Spec{Labels: map[string]string{"a": "c"}},
@@ -560,10 +617,10 @@ func TestNoMatchingMetricErrorIncludesLabelMatchers(t *testing.T) {
 		),
 	}
 
-	_, err := spec.getLatestMetric(families)
+	_, err := spec.getLatestMetric(families, rankFilter{})
 	require.ErrorContains(t, err, "excluded label values map[tier:0:primary]")
 
-	_, err = spec.aggregateMetric(families, aggregateSum)
+	_, err = spec.aggregateMetric(families, aggregateSum, rankFilter{})
 	require.ErrorContains(t, err, "excluded label values map[tier:0:primary]")
 }
 
@@ -713,7 +770,7 @@ func TestAggregateMetric(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.spec.aggregateMetric(families, tt.agg)
+			got, err := tt.spec.aggregateMetric(families, tt.agg, rankFilter{})
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -766,7 +823,7 @@ func TestHasPositiveValue(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			detected, ok := tt.spec.hasPositiveValue(families)
+			detected, ok := tt.spec.hasPositiveValue(families, rankFilter{})
 			assert.Equal(t, tt.wantDetected, detected, "detected")
 			assert.Equal(t, tt.wantOK, ok, "ok")
 		})

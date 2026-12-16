@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -65,6 +66,17 @@ type parameters struct {
 	// reports on the response as x-llm-d-prefiller-host-port. Empty, the default,
 	// reports nothing.
 	PrefillProfile string `json:"prefillProfile"`
+	// PrefillProfileName names the scheduling profile that runs the prefill stage. The
+	// handler reports it in the SchedulingResult so prefill-aware plugins honor a
+	// prefill profile that is not named "prefill". Empty follows PrefillProfile, which a
+	// coordinator deployment sets to the same profile; both empty leave the
+	// SchedulingResult field unset for the scheduler to default.
+	PrefillProfileName string `json:"prefillProfileName"`
+	// ReportPrefillRank reports the selected prefill endpoint's RankIndex in
+	// x-llm-d-prefiller-data-parallel-rank even when RankByHeader is false.
+	// Enable this for multi-port prefill pools (such as SGLang Rust server) when
+	// the coordinator forwards disagg_prefill_dp_rank to decode.
+	ReportPrefillRank bool `json:"reportPrefillRank,omitempty"`
 }
 
 // HeaderProfileHandlerFactory defines the factory function for HeaderProfileHandler.
@@ -77,7 +89,10 @@ func HeaderProfileHandlerFactory(name string, rawParameters *json.Decoder, _ fwk
 	}
 
 	return NewHeaderProfileHandler(params.HeaderName, params.DefaultProfile).
-		WithPrefillProfile(params.PrefillProfile).WithName(name), nil
+		WithPrefillProfile(params.PrefillProfile).
+		WithPrefillProfileName(params.PrefillProfileName).
+		WithReportPrefillRank(params.ReportPrefillRank).
+		WithName(name), nil
 }
 
 // NewHeaderProfileHandler trims and defaults both arguments, additionally
@@ -109,10 +124,12 @@ func NewHeaderProfileHandler(headerName, defaultProfile string) *HeaderProfileHa
 // there's nothing to choose or the header is missing/blank; an unrecognized header value
 // is still an error.
 type HeaderProfileHandler struct {
-	typedName      fwkplugin.TypedName
-	headerName     string
-	defaultProfile string
-	prefillProfile string
+	typedName          fwkplugin.TypedName
+	headerName         string
+	defaultProfile     string
+	prefillProfile     string
+	prefillProfileName string
+	reportPrefillRank  bool
 }
 
 // TypedName returns the type and name tuple of this plugin instance.
@@ -130,6 +147,31 @@ func (h *HeaderProfileHandler) WithName(name string) *HeaderProfileHandler {
 // response. An empty or blank name disables the report.
 func (h *HeaderProfileHandler) WithPrefillProfile(name string) *HeaderProfileHandler {
 	h.prefillProfile = strings.TrimSpace(name)
+	return h
+}
+
+// WithPrefillProfileName sets the profile this handler reports in the SchedulingResult
+// as the request's prefill stage.
+func (h *HeaderProfileHandler) WithPrefillProfileName(name string) *HeaderProfileHandler {
+	h.prefillProfileName = strings.TrimSpace(name)
+	return h
+}
+
+// resultPrefillProfileName is the prefill profile name ProcessResults reports:
+// prefillProfileName when configured, else prefillProfile, which a coordinator
+// deployment sets to the profile that runs prefill. Empty leaves the field unset and the
+// scheduler fills in the default.
+func (h *HeaderProfileHandler) resultPrefillProfileName() string {
+	if h.prefillProfileName != "" {
+		return h.prefillProfileName
+	}
+	return h.prefillProfile
+}
+
+// WithReportPrefillRank controls whether ResponseHeader reports RankIndex in
+// x-llm-d-prefiller-data-parallel-rank for multi-port prefill endpoints.
+func (h *HeaderProfileHandler) WithReportPrefillRank(enabled bool) *HeaderProfileHandler {
+	h.reportPrefillRank = enabled
 	return h
 }
 
@@ -226,6 +268,7 @@ func (h *HeaderProfileHandler) ProcessResults(_ context.Context, request *fwksch
 	return &fwksched.SchedulingResult{
 		ProfileResults:     profileResults,
 		PrimaryProfileName: profileName,
+		PrefillProfileName: h.resultPrefillProfileName(),
 	}, nil
 }
 
@@ -242,12 +285,21 @@ func (h *HeaderProfileHandler) ResponseHeader(_ context.Context, request *fwksch
 	if request.SchedulingResult.PrimaryProfileName != h.prefillProfile {
 		return
 	}
-	hostPort, _ := metadata.ServedEndpoint(response.ReqMetadata)
-	if hostPort == "" && targetEndpoint != nil {
-		hostPort = net.JoinHostPort(targetEndpoint.GetIPAddress(), targetEndpoint.GetPort())
+	served, _ := metadata.ServedEndpoint(response.ReqMetadata)
+	hostPort := served
+	var targetHostPort string
+	if targetEndpoint != nil {
+		targetHostPort = net.JoinHostPort(targetEndpoint.GetIPAddress(), targetEndpoint.GetPort())
+		if hostPort == "" {
+			hostPort = targetHostPort
+		}
 	}
 	if hostPort == "" {
 		return
 	}
 	response.Headers[routing.PrefillEndpointHeader] = hostPort
+	if targetEndpoint != nil && (served == "" || served == targetHostPort) &&
+		(targetEndpoint.RankByHeader || h.reportPrefillRank) && targetEndpoint.RankIndex >= 0 {
+		response.Headers[routing.PrefillDataParallelRankHeader] = strconv.Itoa(targetEndpoint.RankIndex)
+	}
 }

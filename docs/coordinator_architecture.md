@@ -55,6 +55,7 @@ absorb further processing modes as they are added.
   - [RequestContext](#requestcontext)
   - [x-llm-d-epp-profile routing](#x-llm-d-epp-profile-routing)
 - [EPP integration](#epp-integration)
+  - [Caller fields](#caller-fields)
   - [Per-phase scheduling profiles](#per-phase-scheduling-profiles)
   - [Decode disaggregation deciders](#decode-disaggregation-deciders)
   - [Conditional decode handshake](#conditional-decode-handshake)
@@ -78,6 +79,7 @@ absorb further processing modes as they are added.
   - [Connector selection](#connector-selection)
   - [Should the coordinator use the tokens-in format?](#should-the-coordinator-use-the-tokens-in-format)
   - [Worker protocol for `/inference/v1/generate`](#worker-protocol-for-inferencev1generate)
+  - [Step re-runs](#step-re-runs)
   - [The built-in steps](#the-built-in-steps)
   - [Adding a step to the pipeline](#adding-a-step-to-the-pipeline)
 - [References](#references)
@@ -139,7 +141,8 @@ phase via the [Endpoint Picker protocol](https://github.com/kubernetes-sigs/gate
 (`ext_proc`). `conditional-decode` tries decode first, optimistically, before running
 encode or prefill at all: if the chosen decode pod already has what it needs (e.g. the
 prompt is already cached), it serves the request directly and the full pipeline never
-runs. Only if decode responds `412 Precondition Failed` does the Coordinator fall back
+runs. Only if the answer is a cache miss (see
+[communication.md](communication.md#response-handling)) does the Coordinator fall back
 to the full `encode → prefill → decode` cascade — which is also how a request with
 multiple multimedia entries fans encode out in parallel, one call per entry.
 
@@ -173,16 +176,16 @@ sequenceDiagram
     Note over Coordinator,Decode: conditional-decode — try decode alone first
     Coordinator->>Gateway: Call (x-llm-d-epp-profile: decode)
     Gateway->>EPP: ext_proc: pick pod (profile=decode)
-    EPP-->>Gateway: Chosen decode pod
-    Gateway->>Decode: Forward request
 
     alt Decode can serve the request
+        EPP-->>Gateway: Chosen decode pod
+        Gateway->>Decode: Forward request
         Decode-->>Gateway: 200 OK (tokens)
         Gateway-->>Coordinator: Response
         Coordinator-->>Client: Final response
     else Decode cannot serve it (e.g. no KV cache for this prompt)
-        Decode-->>Gateway: 412 Precondition Failed
-        Gateway-->>Coordinator: 412
+        EPP-->>Gateway: 204 No Content, request not forwarded
+        Gateway-->>Coordinator: 204
         Note over Coordinator: Fall back to the full pipeline
 
         opt request has multimodal entries
@@ -223,13 +226,51 @@ completions prompt is already a token array). See
 
 | Component | Path | Responsibility |
 | :---- | :---- | :---- |
-| Entry server | [pkg/coordinator/server/](../pkg/coordinator/server/) | chi server, TLS unless `secure_serving` is false. Accepts `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`. It builds the `RequestContext`, runs the pipeline, exposes `/healthz` and `/readyz`, and passes any other path through to the gateway. |
+| Entry server | [pkg/coordinator/server/](../pkg/coordinator/server/) | chi server, TLS unless `secure_serving` is false. Accepts `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, and `/vllm.Inference/GenerateStream`. It builds the `RequestContext`, runs the pipeline, exposes `/healthz` and `/readyz`, and forwards [allowed passthrough paths](api-routing.md#client-http-paths) to the gateway. |
 | Pipeline | [pkg/coordinator/pipeline/](../pkg/coordinator/pipeline/) | The `Step` abstraction, the ordered executor, the step registry, and the `RequestContext`. |
 | Steps | [pkg/coordinator/steps/](../pkg/coordinator/steps/) | The built-in steps. Each registers itself with the pipeline registry in an `init()` function. |
-| Gateway client | [pkg/coordinator/gateway/](../pkg/coordinator/gateway/) | HTTP client with a keep-alive pool to the configured Inference Gateway, path/format helpers, and the `x-llm-d-epp-profile` header constants. |
+| Gateway client | [pkg/coordinator/gateway/](../pkg/coordinator/gateway/) | HTTP client with a keep-alive pool to the configured Inference Gateway, request signing, empty-5xx detection, log redaction, and the `x-llm-d-epp-profile` header constants. |
 | Connectors | [pkg/coordinator/connectors/](../pkg/coordinator/connectors/) | KV and EC transfer protocols. Selected by name at config time; control the `kv_transfer_params` / `ec_transfer_params` wire shapes. |
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
+
+### Pod-local vLLM frontend
+
+With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
+the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
+to the [vLLM Rust frontend](../config/manifests/vllm/patch-vllm-frontend.yaml)
+at `frontend_addr`. The frontend tokenizes the prompt
+and formats the HTTP response. Media requests, token-array completions,
+`/inference/v1/generate` and native gRPC requests enter the pipeline directly.
+
+Remote generation requires [vLLM v0.35.0](https://github.com/vllm-project/vllm/pull/70224)
+or later. `/v1/messages` requires a frontend build that includes
+[vllm#64998](https://github.com/vllm-project/vllm/pull/64998).
+
+`gateway.timeout` (60s by default) also limits how long the coordinator waits
+for frontend response headers. For non-streaming requests, this includes
+generation time.
+
+Both addresses use distinct ports on `127.0.0.1`. Set the frontend's
+`--remote-generation-url` to `http://<callback_addr>`. This private listener
+runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
+Only the public request contributes to request metrics.
+
+The coordinator does not associate the callback with the original HTTP
+request. Callers cannot rely on the client request ID, fairness and priority
+headers, or trace context reaching the worker. See
+[#4829](https://github.com/llm-d/llm-d-router/issues/4829).
+
+The gateway must route both methods to the workers over HTTP/2 gRPC.
+Point the `InferencePool` at the workers' gRPC listener. For prefix-aware
+scheduling, the EPP needs `vllminference-parser` to extract token IDs from
+generation requests. Allowlisting the methods alone permits passthrough
+without parsing the payload.
+
+Use the frontend's `/health_generate` as its readiness probe. It watches
+`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
+until public requests finish draining.
 
 ## Request lifecycle
 
@@ -237,7 +278,7 @@ completions prompt is already a token array). See
    parses it into a `map[string]any`, extracts `model` and `stream`, assigns or reuses
    the request ID, and constructs a `RequestContext`. Malformed input is rejected before
    the pipeline runs: an unreadable body or invalid JSON returns `400 Bad Request`, and a
-   body exceeding the fixed built-in size limit returns `413 Request Entity Too Large`.
+   body exceeding `server.max_request_body_size` (default 64 MB) returns `413 Request Entity Too Large`.
 2. The server calls `pipeline.Execute(ctx, reqCtx)`.
 3. [pkg/coordinator/pipeline/pipeline.go](../pkg/coordinator/pipeline/pipeline.go) runs each step in order. A
    step returning an error aborts the request, and the server maps the error to a
@@ -245,6 +286,9 @@ completions prompt is already a token array). See
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
+   - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
+     the render service) returns `503 Service Unavailable` with a message that names the
+     step's service;
    - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
@@ -288,13 +332,43 @@ request. Client-provided values of the coordinator-owned headers are discarded: 
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
 `x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
-and answers `Prefer: if-available`, the `conditional-decode` step's signal, with 412 on
-any other leg. The same headers are removed from the upstream response before it
+and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
+forwarding the request on any leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
-A client-provided `kv_transfer_params` body field is dropped on the inference routes,
-which parse the body, because it names the pod a model server pulls KV from and
-`p2p-source-producer` treats a request that carries `remote_prefiller` as a decode request.
-The passthrough forwards the body verbatim, so the field reaches EPP on every other path.
+A client-provided `x-render-fingerprint` is discarded on the pipeline and on the
+passthrough, because workers and EPP read the value that a Loopback frontend sidecar
+sends.
+The inference routes parse the body and drop client copies of router-owned fields.
+The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
+every inference route, and the top-level `bootstrap_host`, `bootstrap_port`, and
+`bootstrap_room` that an SGLang decode worker reads. The fields name the pod a model
+server pulls KV blocks or encoder outputs from, and `p2p-source-producer` treats a request
+that carries `remote_prefiller` as a decode request.
+A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
+`kv_cache_report_mode` from `vllm_xargs`, `sampling_params.extra_args`, and
+`sampling_params.vllm_xargs`, so the coordinator drops those copies too.
+On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
+`/v1/responses`) the coordinator also drops `prompt_token_ids`,
+`prompt_render_fingerprint`, `render_fingerprint`, and `input_ids`, because a worker uses
+client token IDs in place of the chat template.
+With `server.body_fields_sanitization_policy: reject`, a text request that carries one of
+these fields gets HTTP 400 (the default is `strip`). Setting `trustCaller` preserves
+caller-supplied fields when a trusted ingress sits in front of the coordinator. The token
+routes keep client token IDs under `strip` and `reject`.
+Under `strip` and `reject`, the passthrough forwards the body verbatim and sets
+`x-llm-d-unsanitized-body: true`. That header instructs EPP to sanitize passthrough
+requests even when EPP sets `requestHandler.bodyFieldsSanitizationPolicy: trustCaller`,
+and EPP removes the header before forwarding to the worker.
+[Caller fields](#caller-fields) describes the EPP setting for pipeline calls.
+A model server serves admin RPCs on its generation port (`vllm.Control`, and `Abort` on
+`sglang.api.v1.SglangService`). The passthrough treats a request as gRPC when it carries a
+gRPC `content-type`, or `te: trailers` on a `/package.Service/Method` path suffix. It forwards a
+gRPC call only for a health check (`/grpc.health.v1.Health/Check`,
+`/grpc.health.v1.Health/Watch`, `/sglang.api.v1.SglangService/HealthCheck`,
+`/vllm.grpc.engine.VllmEngine/HealthCheck`) or a method in `server.grpc_allowed_methods`,
+and answers every other gRPC method with `PERMISSION_DENIED`. Passthrough traffic routes
+through the gateway to the EPP, so each method in `server.grpc_allowed_methods` must also
+appear in `requestHandler.grpcAllowedMethods` on the EPP unless an EPP parser claims it.
 The pipeline can allowlist response headers with `forward_response_headers`;
 values returned by any response-producing step are stored on the request context
 for later requests. A fan-out step selects the most frequent value for each
@@ -306,8 +380,8 @@ so client-provided values are not sent upstream.
 Every coordinator-to-worker call carries an `x-llm-d-epp-profile` header (`encode`, `prefill`, or
 `decode`) so the EPP can run the matching scheduling profile and pick the correct pod. The constants live in
 [pkg/coordinator/gateway/paths.go](../pkg/coordinator/gateway/paths.go). For encode and prefill, the request
-path is either the client's original OpenAI path or the internal `/inference/v1/generate` path, depending on
-`use_openai_format` (see [Configuring the pipeline](#configuring-the-pipeline)); decode and conditional-decode
+path is either the client's original API path or the internal `/inference/v1/generate` path, depending on
+`worker_format` (see [Configuring the pipeline](#configuring-the-pipeline)). Decode and conditional-decode
 always forward on the client's original path regardless of that setting. Other
 paths can be added later as new protocols are supported.
 
@@ -316,6 +390,118 @@ paths can be added later as new protocols are supported.
 The Endpoint Picker (EPP) selects the concrete vLLM pod for a request through the GAIE
 [endpoint picker protocol](https://github.com/kubernetes-sigs/gateway-api-inference-extension/tree/main/docs/proposals/004-endpoint-picker-protocol). The coordinator never addresses pods directly: it sends each
 phase call to the configured gateway, and the EPP picks the pod for that phase.
+
+### Caller fields
+
+The coordinator writes `kv_transfer_params` into the prefill and decode requests that it
+sends through the gateway, and `ec_transfer_params` for a multimodal request. On gRPC
+workers it writes the same data as `kv.kv_transfer_params` and `kv.ec_transfer_params`
+on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`. With
+`forward_prompt_token_ids`, a request also carries
+`kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
+an external client and drops these fields (along with `kv.kv_transfer_params_json`
+and `kv.ec_transfer_params_json` on `vllm.Inference`).
+
+Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
+Coordinator-written fields while continuing to sanitize direct client requests
+and passthrough traffic.
+
+On the Coordinator, set `gateway.auth_secret_file` (or `gateway.auth_secret_env`):
+
+```yaml
+gateway:
+  auth_secret_file: /etc/llm-d/caller-auth/secret
+```
+
+On the EPP, set `requestHandler.trustedCallerAuth` to read the same secret:
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+  trustedCallerAuth:
+    secretFile: /etc/llm-d/caller-auth/secret
+    # maxClockSkew: 60s
+```
+
+The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
+(`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
+the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
+Passthrough requests, gRPC `encode` legs, and gRPC `conditional-decode` probes
+omit the body-fields signature. The EPP verifies that signature only when
+router-owned fields appear in the body and removes the header before forwarding
+upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
+downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
+cannot verify the Coordinator signature. The EPP verifies HTTP, Vertex AI, and
+native gRPC (`vllm.Inference`, `sglang.api.v1`) routes.
+
+Use printable keys of at least 32 bytes, for example from
+`openssl rand -base64 32` or `openssl rand -hex 32`. Do not use raw random bytes,
+because both components split the secret on newlines and trim whitespace on each
+line.
+
+Both components read the secret once at startup. They accept newline-separated
+keys: the first line signs, and each line verifies. To rotate a key without
+downtime, run these steps in order and wait for each rollout to become ready
+before the next Secret edit:
+
+1. Append the new key as the second line, then roll out the EPPs.
+2. Move the new key to the first line, then roll out the Coordinators.
+3. Remove the old key, then roll out the EPPs.
+
+When only the Coordinator can send requests to the gateway or standalone proxy
+in front of this EPP, set `requestHandler.bodyFieldsSanitizationPolicy` to
+`trustCaller`. This mode needs no shared secret:
+
+```yaml
+requestHandler:
+  bodyFieldsSanitizationPolicy: trustCaller
+```
+
+With a built-in config of the Helm charts, the chart value
+`router.epp.bodyFieldsSanitizationPolicy: trustCaller` writes this setting.
+
+Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the fields
+before the request reaches the worker and logs a one-time warning per distinct
+failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
+is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
+verification by `check` and `reason`. `check` is `body_fields` for
+`x-llm-d-trusted-caller-auth` and `routing_headers` for
+`x-llm-d-trusted-routing-auth`. `reason` is `missing`, `malformed`, `expired`,
+or `invalid`.
+Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
+sanitizes them under both modes.
+
+### Rollout revision proofs
+
+When a phase relays values captured through `pipeline.forward_response_headers`
+and Coordinator signing is configured, the Coordinator sends
+`x-llm-d-trusted-routing-auth`. The proof covers the forwarded header names and
+values, the request profile, and the SHA-256 digest of the wire body. An unsigned
+gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
+wire body when it attaches a routing proof. It continues to omit the
+body-fields signature.
+
+On shared ingress, the EPP preserves the rollout revision pin only when
+`requestHandler.trustedCallerAuth` verifies a proof covering the configured
+revision header and value. Under `strip` and `reject`, a missing verifier or
+missing or invalid proof makes the Director drop the revision header and leave
+revision selection to the screener. For a dedicated ingress that external
+clients cannot reach, `trustCaller` preserves the revision pin without a proof.
+The Director strips the pin from requests marked as unsanitized passthrough in
+either mode.
+
+Upgrade the Coordinator first to preserve pins during the rollout. Older EPPs
+continue to use the forwarded revision header and can also pass the new proof
+metadata through to workers if the downstream path leaves the proof header
+intact. The upgraded EPP strips that proof before forwarding upstream,
+including when it acts as a hub for another EPP.
+
+If the EPP upgrades first, it drops pins from older Coordinators on shared
+ingress until the Coordinators send valid proofs. This can leave prefill and
+decode on different revisions. For a rollback, roll back the EPPs that receive
+phase calls first, then the Coordinators. During that interval, older EPPs can
+again forward proof metadata to workers.
 
 ### Per-phase scheduling profiles
 
@@ -401,26 +587,37 @@ The coordinator's `conditional-decode` step is the implemented mechanism for the
 decode serve this directly" question. The step sends the decode request with the HTTP
 `Prefer: if-available` header:
 
-- The decode worker serves the request directly when it can (cache available). The
-  response (SSE or JSON) is streamed back to the client and the pipeline stops.
-- When it cannot, the worker returns `412 Precondition Failed`. The coordinator treats
-  the 412 as a cache miss, swallows it, and continues the pipeline to encode, prefill,
-  and decode.
+- The decode worker serves the request directly when the router's gate allows it, for
+  example because the prompt is cached or too short to disaggregate; the worker computes
+  any missing prefill itself. The response (SSE or JSON) is streamed back to the client
+  and the pipeline stops.
+- Otherwise the router answers `204 No Content` and forwards nothing. The coordinator
+  treats the 204 as a cache miss, swallows it, and continues the pipeline to encode,
+  prefill, and decode.
 
-The coordinator captures the 412 response headers listed in `forward_response_headers`
-and sends them on the later phases, as it does for encode and prefill responses. Hints in
-the 412 body are not consumed.
+The coordinator captures the 204 response headers listed in `forward_response_headers`
+and sends them on the later phases, as it does for encode and prefill responses.
 
-The 412 is enforced router-side by the `prefix-based-pd-decider` plugin's conditional-decode
-gate when configured. When no gate plugin is configured, the router still returns 412 by
-default for any `Prefer: if-available` request so a missing gate surfaces as the coordinator's
-cache-miss fallback rather than a silent forward. See
+The 204 is answered router-side by the `prefix-based-pd-decider` plugin's conditional-decode
+gate when configured. The router does not count it as an error: the request ends with
+`outcome="deferred"`, `reason="cache_miss"` in `llm_d_epp_request_outcome_total`, stays out of
+`llm_d_epp_request_error_total`, and its span status is not set to Error.
+
+When no gate plugin is configured, the router returns `412 Precondition Failed` for any
+`Prefer: if-available` request and counts it as an error, because the configuration is
+wrong. The coordinator also treats that 412 as a cache miss, so the request runs the full
+pipeline instead of a silent forward, and it logs a warning for each such probe. See
 [disaggregation.md](disaggregation.md#prefix-based-pd-decider) for configuration.
+
+**Upgrade the coordinator before the router.** A coordinator whose `conditional-decode`
+step accepts only 412 as a cache miss handles the 204 as a served response: it returns an
+empty response to the client and does not run the full pipeline. Coordinator releases up
+to and including v1.1.0 accept only 412.
 
 `conditional-decode` is not supported with `kv-sglang`. The step sends the decode
 request without bootstrap fields, and an SGLang decode server rejects such a request
 with HTTP 400 instead of serving it. When the router forwards the request (the gate
-does not answer 412), the client gets that error. The coordinator does not reject the
+does not answer 204), the client gets that error. The coordinator does not reject the
 combination at startup. When `kv_connector` is `kv-sglang`, leave the step out and keep
 the `prefill` step. Every request then runs remote prefill and a KV transfer, including
 short or already-cached prompts.
@@ -432,9 +629,20 @@ requests therefore runs `prefill` and `decode` on every gRPC Generate request. T
 
 On `POST /vllm.Inference/Generate` and `POST /vllm.Inference/GenerateStream`, the
 coordinator runs `conditional-decode`, `encode`, `prefill`, and `decode` in sequence
-over HTTP/2 gRPC. On `conditional-decode`, the coordinator sends `Prefer: if-available`
-to decode and treats HTTP `412` or gRPC `FAILED_PRECONDITION` as a cache miss. On a
-miss, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
+over HTTP/2 gRPC. `encode` and `prefill` call the worker's unary `Generate`.
+`conditional-decode` and `decode` call `GenerateStream` for streaming clients. For a
+client that asks for one response, they call `Generate`, unless the pipeline sets
+`force_stream`: then they call `GenerateStream` and merge the stream frames into one
+`GenerateResponse` before replying. The merge reserves bytes from
+`force_stream_buffer_size`, sized from `max_new_tokens` and `num_sequences` and capped by
+`force_stream_max_request_size`; a request that does not fit, or whose response options
+ask for prompt token ids, logprobs, or candidates, calls `Generate`. A merge that outgrows
+its reservation fails the request. On `conditional-decode`, the coordinator sends `Prefer: if-available`
+to decode. The router's cache-miss answer (HTTP 204, or 412 without a gate plugin) reaches a
+gRPC request as the gRPC status `FAILED_PRECONDITION`. The coordinator treats that status,
+or a bare HTTP cache-miss status (see
+[communication.md](communication.md#response-handling)), as a deferral. On a
+deferral, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
 step runs only when the request carries `media` items. The `render`,
 `replace-media-urls`, and `async-broker` steps do nothing on native `vllm.Inference`
 gRPC paths.
@@ -451,12 +659,14 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | Connector | llm-d-router sidecar equivalent | Protocol |
 | :---- | :---- | :---- |
 | `kv-nixl` | `nixlv2` | NIXL P2P RDMA: prefill stores KV for remote decode; decode pulls it via `remote_engine_id` / `remote_block_ids` / `remote_host` / `remote_port`. |
-| `kv-sglang` | `sglang` | SGLang bootstrap: `bootstrap_host`, `bootstrap_port`, `bootstrap_room`. |
+| `kv-sglang` | `sglang` | SGLang bootstrap: `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, and optional `disagg_prefill_dp_rank`. |
 | `kv-shared-storage` | `shared-storage` | Shared filesystem / object store: prefill writes KV, decode reads it; no transfer descriptor on the wire. |
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods defaults to 8998 and can be
-overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. The value
+overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. Under
+`SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API HTTP port
+instead of 8998, so set `SGLANG_BOOTSTRAP_PORT` to match `--port`. The value
 is read once on the first prefill request that uses the connector; a non-integer value is
 rejected in favor of the default and logged at error level.
 
@@ -478,6 +688,17 @@ plugins:
     prefillProfile: prefill
 ```
 
+For multi-rank SGLang prefill pools (port-per-rank on `sglang-server`), set
+`SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1` on SGLang prefill pods. That setting
+makes each prefill rank register its `bootstrap_room` on the bootstrap server instead of
+rejecting requests whose room does not match `bootstrap_room % dp_size`. The coordinator
+sets `bootstrap_host` to `127.0.0.1` on the prefill leg so SGLang accepts the disaggregated
+request and reaches its local bootstrap server on single-node IPv4 pods, then sets the
+real prefill pod IP on decode from `x-llm-d-prefiller-host-port`. Set
+`reportPrefillRank: true` on `header-profile-handler` so the prefill EPP echoes
+`x-llm-d-prefiller-data-parallel-rank`. The coordinator forwards that rank as
+`disagg_prefill_dp_rank` on the decode request so decode skips the bootstrap lookup.
+
 The `prefill` step reads the header, strips it from client responses, and fails the
 request before decode is sent when a prefill response omits it. See the
 [header-profile-handler README](../pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/README.md#reporting-the-prefill-pod-to-the-coordinator).
@@ -497,8 +718,9 @@ and the decode request names the prefill pod with it. A prefill response without
 header, or with a value that is not a `host:port` with a TCP port, fails the request
 before decode is sent.
 
-`p2p-source-producer` writes the prefill pod's P2P address only when its
-`prefillProfileName` parameter (default `prefill`) names the profile the prefill EPP ran,
+`p2p-source-producer` writes the prefill pod's P2P address only when the prefill profile
+name it resolves (its `prefillProfileName` parameter, else the name in the scheduling
+result, else `prefill`) names the profile the prefill EPP ran,
 which `header-profile-handler` picks from `x-llm-d-epp-profile: prefill`. See
 [Prefill profile name](../pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/README.md#prefill-profile-name).
 
@@ -525,10 +747,10 @@ On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-st
 `kv-offloading`, `ec-nixl`, and `ec-shared-storage`. Wire helpers in
 [pkg/common/grpc/vllm/vllmwire](../pkg/common/grpc/vllm/vllmwire) drop client
 `kv_transfer_params` and `ec_transfer_params` and preserve `cache_salt` and
-`bypass_prefix_cache`. The coordinator sends full `media` items (`MediaAll`) on `encode`
-and on `prefill` when `encode` does not run. It sends metadata-only `media` items
-(`MediaMetadataOnly`) on `prefill` after `encode` and strips all `media` items
-(`MediaNone`) on `decode` after `prefill` and on `conditional-decode` probes. Both
+`bypass_prefix_cache`. The coordinator sends full `media` items (`MediaAll`) on `encode`,
+on `conditional-decode` probes, and on `prefill` and `decode` when `encode` does not run.
+It sends metadata-only `media` items (`MediaMetadataOnly`) on `prefill` after `encode` and
+strips all `media` items (`MediaNone`) on `decode` when both `encode` and `prefill` ran. Both
 `encode` and `prefill` call unary `Generate` with `max_new_tokens=1` and
 `min_new_tokens=0` and read transfer descriptors from `FinishInfo`. When prefill reports
 cached tokens, the coordinator overwrites `FinishInfo.num_cached_tokens` on the terminal
@@ -647,13 +869,17 @@ type Step interface {
   `reqCtx.ResponseWriter`, or the client is gone). A step that has written an error
   response itself returns a `pipeline.ResponseWrittenError` instead, so the request still
   counts as failed.
+- A step that gets a retryable upstream failure can ask the pipeline to run it again.
+  While `reqCtx.CanRerunStep()` is true, and before the step writes to
+  `reqCtx.ResponseWriter`, it returns a `pipeline.StepRerunError`. See
+  [Step re-runs](#step-re-runs).
 - A response-producing step writes the client response to `reqCtx.ResponseWriter`,
   typically by proxying the upstream response with `httputil.ReverseProxy` set to
   `FlushInterval: -1`, which forwards each write immediately (SSE chunks stream through; a
   non-streaming JSON response passes through as one body). A terminal step like `decode`
   returns `nil`, since it is the last step; a non-terminal step that has fully served the
-  response returns `ErrPipelineDone` to skip the remaining steps (the `conditional-decode`
-  cache hit). `decode` and `conditional-decode` are the reference implementations.
+  response returns `ErrPipelineDone` to skip the remaining steps (a served
+  `conditional-decode` probe). `decode` and `conditional-decode` are the reference implementations.
 
 A step is constructed by a `StepFactory`:
 
@@ -720,21 +946,23 @@ func (s *ExampleStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 }
 ```
 
-Because the file lives in `pkg/steps`, its `init()` runs whenever the binary imports the
-package (the entrypoint already does, via `cmd/coordinator/main.go`). No central list to
-edit: registration is the only wiring step.
+Because the file lives in `pkg/coordinator/steps`, its `init()` runs whenever the binary
+imports the package (the entrypoint `cmd/coordinator/main.go` already does, via
+`pkg/coordinator/pipeline/builder`). No central list to edit: registration is the only
+wiring step.
 
 ### Parameter parsing notes
 
 - Config values arrive as `map[string]any` decoded by viper. Integers decode as `int`,
   booleans as `bool`, durations as `string` (parse with `time.ParseDuration`), strings
   as `string`. Type-assert defensively and supply a default when the key is absent.
-- Connector names (`kv_connector`, `ec_connector`) and `use_openai_format` are injected
-  into every step's `params` by the entrypoint before the factory runs (see below), so a
-  step can read them without the operator repeating them per step. The constants are
-  `steps.ParamKVConnector` and `steps.ParamECConnector`.
+- Connector names (`kv_connector`, `ec_connector`) are injected into every step's
+  `params` by the builder before the factory runs, and `worker_format` is injected
+  into `encode` and `prefill` params when unset. The connector constants are
+  `steps.ParamKVConnector` and `steps.ParamECConnector`, and the format constant is
+  `config.ParamWorkerFormat`.
 - Shared parsing helpers live in [pkg/coordinator/steps/utils.go](../pkg/coordinator/steps/utils.go)
-  (`parseUseOpenAIFormat`, `resolveFormat`, `buildPrefillMMFeatures`, `copyBody`,
+  (`parseWorkerFormat`, `resolveFormat`, `buildPrefillMMFeatures`, `copyBody`,
   `coerceParamsMap`). Reuse them rather than re-implementing.
 
 ### Dependency injection
@@ -746,11 +974,11 @@ The registry passes the shared gateway client to every `StepFactory` alongside i
 func Build(typeName string, gwClient *gateway.Client, params map[string]any) (Step, error)
 ```
 
-The four Gateway-facing steps (`encode`, `prefill`, `decode`, `conditional-decode`) keep
-the `gwClient` and reject a nil client; a step that does not call the gateway (`render`,
-`replace-media-urls`) takes the argument as `_` and ignores it. Any other dependency that
-is not config is resolved inside the factory (for example, KV/EC connectors are looked up
-by name; see [Using a connector from a step](#using-a-connector-from-a-step)).
+The five Gateway-facing steps (`encode`, `prefill`, `decode`, `conditional-decode`,
+`omni-stage`) keep the `gwClient` and reject a nil client; a step that does not call
+the gateway (`async-broker`, `render`, `replace-media-urls`) takes the argument as `_`
+and ignores it. Any other dependency that is not config is resolved inside the factory
+(for example, KV/EC connectors are looked up by name; see [Using a connector from a step](#using-a-connector-from-a-step)).
 
 ### Using a connector from a step
 
@@ -773,7 +1001,7 @@ switch; the decode/prefill/encode steps pick it up by name with no further chang
 
 ### Tests
 
-Tests in `pkg/steps` describe each step's contract. Add a table-driven test next to the
+Tests in `pkg/coordinator/steps` describe each step's contract. Add a table-driven test next to the
 new step covering its parameter validation and its `Execute` behavior, mirroring the
 existing `*_test.go` files. Run `make presubmit` (or the targeted package test) and
 confirm the output before claiming the step works.
@@ -802,11 +1030,14 @@ gateway:              # outbound client to the Inference Gateway
   idle_conn_timeout: 90s
   timeout: 60s
 
-pipeline:             # connector defaults + ordered steps
+pipeline:             # connector defaults, force-stream settings + ordered steps
   kv_connector: kv-shared-storage
   ec_connector: ec-shared-storage
-  use_openai_format: true
+  worker_format: passthrough
   worker_protocol: http
+  force_stream: false                   # decode and conditional-decode; see coordinator.yaml
+  force_stream_buffer_size: 1GiB
+  force_stream_max_request_size: 256KiB
   steps:
     - type: <step-type>
       params: { ... }
@@ -819,7 +1050,7 @@ order in the file is the execution order; there is no implicit reordering.
 
 Any key can be overridden by an environment variable prefixed `COORDINATOR_`, with `.`
 replaced by `_` (viper `AutomaticEnv`). The env value wins over the YAML value. The
-documented example is `COORDINATOR_PIPELINE_USE_OPENAI_FORMAT`. The CLI flag `-v` overrides
+documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. The CLI flag `-v` overrides
 `log_level`.
 
 ### Connector selection
@@ -839,29 +1070,29 @@ single step may override the default in its own `params` (`kv_connector:` /
 
 ### Should the coordinator use the tokens-in format?
 
-`pipeline.use_openai_format` selects the wire format for the encode and prefill steps
-(the steps that choose their upstream endpoint by format). Decode and conditional-decode
-always forward on the client's original path and are unaffected by this setting:
+`pipeline.worker_format` selects the wire format for the `encode` and `prefill` steps.
+Decode and conditional-decode always forward on the client's original path and ignore
+this setting.
 
-- `true` (default): forward the client's original path (`/v1/chat/completions`,
+- `passthrough` (default): forward on the client's original path (`/v1/chat/completions`,
   `/v1/completions`, `/v1/responses`, `/v1/messages`).
-- `false`: the tokens-in format. Rewrite to the internal `/inference/v1/generate`
-  token-array endpoint, sending `token_ids` and `features` (including `kwargs_data`)
-  directly in the body.
+- `tokens`: rewrite to the internal `/inference/v1/generate` token-array endpoint and
+  send `token_ids` and `features` (including `kwargs_data`) in the body.
 
-`encode` and `prefill` can each override the global with `use_openai_format:` in
-their own `params`. The exact bodies per format are in [communication.md](communication.md).
+`encode` and `prefill` can override the pipeline value with `worker_format` in their own
+`params`. The legacy boolean key `use_openai_format` (`true` maps to `passthrough`,
+`false` maps to `tokens`) is deprecated and remains accepted as a compatibility alias.
+See [communication.md](communication.md) for the exact bodies per format.
 
-`false` requires a `render` step in the pipeline: render produces the token IDs the
-tokens-in format sends, so the coordinator fails to start when `false` is set without a
-`render` step configured.
+`tokens` requires a `render` step in the pipeline. The `render` step produces the token
+IDs that the tokens-in format sends, so the coordinator fails to start when `tokens` is
+configured without a `render` step.
 
-The tokens-in path (`false`) is **experimental**. It is the intended direction (a native
+The tokens-in path (`tokens`) is **experimental**. It is the intended direction (a native
 tokens-in endpoint, no re-tokenization), but the `/inference/v1/generate` endpoint is
 relatively new and, as shown in [Format tradeoff](#format-tradeoff), its request bodies
 carry the full preprocessor output and grow sharply with image resolution. The
-OpenAI-format path (`true`) remains the tested default until those limitations are
-addressed.
+`passthrough` path remains the tested default until those limitations are addressed.
 
 #### Format tradeoff
 
@@ -908,22 +1139,65 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 `grpc`, the coordinator translates HTTP `/inference/v1/generate` JSON and SSE streams
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
-`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`. The
-coordinator still requires a `render` step when `use_openai_format` is `false`, because
-OpenAI text routes continue to call HTTP workers. Native gRPC routes always call
-upstream gRPC methods regardless of `worker_protocol`.
+`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
+
+With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
+the frontend's gRPC generation callback. Media requests on the text routes and
+`/v1/completions` requests with token-array prompts bypass the frontend and
+still require an HTTP route to the workers. The coordinator requires a `render`
+step when `worker_format` is `tokens`.
+
+### Step re-runs
+
+`pipeline.max_step_reruns` sets how many times one request can run a failed step again.
+The default value `0` disables re-runs.
+
+The pipeline runs a step again when no response byte reached the client and one of these
+conditions is true:
+
+- A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
+- An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
+  with `retryable: true`.
+
+vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
+[vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
+add a failed load of the KV blocks or of the encoder cache to these errors. SGLang
+reports retryable KV transfer and internal stream failures in `GenerateStreamItem.error`
+with `retryable: true` while the gRPC status stays `OK`. On SGLang, the coordinator
+cancels the peer leg and starts both `prefill` and `decode` again with a new
+`bootstrap_room`.
+
+The failed step cannot use the output of the step before it, so the re-run starts at
+that earlier step:
+
+| Engine | Failed step | Steps that run again |
+| :---- | :---- | :---- |
+| `vllm.Inference` | `decode` | `prefill`, `decode` |
+| `vllm.Inference` | `decode`, when `prefill` did not run | `encode`, `decode` |
+| `vllm.Inference` | `prefill` | `encode`, `prefill` |
+| `sglang.api.v1` | `prefill` or `decode` | `prefill`, `decode` |
+
+When the earlier step did not run for the request, only the failed step runs again. The
+gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
+last re-run, the client gets the error of the worker. The `step_reruns_total` metric counts
+the re-runs.
+
+A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
+adds load, so use a small value.
 
 ### The built-in steps
 
 | `type` | Purpose | Key params |
 | :---- | :---- | :---- |
 | `async-broker` | Optional, first when enabled. Bridge to the [llm-d-async](https://github.com/llm-d/llm-d-async) broker: requests carrying the mode header are labeled and passed through (`passthrough`) or queued (`enqueue`, `wait`); requests without it are untouched. Also registers `GET/DELETE /v1/requests/{id}` on the listener. Full doc: [coordinator_async_broker.md](coordinator_async_broker.md). | `redis_url` (required), `routes`, `objectives`, `quota`, `wait_cap_seconds` |
-| `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions) or `input_image` references (Responses) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
+| `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
 | `render` | Tokenize via the render service; populate `TokenIDs` and each entry's hash/placeholder/kwargs from the per-modality `mm_hashes` / `mm_placeholders` / `kwargs_data` maps. | `address` (required), `timeout`, `max_total_tokens`, `max_total_placeholder_tokens`, `mm_payload` |
-| `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on 412 continue, otherwise stream the response and stop. A served hit runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
-| `encode` | Parallel fan-out, one request per multimodal entry; merge EC descriptors. | `max_parallel`, `use_openai_format`, `ec_connector` |
-| `prefill` | Single prefill call with tokens + EC/KV hints; capture `kv_transfer_params`. | `use_openai_format`, `kv_connector`, `ec_connector` |
-| `decode` | Stream the final completion to the client. Checks that the worker's prompt token count matches the rendered one (`prompt_token_parity`). Optionally sends the rendered token IDs in `kv_transfer_params.prompt_token_ids` so the worker skips tokenization (`forward_prompt_token_ids`). | `kv_connector`, `prompt_token_parity`, `forward_prompt_token_ids` |
+| `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
+| `encode` | Parallel fan-out, one request per multimodal entry; merge EC descriptors. | `max_parallel`, `worker_format`, `ec_connector` |
+| `prefill` | Single prefill call with tokens + EC/KV hints; capture `kv_transfer_params`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `worker_format`, `kv_connector`, `ec_connector`, `forward_prompt_token_ids` |
+| `decode` | Stream the final completion to the client. With `pipeline.force_stream`, a non-streaming request is streamed upstream and reassembled into one reply. Checks that the worker's prompt token count matches the rendered one (`prompt_token_parity`). Optionally sends the rendered token IDs in `kv_transfer_params.prompt_token_ids` so the worker skips tokenization (`forward_prompt_token_ids`). | `kv_connector`, `prompt_token_parity`, `forward_prompt_token_ids` |
+| `omni-stage` | Drive one stage of a multi-stage Omni pipeline via `POST /v1/run` over the gateway (`x-llm-d-epp-profile`); stage 0 sends the request body and later stages thread the `stage_input` handoff token until a stage returns the final output. | `stage_id` (required), `profile` (required), `terminal` |
 
 Parameter semantics and defaults are documented inline in
 [config/coordinator/coordinator.yaml](../config/coordinator/coordinator.yaml). The wire formats each step

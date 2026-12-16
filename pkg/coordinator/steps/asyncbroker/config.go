@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -132,8 +133,9 @@ type asyncBrokerConfig struct {
 	WaitCapSeconds int64 `json:"wait_cap_seconds,omitempty"`
 	// FetchGraceSeconds is the mailbox TTL applied after a delivered fetch,
 	// covering lost-response retries. Unset falls back to
-	// resultFetchGraceTTL. Zero deletes the result on delivery, matching
-	// wait mode's eager delete.
+	// resultFetchGraceTTL. Zero deletes the result on a delivered fetch.
+	// Wait delivery of a success applies the same grace, with a floor of
+	// waitGraceFloor.
 	FetchGraceSeconds *int64 `json:"fetch_grace_seconds,omitempty"`
 
 	// Routes select the broker queue and tier per request. The queues must
@@ -261,7 +263,27 @@ func (c *asyncBrokerConfig) fetchGrace() time.Duration {
 	if c.FetchGraceSeconds == nil {
 		return resultFetchGraceTTL
 	}
-	return time.Duration(*c.FetchGraceSeconds) * time.Second
+	// Clamp before scaling: a value above maxTimeoutSeconds would overflow
+	// time.Duration to a negative TTL.
+	return time.Duration(min(*c.FetchGraceSeconds, maxTimeoutSeconds)) * time.Second
+}
+
+// waitCap resolves WaitCapSeconds to a duration, or 0 when no cap is set. The
+// value is clamped before scaling so a very large cap cannot overflow
+// time.Duration to a negative one.
+func (c *asyncBrokerConfig) waitCap() time.Duration {
+	if c.WaitCapSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(min(c.WaitCapSeconds, maxTimeoutSeconds)) * time.Second
+}
+
+// waitGrace resolves the mailbox TTL applied after a wait delivery of a
+// success: the fetch grace, raised to waitGraceFloor so that a zero or short
+// grace does not reclaim the result under other waiters attached to the same
+// id.
+func (c *asyncBrokerConfig) waitGrace() time.Duration {
+	return max(c.fetchGrace(), waitGraceFloor)
 }
 
 // timeoutBounds resolves the deadline bounds for a queued mode, applying the
@@ -315,7 +337,8 @@ func parseAsyncBrokerConfig(params map[string]any) (*asyncBrokerConfig, error) {
 	// params; they are not async-broker settings.
 	delete(clean, steps.ParamKVConnector)
 	delete(clean, steps.ParamECConnector)
-	delete(clean, "use_openai_format")
+	delete(clean, config.ParamWorkerFormat)
+	delete(clean, config.ParamUseOpenAIFormat)
 
 	raw, err := json.Marshal(clean)
 	if err != nil {

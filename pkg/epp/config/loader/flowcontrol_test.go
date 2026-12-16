@@ -29,16 +29,19 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/edf"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -616,6 +619,98 @@ func TestBuildFlowControlConfig_Errors(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "non-existent-policy")
 	})
+}
+
+// Both policies spread dispatch opportunities over time, so pairing them is rejected at load rather
+// than silently delivering neither configured share.
+func TestBuildFlowControlConfig_IncompatiblePolicyPair(t *testing.T) {
+	t.Parallel()
+
+	softCeiling, err := softreflectiveceiling.Factory("soft-ceiling", nil, nil)
+	require.NoError(t, err)
+	crossBand, err := crossbandfairness.PolicyFactory("cross-band",
+		fwkplugin.StrictDecoder([]byte(`{"activationThreshold": 0.8}`)), nil)
+	require.NoError(t, err)
+
+	handle := newFlowControlTestHandle(t)
+	handle.AddPlugin("soft-ceiling", softCeiling)
+	handle.AddPlugin("cross-band", crossBand)
+
+	t.Run("rejected together", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			UsageLimitPolicyPluginRef:    "soft-ceiling",
+			BandSelectionPolicyPluginRef: "cross-band",
+		}, handle)
+		require.ErrorContains(t, err, softreflectiveceiling.PolicyType)
+		assert.ErrorContains(t, err, crossbandfairness.PolicyType)
+	})
+
+	t.Run("each is accepted on its own", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			UsageLimitPolicyPluginRef: "soft-ceiling",
+		}, handle)
+		require.NoError(t, err)
+
+		_, err = buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			BandSelectionPolicyPluginRef: "cross-band",
+		}, handle)
+		require.NoError(t, err)
+	})
+}
+
+func TestBuildFlowControlConfig_CrossReplica(t *testing.T) {
+	t.Parallel()
+	syncer := &testCrossReplicaSyncer{}
+	handle := newFlowControlTestHandle(t)
+	handle.AddPlugin("redis", syncer)
+	handle.AddPlugin("not-a-syncer", usagelimits.NewConstPolicy("not-a-syncer", 1.0))
+
+	t.Run("unset publishes nothing", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{}, handle)
+		require.NoError(t, err)
+		assert.Equal(t, controller.CrossReplicaConfig{}, cfg.CrossReplica)
+	})
+
+	t.Run("resolves every field", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			CrossReplica: &configapiv1.CrossReplicaConfig{
+				SyncerPluginRef: "redis",
+				SyncInterval:    &metav1.Duration{Duration: 50 * time.Millisecond},
+				PublishTimeout:  &metav1.Duration{Duration: 2 * time.Second},
+			},
+		}, handle)
+		require.NoError(t, err)
+		assert.Equal(t, controller.CrossReplicaConfig{
+			Syncer: syncer, SyncInterval: 50 * time.Millisecond, PublishTimeout: 2 * time.Second,
+		}, cfg.CrossReplica)
+	})
+
+	t.Run("syncer ref is not a syncer", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			CrossReplica: &configapiv1.CrossReplicaConfig{SyncerPluginRef: "not-a-syncer"},
+		}, handle)
+		require.ErrorContains(t, err, "not-a-syncer")
+	})
+
+	t.Run("non-positive publish timeout", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			CrossReplica: &configapiv1.CrossReplicaConfig{PublishTimeout: &metav1.Duration{}},
+		}, handle)
+		require.ErrorContains(t, err, "flowControl.crossReplica.publishTimeout must be positive")
+	})
+}
+
+func TestFlowControlSettingsConfiguredIncludesCrossReplica(t *testing.T) {
+	t.Parallel()
+	assert.True(t, flowControlSettingsConfigured(&configapiv1.FlowControlConfig{
+		CrossReplica: &configapiv1.CrossReplicaConfig{SyncerPluginRef: "redis"},
+	}))
 }
 
 func TestBuildPriorityBandPolicyDefaults(t *testing.T) {

@@ -18,10 +18,8 @@ package asyncbroker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -58,7 +57,7 @@ type asyncSubmitter interface {
 // overflowing. Enqueue mode sets no MaxSeconds, so a client value above this
 // would wrap to a negative or tiny deadline that the producer rejects as a
 // transport failure.
-const maxTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
+const maxTimeoutSeconds = clamp.MaxDurationSeconds
 
 // waitPollInterval is the poll cadence when the multiplexed wake-up is
 // unavailable (Redis without keyspace notifications, or wakeup_mode: poll).
@@ -68,6 +67,11 @@ const waitPollInterval = 200 * time.Millisecond
 // keyspace notifications are fire and forget, so a lost notification is
 // recovered on the next backup tick rather than never.
 const waitBackupPollInterval = 2 * time.Second
+
+// waitGraceFloor is the shortest mailbox TTL a wait delivery sets. It
+// exceeds waitBackupPollInterval, so a waiter attached to the same id that
+// missed the wake-up still reads the result on its next poll.
+const waitGraceFloor = 5 * time.Second
 
 // Step bridges the coordinator to the llm-d-async broker. A
 // request that carries the mode header opts into async serving: passthrough
@@ -285,7 +289,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 	// Body is the parsed request as earlier steps left it (render and decode
 	// rewrite it), so it is re-marshalled here rather than taken from
 	// OriginalBody; the producer stores the payload as raw JSON.
-	payload, err := json.Marshal(reqCtx.Body)
+	payload, err := reqcommon.MarshalRequestBody(reqCtx.Body)
 	if err != nil {
 		log.FromContext(ctx).WithName(StepName).Error(err, "failed to encode request body", "id", reqCtx.RequestID)
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
@@ -313,7 +317,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 	}
 	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamAsyncBroker)
 	err = s.sub.SubmitRequest(ctx, msg)
-	call.Done()
+	call.Done(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			// go-redis retries the enqueue after a failed reply read, and the
@@ -338,7 +342,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		writePending(w, reqCtx.RequestID)
 		return pipeline.ErrPipelineDone
 	}
-	return s.waitForResult(ctx, reqCtx, tenant, timeout)
+	return s.waitForResult(ctx, reqCtx, tenant, timeout, true)
 }
 
 // cancelAbandoned cancels, pre-dispatch and best effort, a request whose
@@ -373,7 +377,9 @@ return 0
 // cancelled tombstone is cleared so the retry runs fresh. The revive can
 // lose its race with the AP dropping the copy, in which case the tombstone
 // it writes ends the hold with 499 and the next retry lands on the fresh
-// path. Returns the error that ends the pipeline when the response was
+// path. A wait that attached without reviving does not cancel on
+// disconnect, since the request belongs to the client that submitted or
+// revived it. Returns the error that ends the pipeline when the response was
 // written here; nil sends the caller to the fresh enqueue, which is also the
 // fallback on lookup errors.
 func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContext, mode asyncMode, tenant string, timeout time.Duration) error {
@@ -387,6 +393,7 @@ func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContex
 		logger.Error(err, "retry state lookup failed, enqueueing fresh", "id", id)
 		return nil
 	}
+	var revived bool
 	switch state {
 	case asyncStateUnknown:
 		return nil
@@ -399,19 +406,37 @@ func (s *Step) reattachRetry(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	case asyncStatePending:
 		eid := envelopeID(tenant, id)
-		if err := unCancelScript.Run(ctx, s.rdb,
-			[]string{api.RequestCancellationKey(eid), api.RequestActiveTokenKey(eid)}).Err(); err != nil {
+		n, err := unCancelScript.Run(ctx, s.rdb,
+			[]string{api.RequestCancellationKey(eid), api.RequestActiveTokenKey(eid)}).Int()
+		if err != nil {
 			logger.Error(err, "failed to revive cancelled request on retry", "id", id)
 		}
+		revived = n == 1
 	}
 	if mode == asyncModeEnqueue {
 		writePending(reqCtx.ResponseWriter, id)
 		return pipeline.ErrPipelineDone
 	}
-	return s.waitForResult(ctx, reqCtx, tenant, timeout)
+	return s.waitForResult(ctx, reqCtx, tenant, timeout, revived)
 }
 
-func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContext, tenant string, timeout time.Duration) error {
+// expireDelivered bounds the mailbox after a wait delivery. A success keeps
+// the wait grace, restarted by every delivery as on fetch. An error keeps at
+// most waitGraceFloor from its first delivery, so a client retrying by id
+// faster than the floor is still enqueued again once it has passed. EXPIRE
+// with LT would cap the TTL in one command but needs Redis 7.0.
+func (s *Step) expireDelivered(ctx context.Context, key string, pipelineResult error) error {
+	if errors.Is(pipelineResult, pipeline.ErrPipelineDone) {
+		return s.rdb.Expire(ctx, key, s.cfg.waitGrace()).Err()
+	}
+	ttl, err := s.rdb.PTTL(ctx, key).Result()
+	if err == nil && ttl >= 0 && ttl <= waitGraceFloor {
+		return nil
+	}
+	return errors.Join(err, s.rdb.Expire(ctx, key, waitGraceFloor).Err())
+}
+
+func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContext, tenant string, timeout time.Duration, cancelOnDisconnect bool) error {
 	logger := log.FromContext(ctx).WithName(StepName)
 	w := reqCtx.ResponseWriter
 	id := reqCtx.RequestID
@@ -421,11 +446,9 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 	// deadline, 202 fallback at the cap.
 	waitCap := timeout
 	holdIsDeadline := true
-	if s.cfg.WaitCapSeconds > 0 {
-		if capDur := time.Duration(s.cfg.WaitCapSeconds) * time.Second; capDur < waitCap {
-			waitCap = capDur
-			holdIsDeadline = false
-		}
+	if capDur := s.cfg.waitCap(); capDur > 0 && capDur < waitCap {
+		waitCap = capDur
+		holdIsDeadline = false
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, waitCap)
 	defer cancel()
@@ -461,14 +484,15 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 			if writeErr != nil {
 				logger.Error(writeErr, "failed to deliver result, retaining mailbox", "id", id)
 			} else {
-				// Delivery confirmed on the held connection, the result's only
-				// consumer: reclaim the mailbox now instead of letting it sit
-				// out the full result TTL. On write failure the key stays, as
-				// the client may still fetch by id.
-				delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer delCancel()
-				if err := s.rdb.Del(delCtx, resultKey(tenant, id)).Err(); err != nil {
-					logger.Error(err, "failed to delete delivered result", "id", id)
+				// Delivery confirmed: bound the mailbox (see expireDelivered)
+				// instead of letting it sit out the full result TTL. Deleting
+				// outright would take the result from other waiters attached
+				// to the same id. On write failure the key stays, as the
+				// client may still fetch by id.
+				graceCtx, graceCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer graceCancel()
+				if err := s.expireDelivered(graceCtx, resultKey(tenant, id), pipelineResult); err != nil {
+					logger.Error(err, "failed to shrink result ttl after wait delivery", "id", id)
 				}
 			}
 			return pipelineResult
@@ -476,7 +500,9 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 		select {
 		case <-waitCtx.Done():
 			if ctx.Err() != nil {
-				s.cancelAbandoned(ctx, tenant, id)
+				if cancelOnDisconnect {
+					s.cancelAbandoned(ctx, tenant, id)
+				}
 				return fmt.Errorf("%s: wait: %w", StepName, ctx.Err())
 			}
 			if holdIsDeadline {
@@ -493,8 +519,8 @@ func (s *Step) waitForResult(ctx context.Context, reqCtx *pipeline.RequestContex
 					pipelineResult, writeErr := writeResult(w, res)
 					if writeErr != nil {
 						logger.Error(writeErr, "failed to deliver result, retaining mailbox", "id", id)
-					} else if err := s.rdb.Del(finalCtx, resultKey(tenant, id)).Err(); err != nil {
-						logger.Error(err, "failed to delete delivered result", "id", id)
+					} else if err := s.expireDelivered(finalCtx, resultKey(tenant, id), pipelineResult); err != nil {
+						logger.Error(err, "failed to shrink result ttl after wait delivery", "id", id)
 					}
 					return pipelineResult
 				}

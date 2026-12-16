@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 )
 
 const (
@@ -40,8 +41,14 @@ const (
 	MetricActiveRequests = "active-requests"
 	// MetricRunningRequests is the running request count reported by the model server.
 	MetricRunningRequests = "running-requests"
-	// MetricWaitingQueue is the waiting queue size reported by the model server.
+	// MetricWaitingQueue is the waiting queue size reported by the model
+	// server, less the DeferredQueueSize attribute when the extractor
+	// publishes one.
 	MetricWaitingQueue = "waiting-queue"
+	// MetricTotalRequests is the sum of the running request count and the raw
+	// waiting queue size reported by the model server, without subtracting
+	// DeferredQueueSize.
+	MetricTotalRequests = "total-requests"
 	// MetricKVCacheUtilization is the KV cache usage fraction (0 to 1) reported
 	// by the model server.
 	MetricKVCacheUtilization = "kv-cache-utilization"
@@ -100,10 +107,11 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 	}
 	for _, cond := range params.Conditions {
 		switch cond.Metric {
-		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricKVCacheUtilization:
+		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests, MetricKVCacheUtilization:
 		default:
-			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, got %q",
-				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricKVCacheUtilization, cond.Metric)
+			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, %q, got %q",
+				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests,
+				MetricKVCacheUtilization, cond.Metric)
 		}
 		if cond.MaxValue == nil {
 			return nil, fmt.Errorf("utilization filter condition for %q requires maxValue", cond.Metric)
@@ -131,8 +139,8 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 // dropped when any condition's metric exceeds its maximum. The metrics are
 // the in-flight request count tracked by the EPP (produced by the
 // inflight-load-producer data producer) and the model-server-reported running
-// requests, waiting queue size, and KV cache utilization. Endpoints missing a
-// metric are treated as having a zero value for it.
+// requests, waiting queue size, their sum, and KV cache utilization. Endpoints
+// missing a metric are treated as having a zero value for it.
 type UtilizationFilter struct {
 	typedName           plugin.TypedName
 	inFlightLoadDataKey plugin.DataKey
@@ -150,17 +158,20 @@ func (f *UtilizationFilter) TypedName() plugin.TypedName {
 }
 
 // Consumes returns the in-flight load attribute when a condition uses the
-// active-requests metric. Model-server metrics are read directly from the
+// active-requests metric, and the optional DeferredQueueSize attribute when
+// one uses waiting-queue. Model-server metrics are read directly from the
 // endpoint and need no producer.
 func (f *UtilizationFilter) Consumes() plugin.DataDependencies {
+	var deps plugin.DataDependencies
 	for _, cond := range f.conditions {
-		if cond.Metric == MetricActiveRequests {
-			return plugin.DataDependencies{
-				Required: map[plugin.DataKey]any{f.inFlightLoadDataKey: attrconcurrency.InFlightLoad{}},
-			}
+		switch cond.Metric {
+		case MetricActiveRequests:
+			deps.Required = map[plugin.DataKey]any{f.inFlightLoadDataKey: attrconcurrency.InFlightLoad{}}
+		case MetricWaitingQueue:
+			deps.Optional = map[plugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
 		}
 	}
-	return plugin.DataDependencies{}
+	return deps
 }
 
 // Filter keeps the endpoints that satisfy every condition. When all endpoints
@@ -206,7 +217,9 @@ func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling
 	case MetricRunningRequests:
 		return float64(metrics.RunningRequestsSize)
 	case MetricWaitingQueue:
-		return float64(metrics.WaitingQueueSize)
+		return attrmetrics.EffectiveWaitingQueueSize(metrics.WaitingQueueSize, endpoint)
+	case MetricTotalRequests:
+		return float64(metrics.WaitingQueueSize) + float64(metrics.RunningRequestsSize)
 	case MetricKVCacheUtilization:
 		return metrics.KVCacheUsagePercent
 	default:

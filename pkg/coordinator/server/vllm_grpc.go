@@ -28,17 +28,64 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
 var errNumSequencesUnsupported = errors.New("num_sequences > 1 is not supported")
+
+func (s *Server) vllmGenerationHandler() http.Handler {
+	mux := http.NewServeMux()
+	generate := func(w http.ResponseWriter, r *http.Request) {
+		// A private generation callback is part of an already counted HTTP request.
+		s.serveGRPC(w, r, scanVLLMGenerate, false)
+	}
+	mux.HandleFunc("POST "+vllmpb.Inference_Generate_FullMethodName, generate)
+	mux.HandleFunc("POST "+vllmpb.Inference_GenerateStream_FullMethodName, generate)
+	mux.HandleFunc("POST "+grpc_health_v1.Health_Watch_FullMethodName, s.serveGenerationHealthWatch)
+	return otelHandler(mux)
+}
+
+// GrpcLlm treats the end of the watch as a disconnect. Generation remains
+// available throughout public drain, until the callback server closes.
+func (s *Server) serveGenerationHealthWatch(w http.ResponseWriter, r *http.Request) {
+	body, code, err := grpcframe.ReadUnaryRequest(r, s.maxRequestBodySize*config.BytesPerMB)
+	if err != nil {
+		grpcframe.WriteError(w, code, grpcframe.ReadErrorMessage(err))
+		return
+	}
+	var req grpc_health_v1.HealthCheckRequest
+	if err := proto.Unmarshal(body[grpcframe.HeaderLen:], &req); err != nil {
+		grpcframe.WriteError(w, codes.InvalidArgument, "invalid HealthCheckRequest")
+		return
+	}
+	resp := grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVICE_UNKNOWN}
+	if req.Service == "" || req.Service == vllmpb.Inference_ServiceDesc.ServiceName {
+		resp.Status = grpc_health_v1.HealthCheckResponse_SERVING
+	}
+	framed, err := grpcframe.MarshalProto(&resp)
+	if err != nil {
+		grpcframe.WriteError(w, codes.Internal, "failed to encode HealthCheckResponse")
+		return
+	}
+	w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(framed); err != nil {
+		return
+	}
+	_ = http.NewResponseController(w).Flush()
+	<-r.Context().Done()
+}
 
 func scanVLLMGenerate(r *http.Request, payload []byte) (grpcScanResult, error) {
 	genReq, err := vllmwire.ScanGenerateRequest(payload)
@@ -52,7 +99,7 @@ func scanVLLMGenerate(r *http.Request, payload []byte) (grpcScanResult, error) {
 	return grpcScanResult{
 		req:                   &pipeline.VLLMGRPCRequest{Req: genReq},
 		stream:                stream,
-		logStream:             stream,
+		clientStream:          stream,
 		model:                 genReq.Model(),
 		hasModel:              true,
 		droppedTransferParams: genReq.HadClientTransferParams(),
@@ -465,19 +512,19 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		if pp, ok, err := decodeOptionalFloat32Field(sp, "presence_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.PresencePenalty = pp
+			decoding.PresencePenalty = &pp
 			hasDecoding = true
 		}
 		if fp, ok, err := decodeOptionalFloat32Field(sp, "frequency_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.FrequencyPenalty = fp
+			decoding.FrequencyPenalty = &fp
 			hasDecoding = true
 		}
 		if rp, ok, err := decodeOptionalFloat32Field(sp, "repetition_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.RepetitionPenalty = rp
+			decoding.RepetitionPenalty = &rp
 			hasDecoding = true
 		}
 		if bias, ok, err := parseLogitBias(sp, "logit_bias"); err != nil {
@@ -855,7 +902,7 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 
 	applied := false
 	ensureUnset := func() error {
-		if decoding.StructuredOutput != nil {
+		if decoding.LegacyStructuredOutput != nil {
 			return errors.New("at most one structured output constraint may be specified")
 		}
 		applied = true
@@ -868,7 +915,7 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Json{Json: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Json{Json: s}
 	}
 	if s, ok, err := decodeOptionalStringField(obj, "regex"); err != nil {
 		return false, fmt.Errorf("%s.%w", qualified, err)
@@ -876,7 +923,7 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Regex{Regex: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Regex{Regex: s}
 	}
 	if choices, ok, err := parseStringChoiceArray(obj, "choice", qualified+".choice"); err != nil {
 		return false, err
@@ -884,8 +931,8 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Choice{
-			Choice: &vllmpb.DecodingParameters_StringChoices{Choices: choices},
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Choice{
+			Choice: &vllmpb.StructuredOutput_StringChoices{Choices: choices},
 		}
 	}
 	if s, ok, err := decodeOptionalStringField(obj, "grammar"); err != nil {
@@ -894,7 +941,7 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Grammar{Grammar: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Grammar{Grammar: s}
 	}
 	if b, ok, err := decodeOptionalBoolField(obj, "json_object"); err != nil {
 		return false, fmt.Errorf("%s.%w", qualified, err)
@@ -902,7 +949,7 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_JsonObject{JsonObject: true}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_JsonObject{JsonObject: true}
 	}
 	if s, ok, err := decodeStringOrJSONField(obj, "structural_tag", qualified+".structural_tag"); err != nil {
 		return false, err
@@ -910,7 +957,7 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_StructuralTag{StructuralTag: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_StructuralTag{StructuralTag: s}
 	}
 
 	return applied, nil
@@ -922,7 +969,7 @@ func applySamplingStructuredOutput(decoding *vllmpb.DecodingParameters, sp map[s
 		return false, err
 	}
 	ensureUnset := func() error {
-		if decoding.StructuredOutput != nil {
+		if decoding.LegacyStructuredOutput != nil {
 			return errors.New("at most one structured output constraint may be specified")
 		}
 		applied = true
@@ -935,7 +982,7 @@ func applySamplingStructuredOutput(decoding *vllmpb.DecodingParameters, sp map[s
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Json{Json: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Json{Json: s}
 	}
 	if s, ok, err := decodeOptionalStringField(sp, "guided_regex"); err != nil {
 		return false, fmt.Errorf("sampling_params.%w", err)
@@ -943,7 +990,7 @@ func applySamplingStructuredOutput(decoding *vllmpb.DecodingParameters, sp map[s
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Regex{Regex: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Regex{Regex: s}
 	}
 	if choices, ok, err := parseStringChoiceArray(sp, "guided_choice", "sampling_params.guided_choice"); err != nil {
 		return false, err
@@ -951,8 +998,8 @@ func applySamplingStructuredOutput(decoding *vllmpb.DecodingParameters, sp map[s
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Choice{
-			Choice: &vllmpb.DecodingParameters_StringChoices{Choices: choices},
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Choice{
+			Choice: &vllmpb.StructuredOutput_StringChoices{Choices: choices},
 		}
 	}
 	if s, ok, err := decodeOptionalStringField(sp, "guided_grammar"); err != nil {
@@ -961,7 +1008,7 @@ func applySamplingStructuredOutput(decoding *vllmpb.DecodingParameters, sp map[s
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_Grammar{Grammar: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_Grammar{Grammar: s}
 	}
 	if s, ok, err := decodeStringOrJSONField(sp, "structural_tag", "sampling_params.structural_tag"); err != nil {
 		return false, err
@@ -969,7 +1016,7 @@ func applySamplingStructuredOutput(decoding *vllmpb.DecodingParameters, sp map[s
 		if err := ensureUnset(); err != nil {
 			return false, err
 		}
-		decoding.StructuredOutput = &vllmpb.DecodingParameters_StructuralTag{StructuralTag: s}
+		decoding.LegacyStructuredOutput = &vllmpb.DecodingParameters_StructuralTag{StructuralTag: s}
 	}
 
 	return applied, nil
@@ -1276,15 +1323,11 @@ func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, err
 	if !allowEmpty && len(arr) == 0 {
 		return nil, fmt.Errorf("%s must not be empty", fieldName)
 	}
-	out := make([]uint32, 0, len(arr))
-	for _, elem := range arr {
-		n, err := reqcommon.NonNegativeInt(elem)
-		if err != nil || n > math.MaxUint32 {
-			return nil, fmt.Errorf("%s elements must be uint32 integers", fieldName)
-		}
-		out = append(out, uint32(n)) //#nosec G115 -- guarded by [0, MaxUint32] above
+	ids, err := reqcommon.ParseTokenIDs(arr)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", fieldName, err)
 	}
-	return out, nil
+	return ids, nil
 }
 
 func parseStopStrings(raw any) ([]string, error) {

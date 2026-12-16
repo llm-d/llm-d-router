@@ -141,13 +141,13 @@ A complete sample is shipped at [`test/e2e/artifacts/config/sim-program-aware-co
 
 ## Observability
 
-The plugin exports two shared collectors under the `llm_d_epp` Prometheus subsystem, plus one owned by the `las` strategy. Under `turn-priority` the strategy registers no collectors, so `program_aware_attained_service_tokens` is absent:
+Each plugin instance owns two collectors under the `llm_d_epp` Prometheus subsystem, plus one owned by its `las` strategy. The `policy` label identifies the configured plugin instance name. Under `turn-priority` the strategy registers no collectors, so `program_aware_attained_service_tokens` is absent:
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `program_aware_jains_fairness_index` | Gauge | none | Jain's Fairness Index over the average wait time per program. `1.0` indicates perfectly equal waits. |
-| `program_aware_avg_wait_time_milliseconds` | GaugeVec | `program_id` | Cumulative running mean of flow-control queue wait time per program. |
-| `program_aware_attained_service_tokens` | GaugeVec | `program_id` | Time-decayed attained service per program, in weighted tokens. Written by the LAS strategy. |
+| `program_aware_jains_fairness_index` | Gauge | `policy` | Jain's Fairness Index over the average wait time per program. `1.0` indicates perfectly equal waits. |
+| `program_aware_avg_wait_time_milliseconds` | GaugeVec | `policy`, `program_id` | Cumulative running mean of flow-control queue wait time per program. |
+| `program_aware_attained_service_tokens` | GaugeVec | `policy`, `program_id` | Time-decayed attained service per program, in weighted tokens. Written by the LAS strategy. |
 
 `program_aware_attained_service_tokens` is written at request completion. Decay is folded in
 lazily, so an idle program's gauge holds the value from its last completion until the program
@@ -160,7 +160,7 @@ mean the scheduler is scoring the program on stale service.
 * **Memory and label-series growth**: A new program ID adds a `ProgramMetrics` entry plus per-program Prometheus label series. The eviction sweep bounds growth, but a workload with rapidly churning program IDs (e.g. a fresh ID per request) will see TTL-bounded accumulation. Choose a TTL that matches your churn rate.
 * **Turn-priority weighting is scale-dependent**: the score sums a turn count and a wait in seconds, so `turnPriorityTimeWeight` converts between the two rather than balancing them proportionally. A value tuned for one traffic profile does not carry over to another with a different depth or wait distribution.
 * **Turn-priority sheds new sessions under contention**: a waiting request accrues at most `turnPriorityTimeWeight * requestTTL` turn-equivalents before the flow controller sheds it, 3 at the defaults, so a session deeper than that is never overtaken by a newcomer. Raising the weight to cover the depth of the workload trades prefix retention for admission latency.
-* **Turn depth is read one dispatch behind**: the dispatched count is incremented after the pick, off the dispatch path, so consecutive picks for one program can score against a count that has not yet caught up.
+* **Turn depth lags behind picks**: the dispatched count is updated in `PreRequest`, off the dispatch path, so consecutive picks for one program (including multiple dispatches within a single burst-drain tick) score against the same turn count until `PreRequest` runs.
 * **Decay accrues during generation**: Decay is continuous wall-clock time, including while a program's requests are in flight; the service consumed by an in-flight request is added back, post-decay, when it completes. With half-lives well above typical generation times this effect is negligible.
 * **No tenant-aggregate fairness under composed IDs**: each session is its own queue, so a tenant with more concurrent sessions receives proportionally more dispatch share than a tenant with fewer. Composing IDs keeps sessions and tenants distinct; it does not budget per tenant.
 

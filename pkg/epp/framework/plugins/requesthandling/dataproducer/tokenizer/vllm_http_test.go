@@ -17,6 +17,8 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -28,11 +30,15 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -897,4 +903,172 @@ func TestVLLMHTTPRenderer_RustStandaloneRenderer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, [][]uint32{{101, 2054, 2003, 1037, 3231, 102}}, compTokens)
 	assert.Nil(t, offsets)
+}
+
+// Render responses decode as json.Unmarshal decodes them, including after a pooled buffer
+// held a longer response.
+func TestVLLMHTTPRenderer_RenderChatResponseBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"compact", `{"request_id":"a","token_ids":[1,2,3],"model":"m"}`},
+		{"spaced", `{"token_ids": [4, 5, 6]}`},
+		{"empty_ids", `{"token_ids":[]}`},
+		{"null_ids", `{"token_ids":null}`},
+		{"missing_ids", `{"model":"m"}`},
+		{"key_inside_string", `{"request_id":"\"token_ids\":[1,2,3,4,5]","token_ids":[7]}`},
+		{"features", `{"token_ids":[9,9],"features":{"mm_hashes":{"image":["h"]},"mm_placeholders":{"image":[{"offset":0,"length":2}]}}}`},
+		{"long", string(renderResponseBody(4096))},
+		{"short_after_long", "{\"token_ids\":[8]}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var want renderResponse
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &want))
+			renderer := &vllmHTTPRenderer{
+				endpointPicker: fixedEndpointPicker(defaultHTTPRenderURL),
+				client: &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(tc.body)), Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+				})},
+			}
+			ids, features, err := renderer.RenderChat(t.Context(), fwkrequest.RawPayload(`{"messages":[]}`))
+			require.NoError(t, err)
+			assert.Equal(t, want.TokenIDs, ids)
+			assert.Equal(t, toKVCacheMM(want.Features), features)
+		})
+	}
+}
+
+// renderResponseBody builds a vLLM render response for a prompt of n tokens,
+// with token IDs spread over a 150K vocabulary.
+func renderResponseBody(n int) []byte {
+	var b strings.Builder
+	b.WriteString(`{"request_id":"chatcmpl-benchmark","token_ids":[`)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(i * 7919 % 150000))
+	}
+	b.WriteString(`],"features":null,"sampling_params":{"n":1,"temperature":1.0,"max_tokens":1,"detokenize":true},"model":"benchmark","stream":false,"cache_salt":null}`)
+	return []byte(b.String())
+}
+
+func BenchmarkVLLMHTTPRendererResponseDecode(b *testing.B) {
+	for _, tokens := range []int{8 << 10, 32 << 10, 128 << 10, 500_000} {
+		b.Run(fmt.Sprintf("tokens_%d", tokens), func(b *testing.B) {
+			body := renderResponseBody(tokens)
+			renderer := &vllmHTTPRenderer{
+				endpointPicker: fixedEndpointPicker(defaultHTTPRenderURL),
+				client: &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})},
+			}
+			payload := fwkrequest.RawPayload(`{"model":"benchmark","messages":[{"role":"user","content":"hi"}]}`)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				ids, _, err := renderer.RenderChat(context.Background(), payload)
+				if err != nil || len(ids) != tokens {
+					b.Fatalf("render: %d tokens, %v", len(ids), err)
+				}
+			}
+		})
+	}
+}
+
+// keepAliveClosingServer answers the first render request on each connection
+// and keeps the connection open. It reads a second request on that connection
+// and closes it without answering, as a server does when its keep-alive
+// timeout fires while the client reuses the connection.
+func keepAliveClosingServer(t *testing.T) (url string, conns *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	conns = &atomic.Int32{}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var open []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range open {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			mu.Lock()
+			open = append(open, conn)
+			mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				for i := 0; ; i++ {
+					req, err := http.ReadRequest(reader)
+					if err != nil {
+						return
+					}
+					_, _ = io.Copy(io.Discard, req.Body)
+					if i > 0 {
+						return
+					}
+					body := `[{"token_ids":[1,2,3]}]`
+					_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+				}
+			}()
+		}
+	}()
+	return "http://" + ln.Addr().String(), conns
+}
+
+func TestVLLMHTTPRenderer_ResendsWhenServerClosesReusedConnection(t *testing.T) {
+	url, conns := keepAliveClosingServer(t)
+	r, err := newVLLMHTTPRenderer(&vllmConfig{URL: url})
+	require.NoError(t, err)
+
+	for i := range 2 {
+		allTokenIDs, _, err := r.Render(context.Background(), fwkrequest.PayloadMap{"prompt": "hello"})
+		require.NoError(t, err, "request %d", i+1)
+		assert.Equal(t, [][]uint32{{1, 2, 3}}, allTokenIDs)
+	}
+	assert.Equal(t, int32(2), conns.Load(), "the second request is resent on a new connection")
+}
+
+func TestNewRenderTransport_IdleTimeoutBelowVLLMKeepAlive(t *testing.T) {
+	transport, err := newRenderTransport(&vllmConfig{})
+	require.NoError(t, err)
+	assert.Positive(t, transport.IdleConnTimeout)
+	assert.Less(t, transport.IdleConnTimeout, 5*time.Second)
+}
+
+func TestVLLMHTTPRendererRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer source.Close()
+
+	renderer := newHTTPRenderer(t, source)
+	_, _, err := renderer.RenderChat(t.Context(), fwkrequest.RawPayload(`{"model":"m","messages":[]}`))
+	var statusErr *renderStatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusTemporaryRedirect, statusErr.StatusCode)
+
+	probe := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer probe.Close()
+	_, err = readModelLimit(t.Context(), renderer.client, probe.URL, "m")
+	require.ErrorContains(t, err, "HTTP 302")
 }

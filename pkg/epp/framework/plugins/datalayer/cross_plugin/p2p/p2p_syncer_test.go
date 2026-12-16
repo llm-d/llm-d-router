@@ -23,9 +23,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,8 +151,8 @@ func newReplica(t testing.TB, name string, stateTTL, refreshInterval time.Durati
 func newReplicaAt(t testing.TB, name, listenAddress string, stateTTL, refreshInterval time.Duration) *replica {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	syncer, err := newP2PSyncer(ctx, "p2p", name, listenAddress, "", stateTTL, refreshInterval)
-	require.NoError(t, err)
+	syncer := newP2PSyncer(ctx, "p2p", name, listenAddress, "", stateTTL, refreshInterval)
+	require.NoError(t, syncer.Start(ctx))
 	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
 	syncer.SetPeerSource(r.peers)
 	t.Cleanup(cancel)
@@ -210,11 +212,39 @@ func TestFactoryConfiguration(t *testing.T) {
 			require.NoError(t, err)
 			syncer := plugin.(*P2PSyncer)
 			t.Cleanup(syncer.close)
+			assert.Nil(t, syncer.listener, "the factory opens no port")
 			assert.Equal(t, 3*time.Second, syncer.stateTTL)
 			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval)
 			assert.Equal(t, P2PSyncerType, syncer.TypedName().Type)
 		})
 	}
+}
+
+func TestStartFailsWhenPortInUse(t *testing.T) {
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	syncer := newP2PSyncer(ctx, "p2p", "a", held.Addr().String(), "", time.Second, 100*time.Millisecond)
+	require.ErrorIs(t, syncer.Start(ctx), syscall.EADDRINUSE)
+}
+
+func TestStartOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncer := newP2PSyncer(ctx, "p2p", "a", "127.0.0.1:0", "", time.Second, 100*time.Millisecond)
+	require.NoError(t, syncer.Start(ctx))
+	require.ErrorContains(t, syncer.Start(ctx), "already started")
+}
+
+func TestStartAfterClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	syncer := newP2PSyncer(ctx, "p2p", "a", "127.0.0.1:0", "", time.Second, 100*time.Millisecond)
+	cancel()
+	require.ErrorIs(t, syncer.Start(context.Background()), context.Canceled)
+	assert.Nil(t, syncer.listener, "a closed syncer opens no port")
 }
 
 func TestGetReturnsLiveLocalWithoutPeers(t *testing.T) {
@@ -423,6 +453,7 @@ func TestSetBatchGetAndReceiveRunConcurrently(t *testing.T) {
 			for ctx.Err() == nil {
 				for _, endpointID := range endpoints {
 					_, _, _ = r.syncer.Get(ctx, r.loads.spec(), endpointID)
+					_, _, _ = r.syncer.PeerSnapshot(r.loads.spec(), endpointID)
 				}
 			}
 		})
@@ -750,7 +781,8 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 		require.Len(t, failures, 1)
 		require.ErrorContains(t, failures["x/big"], "exceeds")
 		for _, endpointID := range endpointIDs {
-			if _, ok := b.syncer.cache.Load(b.syncer.cacheKey(spec.StateKey, endpointID)); !ok {
+			cached, ok := b.syncer.cache.Load(b.syncer.cacheKey(spec.StateKey, endpointID))
+			if !ok || cached.(*aggregateCacheEntry).peers == 0 {
 				return false
 			}
 		}
@@ -915,9 +947,13 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
 	mesh(a, b)
+	// A value delivered in each direction shows that both links are connected
+	// and served, so the baseline includes the goroutines of the link that the
+	// loop closes and reopens.
+	a.loads.set(testEndpointID, 2)
 	b.loads.set(testEndpointID, 1)
-	publishUntil(t, func() bool { return a.requests(testEndpointID) == 1 }, a, b)
-	baseline := runtime.NumGoroutine()
+	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
+	baseline, baselineTotal := goroutineStacks()
 
 	for range 20 {
 		a.peers.set()
@@ -925,8 +961,176 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 		a.peers.set(peerOf("b", b.address()))
 		require.Eventually(t, func() bool { l := a.link("b"); return l != nil && l.downSince.Load() == 0 }, eventually, tick)
 	}
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= baseline+2 }, eventually, 10*time.Millisecond,
-		"goroutines after 20 link closes: %d, baseline %d", runtime.NumGoroutine(), baseline)
+	drained := assert.Eventually(t, func() bool {
+		_, total := goroutineStacks()
+		return total <= baselineTotal+2
+	}, eventually, 10*time.Millisecond)
+	if !drained {
+		stacks, total := goroutineStacks()
+		var added strings.Builder
+		for stack, count := range stacks {
+			if count > baseline[stack] {
+				fmt.Fprintf(&added, "%d above baseline:\n%s\n\n", count-baseline[stack], stack)
+			}
+		}
+		t.Fatalf("goroutines after 20 link closes: %d, baseline %d\n%s", total, baselineTotal, added.String())
+	}
+}
+
+// goroutineStacks returns the number of live goroutines by stack, and their
+// total.
+func goroutineStacks() (stacks map[string]int, total int) {
+	var profile bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&profile, 1)
+	_, records, _ := strings.Cut(profile.String(), "\n")
+	stacks = map[string]int{}
+	for record := range strings.SplitSeq(records, "\n\n") {
+		header, frames, _ := strings.Cut(record, "\n")
+		var count int
+		if _, err := fmt.Sscanf(header, "%d @", &count); err == nil {
+			stacks[frames] += count
+			total += count
+		}
+	}
+	return stacks, total
+}
+
+func TestDownSinceRecordedWhenStreamEnds(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	b := newReplica(t, "peer", 30*time.Second, 10*time.Second)
+	mesh(a, b)
+	require.Eventually(t, func() bool {
+		l := a.link("peer")
+		return l != nil && l.downSince.Load() == 0
+	}, eventually, tick)
+
+	time.Sleep(25 * time.Millisecond)
+	beforeDrop := time.Now().UnixNano()
+	b.syncer.close()
+
+	var downSince int64
+	require.Eventually(t, func() bool {
+		l := a.link("peer")
+		if l == nil {
+			return false
+		}
+		downSince = l.downSince.Load()
+		return downSince != 0
+	}, eventually, tick)
+	assert.GreaterOrEqual(t, downSince, beforeDrop,
+		"downSince must be recorded when the stream ends, not when it opened")
+}
+
+func TestPeerSnapshotLifecycle(t *testing.T) {
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	mesh(a, b)
+
+	var aggregateCalls atomic.Int64
+	baseSpec := b.loads.spec()
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey: baseSpec.StateKey,
+		Read:     baseSpec.Read,
+		Aggregate: func(values []any) any {
+			aggregateCalls.Add(1)
+			return baseSpec.Aggregate(values)
+		},
+	}
+
+	// Before first SetBatch, PeerSnapshot returns ok=false.
+	_, _, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok)
+
+	// First SetBatch establishes an empty snapshot with ok=true and version=0.
+	require.Empty(t, b.syncer.SetBatch(context.Background(), spec, []string{testEndpointID}, time.Second))
+	peer, v0, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Zero(t, v0)
+	require.Equal(t, int64(0), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	// Peer update increments version and populates the peer-only aggregate.
+	a.loads.set(testEndpointID, 5)
+	publishUntil(t, func() bool {
+		p, v, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+		return ok && v > v0 && p.(*attrconcurrency.InFlightLoad).Requests == 5
+	}, a)
+
+	peer, v1, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Greater(t, v1, v0)
+	require.Equal(t, int64(5), peer.(*attrconcurrency.InFlightLoad).Requests)
+	aggCallsAfterFirst := aggregateCalls.Load()
+
+	// Periodic unchanged resend refreshes receivedAt without re-aggregating or bumping version.
+	receivedAt := func() time.Time {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+	}
+	firstRecv := receivedAt()
+	a.syncer.sendMu.Lock()
+	a.syncer.sent[testStateKey][testEndpointID].sentAt = time.Now().Add(-a.syncer.refreshInterval)
+	a.syncer.sendMu.Unlock()
+	a.publish(t)
+	require.Eventually(t, func() bool { return receivedAt().After(firstRecv) }, eventually, tick)
+
+	peer, vAfterResend, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v1, vAfterResend, "unchanged resend must not bump version")
+	require.Equal(t, int64(5), peer.(*attrconcurrency.InFlightLoad).Requests)
+	require.Equal(t, aggCallsAfterFirst, aggregateCalls.Load(), "unchanged resend must not re-run Aggregate")
+
+	// Changed payload bumps version and updates aggregate.
+	a.loads.set(testEndpointID, 9)
+	a.publish(t)
+	require.Eventually(t, func() bool {
+		p, v, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+		return ok && v > v1 && p.(*attrconcurrency.InFlightLoad).Requests == 9
+	}, eventually, tick)
+	_, v2, _ := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.Greater(t, v2, v1)
+	aggCallsBeforeNoOpDelete := aggregateCalls.Load()
+
+	// A Deleted envelope from a replica with no stored value for endpointID does
+	// not re-aggregate or bump version.
+	b.syncer.apply(testStateKey, envelope{
+		Replica: "unknown-replica",
+		Pod:     "unknown",
+		Deleted: []string{testEndpointID},
+	}, time.Now())
+	peer, vAfterNoOpDelete, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v2, vAfterNoOpDelete, "no-op peer delete must not bump version")
+	require.Equal(t, int64(9), peer.(*attrconcurrency.InFlightLoad).Requests)
+	require.Equal(t, aggCallsBeforeNoOpDelete, aggregateCalls.Load(), "no-op peer delete must not re-run Aggregate")
+
+	// Expiry transitions to an empty snapshot with ok=true and an incremented version.
+	b.syncer.expire(time.Now().Add(b.syncer.stateTTL + time.Second))
+	peer, v3, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok, "expired peer state must keep ok=true so importers see the empty transition")
+	require.Greater(t, v3, v2)
+	require.Equal(t, int64(0), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	// Subsequent expiry with no peers keeps version unchanged.
+	b.syncer.expire(time.Now().Add(2*b.syncer.stateTTL + time.Second))
+	_, v4, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, v3, v4)
+
+	// Delete clears both cached snapshot and received peer state, resetting ok to false.
+	a.loads.set(testEndpointID, 11)
+	a.publish(t)
+	require.Eventually(t, func() bool {
+		p, v, ok := b.syncer.PeerSnapshot(spec, testEndpointID)
+		return ok && v > v3 && p.(*attrconcurrency.InFlightLoad).Requests == 11
+	}, eventually, tick)
+
+	require.NoError(t, b.syncer.Delete(context.Background(), testStateKey, testEndpointID))
+	_, _, ok = b.syncer.PeerSnapshot(spec, testEndpointID)
+	require.False(t, ok, "PeerSnapshot must return ok=false after Delete")
+	b.syncer.recvMu.Lock()
+	assert.Empty(t, b.syncer.received[testStateKey][testEndpointID])
+	b.syncer.recvMu.Unlock()
 }
 
 // BenchmarkSetToPeerGet measures the time from a changed value's SetBatch on

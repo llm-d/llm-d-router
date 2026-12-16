@@ -129,7 +129,7 @@ func TestServer_TextToSpeechRawAudioStream(t *testing.T) {
 	streamingServer := handlers.NewStreamingServer(ds, director, handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
-	process, conn := testutils.GetStreamingServerClient(ctx, t)
+	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
 	defer conn.Close()
 
 	headers := testutils.BuildEnvoyGRPCHeaders(map[string]string{
@@ -198,7 +198,7 @@ func TestServer_TextToSpeechRawAudioStream(t *testing.T) {
 	require.Equal(t, 1, director.handleResponseBodyEndStreamCount)
 
 	cancel()
-	<-errChan
+	require.NoError(t, <-errChan)
 	testListener.Close()
 }
 
@@ -218,11 +218,8 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	expectedRequestHeaders := map[string]string{
 		metadata.DestinationEndpointKey: fmt.Sprintf("%s:%d", podAddress, poolPort),
 		"Content-Length":                contentLength,
-		":method":                       "POST",
-		"x-test":                        "body",
-		"x-request-id":                  "test-request-id",
 	}
-	expectedResponseHeaders := map[string]string{"x-went-into-resp-headers": "true", ":method": "POST", "x-test": "body"}
+	expectedResponseHeaders := map[string]string{"x-went-into-resp-headers": "true"}
 	expectedSchedulerHeaders := map[string]string{":method": "POST", "x-test": "body", "x-request-id": "test-request-id"}
 
 	model := fwkapix.MakeV1InferenceObjective("v1").
@@ -234,7 +231,7 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	streamingServer := handlers.NewStreamingServer(ds, director, handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
-	process, conn := testutils.GetStreamingServerClient(ctx, t)
+	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
 	defer conn.Close()
 
 	// Send request headers - no response expected
@@ -279,13 +276,19 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	if err != nil {
 		t.Error("Error receiving response", err)
 	} else {
-		if responseReqHeaders == nil || responseReqHeaders.GetRequestHeaders() == nil ||
+		switch {
+		case responseReqHeaders == nil || responseReqHeaders.GetRequestHeaders() == nil ||
 			responseReqHeaders.GetRequestHeaders().Response == nil ||
 			responseReqHeaders.GetRequestHeaders().Response.HeaderMutation == nil ||
-			responseReqHeaders.GetRequestHeaders().Response.HeaderMutation.SetHeaders == nil {
+			responseReqHeaders.GetRequestHeaders().Response.HeaderMutation.SetHeaders == nil:
 			t.Error("Invalid request headers response")
-		} else if !testutils.CheckEnvoyGRPCHeaders(t, responseReqHeaders.GetRequestHeaders().Response, expectedRequestHeaders) {
+		case !testutils.CheckEnvoyGRPCHeaders(t, responseReqHeaders.GetRequestHeaders().Response, expectedRequestHeaders):
 			t.Error("Incorrect request headers")
+		default:
+			reqRemoved := responseReqHeaders.GetRequestHeaders().Response.HeaderMutation.GetRemoveHeaders()
+			for _, preserved := range []string{"x-test", "x-request-id", ":method"} {
+				require.NotContains(t, reqRemoved, preserved, "unchanged request header must not be removed")
+			}
 		}
 	}
 
@@ -324,7 +327,6 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	if streamingResponse {
 		// If response is streaming, the header should have text/event-stream.
 		headers = testutils.BuildEnvoyGRPCHeaders(map[string]string{"x-test": "body", ":method": "POST", "content-type": "text/event-stream"}, true)
-		expectedResponseHeaders = map[string]string{"x-went-into-resp-headers": "true", ":method": "POST", "x-test": "body", "content-type": "text/event-stream"}
 	} else {
 		headers = testutils.BuildEnvoyGRPCHeaders(map[string]string{"x-test": "body", ":method": "POST"}, false)
 	}
@@ -344,12 +346,18 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	if err != nil {
 		t.Error("Error receiving response", err)
 	} else {
-		if response == nil || response.GetResponseHeaders() == nil || response.GetResponseHeaders().Response == nil ||
+		switch {
+		case response == nil || response.GetResponseHeaders() == nil || response.GetResponseHeaders().Response == nil ||
 			response.GetResponseHeaders().Response.HeaderMutation == nil ||
-			response.GetResponseHeaders().Response.HeaderMutation.SetHeaders == nil {
+			response.GetResponseHeaders().Response.HeaderMutation.SetHeaders == nil:
 			t.Error("Invalid response")
-		} else if !testutils.CheckEnvoyGRPCHeaders(t, response.GetResponseHeaders().Response, expectedResponseHeaders) {
+		case !testutils.CheckEnvoyGRPCHeaders(t, response.GetResponseHeaders().Response, expectedResponseHeaders):
 			t.Error("Incorrect response headers")
+		default:
+			respRemoved := response.GetResponseHeaders().Response.HeaderMutation.GetRemoveHeaders()
+			for _, preserved := range []string{"x-test", ":method", "content-type"} {
+				require.NotContains(t, respRemoved, preserved, "unchanged response header must not be removed")
+			}
 		}
 	}
 
@@ -392,7 +400,7 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	}
 
 	cancel()
-	<-errChan
+	require.NoError(t, <-errChan)
 	testListener.Close()
 }
 
@@ -489,10 +497,6 @@ func (ts *testDirector) HandleResponseBody(ctx context.Context, reqCtx *handlers
 	}
 	return reqCtx
 }
-func (ts *testDirector) GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata {
-	return ts.GetRandomEndpoint()
-}
-
 func (ts *testDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	return &fwkdl.EndpointMetadata{
 		Address: podAddress,
@@ -542,7 +546,7 @@ func TestServer_Skip(t *testing.T) {
 	streamingServer := handlers.NewStreamingServer(ds, director, handlers.NewParserRegistry([]fwkrh.Parser{mockPar}, logr.Discard()), 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
-	process, conn := testutils.GetStreamingServerClient(ctx, t)
+	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
 	defer conn.Close()
 
 	// Send request headers
@@ -601,7 +605,7 @@ func TestServer_Skip(t *testing.T) {
 	require.Equal(t, []byte(`{"model":"test"}`), []byte(rawPayload), "Payload should match raw body")
 
 	cancel()
-	<-errChan
+	require.NoError(t, <-errChan)
 	testListener.Close()
 }
 
@@ -619,7 +623,7 @@ func TestServer_GRPCReceiveLimit(t *testing.T) {
 	streamingServer := handlers.NewStreamingServer(ds, director, handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
-	process, conn := testutils.GetStreamingServerClient(ctx, t)
+	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
 	defer conn.Close()
 
 	// 1. Send request headers - no response expected yet
@@ -671,6 +675,6 @@ func TestServer_GRPCReceiveLimit(t *testing.T) {
 	t.Logf("Successfully reproduced gRPC stream limit error: %v", err)
 
 	cancel()
-	<-errChan
+	require.NoError(t, <-errChan)
 	testListener.Close()
 }

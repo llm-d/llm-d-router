@@ -31,12 +31,16 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,10 +80,12 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
@@ -264,15 +270,16 @@ func TestDirector_VertexAIPrefixCache(t *testing.T) {
 				headers = append(headers, &configPb.HeaderValue{Key: metadata.ModelNameRewriteKey, RawValue: []byte(tt.headerModel)})
 			}
 
+			parser := vertexai.NewVertexAIParser()
 			reqCtx := &handlers.RequestContext{
 				Request: &handlers.Request{
 					ID:      "vertex-cache",
 					Headers: make(map[string]string),
 					RawBody: append([]byte(nil), frame...),
 				},
-				Parser: vertexai.NewVertexAIParser(),
+				Parser: parser,
 			}
-			streamingServer := &handlers.StreamingServer{}
+			streamingServer := handlers.NewStreamingServer(nil, nil, handlers.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0)
 			require.NoError(t, streamingServer.HandleRequestHeaders(requestCtx, reqCtx, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: headers}},
 			}))
@@ -415,9 +422,11 @@ func TestVideoRawPayloadIsForwardedUnchanged(t *testing.T) {
 type mockAdmissionController struct {
 	admitErr        error
 	releaseDispatch func(requestID string)
+	admitPriorities []int
 }
 
-func (m *mockAdmissionController) Admit(context.Context, *handlers.RequestContext, int) error {
+func (m *mockAdmissionController) Admit(_ context.Context, _ *handlers.RequestContext, priority int) error {
+	m.admitPriorities = append(m.admitPriorities, priority)
 	return m.admitErr
 }
 
@@ -582,9 +591,11 @@ func (m *mockAdmissionPlugin) Admit(ctx context.Context, request *fwksched.Infer
 }
 
 type mockRequestHeaderPlugin struct {
-	name           string
-	attributeKey   fwkplugin.DataKey
-	attributeValue string
+	name         string
+	attributeKey fwkplugin.DataKey
+	// attributeValue is the value written for attributeKey; int for
+	// requesthandling.PriorityKey, string for the attribute keys.
+	attributeValue any
 	// extraProduces declares additional attribute keys modifyFn may write.
 	extraProduces []fwkplugin.DataKey
 	modifyFn      func(*fwksched.InferenceRequest)
@@ -710,6 +721,21 @@ func TestDirector_HandleRequest(t *testing.T) {
 		CreationTimestamp(metav1.Unix(1000, 0)).
 		Priority(1).
 		ObjRef()
+	ioFoodReviewZero := fwkapix.MakeV1InferenceObjective("ioFoodReviewZero").
+		CreationTimestamp(metav1.Unix(1000, 0)).
+		Priority(0).
+		ObjRef()
+
+	lineagePlugin, err := agentlineage.PluginFactory("agent-lineage-band-real", nil, nil)
+	require.NoError(t, err)
+	realLineage := lineagePlugin.(*agentlineage.Plugin)
+	// Seed the parent at band 5 directly; the Director-level cases below run
+	// the real plugin for the children.
+	require.NoError(t, realLineage.RequestHeader(context.Background(), &fwksched.InferenceRequest{
+		Headers:    map[string]string{agentidentity.OpenCodeOwnSessionHeader: "R"},
+		FairnessID: "tenant-1",
+		Objectives: fwksched.RequestObjectives{Priority: 5},
+	}))
 
 	rewrite := &v1alpha2.InferenceModelRewrite{
 		ObjectMeta: metav1.ObjectMeta{
@@ -841,6 +867,32 @@ func TestDirector_HandleRequest(t *testing.T) {
 		PrimaryProfileName: "testProfile",
 	}
 
+	rankEndpoint := func(rank int, score float64) *fwksched.ScoredEndpoint {
+		return &fwksched.ScoredEndpoint{
+			Endpoint: fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				Address:      "192.168.5.100",
+				Port:         "8000",
+				MetricsHost:  "192.168.5.100:8000",
+				ID:           types.NamespacedName{Name: fmt.Sprintf("pod5-rank-%d", rank), Namespace: "default"},
+				RankIndex:    rank,
+				RankByHeader: true,
+			}, nil, nil),
+			Score: score,
+		}
+	}
+	rank1Endpoint, rank0Endpoint := rankEndpoint(1, 0.83), rankEndpoint(0, 0.41)
+	newRankScheduleResults := func() *fwksched.SchedulingResult {
+		return &fwksched.SchedulingResult{
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"testProfile": {
+					TargetEndpoints:  []fwksched.Endpoint{rank1Endpoint, rank0Endpoint, scoredEndpoint2},
+					ScoredCandidates: []fwksched.ScoredEndpoint{*rank1Endpoint, *rank0Endpoint, *scoredEndpoint2},
+				},
+			},
+			PrimaryProfileName: "testProfile",
+		}
+	}
+
 	tests := []struct {
 		name                    string
 		reqBodyMap              map[string]any
@@ -859,16 +911,23 @@ func TestDirector_HandleRequest(t *testing.T) {
 		screener                *mockScreener
 		emptyEndpoints          bool // If true, the director locates no endpoint candidates.
 		preRequestPlugins       []*mockPreRequestPlugin
-		requestHeaderPlugin     *mockRequestHeaderPlugin
-		wantMutatedBody         map[string]any
-		wantRawBodyUnchanged    bool   // If true, assert reqCtx.Request.RawBody is byte-identical to the marshaled reqBodyMap.
-		propagatePriority       bool   // If true, enable requestHandler.propagatePriority on the director.
-		composeFairnessIDs      bool   // If true, enable requestHandler.composeFairnessIDs on the director.
-		fairnessIDHeader        string // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
-		wantFairnessID          string // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
-		wantSpanFairnessID      string // If non-empty, asserted against request_orchestration span fairness ID.
-		wantSource              string // If non-empty, asserted against request_orchestration span source.
-		rewrites                []*v1alpha2.InferenceModelRewrite
+		requestHeaderPlugin     fwkrh.RequestHeaderProcessor
+		// extraRequestHeaderPlugins run after requestHeaderPlugin, in order.
+		extraRequestHeaderPlugins []fwkrh.RequestHeaderProcessor
+		requestHeaders            map[string]string // Extra headers set on the incoming request.
+		wantMutatedBody           map[string]any
+		wantRawBodyUnchanged      bool   // If true, assert reqCtx.Request.RawBody is byte-identical to the marshaled reqBodyMap.
+		propagatePriority         bool   // If true, enable requestHandler.propagatePriority on the director.
+		composeFairnessIDs        bool   // If true, enable requestHandler.composeFairnessIDs on the director.
+		requestStreamUsage        bool   // If true, enable requestHandler.requestStreamUsage on the director.
+		emitEndpointScores        bool   // If true, set EmitEndpointScores on the RequestContext.
+		wantUsageRequested        bool   // Asserted against returnedReqCtx.StreamUsageRequested.
+		fairnessIDHeader          string // If non-empty, set as metadata.FlowFairnessIDKey on the incoming request.
+		wantFairnessID            string // If non-empty, asserted against returnedReqCtx.SchedulingRequest.FairnessID.
+		wantAdmitPriority         *int   // If non-nil, asserted against the priority passed to Admit and carried on the request.
+		wantSpanFairnessID        string // If non-empty, asserted against request_orchestration span fairness ID.
+		wantSource                string // If non-empty, asserted against request_orchestration span source.
+		rewrites                  []*v1alpha2.InferenceModelRewrite
 	}{
 		{
 			name: "successful completions request with priority propagation",
@@ -957,7 +1016,150 @@ func TestDirector_HandleRequest(t *testing.T) {
 			inferenceObjectiveName: objectiveName,
 		},
 		{
+			name: "streamed chat request asks for usage when requestStreamUsage is enabled",
+			reqBodyMap: map[string]any{
+				"model":    model,
+				"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+				"stream":   true,
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			requestStreamUsage: true,
+			wantUsageRequested: true,
+			wantMutatedBody: map[string]any{
+				"model":          model,
+				"messages":       []any{map[string]any{"role": "user", "content": "hello"}},
+				"stream":         true,
+				"stream_options": map[string]any{"include_usage": true},
+			},
+			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name: "streamed chat request is forwarded unchanged when requestStreamUsage is disabled",
+			reqBodyMap: map[string]any{
+				"model":    model,
+				"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+				"stream":   true,
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantRawBodyUnchanged:   true,
+			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name: "non-streaming chat request is forwarded unchanged with requestStreamUsage",
+			reqBodyMap: map[string]any{
+				"model":    model,
+				"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			requestStreamUsage:     true,
+			wantRawBodyUnchanged:   true,
+			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name: "streamed chat request that asks for usage is forwarded unchanged with requestStreamUsage",
+			reqBodyMap: map[string]any{
+				"model":          model,
+				"messages":       []any{map[string]any{"role": "user", "content": "hello"}},
+				"stream":         true,
+				"stream_options": map[string]any{"include_usage": true},
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			requestStreamUsage:     true,
+			wantRawBodyUnchanged:   true,
+			inferenceObjectiveName: objectiveName,
+		},
+		{
 			name: "successful request with scored endpoints",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = scoredScheduleResults
+			},
+			initialTargetModelName: model,
+			emitEndpointScores:     true,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000",
+				TargetEndpointScores: map[string]float64{
+					"192.168.1.100:8000": 0.91,
+					"192.168.2.100:8000": 0.74,
+					"192.168.3.100:8000": 0.12,
+				},
+			},
+			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name: "scored_endpoints_omit_scores_when_emit_disabled",
 			reqBodyMap: map[string]any{
 				"model":  model,
 				"prompt": "critical prompt",
@@ -977,10 +1179,32 @@ func TestDirector_HandleRequest(t *testing.T) {
 					MetricsHost: "192.168.1.100:8000",
 				},
 				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000",
+			},
+			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name: "a data-parallel rank is sent without fallback destinations and takes its address's best score",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = newRankScheduleResults()
+			},
+			initialTargetModelName: model,
+			emitEndpointScores:     true,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod:       rank1Endpoint.GetMetadata(),
+				TargetEndpoint:  "192.168.5.100:8000",
 				TargetEndpointScores: map[string]float64{
-					"192.168.1.100:8000": 0.91,
+					"192.168.5.100:8000": 0.83,
 					"192.168.2.100:8000": 0.74,
-					"192.168.3.100:8000": 0.12,
+				},
+				Request: &handlers.Request{
+					Headers: map[string]string{routing.DataParallelRankHeader: "1"},
 				},
 			},
 			inferenceObjectiveName: objectiveName,
@@ -1037,6 +1261,49 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantFairnessID:     "session-abc",
 			wantSpanFairnessID: "session-abc",
 			wantSource:         tracing.AttributionSourceAgentIdentity,
+		},
+		{
+			name: "tenant produced through TenantKey resolves its own source",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract",
+				attributeKey:   fwkrh.TenantKey,
+				attributeValue: "team-a",
+			},
+			wantFairnessID:     "team-a",
+			wantSpanFairnessID: "team-a",
+			wantSource:         tracing.AttributionSourceTenantKey,
+		},
+		{
+			name: "fairness header source wins over a produced TenantKey",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract",
+				attributeKey:   fwkrh.TenantKey,
+				attributeValue: "team-a",
+			},
+			fairnessIDHeader:   "from-header",
+			wantFairnessID:     "from-header",
+			wantSpanFairnessID: "from-header",
+			wantSource:         tracing.AttributionSourceHeader,
 		},
 		{
 			name: "fairness header and agent-identity attribute compose into a tenant-prefixed fairness ID",
@@ -1327,6 +1594,201 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantFairnessID:     "tenant-1",
 			wantSpanFairnessID: "tenant-1",
 			wantSource:         tracing.AttributionSourceHeader,
+		},
+		{
+			name: "resolved band overrides the seeded priority at admission",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				// A distinct mock name: the scope-spec registry caches a
+				// plugin's declarations per typed name, and this case's mock
+				// produces one more key than the other agent-lineage mocks.
+				name:           "agent-lineage-band",
+				attributeKey:   agentlineage.DerivedRootKey,
+				attributeValue: "root-abc",
+				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				modifyFn: func(req *fwksched.InferenceRequest) {
+					req.PutAttribute(agentlineage.ResolvedBandKey, 5)
+				},
+			},
+			wantFairnessID:     "root-abc",
+			wantSpanFairnessID: "root-abc",
+			wantSource:         tracing.AttributionSourceDerivedRoot,
+			wantAdmitPriority:  ptr.To(5),
+		},
+		{
+			name: "seeded priority passes through when no resolved band is published",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			wantAdmitPriority:      ptr.To(2),
+		},
+		{
+			name: "propagated body priority carries the resolved band",
+			reqBodyMap: map[string]any{
+				"model":    model,
+				"prompt":   "critical prompt",
+				"priority": float64(100),
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			parser:                 newOpenAIParserWithPriorityPropagation(t),
+			propagatePriority:      true,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "agent-lineage-band",
+				attributeKey:   agentlineage.DerivedRootKey,
+				attributeValue: "root-abc",
+				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				modifyFn: func(req *fwksched.InferenceRequest) {
+					req.PutAttribute(agentlineage.ResolvedBandKey, 5)
+				},
+			},
+			wantMutatedBody: map[string]any{
+				"model":    model,
+				"prompt":   "critical prompt",
+				"priority": float64(5),
+			},
+			wantAdmitPriority: ptr.To(5),
+		},
+		{
+			name: "lineage child without an explicit objective inherits the parent band",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       "tenant-1",
+			requestHeaders: map[string]string{
+				agentidentity.OpenCodeOwnSessionHeader: "S1",
+				agentidentity.ParentSessionHeader:      "R",
+			},
+			requestHeaderPlugin: realLineage,
+			wantFairnessID:      "tenant-1",
+			wantAdmitPriority:   ptr.To(5),
+		},
+		{
+			name: "lineage child with an explicit lower objective keeps it",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: "ioFoodReviewZero",
+			fairnessIDHeader:       "tenant-1",
+			requestHeaders: map[string]string{
+				agentidentity.OpenCodeOwnSessionHeader: "S2",
+				agentidentity.ParentSessionHeader:      "R",
+				metadata.ObjectiveKey:                  "ioFoodReviewZero",
+			},
+			requestHeaderPlugin: realLineage,
+			wantFairnessID:      "tenant-1",
+			wantAdmitPriority:   ptr.To(0),
+		},
+		{
+			name: "a declared priority caps a higher resolved band",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract-band",
+				attributeKey:   fwkrh.PriorityKey,
+				attributeValue: 0,
+				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				modifyFn: func(req *fwksched.InferenceRequest) {
+					req.PutAttribute(agentlineage.ResolvedBandKey, 5)
+				},
+			},
+			wantAdmitPriority: ptr.To(0),
+		},
+		// The band is below the declared priority, so this case yields 0 with or without
+		// the cap and stays green if the cap is removed. It guards against the cap
+		// using max instead of min; the two neighboring cases detect a revert.
+		{
+			name: "a resolved band lowers a declared priority",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract-band-high",
+				attributeKey:   fwkrh.PriorityKey,
+				attributeValue: 5,
+				extraProduces:  []fwkplugin.DataKey{agentlineage.ResolvedBandKey},
+				modifyFn: func(req *fwksched.InferenceRequest) {
+					req.PutAttribute(agentlineage.ResolvedBandKey, 0)
+				},
+			},
+			wantAdmitPriority: ptr.To(0),
+		},
+		{
+			name: "a declared priority holds against lineage band inheritance",
+			reqBodyMap: map[string]any{
+				"model":  model,
+				"prompt": "critical prompt",
+			},
+			mockAdmissionController: &mockAdmissionController{admitErr: nil},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			inferenceObjectiveName: objectiveName,
+			fairnessIDHeader:       "tenant-1",
+			requestHeaders: map[string]string{
+				agentidentity.OpenCodeOwnSessionHeader: "S3",
+				agentidentity.ParentSessionHeader:      "R",
+			},
+			// A qos-contract downgrade runs before agent-lineage, which would
+			// otherwise inherit the parent's higher band for this stamped child.
+			requestHeaderPlugin: &mockRequestHeaderPlugin{
+				name:           "qos-contract-down",
+				attributeKey:   fwkrh.PriorityKey,
+				attributeValue: 0,
+				extraProduces:  []fwkplugin.DataKey{fwkrh.TenantKey},
+			},
+			extraRequestHeaderPlugins: []fwkrh.RequestHeaderProcessor{realLineage},
+			wantFairnessID:            "tenant-1",
+			wantAdmitPriority:         ptr.To(0),
 		},
 		{
 			name: "successful request with preRequest plugin adding key",
@@ -1998,6 +2460,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 		ds.ObjectiveSet(ioFoodReview)
 		ds.ObjectiveSet(ioFoodReviewResolve)
 		ds.ObjectiveSet(ioFoodReviewSheddable)
+		ds.ObjectiveSet(ioFoodReviewZero)
 		ds.ModelRewriteSet(rewrite)
 
 		scheme := runtime.NewScheme()
@@ -2037,7 +2500,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 					config = config.WithDataProducerPlugins(test.dataProducerPlugin)
 				}
 				var recorder *tracetest.SpanRecorder
-				if test.wantSource != "" {
+				if test.wantSource != "" || test.wantAdmitPriority != nil {
 					recorder = tracetest.NewSpanRecorder()
 					previousProvider := otel.GetTracerProvider()
 					provider := sdktrace.NewTracerProvider(
@@ -2057,8 +2520,13 @@ func TestDirector_HandleRequest(t *testing.T) {
 					}
 					config = config.WithPreRequestPlugins(plugins...)
 				}
-				if test.requestHeaderPlugin != nil {
-					config = config.WithRequestHeaderPlugins(test.requestHeaderPlugin)
+				if len(test.extraRequestHeaderPlugins) > 0 || test.requestHeaderPlugin != nil {
+					plugins := make([]fwkrh.RequestHeaderProcessor, 0, 1+len(test.extraRequestHeaderPlugins))
+					if test.requestHeaderPlugin != nil {
+						plugins = append(plugins, test.requestHeaderPlugin)
+					}
+					plugins = append(plugins, test.extraRequestHeaderPlugins...)
+					config = config.WithRequestHeaderPlugins(plugins...)
 				}
 				config = config.WithAdmissionPlugins(newMockAdmissionPlugin("test-admit-plugin", test.admitRequestDenialError))
 				if test.propagatePriority {
@@ -2066,6 +2534,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 				}
 				if test.composeFairnessIDs {
 					config = config.WithComposeFairnessIDs(true)
+				}
+				if test.requestStreamUsage {
+					config = config.WithRequestStreamUsage(true)
 				}
 
 				endpointCandidates := NewDatastoreEndpointCandidates(ds)
@@ -2083,6 +2554,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 				}
 
 				reqCtx := &handlers.RequestContext{
+					EmitEndpointScores: test.emitEndpointScores,
 					Request: &handlers.Request{
 						ID: "epp-req-id-" + test.name,
 						Headers: map[string]string{
@@ -2092,6 +2564,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 					ObjectiveKey:    test.inferenceObjectiveName,
 					TargetModelName: test.initialTargetModelName,
 				}
+				reqCtx.RequestReceivedTimestamp = time.Unix(100, 0)
 				var err error
 				reqCtx.Request.RawBody, err = json.Marshal(test.reqBodyMap)
 				if err != nil {
@@ -2110,6 +2583,9 @@ func TestDirector_HandleRequest(t *testing.T) {
 					reqCtx.Request.Headers[":path"] = "/v1/decisions"
 				}
 
+				for key, value := range test.requestHeaders {
+					reqCtx.Request.Headers[key] = value
+				}
 				if test.fairnessIDHeader != "" {
 					reqCtx.Request.Headers[metadata.FlowFairnessIDKey] = test.fairnessIDHeader
 				}
@@ -2127,7 +2603,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 					reqTraceCtx := tracing.BeginRequestAttribution(ctx, test.fairnessIDHeader)
 					returnedReqCtx, err = director.HandleRequest(reqTraceCtx, reqCtx, parseResult.Body)
 				}
-				if parseErr == nil && test.wantSource != "" {
+				if parseErr == nil && (test.wantSource != "" || test.wantAdmitPriority != nil) {
 					wantID := test.wantSpanFairnessID
 					if wantID == "" {
 						wantID = reqcommon.DefaultFairnessID
@@ -2139,11 +2615,18 @@ func TestDirector_HandleRequest(t *testing.T) {
 						}
 						found = true
 						attrs := attribute.NewSet(span.Attributes()...)
-						id, hasID := attrs.Value(semconv.LLMDEPPFairnessIDKey)
-						source, hasSource := attrs.Value(semconv.LLMDEPPFairnessSourceKey)
-						require.True(t, hasID && hasSource, "attribution must be paired")
-						assert.Equal(t, wantID, id.AsString())
-						assert.Equal(t, test.wantSource, source.AsString())
+						if test.wantSource != "" {
+							id, hasID := attrs.Value(semconv.LLMDEPPFairnessIDKey)
+							source, hasSource := attrs.Value(semconv.LLMDEPPFairnessSourceKey)
+							require.True(t, hasID && hasSource, "attribution must be paired")
+							assert.Equal(t, wantID, id.AsString())
+							assert.Equal(t, test.wantSource, source.AsString())
+						}
+						if test.wantAdmitPriority != nil {
+							priority, hasPriority := attrs.Value(attribute.Key("request_prio"))
+							require.True(t, hasPriority, "request_prio attribute must be set")
+							assert.Equal(t, int64(*test.wantAdmitPriority), priority.AsInt64(), "request_prio attribute mismatch")
+						}
 					}
 					require.True(t, found, "request orchestration span must exist")
 				}
@@ -2164,6 +2647,7 @@ func TestDirector_HandleRequest(t *testing.T) {
 				if returnedReqCtx.SchedulingRequest != nil {
 					assert.Equal(t, reqCtx.Request.ID, returnedReqCtx.SchedulingRequest.RequestID,
 						"SchedulingRequest.RequestID should be the EPP request ID, not the x-request-id header")
+					assert.Equal(t, time.Unix(100, 0), returnedReqCtx.SchedulingRequest.ReceivedTimestamp)
 				}
 
 				if test.wantReqCtx != nil {
@@ -2177,11 +2661,28 @@ func TestDirector_HandleRequest(t *testing.T) {
 					}
 					assert.Equal(t, test.wantReqCtx.TargetEndpoint, returnedReqCtx.TargetEndpoint, "reqCtx.TargetEndpoint mismatch")
 					assert.Equal(t, test.wantReqCtx.TargetEndpointScores, returnedReqCtx.TargetEndpointScores, "reqCtx.TargetEndpointScores mismatch")
+					if test.wantReqCtx.Request != nil {
+						for k, v := range test.wantReqCtx.Request.Headers {
+							assert.Equal(t, v, returnedReqCtx.Request.Headers[k], "reqCtx.Request.Headers[%q] mismatch", k)
+						}
+					}
 				}
+
+				assert.Equal(t, test.wantUsageRequested, returnedReqCtx.StreamUsageRequested, "reqCtx.StreamUsageRequested mismatch")
 
 				if test.wantFairnessID != "" {
 					require.NotNil(t, returnedReqCtx.SchedulingRequest, "SchedulingRequest should be populated")
 					assert.Equal(t, test.wantFairnessID, returnedReqCtx.SchedulingRequest.FairnessID, "SchedulingRequest.FairnessID mismatch")
+				}
+
+				if test.wantAdmitPriority != nil {
+					require.NotEmpty(t, test.mockAdmissionController.admitPriorities, "admission controller was never called")
+					assert.Equal(t, *test.wantAdmitPriority,
+						test.mockAdmissionController.admitPriorities[len(test.mockAdmissionController.admitPriorities)-1],
+						"priority passed to Admit mismatch")
+					assert.Equal(t, *test.wantAdmitPriority, returnedReqCtx.Priority, "reqCtx.Priority mismatch")
+					assert.Equal(t, *test.wantAdmitPriority, returnedReqCtx.SchedulingRequest.Objectives.Priority,
+						"SchedulingRequest.Objectives.Priority mismatch")
 				}
 
 				if test.wantMutatedBody != nil {
@@ -2272,97 +2773,6 @@ func TestGetRandomEndpoint(t *testing.T) {
 				}
 				if !test.expectNil && gotEndpoint == nil {
 					t.Errorf("expected non-nil pod, got nil")
-				}
-			})
-		}
-	}
-}
-
-func TestGetRandomDecodeEndpoint(t *testing.T) {
-	tests := []struct {
-		name      string
-		storePods []*corev1.Pod
-		wantNil   bool
-	}{
-		{
-			name:      "No pods available",
-			storePods: []*corev1.Pod{},
-			wantNil:   true,
-		},
-		{
-			name: "Prefill-only pool",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-prefill", Labels: map[string]string{"llm-d.ai/role": "prefill"}}},
-			},
-			wantNil: true,
-		},
-		{
-			name: "Unlabeled pods count as decode",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-plain"}},
-			},
-			wantNil: false,
-		},
-		{
-			name: "Mixed pool picks a decode pod",
-			storePods: []*corev1.Pod{
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-prefill", Labels: map[string]string{"llm-d.ai/role": "prefill"}}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "pod-decode", Labels: map[string]string{"llm-d.ai/role": "decode"}}},
-			},
-			wantNil: false,
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = v1alpha2.Install(scheme)
-	_ = v1.Install(scheme)
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(scheme).
-		Build()
-	pool := &v1.InferencePool{
-		Spec: v1.InferencePoolSpec{
-			TargetPorts: []v1.Port{
-				{Number: 8000},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		period := time.Millisecond
-		factories := []datalayer.EndpointFactory{
-			datalayer.NewTestRuntime(t, period),
-		}
-		for _, epf := range factories {
-			t.Run(test.name, func(t *testing.T) {
-				endpointPool := poolutil.InferencePoolToEndpointPool(pool)
-				ds := datastore.NewDatastore(t.Context(), epf)
-				err := ds.PoolSet(t.Context(), fakeClient, endpointPool)
-				if err != nil {
-					t.Errorf("unexpected error setting pool: %s", err)
-				}
-				for _, pod := range test.storePods {
-					_ = ds.PodUpdateOrAddIfNotExist(context.Background(), pod)
-				}
-				d := &Director{datastore: ds}
-				// The pick is random, so every draw over a mixed pool must
-				// avoid the prefill pod.
-				for range 20 {
-					gotEndpoint := d.GetRandomDecodeEndpoint()
-					if test.wantNil {
-						if gotEndpoint != nil {
-							t.Errorf("expected nil pod, got: %v", gotEndpoint)
-						}
-						break
-					}
-					if gotEndpoint == nil {
-						t.Errorf("expected non-nil pod, got nil")
-						break
-					}
-					if role := gotEndpoint.Labels["llm-d.ai/role"]; role == "prefill" {
-						t.Errorf("picked a prefill pod: %+v", gotEndpoint)
-						break
-					}
 				}
 			})
 		}
@@ -2539,6 +2949,7 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			director := NewDirectorWithConfig(mockDs, &mockScheduler{}, &mockAdmissionController{}, endpointCandidates, NewConfig(), "")
 
 			reqCtx := &handlers.RequestContext{
+				Request:           &handlers.Request{},
 				IncomingModelName: test.incomingModel,
 				TargetModelName:   test.initialTarget,
 			}
@@ -2547,6 +2958,85 @@ func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {
 			assert.Contains(t, test.expectedTarget, reqCtx.TargetModelName, "TargetModelName mismatch")
 		})
 	}
+}
+
+func TestDirector_HandleRequest_SameDecisionIDSameTarget(t *testing.T) {
+	newDirector := func(targets []v1alpha2.TargetModel) *Director {
+		rewrite := &v1alpha2.InferenceModelRewrite{
+			ObjectMeta: metav1.ObjectMeta{Name: "rewrite-split"},
+			Spec: v1alpha2.InferenceModelRewriteSpec{
+				Rules: []v1alpha2.InferenceModelRewriteRule{{
+					Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model-c"}}},
+					Targets: targets,
+				}},
+			},
+		}
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			Address: "192.168.1.100", Port: "8000",
+			ID: types.NamespacedName{Name: "pod1", Namespace: "default"},
+		}, nil, fwkdl.NewAttributes())
+		director, _ := newSinglePodDirector(t, &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+			},
+		})
+		director.datastore.(datastore.Datastore).ModelRewriteSet(rewrite)
+		return director
+	}
+	pick := func(director *Director, decisionID string) string {
+		t.Helper()
+		headers := map[string]string{":path": "/v1/completions"}
+		if decisionID != "" {
+			headers[reqcommon.RevisionDecisionIDHeaderKey] = decisionID
+		}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{Headers: headers, RawBody: []byte(`{"model":"model-c","prompt":"hello"}`)},
+			Parser:  openai.NewOpenAIParser(),
+		}
+		parsed, err := reqCtx.Parser.ParseRequest(t.Context(), reqCtx.Request.RawBody, headers)
+		require.NoError(t, err)
+		_, err = director.HandleRequest(t.Context(), reqCtx, parsed.Body)
+		require.NoError(t, err)
+		body, err := parsed.Body.WirePayload().(fwkrequest.Marshaler).Marshal()
+		require.NoError(t, err)
+		var payload struct{ Model string }
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, reqCtx.TargetModelName, payload.Model)
+		return payload.Model
+	}
+	prefillDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "", Weight: ptr.To[int32](100)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](25)},
+	})
+	decodeDirector := newDirector([]v1alpha2.TargetModel{
+		{ModelRewrite: "model-c-v2", Weight: ptr.To[int32](50)},
+		{ModelRewrite: "model-c-v1", Weight: ptr.To[int32](50)},
+	})
+	repeated := make([]v1alpha2.TargetModel, 0, 10)
+	for range 5 {
+		repeated = append(repeated, v1alpha2.TargetModel{ModelRewrite: "model-c-v1"}, v1alpha2.TargetModel{ModelRewrite: "model-c-v2"})
+	}
+	repeatedDirector := newDirector(repeated)
+	allTargets := sets.New("model-c-v1", "model-c-v2")
+
+	byDecisionID := sets.New[string]()
+	for i := range 40 {
+		decisionID := fmt.Sprintf("decision-%d", i)
+		prefillTarget := pick(prefillDirector, decisionID)
+		require.Equal(t, prefillTarget, pick(decodeDirector, decisionID), "phases of decision-%d got different targets", i)
+		require.Equal(t, prefillTarget, pick(repeatedDirector, decisionID))
+		byDecisionID.Insert(prefillTarget)
+	}
+	assert.Equal(t, allTargets, byDecisionID, "decision IDs split across targets")
+
+	withoutDecisionID := sets.New[string]()
+	for range 100 {
+		withoutDecisionID.Insert(pick(prefillDirector, ""))
+	}
+	assert.Equal(t, allTargets, withoutDecisionID, "requests without a decision ID split across targets")
 }
 
 func TestDirector_SelectWeightedModel(t *testing.T) {
@@ -2603,8 +3093,8 @@ func TestDirector_SelectWeightedModel(t *testing.T) {
 			// Run multiple times to check distribution
 			counter := make(map[string]int)
 			numRuns := 1000
-			for range numRuns {
-				selected := director.selectWeightedModel(t.Context(), test.targets)
+			for i := range numRuns {
+				selected := director.selectWeightedModel(t.Context(), test.targets, fmt.Sprintf("decision-%d", i))
 				counter[selected]++
 			}
 
@@ -2810,6 +3300,159 @@ func TestDirector_HandleResponseBody(t *testing.T) {
 			assert.True(t, resp.EndOfStream, "EndOfStream should be true for last chunk")
 		}
 	}
+}
+
+// grpcStatusSnapshot records the grpc-status value each ResponseBody call saw
+// at call time, so a later write to the shared headers map cannot rewrite
+// what an earlier chunk observed.
+type grpcStatusSnapshot struct {
+	mu       sync.Mutex
+	statuses []string
+	// served records the endpoint each call saw on the response metadata, which
+	// response plugins read to tell a fallback-served response from one the
+	// target served.
+	served []string
+}
+
+func (p *grpcStatusSnapshot) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "grpc-status-snapshot", Name: "snapshot"}
+}
+
+func (p *grpcStatusSnapshot) ResponseBody(_ context.Context, _ *fwksched.InferenceRequest,
+	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.statuses = append(p.statuses, response.Headers[grpcframe.HeaderStatus])
+	served, _ := metadata.ServedEndpoint(response.ReqMetadata)
+	p.served = append(p.served, served)
+}
+
+// A gRPC stream's final status arrives in trailers, after the response
+// headers were already reported, so the director publishes it on the
+// end-of-stream response headers: intermediate chunks do not see it, and the
+// final chunk does.
+func TestDirector_HandleResponseBody_PublishesGRPCStatus(t *testing.T) {
+	snapshot := &grpcStatusSnapshot{}
+
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, NewDatastoreEndpointCandidates(ds),
+		NewConfig().WithResponseStreamingPlugins(snapshot), "")
+
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{
+			ID:      "grpc-status-req",
+			Headers: map[string]string{},
+			// Envoy reports the endpoint that actually served the request in
+			// the response metadata, which a fallback-served response needs so
+			// response plugins do not charge the target endpoint for it.
+			Metadata: map[string]any{
+				metadata.DestinationEndpointNamespace: map[string]any{
+					metadata.DestinationEndpointServedKey: "10.0.0.2:50051",
+				},
+			},
+		},
+		Response: &handlers.Response{Headers: map[string]string{"content-type": grpcframe.MediaType}},
+		TargetPod: &fwkdl.EndpointMetadata{
+			ID: types.NamespacedName{Namespace: "namespace1", Name: "test-pod-name"},
+		},
+		ResponseGRPCStatus: "14",
+	}
+
+	director.HandleResponseBody(ctx, reqCtx, false)
+	require.Eventually(t, func() bool {
+		snapshot.mu.Lock()
+		defer snapshot.mu.Unlock()
+		return len(snapshot.statuses) >= 1
+	}, time.Second, 10*time.Millisecond, "the intermediate chunk should have been processed")
+
+	director.HandleResponseBody(ctx, reqCtx, true)
+
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	require.Equal(t, []string{"", "14"}, snapshot.statuses)
+	require.Equal(t, []string{"10.0.0.2:50051", "10.0.0.2:50051"}, snapshot.served,
+		"every body-phase response carries the endpoint Envoy reports it served")
+}
+
+// statusSnapshot records the :status value each ResponseBody call saw.
+type statusSnapshot struct {
+	mu       sync.Mutex
+	statuses []string
+}
+
+func (p *statusSnapshot) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "status-snapshot", Name: "snapshot"}
+}
+
+func (p *statusSnapshot) ResponseBody(_ context.Context, _ *fwksched.InferenceRequest,
+	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.statuses = append(p.statuses, response.Headers[reqcommon.PseudoHeaderStatus])
+}
+
+// An event stream that failed after its 200 headers reports the error event's
+// status as :status on the end-of-stream response, and leaves the request's
+// own headers with the status the client received.
+func TestDirector_HandleResponseBody_PublishesStreamErrorStatus(t *testing.T) {
+	snapshot := &statusSnapshot{}
+
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, NewDatastoreEndpointCandidates(ds),
+		NewConfig().WithResponseStreamingPlugins(snapshot), "")
+
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "stream-error-req", Headers: map[string]string{}},
+		Response: &handlers.Response{Headers: map[string]string{
+			reqcommon.PseudoHeaderStatus: "200",
+			reqcommon.HeaderContentType:  reqcommon.MediaTypeEventStream,
+		}},
+		TargetPod: &fwkdl.EndpointMetadata{
+			ID: types.NamespacedName{Namespace: "namespace1", Name: "test-pod-name"},
+		},
+	}
+
+	director.HandleResponseBody(ctx, reqCtx, false)
+	require.Eventually(t, func() bool {
+		snapshot.mu.Lock()
+		defer snapshot.mu.Unlock()
+		return len(snapshot.statuses) >= 1
+	}, time.Second, 10*time.Millisecond, "the intermediate chunk should have been processed")
+
+	reqCtx.ResponseStreamErrorStatus = 500
+	director.HandleResponseBody(ctx, reqCtx, true)
+
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	require.Equal(t, []string{"200", "500"}, snapshot.statuses)
+	require.Equal(t, "200", reqCtx.Response.Headers[reqcommon.PseudoHeaderStatus])
+}
+
+// The response size is set only on the final response, and it is the total of the chunks the
+// handlers received.
+func TestDirector_HandleResponseBody_ResponseSizeBytes(t *testing.T) {
+	ps := newTestResponseStreaming("ps")
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, nil, NewConfig().WithResponseStreamingPlugins(ps), "")
+	server := handlers.NewStreamingServer(nil, director, nil, 0)
+	reqCtx := newResponseBodyTestRequestContext("response-size-request")
+	reqCtx.Parser = passthrough.NewPassthroughParser()
+
+	server.HandleResponseBody(ctx, reqCtx, []byte("12345"), false)
+	server.HandleResponseBody(ctx, reqCtx, []byte("678"), false)
+	server.HandleResponseBody(ctx, reqCtx, []byte("90"), true)
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	sizes := make([]int, 0, len(ps.respsOnStreaming))
+	for _, resp := range ps.respsOnStreaming {
+		sizes = append(sizes, resp.ResponseSizeBytes)
+	}
+	assert.Equal(t, []int{0, 0, 10}, sizes)
+	assert.Equal(t, 10, reqCtx.ResponseSize)
 }
 
 func TestDirector_HandleResponseBody_ChunkOrdering(t *testing.T) {
@@ -3184,6 +3827,217 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	require.True(t, released)
 }
 
+// TestDirector_AnsweredRequestKeepsBody covers the HandleRequest return for an
+// answered request: with priority propagation enabled, the body of a
+// conditional-decode cache miss is not rewritten.
+func TestDirector_AnsweredRequestKeepsBody(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+	dir, ctx := newSinglePodDirector(t, result)
+	dir.requestControlPlugins = *NewConfig().WithPropagatePriority(true).WithPreRequestPlugins(&mockPreRequestPlugin{
+		name: "gate",
+		modifyFn: func(r *fwksched.InferenceRequest) {
+			fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeMiss)
+		},
+		produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+	})
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p", "priority": 100})
+	require.NoError(t, err)
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{
+			ID: "test-answered",
+			Headers: map[string]string{
+				reqcommon.RequestIDHeaderKey: "test-answered",
+				":path":                      "/v1/completions",
+				routing.PreferHeader:         routing.PreferIfAvailable,
+			},
+			RawBody: body,
+		},
+		Parser: newOpenAIParserWithPriorityPropagation(t),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+
+	got, err := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+	assert.Equal(t, envoyTypePb.StatusCode_NoContent, got.AnswerStatus)
+	assert.False(t, parseResult.Body.Mutated, "the body of an answered request must not be rewritten")
+	assert.JSONEq(t, string(body), string(got.Request.RawBody))
+}
+
+func TestDirector_ForwardsRoutingHeadersAfterProducerTimeout(t *testing.T) {
+	for _, phase := range []fwkrh.DataProducerPhase{fwkrh.DataProducerPhaseRequestHandling, fwkrh.DataProducerPhaseScheduling} {
+		t.Run(string(phase), func(t *testing.T) {
+			endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				Address: "192.168.1.100",
+				Port:    "8000",
+				ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+			}, nil, fwkdl.NewAttributes())
+			result := &fwksched.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+				},
+			}
+			dir, ctx := newSinglePodDirector(t, result)
+			producer := &lateHeaderPlugin{
+				header:   routing.KVCacheSourceHeader,
+				started:  make(chan struct{}),
+				release:  make(chan struct{}),
+				observed: make(chan string, 1),
+			}
+			t.Cleanup(func() { close(producer.release) })
+			cfg := NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+				name: "stamp-routing-header",
+				modifyFn: func(request *fwksched.InferenceRequest) {
+					routing.SetRoutingHeader(request.Headers, routing.KVCacheSourceHeader, "10.0.0.1:5555")
+				},
+			})
+			if phase == fwkrh.DataProducerPhaseRequestHandling {
+				cfg.WithRequestHandlingDataProducers(producer)
+			} else {
+				cfg.WithDataProducerPlugins(producer)
+			}
+			dir.requestControlPlugins = *cfg
+
+			body := []byte(`{"model":"m","prompt":"p"}`)
+			originalHeaders := map[string]string{":path": "/v1/completions"}
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{ID: "test-producer-timeout", Headers: originalHeaders, RawBody: body},
+				Parser:  openai.NewOpenAIParser(),
+			}
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, body, originalHeaders)
+			require.NoError(t, err)
+			got, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+			assert.Equal(t, "10.0.0.1:5555", got.Request.Headers[routing.KVCacheSourceHeader])
+			assert.Equal(t, got.SchedulingRequest.Headers, got.Request.Headers)
+			assert.Equal(t, "/v1/completions", got.Request.Headers[":path"])
+			assert.NotContains(t, originalHeaders, routing.KVCacheSourceHeader)
+		})
+	}
+}
+
+func TestDirector_ForwardsBodyMutationsAfterProducerTimeout(t *testing.T) {
+	phases := []struct {
+		name  string
+		phase fwkrh.DataProducerPhase
+	}{
+		{name: "request_handling", phase: fwkrh.DataProducerPhaseRequestHandling},
+		{name: "scheduling", phase: fwkrh.DataProducerPhaseScheduling},
+	}
+
+	for _, tc := range phases {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				Address: "192.168.1.100",
+				Port:    "8000",
+				ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+			}, nil, fwkdl.NewAttributes())
+			result := &fwksched.SchedulingResult{
+				PrimaryProfileName: "decode",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+				},
+			}
+			dir, ctx := newSinglePodDirector(t, result)
+
+			var (
+				observedBytes []byte
+				observedErr   error
+			)
+			producer := &lateBodyPlugin{
+				started: make(chan struct{}),
+				release: make(chan struct{}),
+				done:    make(chan struct{}),
+				fn: func(req *fwksched.InferenceRequest) {
+					marshaler, ok := req.Body.WirePayload().(fwkrequest.Marshaler)
+					if !ok {
+						observedErr = errors.New("wire payload is not a Marshaler")
+						return
+					}
+					observedBytes, observedErr = marshaler.Marshal()
+				},
+			}
+			t.Cleanup(producer.stop)
+
+			cfg := NewConfig().
+				// RequestStreamUsage sets Body.Mutated before producers run so
+				// WirePayload exposes the PayloadMap for marshaling.
+				WithRequestStreamUsage(true).
+				WithPropagatePriority(true).
+				WithPreRequestPlugins(&mockPreRequestPlugin{
+					name: "mutate-body",
+					modifyFn: func(request *fwksched.InferenceRequest) {
+						select {
+						case <-producer.started:
+						case <-time.After(5 * time.Second):
+							t.Error("producer did not start before PreRequest")
+							return
+						}
+						producer.stop()
+						request.Body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
+							m[reqcommon.FieldKVTransferParams] = map[string]any{
+								reqcommon.FieldRemoteKVSource: "10.0.0.1:5555",
+							}
+						})
+					},
+				})
+			if tc.phase == fwkrh.DataProducerPhaseRequestHandling {
+				cfg.WithRequestHandlingDataProducers(producer)
+			} else {
+				cfg.WithDataProducerPlugins(producer)
+			}
+			dir.requestControlPlugins = *cfg
+
+			rawBody := []byte(`{"model":"m","prompt":"p","stream":true}`)
+			headers := map[string]string{":path": "/v1/completions"}
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{ID: "test-body-timeout", Headers: headers, RawBody: rawBody},
+				Parser:  openai.NewOpenAIParser(),
+			}
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, rawBody, headers)
+			require.NoError(t, err)
+			originalPayload := parsed.Body.Payload.(fwkrequest.PayloadMap)
+
+			got, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+
+			select {
+			case <-producer.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("producer goroutine did not finish")
+			}
+			require.NoError(t, observedErr)
+
+			var observed map[string]any
+			require.NoError(t, json.Unmarshal(observedBytes, &observed))
+			assert.Contains(t, observed, reqcommon.FieldStreamOptions)
+			assert.NotContains(t, observed, reqcommon.FieldKVTransferParams)
+			assert.NotContains(t, observed, reqcommon.FieldPriority)
+
+			assert.NotContains(t, originalPayload, reqcommon.FieldKVTransferParams)
+			assert.NotContains(t, originalPayload, reqcommon.FieldPriority)
+
+			var forwarded map[string]any
+			require.NoError(t, json.Unmarshal(got.Request.RawBody, &forwarded))
+			assert.Contains(t, forwarded, reqcommon.FieldStreamOptions)
+			assert.Equal(t, map[string]any{reqcommon.FieldRemoteKVSource: "10.0.0.1:5555"}, forwarded[reqcommon.FieldKVTransferParams])
+			assert.Contains(t, forwarded, reqcommon.FieldPriority)
+		})
+	}
+}
+
 // TestDirector_ReleasesProducerStateOnEarlyReturn verifies that per-request state a DataProducer
 // writes in Produce is released before HandleRequest returns when the request never reaches
 // PreRequest, and that PreRequest owns the release on the paths that do reach it.
@@ -3281,6 +4135,82 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 			released, abandoned := producer.counts()
 			require.Equal(t, tt.wantReleased, released, "PreRequest releases")
 			require.Equal(t, tt.wantAbandoned, abandoned, "RequestAbandoned calls")
+		})
+	}
+}
+
+// TestDirector_ApproxPrefixContinuationStateOnPreRequestFailure runs the
+// approximate prefix producer, which keeps continuation state past its own
+// PreRequest, ahead of a PreRequest plugin that fails.
+func TestDirector_ApproxPrefixContinuationStateOnPreRequestFailure(t *testing.T) {
+	scheduleResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				Address: "192.168.1.100",
+				Port:    "8000",
+				ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+			}, fwkdl.NewMetrics(), fwkdl.NewAttributes())}},
+		},
+	}
+
+	tests := []struct {
+		name          string
+		preRequestErr error
+		wantTracked   bool
+	}{
+		{name: "later PreRequest plugin fails", preRequestErr: errors.New("pre request failed")},
+		{name: "PreRequest succeeds", wantTracked: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, ctx := newSinglePodDirector(t, scheduleResult)
+			handle := fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+			tp, err := tokenizer.PluginFactory(tokenizer.PluginType, fwkplugin.StrictDecoder(json.RawMessage(`{}`)), handle)
+			require.NoError(t, err)
+			approx, err := approximateprefix.ApproxPrefixCacheFactory("approx", fwkplugin.StrictDecoder(json.RawMessage(`{"indexCompletions":true}`)), handle)
+			require.NoError(t, err)
+			dag, err := datalayer.ValidateAndOrderDataDependencies([]fwkplugin.Plugin{tp, approx})
+			require.NoError(t, err)
+
+			preRequest := []fwkrh.PreRequest{approx.(fwkrh.PreRequest)}
+			if tt.preRequestErr != nil {
+				preRequest = append(preRequest, &mockPreRequestPlugin{name: "fail-pre-request", err: tt.preRequestErr})
+			}
+			cfg := NewConfig().
+				WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+				WithDataProducerPlugins(tp.(fwkrh.DataProducer), approx.(fwkrh.DataProducer)).
+				WithPreRequestPlugins(preRequest...)
+			cfg.OrderPlugins(dag)
+			dir.requestControlPlugins = *cfg
+
+			const requestID = "continuation-request"
+			body, err := json.Marshal(map[string]any{"model": "m", "prompt": strings.Repeat("The quick brown fox. ", 20)})
+			require.NoError(t, err)
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{
+					ID: requestID,
+					Headers: map[string]string{
+						reqcommon.RequestIDHeaderKey: requestID,
+						":path":                      "/v1/completions",
+					},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, err)
+
+			_, handleErr := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			if tt.preRequestErr != nil {
+				require.Error(t, handleErr)
+			} else {
+				require.NoError(t, handleErr)
+			}
+
+			state := approx.(interface{ PluginState() *fwkplugin.PluginState }).PluginState()
+			_, tracked := state.LastAccessTime(requestID)
+			assert.Equal(t, tt.wantTracked, tracked, "continuation state after HandleRequest")
 		})
 	}
 }
@@ -3385,6 +4315,10 @@ func TestDirector_RecordsFairnessIDResolution(t *testing.T) {
 		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
 		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: "session-1"})
 	send("")
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "qos-contract", attributeKey: fwkrh.TenantKey, attributeValue: "team-key"})
+	send("")
 
 	require.Equal(t, "team-b", rejected.SchedulingRequest.FairnessID, "scheduling keeps the raw fairness ID")
 	want := `
@@ -3393,14 +4327,158 @@ func TestDirector_RecordsFairnessIDResolution(t *testing.T) {
 llm_d_epp_fairness_id_resolved_total{fairness_id="default-flow",inference_pool="test-pool",source="default"} 1
 llm_d_epp_fairness_id_resolved_total{fairness_id="other",inference_pool="test-pool",source="agent_identity"} 1
 llm_d_epp_fairness_id_resolved_total{fairness_id="other",inference_pool="test-pool",source="header"} 1
+llm_d_epp_fairness_id_resolved_total{fairness_id="other",inference_pool="test-pool",source="tenant_key"} 1
 llm_d_epp_fairness_id_resolved_total{fairness_id="team-a",inference_pool="test-pool",source="header"} 1
 # HELP llm_d_epp_fairness_id_overflow_total [ALPHA] Total number of requests whose fairness ID was folded into the overflow label value because the label cap was full.
 # TYPE llm_d_epp_fairness_id_overflow_total counter
 llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="agent_identity"} 1
 llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="header"} 1
+llm_d_epp_fairness_id_overflow_total{inference_pool="test-pool",source="tenant_key"} 1
 `
 	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want),
 		"llm_d_epp_fairness_id_resolved_total", "llm_d_epp_fairness_id_overflow_total"))
+}
+
+// With requestHandler.composeFairnessIDs enabled, a tenant one RequestHeaderProcessor produces
+// through TenantKey composes with the agent identity another produces, and the composed ID is
+// recorded with source="tenant_key".
+func TestDirector_ComposesTenantKeyWithAgentIdentity(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(
+			&mockRequestHeaderPlugin{name: "qos-contract", attributeKey: fwkrh.TenantKey, attributeValue: "team/a"},
+			&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: "session-1"},
+		).
+		WithComposeFairnessIDs(true)
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	headers := map[string]string{":path": "/v1/completions"}
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "req", Headers: headers, RawBody: body},
+		Parser:  openai.NewOpenAIParser(),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+	require.NoError(t, err)
+	reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, "team%2Fa/session-1", reqCtx.SchedulingRequest.FairnessID,
+		"the TenantKey tenant is percent-encoded and joined with the agent identity")
+	want := `
+# HELP llm_d_epp_fairness_id_resolved_total [ALPHA] Total number of requests by resolved fairness ID and where the ID came from.
+# TYPE llm_d_epp_fairness_id_resolved_total counter
+llm_d_epp_fairness_id_resolved_total{fairness_id="team%2Fa/session-1",inference_pool="test-pool",source="tenant_key"} 1
+`
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want),
+		"llm_d_epp_fairness_id_resolved_total"))
+}
+
+// TestDirector_AgentIdentityPublishIdentity proves publishIdentity:false is
+// routing-neutral for fairness attribution: a request carrying a session
+// header but no fairness header resolves the same FairnessID and attribution
+// source as when agent-identity is not configured at all, while the default
+// (publishIdentity:true) keeps deriving the FairnessID from the agent id.
+func TestDirector_AgentIdentityPublishIdentity(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+
+	newPlugin := func(name, params string) fwkrh.RequestHeaderProcessor {
+		pi, err := agentidentity.PluginFactory(name, fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		require.NoError(t, err)
+		rh, ok := pi.(fwkrh.RequestHeaderProcessor)
+		require.True(t, ok)
+		return rh
+	}
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name           string
+		plugin         fwkrh.RequestHeaderProcessor // nil = agent-identity not configured
+		wantFairnessID string
+		wantSource     string
+	}{
+		{name: "agent-identity not configured", wantFairnessID: reqcommon.DefaultFairnessID, wantSource: tracing.AttributionSourceDefault},
+		{name: "publishIdentity false", plugin: newPlugin("agent-identity-silent", `{"publishIdentity": false, "metrics": true}`), wantFairnessID: reqcommon.DefaultFairnessID, wantSource: tracing.AttributionSourceDefault},
+		{name: "publishIdentity true", plugin: newPlugin("agent-identity-publishing", `{}`), wantFairnessID: "session-abc", wantSource: tracing.AttributionSourceAgentIdentity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			previousProvider := otel.GetTracerProvider()
+			provider := sdktrace.NewTracerProvider(
+				sdktrace.WithSpanProcessor(tracing.NewRequestAttributionProcessor()),
+				sdktrace.WithSpanProcessor(recorder),
+			)
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previousProvider); _ = provider.Shutdown(context.Background()) })
+
+			cfg := NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+			if tc.plugin != nil {
+				cfg = cfg.WithRequestHeaderPlugins(tc.plugin)
+			}
+			dir.requestControlPlugins = *cfg
+
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{
+					ID: "req-" + tc.name,
+					Headers: map[string]string{
+						":path":                               "/v1/completions",
+						agentidentity.ClaudeCodeSessionHeader: "session-abc",
+					},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, parseErr := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, parseErr)
+			reqTraceCtx := tracing.BeginRequestAttribution(ctx, "")
+			returned, err := dir.HandleRequest(reqTraceCtx, reqCtx, parseResult.Body)
+			require.NoError(t, err)
+			require.NotNil(t, returned.SchedulingRequest)
+			assert.Equal(t, tc.wantFairnessID, returned.SchedulingRequest.FairnessID, "FairnessID mismatch")
+
+			found := false
+			for _, span := range recorder.Ended() {
+				if span.Name() != "request_orchestration" {
+					continue
+				}
+				found = true
+				attrs := attribute.NewSet(span.Attributes()...)
+				id, hasID := attrs.Value(semconv.LLMDEPPFairnessIDKey)
+				source, hasSource := attrs.Value(semconv.LLMDEPPFairnessSourceKey)
+				require.True(t, hasID && hasSource, "attribution must be paired")
+				assert.Equal(t, tc.wantFairnessID, id.AsString())
+				assert.Equal(t, tc.wantSource, source.AsString())
+			}
+			require.True(t, found, "request orchestration span must exist")
+		})
+	}
 }
 
 // TestRunPreRequestPlugins_NoPlugins verifies that runPreRequestPlugins returns
@@ -3529,11 +4607,40 @@ func TestDirector_HandleResponseBody_TerminationCauseOnlyAtEndOfStream(t *testin
 		"mid-stream chunks carry no cause: the stream has not ended")
 }
 
+func TestDirector_HandleResponseBody_CompletionAtEndOfStream(t *testing.T) {
+	for _, endOfStream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("endOfStream=%v", endOfStream), func(t *testing.T) {
+			ps := newTestResponseStreaming("ps")
+			ctx := logutil.NewTestLoggerIntoContext(context.Background())
+			director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil,
+				NewConfig().WithResponseStreamingPlugins(ps), "")
+
+			reqCtx := newResponseBodyTestRequestContext("test-req-id")
+			reqCtx.Completion = &fwkrh.Completion{Text: "hello", FinishReason: "stop"}
+
+			director.HandleResponseBody(ctx, reqCtx, endOfStream)
+
+			require.Eventually(t, func() bool {
+				ps.mu.Lock()
+				defer ps.mu.Unlock()
+				return len(ps.respsOnStreaming) == 1
+			}, time.Second, 10*time.Millisecond)
+			ps.mu.Lock()
+			defer ps.mu.Unlock()
+			if endOfStream {
+				assert.Equal(t, reqCtx.Completion, ps.respsOnStreaming[0].Completion)
+			} else {
+				assert.Nil(t, ps.respsOnStreaming[0].Completion)
+			}
+		})
+	}
+}
+
 // TestPrepareRequest_ConditionalDecodeDefaultDeny pins the director's
 // default-deny for "Prefer: if-available" requests: after PreRequest plugins
 // run, if no plugin marked ConditionalDecodeHandledAttributeKey, the request
-// is rejected with 412. Requests either without the header or where a plugin
-// claimed the header pass through.
+// is rejected with 412. A claimed request that a plugin marked as a cache miss
+// is answered with 204. Other requests pass through.
 func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
 
@@ -3562,12 +4669,51 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 		produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: false},
 	}
 
+	gatePlugin := func(decision fwkrh.ConditionalDecodeDecision) *mockPreRequestPlugin {
+		return &mockPreRequestPlugin{
+			name: "gate",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				fwkrh.PutConditionalDecodeDecision(r, decision)
+			},
+			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+		}
+	}
+
 	tests := []struct {
 		name        string
 		headers     map[string]string
 		plugins     []fwkrh.PreRequest
 		wantErrCode string
+		wantAnswer  bool
 	}{
+		{
+			name:       "conditional-decode with a plugin that reports a miss → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss)},
+			wantAnswer: true,
+		},
+		{
+			name:    "conditional-decode with a plugin that decides to forward → forward",
+			headers: map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins: []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeForward)},
+		},
+		{
+			name:       "a later forward decision does not replace a miss → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss), gatePlugin(fwkrh.ConditionalDecodeForward)},
+			wantAnswer: true,
+		},
+		{
+			name:       "a miss decision replaces an earlier forward → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeForward), gatePlugin(fwkrh.ConditionalDecodeMiss)},
+			wantAnswer: true,
+		},
+		{
+			name:    "a miss decision without the Prefer header is ignored",
+			headers: map[string]string{},
+			plugins: []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss)},
+		},
 		{
 			name:    "no Prefer header is unaffected",
 			headers: map[string]string{},
@@ -3607,7 +4753,13 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 			_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
 
 			if tt.wantErrCode == "" {
-				assert.NoError(t, err)
+				require.NoError(t, err)
+				wantStatus, wantReason := envoyTypePb.StatusCode_Empty, ""
+				if tt.wantAnswer {
+					wantStatus, wantReason = envoyTypePb.StatusCode_NoContent, handlers.AnswerReasonCacheMiss
+				}
+				assert.Equal(t, wantStatus, reqCtx.AnswerStatus)
+				assert.Equal(t, wantReason, reqCtx.AnswerReason)
 				return
 			}
 			var e errcommon.Error
@@ -3617,26 +4769,296 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 	}
 }
 
-func TestEscapeFairnessTenant(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{name: "no special characters", in: "tenant-1", want: "tenant-1"},
-		{name: "separator", in: "tenant-1/eu", want: "tenant-1%2Feu"},
-		{name: "percent sign", in: "tenant-1%2F", want: "tenant-1%252F"},
-		{name: "separator and percent sign", in: "a%/b", want: "a%25%2Fb"},
-		{name: "multiple separators", in: "a/b/c", want: "a%2Fb%2Fc"},
-		{name: "leading separator", in: "/tenant", want: "%2Ftenant"},
-		{name: "empty", in: "", want: ""},
+func TestBoundFairnessID(t *testing.T) {
+	atLimit := strings.Repeat("a", maxFairnessIDBytes)
+	assert.Equal(t, atLimit, boundFairnessID(atLimit), "an ID at the limit is kept as sent")
+	assert.Equal(t, "tenant-1/session-1", boundFairnessID("tenant-1/session-1"))
+	assert.Equal(t, "", boundFairnessID(""))
+
+	long := "tenant-1/" + strings.Repeat("s", 48*1024)
+	bounded := boundFairnessID(long)
+	assert.Equal(t, maxFairnessIDBytes, len(bounded))
+	assert.True(t, strings.HasPrefix(bounded, "tenant-1/"), "the tenant at the start stays readable")
+	assert.Contains(t, bounded, fairnessIDDigestMarker)
+	assert.Equal(t, bounded, boundFairnessID(long), "the same ID maps to the same flow")
+	assert.NotEqual(t, bounded, boundFairnessID(long+"x"), "distinct long IDs keep distinct flows")
+	assert.NotEqual(t, bounded, boundFairnessID(atLimit+"x"))
+
+	// A multi-byte rune that straddles the cut is dropped whole.
+	multiByte := strings.Repeat("\u00e9", maxFairnessIDBytes)
+	boundedMultiByte := boundFairnessID(multiByte)
+	assert.LessOrEqual(t, len(boundedMultiByte), maxFairnessIDBytes)
+	assert.True(t, utf8.ValidString(boundedMultiByte))
+}
+
+// A client-chosen fairness ID longer than maxFairnessIDBytes keys flow control on a
+// bounded ID, whichever source the ID came from.
+func TestDirector_BoundsLongFairnessID(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	})
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	send := func(fairnessHeader string) string {
+		headers := map[string]string{":path": "/v1/completions"}
+		if fairnessHeader != "" {
+			headers[metadata.FlowFairnessIDKey] = fairnessHeader
+		}
+		reqCtx := &handlers.RequestContext{
+			Request: &handlers.Request{ID: "req", Headers: headers, RawBody: body},
+			Parser:  openai.NewOpenAIParser(),
+		}
+		parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+		require.NoError(t, err)
+		reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+		require.NoError(t, err)
+		return reqCtx.SchedulingRequest.FairnessID
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, escapeFairnessTenant(tt.in))
-		})
+	longHeader := strings.Repeat("h", 48*1024)
+	assert.Equal(t, boundFairnessID(longHeader), send(longHeader), "a long fairness header is bounded")
+	assert.Equal(t, "team-a", send("team-a"), "a short fairness header is kept as sent")
+
+	longSession := strings.Repeat("s", 48*1024)
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: longSession})
+	assert.Equal(t, boundFairnessID(longSession), send(""), "a long agent identity is bounded")
+
+	dir.requestControlPlugins = *NewConfig().
+		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithRequestHeaderPlugins(&mockRequestHeaderPlugin{name: "agent-identity", attributeKey: agentidentity.AgentIdentityKey, attributeValue: longSession}).
+		WithComposeFairnessIDs(true)
+	composed := send("team/a")
+	assert.Equal(t, maxFairnessIDBytes, len(composed), "a long composed ID is bounded")
+	assert.True(t, strings.HasPrefix(composed, "team%2Fa/"), "the composed ID keeps its tenant prefix")
+}
+
+type priorityCapturingAdmissionController struct {
+	priority int
+	called   bool
+}
+
+func (m *priorityCapturingAdmissionController) Admit(_ context.Context, _ *handlers.RequestContext, priority int) error {
+	m.priority = priority
+	m.called = true
+	return nil
+}
+
+// overrideRequestHeaderPlugin sets a priority and a tenant. By default it writes them through
+// PriorityKey and TenantKey, declared in Produces. With direct it writes the request fields
+// instead; with undeclared it writes the keys without declaring them.
+type overrideRequestHeaderPlugin struct {
+	name       string
+	priority   *int
+	tenant     string
+	direct     bool
+	undeclared bool
+}
+
+func (m *overrideRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: m.name, Type: "mock-override"}
+}
+
+func (m *overrideRequestHeaderPlugin) Produces() map[fwkplugin.DataKey]any {
+	if m.undeclared || m.direct {
+		return nil
 	}
+	return map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}
+}
+
+func (m *overrideRequestHeaderPlugin) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
+	if m.direct {
+		if m.priority != nil {
+			request.Objectives.Priority = *m.priority
+		}
+		if m.tenant != "" {
+			request.FairnessID = m.tenant
+		}
+		return nil
+	}
+	if m.priority != nil {
+		request.PutAttribute(fwkrh.PriorityKey, *m.priority)
+	}
+	if m.tenant != "" {
+		request.PutAttribute(fwkrh.TenantKey, m.tenant)
+	}
+	return nil
+}
+
+// observingRequestHeaderPlugin records the priority and fairness ID it sees. It consumes the
+// override keys, as a processor that relies on them must.
+type observingRequestHeaderPlugin struct {
+	priority   int
+	fairnessID string
+}
+
+func (m *observingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "observer", Type: "mock-observer"}
+}
+
+func (m *observingRequestHeaderPlugin) Consumes() fwkplugin.DataDependencies {
+	return fwkplugin.DataDependencies{Optional: map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}}
+}
+
+func (m *observingRequestHeaderPlugin) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
+	m.priority = request.Objectives.Priority
+	m.fairnessID = request.FairnessID
+	return nil
+}
+
+// runOverrideRequest runs one request with the given headers through a director whose only
+// RequestHeader processors are plugins.
+func runOverrideRequest(t *testing.T, headers map[string]string, plugins ...fwkrh.RequestHeaderProcessor) (
+	*handlers.RequestContext, *priorityCapturingAdmissionController, error) {
+	t.Helper()
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+	dir, ctx := newSinglePodDirector(t, result)
+	admission := &priorityCapturingAdmissionController{}
+	dir.admissionController = admission
+	dir.requestControlPlugins = *NewConfig().WithRequestHeaderPlugins(plugins...)
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+	allHeaders := map[string]string{
+		reqcommon.RequestIDHeaderKey: "test-override",
+		":path":                      "/v1/completions",
+	}
+	for k, v := range headers {
+		allHeaders[k] = v
+	}
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{ID: "test-override", Headers: allHeaders, RawBody: body},
+		Parser:  openai.NewOpenAIParser(),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+
+	reqCtx, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	return reqCtx, admission, err
+}
+
+// abandonTrackingRequestHeaderPlugin counts RequestAbandoned calls.
+type abandonTrackingRequestHeaderPlugin struct {
+	abandoned int
+}
+
+func (m *abandonTrackingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "abandon", Type: "mock-abandon"}
+}
+
+func (m *abandonTrackingRequestHeaderPlugin) RequestHeader(context.Context, *fwksched.InferenceRequest) error {
+	return nil
+}
+
+func (m *abandonTrackingRequestHeaderPlugin) RequestAbandoned(context.Context, *fwksched.InferenceRequest) {
+	m.abandoned++
+}
+
+// failingRequestHeaderPlugin fails every request.
+type failingRequestHeaderPlugin struct{}
+
+func (m *failingRequestHeaderPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Name: "zz-fail", Type: "mock-fail"}
+}
+
+func (m *failingRequestHeaderPlugin) RequestHeader(context.Context, *fwksched.InferenceRequest) error {
+	return errcommon.Error{Code: errcommon.BadRequest, Msg: "rejected"}
+}
+
+// TestDirector_RequestHeaderPluginRequestAbandoned verifies that a RequestHeaderProcessor that
+// implements RequestAbandoned is called once when the request leaves before dispatch, and not
+// when it is dispatched.
+func TestDirector_RequestHeaderPluginRequestAbandoned(t *testing.T) {
+	dispatched := &abandonTrackingRequestHeaderPlugin{}
+	_, _, err := runOverrideRequest(t, nil, dispatched)
+	require.NoError(t, err)
+	assert.Equal(t, 0, dispatched.abandoned, "a dispatched request is settled at end of stream")
+
+	abandoned := &abandonTrackingRequestHeaderPlugin{}
+	_, _, err = runOverrideRequest(t, nil, abandoned, &failingRequestHeaderPlugin{})
+	require.Error(t, err)
+	assert.Equal(t, 1, abandoned.abandoned, "a request a later plugin fails is abandoned")
+}
+
+// TestDirector_RequestHeaderPluginSetsDeclaredPriority verifies that a priority produced through
+// PriorityKey is the one admission control and the request context see.
+func TestDirector_RequestHeaderPluginSetsDeclaredPriority(t *testing.T) {
+	reqCtx, admission, err := runOverrideRequest(t, nil, &overrideRequestHeaderPlugin{name: "override", priority: ptr.To(-7)})
+	require.NoError(t, err)
+	require.True(t, admission.called)
+	assert.Equal(t, -7, admission.priority)
+	assert.Equal(t, -7, reqCtx.Priority)
+	assert.Equal(t, -7, reqCtx.SchedulingRequest.Objectives.Priority)
+}
+
+// TestDirector_RequestHeaderPluginSetsDeclaredTenant verifies that a tenant produced through
+// TenantKey becomes the fairness ID only when the request has no fairness-ID header.
+func TestDirector_RequestHeaderPluginSetsDeclaredTenant(t *testing.T) {
+	plugin := &overrideRequestHeaderPlugin{name: "override", tenant: "team-a"}
+
+	reqCtx, _, err := runOverrideRequest(t, nil, plugin)
+	require.NoError(t, err)
+	assert.Equal(t, "team-a", reqCtx.SchedulingRequest.FairnessID)
+
+	reqCtx, _, err = runOverrideRequest(t, map[string]string{metadata.FlowFairnessIDKey: "from-header"}, plugin)
+	require.NoError(t, err)
+	assert.Equal(t, "from-header", reqCtx.SchedulingRequest.FairnessID, "the fairness-ID header wins")
+}
+
+// TestDirector_LaterRequestHeaderPluginSeesDeclaredOverrides verifies that the director applies
+// the produced priority and tenant before the next processor runs.
+func TestDirector_LaterRequestHeaderPluginSeesDeclaredOverrides(t *testing.T) {
+	observer := &observingRequestHeaderPlugin{}
+	_, _, err := runOverrideRequest(t, nil,
+		&overrideRequestHeaderPlugin{name: "override", priority: ptr.To(-7), tenant: "team-a"}, observer)
+	require.NoError(t, err)
+	assert.Equal(t, -7, observer.priority)
+	assert.Equal(t, "team-a", observer.fairnessID)
+}
+
+// TestDirector_RequestHeaderPluginDirectFieldWritesAreIgnored verifies that a processor cannot
+// change the priority or fairness ID by writing the request fields.
+func TestDirector_RequestHeaderPluginDirectFieldWritesAreIgnored(t *testing.T) {
+	reqCtx, admission, err := runOverrideRequest(t, nil,
+		&overrideRequestHeaderPlugin{name: "direct", priority: ptr.To(-7), tenant: "team-a", direct: true})
+	require.NoError(t, err)
+	assert.Equal(t, 0, admission.priority)
+	assert.Equal(t, 0, reqCtx.Priority)
+	assert.NotEqual(t, "team-a", reqCtx.SchedulingRequest.FairnessID)
+}
+
+// TestDirector_RequestHeaderPluginUndeclaredOverrideFails verifies that writing PriorityKey
+// without declaring it fails the request, like any undeclared attribute write.
+func TestDirector_RequestHeaderPluginUndeclaredOverrideFails(t *testing.T) {
+	_, admission, err := runOverrideRequest(t, nil,
+		&overrideRequestHeaderPlugin{name: "undeclared", priority: ptr.To(-7), undeclared: true})
+	var e errcommon.Error
+	require.True(t, errors.As(err, &e), "want errcommon.Error, got %v", err)
+	assert.Equal(t, errcommon.Internal, e.Code)
+	assert.False(t, admission.called)
 }
 
 // TestDirector_HandleResponseBody_LifecycleTimestamps verifies that the end-of-stream response
@@ -3658,7 +5080,239 @@ func TestDirector_HandleResponseBody_LifecycleTimestamps(t *testing.T) {
 	require.Len(t, ps.respsOnStreaming, 1)
 	resp := ps.respsOnStreaming[0]
 	assert.Equal(t, received, resp.ReceivedTimestamp)
-	assert.Equal(t, reqCtx.FirstTokenTimestamp(), resp.FirstTokenTimestamp)
-	assert.Equal(t, reqCtx.ResponseCompleteTimestamp(), resp.CompleteTimestamp)
-	assert.Equal(t, reqCtx.ModelServerStreaming(), resp.Streaming)
+	assert.Equal(t, reqCtx.FirstTokenTimestamp, resp.FirstTokenTimestamp)
+	assert.Equal(t, reqCtx.ResponseCompleteTimestamp, resp.CompleteTimestamp)
+	assert.Equal(t, reqCtx.ModelServerStreaming, resp.Streaming)
+}
+
+func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	endpoint := func(name, address string, rank, ranksPerPort int) fwksched.Endpoint {
+		meta := &fwkdl.EndpointMetadata{
+			ID:           types.NamespacedName{Name: name, Namespace: "default"},
+			Address:      address,
+			Port:         "8000",
+			RankIndex:    rank,
+			RankByHeader: ranksPerPort > 1,
+		}
+		return &fwksched.ScoredEndpoint{Endpoint: fwksched.NewEndpoint(meta, nil, nil)}
+	}
+	result := func(targets ...fwksched.Endpoint) *fwksched.SchedulingResult {
+		return &fwksched.SchedulingResult{
+			ProfileResults:     map[string]*fwksched.ProfileRunResult{"decode": {TargetEndpoints: targets}},
+			PrimaryProfileName: "decode",
+		}
+	}
+
+	tests := []struct {
+		name         string
+		result       *fwksched.SchedulingResult
+		wantEndpoint string
+		wantRank     string
+		// wantTargets lists the endpoints that the result holds for the PreRequest plugins.
+		wantTargets []string
+	}{
+		{
+			name:         "rank endpoint sets its global rank and drops fallbacks",
+			result:       result(endpoint("pod1-rank-1", "10.0.0.1", 3, 2), endpoint("pod1-rank-0", "10.0.0.1", 2, 2), endpoint("pod2", "10.0.0.2", 0, 0)),
+			wantEndpoint: "10.0.0.1:8000",
+			wantRank:     "3",
+			wantTargets:  []string{"pod1-rank-1"},
+		},
+		{
+			// pod2 has a RankIndex, as one port of a multi-port pod has, but no marker.
+			name: "endpoint without the marker keeps the client's header and its fallbacks without ranks",
+			result: result(endpoint("pod2", "10.0.0.2", 1, 0), endpoint("pod1-rank-1", "10.0.0.1", 1, 2),
+				endpoint("pod3", "10.0.0.3", 0, 0)),
+			// The EPP sets no rank here, so the rank endpoint must not get the client's.
+			wantEndpoint: "10.0.0.2:8000,10.0.0.3:8000",
+			wantRank:     "7",
+			wantTargets:  []string{"pod2", "pod3"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := &Director{requestControlPlugins: *NewConfig()}
+			headers := map[string]string{routing.DataParallelRankHeader: "7"}
+			reqCtx := &handlers.RequestContext{
+				Request:           &handlers.Request{Headers: headers},
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+			}
+
+			got, err := dir.prepareRequest(ctx, reqCtx, tt.result)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantEndpoint, got.TargetEndpoint)
+			assert.Equal(t, tt.wantRank, got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
+			var targets []string
+			for _, target := range tt.result.ProfileResults["decode"].TargetEndpoints {
+				targets = append(targets, target.GetMetadata().ID.Name)
+			}
+			assert.Equal(t, tt.wantTargets, targets, "the result lists only the endpoints that get the request")
+		})
+	}
+
+	// A PreRequest plugin that writes or deletes the header, as endpoint-header-stamper
+	// can, must not change the rank of the endpoint that the scheduler picked.
+	for name, modify := range map[string]func(*fwksched.InferenceRequest){
+		"a plugin that replaces the header": func(r *fwksched.InferenceRequest) { r.Headers[routing.DataParallelRankHeader] = "9" },
+		"a plugin that deletes the header":  func(r *fwksched.InferenceRequest) { delete(r.Headers, routing.DataParallelRankHeader) },
+	} {
+		t.Run("rank endpoint keeps its rank after "+name, func(t *testing.T) {
+			dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{name: "stamper", modifyFn: modify})}
+			headers := map[string]string{}
+			reqCtx := &handlers.RequestContext{
+				Request:           &handlers.Request{Headers: headers},
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+			}
+
+			got, err := dir.prepareRequest(ctx, reqCtx, result(endpoint("pod1-rank-1", "10.0.0.1", 1, 2)))
+
+			require.NoError(t, err)
+			assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+		})
+	}
+
+	// The header mutation is built from Request.Headers, so the rank must be there
+	// when no header map exists yet, without dropping headers written by PreRequest
+	// plugins onto SchedulingRequest.Headers.
+	t.Run("rank endpoint sets its rank on a request without headers", func(t *testing.T) {
+		dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+			name: "marker",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				r.Headers["x-plugin-header"] = "kept"
+			},
+		})}
+		reqCtx := &handlers.RequestContext{
+			Request:           &handlers.Request{},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req"},
+		}
+
+		got, err := dir.prepareRequest(ctx, reqCtx, result(endpoint("pod1-rank-1", "10.0.0.1", 1, 2)))
+
+		require.NoError(t, err)
+		assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+		assert.Equal(t, "1", got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
+		assert.Equal(t, "kept", got.Request.Headers["x-plugin-header"])
+	})
+
+	// Secondary profiles (such as encode fan-out) must not repeat the same host:port
+	// when multiple ranks of one pod are selected.
+	t.Run("secondary profile deduplicates colocated rank endpoints by address", func(t *testing.T) {
+		dir := &Director{requestControlPlugins: *NewConfig()}
+		headers := map[string]string{}
+		reqCtx := &handlers.RequestContext{
+			Request:           &handlers.Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+		}
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint("dec-rank-1", "10.0.0.1", 1, 2)}},
+				"encode": {TargetEndpoints: []fwksched.Endpoint{
+					endpoint("enc1-rank-0", "10.0.0.2", 0, 2),
+					endpoint("enc1-rank-1", "10.0.0.2", 1, 2),
+					endpoint("enc2-rank-0", "10.0.0.3", 0, 2),
+				}},
+			},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, res)
+
+		require.NoError(t, err)
+		encTargets := make([]string, 0, len(res.ProfileResults["encode"].TargetEndpoints))
+		for _, ep := range res.ProfileResults["encode"].TargetEndpoints {
+			encTargets = append(encTargets, ep.GetMetadata().ID.Name)
+		}
+		assert.Equal(t, []string{"enc1-rank-0", "enc2-rank-0"}, encTargets)
+	})
+
+	// The log names endpoints by ID, since ranks behind one port share an address.
+	t.Run("profile endpoints for the log name each rank picked", func(t *testing.T) {
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "decode",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"decode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("dec-rank-5", "10.0.0.1", 5, 8)}},
+				"prefill": {TargetEndpoints: []fwksched.Endpoint{endpoint("pre-rank-3", "10.0.0.2", 3, 8)}},
+				"encode":  {TargetEndpoints: []fwksched.Endpoint{endpoint("enc", "10.0.0.3", 0, 0)}},
+				"skipped": nil,
+			},
+		}
+		assert.Equal(t, map[string][]string{
+			"decode":  {"default/dec-rank-5 (dataParallelRank=5)"},
+			"prefill": {"default/pre-rank-3 (dataParallelRank=3)"},
+			"encode":  {"default/enc"},
+		}, profileEndpointsForLog(res))
+	})
+}
+
+func TestDirector_HandleResponseBody_PluginLatencyAcrossReset(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	plugin := newTestResponseStreaming("latency-plugin")
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+	ds := datastore.NewDatastore(t.Context(), nil)
+	director := NewDirectorWithConfig(ds, &mockScheduler{}, nil, NewDatastoreEndpointCandidates(ds),
+		NewConfig().WithResponseStreamingPlugins(plugin), "")
+
+	newReqCtx := func(id string) *handlers.RequestContext {
+		return &handlers.RequestContext{
+			Request: &handlers.Request{
+				ID:      id,
+				Headers: map[string]string{reqcommon.RequestIDHeaderKey: id},
+			},
+			Response:  &handlers.Response{Headers: map[string]string{}},
+			TargetPod: &fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "ns", Name: "pod"}},
+		}
+	}
+
+	pluginLatencySampleCount := func(t *testing.T) uint64 {
+		t.Helper()
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		wantType := plugin.TypedName().Type
+		wantName := plugin.TypedName().Name
+		for _, family := range families {
+			if family.GetName() != "llm_d_epp_plugin_duration_seconds" {
+				continue
+			}
+			for _, m := range family.GetMetric() {
+				labels := make(map[string]string, len(m.GetLabel()))
+				for _, l := range m.GetLabel() {
+					labels[l.GetName()] = l.GetValue()
+				}
+				if labels["extension_point"] == fwkrh.ResponseStreamingExtensionPoint &&
+					labels["plugin_type"] == wantType &&
+					labels["plugin_name"] == wantName {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+		return 0
+	}
+
+	req1 := newReqCtx("req-1")
+	director.HandleResponseBody(ctx, req1, false)
+	director.HandleResponseBody(ctx, req1, false)
+	director.HandleResponseBody(ctx, req1, true)
+	require.Equal(t, uint64(3), pluginLatencySampleCount(t))
+
+	// Resetting collectors between requests on the same Director resolves fresh
+	// observers for subsequent requests.
+	metrics.Reset()
+	require.Zero(t, pluginLatencySampleCount(t))
+
+	req2 := newReqCtx("req-2")
+	director.HandleResponseBody(ctx, req2, false)
+	director.HandleResponseBody(ctx, req2, false)
+	director.HandleResponseBody(ctx, req2, true)
+	require.Equal(t, uint64(3), pluginLatencySampleCount(t))
+
+	// A single-chunk response that skips the async queue also records latency after Reset.
+	metrics.Reset()
+	req3 := newReqCtx("req-3")
+	director.HandleResponseBody(ctx, req3, true)
+	require.Equal(t, uint64(1), pluginLatencySampleCount(t))
 }

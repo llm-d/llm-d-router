@@ -20,9 +20,10 @@ package request
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,12 +60,15 @@ type MarshalablePayload interface {
 }
 
 // PayloadMap represents a JSON request body unmarshaled into a map.
+// Marshal splices json.RawMessage and *json.RawMessage values verbatim without
+// re-validating their JSON syntax. Callers must store only valid JSON in raw
+// values, such as values from UnmarshalEnvelope or json.Marshal.
 type PayloadMap map[string]any
 
 func (p PayloadMap) isRequestPayload()         {}
 func (p PayloadMap) IsParsed() bool            { return true }
 func (p PayloadMap) AsMap() (PayloadMap, bool) { return p, p != nil }
-func (p PayloadMap) Marshal() ([]byte, error)  { return json.Marshal(map[string]any(p)) }
+func (p PayloadMap) Marshal() ([]byte, error)  { return reqcommon.MarshalRequestBody(map[string]any(p)) }
 
 // PayloadProto represents a gRPC request body unmarshaled into a proto.Message.
 type PayloadProto struct {
@@ -159,6 +163,15 @@ type InferenceRequestBody struct {
 	// if absent. Not round-tripped; the forwarded model lives in Payload.
 	Model string `json:"-"`
 
+	// ParsedPath holds the canonical inner inference API path when a parser
+	// unwraps an envelope protocol (such as Vertex AI gRPC PredictionService
+	// methods) onto a standard route (for example "/v1/chat/completions" or
+	// "/v1/responses"). Parsers must set this field only when a downstream proxy
+	// unwraps the envelope before P/D dispatch; otherwise disagg-profile-handler
+	// triggers prefill picks that pd-sidecar ignores. Empty when the wire :path
+	// header already names the inference route.
+	ParsedPath string `json:"-"`
+
 	// Mutated marks that Payload's content has changed since the parser produced it, so
 	// repackage knows it must re-serialize instead of forwarding the original bytes. Callers
 	// that replace or edit Payload after parsing (e.g. a model-name rewrite) must set this to
@@ -178,6 +191,8 @@ func (b *InferenceRequestBody) WirePayload() RequestPayload {
 // MutatePayloadMap edits Payload in place via fn when Payload is a PayloadMap, and marks the
 // body Mutated in the same call so the two can't be separated by an omitted follow-up write.
 // No-op (Mutated left untouched) when Payload is not a PayloadMap.
+// Call only when the caller exclusively owns the body (for example in PreRequest), never
+// from DataProducer.Produce, where timeout detachment may range over Payload concurrently.
 func (b *InferenceRequestBody) MutatePayloadMap(fn func(PayloadMap)) {
 	m, ok := b.Payload.(PayloadMap)
 	if !ok {
@@ -302,16 +317,9 @@ type arrayInputResult struct {
 }
 
 func parseTokenIDs(v []any, errorPrefix string) ([]uint32, error) {
-	ids := make([]uint32, len(v))
-	for i, val := range v {
-		flt, ok := val.(float64)
-		if !ok {
-			return nil, fmt.Errorf("%s: mixed types in array", errorPrefix)
-		}
-		if flt != float64(uint32(flt)) {
-			return nil, fmt.Errorf("%s: floating-point number %f is not a valid token ID", errorPrefix, flt)
-		}
-		ids[i] = uint32(flt)
+	ids, err := reqcommon.ParseTokenIDs(v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", errorPrefix, err)
 	}
 	return ids, nil
 }
@@ -360,8 +368,8 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 }
 
 func (p *Prompt) UnmarshalJSON(data []byte) error {
+	*p = Prompt{}
 	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
-		p.Strings = nil
 		p.TokenIDs = tokenIDs
 		return nil
 	}
@@ -434,6 +442,14 @@ type CompletionsRequest struct {
 	Prompt Prompt `json:"prompt"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
+	// Echo is kept raw so a malformed value does not fail request parsing.
+	Echo json.RawMessage `json:"echo,omitempty"`
+}
+
+// EchoDisabled reports whether the request leaves echo unset or sets it to false.
+func (r *CompletionsRequest) EchoDisabled() bool {
+	e := bytes.TrimSpace(r.Echo)
+	return len(e) == 0 || bytes.Equal(e, []byte("false")) || bytes.Equal(e, []byte("null"))
 }
 
 func (r *CompletionsRequest) String() string {
@@ -451,14 +467,25 @@ func (r *CompletionsRequest) String() string {
 type ChatCompletionsRequest struct {
 	/* parameters from the official OpenAI chat-completions API */
 	Messages []Message `json:"messages,omitempty"`
-	Tools    []any     `json:"tools,omitempty"`
+	// Tools holds each tool definition as the raw JSON the client sent. The
+	// EPP only checks tools for presence or forwards them, so their nested
+	// JSON Schema is not decoded. A non-array tools value is rejected.
+	// Code that needs tool definitions as values should go through one shared
+	// method that decodes them once and caches the result, rather than each
+	// plugin decoding Tools on its own.
+	Tools []json.RawMessage `json:"tools,omitempty"`
+	// Modalities is the client-requested output modality list, e.g.
+	// ["text", "audio"]. An absent field means the backend default, which for
+	// some engines includes audio.
+	Modalities []string `json:"modalities,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
-	Documents                 []any          `json:"documents,omitempty"`
-	ChatTemplate              string         `json:"chat_template,omitempty"`
-	ReturnAssistantTokensMask bool           `json:"return_assistant_tokens_mask,omitempty"`
-	ContinueFinalMessage      bool           `json:"continue_final_message,omitempty"`
-	AddGenerationPrompt       bool           `json:"add_generation_prompt,omitempty"`
-	ChatTemplateKWArgs        map[string]any `json:"chat_template_kwargs,omitempty"`
+	// Documents holds each document as raw JSON, for the same reason as Tools.
+	Documents                 []json.RawMessage `json:"documents,omitempty"`
+	ChatTemplate              string            `json:"chat_template,omitempty"`
+	ReturnAssistantTokensMask bool              `json:"return_assistant_tokens_mask,omitempty"`
+	ContinueFinalMessage      bool              `json:"continue_final_message,omitempty"`
+	AddGenerationPrompt       bool              `json:"add_generation_prompt,omitempty"`
+	ChatTemplateKWArgs        map[string]any    `json:"chat_template_kwargs,omitempty"`
 	// CacheSalt is an optional request parameter to isolate prefix caches for security reasons.
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
@@ -481,14 +508,36 @@ type ResponsesRequest struct {
 	Input any `json:"input,omitempty"`
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
-	// Tools field for function calling capabilities
-	Tools any `json:"tools,omitempty"`
+	// Tools holds the function calling tools as the raw JSON the client sent,
+	// so their nested JSON Schema is not decoded on every request. It may hold
+	// any JSON value, including a literal null; use HasTools to test for a
+	// non-empty tools array. Code that needs tool definitions as values should
+	// go through one shared method that decodes them once and caches the
+	// result, rather than each plugin decoding Tools on its own.
+	Tools json.RawMessage `json:"tools,omitempty"`
 	// CacheSalt isolates prefix caches for security
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// PreviousResponseID and Conversation reference server-side state holding
 	// earlier turns, which Input then omits.
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
 	Conversation       any    `json:"conversation,omitempty"`
+}
+
+// HasTools reports whether the request's tools field is a JSON array with at
+// least one element.
+func (r *ResponsesRequest) HasTools() bool {
+	return r != nil && isNonEmptyJSONArray(r.Tools)
+}
+
+// isNonEmptyJSONArray reports whether raw, a valid JSON value, is an array with
+// at least one element. It reads only the delimiters, so it does not decode
+// the elements.
+func isNonEmptyJSONArray(raw json.RawMessage) bool {
+	v := bytes.TrimSpace(raw)
+	if len(v) < 2 || v[0] != '[' || v[len(v)-1] != ']' {
+		return false
+	}
+	return len(bytes.TrimSpace(v[1:len(v)-1])) > 0
 }
 
 func (r *ResponsesRequest) String() string {
@@ -594,8 +643,8 @@ type EmbeddingsInput struct {
 }
 
 func (e *EmbeddingsInput) UnmarshalJSON(data []byte) error {
+	*e = EmbeddingsInput{}
 	if tokenIDs, ok := parseCanonicalTokenIDArrays(data); ok {
-		e.Strings = nil
 		e.TokenIDs = tokenIDs
 		return nil
 	}
@@ -671,6 +720,12 @@ type ImagesGenerationsRequest struct {
 	Size string `json:"size,omitempty"`
 	// NumInferenceSteps is the number of denoising steps. Nil means the server default.
 	NumInferenceSteps *int64 `json:"num_inference_steps,omitempty"`
+	// Layers is the number of output layers for layered image models. Nil means
+	// the server default.
+	Layers *int64 `json:"layers,omitempty"`
+	// Resolution is the requested resolution for layered image models, in pixels.
+	// Nil means the server default.
+	Resolution *int64 `json:"resolution,omitempty"`
 	// NegativePrompt describes what to avoid in the generated image(s) and is
 	// encoded alongside Prompt for classifier-free guidance.
 	NegativePrompt string `json:"negative_prompt,omitempty"`
@@ -680,12 +735,65 @@ type ImagesGenerationsRequest struct {
 	InputImages []UploadedMedia `json:"-"`
 }
 
+// UnmarshalJSON accepts integer resolution and layer values and ignores other
+// representations, so requests for backends that use those fields differently
+// remain forwardable.
+func (i *ImagesGenerationsRequest) UnmarshalJSON(data []byte) error {
+	type imageRequest ImagesGenerationsRequest
+	aux := struct {
+		*imageRequest
+		Resolution json.RawMessage `json:"resolution"`
+		Layers     json.RawMessage `json:"layers"`
+	}{imageRequest: (*imageRequest)(i)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	i.Resolution = optionalInt64(aux.Resolution)
+	i.Layers = optionalInt64(aux.Layers)
+	return nil
+}
+
+func optionalInt64(raw json.RawMessage) *int64 {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return &n
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			return &v
+		}
+	}
+	return nil
+}
+
 func (i *ImagesGenerationsRequest) String() string {
 	if i == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{PromptLength: %d, Size: %s, N: %v, NumInferenceSteps: %v, NegativePromptLength: %d}",
-		len(i.Prompt), i.Size, i.N, i.NumInferenceSteps, len(i.NegativePrompt))
+	return fmt.Sprintf("{PromptLength: %d, Size: %s, N: %v, NumInferenceSteps: %v, Layers: %v, Resolution: %v, NegativePromptLength: %d}",
+		len(i.Prompt), i.Size, i.N, i.NumInferenceSteps, derefInt(i.Layers), derefInt(i.Resolution), len(i.NegativePrompt))
+}
+
+// ParseResolution splits a "WIDTHxHEIGHT" value into pixel dimensions, returning
+// zeros when the value is empty or malformed.
+func ParseResolution(s string) (width, height int64) {
+	i := strings.IndexAny(s, "xX")
+	if i <= 0 {
+		return 0, 0
+	}
+	w, err := strconv.ParseInt(strings.TrimSpace(s[:i]), 10, 64)
+	if err != nil || w <= 0 {
+		return 0, 0
+	}
+	h, err := strconv.ParseInt(strings.TrimSpace(s[i+1:]), 10, 64)
+	if err != nil || h <= 0 {
+		return 0, 0
+	}
+	return w, h
 }
 
 // derefInt formats an optional integer pointer for logging without
@@ -750,12 +858,15 @@ func (v *VideoGenerationRequest) String() string {
 // TranscriptionRequest represents the routing-relevant fields of an
 // OpenAI-compatible /v1/audio/transcriptions or /v1/audio/translations
 // request. Both endpoints are served by the same handler and accept
-// multipart/form-data, so they share this shape. The uploaded audio drives
-// the engine's cost, so it is carried as UploadedMedia; the scalar fields
-// the engine validates are not modeled here.
+// multipart/form-data, so they share this shape. The uploaded audio and
+// conditioning text drive the engine's cost; only routing-relevant fields are
+// modeled here.
 type TranscriptionRequest struct {
 	// Prompt is the optional conditioning text.
 	Prompt string `json:"prompt,omitempty"`
+	// Hotwords is the optional list of important words or phrases passed to
+	// the engine's ASR prompt.
+	Hotwords string `json:"hotwords,omitempty"`
 	// Audio carries the uploaded file part. Its zero value means the request
 	// carried no file part.
 	Audio UploadedMedia `json:"-"`
@@ -869,7 +980,7 @@ func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 
 func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	var raw struct {
-		TokenIDs  []float64     `json:"token_ids"`
+		TokenIDs  []any         `json:"token_ids"`
 		CacheSalt string        `json:"cache_salt,omitempty"`
 		Features  *wireFeatures `json:"features,omitempty"`
 	}
@@ -877,13 +988,11 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt
-	r.TokenIDs = make([]uint32, len(raw.TokenIDs))
-	for i, v := range raw.TokenIDs {
-		if v < 0 || v > math.MaxUint32 || v != math.Trunc(v) {
-			return fmt.Errorf("token_ids[%d]: invalid value %v", i, v)
-		}
-		r.TokenIDs[i] = uint32(v)
+	ids, err := parseTokenIDs(raw.TokenIDs, "token_ids")
+	if err != nil {
+		return err
 	}
+	r.TokenIDs = ids
 	r.setGenerateRequestFeatures(raw.Features)
 	return nil
 }
@@ -957,11 +1066,22 @@ type VideoBlock struct {
 	URL string `json:"url,omitempty"`
 }
 
-// UnmarshalJSON takes the type of a part without one from its media field, in
-// the order vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
+// exactCaseOptions make encoding/json/v2 read the keys of a chat content part
+// the way vLLM does: with exact case (the v2 default), the last of duplicate
+// keys winning, and invalid UTF-8 accepted as encoding/json accepts it.
+var exactCaseOptions = jsonv2.JoinOptions(
+	jsontext.AllowDuplicateNames(true),
+	jsontext.AllowInvalidUTF8(true),
+)
+
+// UnmarshalJSON reads the keys of a part with exact case, as vLLM does.
+// encoding/json matches keys case-insensitively, so a part with both "type"
+// and "Type" would otherwise be read as a different part than vLLM serves.
+// It takes the type of a part without one from its media field, in the order
+// vLLM checks them, since vLLM serves parts such as {"image_url": "<url>"}.
 func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 	type contentBlock ContentBlock
-	if err := json.Unmarshal(data, (*contentBlock)(b)); err != nil {
+	if err := jsonv2.Unmarshal(data, (*contentBlock)(b), exactCaseOptions); err != nil {
 		return err
 	}
 	if b.Type == "" {
@@ -1001,7 +1121,7 @@ func unmarshalMediaURL(data []byte, url *string) error {
 	var obj struct {
 		URL string `json:"url"`
 	}
-	if err := json.Unmarshal(data, &obj); err != nil {
+	if err := jsonv2.Unmarshal(data, &obj, exactCaseOptions); err != nil {
 		return err
 	}
 	*url = obj.URL

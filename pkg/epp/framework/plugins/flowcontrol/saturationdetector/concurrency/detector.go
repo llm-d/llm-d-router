@@ -25,10 +25,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -37,6 +39,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 const (
@@ -66,6 +69,8 @@ var (
 	_ fwksched.Filter                        = &detector{}
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -76,7 +81,10 @@ type detector struct {
 	uncachedRequestTokensDataKey fwkplugin.DataKey
 	dispatchReservations         sync.Map
 	pendingDispatches            atomic.Int64
+	peers                        atomic.Pointer[peerSource]
 }
+
+type peerSource struct{ flowcontrol.PeerDemand }
 
 // newDetector creates a new instance of the Concurrency Detector.
 func newDetector(name string, cfg config, logger logr.Logger) *detector {
@@ -91,12 +99,22 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		"maxConcurrency", cfg.maxConcurrency,
 		"maxTokenConcurrency", cfg.maxTokenConcurrency,
 		"headroom", cfg.headroom,
-		"failOpen", !cfg.failClosed)
+		"failOpen", !cfg.failClosed,
+		"endpointOverrides", len(cfg.endpointOverrides))
 
 	if cfg.headroom > 1.0 {
 		pluginLogger.Info("Unusually high headroom configured; verify value is a fraction, not a percentage",
 			"headroom", cfg.headroom,
 			"effectiveBurst", fmt.Sprintf("%.0f%%", cfg.headroom*100))
+	}
+	// A selector that matches no pod fails silently to the pool-level values, so the resolved
+	// selectors are logged for comparison against the pod labels.
+	for i, o := range cfg.endpointOverrides {
+		pluginLogger.Info("Endpoint override",
+			"index", i,
+			"selector", o.selector.String(),
+			"maxConcurrency", o.maxConcurrency,
+			"maxTokenConcurrency", o.maxTokenConcurrency)
 	}
 
 	return &detector{
@@ -124,6 +142,20 @@ func (d *detector) Consumes() fwkplugin.DataDependencies {
 	}
 }
 
+// capacityFor returns the request and token capacity of an endpoint: the first endpoint
+// override whose selector matches the endpoint's labels, or the pool-level values.
+func (d *detector) capacityFor(meta *datalayer.EndpointMetadata) (requests, tokens int64) {
+	if meta != nil && len(d.config.endpointOverrides) > 0 {
+		set := labels.Set(meta.Labels)
+		for _, o := range d.config.endpointOverrides {
+			if o.selector.Matches(set) {
+				return o.maxConcurrency, o.maxTokenConcurrency
+			}
+		}
+	}
+	return d.config.maxConcurrency, d.config.maxTokenConcurrency
+}
+
 func (d *detector) getLoad(m datalayer.AttributeMap) *attrconcurrency.InFlightLoad {
 	if val, ok := m.Get(d.inFlightLoadDataKey); ok {
 		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
@@ -147,6 +179,16 @@ func (d *detector) ReserveDispatch(requestID string) bool {
 	return true
 }
 
+// SetPeerDemand implements flowcontrol.PeerDemandConsumer. Requests a peer replica released from its queue and
+// has not placed yet count as pending dispatches, since no endpoint shows them until the peer places them.
+func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
+	if peers == nil {
+		d.peers.Store(nil)
+		return
+	}
+	d.peers.Store(&peerSource{peers})
+}
+
 // ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.
 func (d *detector) ReleaseDispatch(requestID string) bool {
 	if requestID == "" {
@@ -157,6 +199,13 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	}
 	d.pendingDispatches.Add(-1)
 	return true
+}
+
+// ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
+// reservations, and hybrid mode evaluates token and per-endpoint ratios that reservations do not
+// update.
+func (d *detector) ReservationsBoundSaturation() bool {
+	return d.config.mode == modeRequests
 }
 
 // getIncomingTokens returns the uncached tokens the current request would add to the endpoint.
@@ -175,16 +224,20 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 //
 //	Saturation = Total Inflight / Total Capacity.
 //
-// In "hybrid" mode saturation is instead evaluated per endpoint as
-// max(requestRatio, tokenRatio) and averaged across endpoints. Evaluating each
-// endpoint independently ensures an endpoint saturated on either dimension is
-// reflected in the pool signal.
+// In "hybrid" mode saturation is the largest of three terms: the per-endpoint
+// max(requestRatio, tokenRatio) averaged across endpoints, the aggregate request
+// ratio (including pending dispatches) and the aggregate token ratio. Evaluating
+// each endpoint independently ensures an endpoint saturated on either dimension is
+// reflected in the pool signal; the aggregate ratios cover endpoints whose
+// capacity exceeds the average.
 //
 // The inflight counts are read from the InFlightLoad attribute, which the
 // InFlightLoadProducer increments at dispatch and decrements on request
 // completion, so the signal already reflects completions with no scrape lag.
-func (d *detector) Saturation(_ context.Context, endpoints []datalayer.Endpoint) float64 {
+func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
+	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(endpoints) == 0 {
+		d.recordCapacity(stage, 0, 0)
 		return 1.0
 	}
 
@@ -197,10 +250,12 @@ func (d *detector) Saturation(_ context.Context, endpoints []datalayer.Endpoint)
 		}
 
 		endpointCount++
-		reqCapacity += d.config.maxConcurrency
-		tokCapacity += d.config.maxTokenConcurrency
+		meta := e.GetMetadata()
+		reqCap, tokCap := d.capacityFor(meta)
+		reqCapacity += reqCap
+		tokCapacity += tokCap
 
-		if e.GetMetadata() == nil {
+		if meta == nil {
 			continue
 		}
 
@@ -208,25 +263,48 @@ func (d *detector) Saturation(_ context.Context, endpoints []datalayer.Endpoint)
 		reqInflight += load.Requests
 		tokInflight += load.Tokens
 		hybridSatSum += max(
-			ratio(load.Requests, d.config.maxConcurrency),
-			ratio(load.Tokens, d.config.maxTokenConcurrency),
+			ratio(load.Requests, reqCap),
+			ratio(load.Tokens, tokCap),
 		)
 	}
+	d.recordCapacity(stage, reqCapacity, tokCapacity)
+	if d.config.mode == modeTokens {
+		// Token saturation counts no dispatches, so it skips the peer view.
+		return ratio(tokInflight, tokCapacity)
+	}
 	pendingDispatches := d.pendingDispatches.Load()
+	if peers := d.peers.Load(); peers != nil {
+		if dispatching, ok := peers.DispatchingRequests(); ok {
+			// Any count at or above capacity saturates the pool, so the bound changes no decision.
+			pendingDispatches += int64(min(dispatching, uint64(reqCapacity))) //#nosec G115 -- reqCapacity is a non-negative sum and bounds the value
+		}
+	}
 
 	switch d.config.mode {
-	case modeTokens:
-		return ratio(tokInflight, tokCapacity)
 	case modeHybrid:
 		if endpointCount == 0 {
 			return 1.0
 		}
+		// The aggregate ratios cover endpoints whose capacity exceeds the average, and the
+		// request ratio also counts pending dispatches. With uniform capacities the token
+		// ratio never exceeds the per-endpoint average.
 		return max(
 			hybridSatSum/float64(endpointCount),
 			ratio(reqInflight+pendingDispatches, reqCapacity),
+			ratio(tokInflight, tokCapacity),
 		)
 	default:
 		return ratio(reqInflight+pendingDispatches, reqCapacity)
+	}
+}
+
+// recordCapacity exports the aggregate capacity in the unit(s) the configured mode evaluates.
+func (d *detector) recordCapacity(stage string, reqCapacity, tokCapacity int64) {
+	if d.config.mode != modeTokens {
+		metrics.RecordFlowControlDetectorCapacity(d.typedName.Name, stage, "requests", reqCapacity)
+	}
+	if d.config.mode != modeRequests {
+		metrics.RecordFlowControlDetectorCapacity(d.typedName.Name, stage, "tokens", tokCapacity)
 	}
 }
 
@@ -254,14 +332,15 @@ func (d *detector) Filter(
 	// Pre-allocate assuming most endpoints will pass the filter to minimize allocations.
 	filtered := make([]fwksched.Endpoint, 0, len(endpoints))
 
-	reqLimit := int64(float64(d.config.maxConcurrency) * (1.0 + d.config.headroom))
-	tokLimit := int64(float64(d.config.maxTokenConcurrency) * (1.0 + d.config.headroom))
 	countIncoming := d.config.mode == modeTokens || d.config.mode == modeHybrid
 
 	for _, e := range endpoints {
 		if e == nil {
 			continue
 		}
+		reqCap, tokCap := d.capacityFor(e.GetMetadata())
+		reqLimit := burstLimit(reqCap, d.config.headroom)
+		tokLimit := burstLimit(tokCap, d.config.headroom)
 		load := d.getLoad(e)
 		var incomingTokens int64
 		if countIncoming {
@@ -286,6 +365,18 @@ func (d *detector) Filter(
 // their limit, which hides from a caller that no endpoint has room.
 func (d *detector) FailsOpen() bool {
 	return !d.config.failClosed
+}
+
+// burstLimit returns capacity * (1 + headroom) rounded down. float64 stores a headroom such as 0.15
+// slightly low, so 100 * 1.15 evaluates to 114.99999999999999. The float64 error of the product is
+// below 1e-15 of its value, so a product within 1e-14 of its value from an integer is taken as that
+// integer, and any larger fraction is rounded down.
+func burstLimit(capacity int64, headroom float64) int64 {
+	limit := float64(capacity) * (1.0 + headroom)
+	if rounded := math.Round(limit); math.Abs(limit-rounded) <= 1e-14*limit {
+		return int64(rounded)
+	}
+	return int64(limit)
 }
 
 // admits reports whether an endpoint can take the request within its safety limit for the active mode.

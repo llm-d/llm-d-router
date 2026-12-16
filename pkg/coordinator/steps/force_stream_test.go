@@ -22,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,18 +82,30 @@ func newForceStreamStep(t *testing.T, serverURL, bufferSize string) (*DecodeStep
 	// and ceiling behavior with a single request free to reserve all of it; the
 	// default cap (a fixed 256KiB, clamped to the budget only when smaller) is
 	// covered separately.
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     bufferSize,
-		ParamForceStreamMaxRequestSize: bufferSize,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, bufferSize, bufferSize, map[string]any{})
 	require.NoError(t, err)
 	return step.(*DecodeStep), reg
 }
 
+// newForcedDecodeStep builds a decode step from params and enables
+// force-streaming on it with the given pipeline-level sizes.
+func newForcedDecodeStep(t *testing.T, gwClient *gateway.Client, bufferSize, maxRequestSize string, params map[string]any) (pipeline.Step, error) {
+	t.Helper()
+	step, err := NewDecodeStep(gwClient, params)
+	if err != nil {
+		return nil, err
+	}
+	return step, EnableForceStream([]pipeline.Step{step}, bufferSize, maxRequestSize)
+}
+
+const (
+	forceStreamTotalMetric         = "llm_d_coordinator_force_stream_total"
+	forceStreamBufferedBytesMetric = "llm_d_coordinator_force_stream_buffered_bytes"
+)
+
 func forceStreamCount(t *testing.T, reg *prometheus.Registry, result string) float64 {
 	t.Helper()
-	return gatherLabeled(t, reg, "llm_d_coordinator_force_stream_total", "result", result)
+	return gatherLabeled(t, reg, forceStreamTotalMetric, "result", result)
 }
 
 // forceStreamCountModel reads force_stream_total for one (model_name, result)
@@ -101,7 +115,7 @@ func forceStreamCountModel(t *testing.T, reg *prometheus.Registry, model, result
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	for _, mf := range mfs {
-		if mf.GetName() != "llm_d_coordinator_force_stream_total" {
+		if mf.GetName() != forceStreamTotalMetric {
 			continue
 		}
 		for _, m := range mf.GetMetric() {
@@ -117,17 +131,44 @@ func forceStreamCountModel(t *testing.T, reg *prometheus.Registry, model, result
 	return 0
 }
 
+// forceStreamGauge sums the buffered-bytes gauge over every step.
 func forceStreamGauge(t *testing.T, reg *prometheus.Registry) float64 {
 	t.Helper()
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
+	total := 0.0
 	for _, mf := range mfs {
-		if mf.GetName() != "llm_d_coordinator_force_stream_buffered_bytes" {
+		if mf.GetName() != forceStreamBufferedBytesMetric {
 			continue
 		}
-		return mf.GetMetric()[0].GetGauge().GetValue()
+		for _, m := range mf.GetMetric() {
+			total += m.GetGauge().GetValue()
+		}
 	}
-	return 0
+	return total
+}
+
+// forceStreamGaugeByStep reads the buffered-bytes gauge for each step label. It
+// takes no *testing.T, so an upstream handler can call it mid-request.
+func forceStreamGaugeByStep(reg prometheus.Gatherer) (map[string]float64, error) {
+	mfs, err := reg.Gather()
+	if err != nil {
+		return nil, err
+	}
+	byStep := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != forceStreamBufferedBytesMetric {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "step" {
+					byStep[l.GetValue()] = m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return byStep, nil
 }
 
 func gatherLabeled(t *testing.T, reg *prometheus.Registry, name, label, value string) float64 {
@@ -165,6 +206,7 @@ func TestForceStreamLossy(t *testing.T) {
 	// request that activates thinking via chat_template_kwargs.enable_thinking or
 	// reasoning_effort is lossy and takes the pass-through.
 	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}))
+	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}))
 	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": "high"}))
 
 	// Absent, empty, or false forms are not lossy.
@@ -172,6 +214,7 @@ func TestForceStreamLossy(t *testing.T) {
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"tools": []any{}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"logprobs": false}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"chat_template_kwargs": map[string]any{"thinking": false}}))
 	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"reasoning_effort": ""}))
 	// Reasoning is a chat concept; the text shape has no reasoning to drop.
 	require.False(t, forceStreamLossy(sseShapeText, map[string]any{"reasoning_effort": "high"}))
@@ -278,6 +321,7 @@ func TestForceStreamLossy_RawMessageFields(t *testing.T) {
 		{"logprobs true", `{"model":"m","stream":false,"logprobs":true}`},
 		{"logprobs count", `{"model":"m","stream":false,"logprobs":3}`},
 		{"enable_thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"enable_thinking":true}}`},
+		{"thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"thinking":true}}`},
 		{"reasoning_effort", `{"model":"m","stream":false,"reasoning_effort":"high"}`},
 	}
 	for _, tc := range lossy {
@@ -354,19 +398,17 @@ func TestForceStreamBody_StreamOptions(t *testing.T) {
 func TestForceStream_ParamsOptional(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{})
 
-	// Both params absent: the step builds and force-streaming stays off, so an
-	// operator who configures no force_stream keys keeps the pass-through.
+	// Until the pipeline enables it, force-streaming stays off, so an operator
+	// who configures no force_stream keys keeps the pass-through.
 	off, err := NewDecodeStep(gwClient, map[string]any{})
 	require.NoError(t, err)
-	require.False(t, off.(*DecodeStep).forceStream, "force_stream defaults to off when the param is absent")
 	require.Nil(t, off.(*DecodeStep).budget, "no budget is allocated while force_stream is off")
 
 	// force_stream on with no buffer size: the default budget applies, so the
-	// size param is optional even when the feature is enabled.
-	on, err := NewDecodeStep(gwClient, map[string]any{ParamForceStream: true})
+	// size settings are optional even when the feature is enabled.
+	on, err := newForcedDecodeStep(t, gwClient, "", "", map[string]any{})
 	require.NoError(t, err)
 	ds := on.(*DecodeStep)
-	require.True(t, ds.forceStream)
 	require.NotNil(t, ds.budget, "force_stream on without a buffer size uses the default budget")
 	require.Equal(t, int64(1<<30), ds.budget.max, "the default buffer budget is 1GiB")
 	require.Equal(t, int64(256<<10), ds.budget.perRequestMax, "the default per-request cap is 256KiB")
@@ -423,21 +465,21 @@ func TestForceStream_ClientRequestedStreaming_Skipped(t *testing.T) {
 func TestForceStream_BudgetConfigErrors(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{})
 	cases := []struct {
-		name   string
-		params map[string]any
+		name                   string
+		bufferSize, perRequest string
 	}{
-		{"zero buffer", map[string]any{ParamForceStream: true, ParamForceStreamBufferSize: "0"}},
-		{"negative buffer", map[string]any{ParamForceStream: true, ParamForceStreamBufferSize: "-1GiB"}},
-		{"non-numeric buffer", map[string]any{ParamForceStream: true, ParamForceStreamBufferSize: "abc"}},
-		{"zero per-request", map[string]any{ParamForceStream: true, ParamForceStreamMaxRequestSize: "0"}},
-		{"non-numeric per-request", map[string]any{ParamForceStream: true, ParamForceStreamMaxRequestSize: "nope"}},
-		{"per-request exceeds buffer", map[string]any{ParamForceStream: true, ParamForceStreamBufferSize: "1GiB", ParamForceStreamMaxRequestSize: "2GiB"}},
-		{"buffer below envelope overhead", map[string]any{ParamForceStream: true, ParamForceStreamBufferSize: "1KiB"}},
-		{"per-request below envelope overhead", map[string]any{ParamForceStream: true, ParamForceStreamBufferSize: "1GiB", ParamForceStreamMaxRequestSize: "1KiB"}},
+		{"zero buffer", "0", ""},
+		{"negative buffer", "-1GiB", ""},
+		{"non-numeric buffer", "abc", ""},
+		{"zero per-request", "", "0"},
+		{"non-numeric per-request", "", "nope"},
+		{"per-request exceeds buffer", "1GiB", "2GiB"},
+		{"buffer below envelope overhead", "1KiB", ""},
+		{"per-request below envelope overhead", "1GiB", "1KiB"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := NewDecodeStep(gwClient, tc.params)
+			_, err := newForcedDecodeStep(t, gwClient, tc.bufferSize, tc.perRequest, map[string]any{})
 			require.Error(t, err)
 		})
 	}
@@ -459,11 +501,7 @@ func TestForceStream_PerRequestCap_FallsBack(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "4KiB",
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "4KiB", map[string]any{})
 	require.NoError(t, err)
 
 	// A generate request whose max_tokens would reserve far more than the 4KiB
@@ -1072,12 +1110,12 @@ func TestForceStream_FallbackBudget(t *testing.T) {
 	}
 
 	sizing, _ := newForceStreamStep(t, server.URL, "1GiB")
-	reserved, ok := sizing.estimateReservation(reqCtx)
+	reserved, ok := sizing.budget.estimateReservation(reqCtx)
 	require.True(t, ok)
 	// Build the real step with the budget pinned to one reservation, then claim
 	// all of it so the request under test cannot fit.
 	step, reg := newForceStreamStep(t, server.URL, strconv.FormatInt(reserved, 10))
-	require.True(t, step.budget.tryReserve(reserved), "pre-reserve the whole budget")
+	require.True(t, step.budget.tryReserve(DecodeStepName, reserved), "pre-reserve the whole budget")
 	require.InDelta(t, float64(reserved), forceStreamGauge(t, reg), 1e-9, "the gauge reports the live reservation")
 
 	require.NoError(t, step.Execute(context.Background(), reqCtx))
@@ -1086,7 +1124,7 @@ func TestForceStream_FallbackBudget(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackBudget), 1e-9)
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 
-	step.budget.release(reserved)
+	step.budget.release(DecodeStepName, reserved)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "the gauge drops by the released reservation")
 }
 
@@ -1134,7 +1172,7 @@ func TestForceStream_NoTokenLimit_Forced(t *testing.T) {
 // costs that overhead, so a huge n with no max_tokens must take the pass-through
 // rather than reserve the flat cap.
 func TestEstimateReservation_NoTokenLimitGuardsN(t *testing.T) {
-	s := &DecodeStep{budget: newForceStreamBudget(1<<30, 256<<10)}
+	b := newForceStreamBudget(1<<30, 256<<10)
 	limit := (int64(256<<10) - forceStreamBaseOverheadBytes) / forceStreamPerChoiceOverheadBytes
 	for _, tc := range []struct {
 		name   string
@@ -1151,7 +1189,7 @@ func TestEstimateReservation_NoTokenLimitGuardsN(t *testing.T) {
 			if tc.n != nil {
 				body["n"] = tc.n
 			}
-			reserved, ok := s.estimateReservation(&pipeline.RequestContext{OriginalPath: reqcommon.PathCompletions, Body: body})
+			reserved, ok := b.estimateReservation(&pipeline.RequestContext{OriginalPath: reqcommon.PathCompletions, Body: body})
 			require.Equal(t, tc.wantOK, ok)
 			if ok {
 				require.EqualValues(t, 256<<10, reserved, "a request with no token limit reserves the whole cap")
@@ -1175,6 +1213,7 @@ func TestForceStream_LossyRequest_PassThrough(t *testing.T) {
 		{"chat logprobs", reqcommon.PathChatCompletions, map[string]any{"logprobs": true}},
 		{"completions logprobs", reqcommon.PathCompletions, map[string]any{"logprobs": 5}},
 		{"chat enable_thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}},
+		{"chat thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}},
 		{"chat reasoning_effort", reqcommon.PathChatCompletions, map[string]any{"reasoning_effort": "high"}},
 	}
 	for _, tc := range cases {
@@ -1271,12 +1310,20 @@ func TestForceStream_ServerDefaultReasoning_FallsBack(t *testing.T) {
 }
 
 func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "bad_request", status: http.StatusBadRequest, body: `{"error":"boom"}`},
+		{name: "service_unavailable", status: http.StatusServiceUnavailable, body: `{"error":"boom"}`},
+		{name: "empty_too_many_requests", status: http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"error":"boom"}`))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
 
@@ -1299,12 +1346,12 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 			err := step.Execute(context.Background(), reqCtx)
 			var streamed *pipeline.UpstreamStreamedError
 			require.True(t, errors.As(err, &streamed), "an upstream error with a written body must report UpstreamStreamedError")
-			require.Equal(t, status, streamed.StatusCode)
+			require.Equal(t, tc.status, streamed.StatusCode)
 
 			result := recorder.Result()
-			require.Equal(t, status, result.StatusCode)
+			require.Equal(t, tc.status, result.StatusCode)
 			respBody, _ := io.ReadAll(result.Body)
-			require.Equal(t, `{"error":"boom"}`, string(respBody), "upstream error body must forward verbatim")
+			require.Equal(t, tc.body, string(respBody), "upstream error body must forward verbatim")
 			// A written error must not be double-counted as a forced success; it is
 			// attributed to the upstream-error outcome instead.
 			require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
@@ -1312,6 +1359,35 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 			require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9)
 		})
 	}
+}
+
+func TestForceStream_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	step, reg := newForceStreamStep(t, server.URL, "1GiB")
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-err",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false, "max_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(t.Context(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	require.ErrorAs(t, err, &streamed)
+	require.Equal(t, http.StatusInternalServerError, streamed.StatusCode)
+	require.Equal(t, http.StatusBadGateway, recorder.Code)
+	require.JSONEq(t, `{"error":{"message":"internal error (request_id: req-err)","type":"server_error","code":502}}`, recorder.Body.String())
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
 func TestForceStream_TransportError(t *testing.T) {
@@ -1340,9 +1416,128 @@ func TestForceStream_TransportError(t *testing.T) {
 	var streamed *pipeline.UpstreamStreamedError
 	require.False(t, errors.As(err, &streamed),
 		"a transport failure writes nothing, so it must return a plain error for a clean 502")
+	require.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts),
+		"an unreachable upstream is classified like the pass-through's")
 
 	require.Equal(t, 0, recorder.Body.Len(), "nothing may be written to the client on a transport failure")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorTransport), 1e-9)
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9)
+}
+
+// A 5xx whose body read fails before any byte is a transport failure: nothing
+// is written, so the server answers a clean 502.
+func TestForceStream_Upstream5xxBodyReadFailureIsTransportError(t *testing.T) {
+	// The reply declares a body and the connection closes before any of it.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10\r\n\r\n"))
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	step, reg := newForceStreamStep(t, server.URL, "1GiB")
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-err",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false, "max_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(t.Context(), reqCtx)
+	var streamed *pipeline.UpstreamStreamedError
+	require.False(t, errors.As(err, &streamed))
+	require.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+	require.Equal(t, 0, recorder.Body.Len())
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorTransport), 1e-9)
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
+}
+
+// TestForceStream_ClientCancelBeforeHeaders covers a client that leaves before
+// the upstream answers. The failed round trip is the cancellation, not a
+// transport fault, so no force-stream outcome is recorded.
+func TestForceStream_ClientCancelBeforeHeaders(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// The upstream never answers; release lets server.Close finish.
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		cancel()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	step, reg := newForceStreamStep(t, server.URL, "1GiB")
+
+	recorder := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-cancel-headers",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		Stream:           false,
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false, "max_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: recorder,
+	}
+
+	err := step.Execute(ctx, reqCtx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, pipeline.IsClientCancellation(ctx, err))
+	require.Equal(t, 0, recorder.Body.Len())
+	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorTransport), 1e-9,
+		"a client cancel is not an upstream transport failure")
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9)
+}
+
+// TestForceStream_FallbackThenCancelRecordsNoOutcome covers a client that leaves
+// before the worker answers a fallback's pass-through: no force-stream outcome is
+// recorded.
+func TestForceStream_FallbackThenCancelRecordsNoOutcome(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// The pass-through never answers; release lets server.Close finish.
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		if parsed["stream"] == true {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: not-json\n\n")
+			return
+		}
+		cancel()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	step, reg := newForceStreamStep(t, server.URL, "1GiB")
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-fallback-cancel",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "llama-3", "stream": false, "max_tokens": 16,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	err := step.Execute(ctx, reqCtx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.InDelta(t, 0.0, counterValue(t, reg, forceStreamTotalMetric, nil), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9)
 }
 
@@ -1492,12 +1687,7 @@ func TestForceStream_CeilingSpentHandoff_Recomputes(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "4KiB",
-		ParamForceStreamMaxRequestSize: "4KiB",
-		ParamKVConnector:               kv.NIXL,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "4KiB", "4KiB", map[string]any{ParamKVConnector: kv.NIXL})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -1639,12 +1829,7 @@ func TestForceStream_SpentHandoff_Recomputes(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.NIXL,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -1689,12 +1874,9 @@ func TestForceStream_SpentHandoff_KeepsPromptTokenIDs(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
-	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.NIXL,
-		ParamForwardPromptTokenIDs:     true,
+	step, err := newForcedDecodeStep(t, gateway.New(config.GatewayConfig{Address: server.URL}), "1GiB", "1GiB", map[string]any{
+		ParamKVConnector:           kv.NIXL,
+		ParamForwardPromptTokenIDs: true,
 	})
 	require.NoError(t, err)
 
@@ -1703,7 +1885,7 @@ func TestForceStream_SpentHandoff_KeepsPromptTokenIDs(t *testing.T) {
 		RequestID:    "req-spent-handoff-ids",
 		OriginalPath: reqcommon.PathChatCompletions,
 		Model:        "llama-3",
-		TokenIDs:     []int{1, 2, 3},
+		TokenIDs:     []uint32{1, 2, 3},
 		KVTransferParams: map[string]any{
 			reqcommon.FieldRemoteBlockIDs: []any{1, 2},
 			reqcommon.FieldRemoteEngineID: "prefill-pod-a",
@@ -1738,12 +1920,7 @@ func TestForceStream_SharedStorage_FallbackKeepsKVParams(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.SharedStorage,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.SharedStorage})
 	require.NoError(t, err)
 
 	cached := 32
@@ -1771,13 +1948,70 @@ func TestForceStream_SharedStorage_FallbackKeepsKVParams(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackUnreadable), 1e-9)
 }
 
+// TestForceStream_DeclinedKeepsHandoff covers a NIXL request declined before any
+// forced attempt. Nothing used its one-shot handoff, so the pass-through sends it
+// intact and the prefill cache-hit count still applies.
+func TestForceStream_DeclinedKeepsHandoff(t *testing.T) {
+	messages := []any{map[string]any{"role": "user", "content": "hi"}}
+	for _, tc := range []struct {
+		name   string
+		body   map[string]any
+		result string
+	}{
+		{
+			name:   "lossy request",
+			body:   map[string]any{"model": "llama-3", "stream": false, "max_tokens": 8, "messages": messages, "tools": []any{map[string]any{"type": "function"}}},
+			result: coordmetrics.ForceStreamResultFallbackUnsupported,
+		},
+		{
+			name:   "estimate past the cap",
+			body:   map[string]any{"model": "llama-3", "stream": false, "max_tokens": 1 << 30, "messages": messages},
+			result: coordmetrics.ForceStreamResultFallbackUnbounded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}`
+			var calls []spentHandoffCall
+			server := spentHandoffServer(t, "data: {}\n\n", passthroughReply, &calls)
+			defer server.Close()
+
+			reg := prometheus.NewRegistry()
+			require.NoError(t, coordmetrics.Register(reg))
+			coordmetrics.Reset()
+			step, err := newForcedDecodeStep(t, gateway.New(config.GatewayConfig{Address: server.URL}), "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
+			require.NoError(t, err)
+
+			prefillCached := 32
+			reqCtx := &pipeline.RequestContext{
+				RequestID:           "req-declined-handoff",
+				OriginalPath:        reqcommon.PathChatCompletions,
+				Model:               "llama-3",
+				PrefillCachedTokens: &prefillCached,
+				KVTransferParams: map[string]any{
+					reqcommon.FieldRemoteBlockIDs: []any{1, 2},
+					reqcommon.FieldRemoteEngineID: "prefill-pod-a",
+				},
+				Body:           tc.body,
+				ResponseWriter: httptest.NewRecorder(),
+			}
+
+			require.NoError(t, step.(*DecodeStep).Execute(context.Background(), reqCtx))
+			require.Len(t, calls, 1, "no forced attempt; the pass-through serves the request once")
+			require.Equal(t, false, calls[0].stream)
+			require.Contains(t, calls[0].kvParams, reqcommon.FieldRemoteBlockIDs, "the unused handoff is sent intact")
+			require.NotNil(t, reqCtx.PrefillCachedTokens, "the prefill cache-hit count still applies")
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, tc.result), 1e-9)
+		})
+	}
+}
+
 // TestForceStream_LossyFrameSpentHandoff_Recomputes covers the frame-level lossy
 // gate on a spent handoff: a plain chat request whose pod streams reasoning by
 // default, on a NIXL path whose block handoff the forced attempt already consumed.
 // The lossy field is detected mid-stream; the fallback drops the handoff so the
 // decode pod recomputes the prompt, and the reply keeps its reasoning.
 func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
-	const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris","reasoning":"let me think"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4}}}`
+	const passthroughReply = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Paris","reasoning":"let me think"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4,"created_cache_tokens":6}}}`
 	var calls []spentHandoffCall
 	server := spentHandoffServer(t, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"let me think\"}}]}\n\n", passthroughReply, &calls)
 	defer server.Close()
@@ -1786,23 +2020,21 @@ func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.NIXL,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
 	require.NoError(t, err)
 
 	prefillCached := 32
+	prefillCreated := 4608
 	recorder := httptest.NewRecorder()
 	reqCtx := &pipeline.RequestContext{
 		RequestID:    "req-lossy-spent",
 		OriginalPath: reqcommon.PathChatCompletions,
 		Model:        "llama-3",
 		Stream:       false,
-		// The prefill cache-hit count describes the handoff the recompute drops.
-		PrefillCachedTokens: &prefillCached,
+		// The prefill cache-hit and cache-write counts describe the handoff
+		// the recompute drops.
+		PrefillCachedTokens:       &prefillCached,
+		PrefillCreatedCacheTokens: &prefillCreated,
 		KVTransferParams: map[string]any{
 			reqcommon.FieldRemoteBlockIDs: []any{1, 2},
 			reqcommon.FieldRemoteEngineID: "prefill-pod-a",
@@ -1818,7 +2050,7 @@ func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
 	requireRecomputed(t, calls)
 	body, _ := io.ReadAll(recorder.Result().Body)
 	require.JSONEq(t, passthroughReply, string(body),
-		"the reply keeps the reasoning the fold would drop, and the recompute's own cached count, not prefill's")
+		"the reply keeps the reasoning the fold would drop, and the recompute's own cache counts, not prefill's")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackLossyFrame), 1e-9)
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation released after the fallback")
@@ -1840,12 +2072,7 @@ func TestForceStream_SGLang_SkippedBeforeAttempt(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.SGLang,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.SGLang})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -1899,12 +2126,7 @@ func TestForceStream_MessagesThinkingSpentHandoff_PassesThrough(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.NIXL,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -2010,7 +2232,7 @@ func TestScanForcedResponse_CRLFFraming(t *testing.T) {
 	r := newSSEReassembler(sseShapeChat, 1)
 	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, 1<<20, 0))
 
-	choices := r.result()["choices"].([]any)
+	choices := decodedReply(t, r)["choices"].([]any)
 	require.Len(t, choices, 1)
 	msg := choices[0].(map[string]any)["message"].(map[string]any)
 	require.Equal(t, "hi", msg["content"], "CRLF framing must reassemble like LF framing")
@@ -2097,6 +2319,38 @@ func TestScanForcedResponse_TerminalMarker(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(tc.shape, 1)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0)
+			if tc.truncated {
+				require.ErrorIs(t, err, errForceStreamTruncated)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestScanForcedResponse_TerminalMarker_MultipleChoices checks that with n > 1 a
+// finish_reason on one choice does not mark the stream complete: a stream cut
+// before every declared choice finished is a truncation.
+func TestScanForcedResponse_TerminalMarker_MultipleChoices(t *testing.T) {
+	const (
+		c0Done = `data: {"id":"c","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}` + "\n\n"
+		c1Part = `data: {"id":"c","choices":[{"index":1,"delta":{"content":"b"}}]}` + "\n\n"
+		c1Done = `data: {"id":"c","choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"stop"}]}` + "\n\n"
+	)
+	tests := []struct {
+		name      string
+		stream    string
+		truncated bool
+	}{
+		{name: "every choice finished", stream: c0Done + c1Done},
+		{name: "done marker", stream: c0Done + c1Part + "data: [DONE]\n\n"},
+		{name: "second choice cut mid-stream", stream: c1Part + c0Done, truncated: true},
+		{name: "second choice never started", stream: c0Done, truncated: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newSSEReassembler(sseShapeChat, 2)
 			err := scanForcedResponse(strings.NewReader(tc.stream), r, 1<<20, 0)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
@@ -2387,10 +2641,7 @@ func TestForceStream_Responses_ReservesRequestEcho(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:           true,
-		ParamForceStreamBufferSize: "1GiB",
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "", map[string]any{})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -2454,10 +2705,10 @@ func TestForceStream_Responses_EchoBudgetFull_FallsBack(t *testing.T) {
 // TestResponsesEchoBytes verifies only the Responses shape reserves its body
 // size; the shapes that reassemble the reply from deltas echo nothing back.
 func TestResponsesEchoBytes(t *testing.T) {
-	body := []byte(`{"model":"m","instructions":"long"}`)
-	require.EqualValues(t, len(body), responsesEchoBytes(sseShapeResponses, body))
+	bodyLen := int64(len(`{"model":"m","instructions":"long"}`))
+	require.Equal(t, bodyLen, responsesEchoBytes(sseShapeResponses, bodyLen))
 	for _, shape := range []sseShape{sseShapeChat, sseShapeText, sseShapeGenerate, sseShapeMessages} {
-		require.Zero(t, responsesEchoBytes(shape, body), "shape %d", shape)
+		require.Zero(t, responsesEchoBytes(shape, bodyLen), "shape %d", shape)
 	}
 }
 
@@ -2467,10 +2718,10 @@ func TestResponsesEchoBytes(t *testing.T) {
 func TestForceStreamBudget_TryReserveRejectsNonPositive(t *testing.T) {
 	b := newForceStreamBudget(1<<30, 256<<10)
 	for _, n := range []int64{0, -1, math.MinInt64} {
-		require.False(t, b.tryReserve(n), "n=%d", n)
+		require.False(t, b.tryReserve(DecodeStepName, n), "n=%d", n)
 		require.Zero(t, b.current.Load(), "n=%d must not change the total", n)
 	}
-	require.True(t, b.tryReserve(1))
+	require.True(t, b.tryReserve(DecodeStepName, 1))
 }
 
 // TestForceStream_Responses_EchoOutsidePerRequestCap pins how the two parts of a
@@ -2485,11 +2736,7 @@ func TestForceStream_Responses_EchoOutsidePerRequestCap(t *testing.T) {
 		reg := prometheus.NewRegistry()
 		require.NoError(t, coordmetrics.Register(reg))
 		coordmetrics.Reset()
-		step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: serverURL}), map[string]any{
-			ParamForceStream:               true,
-			ParamForceStreamBufferSize:     "1GiB",
-			ParamForceStreamMaxRequestSize: "8KiB",
-		})
+		step, err := newForcedDecodeStep(t, gateway.New(config.GatewayConfig{Address: serverURL}), "1GiB", "8KiB", map[string]any{})
 		require.NoError(t, err)
 		return step.(*DecodeStep), reg
 	}
@@ -2950,12 +3197,7 @@ func TestForceStream_MidStreamErrorSpentHandoff_ForwardsEnvelope(t *testing.T) {
 	require.NoError(t, coordmetrics.Register(reg))
 	coordmetrics.Reset()
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
-	step, err := NewDecodeStep(gwClient, map[string]any{
-		ParamForceStream:               true,
-		ParamForceStreamBufferSize:     "1GiB",
-		ParamForceStreamMaxRequestSize: "1GiB",
-		ParamKVConnector:               kv.NIXL,
-	})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
@@ -2984,137 +3226,262 @@ func TestForceStream_MidStreamErrorSpentHandoff_ForwardsEnvelope(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorUpstream), 1e-9)
 }
 
-// TestUpstreamErrorStatus maps a mid-stream error frame to the HTTP status the
-// client gets: the OpenAI envelope's numeric code, the Responses error event's
-// string code, or the Anthropic error type. A frame that names no usable status
-// is a server error.
-func TestUpstreamErrorStatus(t *testing.T) {
-	tests := []struct {
-		name  string
-		frame string
-		want  int
+// TestForceStream_PrefillCacheCounts covers the prefill cache-hit and
+// cache-write counts on a forced reply. A decode pod counts the KV blocks
+// transferred from prefill as prompt-cache hits and reports no cache writes,
+// so the coordinator reports prefill's counts instead, on the forced reply as
+// on the pass-through. Each count is written before the reply is encoded, so
+// the Content-Length matches the rewritten body.
+func TestForceStream_PrefillCacheCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		path       string
+		body       map[string]any
+		frames     []string
+		detailsKey string
+		createdKey string
+		cached     int
+		created    int
 	}{
-		{"openai numeric code", `{"error":{"message":"m","type":"BadRequestError","code":400}}`, http.StatusBadRequest},
-		{"openai 5xx code", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, http.StatusInternalServerError},
-		{"openai code out of range", `{"error":{"message":"m","code":200}}`, http.StatusInternalServerError},
-		{"openai no code", `{"error":{"message":"m"}}`, http.StatusInternalServerError},
-		{"responses string code", `{"type":"error","code":"server_error","message":"m"}`, http.StatusInternalServerError},
-		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, http.StatusServiceUnavailable},
-		{"anthropic rate limit", `{"type":"error","error":{"type":"rate_limit_error","message":"m"}}`, http.StatusTooManyRequests},
-		{"anthropic invalid request", `{"type":"error","error":{"type":"invalid_request_error","message":"m"}}`, http.StatusBadRequest},
-		{"anthropic not found", `{"type":"error","error":{"type":"not_found_error","message":"m"}}`, http.StatusNotFound},
-		{"anthropic api error", `{"type":"error","error":{"type":"api_error","message":"m"}}`, http.StatusInternalServerError},
-		{"anthropic unknown type", `{"type":"error","error":{"type":"some_new_error","message":"m"}}`, http.StatusInternalServerError},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var f map[string]any
-			require.NoError(t, json.Unmarshal([]byte(tc.frame), &f))
-			require.Equal(t, tc.want, upstreamErrorStatus(f))
-		})
-	}
-}
-
-// An error frame is recognised on every shape, in both forms vLLM streams: the
-// OpenAI envelope with a top-level error object (chat, text, generate) and a typed
-// error event (Responses, Messages). A data frame that is neither is not an error.
-func TestIsErrorFrame(t *testing.T) {
-	tests := []struct {
-		name  string
-		frame string
-		want  bool
-	}{
-		{"openai envelope", `{"error":{"message":"m","type":"InternalServerError","code":500}}`, true},
-		{"responses error event", `{"type":"error","code":"server_error","message":"m"}`, true},
-		{"anthropic error event", `{"type":"error","error":{"type":"overloaded_error","message":"m"}}`, true},
-		{"chat chunk", `{"id":"c","choices":[{"index":0,"delta":{"content":"hi"}}]}`, false},
-		{"responses failed event", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}`, false},
-		{"null error field", `{"id":"c","choices":[],"error":null}`, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isErrorFrame(frame(t, tc.frame)))
-		})
-	}
-}
-
-// TestForceStream_PrefillCachedTokens covers the prefill cache-hit count on a
-// forced reply. A decode pod counts the KV blocks transferred from prefill as
-// prompt-cache hits, so the coordinator reports prefill's count instead, on the
-// forced reply as on the pass-through.
-func TestForceStream_PrefillCachedTokens(t *testing.T) {
-	frames := []string{
-		`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`,
-		`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-		`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":96}}}`,
-	}
-	server := sseServer(t, frames, nil)
-	defer server.Close()
-
-	step, reg := newForceStreamStep(t, server.URL, "1GiB")
-	prefillCached := 32
-	recorder := httptest.NewRecorder()
-	reqCtx := &pipeline.RequestContext{
-		RequestID:           "req-cached",
-		OriginalPath:        reqcommon.PathChatCompletions,
-		Model:               "m",
-		Stream:              false,
-		KVTransferParams:    map[string]any{},
-		PrefillCachedTokens: &prefillCached,
-		Body: map[string]any{
-			"model": "m", "stream": false, "max_tokens": 16,
-			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		{
+			name: "chat",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{
+				"model": "m", "stream": false, "max_tokens": 16,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			frames: []string{
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`,
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":96,"created_cache_tokens":960}}}`,
+			},
+			detailsKey: "prompt_tokens_details",
+			createdKey: "created_cache_tokens",
+			// One digit against the upstream 96 and 960, so a Content-Length
+			// computed before the rewrite cannot match the rewritten body by
+			// coincidence.
+			cached:  7,
+			created: 64,
 		},
-		ResponseWriter: recorder,
-	}
+		{
+			name: "responses",
+			path: reqcommon.PathResponses,
+			body: map[string]any{"model": "m", "stream": false, "max_output_tokens": 16, "input": "hi"},
+			frames: []string{
+				`{"type":"response.output_text.delta","delta":"hi"}`,
+				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":1,"total_tokens":101,"input_tokens_details":{"cached_tokens":96,"cache_write_tokens":960}}}}`,
+			},
+			detailsKey: "input_tokens_details",
+			createdKey: "cache_write_tokens",
+			cached:     32,
+			created:    128,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := sseServer(t, tc.frames, nil)
+			defer server.Close()
 
-	require.NoError(t, step.Execute(context.Background(), reqCtx))
-	result := recorder.Result()
-	respBody, _ := io.ReadAll(result.Body)
-	// The rewrite can change the body size, so the stale Content-Length is dropped.
-	require.Empty(t, result.Header.Get("Content-Length"))
-	var got map[string]any
-	require.NoError(t, json.Unmarshal(respBody, &got))
-	details := got["usage"].(map[string]any)["prompt_tokens_details"].(map[string]any)
-	require.EqualValues(t, prefillCached, details["cached_tokens"], "the forced reply reports the prefill cache-hit count")
-	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+			step, reg := newForceStreamStep(t, server.URL, "1GiB")
+			prefillCached, prefillCreated := tc.cached, tc.created
+			recorder := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:                 "req-cached",
+				OriginalPath:              tc.path,
+				Model:                     "m",
+				Stream:                    false,
+				KVTransferParams:          map[string]any{},
+				PrefillCachedTokens:       &prefillCached,
+				PrefillCreatedCacheTokens: &prefillCreated,
+				Body:                      tc.body,
+				ResponseWriter:            recorder,
+			}
+
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			result := recorder.Result()
+			respBody, _ := io.ReadAll(result.Body)
+			require.Equal(t, strconv.Itoa(len(respBody)), result.Header.Get("Content-Length"))
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(respBody, &got))
+			details := got["usage"].(map[string]any)[tc.detailsKey].(map[string]any)
+			require.EqualValues(t, prefillCached, details["cached_tokens"], "the forced reply reports the prefill cache-hit count")
+			require.EqualValues(t, prefillCreated, details[tc.createdKey], "the forced reply reports the prefill cache-write count")
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+		})
+	}
 }
 
 // TestForceStream_PromptTokenParity covers the prompt token parity check on a
-// forced reply. The forced reply is written through the decode response writer,
-// so a decode prompt count that differs from the rendered token count is counted
-// the same as on the pass-through.
+// forced reply. The check reads the forced reply's usage block, so a decode
+// prompt count that differs from the rendered token count is counted the same as
+// on the pass-through.
 func TestForceStream_PromptTokenParity(t *testing.T) {
-	frames := []string{
-		`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`,
-		`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-		`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`,
-	}
-	server := sseServer(t, frames, nil)
-	defer server.Close()
-
-	step, reg := newForceStreamStep(t, server.URL, "1GiB")
-	recorder := httptest.NewRecorder()
-	reqCtx := &pipeline.RequestContext{
-		RequestID:        "req-forced-parity",
-		OriginalPath:     reqcommon.PathChatCompletions,
-		Model:            "m",
-		Stream:           false,
-		TokenIDs:         []int{1, 2, 3},
-		KVTransferParams: map[string]any{},
-		Body: map[string]any{
-			"model": "m", "stream": false, "max_tokens": 16,
-			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	for _, tc := range []struct {
+		name      string
+		path      string
+		body      map[string]any
+		frames    []string
+		apiType   string
+		promptKey string
+	}{
+		{
+			name: "chat",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{
+				"model": "m", "stream": false, "max_tokens": 16,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			frames: []string{
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`,
+				`{"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`,
+			},
+			apiType:   "chat_completions",
+			promptKey: "prompt_tokens",
 		},
-		ResponseWriter: recorder,
+		{
+			name: "messages",
+			path: reqcommon.PathMessages,
+			body: map[string]any{
+				"model": "m", "stream": false, "max_tokens": 16,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			frames: []string{
+				`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":5,"output_tokens":0}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`,
+				`{"type":"message_stop"}`,
+			},
+			apiType:   "messages",
+			promptKey: "input_tokens",
+		},
+		{
+			name: "responses",
+			path: reqcommon.PathResponses,
+			body: map[string]any{"model": "m", "stream": false, "max_output_tokens": 16, "input": "hi"},
+			frames: []string{
+				`{"type":"response.output_text.delta","delta":"hi"}`,
+				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`,
+			},
+			apiType:   "responses",
+			promptKey: "input_tokens",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := sseServer(t, tc.frames, nil)
+			defer server.Close()
+
+			step, reg := newForceStreamStep(t, server.URL, "1GiB")
+			recorder := httptest.NewRecorder()
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-forced-parity",
+				OriginalPath:     tc.path,
+				Model:            "m",
+				Stream:           false,
+				TokenIDs:         []uint32{1, 2, 3},
+				KVTransferParams: map[string]any{},
+				Body:             tc.body,
+				ResponseWriter:   recorder,
+			}
+
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+			require.InDelta(t, 1.0, counterValue(t, reg, parityMetric, map[string]string{"api_type": tc.apiType}), 1e-9,
+				"the forced reply's 5 prompt tokens differ from the 3 rendered")
+			var got map[string]any
+			respBody, _ := io.ReadAll(recorder.Result().Body)
+			require.NoError(t, json.Unmarshal(respBody, &got))
+			require.EqualValues(t, 5, got["usage"].(map[string]any)[tc.promptKey], "the check does not change the reply")
+		})
+	}
+}
+
+func TestForceStream_Responses_SegmentedRawInput(t *testing.T) {
+	// Exceed forceStreamScanStartBytes (64 KiB) so the fixed SSE scanner buffer
+	// sits well below the copy budget for rawInput.
+	rawInput := json.RawMessage(fmt.Sprintf("%q", strings.Repeat("f", 256*1024)))
+	segmentsReaderType := reflect.TypeOf(reqcommon.NewSegmentsReader(nil))
+	ssePayload := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}\n\n"
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	capture := true
+	var gotBody []byte
+	var gotContentLength int64
+	var gotBodyType reflect.Type
+	var gotHasGetBody bool
+	var gaugeDuringRequest float64
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if capture {
+			gaugeDuringRequest = forceStreamGauge(t, reg)
+			gotBodyType = reflect.TypeOf(r.Body)
+			gotContentLength = r.ContentLength
+			gotHasGetBody = r.GetBody != nil
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		}, nil
+	})
+	withStubDefaultTransport(t, rt)
+
+	gwClient := gateway.NewWithTransport(nil, "http://example.invalid")
+	rawStep, err := newForcedDecodeStep(t, gwClient, "1GiB", "", map[string]any{})
+	require.NoError(t, err)
+	step := rawStep.(*DecodeStep)
+
+	baseBody := map[string]any{
+		"model":             "m",
+		"stream":            false,
+		"max_output_tokens": 16,
+		"input":             rawInput,
+	}
+	newReqCtx := func() *pipeline.RequestContext {
+		return &pipeline.RequestContext{
+			RequestID:        "req-resp-seg",
+			OriginalPath:     reqcommon.PathResponses,
+			Model:            "m",
+			Stream:           false,
+			KVTransferParams: map[string]any{},
+			Body:             maps.Clone(baseBody),
+			ResponseWriter:   httptest.NewRecorder(),
+		}
 	}
 
-	require.NoError(t, step.Execute(context.Background(), reqCtx))
+	wantCtx := newReqCtx()
+	require.NoError(t, step.prepareDecodeBody(context.Background(), wantCtx))
+	wantBytes, err := reqcommon.MarshalRequestBody(forceStreamBody(wantCtx.Body, sseShapeResponses))
+	require.NoError(t, err)
+
+	probe := newReqCtx()
+	generated, ok := step.budget.estimateReservation(probe)
+	require.True(t, ok)
+
+	require.NoError(t, step.Execute(context.Background(), probe))
+	require.Equal(t, segmentsReaderType, gotBodyType, "force-stream must install a multi-segment reader for large raw input")
+	require.True(t, gotHasGetBody, "force-stream must populate GetBody for retries")
+	require.Equal(t, int64(len(wantBytes)), gotContentLength)
+	require.Equal(t, wantBytes, gotBody)
+	require.InDelta(t, float64(generated+int64(len(wantBytes))), gaugeDuringRequest, 1e-9,
+		"reservation must include the full multi-segment body length")
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
-	require.InDelta(t, 1.0, counterValue(t, reg, parityMetric, map[string]string{"api_type": "chat_completions"}), 1e-9,
-		"the forced reply's 5 prompt tokens differ from the 3 rendered")
-	var got map[string]any
-	respBody, _ := io.ReadAll(recorder.Result().Body)
-	require.NoError(t, json.Unmarshal(respBody, &got))
-	require.EqualValues(t, 5, got["usage"].(map[string]any)["prompt_tokens"], "the check does not change the reply")
+	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation must be released after completion")
+
+	capture = false
+	bytesPerRun := allocedBytesPerRun(func() {
+		if runErr := step.Execute(context.Background(), newReqCtx()); runErr != nil {
+			t.Fatal(runErr)
+		}
+	})
+	require.Less(t, bytesPerRun, uint64(len(rawInput)/2),
+		"force-stream must not copy the 256 KB raw input field")
 }

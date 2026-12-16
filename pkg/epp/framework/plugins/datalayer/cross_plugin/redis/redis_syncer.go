@@ -18,6 +18,7 @@ package redis
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -48,6 +50,7 @@ const (
 
 var _ fwkdl.CrossReplicaSyncer = (*RedisSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*RedisSyncer)(nil)
+var _ fwkdl.CrossReplicaPeerReader = (*RedisSyncer)(nil)
 
 type redisConfig struct {
 	Address         string `json:"address"`
@@ -73,7 +76,9 @@ type RedisSyncer struct {
 }
 
 type aggregateCacheEntry struct {
-	value any
+	value   any // nil when peers == 0
+	peers   int
+	version uint64
 }
 
 func parseTTL(name, raw string, defaultValue time.Duration) (time.Duration, error) {
@@ -178,7 +183,7 @@ func (s *RedisSyncer) coordKey(key fwkdl.StateKey, id string) string {
 
 // set publishes this replica's value and prepares the peer aggregate returned
 // by get.
-func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID string, value any, aggregate func([]any) any) error {
+func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID string, value any, aggregate func([]any) any, ttl time.Duration) error {
 	logger := ctrl.LoggerFrom(ctx)
 
 	data, err := crossreplica.EncodeValue(value)
@@ -189,8 +194,8 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	hashKey := s.hashKey(key, endpointID)
 	pipe := s.client.TxPipeline()
 	pipe.HSet(ctx, hashKey, s.replicaID, data)
-	pipe.HPExpire(ctx, hashKey, s.stateTTL, s.replicaID)
-	pipe.PExpire(ctx, hashKey, s.stateTTL)
+	pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
+	extendKeyExpiry(ctx, pipe, hashKey, ttl)
 	result := pipe.HGetAll(ctx, hashKey)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("redis-syncer: set and get aggregate; Redis 7.4 or newer with HPEXPIRE is required: %w", err)
@@ -208,10 +213,19 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	return nil
 }
 
+// cachePeerAggregate replaces the cached peer aggregate for hashKey. When no
+// peer raw value changed since the last call, it keeps the cached entry and
+// decodes nothing.
 func (s *RedisSyncer) cachePeerAggregate(ctx context.Context, hashKey string, value any, raw map[string]string, aggregate func([]any) any) int {
 	logger := ctrl.LoggerFrom(ctx)
+	fields := slices.Sorted(maps.Keys(raw))
+	version := s.peerVersion(fields, raw)
+	if cached, ok := s.cache.Load(hashKey); ok && cached.(*aggregateCacheEntry).version == version {
+		return cached.(*aggregateCacheEntry).peers
+	}
+
 	remoteValues := make([]any, 0, len(raw))
-	for _, field := range slices.Sorted(maps.Keys(raw)) {
+	for _, field := range fields {
 		if field == s.replicaID {
 			continue
 		}
@@ -226,17 +240,59 @@ func (s *RedisSyncer) cachePeerAggregate(ctx context.Context, hashKey string, va
 		remoteValues = append(remoteValues, remoteValue)
 	}
 
-	if len(remoteValues) == 0 {
-		s.cache.Delete(hashKey)
-	} else {
-		s.cache.Store(hashKey, &aggregateCacheEntry{value: aggregate(remoteValues)})
+	entry := &aggregateCacheEntry{peers: len(remoteValues), version: version}
+	if len(remoteValues) > 0 {
+		entry.value = aggregate(remoteValues)
 	}
-
+	s.cache.Store(hashKey, entry)
 	return len(remoteValues)
 }
 
+// peerVersion hashes the sorted (field, raw) pairs of every peer field. Each
+// part is length-prefixed so that different pairs cannot hash the same bytes.
+// raw is the encoded value, so a value whose encoding is not deterministic,
+// such as one with a map field of several entries, can get a new version when
+// its replica publishes it unchanged. All peer values are then decoded and
+// aggregated again.
+func (s *RedisSyncer) peerVersion(sortedFields []string, raw map[string]string) uint64 {
+	d := xxhash.New()
+	var length [8]byte
+	write := func(part string) {
+		binary.LittleEndian.PutUint64(length[:], uint64(len(part)))
+		_, _ = d.Write(length[:])
+		_, _ = d.WriteString(part)
+	}
+	for _, field := range sortedFields {
+		if field == s.replicaID {
+			continue
+		}
+		write(field)
+		write(raw[field])
+	}
+	return d.Sum64()
+}
+
 func (s *RedisSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
-	return s.set(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate)
+	return s.set(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate, s.ttl(spec))
+}
+
+// ttl is the field and key expiry for spec. A spec can lengthen the syncer's
+// TTL but not shorten it, so its fields never expire between refreshes.
+func (s *RedisSyncer) ttl(spec fwkdl.CrossReplicaSpec) time.Duration {
+	return max(spec.StateTTL, s.stateTTL)
+}
+
+// extendKeyExpiry sets the hash key expiry to ttl when the key has none and
+// otherwise only extends it, so a replica with a shorter TTL never cuts the
+// fields of a replica with a longer one. GT alone cannot set an expiry on a
+// key without one, since Redis treats that as infinite. A replica that still
+// sets the key expiry with a plain PEXPIRE can shorten it; a later call here
+// extends it to at most that call's ttl.
+func extendKeyExpiry(ctx context.Context, pipe goredis.Pipeliner, hashKey string, ttl time.Duration) []goredis.Cmder {
+	return []goredis.Cmder{
+		pipe.Do(ctx, "pexpire", hashKey, ttl.Milliseconds(), "nx"),
+		pipe.Do(ctx, "pexpire", hashKey, ttl.Milliseconds(), "gt"),
+	}
 }
 
 func (s *RedisSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, timeout time.Duration) map[string]error {
@@ -286,6 +342,7 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		return failures
 	}
 	logger := ctrl.LoggerFrom(ctx)
+	ttl := s.ttl(spec)
 
 	pipe := s.client.TxPipeline()
 	type publication struct {
@@ -304,12 +361,12 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		}
 		hashKey := s.hashKey(spec.StateKey, endpointID)
 		hset := pipe.HSet(ctx, hashKey, s.replicaID, data)
-		hpexpire := pipe.HPExpire(ctx, hashKey, s.stateTTL, s.replicaID)
-		pexpire := pipe.PExpire(ctx, hashKey, s.stateTTL)
+		hpexpire := pipe.HPExpire(ctx, hashKey, ttl, s.replicaID)
+		commands := append([]goredis.Cmder{hset, hpexpire}, extendKeyExpiry(ctx, pipe, hashKey, ttl)...)
 		result := pipe.HGetAll(ctx, hashKey)
 		publications = append(publications, publication{
 			endpointID: endpointID, value: value,
-			commands: []goredis.Cmder{hset, hpexpire, pexpire, result}, result: result,
+			commands: append(commands, result), result: result,
 		})
 	}
 	if len(publications) == 0 {
@@ -366,10 +423,26 @@ func execFailedWholeChunk(execErr error, cmds []goredis.Cmder) bool {
 func (s *RedisSyncer) get(_ context.Context, key fwkdl.StateKey, endpointID string, local any, aggregate func([]any) any) any {
 	hashKey := s.hashKey(key, endpointID)
 	cached, ok := s.cache.Load(hashKey)
-	if !ok {
+	if !ok || cached.(*aggregateCacheEntry).peers == 0 {
 		return local
 	}
 	return aggregate([]any{local, cached.(*aggregateCacheEntry).value})
+}
+
+// PeerSnapshot implements fwkdl.CrossReplicaPeerReader. Each successful Set or
+// SetBatch refreshes the snapshot from the HGETALL it ran; a failed one keeps
+// the previous snapshot. ok is false before the first successful Set or
+// SetBatch for endpointID and after Delete.
+func (s *RedisSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID string) (any, uint64, bool) {
+	cached, ok := s.cache.Load(s.hashKey(spec.StateKey, endpointID))
+	if !ok {
+		return nil, 0, false
+	}
+	entry := cached.(*aggregateCacheEntry)
+	if entry.peers == 0 {
+		return spec.Aggregate(nil), entry.version, true
+	}
+	return entry.value, entry.version, true
 }
 
 func (s *RedisSyncer) Get(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {

@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -43,6 +44,39 @@ import (
 )
 
 const testHash = "abc123"
+
+// promptTokenIDsCase is a request shape and whether a step built with params
+// sends the rendered IDs in kv_transfer_params.prompt_token_ids for it.
+type promptTokenIDsCase struct {
+	name    string
+	params  map[string]any
+	path    string
+	tokens  []uint32
+	entries []pipeline.MultimodalEntry
+	extra   map[string]any
+	want    bool
+}
+
+// promptTokenIDsCases covers the sendsPromptTokenIDs rule that the prefill,
+// decode and conditional-decode steps share.
+func promptTokenIDsCases() []promptTokenIDsCase {
+	image := []pipeline.MultimodalEntry{{Modality: reqcommon.ModalityImage, Hash: testImageHash}}
+	forward := map[string]any{ParamForwardPromptTokenIDs: true}
+	return []promptTokenIDsCase{
+		{name: "chat", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, want: true},
+		{name: "responses", params: forward, path: reqcommon.PathResponses, tokens: []uint32{1, 2, 3}, want: true},
+		{name: "messages", params: forward, path: reqcommon.PathMessages, tokens: []uint32{1, 2, 3}, want: true},
+		{name: "multimodal", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, entries: image},
+		{name: "echo", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldEcho: json.RawMessage("true")}},
+		{name: "return_prompt_text", params: forward, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldReturnPromptText: json.RawMessage("true")}},
+		{name: "return_prompt_text_on_responses", params: forward, path: reqcommon.PathResponses, tokens: []uint32{1, 2, 3}, extra: map[string]any{reqcommon.FieldReturnPromptText: json.RawMessage("true")}, want: true},
+		{name: "not_rendered", params: forward, path: reqcommon.PathChatCompletions},
+		{name: "generate", params: forward, path: reqcommon.PathVLLMGenerate, tokens: []uint32{1, 2, 3}},
+		{name: "completions", params: forward, path: reqcommon.PathCompletions, tokens: []uint32{1, 2, 3}},
+		{name: "off_by_default", params: map[string]any{}, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}},
+		{name: "off", params: map[string]any{ParamForwardPromptTokenIDs: false}, path: reqcommon.PathChatCompletions, tokens: []uint32{1, 2, 3}},
+	}
+}
 
 // testKwargs is a base64 tensor blob standing in for a real (non-cache-hit)
 // kwargs_data entry.
@@ -70,26 +104,71 @@ func TestReadErrorBody_ReturnsSmallBodyVerbatim(t *testing.T) {
 	}
 }
 
+func TestParseWorkerFormat(t *testing.T) {
+	valid := []struct {
+		name   string
+		params map[string]any
+		want   string
+	}{
+		{name: "unset_defaults_to_passthrough", params: nil, want: config.WorkerFormatPassthrough},
+		{name: "empty_string_defaults_to_passthrough", params: map[string]any{config.ParamWorkerFormat: ""}, want: config.WorkerFormatPassthrough},
+		{name: "passthrough", params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough}, want: config.WorkerFormatPassthrough},
+		{name: "tokens", params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens}, want: config.WorkerFormatTokens},
+		{name: "deprecated_true", params: map[string]any{config.ParamUseOpenAIFormat: true}, want: config.WorkerFormatPassthrough},
+		{name: "deprecated_false", params: map[string]any{config.ParamUseOpenAIFormat: false}, want: config.WorkerFormatTokens},
+		{name: "deprecated_nil_defaults_to_passthrough", params: map[string]any{config.ParamUseOpenAIFormat: nil}, want: config.WorkerFormatPassthrough},
+	}
+	for _, tt := range valid {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseWorkerFormat(tt.params)
+			if err != nil {
+				t.Fatalf("parseWorkerFormat(%v) error = %v", tt.params, err)
+			}
+			if got != tt.want {
+				t.Errorf("parseWorkerFormat(%v) = %q, want %q", tt.params, got, tt.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name   string
+		params map[string]any
+	}{
+		{name: "unknown_value", params: map[string]any{config.ParamWorkerFormat: "openai"}},
+		{name: "non_string_worker_format", params: map[string]any{config.ParamWorkerFormat: true}},
+		{name: "non_bool_deprecated_key", params: map[string]any{config.ParamUseOpenAIFormat: "false"}},
+		{name: "both_keys_set", params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough, config.ParamUseOpenAIFormat: true}},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := parseWorkerFormat(tt.params); err == nil {
+				t.Fatalf("parseWorkerFormat(%v) error = nil, want failure", tt.params)
+			}
+		})
+	}
+}
+
 func TestResolveFormat(t *testing.T) {
 	tests := []struct {
-		name            string
-		useOpenAIFormat bool
-		path            string
-		want            reqcommon.APIType
+		name         string
+		workerFormat string
+		path         string
+		want         reqcommon.APIType
 	}{
-		{name: "chat completions with openai format", useOpenAIFormat: true, path: reqcommon.PathChatCompletions, want: reqcommon.APITypeChatCompletions},
-		{name: "chat completions without openai format collapses to generate", path: reqcommon.PathChatCompletions, want: reqcommon.APITypeVLLMGenerate},
-		{name: "completions ignores openai format", path: reqcommon.PathCompletions, want: reqcommon.APITypeCompletions},
-		{name: "generate", useOpenAIFormat: true, path: reqcommon.PathVLLMGenerate, want: reqcommon.APITypeVLLMGenerate},
-		{name: "responses with openai format", useOpenAIFormat: true, path: reqcommon.PathResponses, want: reqcommon.APITypeResponses},
-		{name: "responses without openai format collapses to generate", path: reqcommon.PathResponses, want: reqcommon.APITypeVLLMGenerate},
-		{name: "messages with openai format", useOpenAIFormat: true, path: reqcommon.PathMessages, want: reqcommon.APITypeMessages},
-		{name: "messages without openai format collapses to generate", path: reqcommon.PathMessages, want: reqcommon.APITypeVLLMGenerate},
+		{name: "chat_completions_passthrough", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathChatCompletions, want: reqcommon.APITypeChatCompletions},
+		{name: "chat_completions_empty_defaults_to_passthrough", workerFormat: "", path: reqcommon.PathChatCompletions, want: reqcommon.APITypeChatCompletions},
+		{name: "chat_completions_tokens_collapses_to_generate", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathChatCompletions, want: reqcommon.APITypeVLLMGenerate},
+		{name: "completions_ignores_worker_format", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathCompletions, want: reqcommon.APITypeCompletions},
+		{name: "generate", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathVLLMGenerate, want: reqcommon.APITypeVLLMGenerate},
+		{name: "responses_passthrough", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathResponses, want: reqcommon.APITypeResponses},
+		{name: "responses_tokens_collapses_to_generate", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathResponses, want: reqcommon.APITypeVLLMGenerate},
+		{name: "messages_passthrough", workerFormat: config.WorkerFormatPassthrough, path: reqcommon.PathMessages, want: reqcommon.APITypeMessages},
+		{name: "messages_tokens_collapses_to_generate", workerFormat: config.WorkerFormatTokens, path: reqcommon.PathMessages, want: reqcommon.APITypeVLLMGenerate},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := resolveFormat(tt.useOpenAIFormat, tt.path); got != tt.want {
-				t.Errorf("resolveFormat(%t, %q) = %v, want %v", tt.useOpenAIFormat, tt.path, got, tt.want)
+			if got := resolveFormat(tt.workerFormat, tt.path); got != tt.want {
+				t.Errorf("resolveFormat(%q, %q) = %v, want %v", tt.workerFormat, tt.path, got, tt.want)
 			}
 		})
 	}
@@ -99,19 +178,20 @@ func TestExtractTokenIDs(t *testing.T) {
 	tests := []struct {
 		name    string
 		input   any
-		want    []int
+		want    []uint32
 		wantErr bool
 	}{
-		{name: "valid", input: []any{float64(1), float64(2345), float64(6789)}, want: []int{1, 2345, 6789}},
+		{name: "valid", input: []any{float64(1), float64(2345), float64(6789)}, want: []uint32{1, 2345, 6789}},
 		{name: "nil", input: nil, wantErr: true},
 		{name: "not_array", input: "hello", wantErr: true},
 		{name: "empty_array", input: []any{}, wantErr: true},
 		{name: "negative_token", input: []any{float64(-1)}, wantErr: true},
 		{name: "non_integer_token", input: []any{float64(1.5)}, wantErr: true},
 		{name: "overflow_float_token", input: []any{float64(1e19)}, wantErr: true},
+		{name: "token_above_uint32", input: []any{float64(5000000000)}, wantErr: true},
 		{name: "string_element", input: []any{"abc"}, wantErr: true},
 		{name: "bool_element", input: []any{true}, wantErr: true},
-		{name: "json_number", input: []any{json.Number("1"), json.Number("2345")}, want: []int{1, 2345}},
+		{name: "json_number", input: []any{json.Number("1"), json.Number("2345")}, want: []uint32{1, 2345}},
 		{name: "json_number_non_integer", input: []any{json.Number("1.5")}, wantErr: true},
 		{name: "json_number_overflow", input: []any{json.Number("9223372036854775808")}, wantErr: true},
 		{name: "float_at_2_pow_63", input: []any{float64(1 << 63)}, wantErr: true},
@@ -122,6 +202,9 @@ func TestExtractTokenIDs(t *testing.T) {
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
+				}
+				if !errors.Is(err, pipeline.ErrBadRequest) {
+					t.Fatalf("expected ErrBadRequest, got %v", err)
 				}
 				return
 			}
@@ -1060,7 +1143,7 @@ var testGatewayRequest = gatewayRequest{
 	step:     PrefillStepName,
 	upstream: coordmetrics.UpstreamPrefill,
 	path:     reqcommon.PathCompletions,
-	body:     []byte(`{}`),
+	body:     [][]byte{[]byte(`{}`)},
 }
 
 // captureLogger returns a logger and a function that returns the lines that
@@ -1101,7 +1184,7 @@ func TestPostToGateway_ReturnsResponse(t *testing.T) {
 	defer server.Close()
 
 	req := testGatewayRequest
-	req.body = []byte(`{"model":"m"}`)
+	req.body = [][]byte{[]byte(`{"model":`), []byte(`"m"}`)}
 	req.headers = map[string]string{"x-custom": "v"}
 	resp, err := postToGateway(context.Background(), logr.Discard(), gateway.New(config.GatewayConfig{Address: server.URL}), req)
 	if err != nil {
@@ -1130,7 +1213,7 @@ func TestPostToGateway_DebugRecord(t *testing.T) {
 		name        string
 		verbosity   int
 		logMsg      string
-		body        []byte
+		body        [][]byte
 		headers     map[string]string
 		wantMsg     string
 		wantKeys    []string
@@ -1140,7 +1223,7 @@ func TestPostToGateway_DebugRecord(t *testing.T) {
 			name:        "message from the caller",
 			verbosity:   logutil.DEBUG,
 			logMsg:      "sub-request body",
-			body:        []byte(`{"model":"m"}`),
+			body:        [][]byte{[]byte(`{"model":`), []byte(`"m"}`)},
 			headers:     map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhaseEncode},
 			wantMsg:     "sub-request body",
 			wantKeys:    []string{`"index"=2`, `"path"="` + reqcommon.PathCompletions + `"`, `"bodyLen"=13`},
@@ -1222,5 +1305,42 @@ func TestPostToGateway_TransportError(t *testing.T) {
 				t.Errorf("a transport failure must not be a pipeline.UpstreamError: %v", err)
 			}
 		})
+	}
+}
+
+const capturedRevision = "ready-revision"
+
+// newCapturedRevisionRequestContext returns a request context that has
+// captured DisaggregatedRevisionHeaderKey from an earlier step's response.
+func newCapturedRevisionRequestContext(t *testing.T) *pipeline.RequestContext {
+	t.Helper()
+	p, err := pipeline.NewWithForwardResponseHeaders(nil, []string{reqcommon.DisaggregatedRevisionHeaderKey})
+	if err != nil {
+		t.Fatalf("NewWithForwardResponseHeaders: %v", err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-routing-auth",
+		OriginalPath: reqcommon.PathChatCompletions,
+	}
+	if err := p.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	reqCtx.CaptureResponseHeaders(http.Header{
+		http.CanonicalHeaderKey(reqcommon.DisaggregatedRevisionHeaderKey): {capturedRevision},
+	})
+	return reqCtx
+}
+
+func TestGatewayHeaders_IncludesCapturedRoutingAuthMetadata(t *testing.T) {
+	reqCtx := newCapturedRevisionRequestContext(t)
+
+	headers := gatewayHeaders(reqCtx, gateway.PhaseDecode)
+
+	if got := headers[reqcommon.DisaggregatedRevisionHeaderKey]; got != capturedRevision {
+		t.Fatalf("%s = %q, want %q", reqcommon.DisaggregatedRevisionHeaderKey, got, capturedRevision)
+	}
+	want := url.Values{reqcommon.DisaggregatedRevisionHeaderKey: {capturedRevision}}.Encode()
+	if got := headers[reqcommon.TrustedRoutingAuthHeaderKey]; got != want {
+		t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, want)
 	}
 }

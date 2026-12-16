@@ -40,9 +40,22 @@ func IncRequestErrorTotal(modelName, errorCode string) {
 	requestErrorTotal.WithLabelValues(boundModel(modelName), errorCode).Inc()
 }
 
+// IncBodyFieldsSanitized increments body_fields_sanitized_total when ingress
+// strips or rejects client-supplied prompt-token, fingerprint, KV-transfer, or
+// EC-transfer fields on an external text route.
+func IncBodyFieldsSanitized(route, action string) {
+	bodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentCoordinator, boundRoute(route), action).Inc()
+}
+
 // RecordRequestDuration observes an end-to-end request latency.
 func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
+}
+
+// RecordRequestTTFT observes the time to the first response body byte of one
+// streamed client request.
+func RecordRequestTTFT(modelName string, d time.Duration) {
+	requestTTFT.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
 // RecordRequestSize observes a request body size in bytes.
@@ -74,6 +87,12 @@ func IncStepErrorTotal(step, errorCode string) {
 	stepErrorTotal.WithLabelValues(step, errorCode).Inc()
 }
 
+// IncStepRerunTotal increments step_reruns_total for the step that requested
+// the re-run.
+func IncStepRerunTotal(step string) {
+	stepRerunTotal.WithLabelValues(step).Inc()
+}
+
 // IncStepRunning increments the per-step in-flight gauge.
 func IncStepRunning(step string) {
 	stepRunning.WithLabelValues(step).Inc()
@@ -90,9 +109,11 @@ func IncUpstreamRequestTotal(upstream string) {
 	upstreamRequestTotal.WithLabelValues(upstream).Inc()
 }
 
-// RecordUpstreamRequestDuration observes the latency of one outbound call.
-func RecordUpstreamRequestDuration(upstream string, d time.Duration) {
-	upstreamRequestDuration.WithLabelValues(upstream).Observe(d.Seconds())
+// RecordUpstreamRequestDuration observes the latency of one outbound call and
+// attaches the calling step's trace as an exemplar, so a point on an upstream
+// latency graph links to the span that made the call.
+func RecordUpstreamRequestDuration(ctx context.Context, upstream string, d time.Duration) {
+	metricsutil.ObserveWithTraceExemplar(ctx, upstreamRequestDuration.WithLabelValues(upstream), d.Seconds())
 }
 
 // RecordRequestInputTokens observes the render-derived prompt token count for
@@ -115,22 +136,22 @@ func IncConditionalDecodeProbes(result string) {
 }
 
 // AddForceStreamBufferedBytes adds n to the force-stream buffer gauge when a
-// forced request reserves budget.
-func AddForceStreamBufferedBytes(n int64) {
-	forceStreamBufferedBytes.WithLabelValues().Add(float64(n))
+// forced request of step reserves budget.
+func AddForceStreamBufferedBytes(step string, n int64) {
+	forceStreamBufferedBytes.WithLabelValues(step).Add(float64(n))
 }
 
 // SubForceStreamBufferedBytes subtracts n from the force-stream buffer gauge
-// when a forced request releases its reservation. Balance with
+// when a forced request of step releases its reservation. Balance with
 // AddForceStreamBufferedBytes.
-func SubForceStreamBufferedBytes(n int64) {
-	forceStreamBufferedBytes.WithLabelValues().Sub(float64(n))
+func SubForceStreamBufferedBytes(step string, n int64) {
+	forceStreamBufferedBytes.WithLabelValues(step).Sub(float64(n))
 }
 
 // IncForceStreamTotal increments force_stream_total for one model's candidate
-// outcome. The outcome label values are the ForceStreamResult* constants.
-func IncForceStreamTotal(modelName, result string) {
-	forceStreamTotal.WithLabelValues(boundModel(modelName), result).Inc()
+// outcome in step. The outcome label values are the ForceStreamResult* constants.
+func IncForceStreamTotal(modelName, step, result string) {
+	forceStreamTotal.WithLabelValues(boundModel(modelName), step, result).Inc()
 }
 
 // RecordEncodeSubrequests observes the number of Encode subrequests for one
@@ -175,10 +196,9 @@ func streamLabelValue(stream bool) string {
 }
 
 // IncPromptTokenMismatch increments prompt_token_mismatch_total for one decode
-// or served conditional-decode response whose usage.prompt_tokens (or
-// input_tokens) did not equal the rendered token count. idsForwarded says whether the decode leg carried the
-// rendered IDs, in which case the worker ignored them, or rendered the prompt
-// itself, in which case the renderers disagree.
+// or served conditional-decode response whose prompt token count did not equal
+// the expected count. idsForwarded reports whether the decode leg carried token
+// IDs (rendered IDs on HTTP legs, or client IDs on gRPC legs) or forwarded text.
 func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
 }

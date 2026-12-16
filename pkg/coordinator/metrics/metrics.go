@@ -49,8 +49,9 @@ const (
 	ErrorCodeUpstreamTransport = "upstream_transport"
 	ErrorCodeInternal          = "internal"
 	// ErrorCodePromptTokenMismatch is recorded on step_errors_total by the
-	// decode step when prompt_token_parity is "error" and the decode worker
-	// reported a prompt token count different from the rendered one.
+	// decode and conditional-decode steps when prompt_token_parity is "error"
+	// and the worker reported a prompt token count different from the expected
+	// one.
 	ErrorCodePromptTokenMismatch = "prompt_token_mismatch"
 )
 
@@ -64,12 +65,14 @@ const (
 	UpstreamPrefill           = "prefill"
 	UpstreamConditionalDecode = "conditional-decode"
 	UpstreamDecode            = "decode"
+	UpstreamOmniStage         = "omni-stage"
 )
 
-// Result label values for conditional_decode_probes_total. Served covers 2xx/3xx
-// (the worker answered the request inline). Deferred is exactly HTTP 412 (cache
-// miss, pipeline continues). Error covers any other 4xx/5xx: the worker's
-// response is still streamed to the client, but the outcome is not a hit.
+// Result label values for conditional_decode_probes_total. Deferred is a cache
+// miss, as the conditional-decode step defines it (pipeline continues). Served
+// covers any other 2xx/3xx (the worker answered the request inline). Error
+// covers any other 4xx/5xx: the worker's response is still streamed to the
+// client, but the outcome is not a hit.
 // TransportError covers a round-trip failure before headers arrive
 // (connection refused, timeout, TCP reset); no worker response was received
 // and the proxy answered the client 502.
@@ -147,6 +150,9 @@ var (
 	// decode leg carried the rendered token IDs (so a mismatch means the
 	// worker ignored them) or rendered the prompt itself (renderer drift).
 	parityLabels = []string{"model_name", "api_type", "ids_forwarded"}
+	// forceStreamLabels are model_name, the step that force-streamed the
+	// request (decode or conditional-decode), and the request's outcome.
+	forceStreamLabels = []string{"model_name", "step", "result"}
 )
 
 // withLabel returns a fresh slice of base followed by extra. It allocates a
@@ -176,11 +182,13 @@ func allCollectors() []resettableCollector {
 		requestTotal,
 		requestErrorTotal,
 		requestDuration,
+		requestTTFT,
 		requestSize,
 		requestInputTokens,
 		requestRunning,
 		stepDuration,
 		stepErrorTotal,
+		stepRerunTotal,
 		stepRunning,
 		upstreamRequestTotal,
 		upstreamRequestDuration,
@@ -194,6 +202,7 @@ func allCollectors() []resettableCollector {
 		mediaDownloadDuration,
 		responseSize,
 		promptTokenMismatchTotal,
+		bodyFieldsSanitizedTotal,
 	}
 }
 

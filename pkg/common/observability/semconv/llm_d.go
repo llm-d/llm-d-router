@@ -76,6 +76,8 @@ const (
 	LLMDEPPPDReasonKey = attribute.Key("llm_d.epp.pd.reason")
 	// LLMDEPPPickerCandidateEndpointsKey: Candidate endpoints entering the picker.
 	LLMDEPPPickerCandidateEndpointsKey = attribute.Key("llm_d.epp.picker.candidate_endpoints")
+	// LLMDEPPPickerTargetEndpointsKey: The endpoint names selected by the picker.
+	LLMDEPPPickerTargetEndpointsKey = attribute.Key("llm_d.epp.picker.target_endpoints")
 	// LLMDEPPPickerTopEndpointsKey: The top scored endpoint names.
 	LLMDEPPPickerTopEndpointsKey = attribute.Key("llm_d.epp.picker.top_endpoints")
 	// LLMDEPPPickerTopScoresKey: The top scored endpoint values.
@@ -126,6 +128,8 @@ const (
 	LLMDEPPTokenProducerResultKey = attribute.Key("llm_d.epp.token_producer.result")
 	// LLMDEPPTokenProducerTokenCountKey: Token producer token count.
 	LLMDEPPTokenProducerTokenCountKey = attribute.Key("llm_d.epp.token_producer.token_count")
+	// LLMDEPPTTFTMsKey: The time to first token measured at the EPP, in milliseconds: from receiving the request to the first chunk of a streamed response.
+	LLMDEPPTTFTMsKey = attribute.Key("llm_d.epp.ttft_ms")
 	// LLMDKVCacheBlockHitRatioKey: KV cache block hit ratio.
 	LLMDKVCacheBlockHitRatioKey = attribute.Key("llm_d.kv_cache.block_hit_ratio")
 	// LLMDKVCacheBlockKeysCountKey: KV cache block keys count.
@@ -412,6 +416,11 @@ func LLMDEPPPickerCandidateEndpoints(value int) attribute.KeyValue {
 	return LLMDEPPPickerCandidateEndpointsKey.Int(value)
 }
 
+// LLMDEPPPickerTargetEndpoints: The endpoint names selected by the picker.
+func LLMDEPPPickerTargetEndpoints(value []string) attribute.KeyValue {
+	return LLMDEPPPickerTargetEndpointsKey.StringSlice(value)
+}
+
 // LLMDEPPPickerTopEndpoints: The top scored endpoint names.
 func LLMDEPPPickerTopEndpoints(value []string) attribute.KeyValue {
 	return LLMDEPPPickerTopEndpointsKey.StringSlice(value)
@@ -535,6 +544,11 @@ func LLMDEPPTokenProducerResult(value string) attribute.KeyValue {
 // LLMDEPPTokenProducerTokenCount: Token producer token count.
 func LLMDEPPTokenProducerTokenCount(value int) attribute.KeyValue {
 	return LLMDEPPTokenProducerTokenCountKey.Int(value)
+}
+
+// LLMDEPPTTFTMs: The time to first token measured at the EPP, in milliseconds: from receiving the request to the first chunk of a streamed response.
+func LLMDEPPTTFTMs(value float64) attribute.KeyValue {
+	return LLMDEPPTTFTMsKey.Float64(value)
 }
 
 // LLMDKVCacheBlockHitRatio: KV cache block hit ratio.

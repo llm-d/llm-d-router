@@ -18,10 +18,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"path"
 	"sync/atomic"
@@ -31,11 +33,13 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	otelsemconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -55,7 +59,7 @@ func pickHeaders(h http.Header, names []string) map[string]string {
 		if v == "" {
 			continue
 		}
-		if n == reqcommon.RequestIDHeaderKey && !validRequestID.MatchString(v) {
+		if n == reqcommon.RequestIDHeaderKey && !reqcommon.ValidRequestID(v) {
 			v = "<redacted>"
 		}
 		out[n] = v
@@ -194,15 +198,18 @@ func WithWorkerProtocol(protocol string) Option {
 }
 
 type Server struct {
-	httpServer         *http.Server
-	pipeline           *pipeline.Pipeline
-	workerProtocol     string
-	maxRequestBodySize int64
-	passthrough        *passthroughHandler
-	secureServing      bool
-	certPath           string
-	tls                tlsProfile
-	draining           atomic.Bool
+	frontendProxy                *httputil.ReverseProxy
+	httpServer                   *http.Server
+	callbackServer               *http.Server
+	pipeline                     *pipeline.Pipeline
+	workerProtocol               string
+	maxRequestBodySize           int64
+	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	passthrough                  *passthroughHandler
+	secureServing                bool
+	certPath                     string
+	tls                          tlsProfile
+	draining                     atomic.Bool
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
@@ -222,7 +229,19 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		// LimitReader to receive a negative limit and return immediate EOF.
 		return nil, fmt.Errorf("server: MaxRequestBodySize must be at most %d MB, got %d", int64((math.MaxInt64-1)/config.BytesPerMB), maxBodySize)
 	}
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize)
+	if err := cfg.BodyFieldsSanitizationPolicy.Validate(); err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	sanitizationPolicy := cfg.BodyFieldsSanitizationPolicy.Effective()
+	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(cfg.GRPCAllowedMethods)
+	if err != nil {
+		return nil, fmt.Errorf("server: grpc_allowed_methods: %w", err)
+	}
+	httpPaths, err := reqcommon.NewHTTPPathAllowlist(cfg.HTTPAllowedPaths)
+	if err != nil {
+		return nil, fmt.Errorf("server: http_allowed_paths: %w", err)
+	}
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods, httpPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -231,13 +250,14 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	s := &Server{
-		pipeline:           p,
-		workerProtocol:     config.WorkerProtocolHTTP,
-		maxRequestBodySize: maxBodySize,
-		passthrough:        passthrough,
-		secureServing:      cfg.SecureServing,
-		certPath:           cfg.CertPath,
-		tls:                profile,
+		pipeline:                     p,
+		workerProtocol:               config.WorkerProtocolHTTP,
+		maxRequestBodySize:           maxBodySize,
+		bodyFieldsSanitizationPolicy: sanitizationPolicy,
+		passthrough:                  passthrough,
+		secureServing:                cfg.SecureServing,
+		certPath:                     cfg.CertPath,
+		tls:                          profile,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -249,6 +269,21 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	}
 	if s.workerProtocol == "" {
 		s.workerProtocol = config.WorkerProtocolHTTP
+	}
+
+	if err := cfg.ValidateLoopback(s.workerProtocol); err != nil {
+		return nil, err
+	}
+	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		s.callbackServer = &http.Server{
+			Addr:        cfg.Loopback.CallbackAddr,
+			Handler:     s.vllmGenerationHandler(),
+			ReadTimeout: cfg.ReadTimeout,
+			Protocols:   protocols,
+		}
+		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
 	}
 
 	r := chi.NewRouter()
@@ -270,7 +305,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	for _, gr := range grpcRoutes {
 		scan := gr.scan
 		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
-			s.serveGRPC(w, req, scan)
+			s.serveGRPC(w, req, scan, true)
 		})
 	}
 	r.Get(pathHealthz, s.handleHealth)
@@ -304,7 +339,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 // serving enabled the listener speaks TLS; ctx bounds the certificate
 // reloader.
 func (s *Server) ListenAndServe(ctx context.Context) error {
-	l, err := net.Listen("tcp", s.httpServer.Addr)
+	l, err := (&net.ListenConfig{Control: sockopt.Control}).Listen(ctx, "tcp", s.httpServer.Addr)
 	if err != nil {
 		return err
 	}
@@ -315,6 +350,42 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // cfg.ListenAddr itself. With secure serving enabled the listener speaks
 // TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	if s.callbackServer == nil {
+		return s.servePublic(ctx, l)
+	}
+	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+	if err != nil {
+		_ = l.Close()
+		return fmt.Errorf("bind generation callback: %w", err)
+	}
+	return s.serveWithCallback(ctx, l, callback)
+}
+
+func (s *Server) serveWithCallback(ctx context.Context, public, callback net.Listener) error {
+	var group errgroup.Group
+	group.Go(func() error {
+		err := s.callbackServer.Serve(callback)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.httpServer.Close()
+		return fmt.Errorf("generation callback: %w", err)
+	})
+	group.Go(func() error {
+		err := s.servePublic(ctx, public)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.callbackServer.Close()
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return http.ErrServerClosed
+}
+
+func (s *Server) servePublic(ctx context.Context, l net.Listener) error {
 	if !s.secureServing {
 		return s.httpServer.Serve(l)
 	}
@@ -384,5 +455,10 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	if s.callbackServer != nil {
+		// Close also releases the long-lived health watch.
+		return errors.Join(err, s.callbackServer.Close())
+	}
+	return err
 }

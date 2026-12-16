@@ -5,7 +5,7 @@ This document describes the request and response formats for each stage of the c
 > [!NOTE] 
 > The encode and prefill steps support three request protocols: `/inference/v1/generate`, `/v1/chat/completions`, and `/v1/responses`. The latter two are the OpenAI formats; `/v1/responses` is forwarded on its own path and carries its prompt in an `input` array of `input_text`/`input_image` parts rather than in `messages`. 
 The `/inference/v1/generate` format is the preferred protocol as it naturally implements tokens-in protocol, and eliminates additional tokenization.
-However, it is relatively new and may contain bugs. The `/v1/chat/completions` format is available as a fallback option, reusing the existing well-tested chat completions endpoint. The active protocol is controlled by the `use_openai_format` configuration (see [Request Format Configuration](#request-format-configuration)).
+However, it is relatively new and may contain bugs. The `/v1/chat/completions` format is available as a fallback option, reusing the existing well-tested chat completions endpoint. The active protocol is controlled by the `worker_format` configuration (see [Request Format Configuration](#request-format-configuration)).
 
 ## Table of Contents
 
@@ -49,7 +49,7 @@ Client Request (/v1/chat/completions, /v1/responses, /v1/messages, /v1/completio
     |         (skipped for /v1/completions with token array prompt)
     v
 [conditional-decode] - Attempts decode with token_ids;
-    |                     if 412, continues pipeline; otherwise returns response
+    |                     on a cache miss (204 or 412), continues pipeline; otherwise returns response
     |
     |--- /v1/completions, or /v1/chat/completions, /v1/responses, or /v1/messages without multi media content --> skip encode, go to [prefill]
     |
@@ -164,15 +164,16 @@ An entry's absolute position in the slice carries no meaning on its own: every s
 
 Sends the request body to the rendering/tokenization service. Returns the full tokenized prompt and (for chat completions or responses with images) per-image metadata: hashes, placeholder positions, and kwargs.
 
-The render step routes to one of three upstream paths depending on the original client request:
+The render step routes to one of four upstream paths depending on the original client request:
 
 | Original client path     | Render endpoint                              | Skipped when                                  |
 |--------------------------|----------------------------------------------|-----------------------------------------------|
 | `/v1/chat/completions`   | `POST <rendering_service_address>/v1/chat/completions/render` | never                                         |
 | `/v1/responses`          | `POST <rendering_service_address>/v1/responses/render` | never                                         |
-| `/v1/completions`        | `POST <rendering_service_address>/v1/completions/render`      | `prompt` is already a token array (`[]int`)   |
+| `/v1/messages`           | `POST <rendering_service_address>/v1/messages/render` | never                                         |
+| `/v1/completions`        | `POST <rendering_service_address>/v1/completions/render`      | `prompt` is already a token array (`[]uint32`)   |
 
-Batched completions prompts (`[]string` and `[][]int`) are rejected by the coordinator before the upstream call.
+Batched completions prompts (`[]string` and `[][]uint32`) are rejected by the coordinator before the upstream call.
 
 The `/v1/responses/render` endpoint returns the same response shape as `/v1/chat/completions/render` (a single JSON object); `/v1/completions/render` returns a one-element JSON array of that same object. The coordinator handles both shapes; the asymmetry is documented per subsection below.
 
@@ -332,7 +333,7 @@ Measured with Qwen3-VL-32B and one 640x448 JPEG, the render response is 575,449 
 
 ### 2.B `/v1/completions/render`
 
-Used only when `reqCtx.Body["prompt"]` is a string. If the prompt is already a token array (`[]int`), the render step short-circuits and the upstream service is not called.
+Used only when `reqCtx.Body["prompt"]` is a string. If the prompt is already a token array (`[]uint32`), the render step short-circuits and the upstream service is not called.
 
 #### Request
 
@@ -390,7 +391,7 @@ The coordinator only reads `[0].token_ids`. All other fields (`request_id`, `sam
 #### Output (mutates RequestContext)
 
 - `reqCtx.TokenIDs` = `[14990, 1879]`
-- `reqCtx.Body["prompt"]` is rewritten from the original string to the same `[]int` so downstream stages see a token-array prompt.
+- `reqCtx.Body["prompt"]` is rewritten from the original string to the same `[]uint32` so downstream stages see a token-array prompt.
 - `reqCtx.MultimodalEntries` is left untouched (always empty for `/v1/completions`).
 
 When render is skipped because `prompt` is already a token array, `reqCtx.TokenIDs` is populated directly from the input array and `reqCtx.Body["prompt"]` is left as-is.
@@ -496,9 +497,9 @@ Identical to [2.A](#2a-v1chatcompletionsrender).
 
 The coordinator attempts an early decode immediately after rendering. This allows the decode worker to serve the request directly if it already has the KV cache available (e.g., from a previous prefill), skipping the encode and prefill stages entirely.
 
-The coordinator adds the `Prefer: if-available` HTTP header to signal that the decode worker should only proceed if the KV cache is already available. If it responds with 412 Precondition Failed, the pipeline continues as normal.
+The coordinator adds the `Prefer: if-available` HTTP header to signal that the decode worker should only proceed if the KV cache is already available. If the router answers 204 No Content, the pipeline continues as normal.
 
-The `prefix-based-pd-decider` plugin enforces the 412 when configured; deployments without a claiming gate plugin still get 412 by default (see [disaggregation.md](disaggregation.md#prefix-based-pd-decider)).
+The `prefix-based-pd-decider` plugin answers the 204 when configured; deployments without a claiming gate plugin get 412 Precondition Failed by default, which the coordinator also treats as a cache miss (see [disaggregation.md](disaggregation.md#prefix-based-pd-decider)).
 
 ### Request (/v1/completions)
 
@@ -594,12 +595,13 @@ Like chat completions, the body is sent unchanged:
 
 | Status Code | Action |
 |-------------|--------|
-| 412 Precondition Failed | KV cache not available. Pipeline continues with encode/prefill/decode as normal. |
-| 2xx (success) | Response is propagated directly to the client. Pipeline processing stops. |
+| 204 No Content | KV cache not available. Pipeline continues with encode/prefill/decode as normal. |
+| 412 Precondition Failed | No conditional-decode gate plugin is configured on the router. Handled as a cache miss. |
+| Other 2xx (success) | Response is propagated directly to the client. Pipeline processing stops. |
 | Any other error | Generic error response is propagated to the client. Pipeline processing stops. |
 
 > [!NOTE]
-> The coordinator captures the 412 response headers listed in `forward_response_headers` and sends them on the later phases. Hints in the 412 body are not consumed.
+> The coordinator captures the cache-miss response headers listed in `forward_response_headers` and sends them on the later phases. A 204 has no body, and the 412 body is not consumed.
 
 ---
 
@@ -664,7 +666,7 @@ When the render step omits the tensors (see [2.A](#response-with-mm_payload-none
 }
 ```
 
-The part type is `image_url`, `audio_url` or `video_url` by modality. `url` is the media URL from the client part; an inline `input_audio` part becomes a `data:` URL. `uuid` is the entry's render hash, so the encode response keys `ec_transfer_params` by the same hash prefill looks up.
+The part type is `image_url`, `audio_url` or `video_url` by modality. `url` is the media URL from the client part; an inline `input_audio` part becomes a `data:` URL. `uuid` is the entry's render hash, so the encode response keys `ec_transfer_params` by the same hash prefill looks up. The client's `cache_salt`, when set, is forwarded as well: vLLM scopes an item's hash to it (vllm-project/vllm#70850), and the prefill request carries it too.
 
 #### Response
 
@@ -815,7 +817,8 @@ Anthropic conversion as the prefill worker:
 `max_tokens` is the Messages output cap. The client's `mm_processor_kwargs` and
 `media_io_kwargs` are not forwarded: vLLM's `/v1/messages` accepts neither, so
 the prefill worker hashes the image at the deployment defaults and the encoder
-has to as well.
+has to as well. The client's `cache_salt` is forwarded, as in the other
+formats, because vLLM scopes the image's hash to it.
 
 #### Response
 
@@ -854,6 +857,7 @@ Sends a single prefill request combining the request body with either `ec_transf
 Two request formats are supported (see [Request Format Configuration](#request-format-configuration)).
 
 **Common notes:**
+- For HTTP JSON and vLLM gRPC, the coordinator limits each encode and prefill response to 8 MiB. Decode keeps the client's options for prompt text, token IDs, and log probabilities. Its responses are exempt from this limit.
 - `ec_transfer_params` is a flat map keyed by mm_hash (same format as the encode response), merging all per-image entries from the encode stage
 - `kv_transfer_params.do_remote_decode = true, do_remote_prefill = false` tells the prefill worker to store KV cache for remote decode
 - In the generate format, `mm_placeholders` use the original offsets from the render response (positions in the full token sequence)
@@ -1093,9 +1097,9 @@ It applies when render returns the tensors and when the render step omits them (
 
 This applies to prefill legs that carry a `features` map: the completions and
 generate wire formats. A chat-completions client reaches those legs when
-`use_openai_format` is `false`, which routes prefill through
-`/inference/v1/generate`; with the default `true`, prefill forwards the client
-body, which carries no `features`. A client calling `/inference/v1/generate`
+`worker_format` is `tokens`, which routes prefill through
+`/inference/v1/generate`. With the default `passthrough`, prefill forwards the
+client body, which carries no `features`. A client calling `/inference/v1/generate`
 directly runs no encode stage (see
 [Generate Requests](#generate-requests-inferencev1generate)), so
 `ec_transfer_params` stays empty and every entry falls back to `kwargs_data`.
@@ -1214,7 +1218,7 @@ x-llm-d-epp-profile: decode
 ```
 
 > [!NOTE]
-> The `kv_transfer_params` fields are connector-dependent. The example above shows the NIXL format. The fields `remote_engine_id`, `remote_block_ids`, `remote_request_id`, `remote_host`, `remote_port`, and `tp_size` are returned by the prefill worker and forwarded verbatim to the decode worker. The coordinator adds `do_remote_decode: false` and `do_remote_prefill: true`.
+> The `kv_transfer_params` fields are connector-dependent. The example above shows the NIXL format. The fields `remote_engine_id`, `remote_block_ids`, `remote_request_id`, `remote_host`, `remote_port`, and `tp_size` are returned by the prefill worker and forwarded verbatim to the decode worker. The coordinator adds `do_remote_decode: false` and `do_remote_prefill: true`. When the prefill response carries no `kv_transfer_params.remote_block_ids`, or the pipeline has no `prefill` step, the decode request carries an empty `kv_transfer_params` and the decode worker computes the prompt itself.
 
 ### Request (/v1/responses)
 
@@ -1355,23 +1359,25 @@ The coordinator uses the `x-llm-d-epp-profile` HTTP header to identify the pipel
 
 | Stage             | x-llm-d-epp-profile Header Value | Request Path              |
 |-------------------|----------------------|---------------------------|
-| Encode            | `encode`             | `/v1/chat/completions` |
-| Prefill           | `prefill`            | `/v1/chat/completions`, `/v1/completions`, or `/inference/v1/generate` |
-| Decode            | `decode`             | `/v1/chat/completions`, `/v1/completions`, or `/inference/v1/generate` |
-| Conditional-Decode| `decode`             | `/v1/chat/completions`, `/v1/completions`, or `/inference/v1/generate` |
+| Encode            | `encode`             | `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
+| Prefill           | `prefill`            | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
+| Decode            | `decode`             | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
+| Conditional-Decode| `decode`             | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, or `/inference/v1/generate` |
 
-For encode and prefill, the request path matches the user's original endpoint when using OpenAI format, or `/inference/v1/generate` when using the internal format. Decode and conditional-decode always forward on the client's original path regardless of `use_openai_format`.
+For encode and prefill, the request path matches the user's original endpoint when `worker_format` is `passthrough`, or `/inference/v1/generate` when `worker_format` is `tokens`. Decode and conditional-decode always forward on the client's original path regardless of `worker_format`.
 
 ---
 
 ## Request Format Configuration
 
-The `use_openai_format` setting (`pipeline.use_openai_format`, environment variable: `COORDINATOR_PIPELINE_USE_OPENAI_FORMAT`, default: `true`) controls how encode and prefill steps construct their requests. `false` (the tokens-in format) requires a `render` step in the pipeline, since render produces the token IDs the generate format sends:
+The `worker_format` setting (`pipeline.worker_format`, environment variable: `COORDINATOR_PIPELINE_WORKER_FORMAT`, default: `passthrough`) controls how the encode and prefill steps construct requests. The `tokens` value requires a `render` step in the pipeline because `render` produces the token IDs that the generate format sends.
 
-- **`use_openai_format: true` (default):** The request path and body format are derived from the user's original request path at runtime.
-- **`use_openai_format: false`:** Uses the internal generate format (`/inference/v1/generate`) with `token_ids` and `features` (including `kwargs_data`) directly in the body.
+- **`worker_format: passthrough` (default):** Forward on the client's original request path and body format (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`).
+- **`worker_format: tokens`:** Rewrite requests to the internal generate format (`/inference/v1/generate`) with `token_ids` and `features` (including `kwargs_data`) in the body.
 
-A `/inference/v1/generate` client request always uses the generate wire format regardless of `use_openai_format`: the inbound path already carries token IDs, so there is no OpenAI body to preserve.
+The legacy boolean key `use_openai_format` (`true` maps to `passthrough`, `false` maps to `tokens`) is deprecated and remains accepted as a compatibility alias.
+
+A `/inference/v1/generate` client request always uses the generate wire format regardless of `worker_format`. The inbound path already carries token IDs.
 
 | User's original path | Encode format | Prefill format | Decode format |
 |---------------------|---------------|----------------|---------------|
@@ -1379,7 +1385,7 @@ A `/inference/v1/generate` client request always uses the generate wire format r
 | `/v1/completions` | N/A (no images) | `{"prompt": [...], "max_tokens": 1, "kv_transfer_params": {...}, ...}` | `{"prompt": [...], "kv_transfer_params": {...}, ...}` |
 | `/inference/v1/generate` | N/A (skipped; prefill encodes inline from `kwargs_data`) | `token_ids` + `features` (incl. `kwargs_data`) + `kv_transfer_params` | `token_ids` + `kv_transfer_params` |
 
-When `use_openai_format: false`:
+When `worker_format: tokens`:
 
 | Stage | Format |
 |-------|--------|
@@ -1458,7 +1464,7 @@ and otherwise clears the field, so a default deployment retains nothing. Where
 it is enabled, the retained object is unreachable, since `previous_response_id`
 and `conversation` are rejected.
 
-When `use_openai_format` is `false`, the encode and prefill steps collapse to the
+When `worker_format` is `tokens`, the encode and prefill steps collapse to the
 internal `/inference/v1/generate` tokens-in format the same way chat completions
 do (see [Request Format Configuration](#request-format-configuration)).
 
@@ -1508,7 +1514,7 @@ Per stage:
 `/v1/messages/count_tokens` is not a pipeline route; it passes through to the
 gateway.
 
-When `use_openai_format` is `false`, the encode and prefill steps collapse to the
+When `worker_format` is `tokens`, the encode and prefill steps collapse to the
 internal `/inference/v1/generate` tokens-in format the same way chat completions
 do (see [Request Format Configuration](#request-format-configuration)).
 

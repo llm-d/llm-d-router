@@ -6,12 +6,13 @@ Trains XGBoost models via a sidecar and generates per-endpoint TTFT/TPOT predict
 
 ## Interfaces
 
-DataProducer, PreRequest, ResponseHeader, ResponseBody, ProducerPlugin, ConsumerPlugin
+DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, StateDumper, ProducerPlugin, ConsumerPlugin
 
 ## Responsibilities
 
-- Bulk predictions during `Produce` (writes `LatencyPredictionInfo` to endpoint attributes)
+- Bulk predictions during `Produce` (writes `LatencyPredictionInfo` to endpoint attributes; endpoints whose metrics have never been scraped get none)
 - SLO headroom calculation per endpoint: `headroom = SLO - predicted_latency` (used by downstream scorer and admission plugins)
+  - TTFT headroom also subtracts the time from the request's arrival at the EPP until its predictions return
 - TTFT training data collection on first token / EOS
 - TPOT training data collection at EOS (streaming mode)
 - Per-endpoint running request queue tracking (TPOT SLO priority queue)
@@ -25,9 +26,9 @@ DataProducer, PreRequest, ResponseHeader, ResponseBody, ProducerPlugin, Consumer
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `samplingMean` | `1000` | Mean interval for decode token sampling |
-| `maxDecodeTokenSamplesForPrediction` | `0` | Max tokens to sample for TPOT prediction (0 = disabled) |
-| `sloBufferFactor` | `1.0` | Multiplier for SLO headroom calculation |
+| `samplingMean` | `1000` | Deprecated and ignored (retained for config compatibility) |
+| `maxDecodeTokenSamplesForPrediction` | `0` | Deprecated and ignored (retained for config compatibility) |
+| `sloBufferFactor` | `1.0` | Multiplier for TPOT SLO headroom calculation in streaming mode (does not apply to TTFT headroom) |
 | `contextTTL` | `5m` | TTL for per-request context in the cache, as a duration string such as `5m` |
 | `streamingMode` | `false` | Record TTFT on first chunk (true) vs EOS (false) |
 | `endpointRoleLabel` | `""` | Label key for disaggregated serving roles |
@@ -39,7 +40,7 @@ DataProducer, PreRequest, ResponseHeader, ResponseBody, ProducerPlugin, Consumer
 
 By default, the system assumes no SLO headers and trains for end-to-end request latency.
 TTFT is recorded at EOS and represents the full e2e latency (reported as
-`request_e2e_latency_seconds` in metrics). TPOT is not trained because there is no
+`llm_d_epp_inference_request_metric` with `type="ttft"` in metrics). TPOT is not trained because there is no
 per-token streaming. The scorer routes based on e2e latency predictions only, with TPOT
 automatically neutralized.
 
@@ -47,7 +48,18 @@ automatically neutralized.
 
 Set this when clients send `"stream": true` and you want to train separate TTFT (time to
 first token) and TPOT (time per output token) models. TTFT is recorded on the first
-streaming chunk, and TPOT is sampled across subsequent tokens.
+streaming chunk, and request-average TPOT is computed once at EOS from
+(time from dispatch to last token minus TTFT) / (output tokens - 1).
+
+## TTFT Measurement
+
+The predicted TTFT, the TTFT training label and the `ttft` gauge count from `PreRequest`, when the
+request is dispatched to the endpoint. They exclude the time the request spent in the EPP before
+that, such as flow control wait. In streaming mode the `ttft` gauge therefore reads lower than
+`llm_d_epp_request_ttft_seconds` for a request that waited.
+
+The TTFT SLO counts from the request's arrival at the EPP, so the TTFT SLO violation metrics add
+the time before `PreRequest` to the measured TTFT.
 
 ## Disaggregated Serving
 
@@ -60,9 +72,11 @@ ensuring TPOT doesn't affect scoring, admission, or tier classification for pref
 | File | Purpose |
 |------|---------|
 | `plugin.go` | Struct, factory, config, per-request context, queue helpers |
-| `requestcontrol_hooks.go` | PreRequest, ResponseHeader, ResponseBody hooks |
+| `requestcontrol_hooks.go` | PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor hooks |
 | `dataproducer_hooks.go` | Produce, Produces, Consumes |
 | `training.go` | buildTrainingEntry, buildPredictionRequest, bulkPredict |
 | `prediction.go` | generatePredictions, validatePrediction, TPOT neutralization |
-| `decode_token_sampler.go` | Poisson-distributed token sampling for TPOT |
-| `running_request_queue.go` | Per-pod request priority queue |
+| `running_request_tpot_slo_queue.go` | Per-pod request priority queue |
+| `metrics.go` | Prometheus metric definitions and recording helpers |
+| `duration.go` | Duration string JSON unmarshaler |
+| `constants/` | Plugin type constant |

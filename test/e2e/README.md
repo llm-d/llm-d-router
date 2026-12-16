@@ -16,7 +16,22 @@ disaggregation sidecars, and the shared renderer use the development Kustomize m
 metrics, and KV event port. Each case supplies its plugin configuration, EPP image, replica count,
 and model target ports. The suite creates all rendered objects before waiting for readiness.
 With three EPP replicas, exactly one router Pod must be Ready and two must remain standbys.
-These tests exercise rendered chart workloads; they do not exercise Helm release upgrades or rollbacks.
+The Ginkgo suite applies rendered manifests directly.
+
+## Helm config reload test
+
+The Helm test installs the standalone chart with two active EPP replicas. It
+checks routing through each replica, compares pod UIDs across upgrades, and
+checks that a profile-only upgrade does not restart either EPP container.
+
+Run the script from the repository root with Helm, kubectl, and curl available.
+Use a disposable kind cluster with a tagged EPP image built from this checkout
+and loaded into the cluster. The script creates and deletes a test namespace.
+
+```sh
+K8S_CONTEXT=kind-helm-reload EPP_IMAGE=localhost/epp:reload \
+  test/scripts/test-helm-config-reload.sh
+```
 
 ## Prerequisites
 
@@ -35,8 +50,8 @@ These tests exercise rendered chart workloads; they do not exercise Helm release
 By default the end to end tests run in groups that run in parallel to each other on the same Kubernetes cluster.
 Each process uses an independent Namespace and a pair of NodePorts for HTTP and metrics. A test-only
 `router-access` Service selects the chart's router Pods. In service mode it selects the proxy Pods for
-HTTP, and a second `router-metrics-access` Service selects the EPP Pods for metrics. The chart's EPP Service also accepts simulator
-KV events on port 5557. Each case registers cleanup before creating chart and model resources and waits
+HTTP, and a second `router-metrics-access` Service selects the EPP Pods for metrics. The EPP subscribes to each simulator
+pod's KV events on port 5557. Each case registers cleanup before creating chart and model resources and waits
 for their Pods to terminate before reusing resource names. `E2E_KEEP_CLUSTER_ON_FAILURE` preserves failed
 cases for inspection.
 

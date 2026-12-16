@@ -47,6 +47,8 @@ type mockPredictor struct {
 	err                     error
 	nilBulkResponse         bool
 	bulkPredictionsOverride []latencypredictor.PredictionResponse
+	// delay is how long PredictBulkStrict takes.
+	delay time.Duration
 	// capturedBulkStrictRequests records the requests passed to the most recent
 	// PredictBulkStrict call, so tests can assert what was sent to the predictor.
 	capturedBulkStrictRequests []latencypredictor.PredictionRequest
@@ -83,6 +85,7 @@ func (m *mockPredictor) PredictBulk(ctx context.Context, requests []latencypredi
 
 func (m *mockPredictor) PredictBulkStrict(ctx context.Context, requests []latencypredictor.PredictionRequest) (*latencypredictor.BulkPredictionResponse, error) {
 	m.capturedBulkStrictRequests = requests
+	time.Sleep(m.delay)
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -149,7 +152,20 @@ func createTestEndpoint(name string, kvCacheUsage float64, runningRequestsSize, 
 			KVCacheUsagePercent: kvCacheUsage,
 			RunningRequestsSize: runningRequestsSize,
 			WaitingQueueSize:    waitingQueueSize,
+			UpdateTime:          time.Now(),
 		},
+		nil,
+	)
+}
+
+// createNeverScrapedTestEndpoint returns an endpoint whose metrics were never scraped.
+func createNeverScrapedTestEndpoint(name string) fwksched.Endpoint {
+	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{
+			Name:      name,
+			Namespace: "default",
+		}},
+		fwkdl.NewMetrics(),
 		nil,
 	)
 }
@@ -229,6 +245,19 @@ func TestParseSLOHeaders(t *testing.T) {
 			},
 			wantTTFT: 102,
 			wantTPOT: 52,
+		},
+		{
+			name:     "only TTFT header",
+			headers:  map[string]string{metadata.TTFTSLOHeaderKey: "100"},
+			wantTTFT: 100,
+		},
+		{
+			name:     "only TPOT header",
+			headers:  map[string]string{metadata.TPOTSLOHeaderKey: "50"},
+			wantTPOT: 50,
+		},
+		{
+			name: "no SLO headers",
 		},
 	}
 
@@ -362,6 +391,35 @@ func TestPredictedLatency_GetPodMinTPOTSLO(t *testing.T) {
 				r.runningRequestLists.Store(endpointName, queue)
 			},
 			expectedSLO: 0.03,
+		},
+		{
+			name: "request_without_tpot_slo_does_not_hide_the_minimum",
+			setupRequests: func(r *PredictedLatency, e fwksched.Endpoint) {
+				endpointName := types.NamespacedName{
+					Name:      e.GetMetadata().ID.Name,
+					Namespace: e.GetMetadata().ID.Namespace,
+				}
+				queue := newRequestPriorityQueue()
+				queue.Add("req1", 20)
+				queue.Add("req2", 0) // no TPOT SLO
+				r.runningRequestLists.Store(endpointName, queue)
+			},
+			expectedSLO: 20,
+		},
+		{
+			name: "only_requests_without_tpot_slo",
+			setupRequests: func(r *PredictedLatency, e fwksched.Endpoint) {
+				endpointName := types.NamespacedName{
+					Name:      e.GetMetadata().ID.Name,
+					Namespace: e.GetMetadata().ID.Namespace,
+				}
+				queue := newRequestPriorityQueue()
+				queue.Add("req1", 0)
+				queue.Add("req2", 20)
+				queue.Remove("req2")
+				r.runningRequestLists.Store(endpointName, queue)
+			},
+			expectedSLO: 0,
 		},
 	}
 
@@ -569,7 +627,7 @@ func TestPredictedLatency_DumpState(t *testing.T) {
 				{Endpoint: dumpNN("pod-b").String(), RunningRequests: 1, MinTPOTSLO: 9},
 			},
 			TotalEndpoints: 2,
-			MaxEndpoints:   maxDebugDumpEndpoints,
+			MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 		}, state)
 	})
 
@@ -581,14 +639,14 @@ func TestPredictedLatency_DumpState(t *testing.T) {
 		require.NoError(t, json.Unmarshal(payload, &state))
 		require.Empty(t, state.Endpoints)
 		require.Equal(t, 0, state.TotalEndpoints)
-		require.Equal(t, maxDebugDumpEndpoints, state.MaxEndpoints)
+		require.Equal(t, fwkplugin.MaxDebugDumpEndpoints, state.MaxEndpoints)
 		require.False(t, state.Truncated)
 		require.Equal(t, 0, state.TrackedRequests)
 	})
 
 	t.Run("caps endpoints", func(t *testing.T) {
 		pl := &PredictedLatency{}
-		for i := range maxDebugDumpEndpoints + 5 {
+		for i := range fwkplugin.MaxDebugDumpEndpoints + 5 {
 			// pod-i gets i+1 running requests so the busiest sort deterministically.
 			seed := map[string]float64{}
 			for r := 0; r <= i; r++ {
@@ -601,9 +659,9 @@ func TestPredictedLatency_DumpState(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(payload, &state))
 		require.True(t, state.Truncated)
-		require.Equal(t, maxDebugDumpEndpoints+5, state.TotalEndpoints)
-		require.Len(t, state.Endpoints, maxDebugDumpEndpoints)
-		require.Equal(t, maxDebugDumpEndpoints+5, state.Endpoints[0].RunningRequests)
+		require.Equal(t, fwkplugin.MaxDebugDumpEndpoints+5, state.TotalEndpoints)
+		require.Len(t, state.Endpoints, fwkplugin.MaxDebugDumpEndpoints)
+		require.Equal(t, fwkplugin.MaxDebugDumpEndpoints+5, state.Endpoints[0].RunningRequests)
 	})
 
 	t.Run("tracked requests count", func(t *testing.T) {

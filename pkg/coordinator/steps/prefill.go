@@ -30,6 +30,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -44,7 +45,8 @@ func init() {
 }
 
 type PrefillStep struct {
-	useOpenAIFormat bool
+	workerFormat    string
+	forwardTokenIDs bool
 	gwClient        *gateway.Client
 	kv              kv.Connector
 	ec              ec.Connector
@@ -54,7 +56,7 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if gwClient == nil {
 		return nil, errors.New("prefill: gateway client is required")
 	}
-	useOpenAI, err := parseUseOpenAIFormat(params)
+	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
 	}
@@ -66,8 +68,17 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
 	}
+	forwardTokenIDs, _, err := paramBool(params, ParamForwardPromptTokenIDs)
+	if err != nil {
+		return nil, fmt.Errorf("prefill: %w", err)
+	}
+	if forwardTokenIDs && workerFormat == config.WorkerFormatTokens {
+		return nil, fmt.Errorf("prefill: %s requires %s=%s (the tokens-in format sends the token IDs as token_ids)",
+			ParamForwardPromptTokenIDs, config.ParamWorkerFormat, config.WorkerFormatPassthrough)
+	}
 	return &PrefillStep{
-		useOpenAIFormat: useOpenAI,
+		workerFormat:    workerFormat,
+		forwardTokenIDs: forwardTokenIDs,
 		gwClient:        gwClient,
 		kv:              kvConn,
 		ec:              ecConn,
@@ -85,13 +96,13 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	}
 	logger := log.FromContext(ctx).WithName(PrefillStepName)
 
-	format := resolveFormat(s.useOpenAIFormat, reqCtx.OriginalPath)
+	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
 	body, err := s.buildPrefillBody(ctx, reqCtx, format)
 	if err != nil {
 		return fmt.Errorf("prefill: %w", err)
 	}
 
-	bodyBytes, err := json.Marshal(body)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
 	if err != nil {
 		return fmt.Errorf("prefill: marshal: %w", err)
 	}
@@ -104,13 +115,18 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
 		path:     path,
-		body:     bodyBytes,
+		body:     bodySegments,
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+
+	var prefillResp prefillResponse
+	if err := decodeWorkerMetadata(resp.Body, &prefillResp); err != nil {
+		return fmt.Errorf("prefill: decode response: %w", err)
+	}
 
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	if reader, ok := s.kv.(kv.PrefillResponseReader); ok {
@@ -119,18 +135,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		}
 	}
 
-	var prefillResp prefillResponse
-	if err := json.NewDecoder(resp.Body).Decode(&prefillResp); err != nil {
-		return fmt.Errorf("prefill: decode response: %w", err)
-	}
-
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, "kv_transfer_params")
-	var cachedTokens *int
-	if prefillResp.Usage != nil {
-		n, _ := usage.CachedTokens(prefillResp.Usage)
-		cachedTokens = &n
-	}
-	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens)
+	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
+	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
@@ -139,23 +146,26 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 }
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
-// prompt-cache hit count on reqCtx when decode will reuse prefill's KV blocks.
-func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens *int) {
+// prompt-cache counts on reqCtx when decode will reuse prefill's KV blocks.
+func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens, createdCacheTokens *int) {
 	// kv-nixl always requests a remote-decode handoff, so missing
-	// kv_transfer_params means decode will recompute the whole prompt. Older
+	// kv_transfer_params.remote_block_ids means decode will recompute the whole prompt. Older
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
 	// which is the most common cause. Empty params are not a failure for the
 	// other connectors: kv-shared-storage carries no wire fields at all.
-	decodeRecomputesPrompt := len(reqCtx.KVTransferParams) == 0 && kvName == kv.NIXL
+	decodeRecomputesPrompt := kvName == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
 	if decodeRecomputesPrompt {
-		logger.Info("prefill returned no kv_transfer_params; decode will recompute the prompt",
+		logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt",
 			"kvConnector", kvName, "path", path)
 	}
 	// Only a prefill response that measured the prompt cache, for a request
-	// whose blocks decode will reuse, can correct the count decode reports; see
-	// RequestContext.PrefillCachedTokens for what the two states mean.
+	// whose blocks decode will reuse, can correct the counts decode reports;
+	// see RequestContext.PrefillCachedTokens for what the two states mean.
 	if cachedTokens != nil && !decodeRecomputesPrompt {
 		reqCtx.PrefillCachedTokens = cachedTokens
+	}
+	if createdCacheTokens != nil && !decodeRecomputesPrompt {
+		reqCtx.PrefillCreatedCacheTokens = createdCacheTokens
 	}
 }
 
@@ -170,6 +180,9 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 	case reqcommon.APITypeChatCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
 		body := maps.Clone(reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
+		if sendsPromptTokenIDs(s.forwardTokenIDs, reqCtx, format) {
+			kvParams[reqcommon.FieldPromptTokenIDs] = reqCtx.TokenIDs
+		}
 		body[reqcommon.FieldKVTransferParams] = kvParams
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
@@ -188,6 +201,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
+		copyCompletionsPromptFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
 		// Completions never carries multimodal entries (see render.executeCompletions).
 		if len(ecParams) > 0 {
@@ -275,4 +289,40 @@ func copyPrefillCacheFields(dst, src map[string]any) {
 			dst[field] = v
 		}
 	}
+}
+
+// copyCompletionsPromptFields copies the client fields vLLM uses to turn a
+// completions request into prompt tokens. Decode forwards the client body, so a
+// prefill without them computes KV for a different token sequence than the one
+// decode pulls it for.
+//
+// truncate_prompt_tokens -1 is the exception. vLLM v0.16 through v0.31 resolve
+// it to max_model_len - max_tokens, and prefill runs with max_tokens 1, so
+// forwarding it would keep more of an over-long prompt on prefill than decode
+// keeps, and decode would silently pull KV for other tokens. Without it, an
+// over-long prompt fails at prefill instead. A render step has already
+// truncated the prompt with the client's max_tokens, so prefill needs no
+// truncation then.
+func copyCompletionsPromptFields(dst, src map[string]any) {
+	for _, field := range []string{reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens, reqcommon.FieldPromptEmbeds} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
+	}
+	if v, _ := reqcommon.FieldValue(src, reqcommon.FieldTruncatePromptTokens); isMinusOne(v) {
+		delete(dst, reqcommon.FieldTruncatePromptTokens)
+	}
+}
+
+// isMinusOne reports whether v is the JSON number -1, decoded as float64 or
+// json.Number.
+func isMinusOne(v any) bool {
+	switch n := v.(type) {
+	case float64:
+		return n == -1
+	case json.Number:
+		f, err := n.Float64()
+		return err == nil && f == -1
+	}
+	return false
 }

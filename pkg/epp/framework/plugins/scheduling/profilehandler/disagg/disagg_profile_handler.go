@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	"go.opentelemetry.io/otel/trace"
@@ -47,9 +48,6 @@ import (
 const (
 	// DisaggProfileHandlerType is the canonical type for the unified disaggregation profile handler.
 	DisaggProfileHandlerType = "disagg-profile-handler"
-
-	// DefaultPrefillProfile is the prefill scheduling profile name used when none is configured.
-	DefaultPrefillProfile = "prefill"
 
 	defaultDecodeProfile = "decode"
 	defaultEncodeProfile = "encode"
@@ -110,9 +108,10 @@ type disaggDecidersParameters struct {
 
 // DisaggProfileHandlerParameters is the current parameter format using nested maps.
 type DisaggProfileHandlerParameters struct {
-	StageOrder StageOrder               `json:"stageOrder,omitempty"`
-	Profiles   disaggProfilesParameters `json:"profiles"`
-	Deciders   disaggDecidersParameters `json:"deciders"`
+	StageOrder        StageOrder               `json:"stageOrder,omitempty"`
+	Profiles          disaggProfilesParameters `json:"profiles"`
+	Deciders          disaggDecidersParameters `json:"deciders"`
+	ReportPrefillRank bool                     `json:"reportPrefillRank,omitempty"`
 }
 
 // HandlerFactory is the unified factory for all disaggregation profile handlers.
@@ -168,7 +167,7 @@ func HandlerFactory(name string, rawParameters *json.Decoder, handle plugin.Hand
 	handler := NewDisaggProfileHandler(
 		parameters.Profiles.Decode, parameters.Profiles.Prefill, parameters.Profiles.Encode,
 		pdDecider, encodeDecider,
-	).WithStageOrder(parameters.StageOrder)
+	).WithStageOrder(parameters.StageOrder).WithReportPrefillRank(parameters.ReportPrefillRank)
 	return handler.WithName(name), nil
 }
 
@@ -196,7 +195,7 @@ func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, _ plugin.Hand
 		parameters.Profiles.Decode = defaultDecodeProfile
 	}
 	if parameters.Profiles.Prefill == "" {
-		parameters.Profiles.Prefill = DefaultPrefillProfile
+		parameters.Profiles.Prefill = scheduling.DefaultPrefillProfile
 	}
 	if parameters.Profiles.Encode == "" {
 		parameters.Profiles.Encode = defaultEncodeProfile
@@ -238,13 +237,14 @@ var (
 // All four handler types (D, P/D, E/PD, E/P/D) share this single implementation;
 // active stages are selected by setting encodeProfile / prefillProfile.
 type Handler struct {
-	typedName      plugin.TypedName
-	stageOrder     StageOrder
-	decodeProfile  string
-	prefillProfile string
-	encodeProfile  string
-	pdDecider      deciderPlugin
-	encodeDecider  deciderPlugin
+	typedName         plugin.TypedName
+	stageOrder        StageOrder
+	decodeProfile     string
+	prefillProfile    string
+	encodeProfile     string
+	pdDecider         deciderPlugin
+	encodeDecider     deciderPlugin
+	reportPrefillRank bool
 }
 
 // TypedName returns the typed name of the plugin.
@@ -259,6 +259,13 @@ func (h *Handler) WithName(name string) *Handler {
 // WithStageOrder sets the stage execution order for the handler.
 func (h *Handler) WithStageOrder(stageOrder StageOrder) *Handler {
 	h.stageOrder = stageOrder
+	return h
+}
+
+// WithReportPrefillRank controls whether PreRequest sends RankIndex in
+// x-llm-d-prefiller-data-parallel-rank for multi-port prefill endpoints.
+func (h *Handler) WithReportPrefillRank(enabled bool) *Handler {
+	h.reportPrefillRank = enabled
 	return h
 }
 
@@ -410,7 +417,7 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 	// ── Stage 3: Prefill (optional) ────────────────────────────────────────
 	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile {
 		if _, executed := profileResults[h.prefillProfile]; !executed {
-			if h.pdDecider != nil && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
+			if h.pdDecider != nil && hasPDRoute(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
 				// Publish the decode pick so plugins in the prefill profile (e.g.
 				// topology affinity) can compare candidates against it.
 				request.PutAttribute(PeerEndpointAttributeKey, decodeRes.TargetEndpoints[0])
@@ -449,8 +456,9 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 	}
 
 	// ── Stage 1: Prefill (optional) ────────────────────────────────────────
-	// In prefill-first mode, prefill runs whenever the prefill profile is configured.
-	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile {
+	// In prefill-first mode, prefill runs whenever the prefill profile is
+	// configured and the request has a P/D route.
+	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile && hasPDRoute(request) {
 		if _, executed := profileResults[h.prefillProfile]; !executed {
 			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_prefill"))
 			return map[string]scheduling.SchedulerProfile{h.prefillProfile: profiles[h.prefillProfile]}
@@ -485,6 +493,19 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 
 	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_decode"))
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
+}
+
+// hasPDRoute reports whether the request targets a route served with
+// disaggregated prefill. When a parser unwrapped an envelope protocol (such as
+// Vertex AI gRPC PredictionService methods, which a downstream proxy unwraps
+// before reaching the P/D sidecar) onto a standard inference route, inspect
+// Body.ParsedPath first because the wire :path header keeps the envelope method
+// name for Envoy routing (and an empty :path otherwise defaults to /v1/completions).
+func hasPDRoute(request *scheduling.InferenceRequest) bool {
+	if request.Body != nil && request.Body.ParsedPath != "" {
+		return routing.HasPDRoute(request.Body.ParsedPath)
+	}
+	return routing.HasPDRoute(fwkrequest.GetRequestPath(request.Headers))
 }
 
 // prefillRequiredButFailed reports whether the prefill profile was picked to
@@ -551,6 +572,7 @@ func (h *Handler) ProcessResults(
 
 	return &scheduling.SchedulingResult{
 		PrimaryProfileName: h.decodeProfile,
+		PrefillProfileName: h.prefillProfile,
 		ProfileResults:     updatedResults,
 	}, nil
 }
@@ -593,6 +615,7 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 
 	// Prefill header
 	routing.DeleteRoutingHeader(request.Headers, routing.PrefillEndpointHeader)
+	routing.DeleteRoutingHeader(request.Headers, routing.PrefillDataParallelRankHeader)
 	prefillProfileRunResult := schedulingResult.ProfileResults[h.prefillProfile]
 	switch {
 	case prefillProfileRunResult == nil:
@@ -609,6 +632,12 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 		targetPod := prefillProfileRunResult.TargetEndpoints[0].GetMetadata()
 		prefillHostPort := net.JoinHostPort(targetPod.Address, targetPod.Port)
 		routing.SetRoutingHeader(request.Headers, routing.PrefillEndpointHeader, prefillHostPort)
+		switch {
+		case targetPod.RankByHeader || (h.reportPrefillRank && targetPod.RankIndex >= 0):
+			routing.SetRoutingHeader(request.Headers, routing.PrefillDataParallelRankHeader, strconv.Itoa(targetPod.RankIndex))
+		case hasRankEndpoint(schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]):
+			routing.SetRoutingHeader(request.Headers, routing.PrefillDataParallelRankHeader, routing.NoDataParallelRank)
+		}
 		span.SetAttributes(
 			semconv.LLMDEPPPDDisaggregationUsed(true),
 			semconv.LLMDEPPPDPrefillPodAddress(targetPod.Address),
@@ -647,4 +676,8 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 		semconv.LLMDEPPEncodeEndpoints(strings.Join(encodeHostPorts, ",")),
 	)
 	return nil
+}
+
+func hasRankEndpoint(res *scheduling.ProfileRunResult) bool {
+	return res != nil && len(res.TargetEndpoints) > 0 && res.TargetEndpoints[0].GetMetadata().RankByHeader
 }

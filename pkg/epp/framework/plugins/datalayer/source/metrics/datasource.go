@@ -24,7 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -53,13 +55,14 @@ const maxResponseBytes = 8 << 20 // 8 MiB
 type metricsDatasourceParams struct {
 	// Scheme defines the protocol scheme used in metrics retrieval (e.g., "http").
 	Scheme string `json:"scheme"`
-	// Path defines the URL path used in metrics retrieval (e.g., "/metrics").
+	// Path defines the URL path used in metrics retrieval (e.g., "/metrics"). It may
+	// carry a query string (e.g., "/v1/loads?format=prometheus").
 	Path string `json:"path"`
 	// Port, when set, overrides the endpoint's inference port for metrics retrieval.
 	// Use when the model server exposes metrics on a port other than the InferencePool target port.
-	// The override applies to every endpoint of the source. Do not set it on pools with
-	// multiple target ports (data-parallel ranks): each rank must be scraped on its own
-	// port, and a single override would point all ranks at the same one.
+	// The override applies to every endpoint of the source. On pools with multiple target ports,
+	// set it only when that single port publishes per-rank labeled series (for example, SGLang's
+	// rank-0 HTTP /metrics port with dp_rank) and pair it with core-metrics-extractor's filterByRank: true.
 	Port *int `json:"port,omitempty"`
 	// InsecureSkipVerify defines whether model server certificate should be verified or not.
 	InsecureSkipVerify bool `json:"insecureSkipVerify"`
@@ -75,11 +78,21 @@ type metricsDatasourceParams struct {
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
+	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
+	// scrape URL, such as the data-parallel ranks of one model server, share one
+	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
+	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 	// Families lists metric families to keep in addition to the ones the source's extractors
 	// declare (FamilyReader). Every other line of a scrape is dropped before parsing. The list
 	// must cover the families of extractors that do not declare theirs; when it is empty and
 	// such an extractor is bound, the source parses the whole response.
 	Families []string `json:"families,omitempty"`
+	// FilterByQueryParam, when true, appends Prometheus `name[]` query parameters derived from
+	// bound FamilyReader extractors (unioned with Families) to each scrape URL.
+	// Falls back to no query filter when an opaque extractor without FamilyReader is bound
+	// and Families is empty, and falls back to an unfiltered scrape per base URL for 5 minutes
+	// if an endpoint returns an empty payload for filtered requests.
+	FilterByQueryParam bool `json:"filterByQueryParam,omitempty"`
 }
 
 // NewHTTPMetricsDataSource constructs a MetricsDataSource with the given scheme and path.
@@ -116,13 +129,19 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		return nil, err
 	}
 
-	opts := []http.Option{intervalOpt, proxyOpt}
+	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := []http.Option{intervalOpt, proxyOpt, sharedOpt}
 	if cfg.Port != nil {
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer := newMetricsParser(cfg.Families)
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam)
 	opts = append(opts, observer)
+	opts = append(opts, queryOpts...)
 
 	return http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
@@ -157,20 +176,50 @@ type FamilyReader interface {
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
+	parser, observer, _ := newMetricsPipeline(families, false)
+	return parser, observer
+}
+
+// newMetricsPipeline constructs the streaming family parser, extractor observer,
+// and optional Prometheus `name[]` query parameter options.
+func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
-		filter   atomic.Pointer[familyFilter]
-		declared = slices.Clone(families)
-		opaque   bool
+		filter       atomic.Pointer[familyFilter]
+		encodedQuery atomic.Pointer[string]
+		declared     = slices.Clone(families)
+		opaque       bool
+		cache        = newFamilyCache()
+		whole        = newFamilyFilter(nil)
 	)
-	if len(declared) > 0 {
-		filter.Store(newFamilyFilter(declared))
+	whole.all, whole.cache = true, cache
+	newFilter := func(names []string) *familyFilter {
+		f := newFamilyFilter(names)
+		f.cache = cache
+		return f
 	}
+	updateQueryParams := func() {
+		var names []string
+		if filterByQueryParam && !opaque {
+			names = declared
+		}
+		if vals := buildNameQueryValues(names); len(vals) > 0 {
+			enc := vals.Encode()
+			encodedQuery.Store(&enc)
+		} else {
+			encodedQuery.Store(nil)
+		}
+	}
+	if len(declared) > 0 {
+		filter.Store(newFilter(declared))
+	}
+	updateQueryParams()
+
 	parser := func(data io.Reader) (PrometheusMetricMap, error) {
 		data = io.LimitReader(data, maxResponseBytes)
 		if f := filter.Load(); f != nil {
 			return f.parse(data)
 		}
-		return parseMetrics(data)
+		return whole.parse(data)
 	}
 	// AppendExtractor serializes the observer calls.
 	observer := func(ext fwkplugin.Plugin) {
@@ -180,24 +229,74 @@ func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, 
 				opaque = true
 				filter.Store(nil)
 			}
+			updateQueryParams()
 			return
 		}
 		declared = append(declared, reader.MetricFamilies()...)
 		if !opaque && len(declared) > 0 {
-			filter.Store(newFamilyFilter(declared))
+			filter.Store(newFilter(declared))
 		}
+		updateQueryParams()
 	}
-	return parser, http.WithExtractorObserver(observer)
+
+	var queryOpts []http.Option
+	if filterByQueryParam {
+		queryOpts = append(queryOpts,
+			http.WithRawQueryProvider(func() string {
+				if v := encodedQuery.Load(); v != nil {
+					return *v
+				}
+				return ""
+			}),
+			http.WithRetryUnfilteredOnEmpty(func(parsed any) bool {
+				m, ok := parsed.(PrometheusMetricMap)
+				return ok && len(m) == 0
+			}),
+		)
+	}
+	return parser, http.WithExtractorObserver(observer), queryOpts
+}
+
+func buildNameQueryValues(names []string) url.Values {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(names))
+	unique := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		unique = append(unique, n)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	slices.Sort(unique)
+	return url.Values{"name[]": unique}
 }
 
 // sampleSuffixes are the suffixes of histogram and summary samples, which the text parser files
 // under the base family. Counters are declared under their _total name and need no suffix.
 var sampleSuffixes = [][]byte{[]byte("_bucket"), []byte("_sum"), []byte("_count")}
 
-// familyFilter parses only the lines of the listed metric families.
+// maxPooledBufferBytes is the largest kept-lines buffer returned to the pool, so a buffer grown by a
+// large response is not held between scrapes.
+const maxPooledBufferBytes = 1 << 20
+
+// familyFilter parses only the lines of the listed metric families, or every line when all is
+// set. With a cache, it reuses the parsed families of unchanged high-label lines.
 type familyFilter struct {
 	families map[string]struct{}
+	all      bool
+	cache    *familyCache
 	readers  sync.Pool
+	buffers  sync.Pool
 }
 
 func newFamilyFilter(families []string) *familyFilter {
@@ -206,6 +305,7 @@ func newFamilyFilter(families []string) *familyFilter {
 		f.families[name] = struct{}{}
 	}
 	f.readers.New = func() any { return bufio.NewReaderSize(nil, 64*1024) }
+	f.buffers.New = func() any { return new(bytes.Buffer) }
 	return f
 }
 
@@ -217,9 +317,16 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 		f.readers.Put(r)
 	}()
 
-	var kept bytes.Buffer
+	kept := f.buffers.Get().(*bytes.Buffer)
+	kept.Reset()
+	defer func() {
+		if kept.Cap() <= maxPooledBufferBytes {
+			f.buffers.Put(kept)
+		}
+	}()
 	var long []byte // a line longer than the reader's buffer, assembled across reads
 	var excluded map[string]struct{}
+	var runs familyRuns
 	for {
 		line, err := r.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -230,9 +337,13 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 			line = append(long, line...)
 			long = nil
 		}
-		if f.keep(line, &excluded) {
+		if f.all || f.keep(line, &excluded) {
+			if f.cache != nil {
+				runs.observe(line, kept.Len())
+			}
 			kept.Write(line)
-			if len(line) > 0 && line[len(line)-1] != '\n' {
+			// The whole-response parse leaves an unterminated last line to the parser.
+			if !f.all && len(line) > 0 && line[len(line)-1] != '\n' {
 				kept.WriteByte('\n')
 			}
 		}
@@ -243,30 +354,20 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, error) {
 			return nil, err
 		}
 	}
-	return parseMetrics(&kept)
+	if f.cache == nil {
+		return parseMetrics(kept)
+	}
+	return f.cache.parse(kept.Bytes(), runs.finish(kept.Len()))
 }
 
 // keep reports whether a text-format line belongs to a listed family. A declared, unlisted
 // family takes precedence over suffix matching for its samples.
 func (f *familyFilter) keep(line []byte, excluded *map[string]struct{}) bool {
-	line = bytes.TrimLeft(line, " \t")
-	metadata := bytes.HasPrefix(line, []byte("#"))
-	if metadata {
-		comment := bytes.TrimLeft(line[1:], " \t")
-		end := bytes.IndexAny(comment, " \t")
-		if end < 0 || (!bytes.Equal(comment[:end], []byte("HELP")) && !bytes.Equal(comment[:end], []byte("TYPE"))) {
-			return false
-		}
-		line = bytes.TrimLeft(comment[end:], " \t")
-	}
-	end := bytes.IndexAny(line, "{ \t\r\n")
-	if end < 0 {
-		end = len(line)
-	}
-	name := line[:end]
-	if len(name) == 0 {
+	kind, name, _ := lineHead(line)
+	if kind == lineOther {
 		return false
 	}
+	metadata := kind != lineSample
 	if _, ok := f.families[string(name)]; ok {
 		return true
 	}

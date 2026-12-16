@@ -18,8 +18,11 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -31,11 +34,14 @@ import (
 
 const sseEventDelimiter = "\n\n"
 
-// bufferedResponseWriter receives responses from prefillers
+// bufferedResponseWriter holds an upstream response for inspection or relay.
 type bufferedResponseWriter struct {
-	headers    http.Header
-	buffer     bytes.Buffer
-	statusCode int
+	headers        http.Header
+	buffer         bytes.Buffer
+	statusCode     int
+	bodyLimit      int
+	overflowed     bool
+	discardSuccess bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -47,13 +53,34 @@ func (w *bufferedResponseWriter) Header() http.Header {
 
 func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overflowed {
+		return 0, errPrefillResponseTooLarge
+	}
+	if w.discardSuccess && !isHTTPError(w.statusCode) {
+		return len(b), nil
+	}
+	if w.bodyLimit > 0 && len(b) > w.bodyLimit-w.buffer.Len() {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+		return 0, errPrefillResponseTooLarge
 	}
 	return w.buffer.Write(b)
 }
 
 func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if isInformationalStatus(statusCode) {
+		return
+	}
 	w.statusCode = statusCode
+	if w.bodyLimit <= 0 || (w.discardSuccess && !isHTTPError(statusCode)) {
+		return
+	}
+	if n, err := strconv.ParseInt(w.headers.Get("Content-Length"), 10, 64); err == nil && n > int64(w.bodyLimit) {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+	}
 }
 
 // bodyBytes returns the buffered body without copying.
@@ -66,9 +93,10 @@ func (w *bufferedResponseWriter) bodyBytes() []byte {
 // streamed response (SSE included) can be observed for error metrics without
 // buffering its body.
 type responseStatus struct {
-	header      http.Header
-	statusCode  int
-	writeFailed bool
+	header       http.Header
+	statusCode   int
+	bytesWritten int64
+	writeFailed  bool
 }
 
 // captureResponseStatus wraps w so writes pass straight through while being
@@ -93,6 +121,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 			return func(b []byte) (int, error) {
 				s.implicitOK()
 				n, err := next(b)
+				s.bytesWritten += int64(n)
 				if err != nil {
 					s.writeFailed = true
 				}
@@ -103,6 +132,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 			return func(src io.Reader) (int64, error) {
 				s.implicitOK()
 				n, err := next(src)
+				s.bytesWritten += n
 				if err != nil {
 					s.writeFailed = true
 				}
@@ -124,7 +154,8 @@ func (s *responseStatus) implicitOK() {
 // The values are documented on routing.FailedStageHeader. A value the model
 // server set is dropped, so only the sidecar marks stages. The stamp goes on
 // the first write, header or body: a response can be written without a status,
-// which leaves the headers unset.
+// which leaves the headers unset. A non-final 1xx status is forwarded without
+// the header, and the stamp goes on the final status that follows it.
 func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.ResponseWriter {
 	var stamped atomic.Bool
 	stamp := func() {
@@ -138,7 +169,11 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 	return httpsnoop.Wrap(w, httpsnoop.Hooks{
 		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
 			return func(statusCode int) {
-				stamp()
+				if isInformationalStatus(statusCode) {
+					w.Header().Del(routing.FailedStageHeader)
+				} else {
+					stamp()
+				}
 				next(statusCode)
 			}
 		},
@@ -165,6 +200,36 @@ func (s *responseStatus) failed() bool {
 	return s.statusCode == 0 || isHTTPError(s.statusCode) || s.writeFailed || grpcframe.HasErrorStatus(s.header)
 }
 
+// upstreamFailed reports whether the response is evidence that the server behind
+// the proxy is not the one the caller expects, as opposed to that server
+// rejecting the request: it answered nothing, answered with a 5xx, or its answer
+// could not be delivered. A 4xx is excluded — a malformed request, a rate limit
+// or a load-shedding rejection leaves the server's identity untouched, and a
+// caller that discards per-server state on this predicate would otherwise pay to
+// re-learn it under exactly the load that produced the rejection.
+//
+// A gRPC model server reports its outcome as a grpc-status on a 200, so a
+// non-OK status is classified by the HTTP status it corresponds to. Only the
+// server-side statuses count, for the reason above: a client error such as
+// InvalidArgument or ResourceExhausted leaves the server's identity untouched.
+func (s *responseStatus) upstreamFailed() bool {
+	if s.statusCode == 0 || s.statusCode >= http.StatusInternalServerError || s.writeFailed {
+		return true
+	}
+	status, ok := grpcframe.Status(s.header)
+	return ok && status != grpcframe.StatusOK && grpcframe.HTTPStatus(status) >= http.StatusInternalServerError
+}
+
+// abandoned reports whether the caller gave up before any part of the response
+// body reached it. A streamed response whose headers are already committed as a
+// 200 cannot be failed afterwards, so a transfer that never produced a byte —
+// for example a KV pull that never completes — ends with the client timing out
+// and no error status. The cancellation plus the empty body are then the only
+// evidence that the request made no progress.
+func (s *responseStatus) abandoned(ctx context.Context) bool {
+	return ctx.Err() != nil && s.statusCode == http.StatusOK && s.bytesWritten == 0 && !s.writeFailed
+}
+
 // deferredCommitWriter holds all writes until the caller decides the outcome
 // (the "commit point"). It is used by the MoRI-IO parallel WRITE dispatch so
 // decode can run concurrently with prefill yet never surface a response to the
@@ -177,9 +242,11 @@ func (s *responseStatus) failed() bool {
 //   - abort():  discard the buffered output and drop every subsequent write, so
 //     a failed prefill can never let decode emit a (possibly 200) response; the
 //     caller then writes the prefill error to the client directly.
+//   - flushTrailers(): copy post-WriteHeader trailers buffered before commit
+//     to dst. Call once after the decode goroutine exits.
 //
-// It is safe for concurrent use by the decode goroutine (Write/WriteHeader/
-// Flush) and the coordinating goroutine (commit/abort).
+// It is safe for concurrent use by the decode goroutine (Header/Write/
+// WriteHeader/Flush) and the coordinating goroutine (commit/abort).
 type deferredCommitWriter struct {
 	dst http.ResponseWriter
 
@@ -197,7 +264,12 @@ type deferredCommitWriter struct {
 	writeFailed bool
 	statusCode  int
 	header      http.Header
-	buffer      bytes.Buffer
+	// trailers stores headers written after WriteHeader or Write while buffering,
+	// such as HTTP/2 trailers copied by httputil.ReverseProxy. Keeping them out
+	// of header lets flushCommitLocked read header without racing with
+	// ReverseProxy trailer writes.
+	trailers http.Header
+	buffer   bytes.Buffer
 }
 
 func newDeferredCommitWriter() *deferredCommitWriter {
@@ -210,10 +282,17 @@ func (w *deferredCommitWriter) Header() http.Header {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	// Once decode's headers have been relayed, hand back the real writer's
-	// header map. Until then (buffering, or committed but decode hasn't emitted
-	// its header yet) collect into our own map so we can relay it verbatim.
+	// header map. After WriteHeader or Write freezes initial headers, route
+	// later writes (trailers) to trailers so header stays immutable for
+	// flushCommitLocked.
 	if w.headerFlushed {
 		return w.dst.Header()
+	}
+	if w.wroteHeader {
+		if w.trailers == nil {
+			w.trailers = make(http.Header)
+		}
+		return w.trailers
 	}
 	return w.header
 }
@@ -222,6 +301,11 @@ func (w *deferredCommitWriter) WriteHeader(statusCode int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.aborted {
+		return
+	}
+	// Informational 1xx statuses precede the final status. Recording them would
+	// freeze initial headers early and mark the response failed via isHTTPError.
+	if isInformationalStatus(statusCode) {
 		return
 	}
 	if !w.wroteHeader {
@@ -266,11 +350,12 @@ func (w *deferredCommitWriter) Write(b []byte) (int, error) {
 func (w *deferredCommitWriter) Flush() {
 	w.mu.Lock()
 	streaming := w.headerFlushed && !w.aborted
+	dst := w.dst
 	w.mu.Unlock()
 	if !streaming {
 		return
 	}
-	if f, ok := w.dst.(http.Flusher); ok {
+	if f, ok := dst.(http.Flusher); ok {
 		f.Flush()
 	}
 }
@@ -284,7 +369,7 @@ func (w *deferredCommitWriter) flushCommitLocked() {
 	}
 	dstHeader := w.dst.Header()
 	for key, values := range w.header {
-		dstHeader[key] = values
+		dstHeader[key] = slices.Clone(values)
 	}
 	status := w.statusCode
 	if status == 0 {
@@ -301,6 +386,22 @@ func (w *deferredCommitWriter) flushCommitLocked() {
 	if f, ok := w.dst.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// flushTrailers copies post-WriteHeader headers (such as HTTP/2 trailers) that
+// were buffered before commit into dst. Call only after the decode goroutine
+// exits so no concurrent Header() writes remain in flight.
+func (w *deferredCommitWriter) flushTrailers() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.headerFlushed || len(w.trailers) == 0 {
+		return
+	}
+	dstHeader := w.dst.Header()
+	for key, values := range w.trailers {
+		dstHeader[key] = append(slices.Clone(values), dstHeader[key]...)
+	}
+	clear(w.trailers)
 }
 
 // commit allows decode's response to reach dst, preserving decode's own
@@ -330,24 +431,28 @@ func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
 // abort discards buffered output and drops all future writes. It is a no-op
 // once decode's response has been relayed to the client, which the
 // concurrent-dispatch decode abort path reaches: the response is already on the
-// wire, so the caller tears the connection down instead.
-func (w *deferredCommitWriter) abort() {
+// wire, so the caller tears the connection down instead. It returns whether
+// this call discarded the response.
+func (w *deferredCommitWriter) abort() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.headerFlushed {
-		return
+	if w.headerFlushed || w.aborted {
+		return false
 	}
 	w.aborted = true
 	w.buffer.Reset()
+	return true
 }
 
 // failed reports whether decode's response carried an error status or could
 // not be relayed to the client. A status of 0 means decode wrote nothing, or
 // the writer was aborted before decode emitted a header; both count as failed.
+// Call only after the decode goroutine exits because this reads header maps
+// that decode mutates through Header() without holding w.mu.
 func (w *deferredCommitWriter) failed() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if isHTTPError(w.statusCode) || w.writeFailed || grpcframe.HasErrorStatus(w.header) {
+	if isHTTPError(w.statusCode) || w.writeFailed || grpcframe.HasErrorStatus(w.header) || grpcframe.HasErrorStatus(w.trailers) {
 		return true
 	}
 	return w.headerFlushed && grpcframe.HasErrorStatus(w.dst.Header())
@@ -460,9 +565,18 @@ func (w *responseWriterWithBuffer) WriteHeader(statusCode int) {
 		return
 	}
 
-	if w.statusCode == 0 {
+	// A 1xx precedes the final status; recording it would hide that status
+	// and fail the attempt via isHTTPError before cache_threshold is checked.
+	if w.statusCode == 0 && !isInformationalStatus(statusCode) {
 		w.statusCode = statusCode
 	}
+}
+
+// isInformationalStatus reports whether statusCode is a non-final 1xx status,
+// which net/http and httputil.ReverseProxy pass to WriteHeader before the
+// final one. 101 Switching Protocols is final.
+func isInformationalStatus(statusCode int) bool {
+	return statusCode >= http.StatusContinue && statusCode < http.StatusOK && statusCode != http.StatusSwitchingProtocols
 }
 
 func (w *responseWriterWithBuffer) Flush() {

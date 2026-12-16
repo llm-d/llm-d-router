@@ -132,8 +132,13 @@ remove incomplete revisions -> choose one covered revision
 ```
 
 When a strict revision header is already present, the plugin does not make a
-new weighted choice. It checks that the requested revision has all required
-roles and keeps only endpoints with that revision.
+new weighted choice. It keeps only endpoints with that revision. The header
+revision is not checked against this EPP's own distribution: in P/D the prefill
+EPP that chose it already checked its coverage, and the decode EPP's Pod watch
+can lag behind, for example while the revision's first prefill Pod turns Ready.
+The Director removes the configured revision header unless the Coordinator
+authenticates the forwarded value or the EPP uses `trustCaller` on an isolated
+ingress. Passthrough requests marked as unsanitized still lose the header.
 
 Coordination is enabled by default and does not add a syncer round trip during
 normal operation. The plugin calls `GetOrSet` only while it observes Pods from
@@ -164,6 +169,28 @@ A decode request without the forwarded `x-llm-d-disagg-revision` does not implem
 the supported P/D protocol. Do not rely on `GetOrSet` to coordinate separate
 prefill and decode EPPs.
 
+On shared ingress, configure Coordinator signing and EPP
+`requestHandler.trustedCallerAuth` with the same secret. Without an EPP
+verifier, the Director drops the configured revision header under `strip` and
+`reject`, even if the Coordinator signed it. Use
+`requestHandler.bodyFieldsSanitizationPolicy: trustCaller` only on isolated
+ingress that external clients cannot reach. Unsanitized passthrough requests
+still lose the revision header.
+
+- **Coordinator first.** Revision pinning continues during the upgrade. An
+  older EPP can forward the new routing proof header to a worker when the
+  downstream path leaves that header intact.
+- **EPP first.** An upgraded EPP on shared ingress drops the revision pin from
+  an older Coordinator until that Coordinator starts sending valid proofs.
+  Prefill and decode can then select different revisions during the upgrade.
+- **Rollback.** Roll back the EPPs that receive Coordinator phase requests
+  before rolling back the Coordinator. This keeps an upgraded EPP from
+  receiving phase requests from a Coordinator that sends no proof. The same
+  worker-header exposure applies while an older EPP receives proofs.
+
+An unsigned gRPC phase still hashes the wire body when attaching a routing
+proof. See [Rollout revision proofs](../../../../../../../docs/coordinator_architecture.md#rollout-revision-proofs).
+
 For this sequential P/D protocol, coordination can be disabled. Each
 logical request makes one unpinned revision choice in prefill, and the forwarded
 header pins decode to that choice:
@@ -176,6 +203,30 @@ revisionGating:
 Disabling coordination is an optional optimization. Use it only when the
 deployment cannot issue parallel E/P/D requests. When the serving topology is
 uncertain, leave `disableCoordination` unset.
+
+When every request reaching the decode EPP carries the forwarded header, the
+decode EPP makes no revision choice, so it can run the Screener in
+[`disabled`](#disabled) mode:
+
+```yaml
+- type: disaggregatedset-rollout-screener
+  parameters:
+    revisionGating:
+      mode: disabled
+```
+
+This mode watches no Pods and does not use `scope`, `requiredRoles`, or
+`affinity`, and it rejects `overflow`, so the decode EPP needs none of the
+plugins those settings reference, such as a prefill prefix-cache producer or a
+prefill concurrency guard. Leave `affinity` unset: its `sources` still declare
+request attribute dependencies in this mode. Strict filtering on the header and
+response stamping still apply.
+
+A decode EPP that also receives requests without the header, such as the
+coordinator's `conditional-decode` phase, which runs before prefill, chooses the
+revision for those requests and needs an active mode with the same
+`requiredRoles` as prefill. Its `scope` must then match the Pods of every
+required role, not only the decode pool.
 
 With revision gating active and `disableCoordination` unset, EPP fails at
 startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,
@@ -276,9 +327,9 @@ the profiles of a single EPP, on one revision.
 ## Revision Header
 
 The revision header is always strict. When a request supplies it, the Screener
-keeps only endpoints whose revision label has the requested value. With an
-active gating mode, that revision must also have a Ready Pod for every required
-role. No match fails closed.
+keeps only endpoints whose revision label has the requested value, in every
+gating mode. The required-role coverage check applies only to a revision the
+Screener chooses itself. No match fails closed.
 
 The Screener stamps the selected endpoint's revision into the same response
 header. Other label affinities, such as slice affinity, belong in a
@@ -324,7 +375,7 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes | | Selects the Pods observed for cross-role revision coverage. |
+| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
@@ -371,8 +422,9 @@ filter then rejects the request with HTTP 429 although capacity exists.
   limits stay in the guard's config, so the two cannot drift apart. Only
   endpoints in `scope` count as room.
 - The guard must fail closed: a filter that returns every endpoint when all
-  are full never shows a full revision. A `concurrency-detector` with
-  `failOpen` unset or `true` is rejected at startup.
+  are full never shows a full revision. A `utilization-detector`, or a
+  `concurrency-detector` with `failOpen` unset or `true`, is rejected at
+  startup.
 - Nothing is stored: the next request is drawn again as usual, so only the
   overflowed request leaves the drawn revision.
 - When no revision has room, the drawn revision is kept. A strict revision

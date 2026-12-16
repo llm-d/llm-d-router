@@ -24,6 +24,7 @@ import (
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/testing/protocmp"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -147,28 +148,13 @@ func buildRouteResponse(endpoint, targetModel, prompt string, priority int, stre
 	}
 	j, _ := json.Marshal(bodyMap)
 
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint, j,
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-			Key:      reqcommon.RequestIDHeaderKey,
-			RawValue: []byte("test-request-id"),
-		}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, j)
 }
 
 func buildGRPCRouteResponse(endpoint, prompt, methodName string, stream bool) []*extProcPb.ProcessingResponse {
 	j, _ := fwkepp.CreateGrpcPayload(fwkepp.GRPCRequestProto(prompt, methodName, stream))
 
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint, j,
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-			Key:      reqcommon.RequestIDHeaderKey,
-			RawValue: []byte("test-request-id"),
-		}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: ":path", RawValue: []byte(methodName)}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, j)
 }
 
 // ExpectRouteTo asserts that the request was successfully routed to the specified endpoint and that the body was
@@ -185,14 +171,7 @@ func ExpectRouteToWithStream(endpoint, targetModel, prompt string, priority int)
 // ExpectPassthroughRouteTo asserts that the request was successfully routed to the specified endpoint and that the body was
 // not parsed.
 func ExpectPassthroughRouteTo(endpoint string, rawBytes []byte) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint, rawBytes,
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-			Key:      reqcommon.RequestIDHeaderKey,
-			RawValue: []byte("test-request-id"),
-		}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, rawBytes)
 }
 
 // ExpectGRPCRouteTo asserts that the request was successfully routed to the specified endpoint.
@@ -208,32 +187,48 @@ func ExpectGRPCRouteToWithStream(endpoint, prompt, method string) []*extProcPb.P
 // ExpectReject asserts that the EPP immediately rejected the request with the given code and message,
 // serialized in the OpenAI error envelope.
 func ExpectReject(code envoyTypePb.StatusCode, msg string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewImmediateErrorResponse(code, openAIErrorBody(code, msg), jsonContentTypeHeader())
+	return withGRPCStatus(code, fwkepp.NewImmediateErrorResponse(code, openAIErrorBody(code, msg), jsonContentTypeHeader()))
 }
 
 // ExpectRejectWithDropReason asserts that the EPP immediately rejected the request with the given code
 // and message, and that the response carries the drop-reason header.
 func ExpectRejectWithDropReason(code envoyTypePb.StatusCode, msg string, reason errcommon.RequestDroppedReason) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewImmediateErrorResponse(code, openAIErrorBody(code, msg), jsonContentTypeHeader(),
+	return withGRPCStatus(code, fwkepp.NewImmediateErrorResponse(code, openAIErrorBody(code, msg), jsonContentTypeHeader(),
 		&envoyCorev3.HeaderValueOption{
 			Header: &envoyCorev3.HeaderValue{
 				Key:      errcommon.RequestDroppedReasonHeaderKey,
 				RawValue: []byte(reason),
 			},
-		})
+		}))
 }
 
 // ExpectRejectNoEndpoints asserts that the EPP rejected the request because no endpoint can serve it.
 // The error message is left empty; set ignoreErrorMessage on the test case.
 func ExpectRejectNoEndpoints() []*extProcPb.ProcessingResponse {
 	code := envoyTypePb.StatusCode_ServiceUnavailable
-	return fwkepp.NewImmediateErrorResponse(code, openAIErrorBody(code, ""), jsonContentTypeHeader(),
+	return withGRPCStatus(code, fwkepp.NewImmediateErrorResponse(code, openAIErrorBody(code, ""), jsonContentTypeHeader(),
 		&envoyCorev3.HeaderValueOption{
 			Header: &envoyCorev3.HeaderValue{
 				Key:      errcommon.RequestDroppedReasonHeaderKey,
 				RawValue: []byte(errcommon.RequestDroppedReasonNoEndpoints),
 			},
-		})
+		}))
+}
+
+// rejectGRPCStatus is the gRPC status the EPP sets on a rejection, by HTTP status.
+var rejectGRPCStatus = map[envoyTypePb.StatusCode]codes.Code{
+	envoyTypePb.StatusCode_BadRequest:          codes.InvalidArgument,
+	envoyTypePb.StatusCode_Forbidden:           codes.PermissionDenied,
+	envoyTypePb.StatusCode_TooManyRequests:     codes.ResourceExhausted,
+	envoyTypePb.StatusCode_InternalServerError: codes.Internal,
+	envoyTypePb.StatusCode_ServiceUnavailable:  codes.Unavailable,
+}
+
+func withGRPCStatus(code envoyTypePb.StatusCode, resps []*extProcPb.ProcessingResponse) []*extProcPb.ProcessingResponse {
+	if grpcCode, ok := rejectGRPCStatus[code]; ok {
+		resps[0].GetImmediateResponse().GrpcStatus = &extProcPb.GrpcStatus{Status: uint32(grpcCode)}
+	}
+	return resps
 }
 
 // errorBodyOption compares immediate response bodies without error.message, so the rest of the
@@ -262,6 +257,8 @@ func openAIErrorBody(code envoyTypePb.StatusCode, msg string) string {
 	switch code {
 	case envoyTypePb.StatusCode_BadRequest:
 		errType = "invalid_request_error"
+	case envoyTypePb.StatusCode_Forbidden:
+		errType = "permission_error"
 	case envoyTypePb.StatusCode_TooManyRequests:
 		errType = "rate_limit_error"
 	}
@@ -280,7 +277,7 @@ type openAIErrorFields struct {
 // ExpectRejectAnthropic asserts that the EPP immediately rejected a Messages API request with the
 // given code and message, serialized in the Anthropic error envelope.
 func ExpectRejectAnthropic(code envoyTypePb.StatusCode, msg string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewImmediateErrorResponse(code, anthropicErrorBody(code, msg), jsonContentTypeHeader())
+	return withGRPCStatus(code, fwkepp.NewImmediateErrorResponse(code, anthropicErrorBody(code, msg), jsonContentTypeHeader()))
 }
 
 func anthropicErrorBody(code envoyTypePb.StatusCode, msg string) string {
@@ -319,16 +316,12 @@ func ExpectBufferResp(body string, contentType string) []*extProcPb.ProcessingRe
 			Key:      "x-went-into-resp-headers",
 			RawValue: []byte("true"),
 		}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-			Key:      "content-type",
-			RawValue: []byte(contentType),
-		}},
 	)
 }
 
 // ExpectStreamResp asserts that the EPP streams the response chunks (pass-through).
 // It constructs a sequence of:
-// 1. ResponseHeaders (with "x-went-into-resp-headers" and "text/event-stream")
+// 1. ResponseHeaders (with "x-went-into-resp-headers")
 // 2. ResponseBody chunks (with EndOfStream=true on the final chunk)
 func ExpectStreamResp(chunks ...string) []*extProcPb.ProcessingResponse {
 	res := make([]*extProcPb.ProcessingResponse, 0, 1+len(chunks))
@@ -337,11 +330,6 @@ func ExpectStreamResp(chunks ...string) []*extProcPb.ProcessingResponse {
 			Key:      "x-went-into-resp-headers",
 			RawValue: []byte("true"),
 		}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-			Key:      "content-type",
-			RawValue: []byte("text/event-stream"),
-		}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{Key: "status", RawValue: []byte("200")}},
 	))
 
 	// 2. The Body Chunk Frames
@@ -358,10 +346,6 @@ func ExpectGRPCStreamResp(chunks ...string) []*extProcPb.ProcessingResponse {
 		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
 			Key:      "x-went-into-resp-headers",
 			RawValue: []byte("true"),
-		}},
-		&envoyCorev3.HeaderValueOption{Header: &envoyCorev3.HeaderValue{
-			Key:      "content-type",
-			RawValue: []byte("application/grpc"),
 		}},
 	))
 
@@ -433,11 +417,11 @@ func commonTestCases(prio func(int) int) []testCase {
 		{
 			name: "request missing model field",
 			requests: fwkepp.ReqRaw(
-				map[string]string{"content-type": "application/json"},
+				map[string]string{"content-type": "application/json", reqcommon.RequestIDHeaderKey: "test-request-id"},
 				`{"prompt":"hello world"}`,
 			),
 			wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-				"model not found in request body"),
+				"model not found in request body (request_id: test-request-id)"),
 		},
 	}
 }

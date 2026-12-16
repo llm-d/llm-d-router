@@ -18,11 +18,108 @@ package pipeline
 
 import (
 	"net/http"
+	"net/url"
 	"testing"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
+
+func TestPhaseRequestHeaders_DropsClientRoutingMetadataBeforeCapture(t *testing.T) {
+	const custom = "x-rollout-revision"
+	rc := &RequestContext{
+		OriginalHeaders: http.Header{
+			http.CanonicalHeaderKey(custom):                                {"client-value"},
+			http.CanonicalHeaderKey(reqcommon.TrustedRoutingAuthHeaderKey): {"client-value"},
+		},
+		forwardResponseHeaders: map[string]struct{}{custom: {}},
+	}
+
+	headers := rc.PhaseRequestHeaders()
+
+	if _, ok := headers[custom]; ok {
+		t.Fatalf("reserved header %s forwarded from client: %v", custom, headers)
+	}
+	if _, ok := headers[reqcommon.TrustedRoutingAuthHeaderKey]; ok {
+		t.Fatalf("client-supplied %s forwarded: %v", reqcommon.TrustedRoutingAuthHeaderKey, headers)
+	}
+}
+
+func TestPhaseRequestHeaders_EncodesCapturedForwardableHeaders(t *testing.T) {
+	const custom = "x-rollout-revision"
+	const revision = "ready-revision"
+	rc := &RequestContext{
+		forwardResponseHeaders: map[string]struct{}{
+			custom:                                   {},
+			reqcommon.DisaggregatedRevisionHeaderKey: {},
+		},
+	}
+	rc.CaptureResponseHeaders(http.Header{
+		http.CanonicalHeaderKey(custom):                                   {revision},
+		http.CanonicalHeaderKey(reqcommon.DisaggregatedRevisionHeaderKey): {revision},
+	})
+
+	headers := rc.PhaseRequestHeaders()
+
+	want := url.Values{custom: {revision}, reqcommon.DisaggregatedRevisionHeaderKey: {revision}}
+	for name := range want {
+		if got := headers[name]; got != revision {
+			t.Fatalf("%s = %q, want %q", name, got, revision)
+		}
+	}
+	if got := headers[reqcommon.TrustedRoutingAuthHeaderKey]; got != want.Encode() {
+		t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, want.Encode())
+	}
+}
+
+func TestPhaseRequestHeaders_ExcludesNonForwardableDownstreamHeaders(t *testing.T) {
+	const custom = "x-rollout-revision"
+	tests := []struct {
+		name        string
+		downstream  map[string]string
+		wantRouting string
+	}{
+		{
+			name: "mixed",
+			downstream: map[string]string{
+				custom:                        "ready-revision",
+				"connection":                  "close",
+				reqcommon.EPPProfileHeaderKey: "decode",
+			},
+			wantRouting: url.Values{custom: {"ready-revision"}}.Encode(),
+		},
+		{
+			name: "none_forwardable",
+			downstream: map[string]string{
+				"connection":                  "close",
+				reqcommon.EPPProfileHeaderKey: "decode",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rc := &RequestContext{downstreamHeaders: tt.downstream}
+
+			headers := rc.PhaseRequestHeaders()
+
+			for _, name := range []string{"connection", reqcommon.EPPProfileHeaderKey} {
+				if _, ok := headers[name]; ok {
+					t.Fatalf("non-forwardable %s forwarded: %v", name, headers)
+				}
+			}
+			got, ok := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+			if tt.wantRouting == "" {
+				if ok {
+					t.Fatalf("%s = %q, want absent", reqcommon.TrustedRoutingAuthHeaderKey, got)
+				}
+				return
+			}
+			if got != tt.wantRouting {
+				t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, tt.wantRouting)
+			}
+		})
+	}
+}
 
 func TestForwardedHeaders_NormalizesKeysToLowercase(t *testing.T) {
 	rc := &RequestContext{
@@ -101,6 +198,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 			"X-Llm-D-Pin-Host-Port":                  {"10.0.3.7:8000"},
 			"Prefer":                                 {"if-available"},
 			"X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port": {"10.0.0.9:7777"},
+			"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
 			"X-Request-Id":                           {"abc-123"},
 			"Authorization":                          {"Bearer token"},
 		},
@@ -108,7 +206,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 
 	out := rc.ForwardedHeaders()
 
-	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "prefer", routing.KVCachePrefillHeader} {
+	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "prefer", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader} {
 		if _, ok := out[name]; ok {
 			t.Fatalf("%s should not be forwarded: %v", name, out)
 		}
@@ -152,19 +250,40 @@ func TestForwardedHeaders_ExcludesClientSuppliedPeerTopology(t *testing.T) {
 func TestStripInternalHeaders(t *testing.T) {
 	headers := http.Header{
 		"X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port": {"10.0.0.9:7777"},
+		"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
 		"X-Llm-D-Peer-Topology":                  {"host=spoofed"},
+		"X-Llm-D-Unsanitized-Body":               {"true"},
+		"X-Llm-D-Trusted-Caller-Auth":            {"v1=1764878400.deadbeef"},
 		"X-Request-Id":                           {"abc-123"},
 	}
 
 	StripInternalHeaders(headers)
 
-	for _, name := range []string{routing.KVCachePrefillHeader, reqcommon.PeerTopologyHeaderKey} {
+	for _, name := range []string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey} {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s should be stripped: %v", name, headers)
 		}
 	}
 	if got := headers.Get("x-request-id"); got != "abc-123" {
 		t.Errorf("x-request-id = %q, want %q", got, "abc-123")
+	}
+}
+
+func TestForwardedHeaders_ExcludesTrustedCallerAuth(t *testing.T) {
+	rc := &RequestContext{
+		OriginalHeaders: http.Header{
+			"X-Llm-D-Trusted-Caller-Auth": {"v1=1764878400.deadbeef"},
+			"X-Keep":                      {"kept"},
+		},
+	}
+
+	out := rc.ForwardedHeaders()
+
+	if _, ok := out[reqcommon.TrustedCallerAuthHeaderKey]; ok {
+		t.Fatalf("%s should not be forwarded: %v", reqcommon.TrustedCallerAuthHeaderKey, out)
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
 	}
 }
 
@@ -180,5 +299,47 @@ func TestForwardedHeaders_UsesRevisionDecisionIDWithoutOriginalHeaders(t *testin
 	out := rc.ForwardedHeaders()
 	if got := out[reqcommon.RevisionDecisionIDHeaderKey]; got != rc.RevisionDecisionID {
 		t.Errorf("revision decision ID = %q, want %q", got, rc.RevisionDecisionID)
+	}
+}
+
+func TestForwardedHeaders_ExcludesConnectionNominatedHeaders(t *testing.T) {
+	rc := &RequestContext{
+		OriginalHeaders: http.Header{
+			"Connection":   {"keep-alive, X-Hop-Secret, x-second-hop"},
+			"X-Hop-Secret": {"secret"},
+			"X-Second-Hop": {"drop"},
+			"X-Keep":       {"kept"},
+		},
+	}
+
+	out := rc.ForwardedHeaders()
+
+	for _, excluded := range []string{"connection", "x-hop-secret", "x-second-hop"} {
+		if _, ok := out[excluded]; ok {
+			t.Errorf("header %q should be excluded: %v", excluded, out)
+		}
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
+	}
+}
+
+func TestStripHopByHopHeaders_RemovesConnectionNominatedHeaders(t *testing.T) {
+	headers := http.Header{
+		"Connection":       {"X-Hop-Secret, keep-alive"},
+		"Proxy-Connection": {"keep-alive"},
+		"X-Hop-Secret":     {"secret"},
+		"X-Keep":           {"kept"},
+	}
+
+	StripHopByHopHeaders(headers)
+
+	for _, excluded := range []string{"Connection", "Proxy-Connection", "X-Hop-Secret"} {
+		if got := headers.Values(excluded); len(got) != 0 {
+			t.Errorf("%s should be stripped: %v", excluded, headers)
+		}
+	}
+	if got := headers.Get("x-keep"); got != "kept" {
+		t.Errorf("X-Keep = %q, want %q", got, "kept")
 	}
 }

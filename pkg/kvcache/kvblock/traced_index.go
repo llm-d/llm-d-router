@@ -45,6 +45,18 @@ func NewTracedIndex(next Index) Index {
 	return t
 }
 
+// WithoutTracing returns the index NewTracedIndex wrapped, or index itself
+// when it is not a traced index.
+func WithoutTracing(index Index) Index {
+	switch t := index.(type) {
+	case *tracedWalker:
+		return t.next
+	case *tracedIndex:
+		return t.next
+	}
+	return index
+}
+
 // WalkKeys forwards the walk under a span reporting the keys requested and
 // the keys present.
 func (t *tracedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHash,
@@ -72,7 +84,7 @@ func (t *tracedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	return nil
 }
 
-func (t *tracedIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry) error {
+func (t *tracedIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	tracer := tracing.Tracer(TracerScope)
 	ctx, span := tracer.Start(ctx, "index_add",
 		trace.WithSpanKind(trace.SpanKindInternal),
@@ -86,7 +98,7 @@ func (t *tracedIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHa
 		semconv.LLMDKVCacheIndexAddDeviceTierCount(deviceTierCount(entries)),
 	)
 
-	err := t.next.Add(ctx, engineKeys, requestKeys, entries)
+	err := t.next.Add(ctx, engineKeys, requestKeys, entries, geometry...)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return err
@@ -159,6 +171,10 @@ func (t *tracedIndex) Lookup(
 
 func (t *tracedIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error) {
 	return t.next.GetRequestKey(ctx, engineKey)
+}
+
+func (t *tracedIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	return t.next.GetRequestKeys(ctx, engineKeys)
 }
 
 func (t *tracedIndex) Clear(ctx context.Context, podIdentifier string) error {

@@ -32,6 +32,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/go-logr/logr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
@@ -107,7 +108,7 @@ var errForceStreamUnreadable = errors.New("force-stream: upstream stream unreada
 
 // errForceStreamTruncated marks a forced stream that ended with a clean EOF before
 // any terminal marker: no data: [DONE] line and no shape terminal (a Responses
-// terminal event or a choice finish_reason). The reassembly would look complete
+// terminal event or a finish_reason on every choice). The reassembly would look complete
 // but omit the cut-off tail, so the request falls back to the pass-through rather
 // than return a truncated reply as a 200. It is handled like errForceStreamUnreadable.
 var errForceStreamTruncated = errors.New("force-stream: upstream stream ended before a terminal marker")
@@ -123,26 +124,6 @@ var errForceStreamTruncated = errors.New("force-stream: upstream stream ended be
 // dropping it from a forced reply. Nothing has reached the client, so it is
 // handled like errForceStreamUnreadable.
 var errForceStreamLossyFrame = errors.New("force-stream: stream carried data the reassembler drops; falling back to pass-through")
-
-// Fields of an error frame a pod streams after its 200 headers. The vLLM and
-// SGLang chat and completions streams send the OpenAI envelope, an error object
-// holding the HTTP status as code, and then [DONE]. The Responses API's error
-// event and the Anthropic Messages error event carry type "error" instead.
-const (
-	eventTypeError = "error"
-	fieldError     = "error"
-	fieldCode      = "code"
-)
-
-// isErrorFrame reports whether a data frame is a streamed error rather than a
-// piece of the reply.
-func isErrorFrame(frame map[string]any) bool {
-	if frame[reqcommon.FieldType] == eventTypeError {
-		return true
-	}
-	_, ok := frame[fieldError].(map[string]any)
-	return ok
-}
 
 // forceStreamUpstreamError marks a forced stream that carried an error frame.
 // The pod has answered the request, so the decode step forwards payload, the
@@ -160,26 +141,47 @@ func (e *forceStreamUpstreamError) Error() string {
 	return fmt.Sprintf("force-stream: upstream streamed an error (HTTP %d)", e.status)
 }
 
-// sseDataPrefix and sseDoneMarker delimit the SSE frames the upstream streams.
-// Each data line carries one JSON object; the stream ends with data: [DONE].
-// sseDataPrefix drops the trailing space reqcommon.SSEDataPrefix carries so it
-// matches both "data:" and "data: " framings (ssePayload trims the remainder); it
-// is derived from the shared constant so the two cannot diverge.
-var (
-	sseDataPrefix = bytes.TrimRight([]byte(reqcommon.SSEDataPrefix), " ")
-	sseDoneMarker = []byte(reqcommon.SSEDoneMarker)
-)
+// EnableForceStream turns on force-streaming for every step in steps that
+// supports it (decode and conditional-decode), sharing one budget built from the
+// pipeline's force_stream_buffer_size and force_stream_max_request_size. An
+// empty size takes its default. A size that fails validation is an error, so a
+// mistyped budget fails config load; with no steps it only validates the sizes.
+func EnableForceStream(steps []pipeline.Step, bufferSize, maxRequestSize string) error {
+	budget, err := parseForceStreamBudget(bufferSize, maxRequestSize)
+	if err != nil {
+		return err
+	}
+	for _, step := range steps {
+		if fs, ok := step.(forceStreamer); ok {
+			fs.enableForceStream(budget)
+		}
+	}
+	return nil
+}
+
+// forceStreamer is a step that can force-stream, given the shared budget.
+type forceStreamer interface {
+	enableForceStream(*forceStreamBudget)
+}
+
+// rejectForceStreamParams returns an error if params sets a force-stream key.
+// They are pipeline settings, so a step-level value would otherwise be ignored
+// and the step would not force-stream.
+func rejectForceStreamParams(step string, params map[string]any) error {
+	for _, key := range []string{ParamForceStream, ParamForceStreamBufferSize, ParamForceStreamMaxRequestSize} {
+		if _, ok := params[key]; ok {
+			return fmt.Errorf("%s: %s is not a step parameter; set pipeline.%s", step, key, key)
+		}
+	}
+	return nil
+}
 
 // parseForceStreamBudget reads force_stream_buffer_size into a byte budget,
 // applying defaultForceStreamBufferSize when the operator leaves it unset. The
 // value is a human-readable size ("512MiB", "1GiB"); a string that fails to
 // parse, is zero, or exceeds int64 is a configuration error rather than a silent
 // fallback, so a mistyped budget fails config load instead of running a default.
-func parseForceStreamBudget(params map[string]any) (*forceStreamBudget, error) {
-	sizeStr, err := paramString(params, ParamForceStreamBufferSize)
-	if err != nil {
-		return nil, err
-	}
+func parseForceStreamBudget(sizeStr, perRequestStr string) (*forceStreamBudget, error) {
 	if sizeStr == "" {
 		sizeStr = defaultForceStreamBufferSize
 	}
@@ -198,7 +200,7 @@ func parseForceStreamBudget(params map[string]any) (*forceStreamBudget, error) {
 		return nil, fmt.Errorf("%s: %q does not exceed the %d-byte reply-envelope overhead, so no request could buffer output", ParamForceStreamBufferSize, sizeStr, forceStreamBaseOverheadBytes)
 	}
 
-	perRequest, err := parseForceStreamPerRequest(params, budgetMax)
+	perRequest, err := parseForceStreamPerRequest(perRequestStr, budgetMax)
 	if err != nil {
 		return nil, err
 	}
@@ -213,11 +215,7 @@ func parseForceStreamBudget(params map[string]any) (*forceStreamBudget, error) {
 // shared budget: a cap at or below the envelope overhead would force-stream
 // nothing, and one above the budget could never bind, so either fails config load
 // rather than silently degrading.
-func parseForceStreamPerRequest(params map[string]any, budgetMax int64) (int64, error) {
-	sizeStr, err := paramString(params, ParamForceStreamMaxRequestSize)
-	if err != nil {
-		return 0, err
-	}
+func parseForceStreamPerRequest(sizeStr string, budgetMax int64) (int64, error) {
 	if sizeStr == "" {
 		if budgetMax < defaultForceStreamMaxRequestBytes {
 			return budgetMax, nil
@@ -255,22 +253,39 @@ func parseForceStreamPerRequest(params map[string]any, budgetMax int64) (int64, 
 // request adds its echoed body on top (see responsesEchoBytes). The estimate reserves n completions, each tokenLimit
 // tokens, plus the reply envelope; over-reserving only sends more requests to the
 // pass-through, never past the budget.
-func (s *DecodeStep) estimateReservation(reqCtx *pipeline.RequestContext) (int64, bool) {
+func (b *forceStreamBudget) estimateReservation(reqCtx *pipeline.RequestContext) (int64, bool) {
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	tokenLimit, ok := reqcommon.OutputTokenLimit(reqCtx.Body, apiType)
+	return b.reservationFor(int64(reqcommon.OutputChoiceCount(reqCtx.Body, apiType)), int64(tokenLimit), ok)
+}
 
-	maxBytes := s.budget.perRequestMax
+// estimateVLLMReservation is estimateReservation for a vLLM gRPC request, whose
+// stopping.max_new_tokens and sampling.num_sequences stand in for the token limit
+// and n. Each token is charged two units: the merge counts frame payloads, and a
+// stream of one token per frame repeats up to 15 bytes of protobuf framing, index,
+// num_tokens and a varint token id next to the token's text.
+func (b *forceStreamBudget) estimateVLLMReservation(req *vllmwire.Request) (int64, bool) {
+	n := int64(1)
+	if seqs, ok := req.NumSequences(); ok && seqs > 0 {
+		n = int64(seqs)
+	}
+	tokenLimit, ok := req.MaxNewTokens()
+	// proto3 max_new_tokens 0 means the server default, not a zero limit.
+	return b.reservationFor(n, 2*int64(tokenLimit), ok && tokenLimit > 0)
+}
+
+func (b *forceStreamBudget) reservationFor(n, tokenLimit int64, hasLimit bool) (int64, bool) {
+	maxBytes := b.perRequestMax
 	// parseForceStreamPerRequest rejects a cap at or below the envelope overhead,
-	// so contentBudget is always positive once the step is built.
+	// so contentBudget is always positive once the budget is built.
 	contentBudget := maxBytes - forceStreamBaseOverheadBytes
 
-	n := reqcommon.OutputChoiceCount(reqCtx.Body, apiType)
-	tokenLimit, ok := reqcommon.OutputTokenLimit(reqCtx.Body, apiType)
-	if !ok {
+	if !hasLimit {
 		// No declared limit, so reserve the whole per-request budget and let the
 		// ceiling abort a reply that runs past it. The choice count is still
 		// guarded: each choice the reassembler keeps is charged its envelope
 		// overhead, so an n the cap cannot hold at that rate is refused.
-		if int64(n) > contentBudget/forceStreamPerChoiceOverheadBytes {
+		if n > contentBudget/forceStreamPerChoiceOverheadBytes {
 			return 0, false
 		}
 		return maxBytes, true
@@ -279,14 +294,14 @@ func (s *DecodeStep) estimateReservation(reqCtx *pipeline.RequestContext) (int64
 	// Each guard below both enforces the budget ceiling and keeps the following
 	// multiplication inside int64: a client-supplied tokenLimit or n large
 	// enough to overflow first exceeds contentBudget here and returns false.
-	if int64(tokenLimit) > (contentBudget-forceStreamPerChoiceOverheadBytes)/forceStreamBytesPerToken {
+	if tokenLimit > (contentBudget-forceStreamPerChoiceOverheadBytes)/forceStreamBytesPerToken {
 		return 0, false
 	}
-	perChoice := int64(tokenLimit)*forceStreamBytesPerToken + forceStreamPerChoiceOverheadBytes
-	if int64(n) > contentBudget/perChoice {
+	perChoice := tokenLimit*forceStreamBytesPerToken + forceStreamPerChoiceOverheadBytes
+	if n > contentBudget/perChoice {
 		return 0, false
 	}
-	return int64(n)*perChoice + forceStreamBaseOverheadBytes, true
+	return n*perChoice + forceStreamBaseOverheadBytes, true
 }
 
 // responsesEchoBytes is the share of a forced request's reservation set aside for
@@ -295,11 +310,84 @@ func (s *DecodeStep) estimateReservation(reqCtx *pipeline.RequestContext) (int64
 // the others. It is reserved from the shared budget but not bounded by the
 // per-request cap, which caps the generated part only, so a large tool list does
 // not on its own keep a request from being force-streamed.
-func responsesEchoBytes(shape sseShape, bodyBytes []byte) int64 {
+func responsesEchoBytes(shape sseShape, bodyLen int64) int64 {
 	if shape != sseShapeResponses {
 		return 0
 	}
-	return int64(len(bodyBytes))
+	return bodyLen
+}
+
+// forceStreamLeg is what differs between the steps that force-stream: the step
+// name their errors and metrics carry, the upstream label of the call, headers
+// added to the forced request, and onResponse, which inspects the response
+// headers before anything is read (conditional-decode reads its probe outcome
+// there). An onResponse error is returned as is, with nothing written.
+type forceStreamLeg struct {
+	step       string
+	upstream   string
+	headers    map[string]string
+	onResponse func(*http.Response) error
+}
+
+// tryForceStream force-streams reqCtx's request with body, the step's prepared
+// request body, if it can. Its result is a decline or fallback outcome, so the
+// caller sends body through its pass-through and records result when that
+// counts; sent reports whether the forced request was sent. An empty result
+// means the forced attempt is done: err is nil once the forced reply is
+// written, and otherwise the onResponse error or the error to return. The
+// terminal outcomes (forced, error_upstream, error_transport) are recorded here.
+func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, leg forceStreamLeg,
+	reqCtx *pipeline.RequestContext, body map[string]any, shape sseShape, parity *parityCheck) (result string, sent bool, err error) {
+	if forceStreamLossy(shape, body) {
+		return coordmetrics.ForceStreamResultFallbackUnsupported, false, nil
+	}
+	generated, ok := budget.estimateReservation(reqCtx)
+	if !ok {
+		return coordmetrics.ForceStreamResultFallbackUnbounded, false, nil
+	}
+	// The forced body is built before the reservation because the Responses
+	// reservation includes its size (see responsesEchoBytes).
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(forceStreamBody(body, shape))
+	if err != nil {
+		return "", false, fmt.Errorf("%s: force-stream marshal: %w", leg.step, err)
+	}
+	bodyLen := reqcommon.SegmentsLen(bodySegments)
+	reserved := generated + responsesEchoBytes(shape, bodyLen)
+	if !budget.tryReserve(leg.step, reserved) {
+		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
+	}
+	err = executeForceStream(ctx, logger, gwClient, budget, leg, reqCtx, shape, bodySegments, bodyLen, generated, reserved, parity)
+	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
+		// The attempt failed with nothing written to the client, so the caller's
+		// pass-through re-sends the request and the pod may run it twice.
+		return fallback, true, nil
+	}
+	return "", true, err
+}
+
+// forceStreamFallbackResult classifies a force-stream error as fallback-eligible,
+// returning the outcome label to record when the request takes the pass-through. It
+// leaves the client uncommitted, so the caller may fall back; nil (a forced
+// success) and every other error are not fallbacks, so ok is false and the caller
+// returns them directly.
+func forceStreamFallbackResult(err error) (result string, ok bool) {
+	switch {
+	case errors.Is(err, errForceStreamOversize):
+		return coordmetrics.ForceStreamResultFallbackOversize, true
+	case errors.Is(err, errForceStreamUnreadable):
+		return coordmetrics.ForceStreamResultFallbackUnreadable, true
+	case errors.Is(err, errForceStreamLossyFrame):
+		// Its own label: unlike fallback_unsupported, which declines before any
+		// upstream call, the pod already ran one attempt, and a non-replay-safe
+		// handoff makes the fallback recompute the prompt.
+		return coordmetrics.ForceStreamResultFallbackLossyFrame, true
+	case errors.Is(err, errForceStreamCeiling):
+		// A ceiling abort falls back like the others; it keeps the error_ceiling
+		// label so the byte-estimate shortfall stays visible for alerting.
+		return coordmetrics.ForceStreamResultErrorCeiling, true
+	default:
+		return "", false
+	}
 }
 
 // executeForceStream sends the forced body upstream, reassembles the streamed
@@ -309,59 +397,87 @@ func responsesEchoBytes(shape sseShape, bodyBytes []byte) int64 {
 //
 // Nothing reaches the client until the whole response is buffered, so every error
 // before the reply is written leaves the client uncommitted. A transport failure
-// returns a plain error and the server answers a clean 5xx; an upstream 4xx/5xx,
-// or an error frame streamed after the 200, is forwarded and reported with
-// UpstreamStreamedError so the server does not overwrite it. The fallback
-// sentinels (ceiling, oversize, lossy-frame, unreadable, truncated) instead return
-// so decode runs the pass-through, which can still serve the request or preserve a
-// field the fold would drop. A reply that fails to reach the client is a failure,
-// not a forced success (see writeForcedResponse).
-func (s *DecodeStep) executeForceStream(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, shape sseShape, bodyBytes []byte, generated, reserved int64, parity *parityCheck) error {
-	defer s.budget.release(reserved)
+// returns an unwritten error and the server answers a clean 5xx; an upstream
+// 4xx/5xx, or an error frame streamed after the 200, is forwarded and reported
+// with UpstreamStreamedError so the server does not overwrite it. The fallback
+// sentinels (ceiling, oversize, lossy-frame, unreadable, truncated) instead
+// return so the step runs its pass-through, which can still serve the request or
+// preserve a field the fold would drop. A reply that fails to reach the client is
+// a failure, not a forced success (see writeForcedResponse).
+func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.Client, budget *forceStreamBudget, leg forceStreamLeg,
+	reqCtx *pipeline.RequestContext, shape sseShape, bodySegments [][]byte, bodyLen, generated, reserved int64, parity *parityCheck) error {
+	defer budget.release(leg.step, reserved)
 
 	headers := forceStreamHeaders(reqCtx)
+	for k, v := range leg.headers {
+		headers[k] = v
+	}
 
 	logger.V(logutil.DEFAULT).Info("force-streaming request", "path", reqCtx.OriginalPath, "reservedBytes", reserved)
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
-		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", len(bodyBytes), "headers", httplog.RedactedHeaders(headers))
+		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", bodyLen, "headers", httplog.RedactedHeaders(headers))
 	}
 
-	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamDecode)
-	resp, err := s.gwClient.Post(ctx, reqCtx.OriginalPath, bodyBytes, headers)
-	call.Done()
+	call := coordmetrics.StartUpstreamCall(leg.upstream)
+	resp, err := gwClient.PostSegments(ctx, reqCtx.OriginalPath, bodySegments, headers)
+	call.Done(ctx)
 	if err != nil {
-		// No response headers arrived, so nothing is on the wire; a plain error
-		// lets the server answer a clean 502.
-		coordmetrics.IncForceStreamTotal(reqCtx.Model, coordmetrics.ForceStreamResultErrorTransport)
-		return fmt.Errorf("%s: force-stream request: %w", DecodeStepName, err)
+		// A round trip that failed because the client left is a cancellation, so
+		// it records no outcome.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", err)
+			return fmt.Errorf("%s: %w", leg.step, ctxErr)
+		}
+		// No response headers arrived, so nothing is on the wire; an unwritten
+		// error lets the server answer a clean 502. The status-less UpstreamError
+		// classifies it upstream_transport, as the pass-through's failure is.
+		coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorTransport)
+		return fmt.Errorf("force-stream request: %w: %w", &pipeline.UpstreamError{Step: leg.step}, err)
 	}
 	defer resp.Body.Close()
 
+	if leg.onResponse != nil {
+		if err := leg.onResponse(resp); err != nil {
+			return err
+		}
+	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		coordmetrics.IncForceStreamTotal(reqCtx.Model, coordmetrics.ForceStreamResultErrorUpstream)
-		return forwardUpstreamError(reqCtx, resp)
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+		// A 5xx whose body read fails before any byte is a transport failure, as
+		// it is on the pass-through (see gateway.CheckServerErrorBody).
+		if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 && readErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", readErr)
+				return fmt.Errorf("%s: %w", leg.step, ctxErr)
+			}
+			coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorTransport)
+			return fmt.Errorf("force-stream response body: %w: %w", &pipeline.UpstreamError{Step: leg.step}, readErr)
+		}
+		coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorUpstream)
+		return forwardUpstreamError(logger, leg.step, reqCtx, resp, respBody)
 	}
 
 	n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 	reassembler := newSSEReassembler(shape, n)
 	upstreamHeader := resp.Header
-	if err := scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyBytes)); err != nil {
+	if err := scanForcedResponse(resp.Body, reassembler, generated, responsesEchoBytes(shape, bodyLen)); err != nil {
 		var upstreamErr *forceStreamUpstreamError
 		switch {
 		case errors.As(err, &upstreamErr):
-			coordmetrics.IncForceStreamTotal(reqCtx.Model, coordmetrics.ForceStreamResultErrorUpstream)
+			coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorUpstream)
 			copyUpstreamHeaders(reqCtx.ResponseWriter.Header(), upstreamHeader)
-			return writeUpstreamError(reqCtx, upstreamErr.status, reqcommon.ContentTypeJSON, upstreamErr.payload)
+			return writeUpstreamError(leg.step, reqCtx, upstreamErr.status, reqcommon.ContentTypeJSON, upstreamErr.payload)
 		case errors.Is(err, errForceStreamCeiling):
-			// decode records error_ceiling and runs the pass-through. A buffered reply
-			// past its reservation usually means the per-token byte estimate came up
-			// short, not that the pod ignored the limit, so falling back serves the
-			// reply rather than failing a conforming request; nothing reached the
-			// client, so the fallback is available here as it is for oversize.
+			// The step records error_ceiling and runs its pass-through. A buffered
+			// reply past its reservation usually means the per-token byte estimate
+			// came up short, not that the pod ignored the limit, so falling back
+			// serves the reply rather than failing a conforming request; nothing
+			// reached the client, so the fallback is available here as it is for
+			// oversize.
 		case errors.Is(err, errForceStreamOversize):
-			// decode records fallback_oversize and runs the pass-through.
+			// The step records fallback_oversize and runs its pass-through.
 		case errors.Is(err, errForceStreamLossyFrame):
-			// decode records fallback_lossy_frame and runs the pass-through, which
+			// The step records fallback_lossy_frame and runs its pass-through, which
 			// preserves the field the fold would drop.
 		default:
 			// A request whose context already ended (client disconnected, or a
@@ -371,22 +487,21 @@ func (s *DecodeStep) executeForceStream(ctx context.Context, logger logr.Logger,
 			// neither counted fallback_unreadable nor re-sent.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", ctxErr)
-				return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+				return fmt.Errorf("%s: %w", leg.step, ctxErr)
 			}
 			// The upstream returned 200 but no complete reply reached the client: an
 			// unreadable stream (bad JSON, interrupted read) or one cut off before a
-			// terminal marker. Log the detail; decode records fallback_unreadable and
-			// runs the pass-through.
+			// terminal marker. Log the detail; the step records fallback_unreadable
+			// and runs its pass-through.
 			logger.Error(err, "force-stream fell back: incomplete upstream stream")
 			return errForceStreamUnreadable
 		}
-		return fmt.Errorf("%s: %w", DecodeStepName, err)
+		return fmt.Errorf("%s: %w", leg.step, err)
 	}
 
-	// The client asked for a non-streaming reply, so no include_usage was injected.
-	writer, finalize := parityResponseWriter(reqCtx, parity, false)
-	copyUpstreamHeaders(writer.Header(), upstreamHeader)
-	return writeForcedResponse(ctx, logger, reqCtx, writer, finalize, reassembler)
+	applyForcedUsage(reqCtx, parity, reassembler.usageBlock())
+	copyUpstreamHeaders(reqCtx.ResponseWriter.Header(), upstreamHeader)
+	return writeForcedResponse(ctx, logger, leg.step, reqCtx, reassembler)
 }
 
 // thinkingTypeDisabled is the Anthropic Messages thinking.type that turns
@@ -487,13 +602,16 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	}
 	// vLLM emits chat reasoning as delta.reasoning, folded into
 	// message.reasoning, which the reassembler drops. The mode is
-	// activated by chat_template_kwargs.enable_thinking or by reasoning_effort, so
-	// a chat request carrying either keeps its reasoning via the pass-through.
+	// activated by chat_template_kwargs.enable_thinking (or a boolean thinking,
+	// for the DeepSeek V3.1 and Granite 3.2 templates) or by reasoning_effort,
+	// so a chat request carrying either keeps its reasoning via the pass-through.
 	if shape == sseShapeChat {
 		if kw, ok := reqcommon.FieldValue(body, reqcommon.FieldChatTemplateKwargs); ok {
 			if kwargs, ok := kw.(map[string]any); ok {
-				if thinking, ok := kwargs[reqcommon.FieldEnableThinking].(bool); ok && thinking {
-					return true
+				for _, field := range []string{reqcommon.FieldEnableThinking, reqcommon.FieldChatTemplateThinking} {
+					if thinking, ok := kwargs[field].(bool); ok && thinking {
+						return true
+					}
 				}
 			}
 		}
@@ -517,7 +635,7 @@ func boolField(body map[string]any, field string) bool {
 	return ok && set
 }
 
-// forceStreamHeaders builds the forced decode request's forwarding headers,
+// forceStreamHeaders builds the forced request's forwarding headers,
 // matching the pass-through's (see newDecodeProxyRequest), including the peer
 // topology the EPP's topology-affinity plugins read on the decode leg.
 func forceStreamHeaders(reqCtx *pipeline.RequestContext) map[string]string {
@@ -594,11 +712,17 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 	scanner.Buffer(make([]byte, 0, initialScanBuf(frameCap)), frameCap)
 	sawDone := false
 	for scanner.Scan() {
-		payload, ok := ssePayload(scanner.Bytes())
+		payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())
 		if !ok {
 			continue
 		}
-		if bytes.Equal(payload, sseDoneMarker) {
+		// A data line carrying only whitespace is no frame, and a parse of it
+		// would read as a protocol error rather than a skip.
+		payload = bytes.TrimSpace(payload)
+		if len(payload) == 0 {
+			continue
+		}
+		if reqcommon.SSEIsDone(payload) {
 			sawDone = true
 			break
 		}
@@ -609,8 +733,8 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 		// The chat, text, and generate streams follow an error frame with [DONE],
 		// so it is caught here, before the marker could pass the partial reply off
 		// as complete.
-		if isErrorFrame(frame) {
-			return &forceStreamUpstreamError{status: upstreamErrorStatus(frame), payload: bytes.Clone(payload)}
+		if status := reqcommon.SSEPayloadErrorStatus(payload); status != 0 {
+			return &forceStreamUpstreamError{status: status, payload: bytes.Clone(payload)}
 		}
 		reassembler.add(frame)
 		if reassembler.lossyFrame {
@@ -639,8 +763,8 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 	// omitting a cut-off tail. The Responses and Messages shapes close on their own
 	// terminal event with no [DONE] line, so a terminal event is required there
 	// (terminated() keys on the captured terminal state). The other shapes accept
-	// either a finish_reason or the [DONE] marker. A stream with neither falls back
-	// rather than return a truncated reply as a 200.
+	// either a finish_reason on every choice or the [DONE] marker. A stream with
+	// neither falls back rather than return a truncated reply as a 200.
 	if reassembler.shape == sseShapeResponses || reassembler.shape == sseShapeMessages {
 		if !reassembler.terminated() {
 			return errForceStreamTruncated
@@ -651,53 +775,53 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, generated, ech
 	return nil
 }
 
-// writeForcedResponse marshals the reassembled reply and writes it as one
-// non-streaming JSON response through w, the decode step's response writer, so
-// the forced reply gets the same usage rewrite as the pass-through; finalize
-// flushes what w buffered. A marshal failure returns a plain error before any
-// write, so the server answers a clean 502.
-func writeForcedResponse(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, w http.ResponseWriter, finalize func() error, reassembler *sseReassembler) error {
-	payload, err := json.Marshal(reassembler.result())
+// writeForcedResponse encodes the reassembled reply and writes it to the client as
+// one non-streaming JSON response. An encoding failure returns a plain error
+// before any write, so the server answers a clean 502.
+func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, reassembler *sseReassembler) error {
+	payload, err := reassembler.encodeReply()
 	if err != nil {
-		return fmt.Errorf("%s: force-stream marshal response: %w", DecodeStepName, err)
+		return fmt.Errorf("%s: force-stream marshal response: %w", step, err)
 	}
 
+	w := reqCtx.ResponseWriter
 	w.Header().Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(http.StatusOK)
-	_, err = w.Write(payload)
-	if err == nil {
-		err = finalize()
-	}
-	if err != nil {
+	if _, err = w.Write(payload); err != nil {
 		// The status is committed, so nothing else can be written; the client did
 		// not receive the reply, so it is a failure, not a forced success. A
 		// client that already left is a routine cancellation, logged quietly like
 		// the pass-through's.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			logger.V(logutil.VERBOSE).Info("force-stream: client left before the reply was written", "error", ctxErr)
-			return fmt.Errorf("%s: %w", DecodeStepName, ctxErr)
+			return fmt.Errorf("%s: %w", step, ctxErr)
 		}
 		logger.Error(err, "force-stream client write incomplete")
-		return &pipeline.ResponseWrittenError{Step: DecodeStepName, StatusCode: http.StatusOK, Cause: err}
+		return &pipeline.ResponseWrittenError{Step: step, StatusCode: http.StatusOK, Cause: err}
 	}
-	coordmetrics.IncForceStreamTotal(reqCtx.Model, coordmetrics.ForceStreamResultForced)
+	coordmetrics.IncForceStreamTotal(reqCtx.Model, step, coordmetrics.ForceStreamResultForced)
 	logger.V(logutil.DEFAULT).Info("force-stream complete", "bytes", len(payload))
 	return nil
 }
 
 // forwardUpstreamError relays an upstream 4xx/5xx response to the client with
-// its status and body, matching what the non-forced pass-through would stream.
-// It returns UpstreamStreamedError so the server records the failure without
-// writing another response.
-func forwardUpstreamError(reqCtx *pipeline.RequestContext, resp *http.Response) error {
-	respBody := readErrorBody(resp.Body)
+// its status and respBody, the body the caller read, matching what the
+// non-forced pass-through would stream; a 5xx with an empty body gets the
+// pass-through's 502 (see gateway.ErrEmptyServerError). It returns
+// UpstreamStreamedError so the server records the failure without writing
+// another response.
+func forwardUpstreamError(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, resp *http.Response, respBody []byte) error {
+	if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 {
+		writeGatewayError(logger, reqCtx.ResponseWriter, reqcommon.DetectAPIType(reqCtx.OriginalPath), reqCtx.RequestID)
+		return &pipeline.UpstreamStreamedError{Step: step, StatusCode: resp.StatusCode}
+	}
 	contentType := resp.Header.Get(gateway.ContentTypeHeader)
 	if contentType == "" {
 		contentType = reqcommon.ContentTypeJSON
 	}
 	copyUpstreamHeaders(reqCtx.ResponseWriter.Header(), resp.Header)
-	return writeUpstreamError(reqCtx, resp.StatusCode, contentType, respBody)
+	return writeUpstreamError(step, reqCtx, resp.StatusCode, contentType, respBody)
 }
 
 // streamOnlyHeaders describe the event stream the forced request read rather than
@@ -727,44 +851,10 @@ func copyUpstreamHeaders(dst, src http.Header) {
 // writeUpstreamError writes an upstream error status and body to the client and
 // returns UpstreamStreamedError, so the server records the failure without
 // writing another response.
-func writeUpstreamError(reqCtx *pipeline.RequestContext, status int, contentType string, body []byte) error {
+func writeUpstreamError(step string, reqCtx *pipeline.RequestContext, status int, contentType string, body []byte) error {
 	w := reqCtx.ResponseWriter
 	w.Header().Set(gateway.ContentTypeHeader, contentType)
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
-	return &pipeline.UpstreamStreamedError{Step: DecodeStepName, StatusCode: status}
-}
-
-// upstreamErrorStatus returns the HTTP status a streamed error frame names: the
-// OpenAI envelope's numeric code, or the status of an Anthropic error type. A
-// frame naming neither (a Responses error event's code is a string such as
-// server_error) is a server error.
-func upstreamErrorStatus(frame map[string]any) int {
-	errObj, ok := frame[fieldError].(map[string]any)
-	if !ok {
-		return http.StatusInternalServerError
-	}
-	if code, ok := errObj[fieldCode].(float64); ok && code == math.Trunc(code) &&
-		code >= http.StatusBadRequest && code <= 599 {
-		return int(code)
-	}
-	if errType, ok := errObj[reqcommon.FieldType].(string); ok {
-		return reqcommon.AnthropicErrorStatus(errType)
-	}
-	return http.StatusInternalServerError
-}
-
-// ssePayload extracts the JSON payload of an SSE data line, trimming the data:
-// prefix and surrounding whitespace (including the trailing CR a CRLF stream
-// leaves). ok is false for any other line (event:, id:, comments, blanks) and
-// for a data line with an empty payload.
-func ssePayload(line []byte) ([]byte, bool) {
-	if !bytes.HasPrefix(line, sseDataPrefix) {
-		return nil, false
-	}
-	payload := bytes.TrimSpace(line[len(sseDataPrefix):])
-	if len(payload) == 0 {
-		return nil, false
-	}
-	return payload, true
+	return &pipeline.UpstreamStreamedError{Step: step, StatusCode: status}
 }

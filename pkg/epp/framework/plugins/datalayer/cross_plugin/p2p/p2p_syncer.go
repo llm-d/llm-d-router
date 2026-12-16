@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	"golang.org/x/net/netutil"
 	"golang.org/x/time/rate"
@@ -98,6 +99,7 @@ var publishStream = grpc.StreamDesc{StreamName: publishName, ClientStreams: true
 var _ fwkdl.CrossReplicaSyncer = (*P2PSyncer)(nil)
 var _ fwkdl.CoordinationChecker = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*P2PSyncer)(nil)
+var _ fwkdl.CrossReplicaPeerReader = (*P2PSyncer)(nil)
 var _ fwkdl.PeerConsumer = (*P2PSyncer)(nil)
 
 type p2pConfig struct {
@@ -114,6 +116,7 @@ type P2PSyncer struct {
 	typedName       fwkplugin.TypedName
 	replicaID       string
 	podName         string
+	listenAddress   string
 	port            string
 	stateTTL        time.Duration
 	refreshInterval time.Duration
@@ -121,6 +124,7 @@ type P2PSyncer struct {
 	ctx       context.Context
 	stop      context.CancelFunc
 	closeOnce sync.Once
+	startMu   sync.Mutex
 	listener  net.Listener
 	server    *grpc.Server
 	source    atomic.Pointer[fwkdl.PeerSource]
@@ -142,6 +146,8 @@ type P2PSyncer struct {
 	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
 	// peers holds the replicas heard from within stateTTL, at most maxPeers.
 	peers map[string]*peerState
+	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
+	version uint64
 
 	cache sync.Map
 
@@ -168,6 +174,8 @@ type sentValue struct {
 
 type receivedValue struct {
 	value      any
+	rawHash    uint64
+	rawLen     int
 	receivedAt time.Time
 }
 
@@ -177,7 +185,9 @@ type peerState struct {
 }
 
 type aggregateCacheEntry struct {
-	value any
+	value   any // nil when peers == 0
+	peers   int
+	version uint64
 }
 
 // envelope is one message from a replica: values it publishes for one state
@@ -274,29 +284,25 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if podName == "" {
 		podName = "unknown"
 	}
-	return newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
+	return newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval), nil
 }
 
-// newP2PSyncer listens on listenAddress and starts the server and the
-// maintenance loop, which stop when ctx ends. podName must match the name
-// peers discover this replica under. port is the default for peers whose
-// metadata carries none.
-func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string, stateTTL, refreshInterval time.Duration) (*P2PSyncer, error) {
-	listener, err := net.Listen("tcp", listenAddress)
-	if err != nil {
-		return nil, fmt.Errorf("p2p-syncer: listen on %s: %w", listenAddress, err)
-	}
+// newP2PSyncer returns a syncer that listens on listenAddress once Start is
+// called. The server and the maintenance loop stop when ctx ends. podName must
+// match the name peers discover this replica under. port is the default for
+// peers whose metadata carries none.
+func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string, stateTTL, refreshInterval time.Duration) *P2PSyncer {
 	ctx, stop := context.WithCancel(ctx)
 	s := &P2PSyncer{
 		typedName:       fwkplugin.TypedName{Type: P2PSyncerType, Name: name},
 		replicaID:       podName + "-" + uuid.NewString(),
 		podName:         podName,
+		listenAddress:   listenAddress,
 		port:            port,
 		stateTTL:        stateTTL,
 		refreshInterval: refreshInterval,
 		ctx:             ctx,
 		stop:            stop,
-		listener:        netutil.LimitListener(listener, maxPeers),
 		links:           map[types.NamespacedName]*peerLink{},
 		sent:            map[fwkdl.StateKey]map[string]*sentValue{},
 		specs:           map[fwkdl.StateKey]*keySpec{},
@@ -327,10 +333,30 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 			ClientStreams: true,
 		}},
 	}, s)
+	context.AfterFunc(ctx, s.close)
+	return s
+}
+
+// Start listens on the configured port and starts the server and the
+// maintenance loop. The data layer calls it when cross-replica sync starts, so
+// validating a configuration opens no port.
+func (s *P2PSyncer) Start(ctx context.Context) error {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if s.listener != nil {
+		return errors.New("p2p-syncer: already started")
+	}
+	if err := s.ctx.Err(); err != nil {
+		return fmt.Errorf("p2p-syncer: closed before start: %w", err)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.listenAddress)
+	if err != nil {
+		return fmt.Errorf("p2p-syncer: listen on %s: %w", s.listenAddress, err)
+	}
+	s.listener = netutil.LimitListener(listener, maxPeers)
 	go func() { _ = s.server.Serve(s.listener) }()
 	go s.maintain()
-	context.AfterFunc(ctx, s.close)
-	return s, nil
+	return nil
 }
 
 func (s *P2PSyncer) TypedName() fwkplugin.TypedName {
@@ -413,6 +439,7 @@ func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, fai
 			continue
 		}
 		s.sent[key][endpointID] = &sentValue{data: data, sentAt: now}
+		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
 		queued++
 	}
 	return queued
@@ -498,18 +525,42 @@ func (s *P2PSyncer) logQueueFull(link *peerLink) {
 func (s *P2PSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {
 	local := spec.Read(endpointID)
 	cached, ok := s.cache.Load(s.cacheKey(spec.StateKey, endpointID))
-	if !ok {
+	if !ok || cached.(*aggregateCacheEntry).peers == 0 {
 		return local, true, nil
 	}
 	return spec.Aggregate([]any{local, cached.(*aggregateCacheEntry).value}), true, nil
 }
 
+// PeerSnapshot implements fwkdl.CrossReplicaPeerReader. Incoming peer messages
+// and TTL expiry update the cached aggregate asynchronously. ok is false before
+// the first successful Set or SetBatch for endpointID and after Delete.
+func (s *P2PSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID string) (any, uint64, bool) {
+	cached, ok := s.cache.Load(s.cacheKey(spec.StateKey, endpointID))
+	if !ok {
+		return nil, 0, false
+	}
+	entry := cached.(*aggregateCacheEntry)
+	if entry.peers == 0 {
+		return spec.Aggregate(nil), entry.version, true
+	}
+	return entry.value, entry.version, true
+}
+
 // Delete stops publishing endpointID and tells peers to drop this replica's
 // value for it. A peer that misses the message drops the value after stateTTL.
 func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID string) error {
+	s.recvMu.Lock()
 	s.sendMu.Lock()
+	if byEndpoint := s.received[key]; byEndpoint != nil {
+		delete(byEndpoint, endpointID)
+		if len(byEndpoint) == 0 {
+			delete(s.received, key)
+		}
+	}
 	delete(s.sent[key], endpointID)
+	s.cache.Delete(s.cacheKey(key, endpointID))
 	s.sendMu.Unlock()
+	s.recvMu.Unlock()
 	return s.broadcast(key, envelope{Deleted: []string{endpointID}})
 }
 
@@ -602,21 +653,29 @@ func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
 	}
 	s.sendMu.Unlock()
 	for endpointID, raw := range accepted {
+		byReplica := byEndpoint[endpointID]
+		rawHash := xxhash.Sum64(raw)
+		if existing := byReplica[env.Replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+			existing.receivedAt = now
+			continue
+		}
 		value, err := crossreplica.DecodeValue(raw, ks.prototype)
 		if err != nil {
 			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
 			continue
 		}
-		byReplica := byEndpoint[endpointID]
 		if byReplica == nil {
 			byReplica = make(map[string]*receivedValue)
 			byEndpoint[endpointID] = byReplica
 		}
-		byReplica[env.Replica] = &receivedValue{value: value, receivedAt: now}
+		byReplica[env.Replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
 		s.refreshAggregateLocked(key, endpointID)
 	}
 	for _, endpointID := range env.Deleted {
 		if byReplica, ok := byEndpoint[endpointID]; ok {
+			if _, had := byReplica[env.Replica]; !had {
+				continue
+			}
 			delete(byReplica, env.Replica)
 			if len(byReplica) == 0 {
 				delete(byEndpoint, endpointID)
@@ -629,24 +688,35 @@ func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
 // refreshAggregateLocked recomputes the peer aggregate for one endpoint from
 // the decoded peer values, in replica order. recvMu must be held.
 func (s *P2PSyncer) refreshAggregateLocked(key fwkdl.StateKey, endpointID string) {
-	cacheKey := s.cacheKey(key, endpointID)
 	ks := s.specs[key]
-	byReplica := s.received[key][endpointID]
-	if ks == nil || len(byReplica) == 0 {
-		s.cache.Delete(cacheKey)
+	if ks == nil {
 		return
 	}
-	values := make([]any, 0, len(byReplica))
-	for _, replica := range slices.Sorted(maps.Keys(byReplica)) {
-		if v := byReplica[replica].value; v != nil {
-			values = append(values, v)
+	cacheKey := s.cacheKey(key, endpointID)
+	byReplica := s.received[key][endpointID]
+	var values []any
+	if len(byReplica) > 0 {
+		values = make([]any, 0, len(byReplica))
+		for _, replica := range slices.Sorted(maps.Keys(byReplica)) {
+			if v := byReplica[replica].value; v != nil {
+				values = append(values, v)
+			}
 		}
 	}
 	if len(values) == 0 {
-		s.cache.Delete(cacheKey)
+		if cached, ok := s.cache.Load(cacheKey); ok && cached.(*aggregateCacheEntry).peers == 0 {
+			return
+		}
+		s.version++
+		s.cache.Store(cacheKey, &aggregateCacheEntry{version: s.version})
 		return
 	}
-	s.cache.Store(cacheKey, &aggregateCacheEntry{value: ks.aggregate(values)})
+	s.version++
+	s.cache.Store(cacheKey, &aggregateCacheEntry{
+		value:   ks.aggregate(values),
+		peers:   len(values),
+		version: s.version,
+	})
 }
 
 func (s *P2PSyncer) maintain() {
@@ -815,7 +885,7 @@ func (s *P2PSyncer) stream(ctx context.Context, link *peerLink) error {
 	link.downSince.Store(0)
 	s.resendAll()
 	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String())
-	defer link.downSince.Store(time.Now().UnixNano())
+	defer func() { link.downSince.Store(time.Now().UnixNano()) }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -851,6 +921,9 @@ func (l *peerLink) close() {
 // ends.
 func (s *P2PSyncer) close() {
 	s.closeOnce.Do(func() {
+		// startMu orders close after a Start that already passed its context check.
+		s.startMu.Lock()
+		defer s.startMu.Unlock()
 		s.stop()
 		s.server.Stop()
 		s.linksMu.Lock()

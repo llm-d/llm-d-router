@@ -21,10 +21,16 @@ The Models Data Source polls inference server pods for model information and pas
 - `path` (string, optional, default: `"/v1/models"`): URL path for the models API endpoint.
 - `insecureSkipVerify` (bool, optional, default: `true`): Skip TLS certificate verification.
 - `caCertPath` (string, optional): PEM CA bundle to verify the target's server cert. Setting it enables verification regardless of `insecureSkipVerify`.
-- `clientCertPath` / `clientKeyPath` (string, optional): client certificate for mTLS. Set both together.
+- `clientCertPath` / `clientKeyPath` (string, optional): client certificate for mTLS. Set both together. A rotated
+  certificate is picked up without a restart; the CA bundle is read once at startup.
 - `interval` (string, optional): Scrape period (e.g. `"5s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
+- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same models URL
+  share one scrape per TTL (e.g. `"2s"`). Use it on a data-parallel pool with several ranks
+  behind one port, so the model server is scraped once per TTL instead of once per rank.
+  Requires `interval` and must be shorter than it; `interval` is rounded to the base tick,
+  so leave headroom. Omit to scrape every endpoint separately.
 
 ```yaml
 - type: models-data-source

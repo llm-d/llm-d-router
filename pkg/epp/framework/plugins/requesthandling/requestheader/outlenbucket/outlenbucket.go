@@ -88,7 +88,7 @@ func (b Bucket) String() string {
 
 // EstimateOutlen predicts the output-length bin using request-time signals.
 // Precedence (first match wins): LONG pushers (enable_thinking / reasoning.effort,
-// DeepSeek thinking.type="enabled", thinking_budget/reasoning_budget>4000)
+// thinking=true, DeepSeek thinking.type="enabled", thinking_budget/reasoning_budget>4000)
 // are checked first; SHORT pushers (tool_choice, has_tools,
 // continue_final_message, max_output_tokens<500)
 // follow; everything else is UNKNOWN. A max_output_tokens cap below the LONG
@@ -101,6 +101,14 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 	// TTS output length is codec frames, not text tokens. The SHORT/LONG bins
 	// and their max-output-token thresholds do not apply to speech requests.
 	if body.TextToSpeech != nil {
+		return Unknown
+	}
+	// Image output is diffusion work, not a text output length.
+	if body.Images != nil {
+		return Unknown
+	}
+	// Transcription and translation output length follows the audio duration.
+	if body.Transcriptions != nil {
 		return Unknown
 	}
 
@@ -117,9 +125,14 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 		continueFinalMessage = body.ChatCompletions.ContinueFinalMessage
 		kwArgs := body.ChatCompletions.ChatTemplateKWArgs
 		enableThinking = boolPtrFromAny(kwArgs[reqcommon.FieldEnableThinking])
+		// DeepSeek V3.1 and Granite 3.2 templates take a boolean
+		// chat_template_kwargs={"thinking": true}.
+		if enableThinking == nil {
+			enableThinking = boolPtrFromAny(kwArgs[reqcommon.FieldChatTemplateThinking])
+		}
 		// DeepSeek V4 activation: extra_body={"thinking":{"type":"enabled"|"disabled"}}.
 		if enableThinking == nil {
-			if m, ok := kwArgs["thinking"].(map[string]any); ok {
+			if m, ok := kwArgs[reqcommon.FieldChatTemplateThinking].(map[string]any); ok {
 				switch stringFromAny(m["type"]) {
 				case "enabled":
 					t := true
@@ -136,7 +149,7 @@ func EstimateOutlen(body *fwkrequest.InferenceRequestBody) Bucket {
 			thinkingBudget = int64PtrFromAny(kwArgs["reasoning_budget"])
 		}
 	} else if body.Responses != nil {
-		hasTools = hasResponsesTools(body.Responses.Tools)
+		hasTools = body.Responses.HasTools()
 	}
 
 	// tool_choice and API-specific reasoning effort are read from the raw payload.
@@ -360,13 +373,6 @@ func int64PtrFromAny(v any) *int64 {
 		}
 	}
 	return nil
-}
-
-// hasResponsesTools reports whether the Responses API's tools slice contains
-// at least one tool.
-func hasResponsesTools(v any) bool {
-	t, ok := v.([]any)
-	return ok && len(t) > 0
 }
 
 func mapFromAny(v any) map[string]any {

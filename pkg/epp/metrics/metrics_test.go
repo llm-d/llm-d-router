@@ -20,6 +20,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -88,6 +90,22 @@ func TestCoreLegacyMetricFamiliesAreNotRegistered(t *testing.T) {
 		_, found := legacy[family.GetName()]
 		require.Falsef(t, found, "legacy metric family %q must not be registered", family.GetName())
 	}
+}
+
+func TestRequestBodyBudgetMetrics(t *testing.T) {
+	var current int64 = 4096
+	SetRequestBodyBufferedBytesProvider(func() int64 { return current })
+	t.Cleanup(func() { SetRequestBodyBufferedBytesProvider(nil) })
+
+	require.Equal(t, float64(4096), promtestutil.ToFloat64(llmdRequestBodyBufferedBytes))
+	current = 0
+	require.Equal(t, float64(0), promtestutil.ToFloat64(llmdRequestBodyBufferedBytes))
+	SetRequestBodyBufferedBytesProvider(nil)
+	require.Equal(t, float64(0), promtestutil.ToFloat64(llmdRequestBodyBufferedBytes))
+
+	before := promtestutil.ToFloat64(llmdRequestBodyBudgetRejections)
+	RecordRequestBodyBudgetRejection()
+	require.Equal(t, before+1, promtestutil.ToFloat64(llmdRequestBodyBudgetRejections))
 }
 
 func TestRecordRequestCounterandSizes(t *testing.T) {
@@ -1248,6 +1266,27 @@ func TestFlowControlDetectorSaturationMetric(t *testing.T) {
 		"only the prefill series should remain")
 }
 
+func TestFlowControlDetectorCapacityMetric(t *testing.T) {
+	Reset()
+
+	RecordFlowControlDetectorCapacity("concurrency", "prefill", "requests", 40)
+	RecordFlowControlDetectorCapacity("concurrency", "prefill", "tokens", 4000)
+	RecordFlowControlDetectorCapacity("concurrency", "decode", "requests", 90)
+	RecordFlowControlDetectorCapacity("concurrency", "decode", "tokens", 9000)
+
+	val, err := testutil.GetGaugeMetricValue(llmdFlowControlDetectorCapacity.WithLabelValues("concurrency", "prefill", "requests"))
+	require.NoError(t, err)
+	require.Equal(t, 40.0, val)
+
+	val, err = testutil.GetGaugeMetricValue(llmdFlowControlDetectorCapacity.WithLabelValues("concurrency", "decode", "tokens"))
+	require.NoError(t, err)
+	require.Equal(t, 9000.0, val)
+
+	DeleteFlowControlDetectorCapacityStage("decode")
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlDetectorCapacity),
+		"only the prefill requests and tokens series should remain")
+}
+
 func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	Reset()
 
@@ -1264,6 +1303,39 @@ func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	val, err = testutil.GetCounterMetricValue(llmdFlowControlRequestsTotal.WithLabelValues("RejectedCapacity", "10", pool))
 	require.NoError(t, err)
 	require.Equal(t, float64(1), val)
+}
+
+func TestFlowControlResumedMetrics(t *testing.T) {
+	Reset()
+
+	const pool = "test-resumed-pool"
+
+	IncFlowControlResumedQueueSize("-10", pool)
+	IncFlowControlResumedQueueSize("-10", pool)
+	DecFlowControlResumedQueueSize("-10", pool)
+	gaugeVal, err := testutil.GetGaugeMetricValue(llmdFlowControlResumedQueueSize.WithLabelValues("-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), gaugeVal)
+
+	IncFlowControlResumedRequestsTotal("Dispatched", "-10", pool)
+	IncFlowControlResumedRequestsTotal("RejectedCapacity", "-10", pool)
+	counterVal, err := testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("Dispatched", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+	counterVal, err = testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("RejectedCapacity", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+
+	RecordFlowControlResumedRequestQueueDuration(t.Context(), "-10", "Dispatched", pool, 150*time.Millisecond)
+	h, err := getHistogramVecLabelValues(t, llmdFlowControlResumedRequestQueueDuration, "-10", "Dispatched", pool)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), h.GetSampleCount())
+	require.InDelta(t, 0.15, h.GetSampleSum(), 1e-6)
+
+	Reset()
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedQueueSize))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestsTotal))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestQueueDuration))
 }
 
 func TestRecordRequestTTFT(t *testing.T) {
@@ -1369,6 +1441,105 @@ func TestRecordInterTokenLatency(t *testing.T) {
 	t.Run("negative latency rejected", func(t *testing.T) {
 		require.False(t, RecordInterTokenLatency(ctx, "m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3", -0.01))
 	})
+}
+
+func TestObserveInterTokenLatency(t *testing.T) {
+	t.Cleanup(Reset)
+	ctx := logutil.NewTestLoggerIntoContext(t.Context())
+
+	t.Run("valid_observations", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APITypeChatCompletions.Surface(), "tenant-a", "3")
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.05))
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.08))
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0.12))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APITypeChatCompletions.String())
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), h.GetSampleCount())
+		require.InDelta(t, 0.25, h.GetSampleSum(), 0.001)
+	})
+
+	t.Run("zero_latency_accepted", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.True(t, ObserveInterTokenLatency(ctx, obs, 0))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), h.GetSampleCount())
+	})
+
+	t.Run("negative_latency_rejected", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.False(t, ObserveInterTokenLatency(ctx, obs, -0.01))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Zero(t, h.GetSampleCount())
+	})
+
+	t.Run("nan_latency_rejected", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.False(t, ObserveInterTokenLatency(ctx, obs, math.NaN()))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Zero(t, h.GetSampleCount())
+	})
+
+	t.Run("inf_latency_rejected", func(t *testing.T) {
+		Reset()
+		obs := InterTokenLatencyObserver("m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3")
+		require.False(t, ObserveInterTokenLatency(ctx, obs, math.Inf(1)))
+		require.False(t, ObserveInterTokenLatency(ctx, obs, math.Inf(-1)))
+
+		h, err := getHistogramVecLabelValues(t, llmdInterTokenLatency, "m10", "t10", "tenant-a", "3", reqcommon.APISurfaceUnknown.String())
+		require.NoError(t, err)
+		require.Zero(t, h.GetSampleCount())
+	})
+
+	t.Run("negative_latency_with_nil_observer", func(t *testing.T) {
+		Reset()
+		require.False(t, ObserveInterTokenLatency(ctx, nil, -0.01))
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+
+	t.Run("nil_observer_rejected", func(t *testing.T) {
+		Reset()
+		require.False(t, ObserveInterTokenLatency(ctx, nil, 0.05))
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+
+	t.Run("record_negative_latency_creates_no_series", func(t *testing.T) {
+		Reset()
+		require.False(t, RecordInterTokenLatency(ctx, "m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3", -0.01))
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+
+	t.Run("record_non_finite_latency_creates_no_series", func(t *testing.T) {
+		Reset()
+		for _, itl := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			require.False(t, RecordInterTokenLatency(ctx, "m10", "t10", reqcommon.APISurfaceUnknown, "tenant-a", "3", itl))
+		}
+		require.Zero(t, promtestutil.CollectAndCount(llmdInterTokenLatency))
+	})
+}
+
+func TestPluginProcessingLatencyObserver(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+
+	obs := PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, "openai-parser", "openai-parser")
+	obs.Observe((5 * time.Millisecond).Seconds())
+	RecordPluginProcessingLatency(fwkrh.ResponseParsingExtensionPoint, "openai-parser", "openai-parser", 15*time.Millisecond)
+
+	h, err := getHistogramVecLabelValues(t, llmdPluginProcessingLatencies, fwkrh.ResponseParsingExtensionPoint, "openai-parser", "openai-parser")
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), h.GetSampleCount())
+	require.InDelta(t, 0.02, h.GetSampleSum(), 0.0001)
 }
 
 func TestInferenceModelRewriteDecisionsTotalMetric(t *testing.T) {
@@ -1546,4 +1717,53 @@ llm_d_epp_datalayer_polls_total{outcome="timeout",source_type="http-type"} 0
 	RecordDataLayerPoll("http-type", DataLayerPollOutcomeTimeout, time.Second)
 	require.Equal(t, 3, promtestutil.CollectAndCount(LlmdDataLayerPollsTotal), "no new series after a poll")
 	require.Equal(t, float64(1), promtestutil.ToFloat64(LlmdDataLayerPollsTotal.WithLabelValues("http-type", DataLayerPollOutcomeTimeout)))
+}
+
+// TestFlowControlWaitTotals: dispatched waits accumulate per outcome and priority, and Reset clears them.
+func TestFlowControlWaitTotals(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	ctx := context.Background()
+	before := time.Now()
+	RecordFlowControlRequestQueueDuration(ctx, "f", "60", "Dispatched", "pool", "m", "m", 2*time.Second)
+	RecordFlowControlRequestQueueDuration(ctx, "g", "60", "Dispatched", "pool", "m", "m", 4*time.Second)
+	RecordFlowControlRequestQueueDuration(ctx, "f", "60", "EvictedTTL", "pool", "m", "m", time.Second)
+	RecordFlowControlRequestQueueDuration(ctx, "f", "x", "Dispatched", "pool", "m", "m", time.Second)
+
+	got := FlowControlWaitTotalsByPriority("Dispatched")
+	require.Len(t, got, 1, "other outcomes and non-numeric priorities are not counted")
+	require.InDelta(t, 6, got[60].Sum, 1e-9)
+	require.Equal(t, uint64(2), got[60].Count)
+	require.False(t, got[60].Last.Before(before))
+	require.True(t, FlowControlWaitTotalsByPriority("EvictedTTL")[60].Last.IsZero(), "only a dispatch sets Last")
+
+	Reset()
+	require.Empty(t, FlowControlWaitTotalsByPriority("Dispatched"))
+}
+
+// TestFlowControlReplicasGauges: Record sets the three gauges of a band and Delete removes only that band's.
+func TestFlowControlReplicasGauges(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	RecordFlowControlReplicas("60", "pool", 7, 2.5, 100)
+	RecordFlowControlReplicas("0", "pool", 1, 0, 0)
+	DeleteFlowControlReplicas("0", "pool")
+
+	for gauge, want := range map[*prometheus.GaugeVec]float64{
+		llmdFlowControlReplicasQueueSize: 7, llmdFlowControlReplicasRecentWait: 2.5, llmdFlowControlReplicasLastDispatch: 100,
+	} {
+		require.Equal(t, 1, promtestutil.CollectAndCount(gauge), "only band 60 is left")
+		require.Equal(t, want, promtestutil.ToFloat64(gauge.WithLabelValues("60", "pool")))
+	}
+}
+
+func TestDeleteSchedulerAttemptsEndpoint_EmptyLabelsKeepSharedSeries(t *testing.T) {
+	Register()
+	Reset()
+	RecordSchedulerAttempt(errors.New("no endpoints"), "modelA", nil)
+	RecordSchedulerAttempt(nil, "modelB", nil)
+
+	DeleteSchedulerAttemptsEndpoint("", "", "")
+
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdSchedulerAttemptsTotal))
 }

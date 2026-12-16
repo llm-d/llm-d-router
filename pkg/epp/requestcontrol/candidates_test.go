@@ -19,10 +19,13 @@ package requestcontrol
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -161,6 +164,50 @@ func makeMetadataWithSubset(endpoints []any) map[string]any {
 		metadata.SubsetFilterNamespace: map[string]any{
 			metadata.SubsetFilterKey: endpoints,
 		},
+	}
+}
+
+func TestDatastoreEndpointCandidates_LocateDeprecationWarning(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		metadata    map[string]any
+		wantWarning bool
+	}{
+		{name: "no metadata", metadata: nil, wantWarning: false},
+		{name: "metadata without subset namespace", metadata: map[string]any{"other": "value"}, wantWarning: false},
+		{name: "subset filter present", metadata: makeMetadataWithSubset([]any{"10.0.0.1:8080"}), wantWarning: true},
+		{name: "subset filter present but empty", metadata: makeMetadataWithSubset([]any{}), wantWarning: true},
+		{
+			name:        "subset key present without namespace",
+			metadata:    map[string]any{metadata.SubsetFilterKey: []any{"10.0.0.1:8080"}},
+			wantWarning: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var messages []string
+			capture := funcr.New(func(prefix, args string) {
+				messages = append(messages, prefix+" "+args)
+			}, funcr.Options{Verbosity: 2})
+			ctx := log.IntoContext(context.Background(), capture)
+
+			candidates := NewDatastoreEndpointCandidates(&mockDatastore{
+				pods: []fwkdl.Endpoint{makeMockEndpoint("pod-a", "10.0.0.1")},
+			})
+			candidates.Locate(ctx, tc.metadata)
+
+			var warned bool
+			for _, m := range messages {
+				if strings.Contains(m, "DEPRECATION: endpoint subsetting") {
+					warned = true
+				}
+			}
+			assert.Equal(t, tc.wantWarning, warned, "deprecation warning log state mismatch")
+		})
 	}
 }
 
