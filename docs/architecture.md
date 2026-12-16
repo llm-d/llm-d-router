@@ -428,7 +428,7 @@ FlowControl:
 DataLayer:
 - `metrics-data-source` and `core-metrics-extractor` are injected and wired together. Skipped when
   `dataLayer.injectDefaults` is `false`, or when the config's own `dataLayer.sources` already lists a
-  `metrics-data-source` entry.
+  `metrics-data-source` or `multicluster-metrics-data-source` entry.
 
 DataProducer:
 - When a plugin needs data from a producer but none is configured, the default producer for that data
