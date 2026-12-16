@@ -706,7 +706,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 	// Update indexer asynchronously to avoid blocking the request path. The
 	// cell guards against a rollback that lands before this goroutine runs.
 	p.wg.Go(func() {
-		var decodeEntry []blockHash
+		var decodeEntry []uint64
 		if promptIndexed != nil {
 			defer func() { promptIndexed <- decodeEntry }()
 		}
@@ -869,7 +869,7 @@ func (p *dataProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		SyncDisabled: !p.syncCrossReplicaState,
 		StateTTL:     p.crossReplicaStateTTL(),
 		Read: func(endpointID string) datalayer.Cloneable {
-			return &attrprefix.PrefixHashSet{Prompts: promptsToUint64(p.recent.snapshot(endpointID))}
+			return p.recent.sequenced(endpointID)
 		},
 		Aggregate: func(values []any) any {
 			// Each input is already capped by the publishing replica's
