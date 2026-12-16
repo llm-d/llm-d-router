@@ -960,12 +960,16 @@ dataLayer:
 // startableSource records that the runner called its Start.
 type startableSource struct {
 	*datasourcemocks.MetricsDataSource
-	started chan struct{}
-	once    sync.Once
+	started  chan struct{}
+	once     sync.Once
+	startCtx context.Context
 }
 
-func (s *startableSource) Start(context.Context) error {
-	s.once.Do(func() { close(s.started) })
+func (s *startableSource) Start(ctx context.Context) error {
+	s.once.Do(func() {
+		s.startCtx = ctx
+		close(s.started)
+	})
 	return nil
 }
 
@@ -978,6 +982,10 @@ func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
 	}
 	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
 		return src, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, srcType)
+		delete(fwkplugin.RegistryMetadata, srcType)
 	})
 
 	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
@@ -1028,4 +1036,7 @@ dataLayer:
 	case <-time.After(10 * time.Second):
 		t.Fatal("runWithFileDiscovery did not return after context cancel")
 	}
+	// The source runs on the serving context, which ends when the runner returns.
+	require.Same(t, r.servingCtx, src.startCtx)
+	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled)
 }
