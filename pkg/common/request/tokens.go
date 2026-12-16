@@ -194,6 +194,27 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	}
 }
 
+// PromptLogprobsSkipPrefixCache reports whether body asks vLLM for prompt
+// logprobs, for which the engine computes the whole prompt instead of reading
+// its prefix cache. CapSingleToken removes the fields that ask for them.
+func PromptLogprobsSkipPrefixCache(body map[string]any, apiType APIType) bool {
+	switch apiType {
+	case APITypeVLLMGenerate:
+		v, _ := FieldValue(body, FieldSamplingParams)
+		sp, _ := v.(map[string]any)
+		// An explicit skip_reading_prefix_cache decides the read itself.
+		if _, set := FieldValue(sp, FieldSkipReadingPrefixCache); set {
+			return false
+		}
+		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
+	case APITypeCompletions, APITypeChatCompletions:
+		// Beam search computes no prompt logprobs.
+		return !BoolFieldEnabled(body, FieldUseBeamSearch) && SkipsExternalKV(body, apiType)
+	default:
+		return false
+	}
+}
+
 func fieldSet(body map[string]any, field string) bool {
 	_, set := FieldValue(body, field)
 	return set
