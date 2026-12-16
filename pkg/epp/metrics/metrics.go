@@ -331,11 +331,29 @@ const (
 	TrustedCallerAuthFailureUnknown   = "unknown"
 )
 
+// Bounded check label values for trusted_caller_auth_failures_total.
+const (
+	// TrustedCallerAuthCheckBodyFields identifies x-llm-d-trusted-caller-auth
+	// verification of router-owned body fields.
+	TrustedCallerAuthCheckBodyFields = "body_fields"
+	// TrustedCallerAuthCheckRoutingHeaders identifies
+	// x-llm-d-trusted-routing-auth verification of protected routing headers.
+	TrustedCallerAuthCheckRoutingHeaders = "routing_headers"
+	// TrustedCallerAuthCheckUnknown bounds unrecognized check values.
+	TrustedCallerAuthCheckUnknown = "unknown"
+)
+
 // RecordTrustedCallerAuthFailure increments trusted_caller_auth_failures_total
-// when a request carrying router-owned body fields fails trusted caller
-// authentication. Unrecognized reasons map to TrustedCallerAuthFailureUnknown
-// to bound series cardinality.
-func RecordTrustedCallerAuthFailure(reason string) {
+// when a trusted caller authentication check (router-owned body fields or
+// protected routing headers) fails. Unrecognized checks map to
+// TrustedCallerAuthCheckUnknown and unrecognized reasons map to
+// TrustedCallerAuthFailureUnknown to bound series cardinality.
+func RecordTrustedCallerAuthFailure(check, reason string) {
+	switch check {
+	case TrustedCallerAuthCheckBodyFields, TrustedCallerAuthCheckRoutingHeaders:
+	default:
+		check = TrustedCallerAuthCheckUnknown
+	}
 	switch reason {
 	case TrustedCallerAuthFailureMissing,
 		TrustedCallerAuthFailureMalformed,
@@ -344,7 +362,7 @@ func RecordTrustedCallerAuthFailure(reason string) {
 	default:
 		reason = TrustedCallerAuthFailureUnknown
 	}
-	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(reason).Inc()
+	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(check, reason).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
