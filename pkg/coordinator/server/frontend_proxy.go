@@ -81,5 +81,5 @@ func (s *Server) forwardToFrontend(ctx context.Context, r *http.Request, req *pi
 			panic(rec)
 		}
 	}()
-	s.frontend.ServeHTTP(req.ResponseWriter, out) //#nosec G704 -- the target is a validated loopback address.
+	s.frontend.ServeHTTP(req.ResponseWriter, out)
 }

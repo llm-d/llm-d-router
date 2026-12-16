@@ -67,11 +67,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	var parseDuration time.Duration
 	var stream bool
 	var reqCtx *pipeline.RequestContext
-	var forwarding bool
+	var viaLoopback bool
 	var logger logr.Logger
 	defer func() {
 		r := recover()
-		if forwarding && r == http.ErrAbortHandler {
+		if viaLoopback && r == http.ErrAbortHandler {
 			// ReverseProxy aborts a partial response without calling ErrorHandler.
 			logger.Error(http.ErrAbortHandler, "frontend response interrupted", "status", cw.status, "bytesWritten", cw.BytesWritten())
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
@@ -276,8 +276,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	forwarding = s.frontend != nil && textRoute && !steps.HasMediaParts(reqCtx)
-	if forwarding {
+	viaLoopback = s.frontend != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	if viaLoopback {
 		s.forwardToFrontend(ctx, r, reqCtx)
 		if cw.transportErr != nil {
 			if ctx.Err() != nil {

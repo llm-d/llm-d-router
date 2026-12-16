@@ -279,7 +279,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		protocols.SetUnencryptedHTTP2(true)
 		s.callbackServer = &http.Server{
 			Addr:        cfg.Loopback.CallbackAddr,
-			Handler:     s.VLLMGenerationHandler(),
+			Handler:     s.vllmGenerationHandler(),
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}

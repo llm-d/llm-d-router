@@ -44,8 +44,7 @@ import (
 
 var errNumSequencesUnsupported = errors.New("num_sequences > 1 is not supported")
 
-// VLLMGenerationHandler serves pod-local vLLM callbacks through the coordinator pipeline.
-func (s *Server) VLLMGenerationHandler() http.Handler {
+func (s *Server) vllmGenerationHandler() http.Handler {
 	mux := http.NewServeMux()
 	generate := func(w http.ResponseWriter, r *http.Request) {
 		// A private generation callback is part of an already counted HTTP request.

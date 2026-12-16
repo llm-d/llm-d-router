@@ -41,7 +41,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/encoding/gzip"
-	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -2387,26 +2386,4 @@ func TestVLLMGRPC_OutputModeAndNumSequencesParity(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []uint32{41}, okResp.GetOutputs().GetTokenIds())
 	})
-}
-
-// The vLLM frontend uses Watch on vllm.Inference for /health_generate.
-func TestGenerationHandlerHealthWatch(t *testing.T) {
-	srv, err := server.New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(nil, "http://gateway-stub.invalid"))
-	require.NoError(t, err)
-	generation := grpctest.NewH2CServer(t, srv.VLLMGenerationHandler())
-	client := grpc_health_v1.NewHealthClient(grpctest.Dial(t, generation.Listener.Addr().String()))
-
-	for _, tc := range []struct {
-		service string
-		want    grpc_health_v1.HealthCheckResponse_ServingStatus
-	}{
-		{vllmpb.Inference_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING},
-		{"other.Service", grpc_health_v1.HealthCheckResponse_SERVICE_UNKNOWN},
-	} {
-		watch, err := client.Watch(testCtx(t), &grpc_health_v1.HealthCheckRequest{Service: tc.service})
-		require.NoError(t, err)
-		resp, err := watch.Recv()
-		require.NoError(t, err)
-		require.Equal(t, tc.want, resp.GetStatus(), "service %s", tc.service)
-	}
 }

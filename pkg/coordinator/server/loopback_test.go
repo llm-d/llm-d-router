@@ -47,9 +47,8 @@ import (
 func TestGenerationCallbackMetrics(t *testing.T) {
 	reg := newMetricsRegistry(t)
 	step := &capturingStep{}
-	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
-	require.NoError(t, err)
-	handler := srv.VLLMGenerationHandler()
+	srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"), step)
+	handler := srv.callbackServer.Handler
 	for _, path := range []string{vllmpb.Inference_Generate_FullMethodName, vllmpb.Inference_GenerateStream_FullMethodName} {
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(grpctest.Frame(t, &vllmpb.GenerateRequest{Model: "m"})))
 		handler.ServeHTTP(httptest.NewRecorder(), req)
@@ -61,6 +60,29 @@ func TestGenerationCallbackMetrics(t *testing.T) {
 	require.True(t, grpcframe.HasErrorStatus(rec.Header()))
 	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
 	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_duration_seconds"))
+}
+
+// The vLLM frontend uses Watch on vllm.Inference for /health_generate.
+func TestGenerationHandlerHealthWatch(t *testing.T) {
+	srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"))
+	generation := grpctest.NewH2CServer(t, srv.callbackServer.Handler)
+	client := grpc_health_v1.NewHealthClient(grpctest.Dial(t, generation.Listener.Addr().String()))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		service string
+		want    grpc_health_v1.HealthCheckResponse_ServingStatus
+	}{
+		{vllmpb.Inference_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING},
+		{"other.Service", grpc_health_v1.HealthCheckResponse_SERVICE_UNKNOWN},
+	} {
+		watch, err := client.Watch(ctx, &grpc_health_v1.HealthCheckRequest{Service: tc.service})
+		require.NoError(t, err)
+		resp, err := watch.Recv()
+		require.NoError(t, err)
+		require.Equal(t, tc.want, resp.GetStatus(), "service %s", tc.service)
+	}
 }
 
 func loopbackConfig(frontend string) config.ServerConfig {
