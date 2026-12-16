@@ -238,6 +238,9 @@ func TestProduce_CompletionsPromptEmbeds(t *testing.T) {
 
 			p := newTestPlugin(failingTokenizer(t))
 			require.NoError(t, p.Produce(t.Context(), req, nil))
+			if tc.wantTokens == 0 {
+				require.Nil(t, req.Body.TokenizedRequest)
+			}
 			require.Equal(t, tc.wantTokens, req.Body.TokenizedRequest.TokenCount())
 			require.Equal(t, fwkrequest.RawPayload(raw), req.Body.WirePayload())
 		})
