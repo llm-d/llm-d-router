@@ -261,11 +261,11 @@ func TestFormatError(t *testing.T) {
 			},
 		},
 		{
-			name: "code_without_grpc_mapping",
+			name: "request_timeout_maps_to_deadline_exceeded",
 			err:  Error{Code: RequestTimeout, Msg: "request body not received"},
 			want: Response{
 				StatusCode: http.StatusRequestTimeout,
-				GRPCCode:   codes.OK,
+				GRPCCode:   codes.DeadlineExceeded,
 				Body:       []byte(`{"error":{"message":"request body not received","type":"invalid_request_error","code":408}}`),
 			},
 		},

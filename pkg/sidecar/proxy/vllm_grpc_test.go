@@ -838,11 +838,12 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				assert.Equal(t, uint32(64), dReq.GetStopping().GetMaxNewTokens())
 				assert.Equal(t, uint32(12), dReq.GetStopping().GetMinNewTokens())
 
-				// When no EC ran, prefill receives MediaAll while decode behind prefill receives MediaNone.
+				// When no EC ran, both prefill and decode receive MediaAll.
 				if !tc.promptIsText {
 					require.Len(t, pReq.GetMedia(), 1)
 					assert.Equal(t, []byte("pd-pixels"), pReq.GetMedia()[0].GetRawBytes())
-					assert.Empty(t, dReq.GetMedia())
+					require.Len(t, dReq.GetMedia(), 1)
+					assert.Equal(t, []byte("pd-pixels"), dReq.GetMedia()[0].GetRawBytes())
 				}
 
 				// Both legs must preserve kv.cache_salt, kv.bypass_prefix_cache, lora_name, priority, and strip untrusted keys.
@@ -1125,6 +1126,7 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			mdPairs := []string{
 				routing.EncoderEndpointsHeader, encSrv0.Addr() + "," + encSrv1.Addr(),
 				routing.DataParallelRankHeader, "3",
+				reqcommon.RequestIDHeaderKey, testInboundRequestID,
 			}
 			if tc.withPrefill {
 				mdPairs = append(mdPairs, routing.PrefillEndpointHeader, prefillSrv.Addr())
@@ -1202,6 +1204,12 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 				assert.Empty(t, dCalls[0].Request.GetMedia())
 				assert.Nil(t, dCalls[0].Request.GetKv().GetEcTransferParams())
 				assert.Equal(t, uint32(14), frames[1].GetOutputs().GetFinishInfo().GetNumCachedTokens())
+				// Each stage carries the inbound x-request-id once, and its message
+				// request_id matches it.
+				assert.Equal(t, []string{testInboundRequestID}, pCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
+				assert.Equal(t, testInboundRequestID, pCalls[0].Request.GetRequestId())
+				assert.Equal(t, []string{testInboundRequestID}, dCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
+				assert.Equal(t, testInboundRequestID, dCalls[0].Request.GetRequestId())
 			} else {
 				// Without a prefiller, decode is the EC consumer: it receives MediaMetadataOnly and ec_transfer_params.
 				require.Len(t, dCalls[0].Request.GetMedia(), 2)
@@ -1209,6 +1217,8 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 					assert.Empty(t, m.GetRawBytes(), "decode media[%d] must strip raw_bytes after encode", i)
 					assert.Empty(t, m.GetFeatures().GetKwargs(), "decode media[%d] must strip features.kwargs after encode", i)
 				}
+				// Decode carries the inbound x-request-id once.
+				assert.Equal(t, []string{testInboundRequestID}, dCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
 				if tc.ecConnector != constants.ECExampleConnector {
 					require.NotNil(t, dCalls[0].Request.GetKv().GetEcTransferParams())
 					ecMap := dCalls[0].Request.GetKv().GetEcTransferParams().AsMap()
@@ -1869,7 +1879,8 @@ func TestVLLMGRPCDataParallelDecodeRoutingWithCachedTokens(t *testing.T) {
 	dpCalls := dpRankDecodeSrv.Calls()
 	require.Len(t, dpCalls, 2)
 	for _, c := range dpCalls {
-		assert.Empty(t, c.Request.GetMedia())
+		require.Len(t, c.Request.GetMedia(), 1)
+		assert.Equal(t, []byte("dp-pixels"), c.Request.GetMedia()[0].GetRawBytes())
 		assert.Equal(t, "dp-prefill-1", c.Request.GetKv().GetKvTransferParams().AsMap()["remote_engine_id"])
 	}
 

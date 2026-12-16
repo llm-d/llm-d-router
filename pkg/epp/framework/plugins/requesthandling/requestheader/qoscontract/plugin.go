@@ -426,7 +426,8 @@ type settlement struct {
 //     message_start and output tokens only in the final message_delta, so a stream cut between
 //     them falls back to the streamed events for its output. Its uncached tokens are the prompt
 //     less the reported cached tokens, or the whole prompt when the model server reports none;
-//   - a stream cut short (client disconnect, eviction, error) with neither is charged nothing;
+//   - a stream cut short (client disconnect, eviction, error) with neither is charged nothing,
+//     and so is a request the EPP answered itself, which no model server received;
 //   - a natural end with neither, or a request whose response the EPP does not observe, keeps
 //     the reservations, the only estimate available.
 func (p *Plugin) settled(rec *hold, response *requesthandling.Response) settlement {
@@ -452,7 +453,8 @@ func (p *Plugin) settled(rec *hold, response *requesthandling.Response) settleme
 		return settlement{cost: prompt + p.outputWeight*float64(output), input: prompt, uncached: uncached}
 	case response.TerminationCause == requesthandling.TerminationCauseClientDisconnect,
 		response.TerminationCause == requesthandling.TerminationCauseEvicted,
-		response.TerminationCause == requesthandling.TerminationCauseError:
+		response.TerminationCause == requesthandling.TerminationCauseError,
+		response.TerminationCause == requesthandling.TerminationCauseAnswered:
 		return settlement{}
 	default:
 		return settlement{cost: rec.reserved, input: rec.inputReserved, uncached: rec.uncachedReserved}

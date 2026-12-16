@@ -95,6 +95,7 @@ import (
 	srcmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/models"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
@@ -144,6 +145,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/qoscontract"
 	respondermodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responder/models"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/headercopy"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/heavyhitter"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/latencyreporter"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/topologystamp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
@@ -589,7 +591,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	// More info:
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
-	metricsServerOptions := newMetricsServerOptions(opts.MetricsPort, opts.MetricsEndpointAuth)
+	metricsServerOptions := newMetricsServerOptions(opts.MetricsAddr(), opts.MetricsEndpointAuth)
 
 	if err := runserver.ConfigureMetricsTLS(opts, &metricsServerOptions); err != nil {
 		return nil, nil, err
@@ -844,9 +846,9 @@ func metricsRegisterOptions(rawConfig *configapiv1.EndpointPickerConfig) metrics
 
 // newMetricsServerOptions configures the EPP metrics server. OpenMetrics is
 // enabled because exemplars only exist in that format.
-func newMetricsServerOptions(port uint16, authEnabled bool) metricsserver.Options {
+func newMetricsServerOptions(addr string, authEnabled bool) metricsserver.Options {
 	opts := metricsserver.Options{
-		BindAddress: fmt.Sprintf(":%d", port),
+		BindAddress: addr,
 		HandlerOpts: []func(*promhttp.HandlerOpts){
 			func(o *promhttp.HandlerOpts) { o.EnableOpenMetrics = true },
 		},
@@ -916,6 +918,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(topologystamp.PluginType, fwkplugin.StabilityAlpha, topologystamp.Factory)
 	fwkplugin.Register(latencyreporter.PluginType, fwkplugin.StabilityAlpha, latencyreporter.PluginFactory)
 	fwkplugin.Register(headercopy.PluginType, fwkplugin.StabilityAlpha, headercopy.Factory)
+	fwkplugin.Register(heavyhitter.PluginType, fwkplugin.StabilityAlpha, heavyhitter.PluginFactory)
 
 	// bylabel role filters
 	// Stable
@@ -1025,6 +1028,7 @@ func (r *Runner) registerInTreePlugins() {
 	fwkplugin.Register(softreflectiveceiling.PolicyType, fwkplugin.StabilityAlpha, softreflectiveceiling.Factory)
 	fwkplugin.RegisterWithPluginDependencies(peerdemand.PolicyType, fwkplugin.StabilityAlpha,
 		peerdemand.PolicyFactory, peerdemand.PolicyConfigParser)
+	fwkplugin.Register(crossbandfairness.PolicyType, fwkplugin.StabilityAlpha, crossbandfairness.PolicyFactory)
 
 	// Register Request level data producer plugins as defaults for their respective data keys.
 	// Beta
@@ -1351,7 +1355,14 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 	}
 
 	if endpointSelector != nil {
-		return eppWorkloadGKNN(poolNamespace)
+		// --pool-name cannot be combined with --endpoint-selector, so POD_NAME
+		// is the only way to name the EPP.
+		gknn, err := eppWorkloadGKNN(poolNamespace)
+		if err != nil {
+			return nil, fmt.Errorf("%w; with --endpoint-selector the EPP is named after its Deployment or StatefulSet: "+
+				"run it as one and set POD_NAME from metadata.name with the Downward API", err)
+		}
+		return gknn, nil
 	}
 	return nil, errors.New("can't construct gknn as both pool-name and endpoint-selector are missing")
 }
@@ -1359,15 +1370,16 @@ func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector lab
 // eppWorkloadGKNN identifies the EPP by its own Deployment or StatefulSet,
 // whose name is derived from the POD_NAME environment variable. Discovery that
 // serves no InferencePool uses it, so the leader election lease, metrics and
-// flow control scope use the name of the EPP workload.
+// flow control scope use the name of the EPP workload. Callers add the hint
+// that fits their discovery mode to its errors.
 func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
 	eppPodNameEnv := os.Getenv("POD_NAME")
 	if eppPodNameEnv == "" {
-		return nil, errors.New("failed to get environment variable POD_NAME; set --pool-name to name the EPP")
+		return nil, errors.New("failed to get environment variable POD_NAME")
 	}
 	eppName, kind, err := extractWorkloadName(eppPodNameEnv)
 	if err != nil {
-		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
+		return nil, err
 	}
 	return &common.GKNN{
 		NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppName},
@@ -1386,7 +1398,11 @@ func pluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
 			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: poolName},
 		}, nil
 	}
-	return eppWorkloadGKNN(poolNamespace)
+	gknn, err := eppWorkloadGKNN(poolNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
+	}
+	return gknn, nil
 }
 
 func resolvePoolNamespace(poolNamespace string) string {
@@ -1790,6 +1806,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			extProcReadiness{serverRunner}),
 	})
 
+	// Before discovery adds endpoints, as dlRuntime.Start does in Kubernetes mode.
+	if err := r.dlRuntime.StartPollingSources(r.servingCtx); err != nil {
+		return err
+	}
+
 	g := newRunnableGroup()
 	if opts.WatchConfigFile {
 		g.Add("config-watcher", func(ctx context.Context) error {
@@ -1840,7 +1861,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 				}
 			})
 		}
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI)
+		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1872,7 +1893,7 @@ const metricsShutdownTimeout = 5 * time.Second
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
 // endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
+func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1884,7 +1905,7 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 	if endpointsAPI != nil {
 		mux.Handle(runserver.EndpointsAPIPath, endpointsAPI)
 	}
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsShutdownTimeout)

@@ -35,11 +35,13 @@ import (
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/edf"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -616,6 +618,45 @@ func TestBuildFlowControlConfig_Errors(t *testing.T) {
 		}, handle)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "non-existent-policy")
+	})
+}
+
+// Both policies spread dispatch opportunities over time, so pairing them is rejected at load rather
+// than silently delivering neither configured share.
+func TestBuildFlowControlConfig_IncompatiblePolicyPair(t *testing.T) {
+	t.Parallel()
+
+	softCeiling, err := softreflectiveceiling.Factory("soft-ceiling", nil, nil)
+	require.NoError(t, err)
+	crossBand, err := crossbandfairness.PolicyFactory("cross-band",
+		fwkplugin.StrictDecoder([]byte(`{"activationThreshold": 0.8}`)), nil)
+	require.NoError(t, err)
+
+	handle := newFlowControlTestHandle(t)
+	handle.AddPlugin("soft-ceiling", softCeiling)
+	handle.AddPlugin("cross-band", crossBand)
+
+	t.Run("rejected together", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			UsageLimitPolicyPluginRef:    "soft-ceiling",
+			BandSelectionPolicyPluginRef: "cross-band",
+		}, handle)
+		require.ErrorContains(t, err, softreflectiveceiling.PolicyType)
+		assert.ErrorContains(t, err, crossbandfairness.PolicyType)
+	})
+
+	t.Run("each is accepted on its own", func(t *testing.T) {
+		t.Parallel()
+		_, err := buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			UsageLimitPolicyPluginRef: "soft-ceiling",
+		}, handle)
+		require.NoError(t, err)
+
+		_, err = buildFlowControlConfig(&configapiv1.FlowControlConfig{
+			BandSelectionPolicyPluginRef: "cross-band",
+		}, handle)
+		require.NoError(t, err)
 	})
 }
 

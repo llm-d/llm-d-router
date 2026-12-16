@@ -80,8 +80,14 @@ func parseStringToSpec(spec string) (*Spec, error) {
 				if metricNotLabels == nil {
 					metricNotLabels = make(map[string]string)
 				}
+				if prev, ok := metricNotLabels[lm[1]]; ok && prev != lm[3] {
+					return nil, fmt.Errorf("multiple excluded values for label %q in specification: %q", lm[1], spec)
+				}
 				metricNotLabels[lm[1]] = lm[3]
 			} else {
+				if prev, ok := metricLabels[lm[1]]; ok && prev != lm[3] {
+					return nil, fmt.Errorf("multiple required values for label %q in specification: %q", lm[1], spec)
+				}
 				metricLabels[lm[1]] = lm[3]
 			}
 		}

@@ -234,4 +234,9 @@ func TestValidateKubernetesDiscoveryPluginFlags(t *testing.T) {
 	opts = runserver.NewOptions()
 	opts.ObjectivesFile = "/etc/epp/objectives.yaml"
 	require.ErrorIs(t, validateKubernetesDiscoveryPluginFlags(opts), errObjectivesFileRequiresFileDiscovery)
+
+	opts = runserver.NewOptions()
+	opts.DataParallelStartRankLabel = "leaderworkerset.sigs.k8s.io/group-index"
+	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(opts), "dataParallelStartRankLabel",
+		"the plugin ignores the Pod discovery flag, so a leftover flag must not start every rank at 0")
 }
