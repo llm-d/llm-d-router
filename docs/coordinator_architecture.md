@@ -239,7 +239,7 @@ completions prompt is already a token array). See
 With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
 the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
 `/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
-to the [vLLM Rust frontend](../test/e2e/artifacts/coordinator/patch-vllm-frontend.yaml)
+to the [vLLM Rust frontend](../config/manifests/vllm/patch-vllm-frontend.yaml)
 at `frontend_addr`. The frontend tokenizes the prompt
 and formats the HTTP response. Media requests, token-array completions,
 `/inference/v1/generate` and native gRPC requests enter the pipeline directly.
