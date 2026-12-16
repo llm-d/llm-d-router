@@ -1,0 +1,8 @@
+# Graduation manifest for non-grandfathered StabilityBeta and newly promoted StabilityStable plugins.
+# Every entry must provide repo-relative paths for all four required artifacts:
+#   type:            registered plugin type string
+#   benchmark:       Go *_test.go file containing at least one top-level func Benchmark*
+#   behavioral_test: Go *_test.go file containing at least one top-level func Test*
+#   user_guide:      non-empty user-facing documentation file
+#   config_example:  non-empty runnable EndpointPickerConfig YAML or recipe file
+plugins: []

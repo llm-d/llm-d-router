@@ -125,7 +125,7 @@ When adding, renaming, or removing CLI flags, config API versions, fields, plugi
 
 ### Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
 
-When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
+When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures. Require [graduation artifacts](review/decisions/plugin_graduation_tiers.md) in `test/testdata/plugins/beta_maturity.yaml` (micro-benchmark, user guide, behavioral test, and config example) for non-grandfathered `Alpha`-to-`Beta` promotions and regression-free micro-benchmarks when modifying existing plugins.
 
 - **Why it matters:** Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.
 - **Reviewers accept:** Registering parameterless or sibling model-server parsers at `Beta` when they parallel `Beta` parsers or default charts wire them ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
