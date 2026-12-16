@@ -38,7 +38,9 @@ for the legacy EPP names that remain available.
 ### Router pod / EPP
 
 The EPP serves its controller-runtime registry at `/metrics` on the metrics port (default `9090`,
-configurable with `--metrics-port`). This endpoint contains the EPP metrics and all collectors
+configurable with `--metrics-port`). It listens on all interfaces unless `--metrics-bind-address`
+names an IP address such as `127.0.0.1`. Prometheus and the metrics Service reach the pod IP, so a
+loopback address hides the endpoint from them. This endpoint contains the EPP metrics and all collectors
 registered by EPP plugins, including the embedded KV-cache collectors. Metric authentication is
 configurable via `--metrics-endpoint-auth` (default `true`). TLS is a separate setting, configurable
 via `--metrics-cert-dir`; mutual TLS additionally requires `--metrics-client-ca-file`.
@@ -274,6 +276,7 @@ whose body reached the EPP and whose ending the EPP observes.
 | `rejected` | Dropped before it reached a model server. | The `x-llm-d-request-dropped-reason` value sent to the client, for example `rejected-saturated` or `rejected-flow-limit`. |
 | `evicted` | Dispatched, then evicted to free capacity. | The dropped-reason value, for example `evicted`. |
 | `cancelled` | The stream was torn down before the response finished, usually because the client disconnected, either while queued or after dispatch. | `rejected-context-cancelled` if the client left while queued, otherwise empty. |
+| `deferred` | The EPP answered 204 without forwarding the request. The conditional-decode gate does this on a cache miss. Not counted in `llm_d_epp_request_error_total` or `llm_d_epp_request_total`. | Why the EPP answered: `cache_miss` for the conditional-decode gate. |
 | `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event in a streamed response, classified by the status the event names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
 
 When more than one applies, `evicted` wins over the error that ends the stream, and an error or a
@@ -1037,6 +1040,27 @@ of attainment ratios over that histogram. `streaming` has the same meaning as on
 `llm_d_epp_request_outcome_total`; the plugin counts only dispatched requests, so its totals are not
 expected to match that counter's. The plugin README carries PromQL for percentiles, threshold
 fractions and failure ratios.
+
+### Heavy hitters
+
+These metrics are owned by the `heavy-hitter-tracker` response plugin and are registered only when
+it is configured. They report the fairness IDs carrying the highest token-weighted load over a
+sliding window, per EPP replica.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_heavy_hitter_weight` | Gauge | `plugin_name`, `fairness_id` | Estimated windowed load of each reported tracking key: every heavy key when `heavyThreshold` is set, otherwise the heaviest `metricTopK`. |
+| `llm_d_epp_heavy_hitter_weight_error` | Gauge | `plugin_name`, `fairness_id` | Lower-bound correction of that load: the true load is at least `weight - error`. And `weight` is within `window total / slots per slice` of the true load. |
+| `llm_d_epp_heavy_hitter_window_weight` | Gauge | `plugin_name` | Exact windowed load of all fairness IDs. |
+| `llm_d_epp_heavy_hitter_evictions_total` | Counter | `plugin_name` | Cumulative slot takeovers; a nonzero rate means the reported loads are approximate. |
+
+The `fairness_id` label carries the plugin's tracking key, built from the raw identity headers. It
+can differ from the `fairness_id` on request and flow-control series, so do not join those series
+with these on that label. These series are outside the shared `fairness_id` cap the request and
+flow-control families use: their count is bounded by the plugin's own sizing instead, every heavy
+key when `heavyThreshold` is set and `metricTopK` otherwise. The plugin README carries the cost
+function, accuracy bounds, sizing
+guidance, and the PromQL for a key's share of window load.
 
 ### Predicted latency and SLO
 

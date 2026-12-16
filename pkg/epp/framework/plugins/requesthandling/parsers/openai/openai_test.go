@@ -764,6 +764,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "hello"},
 				},
 				"tools":                        []any{map[string]any{"type": "function"}},
+				"modalities":                   []any{"text", "audio"},
 				"documents":                    []any{map[string]any{"content": "doc"}},
 				"chat_template":                "custom template",
 				"return_assistant_tokens_mask": true,
@@ -775,6 +776,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				ChatCompletions: &request.ChatCompletionsRequest{
 					Messages:                  []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
 					Tools:                     []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
+					Modalities:                []string{"text", "audio"},
 					Documents:                 []json.RawMessage{json.RawMessage(`{"content":"doc"}`)},
 					ChatTemplate:              "custom template",
 					ReturnAssistantTokensMask: true,
@@ -788,6 +790,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 						map[string]any{"role": "user", "content": "hello"},
 					},
 					"tools":                        []any{map[string]any{"type": "function"}},
+					"modalities":                   []any{"text", "audio"},
 					"documents":                    []any{map[string]any{"content": "doc"}},
 					"chat_template":                "custom template",
 					"return_assistant_tokens_mask": true,

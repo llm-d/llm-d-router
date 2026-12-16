@@ -53,14 +53,6 @@ func BuildErrResponse(err error, apiType reqcommon.APIType, requestID string) (*
 		grpcStatus = &extProcPb.GrpcStatus{Status: uint32(formatted.GRPCCode)}
 	}
 
-	return &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ImmediateResponse{
-			ImmediateResponse: &extProcPb.ImmediateResponse{
-				Status:     &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode(formatted.StatusCode)}, //#nosec G115 -- an HTTP status from net/http
-				Body:       formatted.Body,
-				Headers:    &extProcPb.HeaderMutation{SetHeaders: setHeaders},
-				GrpcStatus: grpcStatus,
-			},
-		},
-	}, nil
+	//#nosec G115 -- an HTTP status from net/http
+	return BuildImmediateResponse(envoyTypePb.StatusCode(formatted.StatusCode), setHeaders, formatted.Body, grpcStatus), nil
 }
