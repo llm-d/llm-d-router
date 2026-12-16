@@ -920,18 +920,23 @@ func TestValidatePrefillTimeout(t *testing.T) {
 
 func TestValidatePrefillKeepaliveInterval(t *testing.T) {
 	tests := []struct {
-		name     string
-		interval time.Duration
-		wantErr  string
+		name      string
+		connector string
+		interval  time.Duration
+		wantErr   string
 	}{
-		{"zero_disables_it", 0, ""},
-		{"positive_valid", 20 * time.Second, ""},
-		{"negative_invalid", -time.Second, "--prefill-keepalive-interval must be non-negative (0 sends none), got -1s"},
+		{"zero_disables_it", constants.KVConnectorNIXLV2, 0, ""},
+		{"positive_valid", constants.KVConnectorNIXLV2, 20 * time.Second, ""},
+		{"negative_invalid", constants.KVConnectorNIXLV2, -time.Second, "--prefill-keepalive-interval must be non-negative (0 sends none), got -1s"},
+		{"zero_with_other_connector_valid", constants.KVConnectorSharedStorage, 0, ""},
+		{"positive_with_other_connector_invalid", constants.KVConnectorSharedStorage, 20 * time.Second,
+			`--prefill-keepalive-interval requires --kv-connector=nixlv2 (got "shared-storage")`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			opts := NewOptions()
+			opts.KVConnector = tt.connector
 			opts.PrefillKeepaliveInterval = tt.interval
 			require.NoError(t, opts.Complete())
 			err := opts.Validate()
