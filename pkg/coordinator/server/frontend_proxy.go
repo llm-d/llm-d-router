@@ -24,8 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
@@ -47,19 +45,16 @@ func (p *frontendBufferPool) Put(buf []byte) {
 	p.pool.Put(&buf)
 }
 
-type frontendProxy struct {
-	proxy     *httputil.ReverseProxy
-	transport *http.Transport
-}
-
-func newFrontendProxy(frontendAddr string, transport *http.Transport) *frontendProxy {
+func newFrontendProxy(frontendAddr string, transport http.RoundTripper) *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: frontendAddr}
-	transport.DisableCompression = true
-	proxy := &httputil.ReverseProxy{
-		Transport:  otelhttp.NewTransport(transport),
+	return &httputil.ReverseProxy{
+		Transport:  transport,
 		BufferPool: &frontendBufferPool{},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			if pr.Out.Header.Get("Accept-Encoding") == "" {
+				pr.Out.Header.Set("Accept-Encoding", "identity")
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
@@ -69,10 +64,9 @@ func newFrontendProxy(frontendAddr string, transport *http.Transport) *frontendP
 			w.(*countingResponseWriter).transportErr = err
 		},
 	}
-	return &frontendProxy{proxy: proxy, transport: transport}
 }
 
-func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipeline.RequestContext) {
+func (s *Server) forwardToFrontend(ctx context.Context, r *http.Request, req *pipeline.RequestContext) {
 	out := r.WithContext(ctx)
 	out.Header = req.OriginalHeaders
 	out.Header.Set(reqcommon.RequestIDHeaderKey, req.RequestID)
@@ -87,5 +81,5 @@ func (f *frontendProxy) forward(ctx context.Context, r *http.Request, req *pipel
 			panic(rec)
 		}
 	}()
-	f.proxy.ServeHTTP(req.ResponseWriter, out) //#nosec G704 -- the target is a validated loopback address.
+	s.frontend.ServeHTTP(req.ResponseWriter, out) //#nosec G704 -- the target is a validated loopback address.
 }

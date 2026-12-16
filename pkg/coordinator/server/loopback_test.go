@@ -71,7 +71,8 @@ func loopbackConfig(frontend string) config.ServerConfig {
 
 func newLoopbackServer(t *testing.T, cfg config.ServerConfig, steps ...pipeline.Step) *Server {
 	t.Helper()
-	srv, err := New(cfg, pipeline.New(steps), gateway.NewWithTransport(nil, stubGatewayURL), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	gw := gateway.New(config.GatewayConfig{Address: stubGatewayURL})
+	srv, err := New(cfg, pipeline.New(steps), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = srv.httpServer.Close()
@@ -154,7 +155,7 @@ func TestLoopbackDispatch(t *testing.T) {
 			srv := newLoopbackServer(t, loopbackConfig(frontend.Listener.Addr().String()), step)
 			rec := httptest.NewRecorder()
 			srv.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path+"?a=1&bad=%zz", strings.NewReader(tc.body)))
-			method, path, query, _, body := capture.get()
+			method, path, query, headers, body := capture.get()
 			if !tc.forward {
 				require.Empty(t, method)
 				require.NotNil(t, step.captured)
@@ -166,6 +167,7 @@ func TestLoopbackDispatch(t *testing.T) {
 			require.Equal(t, "frontend", rec.Body.String())
 			require.Equal(t, tc.path, path)
 			require.Equal(t, "a=1", query)
+			require.Equal(t, "identity", headers.Get("Accept-Encoding"))
 			require.Equal(t, tc.body, string(body))
 		})
 	}
@@ -191,6 +193,7 @@ func TestLoopbackIngress(t *testing.T) {
 			req.Header.Set(reqcommon.RequestIDHeaderKey, "bad id")
 			req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
 			req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
+			req.Header.Set("Accept-Encoding", "gzip, br")
 			req.Header.Set("Connection", "X-Private")
 			req.Header.Set("X-Private", "secret")
 			rec := httptest.NewRecorder()
@@ -206,6 +209,7 @@ func TestLoopbackIngress(t *testing.T) {
 			require.Empty(t, headers.Get(reqcommon.EPPProfileHeaderKey))
 			require.Empty(t, headers.Get("X-Private"))
 			require.Empty(t, headers.Get(reqcommon.RenderFingerprintHeaderKey))
+			require.Equal(t, "gzip, br", headers.Get("Accept-Encoding"))
 		})
 	}
 }
@@ -285,11 +289,13 @@ func TestLoopbackInterruptedResponse(t *testing.T) {
 func TestLoopbackExcludesFrontendTimeFromOverhead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := newMetricsRegistry(t)
-		srv := newLoopbackServer(t, loopbackConfig("127.0.0.1:8000"))
-		srv.frontend.transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
 			time.Sleep(time.Second)
 			return nil, net.ErrClosed
-		}
+		}}
+		gw := gateway.NewWithTransport(transport, stubGatewayURL)
+		srv, err := New(loopbackConfig("127.0.0.1:8000"), pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+		require.NoError(t, err)
 
 		require.Equal(t, http.StatusBadGateway, postInference(t, srv).Code)
 		require.Equal(t, 1.0, histogramSum(t, reg, "llm_d_coordinator_request_duration_seconds", map[string]string{"model_name": "m"}))

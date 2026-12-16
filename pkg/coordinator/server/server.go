@@ -23,6 +23,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"path"
 	"sync/atomic"
@@ -197,7 +198,7 @@ func WithWorkerProtocol(protocol string) Option {
 }
 
 type Server struct {
-	frontend                     *frontendProxy
+	frontend                     *httputil.ReverseProxy
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -282,7 +283,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}
-		s.frontend = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.CloneTransport())
+		s.frontend = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
 	}
 
 	r := chi.NewRouter()
@@ -454,9 +455,6 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	if s.frontend != nil {
-		defer s.frontend.transport.CloseIdleConnections()
-	}
 	err := s.httpServer.Shutdown(ctx)
 	if s.callbackServer != nil {
 		// Close also releases the long-lived health watch.

@@ -54,7 +54,6 @@ func WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) Option {
 // Client is an HTTP client configured for persistent connections to the Inference Gateway.
 type Client struct {
 	httpClient        *http.Client
-	transport         *http.Transport
 	baseURL           string
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
 }
@@ -102,7 +101,6 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		rt = otelhttp.NewTransport(baseRT)
 	}
 	c := &Client{
-		transport:  transport,
 		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
 	}
@@ -293,14 +291,6 @@ func CheckServerErrorBody(resp *http.Response) error {
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(b[:n]), resp.Body), resp.Body}
 	return nil
-}
-
-// CloneTransport creates an independent connection pool with the same timeouts.
-func (c *Client) CloneTransport() *http.Transport {
-	if c.transport == nil {
-		return newTransport(config.GatewayConfig{})
-	}
-	return c.transport.Clone()
 }
 
 // BaseURL returns the gateway base URL (e.g. "http://inference-gateway:80").
