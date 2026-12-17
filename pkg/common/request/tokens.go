@@ -202,9 +202,13 @@ func PromptLogprobsSkipPrefixCache(body map[string]any, apiType APIType) bool {
 	case APITypeVLLMGenerate:
 		v, _ := FieldValue(body, FieldSamplingParams)
 		sp, _ := v.(map[string]any)
-		// An explicit skip_reading_prefix_cache decides the read itself.
-		if _, set := FieldValue(sp, FieldSkipReadingPrefixCache); set {
-			return false
+		// An explicit false keeps the discount. vLLM up to v0.33 then reads the
+		// whole cache; later versions read only the rows before
+		// prompt_logprob_start, which this undercounts.
+		if skip, set := FieldValue(sp, FieldSkipReadingPrefixCache); set {
+			if b, isBool := skip.(bool); isBool && !b {
+				return false
+			}
 		}
 		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions, APITypeChatCompletions:
