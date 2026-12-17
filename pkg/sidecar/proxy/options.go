@@ -392,7 +392,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
 	fs.DurationVar(&opts.DecodeHeaderTimeout, decodeHeaderTimeout, opts.DecodeHeaderTimeout, "timeout for the decoder's response headers on a streaming HTTP nixlv2 decode request, sent after prefill completes; when it expires the sidecar cancels decode and answers 504; 0 means no timeout (default)")
-	fs.DurationVar(&opts.PrefillKeepaliveInterval, prefillKeepaliveInterval, opts.PrefillKeepaliveInterval, "interval of the SSE comment lines sent to a streaming HTTP client while prefill runs, for proxies that close a connection idle for longer; the first line commits a 200, so a later failure is sent as an SSE error event; requires --kv-connector=nixlv2; 0 sends none (default)")
+	fs.DurationVar(&opts.PrefillKeepaliveInterval, prefillKeepaliveInterval, opts.PrefillKeepaliveInterval, "interval of the SSE comment lines sent to a streaming HTTP client while prefill runs, for proxies that close a connection idle for longer; the first line commits a 200, so a later failure is sent as an SSE error event; requires --kv-connector=nixlv2 and is not supported with --moriio-parallel-dispatch; 0 sends none (default)")
 	fs.StringArrayVar(&opts.prefillerPathRewrites, prefillerPathRewrite, opts.prefillerPathRewrites,
 		"rewrite the path of prefill requests, as <exact|prefix>:<from>=<to>; repeat for more rules. "+
 			"Rules apply in order and the first match wins, so list specific rules first. "+
@@ -723,6 +723,9 @@ func (opts *Options) Validate() error {
 	}
 	if opts.PrefillKeepaliveInterval > 0 && opts.KVConnector != constants.KVConnectorNIXLV2 {
 		return fmt.Errorf("--%s requires --kv-connector=%s (got %q)", prefillKeepaliveInterval, constants.KVConnectorNIXLV2, opts.KVConnector)
+	}
+	if opts.PrefillKeepaliveInterval > 0 && opts.MoRIIOParallelDispatch {
+		return fmt.Errorf("--%s is not supported with --moriio-parallel-dispatch", prefillKeepaliveInterval)
 	}
 	if err := validatePathRewrites(opts.PrefillerPathRewrites); err != nil {
 		return fmt.Errorf("--%s: %w", prefillerPathRewrite, err)
