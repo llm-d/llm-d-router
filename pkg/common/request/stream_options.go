@@ -41,15 +41,19 @@ func InjectIncludeUsage(body map[string]any, stream bool, apiType APIType) (inje
 	if present && !ok {
 		return false, true
 	}
-	if include, ok := options[FieldIncludeUsage].(bool); ok && include {
-		return false, false
+	// vLLM coerces non-boolean values such as "true" or 1, so a value that is
+	// not a JSON bool is left for the worker to read rather than overwritten.
+	if include, ok := options[FieldIncludeUsage]; ok && include != nil {
+		if include, isBool := include.(bool); !isBool || include {
+			return false, false
+		}
 	}
 	// vLLM reports usage on every chunk when include_usage and
 	// continuous_usage_stats are both set. A client that sent only the latter
 	// gets no usage; adding include_usage would put a usage block in each of
 	// its content chunks, which cannot be dropped, so nothing is injected
 	// rather than reshaping the stream.
-	if continuous, ok := options[FieldContinuousUsageStats].(bool); ok && continuous {
+	if continuous, ok := options[FieldContinuousUsageStats]; ok && continuous != nil && continuous != false {
 		return false, false
 	}
 	// A copy, since the client's stream_options object can be shared with

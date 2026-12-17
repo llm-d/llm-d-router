@@ -46,9 +46,10 @@ const (
 
 // compile-time type validation
 var (
-	_ fwkrh.Parser            = &VllmHTTPParser{}
-	_ fwkrh.ModelNameRewriter = &VllmHTTPParser{}
-	_ fwkrh.PriorityRewriter  = &VllmHTTPParser{}
+	_ fwkrh.Parser               = &VllmHTTPParser{}
+	_ fwkrh.ModelNameRewriter    = &VllmHTTPParser{}
+	_ fwkrh.PriorityRewriter     = &VllmHTTPParser{}
+	_ fwkrh.StreamUsageRequester = &VllmHTTPParser{}
 )
 
 // VllmHTTPParser implements fwkrh.Parser for vLLM HTTP endpoints. It handles
@@ -127,6 +128,24 @@ func (p *VllmHTTPParser) RewriteModelName(payload request.MarshalablePayload, mo
 // body shares the same top-level priority field.
 func (p *VllmHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
 	return p.openai.RewritePriority(ctx, payload, priority)
+}
+
+// RequestStreamUsage sets stream_options.include_usage on a streamed
+// /inference/v1/generate request that does not ask for usage. The director only
+// calls this when requestHandler.requestStreamUsage is enabled.
+func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok || !request.MatchPathSuffix(requestPath, generatePathSuffix) {
+		return payload, false
+	}
+	// An unreadable stream field fails the parse, which rejects the request itself.
+	stream, err := reqcommon.StreamRequested(m)
+	if err != nil {
+		return payload, false
+	}
+	// The generate stream ends with the same usage-only frame as completions.
+	injected, _ := reqcommon.InjectIncludeUsage(m, stream, reqcommon.APITypeCompletions)
+	return m, injected
 }
 
 // parseGenerateRequest decodes a /inference/v1/generate body into an
