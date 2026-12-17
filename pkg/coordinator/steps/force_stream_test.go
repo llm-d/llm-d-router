@@ -2232,7 +2232,7 @@ func TestScanForcedResponse_CRLFFraming(t *testing.T) {
 		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n" +
 		"data: [DONE]\r\n\r\n"
 	r := newSSEReassembler(sseShapeChat, 1)
-	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, forceStreamSizes{generated: 1 << 20, ceiling: 1 << 20}, nil))
+	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, forceStreamSizes{ceiling: 1 << 20}, nil))
 
 	choices := decodedReply(t, r)["choices"].([]any)
 	require.Len(t, choices, 1)
@@ -2321,7 +2321,7 @@ func TestScanForcedResponse_TerminalMarker(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(tc.shape, 1)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{generated: 1 << 20, ceiling: 1 << 20}, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{ceiling: 1 << 20}, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -2353,7 +2353,7 @@ func TestScanForcedResponse_TerminalMarker_MultipleChoices(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(sseShapeChat, 2)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{generated: 1 << 20, ceiling: 1 << 20}, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{ceiling: 1 << 20}, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -4240,10 +4240,6 @@ func TestForceStreamDelivery_Reservation(t *testing.T) {
 	}
 }
 
-// TestForceStreamIncremental_FrameLargerThanHold covers a frame past the one
-// frame an incremental reply reserves. Before the first content byte nothing is
-// written, so the request falls back as error_ceiling and the pass-through
-// serves it.
 // TestForceStreamIncremental_FramePastCeiling covers a frame past the
 // relayed-content ceiling. The scanner's line cap follows the ceiling, not the
 // smaller one-frame reservation, so a frame larger than the ceiling trips

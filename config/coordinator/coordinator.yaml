@@ -291,8 +291,9 @@ pipeline:
   # delivery's estimate.
   # A reply delivered incrementally reserves one frame (16KiB) and its
   # envelope from the buffer, whatever its token limit, and is never
-  # refused as fallback_unbounded. An upstream frame larger than that falls
-  # back before the commit and aborts the connection after it.
+  # refused as fallback_unbounded. The scanner accepts upstream lines up to
+  # the relayed-content ceiling, as buffered delivery does; a frame past the
+  # ceiling falls back before the commit and aborts the connection after it.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_DELIVERY
   # force_stream_delivery: buffered
 

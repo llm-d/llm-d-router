@@ -741,29 +741,6 @@ func (s *replyStream) drainContent(c *sseChoice) {
 	}
 }
 
-// pendingBytes is the folded content the next drain would encode, counted as
-// the ceiling counts it: choice 0's text or token ids for the chunk shapes, and
-// the text for Messages. The choices after choice 0 are held until the last
-// frame, and a Responses reply until its terminal event, so they are not
-// pending.
-func (s *replyStream) pendingBytes() int64 {
-	r := s.r
-	switch r.shape {
-	case sseShapeMessages:
-		return int64(r.messageText.Len())
-	case sseShapeResponses:
-		return 0
-	}
-	c := r.choices[0]
-	if c == nil {
-		return 0
-	}
-	if r.shape == sseShapeGenerate {
-		return int64(len(c.tokenIDs)) * forceStreamBytesPerToken
-	}
-	return int64(c.content.Len())
-}
-
 // encodeChoiceHead opens a choice up to its content: the message content string
 // for chat, the text string for completions, and the token_ids array for
 // generate. logprobs is always null, since a request asking for logprobs is not

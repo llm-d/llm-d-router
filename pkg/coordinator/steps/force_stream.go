@@ -83,11 +83,10 @@ const (
 	forceStreamScanStartBytes = 64 << 10
 	// forceStreamFrameBytes is the content an incremental reply accumulates
 	// before it sends it, and the content such a reply reserves (see
-	// frameReservation). The reservation is also the scanner's wire-line cap,
-	// which counts the encoded line, not the decoded content this constant
-	// bounds: a producer that escapes heavily (an angle bracket is six bytes on
-	// the wire) shrinks the content that fits a frame accordingly. The tests pin
-	// byte identity between the deliveries, not any wire framing.
+	// frameReservation). It is not the scanner's wire-line cap: that follows the
+	// relayed-content ceiling (see scanForcedResponse), so an incremental reply
+	// accepts every line buffered delivery accepts. The tests pin byte identity
+	// between the deliveries, not any wire framing.
 	forceStreamFrameBytes = 16 << 10
 	// forceStreamFrameScanStartBytes is the initial scanner buffer of an
 	// incremental reply that holds one frame, so a reply whose chunks stay small
@@ -395,9 +394,10 @@ func holdsOneFrame(shape sseShape, n int) bool {
 // fold state kept beside it (the reply envelope and usage block, and the streamed
 // choice's overhead). The reply never holds more than a buffered one would, so a
 // smaller buffered estimate is reserved instead, and the per-request cap bounds
-// it like any reservation. The reservation is also the reply's per-frame cap
-// (see maxFrameBytes); the ceiling that bounds its relayed content is the
-// buffered estimate, not this smaller reservation (see tryForceStream).
+// it like any reservation. The reservation is not the scanner's line cap or the
+// relayed-content ceiling: both follow the buffered estimate (see
+// scanForcedResponse and tryForceStream), which is why an incremental reply
+// accepts the same upstream lines buffered delivery does.
 func (b *forceStreamBudget) frameReservation(estimate int64, estimated bool) int64 {
 	hold := int64(forceStreamFrameBytes + forceStreamBaseOverheadBytes + forceStreamPerChoiceOverheadBytes)
 	if estimated && estimate < hold {
@@ -482,7 +482,7 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	if !budget.tryReserve(leg.step, reserved) {
 		return coordmetrics.ForceStreamResultFallbackBudget, false, nil
 	}
-	sizes := forceStreamSizes{bodyLen: bodyLen, generated: generated, reserved: reserved, ceiling: ceiling}
+	sizes := forceStreamSizes{bodyLen: bodyLen, reserved: reserved, ceiling: ceiling}
 	err = executeForceStream(ctx, logger, gwClient, budget, incremental, sizes, leg, reqCtx, shape, bodySegments, parity)
 	if fallback, isFallback := forceStreamFallbackResult(err); isFallback {
 		// The attempt failed with nothing written to the client, so the caller's
@@ -524,14 +524,13 @@ func forceStreamFallbackResult(err error) (result string, ok bool) {
 
 // forceStreamSizes are the byte bounds one forced attempt works within, named so
 // a call site cannot transpose them: bodyLen is the request body's length, for
-// the Responses echo allowance; generated is the reservation for the generated
-// reply, and so the scanner's frame cap; reserved is released when the attempt
-// ends; and ceiling bounds the content the reply relays, held or already sent.
+// the Responses echo allowance; reserved is released when the attempt ends; and
+// ceiling bounds the content the reply relays, held or already sent, and so the
+// scanner's frame cap.
 type forceStreamSizes struct {
-	bodyLen   int64
-	generated int64
-	reserved  int64
-	ceiling   int64
+	bodyLen  int64
+	reserved int64
+	ceiling  int64
 }
 
 // executeForceStream sends the forced body upstream, reassembles the streamed
@@ -865,10 +864,11 @@ func initialScanBuf(frameCap int) int {
 // scanForcedResponse folds the upstream SSE frames into reassembler, enforcing
 // the per-request ceiling. A frame that cannot be parsed or a read failure is an
 // upstream fault; exceeding the ceiling returns errForceStreamCeiling; an error
-// frame returns a forceStreamUpstreamError carrying it. generated is the
-// reservation for the generated reply, which the frame cap enforces; echoBytes
-// adds the Responses terminal-frame allowance (see maxFrameBytes); ceiling bounds
-// the content the reply has relayed, held or sent. onFrame, when set, runs after
+// frame returns a forceStreamUpstreamError carrying it. The frame cap follows
+// ceiling, the content the reply has relayed, held or sent, not the smaller
+// one-frame reservation, so an incremental reply accepts every line buffered
+// delivery accepts; echoBytes adds the Responses terminal-frame allowance (see
+// maxFrameBytes). onFrame, when set, runs after
 // each frame that passes the error, lossy and ceiling checks, so a reply never
 // writes a piece from a frame that then falls back: the ceiling is checked first
 // and counts relayed content, so a flush could not lower it anyway. onFrame's
