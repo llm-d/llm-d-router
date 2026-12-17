@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -162,9 +164,9 @@ func tickAndWait(tb testing.TB, t *manualDispatchTimer, done <-chan struct{}) {
 	waitForReset(tb, t, before, done)
 }
 
-// TestProcessor_IdleTickerCadence verifies that an empty queue switches the
+// TestProcessor_IdleTimerCadence verifies that an empty queue switches the
 // dispatch timer to the idle interval and still samples periodically.
-func TestProcessor_IdleTickerCadence(t *testing.T) {
+func TestProcessor_IdleTimerCadence(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHarness(t, testCleanupTick)
@@ -193,9 +195,9 @@ func TestProcessor_IdleTickerCadence(t *testing.T) {
 	h.Stop()
 }
 
-// TestProcessor_BusyTickerKeepsFastCadence verifies that queue occupancy, not
+// TestProcessor_BusyTimerKeepsFastCadence verifies that queue occupancy, not
 // the saturation reading, keeps the fast dispatch interval.
-func TestProcessor_BusyTickerKeepsFastCadence(t *testing.T) {
+func TestProcessor_BusyTimerKeepsFastCadence(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHarness(t, testCleanupTick)
@@ -386,5 +388,109 @@ func TestProcessor_RepeatedSubmitKeepsArmedTimer(t *testing.T) {
 	// The armed timer must still fire and keep the fast cadence.
 	tickAndWait(t, timer, h.ctx.Done())
 	assert.Equal(t, time.Millisecond, timer.intervalNow())
+	h.Stop()
+}
+
+// TestProcessor_ScaledToZeroQueuedKeepsFastCadence covers a pool with no
+// endpoints that still holds queued requests: the work waits for a backend,
+// so occupancy, not the empty pool, must keep the fast cadence.
+func TestProcessor_ScaledToZeroQueuedKeepsFastCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	h.endpointCandidates.Candidates = []fwkdl.Endpoint{} // Scaled to zero.
+	key := testFlow
+	q := h.addQueue(key)
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		return 1.0 // Gated: the item stays queued against the empty pool.
+	}
+	require.NoError(t, q.Add(h.newTestItem("req-scale-zero", key, testTTL)))
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, time.Millisecond, timer.intervalNow(), "queued work on a scaled-to-zero pool must not idle")
+	assert.Equal(t, 1, q.Len())
+	h.Stop()
+}
+
+// TestProcessor_SnapshotErrorKeepsFastCadence covers a registry that cannot
+// report occupancy: the cycle cannot prove the queues idle, so the fast
+// cadence must hold even after the visible item dispatches.
+func TestProcessor_SnapshotErrorKeepsFastCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	key := testFlow
+	q := h.addQueue(key)
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{}, errors.New("snapshot unavailable")
+	}
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		return 0 // The visible item dispatches; the error must still hold the fast cadence.
+	}
+	require.NoError(t, q.Add(h.newTestItem("req-snap-err", key, testTTL)))
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Zero(t, q.Len(), "the visible item dispatches despite the snapshot error")
+	assert.Equal(t, time.Millisecond, timer.intervalNow(), "a snapshot error must keep the fast cadence")
+
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, time.Millisecond, timer.intervalNow())
+	h.Stop()
+}
+
+// TestProcessor_SubmitBusyToIdleResetsTimer covers the enqueue-path reset from
+// the fast to the idle interval: a discarded arrival whose cycle dispatches the
+// last queued item must re-arm the timer to the idle interval.
+func TestProcessor_SubmitBusyToIdleResetsTimer(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	key := testFlow
+	q := h.addQueue(key)
+	var saturation atomic.Int64
+	saturation.Store(1)
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		return float64(saturation.Load())
+	}
+	held := h.newTestItem("req-held", key, testTTL)
+	require.NoError(t, q.Add(held))
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Equal(t, time.Millisecond, timer.intervalNow())
+
+	// Unblock the band, then submit an already-finalized item: enqueue discards
+	// it and the same cycle dispatches the last queued item, leaving no work.
+	saturation.Store(0)
+	before := timer.resetCount()
+	dead := h.newTestItem("req-dead", key, testTTL)
+	dead.FinalizeWithError(errors.New("cancelled before admission"))
+	require.NoError(t, h.processor.Submit(dead))
+	outcome, err := h.waitForFinalization(held)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+
+	require.Eventually(t, func() bool { return timer.intervalNow() == idleDispatchInterval },
+		testWaitTimeout, 100*time.Microsecond, "the enqueue path must re-arm to the idle interval")
+	assert.Equal(t, before+1, timer.resetCount(), "only the enqueue-path reset may have run")
+
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, idleDispatchInterval, timer.intervalNow())
 	h.Stop()
 }

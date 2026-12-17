@@ -276,8 +276,9 @@ func (p *Processor) Run(ctx context.Context) {
 
 	// A reset timer avoids waking the Run goroutine 1,000 times a second for an idle pool. While the
 	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
-	// 100 endpoints that is ~2.6 us and 6.8 KB per cycle. A new item still dispatches immediately
-	// through the enqueue case below, and a queue that holds work keeps the 1 ms interval.
+	// 100 endpoints that is 6.8 KB and 25 allocs per cycle (BenchmarkDispatchCycleIdle). A new item
+	// still dispatches immediately through the enqueue case below, and a queue that holds work keeps
+	// the 1 ms interval.
 	dispatchInterval := time.Millisecond
 	dispatchTimer := p.clock.NewTimer(dispatchInterval)
 	defer dispatchTimer.Stop()
