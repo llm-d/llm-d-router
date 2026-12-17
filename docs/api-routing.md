@@ -126,7 +126,7 @@ table.
 | POST | `/inference/v1/generate` | served | served [5] | no route |
 | POST | `/v1/responses` | served | served | forwards a stateless request |
 | POST | `/v1/messages` | served | served | forwards |
-| POST | `/generate` | served | routed to pipeline with SGLang Loopback [1] | no route |
+| POST | `/generate` | served | served with SGLang Loopback [1] | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
 | POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough [6] | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
@@ -159,9 +159,7 @@ table.
    Chat media URLs pass through unchanged, bypassing the coordinator's
    [media validation and download restrictions](coordinator_architecture.md#pod-local-sglang-frontend).
    Token-array completions, gRPC Generate, and public and callback
-   `POST /generate` requests go directly to the existing pipeline steps.
-   End-to-end generation requires native SGLang HTTP prefill and decode
-   support, which these steps lack.
+   `POST /generate` requests use the direct pipeline.
    Without SGLang Loopback, HTTP `POST /generate` passes through to the decode pod's sidecar.
    For HTTP worker pools, the loopback callback listener serves only
    `POST /generate`, `POST /abort_request`, and GET requests to

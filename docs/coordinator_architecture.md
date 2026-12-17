@@ -242,8 +242,11 @@ use the coordinator callback listener as its worker. Use distinct nonzero
 ports on `127.0.0.1` for the frontend
 (`frontend_addr`) and its [HTTP callback](api-routing.md#client-http-paths)
 (`callback_addr`). Only public requests increment request counters.
-The adapter supports request lowering. The existing pipeline steps cannot
-complete native SGLang HTTP generation.
+
+Configure one `prefill` step immediately followed by one terminal `decode` step, both
+with `kv-sglang`. SGLang Loopback rejects `conditional-decode` and `async-broker`
+at startup. Prefill streams concurrently with decode. The coordinator passes
+the prefill endpoint and rank to decode and cancels both legs on abort.
 
 The gateway must route `/model_info`, `/server_info`, and `/health_generate`
 to an HTTP decode worker. The worker must return a nonempty `served_model_name`
@@ -644,7 +647,7 @@ to and including v1.1.0 accept only 412.
 `conditional-decode` is not supported with `kv-sglang`. The step sends the decode
 request without bootstrap fields, and an SGLang decode server rejects such a request
 with HTTP 400 instead of serving it. When the router forwards the request (the gate
-does not answer 204), the client gets that error. The coordinator does not reject the
+does not answer 204), the client gets that error. Outside SGLang Loopback, the coordinator accepts the
 combination at startup. When `kv_connector` is `kv-sglang`, leave the step out and keep
 the `prefill` step. Every request then runs remote prefill and a KV transfer, including
 short or already-cached prompts.

@@ -41,9 +41,8 @@ server:
 
   # Enable a pod-local vLLM Rust frontend for text requests with
   # pipeline.worker_protocol: grpc. For sgl-router, use engine: sglang,
-  # pipeline.worker_protocol: http for request lowering only. Generation
-  # requires native SGLang HTTP prefill and decode support.
-  # Both addresses must use 127.0.0.1
+  # pipeline.worker_protocol: http and consecutive kv-sglang prefill and
+  # decode steps. Both addresses must use 127.0.0.1
   # and distinct ports reserved for the frontend and generation callback.
   # env: COORDINATOR_SERVER_LOOPBACK_ENGINE, COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR,
   #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR

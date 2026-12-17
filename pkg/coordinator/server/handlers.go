@@ -253,6 +253,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		ParseDuration:    parseDuration,
 	}
 
+	defer reqCtx.ClosePrefillStream()
 	if apiType == reqcommon.APITypeVLLMGenerate && s.workerProtocol == config.WorkerProtocolGRPC {
 		converted, convErr := prepareVLLMGenerateFromHTTP(parsed, requestID)
 		if convErr != nil {
