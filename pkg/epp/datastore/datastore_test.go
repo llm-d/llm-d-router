@@ -1809,6 +1809,36 @@ func TestEndpointUpsert_AddressChangeReleasesThenRecreates(t *testing.T) {
 	assert.Equal(t, addr2, eps[0].GetMetadata().Address)
 }
 
+func TestEndpointUpsert_PortChangeReleasesThenRecreates(t *testing.T) {
+	const addr = "10.0.0.1"
+	ctx := context.Background()
+
+	var calls []string
+	factory := &datalayer.FakeEndpointFactory{
+		NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+			calls = append(calls, "new "+meta.Port)
+			return fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())
+		},
+		UpdateEndpointFn: func(_ context.Context, ep fwkdl.Endpoint) {
+			calls = append(calls, "update "+ep.GetMetadata().Port)
+		},
+		ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+			calls = append(calls, "release "+ep.GetMetadata().Port)
+		},
+	}
+	ds := NewDatastore(ctx, factory)
+	id := types.NamespacedName{Name: "ep1", Namespace: "default"}
+
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr, Port: "8000"})
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: addr, Port: "8001"})
+
+	assert.Equal(t, []string{"new 8000", "release 8000", "new 8001"}, calls)
+
+	eps := ds.PodList(AllPodsPredicate)
+	assert.Len(t, eps, 1)
+	assert.Equal(t, "8001", eps[0].GetMetadata().Port)
+}
+
 // hookedEndpoint runs onGetMetadata once, the next time its metadata is read.
 type hookedEndpoint struct {
 	fwkdl.Endpoint
