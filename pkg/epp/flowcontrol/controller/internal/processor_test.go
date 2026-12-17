@@ -3229,3 +3229,34 @@ func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessor_BypassSaturationGate(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		highFlow := flowcontrol.FlowKey{ID: "live", Priority: 100}
+		lowFlow := flowcontrol.FlowKey{ID: "batch", Priority: -10}
+
+		h := newTestHarness(t, time.Hour, withSaturationDetector(&fwkfcmocks.MockSaturationDetector{SaturationV: 1.0}))
+		h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+		h.BandBypassesSaturationGateFunc = func(priority int) bool {
+			return priority == highFlow.Priority
+		}
+
+		qHigh := h.addQueue(highFlow)
+		qLow := h.addQueue(lowFlow)
+		require.NoError(t, qHigh.Add(h.newTestItem("live-1", highFlow, testTTL)))
+		require.NoError(t, qLow.Add(h.newTestItem("batch-1", lowFlow, testTTL)))
+
+		h.Start()
+		defer h.Stop()
+		h.Go()
+		synctest.Wait()
+
+		h.clock.Step(time.Millisecond)
+		synctest.Wait()
+
+		assert.Equal(t, 0, qHigh.Len(), "band with BypassSaturationGate=true must dispatch even at saturation >= 1.0")
+		assert.Equal(t, 1, qLow.Len(), "band with BypassSaturationGate=false must remain gated at saturation >= 1.0")
+	})
+}

@@ -188,6 +188,15 @@ func (fr *FlowRegistry) AllOrderedPriorityLevels() []int {
 	return *fr.orderedPriorityLevels.Load()
 }
 
+// BandBypassesSaturationGate reports whether the priority band bypasses saturation-based dispatch gating.
+func (fr *FlowRegistry) BandBypassesSaturationGate(priority int) bool {
+	val, ok := fr.priorityBands.Load(priority)
+	if !ok {
+		return false
+	}
+	return val.(*priorityBand).config.BypassSaturationGate
+}
+
 //  --- Internal Administrative/Lifecycle Methods ---
 
 // synchronizeFlow is the internal administrative method for creating a flow instance.

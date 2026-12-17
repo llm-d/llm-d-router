@@ -253,6 +253,10 @@ func buildPriorityBand(
 		bandOpts = append(bandOpts, registry.WithFairnessPolicy(policy))
 	}
 
+	if band.BypassSaturationGate {
+		bandOpts = append(bandOpts, registry.WithBandBypassSaturationGate(true))
+	}
+
 	pb, err := registry.NewPriorityBandConfig(band.Priority, defaults, bandOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s config: %w", label, err)

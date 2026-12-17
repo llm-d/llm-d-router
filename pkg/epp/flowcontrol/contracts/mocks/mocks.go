@@ -54,8 +54,9 @@ type MockRegistryDataPlane struct {
 	FairnessPolicyFunc           func(priority int) (flowcontrol.FairnessPolicy, error)
 	PriorityBandAccessorFunc     func(priority int) (flowcontrol.PriorityBandAccessor, error)
 	AllOrderedPriorityLevelsFunc func() []int
-	CapacitySnapshotFunc         func(priority int) (contracts.CapacitySnapshot, error)
-	WithConnectionFunc           func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error
+	CapacitySnapshotFunc           func(priority int) (contracts.CapacitySnapshot, error)
+	BandBypassesSaturationGateFunc func(priority int) bool
+	WithConnectionFunc             func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error
 }
 
 func (m *MockRegistryDataPlane) ManagedQueue(key flowcontrol.FlowKey) (contracts.ManagedQueue, error) {
@@ -92,6 +93,13 @@ func (m *MockRegistryDataPlane) CapacitySnapshot(priority int) (contracts.Capaci
 	}
 	// The zero snapshot has no limits configured, so capacity checks pass by default.
 	return contracts.CapacitySnapshot{}, nil
+}
+
+func (m *MockRegistryDataPlane) BandBypassesSaturationGate(priority int) bool {
+	if m.BandBypassesSaturationGateFunc != nil {
+		return m.BandBypassesSaturationGateFunc(priority)
+	}
+	return false
 }
 
 func (m *MockRegistryDataPlane) WithConnection(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
