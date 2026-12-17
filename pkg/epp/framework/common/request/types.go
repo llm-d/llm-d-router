@@ -24,6 +24,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,6 +179,14 @@ type InferenceRequestBody struct {
 	// true themselves; it is not inferred or enforced -- see MutatePayloadMap for the one
 	// in-place-edit case the codebase needs today.
 	Mutated bool
+	// TruncatePromptTokens reports that the parsed request specifies a non-null
+	// truncate_prompt_tokens parameter, including on parsers that keep Payload
+	// as PayloadBytes or PayloadProto rather than PayloadMap.
+	TruncatePromptTokens bool `json:"-"`
+	// HasMedia reports that the parsed request carries multimodal inputs even
+	// when no content hash or UUID could be extracted into MultiModalFeatures
+	// (for example raw image_data on native generate endpoints).
+	HasMedia bool `json:"-"`
 }
 
 // WirePayload is the body used for both rendering and forwarding.
@@ -238,6 +247,13 @@ type TokenizedRequest struct {
 	// thinking, reasoning and tool_choice), so consumers must not forward the
 	// IDs as authoritative.
 	LegacyTranslated bool
+	// PromptTokenScale maps byte-estimated pseudo-tokens in Prompts to estimated
+	// real engine prompt tokens when token-producer's estimate calibration is
+	// enabled. Non-positive or non-finite values mean both unscaled (1.0) and
+	// ineligible for calibration observation (for example pre-tokenized,
+	// multimodal, truncated, or non-LLM requests). Read via
+	// EffectivePromptTokenScale.
+	PromptTokenScale float64
 }
 
 // PromptTokens bundles the token IDs and multimodal features for a single
@@ -283,6 +299,15 @@ func (tp *TokenizedRequest) MaxPromptTokenCount() int {
 		n = max(n, len(p.TokenIDs))
 	}
 	return n
+}
+
+// EffectivePromptTokenScale returns PromptTokenScale when finite and positive,
+// or 1.0 otherwise.
+func (tp *TokenizedRequest) EffectivePromptTokenScale() float64 {
+	if tp == nil || tp.PromptTokenScale <= 0 || math.IsNaN(tp.PromptTokenScale) || math.IsInf(tp.PromptTokenScale, 0) {
+		return 1.0
+	}
+	return tp.PromptTokenScale
 }
 
 // MultiModalFeature holds all data needed for prefix-cache scoring of a single
@@ -444,6 +469,9 @@ type CompletionsRequest struct {
 	CacheSalt string `json:"cache_salt,omitempty"`
 	// Echo is kept raw so a malformed value does not fail request parsing.
 	Echo json.RawMessage `json:"echo,omitempty"`
+	// HasPromptEmbeds reports that the parsed request carries a non-null
+	// prompt_embeds field.
+	HasPromptEmbeds bool `json:"-"`
 }
 
 // EchoDisabled reports whether the request leaves echo unset or sets it to false.
@@ -1033,6 +1061,10 @@ type Message struct {
 	Content Content `json:"content"`
 	// ToolCalls contains assistant tool calls for chat template rendering.
 	ToolCalls []any `json:"tool_calls,omitempty"`
+	// ReasoningContent and Reasoning keep optional replayed reasoning fields
+	// raw so malformed values never fail request parsing.
+	ReasoningContent json.RawMessage `json:"reasoning_content,omitempty"`
+	Reasoning        json.RawMessage `json:"reasoning,omitempty"`
 }
 
 type Content struct {

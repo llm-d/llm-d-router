@@ -182,6 +182,7 @@ func convertGenerateRequest(scan *sglangwire.RequestFields) (*fwkrequest.Inferen
 		},
 		MaxOutputTokens: maxTokens,
 		Stream:          scan.Stream,
+		HasMedia:        scan.ImageData.Present || scan.VideoData.Present || scan.AudioData.Present,
 	}, nil
 }
 

@@ -19,6 +19,7 @@ package request
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -914,4 +915,27 @@ func TestResponsesRequestHasTools(t *testing.T) {
 	}
 	var nilRequest *ResponsesRequest
 	assert.False(t, nilRequest.HasTools())
+}
+
+func TestTokenizedRequestEffectivePromptTokenScale(t *testing.T) {
+	var nilTP *TokenizedRequest
+	assert.Equal(t, 1.0, nilTP.EffectivePromptTokenScale())
+
+	for _, tc := range []struct {
+		name  string
+		scale float64
+		want  float64
+	}{
+		{name: "zero_defaults_to_one", scale: 0, want: 1.0},
+		{name: "negative_defaults_to_one", scale: -1.5, want: 1.0},
+		{name: "nan_defaults_to_one", scale: math.NaN(), want: 1.0},
+		{name: "pos_inf_defaults_to_one", scale: math.Inf(1), want: 1.0},
+		{name: "neg_inf_defaults_to_one", scale: math.Inf(-1), want: 1.0},
+		{name: "positive_preserved", scale: 2.25, want: 2.25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := &TokenizedRequest{PromptTokenScale: tc.scale}
+			assert.Equal(t, tc.want, tp.EffectivePromptTokenScale())
+		})
+	}
 }
