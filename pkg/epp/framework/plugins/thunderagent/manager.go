@@ -39,15 +39,16 @@ type sessionClass int
 
 const (
 	// classAdmitted is a session already admitted to a pod: bound to it,
-	// at least one turn dispatched, not paused. Its footprint is already
-	// counted and finishing its trajectory is what frees capacity, so its
-	// turns always dispatch.
+	// with a turn in flight or accepted by the model server, not paused. Its
+	// footprint is already counted and finishing its trajectory is what
+	// frees capacity, so its turns always dispatch.
 	classAdmitted sessionClass = iota
 	// classPaused gave its room to another session's turn: its next turn
 	// must fit its own pod again, but it outranks never-admitted sessions.
 	classPaused
-	// classNew is not admitted to any pod: it never dispatched, or its pod
-	// left the pool. Admitted only when a pod has room.
+	// classNew is not admitted to any pod: it never dispatched, the model
+	// server rejected every turn it dispatched, or its pod left the pool.
+	// Admitted only when a pod has room.
 	classNew
 )
 
@@ -97,8 +98,9 @@ func (s *session) size() float64 {
 
 // class ranks the session for admission. The order of the checks matters: a
 // session whose pod left the pool re-enters as new even if it was paused.
+// A zero size means no turn is in flight and none was accepted.
 func (s *session) class() sessionClass {
-	if s.endpoint == nil || s.turnCount == 0 {
+	if s.endpoint == nil || s.size() == 0 {
 		return classNew
 	}
 	if s.paused {
