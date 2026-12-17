@@ -44,6 +44,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const outcomeTestBody = `{"model":"m","prompt":"hi"}`
@@ -193,7 +194,7 @@ func TestProcessRecordsRequestOutcome(t *testing.T) {
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
 			director := &rejectingDirector{err: tt.directorErr}
-			server := NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 			require.NoError(t, server.Process(srv))
 
@@ -318,7 +319,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 			if tt.cancelOnSend {
 				srv.cancelOnSend = cancel
 			}
-			server := NewStreamingServer(nil, tt.director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := NewStreamingServer(nil, tt.director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 			err := server.Process(srv)
 			require.Equal(t, tt.sendErr != nil, err != nil, "Process error: %v", err)
@@ -373,7 +374,7 @@ func TestProcessRecordsCancelledOutcome(t *testing.T) {
 	ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
 	t.Cleanup(cancel)
 	srv := &replayProcessServer{ctx: ctx, reqs: outcomeRequest("/v1/completions", outcomeTestBody)}
-	server := NewStreamingServer(nil, &cancellingDirector{cancel: cancel}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := NewStreamingServer(nil, &cancellingDirector{cancel: cancel}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 	// Process returns whichever of the stream error or the context error it sees first.
 	_ = server.Process(srv)
@@ -390,7 +391,7 @@ func TestProcessLabelsOutcomeWithFairnessAndPriority(t *testing.T) {
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: outcomeRequest("/v1/completions", outcomeTestBody)}
 	director := &attributingDirector{fairnessID: "team-a", priority: -1, err: droppedError(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonSaturated)}
-	server := NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 	require.NoError(t, server.Process(srv))
 
@@ -429,7 +430,7 @@ func TestProcessSkipsOutcomeWhenEndingIsNotObserved(t *testing.T) {
 			t.Cleanup(eppmetrics.Reset)
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 
 			require.NoError(t, server.Process(srv))
 

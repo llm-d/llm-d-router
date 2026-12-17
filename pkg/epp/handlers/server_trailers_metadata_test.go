@@ -36,6 +36,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 type dynamicMetadataDirector struct {
@@ -71,7 +72,7 @@ func TestProcessResponseTrailersDynamicMetadata(t *testing.T) {
 		},
 	})
 
-	registry := NewParserRegistry([]fwkrh.Parser{
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{
 		openai.NewOpenAIParser(),
 		vllminference.NewVllmInferenceParser(),
 	}, logr.Discard())

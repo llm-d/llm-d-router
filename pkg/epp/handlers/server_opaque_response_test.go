@@ -52,6 +52,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -275,8 +276,8 @@ func responseTrailersMsg(grpcStatus string) *extProcPb.ProcessingRequest {
 	}}
 }
 
-func passthroughRegistryFor(parser fwkrh.Parser) *ParserRegistry {
-	registry := NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())
+func passthroughRegistryFor(parser fwkrh.Parser) *parsing.ParserRegistry {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())
 	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{grpcMethodPath})
 	if err != nil {
 		panic(err)
@@ -290,7 +291,7 @@ func passthroughRegistryFor(parser fwkrh.Parser) *ParserRegistry {
 	return registry
 }
 
-func passthroughRegistry() *ParserRegistry {
+func passthroughRegistry() *parsing.ParserRegistry {
 	return passthroughRegistryFor(passthrough.NewPassthroughParser())
 }
 
@@ -329,7 +330,7 @@ func histogramSampleSum(t *testing.T, name string) float64 {
 }
 
 // startRouted runs Process and walks a gRPC request through routing and the response headers.
-func startRouted(ctx context.Context, t *testing.T, director Director, registry *ParserRegistry, reqHeaders map[string]string, reqBody []byte, respHeaders *extProcPb.ProcessingRequest) (*pacedProcessServer, chan error) {
+func startRouted(ctx context.Context, t *testing.T, director Director, registry *parsing.ParserRegistry, reqHeaders map[string]string, reqBody []byte, respHeaders *extProcPb.ProcessingRequest) (*pacedProcessServer, chan error) {
 	t.Helper()
 	srv := newPacedProcessServer(ctx)
 	done := make(chan error, 1)
@@ -998,7 +999,7 @@ func TestProcessNonStreamingJSONParserReceivesCompleteBody(t *testing.T) {
 
 	parser := &recordingParser{OpenAIParser: openai.NewOpenAIParser()}
 	director := &lifecycleDirector{incomingModel: "client-model", targetModel: "backend-model"}
-	srv, done := startRouted(ctx, t, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
+	srv, done := startRouted(ctx, t, director, parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
 		map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"},
 		[]byte(`{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`),
 		responseHeadersMsg("application/json", false))
@@ -1039,7 +1040,7 @@ func TestProcessNonOpaqueResponseEndingWithHeaders(t *testing.T) {
 	srv := newPacedProcessServer(ctx)
 	done := make(chan error, 1)
 	go func() {
-		done <- NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
+		done <- NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
 	}()
 	srv.feed(t, newRequestHeaders(map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"}))
 	srv.feed(t, requestBodyMsg([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)))
@@ -1068,7 +1069,7 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 	defer cancel()
 
 	director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
-	srv, done := startRouted(ctx, t, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	srv, done := startRouted(ctx, t, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"},
 		[]byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`),
 		responseHeadersMsg("text/event-stream", false))

@@ -97,6 +97,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
@@ -279,7 +280,7 @@ func TestDirector_VertexAIPrefixCache(t *testing.T) {
 				},
 				Parser: parser,
 			}
-			streamingServer := handlers.NewStreamingServer(nil, nil, handlers.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0)
+			streamingServer := handlers.NewStreamingServer(nil, nil, parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0)
 			require.NoError(t, streamingServer.HandleRequestHeaders(requestCtx, reqCtx, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: headers}},
 			}))

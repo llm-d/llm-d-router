@@ -67,6 +67,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -780,7 +781,7 @@ func TestProcessPropagatesEmitEndpointScores(t *testing.T) {
 
 			ctx := log.IntoContext(t.Context(), logr.Discard())
 			director := &emitScoresCapturingDirector{scores: scores}
-			registry := NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
 			server := NewStreamingServer(nil, director, registry, 0)
 			if tc.emitEndpointScores {
 				server.SetEmitEndpointScores(true)
@@ -1322,9 +1323,9 @@ func TestHandleRequestHeadersRejectsNonGetWebSocketUpgrade(t *testing.T) {
 	assert.Empty(t, reqCtx.TargetEndpoint)
 }
 
-func grpcTestRegistry(t *testing.T) *ParserRegistry {
+func grpcTestRegistry(t *testing.T) *parsing.ParserRegistry {
 	t.Helper()
-	registry := NewParserRegistry([]fwkrh.Parser{
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{
 		vllminference.NewVllmInferenceParser(), anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 	}, logr.Discard())
 	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{"/vllm.Control/GetModelInfo"})
@@ -1334,7 +1335,7 @@ func grpcTestRegistry(t *testing.T) *ParserRegistry {
 }
 
 func TestHandleRequestHeadersAcceptsClientHTTPPaths(t *testing.T) {
-	registry := NewParserRegistry([]fwkrh.Parser{
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{
 		anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 	}, logr.Discard())
 	paths, err := reqcommon.NewHTTPPathAllowlist([]string{"/v1/example"})
@@ -1364,7 +1365,7 @@ func TestHandleRequestHeadersRejectsDisallowedHTTPPath(t *testing.T) {
 		{name: "extra_video_segment", path: "/v1/videos/job/other"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			registry := NewParserRegistry([]fwkrh.Parser{
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{
 				anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 			}, logr.Discard())
 			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
@@ -2229,7 +2230,7 @@ func processGenerate(t *testing.T, body string) (*scriptedProcessServer, *genera
 			requestBodyMsg([]byte(body)),
 		},
 	}
-	registry := NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
 	require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
 	return srv, director
 }
@@ -2599,7 +2600,7 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 			if tt.parser != nil {
 				parsers = []fwkrh.Parser{tt.parser}
 			}
-			registry := NewParserRegistry(parsers, logr.Discard())
+			registry := parsing.NewParserRegistry(parsers, logr.Discard())
 			server := NewStreamingServer(nil, director, registry, 0)
 			server.SetToolCallingTelemetryEnabled(!tt.disabled)
 			server.bufferPool.New = func() any { return requestBuffer }
@@ -2788,7 +2789,7 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 
 	t.Run("generated x-request-id is emitted when client omits it", func(t *testing.T) {
 		ctx := log.IntoContext(t.Context(), logr.Discard())
-		registry := NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+		registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
 		server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
 
 		srv := &replayProcessServer{
