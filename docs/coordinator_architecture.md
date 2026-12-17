@@ -335,9 +335,6 @@ routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
 reaches the client. Both apply on the pipeline and on the passthrough.
-A client-provided `x-render-fingerprint` is discarded on the pipeline and on the
-passthrough, because workers and EPP read the value that a Loopback frontend sidecar
-sends.
 The inference routes parse the body and drop client copies of router-owned fields.
 The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_params` on
 every inference route, and the top-level `bootstrap_host`, `bootstrap_port`,
