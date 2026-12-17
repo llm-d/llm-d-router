@@ -89,6 +89,13 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			semconv.LLMDPDProxyRequestPath(requestPath),
 			openAIAPIAttr(apiType),
 		)
+		// The same attribute the EPP sets on its request span, so one request ID
+		// finds the trace across both components. It is the forwarded header
+		// value, as on the EPP's request and scheduling spans, rather than the
+		// validated ID that replies to a client carry.
+		if requestID := r.Header.Get(reqcommon.RequestIDHeaderKey); requestID != "" {
+			span.SetAttributes(semconv.GenAIRequestID(requestID))
+		}
 
 		prefillHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.PrefillEndpointHeader)
 

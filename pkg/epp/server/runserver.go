@@ -88,6 +88,8 @@ type ExtProcServerRunner struct {
 	EmitEndpointScores               bool
 	TraceBaggageKeys                 []string
 	EnableToolCallingTelemetry       bool
+	EnableRequestIDResponseHeader    bool
+	EnableTraceparentResponseHeader  bool
 
 	// EvictChannelLookup, when set, enables the ext_proc server to terminate in-flight requests
 	// selected for eviction by flow control. See docs/flow-control-eviction.md.
@@ -153,6 +155,8 @@ func NewExtProcServerRunner(
 		EmitEndpointScores:               opts.EmitEndpointScores,
 		TraceBaggageKeys:                 opts.TraceBaggageKeys,
 		EnableToolCallingTelemetry:       opts.EnableToolCallingTelemetry,
+		EnableRequestIDResponseHeader:    opts.EnableRequestIDResponseHeader,
+		EnableTraceparentResponseHeader:  opts.EnableTraceparentResponseHeader,
 		keepaliveTime:                    grpcKeepaliveTime,
 		keepaliveTimeout:                 grpcKeepaliveTimeout,
 	}
@@ -331,6 +335,8 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		extProcServer.SetEmitEndpointScores(r.EmitEndpointScores)
 		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
 		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
+		extProcServer.SetRequestIDResponseHeader(r.EnableRequestIDResponseHeader)
+		extProcServer.SetTraceparentResponseHeader(r.EnableTraceparentResponseHeader)
 		extProcServer.SetMaxRequestBodySize(r.MaxRequestBodySize)
 		extProcServer.SetRequestBodyMemoryLimit(r.RequestBodyMemoryLimit)
 		extProcServer.SetRequestBodyTimeout(r.RequestBodyTimeout)
