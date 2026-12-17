@@ -649,6 +649,72 @@ func TestDetector_TokenSaturation(t *testing.T) {
 	}
 }
 
+// TestDetector_TokenSaturationClamped verifies that an endpoint whose in-flight tokens exceed
+// maxTokenConcurrency contributes at most its capacity to pool saturation.
+func TestDetector_TokenSaturationClamped(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                string
+		maxTokenConcurrency int64
+		endpointTokens      map[string]int64
+		wantSaturation      float64
+	}{
+		{
+			name:                "oversized_request_on_one_of_four_pods",
+			maxTokenConcurrency: 16_000,
+			endpointTokens: map[string]int64{
+				"endpoint-a": 64_000,
+				"endpoint-b": 0,
+				"endpoint-c": 0,
+				"endpoint-d": 0,
+			},
+			wantSaturation: 0.25,
+		},
+		{
+			name:                "overloaded_and_partially_loaded_pods",
+			maxTokenConcurrency: 1_000,
+			endpointTokens: map[string]int64{
+				"endpoint-a": 1_500,
+				"endpoint-b": 500,
+			},
+			wantSaturation: 0.75,
+		},
+		{
+			name:                "all_pods_overloaded_caps_at_one",
+			maxTokenConcurrency: 1_000,
+			endpointTokens: map[string]int64{
+				"endpoint-a": 1_500,
+				"endpoint-b": 2_000,
+			},
+			wantSaturation: 1.0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newLocalRegistry()
+			ctx := t.Context()
+			d := newDetector("test-detector", config{
+				mode:                modeTokens,
+				maxTokenConcurrency: tc.maxTokenConcurrency,
+			}, logr.Discard())
+
+			candidates := make([]datalayer.Endpoint, 0, len(tc.endpointTokens))
+			for name, tokens := range tc.endpointTokens {
+				reg.update(fullEndpointName(name), func(load *attrconcurrency.InFlightLoad) {
+					load.Tokens = tokens
+				})
+				candidates = append(candidates, newFakeEndpoint(reg, name))
+			}
+
+			got := d.Saturation(ctx, candidates)
+			require.InDelta(t, tc.wantSaturation, got, 1e-6, "clamped token saturation mismatch")
+		})
+	}
+}
+
 // TestDetector_TokenFilter verifies Filter behavior in token mode.
 func TestDetector_TokenFilter(t *testing.T) {
 	t.Parallel()
@@ -887,6 +953,24 @@ func TestDetector_HybridSaturation(t *testing.T) {
 			name:           "per_endpoint_average",
 			endpoints:      map[string]endpointLoad{"endpoint-a": {10, 0}, "endpoint-b": {0, 0}},
 			wantSaturation: 0.5, // mean(1.0, 0.0)
+		},
+		// An endpoint's token load is clamped to its token capacity so one oversized
+		// request does not saturate the pool while other endpoints have headroom.
+		{
+			name:           "token_overload_clamped_with_idle_peer",
+			endpoints:      map[string]endpointLoad{"endpoint-a": {1, 400}, "endpoint-b": {0, 0}},
+			wantSaturation: 0.5, // mean(max(0.1, 1.0), 0.0), agg tokens 100/200 = 0.5
+		},
+		{
+			name:           "token_overload_clamped_with_partial_peer",
+			endpoints:      map[string]endpointLoad{"endpoint-a": {1, 150}, "endpoint-b": {1, 50}},
+			wantSaturation: 0.75, // mean(1.0, 0.5), agg tokens 150/200 = 0.75
+		},
+		// Request dimension remains unclamped.
+		{
+			name:           "request_overload_remains_unclamped",
+			endpoints:      map[string]endpointLoad{"endpoint-a": {15, 0}, "endpoint-b": {5, 0}},
+			wantSaturation: 1.0,
 		},
 	}
 
@@ -1447,6 +1531,45 @@ func TestDetector_EndpointOverrides(t *testing.T) {
 		}
 		driveTokenLoad(ctx, reg, d, "big", reqs)
 		require.InDelta(t, 0.75, d.Saturation(ctx, []datalayer.Endpoint{small, big}), 1e-9)
+	})
+
+	t.Run("token saturation clamps per-endpoint load to matched capacity", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []concurrencyMode{modeTokens, modeHybrid} {
+			t.Run(string(mode), func(t *testing.T) {
+				t.Parallel()
+				for _, tc := range []struct {
+					name             string
+					smallTok, bigTok int64
+					wantSaturation   float64
+				}{
+					// big is clamped from 6000 to 3000; aggregate is 3000 / 4000 = 0.75.
+					{name: "big_overloaded_small_idle", smallTok: 0, bigTok: 6000, wantSaturation: 0.75},
+					// small is clamped from 4000 to 1000; in tokens mode aggregate is 1000 / 4000 = 0.25,
+					// while in hybrid mode the per-endpoint average (1.0 + 0.0) / 2 = 0.5 wins.
+					{name: "small_overloaded_big_idle", smallTok: 4000, bigTok: 0, wantSaturation: map[concurrencyMode]float64{
+						modeTokens: 0.25,
+						modeHybrid: 0.5,
+					}[mode]},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						t.Parallel()
+						reg := newLocalRegistry()
+						ctx := t.Context()
+						modeCfg := *cfg
+						modeCfg.mode = mode
+						d := newDetector("overrides-clamped", modeCfg, logr.Discard())
+						small := newFakeEndpoint(reg, "small")
+						big := newFakeEndpoint(reg, "big")
+						big.GetMetadata().Labels = bigLabels
+
+						reg.update(fullEndpointName("small"), func(load *attrconcurrency.InFlightLoad) { load.Tokens = tc.smallTok })
+						reg.update(fullEndpointName("big"), func(load *attrconcurrency.InFlightLoad) { load.Tokens = tc.bigTok })
+						require.InDelta(t, tc.wantSaturation, d.Saturation(ctx, []datalayer.Endpoint{small, big}), 1e-9)
+					})
+				}
+			})
+		}
 	})
 
 	t.Run("filter applies the matched limit", func(t *testing.T) {

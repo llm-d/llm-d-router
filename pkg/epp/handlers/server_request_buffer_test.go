@@ -42,6 +42,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // inFlightProcessServer replays reqs and then blocks in Recv until finish is
@@ -134,7 +135,7 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
 			server.SetToolCallingTelemetryEnabled(tt.telemetry)
 			var data weak.Pointer[byte]
@@ -213,7 +214,7 @@ func (d *responsePhaseDirector) HandleResponseBody(_ context.Context, reqCtx *Re
 func TestProcessReleasesRequestContentAfterForwarding(t *testing.T) {
 	const prefix, suffix = `{"model":"m","stream":true,"max_tokens":16,"prompt":"`, `"}`
 	body := []byte(prefix + strings.Repeat("a", 64<<10) + suffix)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &responsePhaseDirector{
 		tokenized: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3}}}},
 	}
@@ -280,7 +281,7 @@ func (d *stragglerDirector) HandleResponseHeader(_ context.Context, reqCtx *Requ
 
 func TestProcessReleaseKeepsBodyForStragglingProducer(t *testing.T) {
 	body := []byte(`{"model":"m","stream":true,"prompt":"hello"}`)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &stragglerDirector{
 		responseStarted: make(chan struct{}),
 		stop:            make(chan struct{}),
@@ -323,7 +324,7 @@ func TestProcessRawBodyUsesBufferAbovePoolCap(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			director := &rawBodyDirector{}
 			server := NewStreamingServer(nil, director, registry, tt.poolCap)
 			var backing []byte
@@ -348,7 +349,7 @@ func TestProcessToolCallingSnapshotWithBufferAbovePoolCap(t *testing.T) {
 	eppmetrics.Reset()
 	const prefix, suffix = `{"model":"m","tools":[],"messages":[{"role":"user","content":"`, `"}]}`
 	body := []byte(prefix + strings.Repeat("a", 40<<10) + suffix)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &rawBodyDirector{}
 	server := NewStreamingServer(nil, director, registry, bufferCap/2)
 	server.SetToolCallingTelemetryEnabled(true)
@@ -418,7 +419,7 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	for _, bm := range benchmarks {
 		b.Run(bm.name, func(b *testing.B) {
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			server := NewStreamingServer(nil, &retainingDirector{}, registry, 0)
 			// Process clears the body of each message it buffers, so every stream
 			// gets messages of its own. They share the body's memory.

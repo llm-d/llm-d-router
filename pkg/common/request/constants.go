@@ -153,12 +153,14 @@ const (
 	FieldOutput                = "output"
 	FieldFunctions             = "functions"
 	FieldLogprobs              = "logprobs"
+	FieldLogprobTokenIDs       = "logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
 	FieldTopLogprobs           = "top_logprobs"
 	FieldReturnTokenIDs        = "return_token_ids"
 	FieldUseBeamSearch         = "use_beam_search"
 	FieldReturnPromptText      = "return_prompt_text"
 	FieldPromptLogprobTokenIDs = "prompt_logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
 	FieldPromptLogprobs        = "prompt_logprobs"
+	FieldPromptLogprobStart    = "prompt_logprob_start"
 	FieldReasoningEffort       = "reasoning_effort"
 	FieldChatTemplateKwargs    = "chat_template_kwargs"
 	FieldEnableThinking        = "enable_thinking"

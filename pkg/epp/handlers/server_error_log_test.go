@@ -37,6 +37,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // rejectingDirector fails every request with err.
@@ -145,7 +146,7 @@ func TestProcessLogsRequestErrorOnce(t *testing.T) {
 					},
 				},
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			director := &rejectingDirector{err: tt.directorErr}
 
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
@@ -232,7 +233,7 @@ func TestProcessCancelledRequest(t *testing.T) {
 			if tt.cancelOnSend {
 				srv.cancelOnSend = cancel
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			err := NewStreamingServer(nil, director, registry, 0).Process(srv)
 			if tt.wantCode == codes.Canceled {
@@ -273,7 +274,7 @@ func TestProcessRequestErrorOmitsBody(t *testing.T) {
 				Code: errcommon.ServiceUnavailable,
 				Msg:  "no endpoints available for the given request",
 			}}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
 			require.Len(t, srv.sentResponses, 1)
 			require.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
