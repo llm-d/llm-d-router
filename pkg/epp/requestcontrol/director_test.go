@@ -34,7 +34,6 @@ import (
 	"unicode/utf8"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
-	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
@@ -3950,7 +3949,7 @@ func TestDirector_AnsweredRequestKeepsBody(t *testing.T) {
 
 	got, err := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
 	require.NoError(t, err)
-	assert.Equal(t, envoyTypePb.StatusCode_NoContent, got.AnswerStatus)
+	assert.Equal(t, http.StatusNoContent, got.AnswerStatus)
 	assert.False(t, parseResult.Body.Mutated, "the body of an answered request must not be rewritten")
 	assert.JSONEq(t, string(body), string(got.Request.RawBody))
 }
@@ -4834,9 +4833,9 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 
 			if tt.wantErrCode == "" {
 				require.NoError(t, err)
-				wantStatus, wantReason := envoyTypePb.StatusCode_Empty, ""
+				wantStatus, wantReason := 0, ""
 				if tt.wantAnswer {
-					wantStatus, wantReason = envoyTypePb.StatusCode_NoContent, handlers.AnswerReasonCacheMiss
+					wantStatus, wantReason = http.StatusNoContent, handlers.AnswerReasonCacheMiss
 				}
 				assert.Equal(t, wantStatus, reqCtx.AnswerStatus)
 				assert.Equal(t, wantReason, reqCtx.AnswerReason)

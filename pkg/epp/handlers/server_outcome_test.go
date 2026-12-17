@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -207,7 +208,7 @@ func TestProcessRecordsRequestOutcome(t *testing.T) {
 // set, reason. It records the cause of the end-of-stream cleanup.
 type answeringDirector struct {
 	mockDirector
-	answer envoyTypePb.StatusCode
+	answer int
 	reason string
 	causes []fwkrh.TerminationCause
 }
@@ -246,7 +247,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 	}{
 		{
 			name:           "answer with a reason",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent, reason: AnswerReasonCacheMiss},
+			director:       &answeringDirector{answer: http.StatusNoContent, reason: AnswerReasonCacheMiss},
 			wantOutcome:    [2]string{"deferred", "cache_miss"},
 			wantSpanStatus: otelcodes.Unset,
 			wantInfoLogs:   1,
@@ -254,7 +255,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "answer without a reason",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent},
+			director:       &answeringDirector{answer: http.StatusNoContent},
 			wantOutcome:    [2]string{"deferred", ""},
 			wantSpanStatus: otelcodes.Unset,
 			wantInfoLogs:   1,
@@ -262,7 +263,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "the reason of an answer lost to a cancelled stream is not recorded",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent, reason: AnswerReasonCacheMiss},
+			director:       &answeringDirector{answer: http.StatusNoContent, reason: AnswerReasonCacheMiss},
 			sendErr:        errors.New("stream closed"),
 			cancelOnSend:   true,
 			wantOutcome:    [2]string{"cancelled", ""},
@@ -271,7 +272,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "answer lost to a cancelled stream",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent},
+			director:       &answeringDirector{answer: http.StatusNoContent},
 			sendErr:        errors.New("stream closed"),
 			cancelOnSend:   true,
 			wantOutcome:    [2]string{"cancelled", ""},
@@ -280,7 +281,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "answer that cannot be sent",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent},
+			director:       &answeringDirector{answer: http.StatusNoContent},
 			sendErr:        errors.New("stream closed"),
 			wantOutcome:    [2]string{"failed", errcommon.Unknown},
 			wantErrors:     1,
