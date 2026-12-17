@@ -72,6 +72,16 @@ type SchedulerProfile struct {
 	// bound records that NewSchedulerWithConfig bound the profile, so the
 	// scheduler leaves reserving its picks to the profile.
 	bound bool
+	// lockOnReserve gates pickMu around this profile's reserve when it runs
+	// without pick-time scorers. It is true only when reservers are wired and
+	// some profile re-reads the live load inside pickMu: then a reserve made
+	// outside a pick critical section must be serialized against that reader.
+	// Otherwise the reserve must stay lock-free. Reserving is not trivial
+	// (plugin-state writes and tracker updates), so holding pickMu for it
+	// queues a burst's reservations behind each other and each one becomes
+	// visible later than the previous; with no locked reader nothing gains
+	// from that serialization, and the delayed visibility reopens the herd.
+	lockOnReserve bool
 	// pickMu serializes the pick-time critical section: pick-time scorers,
 	// picker and reservation. NewSchedulerWithConfig shares one mutex across
 	// the profiles of a scheduler, because their picks can reserve the same
@@ -88,10 +98,11 @@ type SchedulerProfile struct {
 // bindReservations makes the profile reserve every pick through reservers
 // under the profile name the scheduler knows it by, and run its pick-time
 // critical section under pickMu.
-func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex) {
+func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex, lockOnReserve bool) {
 	p.reservationName = name
 	p.reservers = reservers
 	p.pickMu = pickMu
+	p.lockOnReserve = lockOnReserve
 	p.bound = true
 }
 
@@ -225,10 +236,12 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 	// lands (the burst race would otherwise reopen across profiles in mixed
 	// configurations). With no reserver wired there is nothing to serialize
 	// and nothing to reserve, so that path stays lock-free.
-	if len(p.reservers) > 0 {
+	if len(p.reservers) > 0 && p.lockOnReserve {
 		p.pickMu.Lock()
 		p.reserve(ctx, request, result)
 		p.pickMu.Unlock()
+	} else {
+		p.reserve(ctx, request, result)
 	}
 
 	return result, nil

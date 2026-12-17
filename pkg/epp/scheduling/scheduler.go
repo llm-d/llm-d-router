@@ -57,6 +57,12 @@ const (
 func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 	pickMu := &sync.Mutex{}
 	logger := log.FromContext(context.Background())
+	// lockOnReserve is true only when some profile re-reads the live load inside
+	// pickMu (a pick-time scorer): a reserve made outside a pick critical
+	// section must then be serialized against that reader. With no such reader
+	// the reserve stays lock-free, because holding pickMu for it only delays
+	// each reservation's visibility.
+	lockOnReserve := false
 	for name, profile := range config.profiles {
 		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
 			// Defense in depth for a misconfiguration that would otherwise be
@@ -66,6 +72,9 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 			// so pick-time scoring has no effect. Point the operator at the
 			// missing producer instead of letting the herd come back
 			// unexplained.
+			if schedulerProfile.hasPickTimeScorers && len(config.reservers) > 0 {
+				lockOnReserve = true
+			}
 			if schedulerProfile.hasPickTimeScorers && len(config.reservers) == 0 {
 				logger.Info("profile has a scorer with scoreAtPick enabled but no EndpointReserver is wired: "+
 					"pick-time scoring will read load that does not change at pick time. "+
@@ -76,7 +85,7 @@ func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
 	}
 	for name, profile := range config.profiles {
 		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
-			schedulerProfile.bindReservations(name, config.reservers, pickMu)
+			schedulerProfile.bindReservations(name, config.reservers, pickMu, lockOnReserve)
 		}
 	}
 	return &Scheduler{
