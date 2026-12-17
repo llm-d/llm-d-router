@@ -573,8 +573,8 @@ func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMet
 			if old.Equal(meta) {
 				return false, nil
 			}
-			if old.Address != meta.Address && !replaced {
-				// A new address under the same ID is a different server. Release the old
+			if (old.Address != meta.Address || old.Port != meta.Port) && !replaced {
+				// A new address or port under the same ID is a different server. Release the old
 				// endpoint so that plugins drop the state they keep for it, then register
 				// the new one through the create path below. A call releases at most once;
 				// a failed CompareAndDelete means another goroutine changed the entry, so
