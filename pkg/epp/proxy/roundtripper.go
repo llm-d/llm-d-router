@@ -490,6 +490,7 @@ func (c *call) reply(r *engine.LocalReply) *http.Response {
 	for k, v := range r.Headers {
 		h.Set(k, v)
 	}
+	c.setCorrelationHeaders(h)
 	return &http.Response{
 		Status:        strconv.Itoa(status) + " " + http.StatusText(status),
 		StatusCode:    status,
@@ -508,6 +509,7 @@ func (c *call) grpcReply(code codes.Code, msg string, headers map[string]string)
 	for k, v := range headers {
 		h.Set(k, v)
 	}
+	c.setCorrelationHeaders(h)
 	h.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 	h.Set(grpcframe.HeaderStatus, strconv.FormatUint(uint64(code), 10))
 	if msg != "" {
@@ -521,6 +523,20 @@ func (c *call) grpcReply(code codes.Code, msg string, headers map[string]string)
 		Header:     h,
 		Body:       replyBody{bytes.NewReader(nil)},
 		Request:    c.req,
+	}
+}
+
+// setCorrelationHeaders writes the request ID and trace context onto a reply,
+// so an error the proxy answers itself carries what a routed response carries.
+// A value the reply already holds under either key is replaced, so the client
+// receives one of each.
+func (c *call) setCorrelationHeaders(h http.Header) {
+	requestID, traceparent := c.sess.CorrelationHeaders()
+	if requestID != "" {
+		h.Set(reqcommon.RequestIDHeaderKey, requestID)
+	}
+	if traceparent != "" {
+		h.Set(reqcommon.TraceparentHeaderKey, traceparent)
 	}
 }
 

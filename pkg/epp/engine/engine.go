@@ -147,6 +147,8 @@ func NewWithDependencies(deps Dependencies) *Engine {
 			EmitEndpointScores:          deps.Config.EmitEndpointScores,
 			ToolCallingTelemetryEnabled: deps.Config.EnableToolCallingTelemetry,
 			ForwardInputControlHeaders:  deps.ForwardInputControlHeaders,
+			RequestIDResponseHeader:     deps.Config.EnableRequestIDResponseHeader,
+			TraceparentResponseHeader:   deps.Config.EnableTraceparentResponseHeader,
 		},
 		maxRequestBodySize:               deps.Config.MaxRequestBodySize,
 		requestBodyMemoryLimit:           deps.Config.RequestBodyMemoryLimit,
