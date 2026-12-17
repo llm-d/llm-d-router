@@ -949,6 +949,16 @@ func TestValidatePrefillKeepaliveInterval(t *testing.T) {
 	}
 }
 
+func TestValidatePrefillKeepaliveIntervalRejectsMoRIIOParallelDispatch(t *testing.T) {
+	opts := NewOptions()
+	opts.PrefillKeepaliveInterval = 20 * time.Second
+	opts.MoRIIOWriteMode = true
+	opts.MoRIIODecodePodIP = testDecodeHostIP
+	opts.MoRIIOParallelDispatch = true
+	require.NoError(t, opts.Complete())
+	require.EqualError(t, opts.Validate(), "--prefill-keepalive-interval is not supported with --moriio-parallel-dispatch")
+}
+
 func TestValidateDataParallelPortRange(t *testing.T) {
 	tests := []struct {
 		name             string
