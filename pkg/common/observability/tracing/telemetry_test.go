@@ -323,6 +323,16 @@ func TestNewSampler(t *testing.T) {
 			want: sdktrace.ParentBased(sdktrace.NeverSample()),
 		},
 		{
+			name: "the sampler name is matched case-insensitively",
+			env:  map[string]string{"OTEL_TRACES_SAMPLER": "Always_Off"},
+			want: sdktrace.NeverSample(),
+		},
+		{
+			name: "a mixed-case parent-based sampler name is accepted",
+			env:  map[string]string{"OTEL_TRACES_SAMPLER": "ParentBased_Always_On"},
+			want: sdktrace.ParentBased(sdktrace.AlwaysSample()),
+		},
+		{
 			name: "traceidratio is not wrapped in a parent-based decorator",
 			env:  map[string]string{"OTEL_TRACES_SAMPLER": "traceidratio", "OTEL_TRACES_SAMPLER_ARG": "0.25"},
 			want: sdktrace.TraceIDRatioBased(0.25),
@@ -433,6 +443,8 @@ func TestTraceExporterType(t *testing.T) {
 		{name: "otlp", env: ptr("otlp"), want: "otlp"},
 		{name: "console", env: ptr("console"), want: "console"},
 		{name: "none", env: ptr("none"), want: "none"},
+		{name: "the exporter name is matched case-insensitively", env: ptr("NONE"), want: "none"},
+		{name: "a mixed-case exporter name is accepted", env: ptr("Console"), want: "console"},
 		{name: "an unrecognised value is reported", env: ptr("jaeger"), want: "otlp", wantErr: true},
 		{name: "an empty value is reported rather than treated as unset", env: ptr(""), want: "otlp", wantErr: true},
 	}

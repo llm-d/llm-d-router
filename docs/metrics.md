@@ -163,7 +163,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_streaming_tpot_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time per output token for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
-| `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `reason` | Requests carrying router-owned body fields that failed `x-llm-d-trusted-caller-auth` verification (`missing`, `malformed`, `expired`, or `invalid`). |
+| `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `check`, `reason` | Failed trusted caller authentication checks. `check` is `body_fields` for `x-llm-d-trusted-caller-auth` verification of router-owned body fields, or `routing_headers` for `x-llm-d-trusted-routing-auth` verification of protected routing headers. `reason` is `missing`, `malformed`, `expired`, or `invalid`. |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in
 `llm_d_epp_request_total` or `llm_d_epp_request_size_bytes`. A responder error is counted in
@@ -1503,6 +1503,7 @@ opts in.
 | `llm_d_epp_kv_cache_index_lookup_latency_seconds` | Histogram | - | Index lookup latency. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_kv_cache_events_dedup_removed_hashes_suppressed_total` | Counter | - | Deduplicated removal hashes suppressed. |
 | `llm_d_epp_kv_cache_events_dedup_removed_hashes_forwarded_total` | Counter | - | Deduplicated removal hashes forwarded. |
+| `llm_d_epp_kv_cache_events_dedup_filter_entries` | Gauge | - | Block hash counts held by the KV-event dedup filters, one per hash and pod scope, summed across filters; updated when a filter changes. |
 | `llm_d_epp_kv_cache_events_stores_skipped_total` | Counter | `cache_kind`, `reason` | KV store events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_removals_skipped_total` | Counter | `cache_kind`, `reason` | KV removal events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_unknown_tags_skipped_total` | Counter | `tag` | KV events skipped because the engine adapter does not know their tag. |

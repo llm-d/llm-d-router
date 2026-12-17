@@ -297,6 +297,13 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 			require.True(t, decodeReq.GetKv().GetBypassPrefixCache())
 			require.Nil(t, decodeReq.GetKv().GetEcTransferParams())
 
+			// Each leg's request is rebuilt from the wire segments, so the client's
+			// token prompt must reach both legs without being rendered to text.
+			require.Equal(t, []uint32{1, 10, 20, 30}, prefillReq.GetTokenIds().GetIds())
+			require.Empty(t, prefillReq.GetText())
+			require.Equal(t, []uint32{1, 10, 20, 30}, decodeReq.GetTokenIds().GetIds())
+			require.Empty(t, decodeReq.GetText())
+
 			// Headers propagated cleanly across stages while stripping attacker profile.
 			require.Equal(t, gateway.PhasePrefill, prefillHeaders.Get(reqcommon.EPPProfileHeaderKey))
 			require.Equal(t, "trace-req-99", prefillHeaders.Get(reqcommon.RequestIDHeaderKey))

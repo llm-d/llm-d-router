@@ -234,6 +234,44 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
+### Pod-local vLLM frontend
+
+With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
+the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
+`/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
+to the [vLLM Rust frontend](../config/manifests/vllm/patch-vllm-frontend.yaml)
+at `frontend_addr`. The frontend tokenizes the prompt
+and formats the HTTP response. Media requests, token-array completions,
+`/inference/v1/generate` and native gRPC requests enter the pipeline directly.
+
+Remote generation requires [vLLM v0.35.0](https://github.com/vllm-project/vllm/pull/70224)
+or later. `/v1/messages` requires a frontend build that includes
+[vllm#64998](https://github.com/vllm-project/vllm/pull/64998).
+
+`gateway.timeout` (60s by default) also limits how long the coordinator waits
+for frontend response headers. For non-streaming requests, this includes
+generation time.
+
+Both addresses use distinct ports on `127.0.0.1`. Set the frontend's
+`--remote-generation-url` to `http://<callback_addr>`. This private listener
+runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
+Only the public request contributes to request metrics.
+
+The coordinator does not associate the callback with the original HTTP
+request. Callers cannot rely on the client request ID, fairness and priority
+headers, or trace context reaching the worker. See
+[#4829](https://github.com/llm-d/llm-d-router/issues/4829).
+
+The gateway must route both methods to the workers over HTTP/2 gRPC.
+Point the `InferencePool` at the workers' gRPC listener. For prefix-aware
+scheduling, the EPP needs `vllminference-parser` to extract token IDs from
+generation requests. Allowlisting the methods alone permits passthrough
+without parsing the payload.
+
+Use the frontend's `/health_generate` as its readiness probe. It watches
+`vllm.Inference` through gRPC `Health/Watch`. The callback stays available
+until public requests finish draining.
+
 ## Request lifecycle
 
 1. [pkg/coordinator/server/handlers.go](../pkg/coordinator/server/handlers.go) reads and size-limits the body,
@@ -389,8 +427,8 @@ requestHandler:
 The Coordinator signs HTTP pipeline phase calls and transfer-bearing gRPC legs
 (`prefill` and `decode`) with `x-llm-d-trusted-caller-auth`. The signature covers
 the timestamp, `x-llm-d-epp-profile`, and the SHA-256 digest of the wire body.
-The Coordinator does not sign passthrough requests, gRPC `encode` legs, or gRPC
-`conditional-decode` probes. The EPP verifies the signature only when
+Passthrough requests, gRPC `encode` legs, and gRPC `conditional-decode` probes
+omit the body-fields signature. The EPP verifies that signature only when
 router-owned fields appear in the body and removes the header before forwarding
 upstream. Because the EPP strips `x-llm-d-trusted-caller-auth` on egress, a
 downstream cluster EPP in a Coordinator to hub EPP to cluster EPP topology
@@ -427,9 +465,43 @@ Without `trustedCallerAuth` or `trustCaller`, the EPP drops or rejects the field
 before the request reaches the worker and logs a one-time warning per distinct
 failure reason on Coordinator-profile transfer drops. When `trustedCallerAuth`
 is configured, `llm_d_epp_trusted_caller_auth_failures_total` counts each failed
-verification by `reason` (`missing`, `malformed`, `expired`, or `invalid`).
+verification by `check` and `reason`. `check` is `body_fields` for
+`x-llm-d-trusted-caller-auth` and `routing_headers` for
+`x-llm-d-trusted-routing-auth`. `reason` is `missing`, `malformed`, `expired`,
+or `invalid`.
 Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
 sanitizes them under both modes.
+
+### Rollout revision proofs
+
+When a phase relays values captured through `pipeline.forward_response_headers`
+and Coordinator signing is configured, the Coordinator sends
+`x-llm-d-trusted-routing-auth`. The proof covers the forwarded header names and
+values, the request profile, and the SHA-256 digest of the wire body. An unsigned
+gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
+wire body when it attaches a routing proof. It continues to omit the
+body-fields signature.
+
+On shared ingress, the EPP preserves the rollout revision pin only when
+`requestHandler.trustedCallerAuth` verifies a proof covering the configured
+revision header and value. Under `strip` and `reject`, a missing verifier or
+missing or invalid proof makes the Director drop the revision header and leave
+revision selection to the screener. For a dedicated ingress that external
+clients cannot reach, `trustCaller` preserves the revision pin without a proof.
+The Director strips the pin from requests marked as unsanitized passthrough in
+either mode.
+
+Upgrade the Coordinator first to preserve pins during the rollout. Older EPPs
+continue to use the forwarded revision header and can also pass the new proof
+metadata through to workers if the downstream path leaves the proof header
+intact. The upgraded EPP strips that proof before forwarding upstream,
+including when it acts as a hub for another EPP.
+
+If the EPP upgrades first, it drops pins from older Coordinators on shared
+ingress until the Coordinators send valid proofs. This can leave prefill and
+decode on different revisions. For a rollback, roll back the EPPs that receive
+phase calls first, then the Coordinators. During that interval, older EPPs can
+again forward proof metadata to workers.
 
 ### Per-phase scheduling profiles
 
@@ -1067,10 +1139,14 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 `grpc`, the coordinator translates HTTP `/inference/v1/generate` JSON and SSE streams
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
-`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`. The
-coordinator still requires a `render` step when `worker_format` is `tokens`, because
-OpenAI text routes continue to call HTTP workers. Native gRPC routes always call
-upstream gRPC methods regardless of `worker_protocol`.
+`allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
+
+With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
+the frontend's gRPC generation callback. Media requests on the text routes and
+`/v1/completions` requests with token-array prompts bypass the frontend and
+still require an HTTP route to the workers. The coordinator requires a `render`
+step when `worker_format` is `tokens`.
 
 ### Step re-runs
 
@@ -1115,7 +1191,7 @@ adds load, so use a small value.
 | `type` | Purpose | Key params |
 | :---- | :---- | :---- |
 | `async-broker` | Optional, first when enabled. Bridge to the [llm-d-async](https://github.com/llm-d/llm-d-async) broker: requests carrying the mode header are labeled and passed through (`passthrough`) or queued (`enqueue`, `wait`); requests without it are untouched. Also registers `GET/DELETE /v1/requests/{id}` on the listener. Full doc: [coordinator_async_broker.md](coordinator_async_broker.md). | `redis_url` (required), `routes`, `objectives`, `quota`, `wait_cap_seconds` |
-| `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
+| `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. Required ahead of `render` when chat completions, Responses or Messages requests can carry media; `render` rejects such requests if media has not been registered by this step. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
 | `render` | Tokenize via the render service; populate `TokenIDs` and each entry's hash/placeholder/kwargs from the per-modality `mm_hashes` / `mm_placeholders` / `kwargs_data` maps. | `address` (required), `timeout`, `max_total_tokens`, `max_total_placeholder_tokens`, `mm_payload` |
 | `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
 | `encode` | Parallel fan-out, one request per multimodal entry; merge EC descriptors. | `max_parallel`, `worker_format`, `ec_connector` |

@@ -960,24 +960,41 @@ dataLayer:
 // startableSource records that the runner called its Start.
 type startableSource struct {
 	*datasourcemocks.MetricsDataSource
-	started chan struct{}
-	once    sync.Once
+	started  chan struct{}
+	once     sync.Once
+	startCtx context.Context
+	startErr error
 }
 
-func (s *startableSource) Start(context.Context) error {
-	s.once.Do(func() { close(s.started) })
-	return nil
+func (s *startableSource) Start(ctx context.Context) error {
+	s.once.Do(func() {
+		s.startCtx = ctx
+		close(s.started)
+	})
+	return s.startErr
 }
 
 // File-discovery mode must start polling sources (e.g. HTTP cert reload) like Kubernetes mode does.
 func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	t.Run("serves after start", func(t *testing.T) { testStartsPollingSources(t, nil) })
+	t.Run("start error stops startup", func(t *testing.T) {
+		testStartsPollingSources(t, errors.New("certificate watcher failed"))
+	})
+}
+
+func testStartsPollingSources(t *testing.T, startErr error) {
 	const srcType = "startable-polling-source"
 	src := &startableSource{
 		MetricsDataSource: datasourcemocks.NewDataSource(fwkplugin.TypedName{Type: srcType, Name: "src"}),
 		started:           make(chan struct{}),
+		startErr:          startErr,
 	}
 	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
 		return src, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, srcType)
+		delete(fwkplugin.RegistryMetadata, srcType)
 	})
 
 	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
@@ -1011,21 +1028,39 @@ dataLayer:
 	runErr := make(chan error, 1)
 	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
 
-	select {
-	case <-src.started:
-	case err := <-runErr:
-		t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("polling source was not started")
-	}
-
-	cancel()
-	select {
-	case err := <-runErr:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+	if startErr != nil {
+		// A source that cannot start stops startup instead of serving without its background work.
+		// The runner returns as soon as Start fails, so started is checked only after that.
+		select {
+		case err := <-runErr:
+			require.ErrorIs(t, err, startErr)
+		case <-time.After(10 * time.Second):
+			t.Fatal("runWithFileDiscovery did not return")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("runWithFileDiscovery did not return after context cancel")
+		select {
+		case <-src.started:
+		default:
+			t.Fatal("runWithFileDiscovery returned without starting the polling source")
+		}
+	} else {
+		select {
+		case <-src.started:
+		case err := <-runErr:
+			t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("polling source was not started")
+		}
+		cancel()
+		select {
+		case err := <-runErr:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("runWithFileDiscovery did not return")
+		}
 	}
+	// The source runs on the serving context, which ends when the runner returns.
+	require.Same(t, r.servingCtx, src.startCtx)
+	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled)
 }

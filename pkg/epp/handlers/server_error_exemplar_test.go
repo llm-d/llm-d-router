@@ -34,6 +34,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // Pins the wiring in Process rather than the recorder: the error is counted with
@@ -53,7 +54,7 @@ func TestProcessAttachesTraceExemplarToRequestError(t *testing.T) {
 			}}},
 		},
 	}
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
 	exemplar := modelServerErrorExemplar(t)

@@ -36,6 +36,7 @@ import (
 var _ fwkrh.PreRequest = &PredictedLatency{}
 var _ fwkrh.ResponseHeaderProcessor = &PredictedLatency{}
 var _ fwkrh.ResponseBodyProcessor = &PredictedLatency{}
+var _ fwkrh.RequestAbandoned = &PredictedLatency{}
 
 // --- RequestControl Hooks ---
 
@@ -229,6 +230,18 @@ func (pl *PredictedLatency) ResponseBody(ctx context.Context, request *fwksched.
 		pl.removeRequestFromQueue(id, predictedLatencyCtx)
 		pl.deletePredictedLatencyContextForRequest(request)
 	}
+}
+
+// RequestAbandoned releases the SLO context stored by Produce when the request
+// leaves before PreRequest, so it does not stay in the store until contextTTL.
+func (pl *PredictedLatency) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" {
+		return
+	}
+	if predictedLatencyCtx, err := pl.getPredictedLatencyContextForRequest(request); err == nil {
+		pl.removeRequestFromQueue(request.RequestID, predictedLatencyCtx)
+	}
+	pl.deletePredictedLatencyContextForRequest(request)
 }
 
 func (pl *PredictedLatency) checkPredictor(logger logr.Logger, metadata *fwkdl.EndpointMetadata) bool {

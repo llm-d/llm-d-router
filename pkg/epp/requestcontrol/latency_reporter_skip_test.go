@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/latencyreporter"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // TestLatencyReporterIgnoresRequestsThatSkipResponseProcessing drives the real
@@ -101,7 +102,7 @@ func TestLatencyReporterIgnoresRequestsThatSkipResponseProcessing(t *testing.T) 
 
 			before := latencyRequestsByOutcome(t, reg)
 			stream := &schedulingMetricsStream{ctx: ctx, requests: tt.reqs}
-			parsers := handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+			parsers := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			server := handlers.NewStreamingServer(nil, director, parsers, 0)
 			require.NoError(t, server.Process(stream))
 

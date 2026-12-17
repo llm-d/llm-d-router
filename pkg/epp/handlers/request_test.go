@@ -63,9 +63,11 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -779,7 +781,7 @@ func TestProcessPropagatesEmitEndpointScores(t *testing.T) {
 
 			ctx := log.IntoContext(t.Context(), logr.Discard())
 			director := &emitScoresCapturingDirector{scores: scores}
-			registry := NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
 			server := NewStreamingServer(nil, director, registry, 0)
 			if tc.emitEndpointScores {
 				server.SetEmitEndpointScores(true)
@@ -1321,9 +1323,9 @@ func TestHandleRequestHeadersRejectsNonGetWebSocketUpgrade(t *testing.T) {
 	assert.Empty(t, reqCtx.TargetEndpoint)
 }
 
-func grpcTestRegistry(t *testing.T) *ParserRegistry {
+func grpcTestRegistry(t *testing.T) *parsing.ParserRegistry {
 	t.Helper()
-	registry := NewParserRegistry([]fwkrh.Parser{
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{
 		vllminference.NewVllmInferenceParser(), anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 	}, logr.Discard())
 	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{"/vllm.Control/GetModelInfo"})
@@ -1333,7 +1335,7 @@ func grpcTestRegistry(t *testing.T) *ParserRegistry {
 }
 
 func TestHandleRequestHeadersAcceptsClientHTTPPaths(t *testing.T) {
-	registry := NewParserRegistry([]fwkrh.Parser{
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{
 		anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 	}, logr.Discard())
 	paths, err := reqcommon.NewHTTPPathAllowlist([]string{"/v1/example"})
@@ -1363,7 +1365,7 @@ func TestHandleRequestHeadersRejectsDisallowedHTTPPath(t *testing.T) {
 		{name: "extra_video_segment", path: "/v1/videos/job/other"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			registry := NewParserRegistry([]fwkrh.Parser{
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{
 				anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 			}, logr.Discard())
 			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
@@ -2171,6 +2173,80 @@ func (d *requestIntegrityDirector) HandleRequest(ctx context.Context, reqCtx *Re
 	return reqCtx, d.err
 }
 
+func TestProcessSGLangGenerate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantBatch bool
+	}{
+		{name: "batched_text", body: `{"text":["one", "two"],"stream":true}`, wantBatch: true},
+		{name: "batched_input_ids", body: `{"input_ids":[ [1,2], [3,4] ]}`, wantBatch: true},
+		{name: "batched_text_with_per_prompt_cache_salt", body: `{"text":["one","two"],"cache_salt":["a","b"]}`, wantBatch: true},
+		{name: "single_text", body: `{"text":"one"}`},
+		{name: "single_input_ids", body: `{"input_ids":[1,2]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, director := processGenerate(t, tc.body)
+
+			require.Len(t, srv.sentResponses, 2)
+			require.Equal(t, tc.body, string(srv.sentResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()))
+			require.NotNil(t, director.body)
+			require.NotNil(t, director.body.Generate)
+			require.IsType(t, fwkrequest.PayloadMap{}, director.body.Payload)
+			hasPrompt := len(director.body.Generate.TokenIDs) > 0 || director.body.Generate.Text != ""
+			require.Equal(t, !tc.wantBatch, hasPrompt)
+			require.Equal(t, tc.wantBatch, director.reqCtx.opaqueResponse)
+		})
+	}
+}
+
+func TestProcessSGLangGenerateRejectsRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "mixed_input_ids", body: `{"input_ids":[[1,2],3]}`},
+		{name: "null_batched_token_id", body: `{"input_ids":[[1,null],[2]]}`},
+		{name: "overflowing_batched_token_id", body: `{"input_ids":[[4294967296]]}`},
+		{name: "mixed_text_batch", body: `{"text":["one",1]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, director := processGenerate(t, tc.body)
+
+			require.Len(t, srv.sentResponses, 1)
+			require.Equal(t, envoyTypePb.StatusCode_BadRequest, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
+			require.Nil(t, director.body)
+		})
+	}
+}
+
+func processGenerate(t *testing.T, body string) (*scriptedProcessServer, *generateRequestDirector) {
+	t.Helper()
+	director := &generateRequestDirector{}
+	srv := &scriptedProcessServer{
+		ctx: t.Context(),
+		reqs: []*extProcPb.ProcessingRequest{
+			newRequestHeaders(map[string]string{":path": "/generate"}),
+			requestBodyMsg([]byte(body)),
+		},
+	}
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
+	require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+	return srv, director
+}
+
+type generateRequestDirector struct {
+	mockDirector
+	reqCtx *RequestContext
+	body   *fwkrequest.InferenceRequestBody
+}
+
+func (d *generateRequestDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.reqCtx = reqCtx
+	d.body = body
+	return reqCtx, nil
+}
+
 func TestRequestParserJSONValidation(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -2524,7 +2600,7 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 			if tt.parser != nil {
 				parsers = []fwkrh.Parser{tt.parser}
 			}
-			registry := NewParserRegistry(parsers, logr.Discard())
+			registry := parsing.NewParserRegistry(parsers, logr.Discard())
 			server := NewStreamingServer(nil, director, registry, 0)
 			server.SetToolCallingTelemetryEnabled(!tt.disabled)
 			server.bufferPool.New = func() any { return requestBuffer }
@@ -2713,7 +2789,7 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 
 	t.Run("generated x-request-id is emitted when client omits it", func(t *testing.T) {
 		ctx := log.IntoContext(t.Context(), logr.Discard())
-		registry := NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
+		registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
 		server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
 
 		srv := &replayProcessServer{

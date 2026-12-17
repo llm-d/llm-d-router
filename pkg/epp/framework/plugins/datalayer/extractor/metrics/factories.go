@@ -190,12 +190,26 @@ var defaultEngineConfigs = []engineConfigParams{
 		// larger than the device pool, and the host pool holds a copy of every
 		// device page, so this gauge alone is the cache's total capacity.
 		CacheTotalTokensSpec: "sglang:hicache_host_total_tokens",
-		// SGLang disaggregated decode workers report the prealloc queue gauge;
-		// unified and prefill-only workers omit it.
+		// SGLang disaggregated workers report role-specific queue gauges;
+		// unified workers and workers of the opposite role omit them.
+		// All three use priority="" to match the total series under
+		// --enable-priority-scheduling without double-counting per-priority series.
 		CustomMetrics: []customMetricConfigParams{
 			{
 				AttributeKey: attrmetrics.SGLangDecodePreallocQueueReqsKey,
 				MetricSpec:   `sglang:num_decode_prealloc_queue_reqs{priority=""}`,
+				Aggregation:  metricAggregationSum,
+				Optional:     true,
+			},
+			{
+				AttributeKey: attrmetrics.SGLangPrefillBootstrapQueueReqsKey,
+				MetricSpec:   `sglang:num_prefill_bootstrap_queue_reqs{priority=""}`,
+				Aggregation:  metricAggregationSum,
+				Optional:     true,
+			},
+			{
+				AttributeKey: attrmetrics.SGLangPrefillInflightQueueReqsKey,
+				MetricSpec:   `sglang:num_prefill_inflight_queue_reqs{priority=""}`,
 				Aggregation:  metricAggregationSum,
 				Optional:     true,
 			},

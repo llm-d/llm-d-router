@@ -37,6 +37,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 type bodyBudgetDirector struct {
@@ -113,7 +114,7 @@ func immediateStatus(responses []*extProcPb.ProcessingResponse) envoyTypePb.Stat
 
 func newBudgetTestServer(t *testing.T, director Director, limit int64) *StreamingServer {
 	t.Helper()
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	server := NewStreamingServer(nil, director, registry, 64<<10)
 	server.SetRequestBodyMemoryLimit(limit)
 	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
@@ -637,7 +638,7 @@ func TestRequestBodyBudgetRetainedAcrossAsyncHolder(t *testing.T) {
 func BenchmarkProcessMultiChunkBody(b *testing.B) {
 	body := chatCompletionsBody(64 << 10)
 	reqs := requestMessages(reqcommon.PathChatCompletions, body, 8<<10)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	server := NewStreamingServer(nil, &mockDirector{}, registry, 64<<10)
 	server.SetRequestBodyMemoryLimit(256 << 20)
 	server.SetMaxRequestBodySize(32 << 20)

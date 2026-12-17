@@ -89,7 +89,7 @@ func lookupGRPCRoute(path string) (grpcRouteSpec, bool) {
 	return grpcRouteSpec{}, false
 }
 
-func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScanFunc) {
+func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScanFunc, recordRequestMetrics bool) {
 	receivedAt := time.Now()
 	cw := newCountingResponseWriter(w)
 	route := inferenceRoute(r.URL.Path)
@@ -101,33 +101,40 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 
 	var model string
 	inflightModel := ""
-	coordmetrics.IncRequestRunning(inflightModel)
 
 	var body []byte
 	var parseDuration time.Duration
 	var reqCtx *pipeline.RequestContext
-	defer func() {
-		rec := recover()
-		if rec != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+	if recordRequestMetrics {
+		coordmetrics.IncRequestRunning(inflightModel)
+		defer func() {
+			rec := recover()
+			if rec != nil {
+				coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			}
+			coordmetrics.IncRequestTotal(model)
+			coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
+			if firstByteAt := cw.FirstByteAt(); clientStream && !firstByteAt.IsZero() {
+				coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
+			}
+			coordmetrics.RecordRequestSize(model, len(body))
+			stepDuration := time.Duration(0)
+			if reqCtx != nil {
+				stepDuration = reqCtx.StepDuration
+			}
+			coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
+			coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
+			coordmetrics.DecRequestRunning(inflightModel)
+			if rec != nil {
+				panic(rec)
+			}
+		}()
+	}
+	recordError := func(code string) {
+		if recordRequestMetrics {
+			coordmetrics.IncRequestErrorTotal(model, code)
 		}
-		coordmetrics.IncRequestTotal(model)
-		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
-		if firstByteAt := cw.FirstByteAt(); clientStream && !firstByteAt.IsZero() {
-			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
-		}
-		coordmetrics.RecordRequestSize(model, len(body))
-		stepDuration := time.Duration(0)
-		if reqCtx != nil {
-			stepDuration = reqCtx.StepDuration
-		}
-		coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
-		coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
-		coordmetrics.DecRequestRunning(inflightModel)
-		if rec != nil {
-			panic(rec)
-		}
-	}()
+	}
 
 	parseStart := time.Now()
 	parseDone := false
@@ -143,14 +150,14 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	var err error
 	body, code, err = grpcframe.ReadUnaryRequest(r, s.maxRequestBodySize*config.BytesPerMB)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordError(coordmetrics.ErrorCodeBadRequest)
 		grpcframe.WriteError(cw, code, grpcframe.ReadErrorMessage(err))
 		return
 	}
 
 	scanned, err := scan(r, body[grpcframe.HeaderLen:])
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordError(coordmetrics.ErrorCodeBadRequest)
 		msg := "invalid GenerateRequest payload"
 		if errors.Is(err, errNumSequencesUnsupported) {
 			msg = err.Error()
@@ -164,7 +171,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	stream = scanned.stream
 	clientStream = scanned.clientStream
 	model = scanned.model
-	if model != inflightModel {
+	if recordRequestMetrics && model != inflightModel {
 		coordmetrics.DecRequestRunning(inflightModel)
 		coordmetrics.IncRequestRunning(model)
 		inflightModel = model
@@ -220,7 +227,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 			return
 		}
 		logger.Error(err, "pipeline execution failed")
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		recordError(coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		var streamed *pipeline.UpstreamStreamedError
 		var written *pipeline.ResponseWrittenError
 		if errors.As(err, &streamed) || errors.As(err, &written) {
