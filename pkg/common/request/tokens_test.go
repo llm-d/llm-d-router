@@ -35,6 +35,7 @@ func TestCapSingleToken_LeavesTheCallersNestedMapIntact(t *testing.T) {
 			FieldN:                     3,
 			FieldPromptLogprobs:        1,
 			FieldLogprobs:              2,
+			FieldLogprobTokenIDs:       []int{32, 33},
 			FieldTopLogprobs:           3,
 			FieldPromptLogprobTokenIDs: []int{1, 2},
 		},
@@ -67,7 +68,10 @@ func TestCapSingleToken_LeavesTheCallersNestedMapIntact(t *testing.T) {
 	if _, ok := prefill[FieldReturnTokenIDs]; ok || client[FieldReturnTokenIDs] != true {
 		t.Error("only decode should keep return_token_ids")
 	}
-	for _, field := range []string{FieldPromptLogprobs, FieldPromptLogprobTokenIDs, FieldLogprobs, FieldTopLogprobs} {
+	for _, field := range []string{
+		FieldPromptLogprobs, FieldPromptLogprobTokenIDs,
+		FieldLogprobs, FieldLogprobTokenIDs, FieldTopLogprobs,
+	} {
 		if _, ok := decodeLimits[field]; !ok {
 			t.Errorf("decode request lost %s", field)
 		}
@@ -150,6 +154,7 @@ func TestCapSingleToken(t *testing.T) {
 				"model": "m", "n": 4, FieldPromptLogprobs: 1,
 				FieldEcho: true, FieldReturnTokenIDs: true, FieldReturnPromptText: true,
 				FieldLogprobs: true, FieldTopLogprobs: 3,
+				FieldLogprobTokenIDs: []int{32, 33},
 			},
 			want: map[string]any{
 				"model":                 "m",

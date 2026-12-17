@@ -153,6 +153,7 @@ const (
 	FieldOutput                = "output"
 	FieldFunctions             = "functions"
 	FieldLogprobs              = "logprobs"
+	FieldLogprobTokenIDs       = "logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
 	FieldTopLogprobs           = "top_logprobs"
 	FieldReturnTokenIDs        = "return_token_ids"
 	FieldUseBeamSearch         = "use_beam_search"
