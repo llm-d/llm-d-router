@@ -513,3 +513,67 @@ func TestVllmHTTPParser_Claims(t *testing.T) {
 		t.Errorf("Claims() mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestVllmHTTPParser_RequestStreamUsage(t *testing.T) {
+	includeUsage := map[string]any{"include_usage": true}
+	tests := []struct {
+		name        string
+		path        string
+		payload     fwkrequest.MarshalablePayload
+		want        map[string]any
+		wantChanged bool
+	}{
+		{
+			name:        "generate_stream",
+			path:        "/inference/v1/generate",
+			payload:     fwkrequest.PayloadMap{"token_ids": []any{1, 2}, "stream": true},
+			want:        map[string]any{"token_ids": []any{1, 2}, "stream": true, "stream_options": includeUsage},
+			wantChanged: true,
+		},
+		{
+			name:    "generate_without_stream",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"token_ids": []any{1, 2}},
+			want:    map[string]any{"token_ids": []any{1, 2}},
+		},
+		{
+			name:    "continuous_usage_only",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": map[string]any{"continuous_usage_stats": true}},
+			want:    map[string]any{"stream": true, "stream_options": map[string]any{"continuous_usage_stats": true}},
+		},
+		{
+			name:    "stream_options_not_an_object",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": "x"},
+			want:    map[string]any{"stream": true, "stream_options": "x"},
+		},
+		{
+			name:    "other_path",
+			path:    "/v1/completions",
+			payload: fwkrequest.PayloadMap{"stream": true},
+			want:    map[string]any{"stream": true},
+		},
+		{
+			name:    "client_asked_for_usage",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": map[string]any{"include_usage": true}},
+			want:    map[string]any{"stream": true, "stream_options": map[string]any{"include_usage": true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requester, ok := fwkrh.Parser(NewVllmHTTPParser()).(fwkrh.StreamUsageRequester)
+			if !ok {
+				t.Fatal("VllmHTTPParser does not implement StreamUsageRequester")
+			}
+			got, changed := requester.RequestStreamUsage(tt.path, tt.payload)
+			if changed != tt.wantChanged {
+				t.Errorf("RequestStreamUsage() changed = %v, want %v", changed, tt.wantChanged)
+			}
+			if diff := cmp.Diff(tt.want, map[string]any(got.(fwkrequest.PayloadMap))); diff != "" {
+				t.Errorf("RequestStreamUsage() payload mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
