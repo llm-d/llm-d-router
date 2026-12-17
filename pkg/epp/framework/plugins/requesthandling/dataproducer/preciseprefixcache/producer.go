@@ -388,10 +388,12 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the PrefixCacheMatchInfoDataKey published per endpoint,
-// name-bound to this producer instance.
+// Produces declares the endpoint matches and the request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	return map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 }
 
 // Consumes declares the TokenizedRequest dependency from token-producer so

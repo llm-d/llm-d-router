@@ -71,19 +71,19 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			name:    "no endpoint meets the threshold",
 			config:  Config{AffinityThreshold: 0.80},
 			input:   []fwksched.Endpoint{makeEndpoint("a", 10, 10, 0, -1), makeEndpoint("b", 20, 20, 0, -1)},
-			outcome: outcomeNoMatch,
+			outcome: OutcomeNoMatch,
 		},
 		{
 			name:    "sticky set kept",
 			config:  Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourceLatencyPredictor},
 			input:   []fwksched.Endpoint{makeEndpoint("a", 90, 100, 0, -1), makeEndpoint("b", 85, 120, 0, -1), makeEndpoint("c", 10, 50, 0, -1)},
-			outcome: outcomeSticky,
+			outcome: OutcomeSticky,
 		},
 		{
 			name:    "load gate reopens the set",
 			config:  Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor},
 			input:   []fwksched.Endpoint{makeEndpoint("a", 90, 500, 0, -1), makeEndpoint("b", 10, 50, 0, -1)},
-			outcome: outcomeLoadOverride,
+			outcome: OutcomeLoadOverride,
 		},
 		{
 			name:   "congested_cold_targets_keep_sticky",
@@ -92,7 +92,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 				makeEndpointWithKV("a", 90, 500, 0, -1, 0.96),
 				makeEndpointWithKV("b", 10, 50, 0, -1, 0.90),
 			},
-			outcome: outcomeSticky,
+			outcome: OutcomeSticky,
 		},
 		{
 			name:    "missing signal returns all endpoints",
@@ -102,7 +102,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 		},
 	}
 
-	allOutcomes := []string{outcomeSticky, outcomeNoMatch, outcomeLoadOverride, outcomeExploration, outcomeNotApplicable, outcomeMissingSignal}
+	allOutcomes := []string{OutcomeSticky, OutcomeNoMatch, OutcomeLoadOverride, outcomeExploration, outcomeNotApplicable, outcomeMissingSignal}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

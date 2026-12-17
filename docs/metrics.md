@@ -660,6 +660,8 @@ match data but is not instrumented here. Requests that reach no endpoint are not
 | `llm_d_epp_prefix_best_predicted_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role`, `modality` | Highest such prediction among the endpoints the scheduler selected from. |
 | `llm_d_epp_prefix_best_available_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role`, `modality` | Highest such prediction among the request's candidate endpoints before filtering. |
 | `llm_d_epp_prefix_prompt_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role`, `modality` | Prompt tokens the predictions were measured against. |
+| `llm_d_epp_prefix_cache_outcome_requests_total` | Counter | `plugin_name`, `endpoint_role`, `outcome`, `reason`, `recovery` | Requests by prefix placement and P2P recovery. |
+| `llm_d_epp_prefix_cache_outcome_tokens_total` | Counter | `plugin_name`, `endpoint_role`, `outcome`, `reason`, `recovery`, `part` | Prompt tokens for the same requests, split by predicted reuse. |
 | `llm_d_epp_prefix_gpu_miss_tokens_total` | Counter | `plugin_name`, `plugin_type`, `endpoint_role`, `reason` | Prompt tokens the chosen endpoint does not hold in GPU memory, by where the index holds them. Precise prefix-cache producer only. |
 | `llm_d_epp_prefix_mm_predicted_cached_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens predicted to hit the chosen endpoint's prefix cache. |
 | `llm_d_epp_prefix_mm_prompt_tokens` | Histogram | `plugin_name`, `plugin_type`, `endpoint_role` | Multimodal prompt tokens the multimodal prediction was measured against. |
@@ -712,6 +714,35 @@ question. Dividing `llm_d_epp_prefix_best_predicted_cached_tokens_sum` by
 filter may be right to reduce when it is shedding load away from a saturated endpoint holding the
 prefix. A profile that reports no scored candidates leaves only the chosen endpoint to go on, so both
 maxima fall back to the prediction for it and the ratios read as 1.
+
+Each prefix producer counts one outcome per prediction across all cache tiers. A request is
+`cold` when the best available prediction is zero. Otherwise it is `best` when the chosen
+endpoint is within one block of that prediction, including an exact one-block gap. Both use
+`none` for `reason` and `recovery`. A zero block size requires an exact match.
+
+For a larger gap, `outcome="missed_best"` carries the reason the profile missed the best prefix.
+A filter that removes the last best holder takes precedence. Otherwise the last affinity gate
+in the selected profile supplies the decision. A shared instance reporting `multiple` counts
+as `not_picked:other`.
+
+| Reason | Meaning |
+|---|---|
+| `filtered:<name>` | The named filter removed the last endpoint tied for the best prefix. |
+| `not_picked:sticky` | The picker chose a less cached endpoint in the warm set. |
+| `not_picked:no_match` | No endpoint met the affinity threshold. |
+| `not_picked:load_override` | The TTFT gate reopened the candidate set. |
+| `not_picked:other` | All other decisions, including exploration, missing signals and profiles without affinity. |
+
+For a miss, `recovery` reports the matching P2P producer's decision. A requested pull is
+`pulled`, a positive lead below the minimum is `below_floor`, and a cost-model rejection is
+`declined`. Other decisions with no usable pull count as `no_pullable_lead`. A producer without
+a matching P2P decision reports `none`.
+
+The token counter assigns each prompt token to one `part`. The chosen prefix counts as `hit`.
+Of the gap to the best available prefix, `pulled` counts the predicted peer lead up to the gap
+and `lost` counts the remainder. Tokens beyond the best prefix count as `uncached`. This split
+includes gaps within the one-block tolerance. Pulls measure routing intent, so a failed transfer
+still counts as a pull.
 
 `llm_d_epp_prefix_gpu_miss_tokens_total` splits the prompt tokens the chosen endpoint lacks in GPU
 memory by where the index holds them, so the reasons of a request sum to its prompt minus its GPU
@@ -776,7 +807,8 @@ A request records the first outcome in this table that applies to it.
 | `no-best-match` | No candidate held a cached prefix to pull. |
 | `no-endpoint` | No computing endpoint is available, or the selected endpoint has no metadata. |
 | `self` | The best-cached endpoint is one of the endpoints selected to compute the prefix. |
-| `below-floor` | The source holds fewer than `minCachedTokenDelta` tokens beyond the computing endpoint. |
+| `no-lead` | The selected peer holds at most as many pullable tokens as the computing endpoint already holds. |
+| `below-floor` | The peer leads by at least one token and fewer than `minCachedTokenDelta` tokens. |
 | `decode-request` | The body already pulls from a prefill pod (`kv_transfer_params.remote_prefiller`). |
 | `declined` | The cost model priced the pull at or above the prefill time it saves. |
 | `unparsed-body` | The body was kept as raw bytes and cannot carry the source. |
@@ -820,7 +852,7 @@ the producer's `outcome` and `endpoint_role` (see [P2P KV-cache source](#p2p-kv-
 is empty. A likely cause is a `p2pSourceProducerName` that names no configured `p2p-source-producer`,
 which startup accepts because the dependency is optional.
 
-`self` and `below-floor` occur whether or not the selected endpoint is in the filter's sticky set,
+`self`, `no-lead` and `below-floor` occur whether or not the selected endpoint is in the filter's sticky set,
 so `p2p_outcome` does not show whether a `load_override` moved the request off it.
 
 ### Token producer render

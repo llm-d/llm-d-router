@@ -192,12 +192,20 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 	}
 
 	modality, _ := mmobs.Summary(request)
-	prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
+	prediction := prefixmetrics.Prediction{
 		Selected:      selected,
 		BestPredicted: bestPredicted,
 		BestAvailable: bestAvailable,
 		PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
-	})
+	}
+	prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prediction)
+	o := prefixmetrics.Outcome{Prediction: prediction, BlockSize: info.BlockSizeTokens()}
+	if bestPredicted < bestAvailable {
+		for id, pred := range state.predictions {
+			o.AddHolder(id, pred.predicted)
+		}
+	}
+	request.PutAttribute(prefixmetrics.OutcomeKey(p.typedName.Name), o)
 	p.recordGPUMiss(request, profile, role, info, state)
 	p.recordMMPrediction(ctx, request, role, info)
 }
