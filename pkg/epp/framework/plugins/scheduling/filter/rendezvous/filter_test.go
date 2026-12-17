@@ -226,6 +226,26 @@ func TestSharesHold(t *testing.T) {
 	}
 }
 
+// TestWeightLabel: the weight label multiplies ready pods; a bad label is ignored.
+func TestWeightLabel(t *testing.T) {
+	f := newFilter(t, baseConfig(), nil)
+	gb200, h100, bad := shared("gb200", "1"), shared("h100", "2"), shared("bad", "1")
+	gb200.GetMetadata().Labels = map[string]string{"weight": "6"}
+	bad.GetMetadata().Labels = map[string]string{"weight": "-3"}
+	endpoints := []scheduling.Endpoint{gb200, h100, bad}
+	const n = 20000
+	got := map[string]int{}
+	for i := range n {
+		got[pick(t, f, withSession(fmt.Sprintf("s-%d", i)), endpoints)]++
+	}
+	// Weights 6, 2 and 1.
+	for name, want := range map[string]float64{"gb200": 6.0 / 9, "h100": 2.0 / 9, "bad": 1.0 / 9} {
+		if share := float64(got[name]) / n; share < want-0.02 || share > want+0.02 {
+			t.Fatalf("%s share = %.3f, want ~%.3f", name, share, want)
+		}
+	}
+}
+
 func TestReadyPodsWeight(t *testing.T) {
 	f := newFilter(t, baseConfig(), nil)
 	// 0 ready pods excludes; a pool that does not report them weighs 1.
