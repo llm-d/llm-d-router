@@ -194,6 +194,9 @@ func (db *chunkedTokenDatabase) getInitHash(modelName string, digest *xxhash.Dig
 // The extra parameter enables cache differentiation for LoRA adapters and
 // multi-modal content. Supported types: nil, int, string, map[string]interface{}.
 // Must be CBOR-serializable.
+//
+// Block keys are computed by hashCBORFNVBlock, which returns the same hash
+// without marshaling; hash seeds the chain from the model name.
 func (db *chunkedTokenDatabase) hash(parent uint64, tokens []uint32, extra interface{}) uint64 {
 	payload := []interface{}{parent, tokens, extra}
 
@@ -214,10 +217,10 @@ const (
 	fnv64Prime  = 1099511628211
 )
 
-// hashCBORFNVBlock returns hash(parent, tokens, nil). It feeds the canonical
-// CBOR encoding of [parent, tokens, null] to FNV-64a byte by byte instead of
-// marshaling it.
-func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
+// hashCBORFNVBlock returns hash(parent, tokens, extras). It feeds the
+// canonical CBOR encoding of [parent, tokens, extras] to FNV-64a byte by byte
+// instead of marshaling it.
+func hashCBORFNVBlock(parent uint64, tokens []uint32, extras []MMHash) uint64 {
 	h := fnvByte(fnv64Offset, 0x83) // array of 3
 	h = fnvCBORHead(h, 0, parent)
 	if tokens == nil {
@@ -228,7 +231,27 @@ func hashCBORFNVBlock(parent uint64, tokens []uint32) uint64 {
 			h = fnvCBORHead(h, 0, uint64(t))
 		}
 	}
-	return fnvByte(h, 0xf6) // null
+	if extras == nil {
+		return fnvByte(h, 0xf6) // null
+	}
+	h = fnvCBORHead(h, 4, uint64(len(extras)))
+	for _, e := range extras {
+		// The encoder writes an MMHash as a map from its field name.
+		h = fnvByte(h, 0xa1) // map of 1
+		h = fnvCBORText(h, "Hash")
+		h = fnvCBORText(h, e.Hash)
+	}
+	return h
+}
+
+// fnvCBORText hashes s as a CBOR text string. The encoder copies the bytes
+// as they are, so this does too.
+func fnvCBORText(h uint64, s string) uint64 {
+	h = fnvCBORHead(h, 3, uint64(len(s)))
+	for i := range len(s) {
+		h = fnvByte(h, s[i])
+	}
+	return h
 }
 
 func fnvByte(h uint64, b byte) uint64 {
@@ -308,10 +331,8 @@ func (db *chunkedTokenDatabase) prefixHashes(
 		switch {
 		case digest != nil:
 			prefix = hashXXH64(digest, prefix, chunk, extras)
-		case extras == nil:
-			prefix = hashCBORFNVBlock(prefix, chunk)
 		default:
-			prefix = db.hash(prefix, chunk, extras)
+			prefix = hashCBORFNVBlock(prefix, chunk, extras)
 		}
 		hashes[i] = prefix
 	}
