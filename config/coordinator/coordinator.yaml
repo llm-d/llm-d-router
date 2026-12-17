@@ -346,6 +346,12 @@ pipeline:
     # inline input_audio items, and seeds MultimodalEntries for every recognized
     # media part. All modalities feed the encode step's fanout, so the encoder
     # pod must accept audio/video content-part types.
+    #
+    # Required ahead of render for chat completions, Responses and Messages
+    # requests that can carry media. Such a request that reaches render without
+    # passing through this step fails with a 5xx error before the render
+    # service is called. The step can be omitted when the pipeline only serves
+    # text-only traffic, /v1/completions, token-in generate or gRPC requests.
     # -------------------------------------------------------------------
     - type: replace-media-urls
       params:

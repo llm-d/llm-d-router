@@ -42,8 +42,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -108,7 +108,7 @@ func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 	opts.RequestBodyMemoryLimit = 128 << 20
 
 	ds, sd := &stubDatastore{}, &fwkfcmocks.MockSaturationDetector{}
-	director, registry, bands := &requestcontrol.Director{}, &handlers.ParserRegistry{}, &stubBands{}
+	director, registry, bands := &requestcontrol.Director{}, &parsing.ParserRegistry{}, &stubBands{}
 	r := server.NewExtProcServerRunner(opts,
 		common.GKNN{NamespacedName: types.NamespacedName{Name: "pool", Namespace: "ns"}},
 		server.NewControllerConfig(true), ds, director, registry, sd, bands)

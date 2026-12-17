@@ -1,0 +1,74 @@
+# Mode 3a (recommended): Active-active EPP with peer-to-peer (P2P) state sync
+# in standalone Envoy service mode. All 3 EPP replicas serve traffic through
+# the headless discovery Service and exchange in-flight load and capped
+# approximate prefix-cache state over gRPC port 9005.
+#
+# Isolate TCP port 9005 to EPP pods with a Kubernetes NetworkPolicy.
+# Update the topologySpreadConstraints labelSelector if your release name
+# differs from "my-router".
+#
+# Install with the llm-d-router-standalone chart:
+#   helm install my-router config/charts/llm-d-router-standalone \
+#     -f config/charts/examples/ha/mode3-active-active-p2p.yaml
+router:
+  inferencePool:
+    create: false
+  modelServers:
+    matchLabels:
+      app: vllm
+  proxy:
+    mode: service
+    replicas: 2
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            llm-d-router-proxy: my-router-proxy
+  epp:
+    replicas: 3
+    haMode: all-active
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 2
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            llm-d-router-standalone: my-router-epp
+    crossReplica:
+      enabled: true
+      type: p2p
+    # Add active-request-scorer so active replicas consume shared in-flight load
+    # alongside prefix-cache-scorer.
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+        - type: queue-scorer
+        - type: kv-cache-utilization-scorer
+        - type: prefix-cache-scorer
+        - type: active-request-scorer
+        - type: metrics-data-source
+          parameters:
+            scheme: http
+            path: /metrics
+            insecureSkipVerify: true
+        - type: core-metrics-extractor
+      schedulingProfiles:
+        - name: default
+          plugins:
+            - pluginRef: queue-scorer
+              weight: 2
+            - pluginRef: kv-cache-utilization-scorer
+              weight: 2
+            - pluginRef: prefix-cache-scorer
+              weight: 3
+            - pluginRef: active-request-scorer
+              weight: 2

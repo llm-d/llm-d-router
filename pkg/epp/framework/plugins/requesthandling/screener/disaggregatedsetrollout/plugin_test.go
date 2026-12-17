@@ -306,10 +306,11 @@ func TestDominantRoleUsesCountsAcrossCoveredRevisions(t *testing.T) {
 
 func TestRevisionModesCacheExpectedShares(t *testing.T) {
 	tests := []struct {
-		name   string
-		mode   GatingMode
-		counts map[string]map[string]int
-		wantV2 float64
+		name      string
+		mode      GatingMode
+		shareRole string
+		counts    map[string]map[string]int
+		wantV2    float64
 	}{
 		{
 			name: "2p10d sum",
@@ -384,11 +385,61 @@ func TestRevisionModesCacheExpectedShares(t *testing.T) {
 			},
 			wantV2: 2.0 / 10.0,
 		},
+		{
+			name: "6p9d_max_role",
+			mode: GatingModeMaxRole,
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 2.0 / 9.0,
+		},
+		{
+			name:      "6p9d_share_role_prefill",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 1.0 / 6.0,
+		},
+		{
+			name:      "6p5d_share_role_prefill",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 3},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 1.0 / 6.0,
+		},
+		{
+			name:      "6p5d_share_role_decode",
+			mode:      GatingModeMaxRole,
+			shareRole: "decode",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 3},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 2.0 / 5.0,
+		},
+		{
+			name:      "share_role_prefill_missing_decode",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1},
+			},
+			wantV2: 0,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			config := validConfig()
 			config.RevisionGating.Mode = test.mode
+			config.RevisionGating.ShareRole = test.shareRole
 			screener := newTestScreener(config)
 			seedCounts(t, screener, test.counts)
 

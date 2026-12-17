@@ -415,6 +415,20 @@ func TestDirector_TokenRoutesKeepTokenIDsAndDropKVTransferParams(t *testing.T) {
 			keptField: reqcommon.FieldInputIDs,
 		},
 		{
+			name:      "SGLang HTTP batched text generate",
+			path:      reqcommon.PathSGLangGenerate,
+			parser:    sglanghttp.NewSGLangHTTPParser(),
+			body:      `{"model":"llama-3-8b","text":["one","two"]`,
+			keptField: reqcommon.FieldText,
+		},
+		{
+			name:      "SGLang HTTP batched input_ids generate",
+			path:      reqcommon.PathSGLangGenerate,
+			parser:    sglanghttp.NewSGLangHTTPParser(),
+			body:      `{"model":"llama-3-8b","input_ids":[[10,20],[30]]`,
+			keptField: reqcommon.FieldInputIDs,
+		},
+		{
 			name:      "token-array completions",
 			path:      reqcommon.PathCompletions,
 			parser:    openai.NewOpenAIParser(),
@@ -1127,6 +1141,7 @@ func TestDirector_TrustedCallerAuthPreservesSignedRequests(t *testing.T) {
 			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: vllmTransfer},
 			EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: vllmTransfer},
 		},
+		KvHints: &vllmpb.KVHintsEnvelope{MessageId: "coordinator", Actions: []*vllmpb.KVHintAction{{ActionType: "kv.fetch"}}},
 	})
 	require.NoError(t, err)
 
@@ -1480,6 +1495,7 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 	vllmSpoofed := proto.Clone(vllmClean).(*vllmpb.GenerateRequest)
 	vllmSpoofed.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: vllmTransfer}
 	vllmSpoofed.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: vllmTransfer}
+	vllmSpoofed.KvHints = &vllmpb.KVHintsEnvelope{MessageId: "client", Actions: []*vllmpb.KVHintAction{{ActionType: "kv.fetch"}}}
 	vllmRaw, err := grpcframe.MarshalProto(vllmSpoofed)
 	require.NoError(t, err)
 	vllmOther := proto.Clone(vllmSpoofed).(*vllmpb.GenerateRequest)

@@ -200,6 +200,8 @@ func newSampler() (sdktrace.Sampler, error) {
 	if !ok {
 		samplerType = defaultSamplerType
 	}
+	// The specification matches enum values case-insensitively, as the SDK's own parser does.
+	samplerType = strings.ToLower(samplerType)
 
 	switch samplerType {
 	case "always_on":
@@ -272,6 +274,7 @@ func traceExporterType() (string, error) {
 	if !ok {
 		return defaultExporterType, nil
 	}
+	exporterType = strings.ToLower(exporterType)
 
 	switch exporterType {
 	case exporterTypeOTLP, exporterTypeConsole, exporterTypeNone:

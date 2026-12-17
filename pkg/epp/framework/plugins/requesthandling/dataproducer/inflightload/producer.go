@@ -627,7 +627,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	fairnessID := metricsutil.BoundFairnessID(request.FairnessID)
 	priority := strconv.Itoa(request.Objectives.Priority)
 
-	if request.Body != nil {
+	if request.Body != nil && request.Body.Embeddings == nil {
 		if bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey); ok {
 			// -1 signals "no client cap" so the log renders a value, not a pointer.
 			maxOutputTokens := int64(-1)
@@ -727,6 +727,11 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64) int64 {
 	adjustedInput := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+
+	// Embeddings bypass separate prefill, so even a decode pod processes the input.
+	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
+		return adjustedInput
+	}
 
 	// In P/D disaggregation the load is role-specific:
 	//   prefill-only endpoint -> input tokens (it processes the prompt, not the output)
