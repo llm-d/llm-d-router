@@ -354,8 +354,7 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	// A re-run of this step replaces the outputs of the earlier attempt.
 	reqCtx.ECTransferParams = nil
 	vllmReq.PreparedPrompt = nil
-	// A vLLM without PromptInfo.media still returns the expanded token IDs.
-	// They cannot be sent with raw media, which vLLM would expand again.
+	// A vLLM without PromptInfo.media returns the expanded token IDs alone.
 	if len(res.prepared.TokenIDsPacked) > 0 && len(res.prepared.MediaBodies) > 0 {
 		vllmReq.PreparedPrompt = &res.prepared
 	} else {
@@ -390,7 +389,8 @@ func nixlCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bo
 
 // lastTokenNeedsMedia reports whether the last prompt token, which decode
 // recomputes after a full KV hit, is an embedding position of a prepared
-// media item. A missing is_embed mask marks every position as an embedding.
+// media item. A missing or short is_embed mask marks the uncovered positions
+// as embeddings.
 func lastTokenNeedsMedia(prompt *vllmwire.PreparedPrompt) bool {
 	n := protoscan.CountVarints(prompt.TokenIDsPacked)
 	if n <= 0 {
@@ -508,9 +508,12 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 
 	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
 	if vllmReq.PrefillRan {
-		// KV consumers must not attempt an EC lookup. Decode computes the prompt
-		// tokens the KV does not cover, which needs the client media; only
-		// kv-nixl remote blocks cover the whole prompt.
+		// Do not attach ec_transfer_params: kv-offloading uses remote_prefiller
+		// rather than do_remote_prefill and would otherwise also run EC lookup.
+		// Decode computes the prompt tokens the KV does not cover, which can
+		// need the client media. kv-nixl remote blocks cover the whole prompt,
+		// but decode still recomputes the last token; the other connectors
+		// transfer whole blocks only and leave the tail for decode.
 		opts.KVTransferParams = s.kv.PrepareDecodeKVParams(ctx, reqCtx)
 		switch {
 		case s.kv.Name() != kv.NIXL, vllmReq.PreparedPrompt == nil:
@@ -563,8 +566,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		err = mergeVLLMStreamWithinReservation(reqCtx, DecodeStepName, resp, reserved)
 	}
 	if err == nil {
-		preparedIDs := opts.PreparedPrompt != nil && len(opts.PreparedPrompt.TokenIDsPacked) > 0
-		_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, newVLLMParity(s.promptTokenParity, vllmReq, preparedIDs))
+		_, err = forwardVLLMDecodeResponse(ctx, logger, DecodeStepName, reqCtx, vllmReq, resp, false, newVLLMParity(s.promptTokenParity, vllmReq, opts.PreparedPrompt != nil))
 	}
 	// As on the HTTP path, a decline or fallback is recorded once the worker
 	// answers; a re-run records its own outcome.

@@ -17,6 +17,7 @@ limitations under the License.
 package vllmwire
 
 import (
+	"errors"
 	"fmt"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -52,8 +53,9 @@ type LegOptions struct {
 	// and response.prompt_media so an encode leg returns its prepared prompt.
 	RequestPromptTokenIDs bool
 	RequestPromptMedia    bool
-	// PreparedPrompt replaces the client prompt and, with MediaAll, the client
-	// media. Each part is replaced only when it is set.
+	// PreparedPrompt replaces the client prompt and media. It needs both parts
+	// with MediaAll. Its token IDs hold expanded placeholders that its media
+	// offsets index; raw media would make vLLM expand the placeholders again.
 	PreparedPrompt *PreparedPrompt
 	// Media selects which media bytes the frame carries.
 	Media MediaMode
@@ -115,10 +117,11 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 	}
 
 	if pp := opts.PreparedPrompt; pp != nil {
-		p.packed = pp.TokenIDsPacked
-		if opts.Media == MediaAll {
-			p.mediaBodies = pp.MediaBodies
+		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 || opts.Media != MediaAll {
+			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs, media, and MediaAll")
 		}
+		p.packed = pp.TokenIDsPacked
+		p.mediaBodies = pp.MediaBodies
 	}
 	// vLLM rejects media_io_kwargs alongside preprocessed features.
 	p.base, err = r.baseSpans(len(p.packed) > 0, len(p.mediaBodies) > 0)
@@ -264,9 +267,9 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 		return nil, err
 	}
 
-	// header, request_id, base spans, media, tail. The segments of the
-	// scratch buffer are capped at their length so a caller append cannot
-	// write into the next one.
+	// header, request_id, base spans, client response options, media, tail,
+	// prepared token IDs. The segments of the scratch buffer are capped at
+	// their length so a caller append cannot write into the next one.
 	segCap := 3 + p.base.count
 	if len(p.packed) > 0 {
 		segCap++

@@ -981,24 +981,6 @@ func TestFrameSegmentsPreparedPrompt(t *testing.T) {
 			opts: LegOptions{PreparedPrompt: prepared},
 			want: &vllmpb.GenerateRequest{Prompt: expanded, Media: media},
 		},
-		{
-			name: "fan_out_keeps_client_tokens",
-			base: &vllmpb.GenerateRequest{Prompt: client},
-			opts: LegOptions{PreparedPrompt: &PreparedPrompt{MediaBodies: prepared.MediaBodies}},
-			want: &vllmpb.GenerateRequest{Prompt: client, Media: media},
-		},
-		{
-			name: "tokens_only_keeps_raw_media",
-			base: &vllmpb.GenerateRequest{Prompt: client},
-			opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: prepared.TokenIDsPacked}},
-			want: &vllmpb.GenerateRequest{Prompt: expanded, Media: raw, MediaIoKwargs: kwargs},
-		},
-		{
-			name: "media_none_ignores_prepared_media",
-			base: &vllmpb.GenerateRequest{Prompt: client},
-			opts: LegOptions{PreparedPrompt: prepared, Media: MediaNone},
-			want: &vllmpb.GenerateRequest{Prompt: expanded, MediaIoKwargs: kwargs},
-		},
 	}
 	// Every client request also carries raw media, media_io_kwargs, prompt
 	// truncation, and an unknown field. Every leg keeps the last two.
@@ -1036,9 +1018,32 @@ func TestFrameSegmentsPreparedPromptTooLarge(t *testing.T) {
 	req, err := ScanGenerateRequest(nil)
 	require.NoError(t, err)
 	body := make([]byte, 1<<20)
-	prepared := &PreparedPrompt{MediaBodies: slices.Repeat([][]byte{body}, grpcframe.MaxPayloadLen/len(body)+1)}
+	prepared := &PreparedPrompt{
+		TokenIDsPacked: []byte{1},
+		MediaBodies:    slices.Repeat([][]byte{body}, grpcframe.MaxPayloadLen/len(body)+1),
+	}
 	_, err = req.FrameSegments(LegOptions{PreparedPrompt: prepared})
 	require.ErrorIs(t, err, grpcframe.ErrTooLarge)
+}
+
+func TestFrameSegmentsPreparedPromptInvalid(t *testing.T) {
+	ids, media := []byte{1}, [][]byte{mustMarshal(t, promptMediaItems()[0])}
+	tests := []struct {
+		name string
+		opts LegOptions
+	}{
+		{name: "token_ids_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids}}},
+		{name: "media_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{MediaBodies: media}}},
+		{name: "media_none", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: media}, Media: MediaNone}},
+	}
+	req, err := ScanGenerateRequest(nil)
+	require.NoError(t, err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := req.FrameSegments(tc.opts)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestFrameSegmentsMediaOverride(t *testing.T) {
@@ -1850,6 +1855,11 @@ func TestPreparedPromptMalformed(t *testing.T) {
 		"media_body":        protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType), []byte{0x80}),
 		"media_features": protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType),
 			protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType), []byte{0x80})),
+		"media_modality_bytes": protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType),
+			protowire.AppendBytes(protowire.AppendTag(nil, mediaModality, protowire.BytesType), nil)),
+		"features_identifier_varint": protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType),
+			protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType),
+				protowire.AppendVarint(protowire.AppendTag(nil, featIdentifier, protowire.VarintType), 1))),
 	} {
 		t.Run(name, func(t *testing.T) {
 			payload := protowire.AppendBytes(protowire.AppendTag(nil, respPromptInfo, protowire.BytesType), body)

@@ -89,7 +89,7 @@ func (info *ResponseInfo) PreparedPrompt() (PreparedPrompt, error) {
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
-			if err := validateMediaItem(value); err != nil {
+			if _, err := parseMediaItem(value); err != nil {
 				return err
 			}
 			out.MediaBodies = append(out.MediaBodies, slices.Clone(value))

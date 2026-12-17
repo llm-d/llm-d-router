@@ -306,11 +306,11 @@ func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
 			wantDecode:  &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInNonEmbed.Media}, wantEC: f.full, wantKV: true,
 		},
 		{
-			name: "shared_storage", ecName: ec.SharedStorage, kvName: kv.SharedStorage, prompt: f.prompt,
+			name: "shared_storage", ecName: ec.SharedStorage, kvName: kv.SharedStorage, prompt: f.prompt, kvOut: f.blocks,
 			wantPrefill: f.expanded, wantDecode: f.client, wantKV: true,
 		},
 		{
-			name: "offloading", ecName: ec.NIXL, kvName: kv.Offloading, prompt: f.prompt, ecOut: f.full,
+			name: "offloading", ecName: ec.NIXL, kvName: kv.Offloading, prompt: f.prompt, ecOut: f.full, kvOut: f.blocks,
 			wantPrefill: f.expanded, wantDecode: f.client, wantEC: f.full, wantKV: true,
 		},
 	}

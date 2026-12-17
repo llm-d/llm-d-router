@@ -761,20 +761,21 @@ client prompt and full media. Each fallback logs at `V(DEFAULT)`.
 - The leg that loads the encoder cache (`prefill`, or `decode` without
   prefill) falls back with `ec-nixl` when a media item has no descriptor under
   its `features.identifier`, and still sends the descriptors it has.
-- After prefill, `decode` loads KV and never receives `ec_transfer_params`. It
-  receives the prepared prompt only with `kv-nixl`, whose remote blocks cover
-  the whole prompt. It falls back when prefill returns no `remote_block_ids`
-  or when the last prompt token, which decode recomputes, is a media embedding
-  position. `kv-shared-storage` and `kv-offloading` transfer whole blocks only
-  and leave the prompt tail for decode to compute.
+- After prefill, `decode` loads KV and never receives `ec_transfer_params`.
+  With `kv-shared-storage` and `kv-offloading`, which transfer whole blocks
+  only and leave the prompt tail for decode to compute, it receives the client
+  prompt and full media. With `kv-nixl`, whose remote blocks cover the whole
+  prompt, it receives the prepared prompt and falls back when prefill returns
+  no `remote_block_ids` or when the last prompt token, which decode
+  recomputes, is a media embedding position.
 
 Decode workers started with `--language-model-only --enable-mm-embeds` reject
-full media, so they need `kv-nixl` and fail on any fallback, and
-`conditional-decode`, which sends full media, must not run ahead of `encode`
-for such pools. The coordinator chooses the prepared prompt from the `encode`
-response alone, so `prefill` and `decode` workers must run a vLLM version at
-least as new as the `encode` workers; during an upgrade, upgrade them before
-`encode`.
+full media, so every fallback above fails on them. Behind `prefill` they need
+`kv-nixl`. `conditional-decode` sends full media and must not run ahead of
+`encode` for such pools. The coordinator chooses the prepared prompt from the
+`encode` response alone, so `prefill` and `decode` workers must run a vLLM
+version at least as new as the `encode` workers; during an upgrade, upgrade
+them before `encode`.
 
 ### Cross-phase metadata
 
