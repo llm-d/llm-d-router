@@ -1755,6 +1755,52 @@ func newStubSchedulingEndpointWithRole(name, role string) *stubSchedulingEndpoin
 	return ep
 }
 
+func TestInFlightLoadProducer_EmbeddingLoad(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		role         string
+		cachedBlocks int
+		want         int64
+	}{
+		{name: "unlabeled", want: 32},
+		{name: "decode", role: bylabel.RoleDecode, want: 32},
+		{name: "combined", role: bylabel.RolePrefillDecode, cachedBlocks: 1, want: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer := newTestProducer(t)
+			ep := newStubSchedulingEndpoint(tc.name)
+			if tc.role != "" {
+				ep.metadata.Labels = map[string]string{bylabel.RoleLabel: tc.role}
+			}
+			if tc.cachedBlocks > 0 {
+				ep.Put(producer.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(tc.cachedBlocks, 2, 16))
+			}
+			req := makeTokenRequest("embedding", 32)
+			req.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+			endpoints := []fwksched.Endpoint{ep}
+
+			require.NoError(t, producer.Produce(t.Context(), req, endpoints))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tc.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+			req.SchedulingResult = &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: endpoints},
+				},
+			}
+			require.NoError(t, producer.PreRequest(t.Context(), req, req.SchedulingResult))
+			id := ep.GetMetadata().ID.String()
+			require.Equal(t, tc.want, producer.tokenTracker.get(id))
+			producer.ResponseBody(t.Context(), req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, producer.tokenTracker.get(id))
+		})
+	}
+}
+
 // TestInFlightLoadProducer_PDRoleAwareLoad verifies that estimateRequestTokens
 // applies a role-based load split in P/D deployments:
 //   - prefill-only endpoint: input tokens only   (output is the decode pod's cost)
@@ -1886,6 +1932,11 @@ func TestInFlightLoadProducer_WarnsOnceOnMissingOutlenBucket(t *testing.T) {
 	ctx := log.IntoContext(context.Background(), logger)
 
 	res := makeSchedulingResult("warn-endpoint")
+	embedding := makeTokenRequest("embedding", 4)
+	embedding.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+	require.NoError(t, producer.PreRequest(ctx, embedding, res))
+	require.Zero(t, warnings)
+
 	// makeTokenRequest sets no outlen-bucket attribute, so each PreRequest hits the
 	// missing-attribute branch; the sync.Once must collapse them to one warning.
 	require.NoError(t, producer.PreRequest(ctx, makeTokenRequest("w1", 4), res))
