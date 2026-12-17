@@ -243,7 +243,7 @@ apply to every video in the request.
 | `estimate.video.frames.mode`          | `sampled` | `sampled` (clamp(duration×sampleFPS, minFrames, maxFrames) / temporalPatchSize) or `strided` (clamp(duration×sourceFPS/frameStride, minFrames, maxFrames)). |
 | `estimate.video.frames.minFrames`     | –         | Sampled/strided frame floor (0 = none). Models a processor's minimum frames.                                                                                |
 | `estimate.video.frames.maxFrames`     | –         | Sampled/strided frame cap (0 = uncapped).                                                                                                                   |
-| `estimate.video.frames.sampled.sampleFPS`     | `1`       | Sampled-mode sampling rate.                                                                                                                                 |
+| `estimate.video.frames.sampled.sampleFPS`     | `2`       | Sampled-mode sampling rate.                                                                                                                                 |
 | `estimate.video.frames.sampled.temporalPatchSize` | –     | Sampled-mode: merge every N sampled frames into one token group (qwen3-vl = 2; <2 = no merge).                                                              |
 | `estimate.video.frames.strided.defaultSourceFPS` | `24`   | Strided-mode source frame rate; fallback for the `x-llm-d-video-fps` header.                                                                                |
 | `estimate.video.frames.strided.frameStride`   | `1`       | Strided-mode divisor: keep every Nth source frame.                                                                                                          |
@@ -314,9 +314,10 @@ endpoint:
   prompt still run and take their no-token path.
 - After the open duration, one request renders with its normal budget while
   the others keep skipping. A timeout opens the circuit again with twice the
-  open duration, up to `maxOpenDuration`. Any other outcome closes it, and the
-  next trip opens it for `openDuration` again. The probe is a real request
-  because it carries the client's `Authorization` header.
+  open duration, up to `maxOpenDuration`. Caller cancellation keeps the
+  circuit half-open so the next admitted request probes. Any other outcome
+  closes it, and the next trip opens it for `openDuration` again. The probe is
+  a real request because it carries the client's `Authorization` header.
 - A render call admitted before the last state change, such as one in flight
   when the circuit opened, does not change the circuit when it completes.
 
@@ -563,7 +564,7 @@ across the eligible endpoint list.
 
 Each named token producer maintains its own endpoint set and balancing state.
 Its HTTP/1.1 transport retains up to 16 idle connections per endpoint, with no
-global idle-connection cap; idle connections expire after 90 seconds.
+global idle-connection cap; idle connections expire after 4 seconds.
 Alternative algorithms can be implemented in the tokenizer package through
 `endpointLoadBalancer` and registered in `endpointLoadBalancerFactories`.
 The picker supplies an independent snapshot without holding its endpoint lock;
