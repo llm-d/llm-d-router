@@ -22,7 +22,7 @@ The primary goals are operational simplicity and shorter request paths for a dep
    - **Gateway glue configuration.** The gateway needs routing rules on `x-llm-d-epp-profile` and `ext_proc` settings only to link the Coordinator to EPP. That link also adds failure modes, such as empty `5xx` replies when `ext_proc` fails.
    - **Shared caller secret.** EPP removes router-owned body fields, such as `kv_transfer_params`, from untrusted callers. Operators share an HMAC secret across both components (with a three-rollout rotation), or isolate EPP and set `trustCaller`.
    - **External store for rollout coordination.** Parallel `encode` calls of one request can reach different EPP replicas. `disaggregatedset-rollout-screener` then needs atomic `GetOrSet`, which `p2p-syncer` does not support, so multi-replica deployments need `redis-syncer`.
-2. **Extra hops and duplicate work for each worker call.** One request makes a gateway call for `conditional-decode`, for each `encode` entry, for `prefill`, and for `decode`. Each call opens a full-duplex `ext_proc` stream that carries bodies in `62,000`-byte (`62 KB`) chunks. Large multimodal requests send inline images or rendered tensors across these hops, which can increase TTFT. EPP also parses bytes that the Coordinator marshaled, and it returns phase state in HTTP headers. The repository has no measurement of this TTFT cost.
+2. **Extra hops and duplicate work for each worker call.** One request makes a gateway call for `conditional-decode`, for each `encode` entry, for `prefill`, and for `decode`. Each call opens a full-duplex `ext_proc` stream that carries bodies in `62,000`-byte (`62 KB`) chunks. Large multimodal requests send inline images or rendered tensors across these hops, which can increase TTFT. EPP also parses bytes that the Coordinator marshaled, and it returns phase state in HTTP headers. The repository has no measurement of this TTFT cost, and Phase 2 adds one (Section 10).
 
 ### Goals
 
@@ -53,7 +53,9 @@ The primary goals are operational simplicity and shorter request paths for a dep
 
 ### Prior Proxy Proposals and What Changed
 
-Earlier designs placed EPP behind an external gateway over `ext_proc`. They reused mature L7 proxies instead of a custom proxy ([GAIE 004](https://github.com/kubernetes-sigs/gateway-api-inference-extension/tree/main/docs/proposals/004-endpoint-picker-protocol), [GAIE 0683](https://github.com/kubernetes-sigs/gateway-api-inference-extension/tree/main/docs/proposals/0683-epp-architecture-proposal), [llm-d proxy architecture](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/proxy.md)). The Standalone EPP effort ([GAIE #1838](https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/1838)) and its proxy replacement study ([GAIE #1778](https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/1778)) kept that split. That effort ran Envoy as a sidecar ([GAIE #1821](https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/1821)) and later added Agentgateway ([GAIE #2883](https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/2883)) and a separate proxy service ([issue #1556](https://github.com/llm-d/llm-d-router/issues/1556)). A closed pull request ([GAIE #2404](https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/2404)) also explored a split of `ext_proc` state from `RequestContext`. Mistral also shared related design and performance results from its in-process proxy mode ([Mistral Proxy Mode](https://docs.google.com/document/d/1SAZ0fnvhdBs3hIG2AhyVTW7WKXEooKPKKWg8dUGM1ms/edit?usp=sharing)).
+Earlier designs placed EPP behind an external gateway over `ext_proc`. They reused mature L7 proxies instead of a custom proxy ([GAIE 004](https://github.com/kubernetes-sigs/gateway-api-inference-extension/tree/main/docs/proposals/004-endpoint-picker-protocol), [GAIE 0683](https://github.com/kubernetes-sigs/gateway-api-inference-extension/tree/main/docs/proposals/0683-epp-architecture-proposal), [llm-d proxy architecture](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/proxy.md)). The Standalone EPP effort ([GAIE #1838](https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/1838)) and its proxy replacement study ([GAIE #1778](https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/1778)) kept that split. That effort ran Envoy as a sidecar ([GAIE #1821](https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/1821)) and later added Agentgateway ([GAIE #2883](https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/2883)) and a separate proxy service ([issue #1556](https://github.com/llm-d/llm-d-router/issues/1556)).
+
+Other efforts explored direct forwarding without `ext_proc`. An earlier proposal ([EPP as an Explicit Next Hop Proxy](https://docs.google.com/document/d/1Jru-uZKDjJtpGQJooFRykYPAuAm_1TgRum66aQazcsE/edit?tab=t.0)) outlined an optional HTTP proxy inside EPP to remove `ext_proc` hops and simplify disaggregation. A closed pull request ([GAIE #2404](https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/2404)) explored a split of `ext_proc` state from `RequestContext`. Mistral also shared related design and performance results from its in-process proxy mode ([Mistral Proxy Mode](https://docs.google.com/document/d/1SAZ0fnvhdBs3hIG2AhyVTW7WKXEooKPKKWg8dUGM1ms/edit?usp=sharing)).
 
 These repository changes make in-process linking practical:
 
@@ -121,7 +123,7 @@ The table shows how each adapter produces the events and applies the actions:
 |---|---|---|
 | Request headers | `RequestHeaders` message | Start of `RoundTrip` |
 | Request body | `RequestBody` messages, buffered | Body of the outbound request |
-| Caller trust | HMAC signature in `x-llm-d-trusted-caller-auth` | A setting of the adapter that only `cmd/router` turns on |
+| Caller trust | HMAC signature in `x-llm-d-trusted-caller-auth` | An in-process token that `SignRequest` stamps on each pipeline call |
 | Route | Header mutation that names the pod. Envoy dials the pod | The adapter dials the pod |
 | Local reply | `ImmediateResponse` | Synthetic `*http.Response` |
 | Response headers | `ResponseHeaders` message | Response from the pod transport |
@@ -163,7 +165,7 @@ The table compares the architectural pros and cons of the separate-component top
 | `pkg/epp/engine` and `pkg/epp/proxy` | New packages |
 | Coordinator pipeline steps | None |
 | `pkg/coordinator/connectors/kv` | A `kv-none` connector for non-disaggregated deployments |
-| `pkg/coordinator/gateway` and `pkg/coordinator/server` | Transport injection, a readiness check, and a passthrough mode |
+| `pkg/coordinator/gateway` and `pkg/coordinator/server` | Transport injection, an in-process signer, a readiness check, a passthrough mode with path canonicalization, and a `RealIP` option |
 | `cmd/coordinator` | None |
 | `cmd/router` | New binary with a chart |
 
@@ -258,7 +260,7 @@ The package graph places `pkg/epp/engine` beneath both transport adapters and re
 
 #### Engine Lifecycle API
 
-Move assembly logic from `cmd/epp/runner/runner.go` into `pkg/epp/engine`. The engine reads structured configuration and never calls `pflag.Parse`. `engine.Config` holds the fields of `runserver.Options` that do not depend on a transport. The listing shows the main groups.
+Move assembly logic from `cmd/epp/runner/runner.go` into `pkg/epp/engine`. The engine reads structured configuration and never calls `pflag.Parse`. `engine.Config` holds the fields of `runserver.Options` that do not depend on a transport. The listing shows the main groups, and the table after it assigns every field.
 
 ```go
 package engine
@@ -315,13 +317,22 @@ func (e *Engine) AdminHandlers() map[string]http.Handler
 func (e *Engine) NewSession(ctx context.Context) *Session
 ```
 
-The `ext_proc` fields of `runserver.Options` stay in `cmd/epp`. Those fields include the gRPC port, the message size limits, the health port, and the serving certificates. The settings of the manager and of the metrics and admin server also stay in the binary. Those settings include leader election, the metrics port, metrics authentication, and pprof.
+Phase 1 assigns every field of `runserver.Options` and every duty of `ExtProcServerRunner` to one owner:
+
+| Owner | Fields and duties |
+|---|---|
+| `engine.Config` | Configuration source: `ConfigFile`, `ConfigText`, `WatchConfigFile`, `FeatureGates`, `AllowExperimentalPlugins`, `ObjectivesFile`. Pool: `PoolGroup`, `PoolNamespace`, `PoolName`, `EndpointSelector`, `EndpointTargetPorts`, `DataParallelStartRankLabel`, `DisableEndpointSubsetFilter`. Datalayer: `RefreshMetricsInterval`, `RefreshPrometheusMetricsInterval`, `MetricsStalenessThreshold`, `PluginStateStalenessThreshold`, and the model server metric names. Request handling: `MaxRequestBodySize`, `RequestBodyMemoryLimit`, `EmitEndpointScores`, `EnableToolCallingTelemetry`, `TraceBaggageKeys`, `FairnessIDMetricLabelLimit`. |
+| Engine duties | The `InferenceObjective` and `InferenceModelRewrite` reconcilers (`SetupWithManager`). The pool gauges (`StartMetricsLogger`). |
+| `cmd/epp` only | The `ext_proc` server: `GRPCPort`, the message size limits, `RequestBodyTimeout`, `EnableGRPCStreamMetrics`. The gRPC health server: `GRPCHealthPort`, `HealthChecking`. Leader election: `EnableLeaderElection` and the lease fields. |
+| Each binary | The manager and `DrainTimeout`. Listener TLS: `SecureServing`, `CertPath`, `EnableCertReload`, `ClientCAFile`, `TLSMinVersion`, `TLSCipherSuites`. The metrics and admin server: `MetricsPort`, `MetricsEndpointAuth`, `MetricsClientCAFile`, `MetricsCertDir`, `EnablePprof`, `EnableEndpointsAPI`. Process setup: `Tracing`, `ValidateConfig`, `POD_NAME`, `NAMESPACE`. |
 
 The binary owns the controller manager, the leader lease, and all listeners. Both binaries build the manager with `runserver.NewDefaultManager`, which keeps the Pod cache scope. With Kubernetes discovery, `SetupWithManager` registers the reconcilers, the notification sources, and peer discovery into that manager. File discovery needs no manager, and the binary skips that call.
 
 `Engine.Start` takes one serving context and blocks until that context ends. It returns the first component error, so the binary can drain and exit. `cmd/epp` keeps `serveWithDrain` in `cmd/epp/runner/runner.go` with no change. It stops its manager at `SIGTERM` to release the lease, tracks `mgr.Elected()` for readiness, and cancels the serving context after the drain. `cmd/router` holds no lease and stops its manager after its HTTP server stops (Section 7.1).
 
-`Engine.Ready` combines the readiness checks from `cmd/epp/runner/health.go`. It checks datastore pool sync, every plugin that implements `fwkplugin.ReadinessChecker`, and datalayer `Runtime.CheckReady()`. It also checks that a configured parser supports the pool `AppProtocol`. `Engine.Ready` returns an error until the `EndpointDiscovery.Ready()` channel closes, as the file-discovery path in `runner.go` gates its servers. `Engine.Ready` reports the state of the engine only. `cmd/epp` adds the leader state and the drain state in its health server.
+`Engine.Ready` combines the readiness checks from `cmd/epp/runner/health.go`. It checks datastore pool sync and every plugin that implements `fwkplugin.ReadinessChecker`. With Kubernetes discovery, it also checks datalayer `Runtime.CheckReady()`. File discovery starts no notification source, so the engine skips that check, as the runner does. It also checks that a configured parser supports the pool `AppProtocol`. `Engine.Ready` returns an error until the `EndpointDiscovery.Ready()` channel closes, as the file-discovery path in `runner.go` gates its servers.
+
+`Engine.Ready` reports the state of the engine only. `cmd/epp` adds the leader state and the drain state in its health server.
 
 When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the scheduling profiles through `ReloadableScheduler`. That logic moves from `cmd/epp/runner/config_reload.go` with no change. The engine starts no listener. `AdminHandlers` returns the handlers for `/debug/plugins/state` and `/v1/endpoints`, and the binary mounts them on its metrics and admin server (Section 7.3).
 
@@ -333,10 +344,10 @@ When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the
 type RequestHeadersInput struct {
 	Method        string
 	Path          string // raw path including query string
-	Headers       map[string]string
+	Headers       map[string]string // lowercase keys, one value for each key
 	Metadata      map[string]any // optional subset filter metadata (e.g. from Envoy)
 	HasBody       bool
-	IsWebSocket   bool
+	IsWebSocket   bool // takes precedence over HasBody == false
 	TrustedCaller bool // the adapter vouches for router-owned body fields
 }
 
@@ -385,16 +396,28 @@ type ResponseHeadersInput struct {
 	Headers        map[string]string
 	ServedEndpoint string // actual host:port dialed by the proxy
 	Metadata       map[string]any
+	EndOfStream    bool // the transport reports that no body follows
 }
 
+type BodyMode int
+
+const (
+	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
+	BodyModeBuffer                 // the engine needs the full body
+	BodyModeOpaque                 // forward with no copy and no parse
+)
+
 type ResponseHeaderAction struct {
-	Mutations HeaderMutations
+	Mutations     HeaderMutations
+	BodyMode      BodyMode
+	LengthChanges bool // the engine rewrites the body, so Content-Length is stale
 }
 
 func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) (HeaderAction, error)
 func (s *Session) OnRequestBody(ctx context.Context, body []byte, metadata map[string]any) (RoutingDecision, error)
 func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput) ResponseHeaderAction
 func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfStream bool) (out []byte, dynMeta *structpb.Struct)
+// OnResponseTrailers records the trailers. It does not end the response.
 func (s *Session) OnResponseTrailers(ctx context.Context, trailers map[string]string)
 
 // Context returns the session context. The engine cancels it on eviction.
@@ -411,13 +434,17 @@ Key contract details for `Session`:
 - **One caller goroutine.** Only one goroutine at a time calls a `Session`, as the `Process` loop does in `pkg/epp/handlers`. The engine writes no session state from another goroutine.
 - **Eviction.** `Context` derives from the context that `NewSession` receives. After scheduling, the engine binds its cancel function to the `EvictionRegistry` entry, and the evictor calls it next to `close(item.EvictCh)`. The adapter observes `Context().Done()` and then calls `EvictionReply`, which returns a `429` with `x-llm-d-request-dropped-reason`, or `RESOURCE_EXHAUSTED` for a gRPC call. `Close` reads the eviction state from the registry and records `Evicted`. `pkg/epp/framework/interface/**` does not change.
 - **Framework interface compatibility.** `OnRequestHeaders` populates `":method"` and `":path"` in the internal request header map. `OnResponseHeaders` populates `":status"` in the response header map. It also maps `ServedEndpoint` into `envoy.lb/x-gateway-destination-endpoint-served` when `in.Metadata` omits that key. Plugins in `pkg/epp/framework/plugins/**` need no code changes.
-- **Pass-through without a second marshal.** If no rewriter or `PreRequest` plugin mutates the request body, `RoutingDecision.MutatedBody` stays `nil`. The proxy then sends the original bytes and does not marshal the body again. Similarly, `OnResponseBodyChunk` returns the input slice unchanged when `TargetModelName == IncomingModelName`.
+- **Header maps.** Header and trailer maps use lowercase keys with one value for each key, as the `ext_proc` handler builds them. The last value of a repeated header wins. The maps are the view of the engine, and an adapter forwards the original header values.
+- **Pass-through without a second marshal.** If no rewriter or `PreRequest` plugin mutates the request body, `RoutingDecision.MutatedBody` stays `nil`. The proxy then sends the original bytes and does not marshal the body again. Similarly, `OnResponseBodyChunk` returns the input slice unchanged when the engine rewrites nothing. The engine rewrites a model name, and it removes a usage frame that the director requested.
+- **Response body mode.** `OnResponseHeaders` returns the body mode, and both adapters follow it. The engine selects the mode from the request `stream` flag, the response content type, and the opaque flag of the parser. `LengthChanges` tells the adapter to drop `Content-Length`.
+- **Response end.** `OnResponseBodyChunk(nil, true)` is the only signal that ends a response. It returns the bytes that the engine holds and the final dynamic metadata. An adapter calls `OnResponseTrailers` before that signal. `ResponseHeadersInput.EndOfStream` carries the transport flag for a response with no body, so the engine applies the handler rule for that case.
 - **Guaranteed cleanup.** `Session.Close` is idempotent. If `TargetPod != nil` and the response did not reach `endOfStream`, `Close` sets `TerminationCause` (`ClientDisconnect`, `Evicted`, `NotObserved`, or `Error`). `Close` then calls `Director.HandleResponseBody` with a background context that holds the request logger. `Close` also decrements `llmdRunningRequests`, records outcome metrics, clears eviction state, and ends the OpenTelemetry span.
 - **Admission.** `OnRequestBody` calls `admissionController.Admit` for every `Session`, as `Director.HandleRequest` does for every `ext_proc` stream. Phases 1 to 3 do not change that call.
-- **Caller trust.** `TrustedCaller` tells the engine that the adapter vouches for the router-owned body fields. The engine keeps those fields for a trusted `Session`, unless the request carries `x-llm-d-unsanitized-body: true`. The `ext_proc` adapter leaves the field false, and the engine then verifies the `x-llm-d-trusted-caller-auth` signature.
+- **Caller trust.** `TrustedCaller` tells the engine that the adapter vouches for the router-owned body fields. The engine keeps those fields for a trusted `Session`, unless the request carries `x-llm-d-unsanitized-body: true`. The `ext_proc` adapter leaves the field false, and the engine then verifies the `x-llm-d-trusted-caller-auth` signature. The proxy adapter sets the field only for a request that the pipeline signed (Section 5.4).
 - **Body limits.** The engine owns the body size limit and the shared memory budget for bodies. Each adapter reserves from that budget for the bytes that it buffers. Each adapter releases those bytes and the reservation once the upstream has the request body. A response stream holds no body charge.
 - **Request identity.** `Engine.NewSession` assigns a new UUID to each session, as `StreamingServer.Process` does for each `ext_proc` stream. Reservations, `PluginState`, and `EvictionRegistry` use that UUID, so worker calls that share one `x-request-id` do not collide.
 - **Dynamic metadata.** `DynamicMetadata` stays `*structpb.Struct`, a protobuf type that adds no Envoy import. The `ext_proc` adapter returns it to Envoy. `cmd/router` has no consumer for it, so `request-attribute-reporter` has no effect there.
+- **WebSocket upgrade.** `IsWebSocket` takes precedence over `HasBody == false`. The engine then selects a decode-capable pod and sets `SkipResponseProcessing`, as the handler does for an upgrade.
 
 ### 5.2 Thin `ext_proc` Adapter (`pkg/epp/handlers`)
 
@@ -429,7 +456,8 @@ Key contract details for `Session`:
 - `RoutingDecision` maps to `extProcPb.ProcessingResponse` messages: `HeaderMutation` (including `x-gateway-destination-endpoint`), `envoy.lb` `structpb.Struct` `DynamicMetadata`, and `62 KB` chunked `BodyMutation` responses.
 - `LocalReply` translates directly into `extProcPb.ImmediateResponse` and sets `GrpcStatus` when `GRPCCode != codes.OK`.
 - `Process` selects on `sess.Context().Done()`. When `sess.EvictionReply()` is not nil, it sends that reply as an `ImmediateResponse`.
-- `ResponseHeaders`, `ResponseBody`, and `ResponseTrailers` call the matching `Session` methods and convert `ResponseHeaderAction` and `dynMeta` back to Envoy protobuf responses.
+- `ResponseHeaders`, `ResponseBody`, and `ResponseTrailers` call the matching `Session` methods and convert `ResponseHeaderAction` and `dynMeta` back to Envoy protobuf responses. `ResponseHeaders` passes the Envoy `end_of_stream` flag as `EndOfStream`.
+- On `ResponseTrailers`, the adapter calls `OnResponseTrailers` and then `OnResponseBodyChunk(nil, true)`. It sends the returned bytes and the final dynamic metadata on the trailers response.
 
 The `ext_proc` unit, integration, and e2e tests verify that behavior does not regress.
 
@@ -443,7 +471,8 @@ package proxy
 type Config struct {
 	PodTransport  http.RoundTripper // dials worker pods over HTTP/1.1 and h2c
 	BackendScheme string            // "http" (default) or "https"
-	TrustedCaller bool              // sets RequestHeadersInput.TrustedCaller
+	HeaderTimeout time.Duration     // response header timer, from RoundTrip entry
+	TrustToken    string            // a request with this token comes from the pipeline
 }
 
 type RoundTripper struct {
@@ -457,12 +486,15 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 
 #### Step-by-Step Execution in `RoundTrip`
 
-1. **Start session.** Create `sess := rt.engine.NewSession(req.Context())`. Register cleanup so every early return closes the session.
-2. **Headers phase.** Build `RequestHeadersInput` from the request and from `cfg.TrustedCaller`. Call `sess.OnRequestHeaders`. When `action.NeedBody` is false, use `*action.Decision`.
+1. **Start session.** Create `sess := rt.engine.NewSession(req.Context())`. Register cleanup so every early return closes the session. Start the response header timer at this point, so it also covers admission and the queue wait (Section 7.2).
+2. **Headers phase.** Build `RequestHeadersInput` from the request. Call `sess.OnRequestHeaders`. When `action.NeedBody` is false, use `*action.Decision`.
+   - Lowercase each `http.Header` key, and keep the last value of a repeated header. Add `content-length` from `req.ContentLength`, so the early size and budget checks of the engine run.
+   - Set `TrustedCaller` when `x-llm-d-trusted-caller-auth` holds `cfg.TrustToken`, and remove that header.
+   - Set `IsWebSocket` for an upgrade request. `httputil.ReverseProxy` sends that request with a nil body.
 3. **Request body phase.** When `action.NeedBody` is true, read `req.Body` and call `sess.OnRequestBody`.
    - Read at most `MaxRequestBodySize + 1` bytes, and reserve those bytes from the shared memory budget for bodies.
    - When `decision.Kind == DecisionLocalReply`, close the session and return a synthetic `*http.Response` from `decision.LocalReply`. On `application/grpc` calls, return a trailers-only HTTP `200` response with `grpc-status`, `grpc-message`, and `LocalReply.Headers`. That preserves Coordinator `rerunOnUnavailable`, `conditional-decode` `FAILED_PRECONDITION` misses, and passthrough gRPC errors.
-4. **Build outbound pod request.** Select `decision.Targets[0]`. Set `outReq.URL.Scheme` to `cfg.BackendScheme` and `outReq.URL.Host` to `target.HostPort`.
+4. **Build outbound pod request.** Select `decision.Targets[0]`. Set `outReq.URL.Scheme` to `cfg.BackendScheme` and `outReq.URL.Host` to `target.HostPort`. Clear `outReq.Host`, so the pod does not receive the synthetic `epp.local` host.
    - Apply `HeaderMutations.Remove` and `HeaderMutations.Set`, and skip HTTP/2 pseudo-headers. Parse any `":path"` rewrite with `url.ParseRequestURI` into `outReq.URL.Path`, `outReq.URL.RawPath`, and `outReq.URL.RawQuery`. Remove `x-gateway-destination-endpoint` because the proxy dials the pod directly.
    - When `decision.MutatedBody != nil`, attach it.
    - When the body did not change and `req.GetBody` is set, attach the caller's own body from `req.GetBody()`. Coordinator pipeline calls take this path, because their bodies are in-memory segments. Release the copy from step 3 and its reservation before the send.
@@ -477,29 +509,33 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
    - The engine sees no response for that call. The README of `endpoint-health-filter` describes the same result for a connection that a proxy does not open.
    - Poll health in `endpoint-health-filter` removes a pod that refuses connections from the candidates.
 7. **Skip-response fast path.** When `decision.SkipResponseProcessing` is true, call `sess.Close(ctx)` and return `resp` unwrapped. This case covers WebSocket `101` upgrades and parsers that opt out. An unwrapped `resp.Body` preserves the `io.ReadWriteCloser` for WebSocket hijacking in `httputil.ReverseProxy`.
-8. **Response headers phase.** Call `sess.OnResponseHeaders` with `resp.StatusCode`, flattened `resp.Header`, and the dialed `host:port` as `ServedEndpoint`. Apply `Mutations.Remove` to strip `x-llm-d-failed-stage` from `resp.Header`. Apply `Mutations.Set` to write `x-llm-d-flow-queue-duration-ms`, `x-llm-d-prefiller-host-port`, `x-llm-d-peer-topology`, and `x-llm-d-disagg-revision`.
-   - When `TargetModelName != IncomingModelName`, set `resp.ContentLength = -1` and delete the `Content-Length` header. The model name rewrite changes the body length, and the caller reads the headers before the body.
-9. **Wrap response body.** Replace `resp.Body` with `eppResponseBody` (`io.ReadCloser`) and return `resp`.
+8. **Response headers phase.** Call `sess.OnResponseHeaders` with `resp.StatusCode`, the lowercase header map of `resp.Header`, and the dialed `host:port` as `ServedEndpoint`. Set `EndOfStream` when the response has no body. Apply `Mutations.Remove` to strip `x-llm-d-failed-stage` from `resp.Header`. Apply `Mutations.Set` to write `x-llm-d-flow-queue-duration-ms`, `x-llm-d-prefiller-host-port`, `x-llm-d-peer-topology`, and `x-llm-d-disagg-revision`.
+   - When `action.LengthChanges` is true, set `resp.ContentLength = -1` and delete the `Content-Length` header. The rewrite changes the body length, and the caller reads the headers before the body.
+9. **Wrap response body.** Replace `resp.Body` with `eppResponseBody` (`io.ReadCloser`), which follows `action.BodyMode`, and return `resp`.
+
+Every response that `RoundTrip` returns sets `resp.Request` to the caller's request, including a synthetic reply, because `passthroughHandler` reads `resp.Request.URL.Path`. `RoundTrip` returns a body read error with `%w`, so `passthroughHandler` still maps `*http.MaxBytesError` to `413`.
 
 #### `eppResponseBody` Streaming Contract
 
 `eppResponseBody` bridges Go's pull-based `io.ReadCloser` interface to the chunk and trailer hooks on `Session`:
 
-- **Streaming responses (`text/event-stream` or `application/grpc`):** Each `Read(p)` pulls bytes from the upstream body and passes them to `sess.OnResponseBodyChunk(ctx, chunk, false)`. When `TargetModelName == IncomingModelName`, no copy occurs. With a model name rewrite, the output length can differ from the input length, because `rewriteStreamedModelName` carries a partial name to the next chunk. `eppResponseBody` stores bytes beyond `len(p)` in an overflow slice, and the next `Read` drains that slice.
-- **Non-streaming JSON responses:** When `TargetModelName == IncomingModelName`, `eppResponseBody` returns bytes to the caller immediately. It copies those bytes into a small observation buffer and parses them on `io.EOF`. When `TargetModelName != IncomingModelName`, `eppResponseBody` buffers the body until `io.EOF`. It then rewrites the model name and returns the bytes to the caller. Step 8 removes the stale `Content-Length` before the caller reads the body.
+- **`BodyModeStream` (SSE and gRPC):** Each `Read(p)` pulls bytes from the upstream body and passes them to `sess.OnResponseBodyChunk(ctx, chunk, false)`. When the engine rewrites nothing, no copy occurs. With a rewrite, the output length can differ from the input length, because the engine carries a partial frame to the next chunk. `eppResponseBody` stores bytes beyond `len(p)` in an overflow slice, and the next `Read` drains that slice.
+- **`BodyModeBuffer` (non-streaming responses):** When `LengthChanges` is false, `eppResponseBody` returns bytes to the caller immediately. It copies those bytes into a small observation buffer and gives them to the engine on `io.EOF`. When `LengthChanges` is true, `eppResponseBody` buffers the body until `io.EOF`. It then returns the bytes that the engine rewrote. Step 8 removes the stale `Content-Length` before the caller reads the body.
+- **`BodyModeOpaque` (a parser with an opaque response, for example `passthrough-parser`):** `eppResponseBody` forwards the bytes with no copy and no parse. It still signals the end of the response.
 - **Trailers on `io.EOF`:** Go's `http.Transport` populates `resp.Trailer` after `resp.Body.Read` returns `io.EOF`. On `io.EOF`, `eppResponseBody` reads `resp.Trailer`, or reads `resp.Header` for trailers-only gRPC responses. It then calls `sess.OnResponseTrailers`, calls `sess.OnResponseBodyChunk(ctx, nil, true)`, and closes the session.
-- **Early close or disconnect:** `eppResponseBody.Close()` closes the upstream body and calls `sess.Close(ctx)`. This ensures client disconnects, evictions, and aborted prefill streams always release in-flight load and eviction tracking.
+- **Close before `io.EOF`:** Some callers close the body before they read `io.EOF`. `prefill` and `encode` decode one JSON value, and `force-stream` stops at `data: [DONE]`. `Close` therefore drains the upstream to `io.EOF` under a small byte and time limit. When the drain reaches `io.EOF`, `Close` signals the end of the response, and the engine records a complete call.
+- **Early close or disconnect:** When the drain hits a limit or an error, `eppResponseBody.Close()` closes the upstream body and calls `sess.Close(ctx)`. This ensures client disconnects, evictions, and aborted prefill streams always release in-flight load and eviction tracking.
 - **One goroutine:** `Read` and `Close` run on the caller goroutine. `eppResponseBody` starts no goroutine of its own.
 
 ### 5.4 Coordinator Integration (`pkg/coordinator`)
 
 Coordinator integration requires small, localized changes:
 
-1. **`gateway.Client` accepts `http.RoundTripper`.** Add `gateway.NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client` in `pkg/coordinator/gateway/client.go`. Keep `New` and `NewWithTransport` unchanged for remote-gateway mode. Export `newTransport`, so `cmd/router` builds the pod transport from the same `gateway` settings.
-2. **Caller trust with no shared secret.** `cmd/router` sets `proxy.Config.TrustedCaller` and passes no `WithTrustedCallerAuth` option. `SignRequest` then removes the signature header, and the engine keeps the fields that the pipeline writes.
+1. **`gateway.Client` accepts `http.RoundTripper`.** Add `gateway.NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client` in `pkg/coordinator/gateway/client.go`. Keep `New` and `NewWithTransport` unchanged for remote-gateway mode. Export `newTransport`, so `cmd/router` builds the pod transport from its `backend` settings (Section 9).
+2. **Caller trust with no shared secret.** `cmd/router` installs an in-process signer and no HMAC secret. `SignRequest` stamps `x-llm-d-trusted-caller-auth` with a random token of the process. `proxy.RoundTripper` trusts only a request with that token, so the engine keeps the fields that the pipeline writes. Calls with no signature, such as `StreamGRPCUnsigned` and the passthrough, stay untrusted.
    - The Coordinator removes router-owned fields from client bodies on its inference routes (`server.body_fields_sanitization_policy`, default `strip`).
    - The passthrough route forwards bodies with no parse and sets `x-llm-d-unsanitized-body: true`. The engine removes router-owned fields from those bodies.
-   - Both rules exist on `upstream/main`. `cmd/router` adds only the trust setting.
+   - Both rules exist on `upstream/main`. `cmd/router` adds only the in-process signer.
 3. **Trace span placement.** In remote-gateway mode, `otelhttp.NewTransport` wraps the Envoy transport. In `cmd/router`, `gateway.NewWithRoundTripper` passes `rt` directly with no `otelhttp.NewTransport` wrapper. Instead, `otelhttp.NewTransport` wraps the inner pod transport inside `proxy.RoundTripper`. Each worker call then records one outbound client span with the target pod address.
 4. **Synthetic base URL.** Pass a synthetic base URL such as `http://epp.local` to `gateway.NewWithRoundTripper`. Both `newPassthroughHandler` (`pkg/coordinator/server/passthrough.go`) and `newDecodeProxyRequest` (`pkg/coordinator/steps/decode_proxy.go`) parse `BaseURL()`. `proxy.RoundTripper` then rewrites `req.URL.Scheme` and `req.URL.Host` to the selected pod.
 5. **Readiness check.** Add `WithReadinessCheck` to `server.Server`, so `/readyz` also reports `engine.Ready()` (Section 7.1).
@@ -508,8 +544,11 @@ Coordinator integration requires small, localized changes:
    - `kv-nixl` and `kv-offloading` also return an empty map when no prefill ran. The proposal does not reuse them, because their names describe a transfer that this deployment does not have.
    - The `decode` step can send the rendered token IDs (`forward_prompt_token_ids`), as in a disaggregated deployment.
 7. **Pure-passthrough mode (`steps: []`).** When `pipeline.steps` is empty, `server.New` registers no inference route and no gRPC route. All non-probe traffic then reaches `passthroughHandler`, `proxy.RoundTripper`, and `engine.Session`.
-   - `passthroughHandler` does not change. Every EPP parser works, and the engine applies its sanitization policy to each body.
+   - `passthroughHandler` canonicalizes the path of every request in `cmd/router`. No inference route does it in this mode, and no Envoy `normalize_path` runs in front.
+   - With no gRPC route, `cmd/router` adds the Generate methods of the pool protocol to `server.grpc_allowed_methods`. The default allowlist holds only health checks.
+   - Every EPP parser then works, and the engine applies its sanitization policy to each body.
 8. **Zero changes to pipeline steps.** All existing steps (`conditional-decode`, `encode`, `prefill`, `decode`, `force-stream`, SGLang gRPC, vLLM gRPC) work with no changes.
+9. **Forwarded-IP headers.** Add a server option for `middleware.RealIP`, which trusts `X-Forwarded-For` and `X-Real-IP`. `cmd/router` enables it only with `server.trust_forwarded_headers`, for a trusted L7 hop in front. Behind an L4 load balancer, a client sets those headers itself.
 
 ### 5.5 Flow Control and Eviction in Single-Pool E/P/D
 
@@ -539,7 +578,17 @@ The design has four parts:
 - **One gate at the entrance.** The gate applies to the first worker call of a client request. Later worker calls of that request skip the queue.
 - **Admission rule.** Admit a request when prefill has room and `decoding + ahead < decode limit + run-ahead limit`. `decoding` counts the requests in decode. `ahead` counts the requests that passed the gate and did not start decode.
 - **Bounded overload.** Decode can exceed its limit by at most the run-ahead limit. Prefill does not stay idle because decode is full.
-- **Request identity in process.** The worker calls of one request share a Go context in `cmd/router`, and that context carries the admission state. The Envoy topology needs a signed header to carry the same state.
+- **Request scope in process.** `cmd/router` opens one scope for each client request before the first worker call, and it closes the scope when the request ends. The scope carries the admission state, so parallel `encode` calls admit one time. `scope.Close` releases each hold on every exit path, also when a request ends before `decode`. The Envoy topology needs a signed header to carry the same state.
+
+The scope is explicit because the worker calls of one request share no Go context. `encode` runs parallel calls on an `errgroup` context, and SGLang prefill runs on a context that the request does not cancel.
+
+```go
+scope := eng.NewRequestScope()            // one for each client request
+ctx = engine.WithRequestScope(ctx, scope) // every worker call finds it
+defer scope.Close()                       // releases each hold
+```
+
+A `Session` with no scope in its context gets a scope of its own, which is the `ext_proc` case.
 
 The run-ahead limit selects a point between two simpler gates. A limit of zero holds one decode slot for each admitted request, which leaves prefill idle when decode is full. A very large limit gates on prefill only, so requests can arrive at a full decode stage. A natural start value is the number of decode slots that become free during one prefill. That number is about `decode limit * prefill time / decode time`.
 
@@ -583,13 +632,13 @@ Coordinator and EPP share one process lifecycle. Coordinator must not serve traf
 In remote-gateway mode, `gateway.Client` opens connections to one gateway host. In `cmd/router`, `proxy.RoundTripper` dials ready worker pods directly:
 
 - **HTTP/1.1, `h2c`, and TLS HTTP/2:** `cmd/router` builds the pod transport and passes it to `proxy.Config`, so `pkg/epp/proxy` imports no Coordinator package. `gateway.NewWithRoundTripper` uses `proxy.RoundTripper` directly and adds no `h2c` wrapper. When `backend.scheme` is `http`, `cmd/router` wraps the pod transport with `grpcframe.NewH2CAwareTransport` so `application/grpc` calls use `h2c`. When `backend.scheme` is `https`, `cmd/router` skips that wrapper and relies on `ForceAttemptHTTP2` so gRPC calls negotiate HTTP/2 over TLS (`h2`).
-- **Same transport settings:** The pod transport reads the `gateway` block of the Coordinator configuration. `max_idle_conns_per_host` (default `100`) and `idle_conn_timeout` (default `90s`) apply to each pod. `timeout` (default `60s`) stays the response header timeout. `gateway.address` has no effect in `cmd/router`.
+- **Same transport settings:** The pod transport reads the `backend` block, which has the keys and defaults of the `gateway` block of the Coordinator. `max_idle_conns_per_host` (default `100`) and `idle_conn_timeout` (default `90s`) apply to each pod. `timeout` (default `60s`) stays the response header timeout. `proxy.RoundTripper` starts that timer at `RoundTrip` entry, so it also covers admission and the flow-control queue wait, as behind Envoy. `cmd/router` rejects a `gateway` block at startup.
 - **No retry and no failover:** A dial error fails the worker call with no proxy retry (Section 5.3, step 6). HTTP calls return `502`, and live gRPC calls return trailers-only `UNAVAILABLE` so `pipeline.max_step_reruns` matches Envoy. The worker route in the e2e Envoy manifest has no retry policy either.
 - **Optional backend TLS:** The default is plaintext `http` and `h2c`. With `backend.scheme: https`, the settings follow `metrics-data-source`. The proxy does not verify the server certificate by default. A CA bundle path turns verification on, and a client certificate with its key turns mTLS on.
 
 ### 7.3 Observability
 
-- **Metrics and admin server:** `cmd/router` owns one metrics and admin server and follows the two paths of the EPP runner. With Kubernetes discovery, it uses the metrics server of its manager, and `MetricsEndpointAuth` turns authentication and authorization on by default. With file discovery, it serves `/metrics` on a plain listener without that filter. The server also serves pprof and the handlers from `engine.AdminHandlers()`: `/debug/plugins/state` and the optional `GET /v1/endpoints`.
+- **Metrics and admin server:** `cmd/router` owns one metrics and admin server and follows the two paths of the EPP runner. With Kubernetes discovery, it uses the metrics server of its manager, and `MetricsEndpointAuth` turns authentication and authorization on by default. With file discovery, it serves `/metrics` on a plain listener without that filter. The server also serves the handlers from `engine.AdminHandlers()`: `/debug/plugins/state` and the optional `GET /v1/endpoints`. The pprof handlers are off by default in `cmd/router`, because `PprofHandlers` sets the mutex and block profile rates to 1 for the full process.
 - **Metrics:** Coordinator metrics (`llm_d_coordinator`) and EPP metrics (`llm_d_epp`) register into `sigs.k8s.io/controller-runtime/pkg/metrics.Registry`. That server exposes both metric families with zero name collisions. The Coordinator metrics server does not start in `cmd/router`. Standalone Coordinator serves `/metrics` without authentication, so existing scrapers for `llm_d_coordinator` need a bearer token (or `MetricsEndpointAuth` off) under Kubernetes discovery.
 - **Logging:** Both components share `pkg/common/observability/logging` (`ctrl.Log` with zap). The combined binary initializes logging once at startup.
 - **Tracing:** Both components share `pkg/common/observability/tracing`. In linked mode, `engine.Session` and `Director.HandleRequest` (`request_orchestration`) both start spans with `trace.SpanKindInternal` instead of `trace.SpanKindServer`. Those spans become children of the Coordinator step span. Standalone `ext_proc` mode keeps `trace.SpanKindServer` for Phase 1 parity.
@@ -598,7 +647,8 @@ In remote-gateway mode, `gateway.Client` opens connections to one gateway host. 
 
 - **Active-Active replica model:** `cmd/router` runs EPP in the documented Active-Active mode (`router.epp.haMode: all-active` in the EPP charts). Every replica serves traffic behind an L4 or L7 load balancer, and leader election is off.
 - **Scaling couples both components:** Each `cmd/router` replica adds one Coordinator and one engine. Each engine polls every endpoint for metrics, every 50 ms by default, and runs a flow controller of its own. A deployment that must scale the Coordinator and EPP separately stays on the Envoy topology.
-- **Shared state with no external store:** Cross-replica sync is off by default, as in the EPP charts. For several replicas, `p2p-syncer` with `k8s-peer-discovery` shares in-flight load and approximate prefix state directly between the replicas. `redis-syncer` is the alternative with an external store.
+- **Cost of each replica:** For `R` replicas and `E` endpoints, the pool sees `20 x R x E` metric polls each second at the default interval. With `kv-events-source`, the pool also sees `R x E` subscriptions, and `p2p-syncer` holds `R x (R - 1)` links. The replicas together queue up to `R` times each flow-control limit. The replica count follows Coordinator load, so size these costs for the peak count.
+- **Shared state with no external store:** Cross-replica sync is off by default, as in the EPP charts. For several replicas, `p2p-syncer` with `k8s-peer-discovery` shares in-flight load and approximate prefix state directly between the replicas. `redis-syncer` is the alternative with an external store. Peer discovery needs Kubernetes discovery, because `k8s-peer-discovery` is the only `PeerDiscovery` plugin. With file discovery, `cmd/router` rejects a syncer that needs peers at startup.
 - **Requirements of `p2p-syncer`:** The plugin has Alpha stability and needs `AllowExperimentalPlugins`. Each replica listens on one TCP port for peer state, and one replica holds state from at most 64 peers. The link has no encryption and no authentication, so a NetworkPolicy must limit that port to `cmd/router` pods. The `cmd/router` pods must run in the pool namespace, because `k8s-peer-discovery` reads the Pod cache of that namespace. A parallel Active-Active workstream ([RFC #1946](https://github.com/llm-d/llm-d-router/issues/1946)) tracks TLS, wire scaling, metrics, Beta graduation, and unsynced plugins.
 - **Revision coordination:** `p2p-syncer` does not support `GetOrSet`, and EPP fails at startup when `disaggregatedset-rollout-screener` requires it. In `cmd/router`, all worker calls of one request reach one engine, so a local decision is sufficient. The proposal adds a parameter to the screener, for example `revisionGating.localCoordination`. With that parameter, the screener keeps revision decisions in its local store while a syncer is active, and `RequiresCoordination` returns false. The `cmd/router` chart sets the parameter. The parameter is not correct for EPP behind Envoy with several replicas, and the plugin README must state that condition.
 - **Flow control:** Queues and fairness accounting stay per replica. To bound total dispatch with `concurrency-detector`, use synced in-flight load or a fixed share for each replica.
@@ -626,7 +676,7 @@ After `cmd/router` reaches parity on the `http.RoundTripper` boundary, three opt
 
 1. **Share `TokenizedRequest` from `render`.** Coordinator's `render` step already computes `reqCtx.TokenIDs` and `MultimodalEntries` (hashes and placeholder spans). Pass an optional `*fwkrequest.TokenizedRequest` on `req.Context()`. `token-producer` then skips `kv_transfer_params.prompt_token_ids` JSON decoding and avoids a second render call, including for multimodal requests.
 2. **Avoid body copies and duplicate JSON unmarshaling.** The Coordinator installs each call body as segments with `reqcommon.SetSegmentedBody`, and it holds the decoded body in `reqCtx.Body`. An accessor for those segments lets `RoundTrip` skip the body read. An optional `Session.OnParsedRequest` lets EPP skip a second unmarshal of large prompts.
-3. **Skip redundant response-body scans.** Suppose no `ResponseBodyProcessor` plugin is active, `TargetModelName == IncomingModelName`, and the Coordinator already extracts usage. Under those conditions, `eppResponseBody` streams response bytes directly and skips the second SSE line scan.
+3. **Skip redundant response-body scans.** Suppose no `ResponseBodyProcessor` plugin is active, the engine rewrites nothing, and the Coordinator already extracts usage. The engine then returns `BodyModeOpaque`, and `eppResponseBody` skips the second SSE line scan. A model rename or a usage frame that the director requested keeps the scan.
 
 ## 9. Packaging and Configuration (`cmd/router`)
 
@@ -643,13 +693,21 @@ Example `cmd/router` configuration layout:
 server:
   listen_addr: ":8080"
   metrics_port: 9090 # the metrics and admin server of cmd/router
+  metrics_endpoint_auth: true # applies with Kubernetes discovery
+  enable_pprof: false
+  trust_forwarded_headers: false # true only behind a trusted L7 hop
   drain_timeout: 15s
   shutdown_timeout: 25s
 
-gateway: # transport settings for worker pods. address is not used.
-  timeout: 60s
+backend: # transport to worker pods. cmd/router rejects a gateway block.
+  scheme: http # or https
+  timeout: 60s # response header timeout, from RoundTrip entry
   max_idle_conns_per_host: 100
   idle_conn_timeout: 90s
+  insecure_skip_verify: true
+  ca_cert_path: ""
+  client_cert_path: ""
+  client_key_path: ""
 
 pipeline:
   kv_connector: kv-nixl
@@ -662,18 +720,15 @@ pipeline:
     - type: prefill
     - type: decode
 
-epp:
+epp: # the YAML form of engine.Config
   pool_namespace: default
   pool_name: vllm-pool
   config_file: /etc/llm-d/epp-config.yaml # EndpointPickerConfig
+  allow_experimental_plugins: true # the E/P/D plugins have Alpha stability
   request_body_memory_limit: "" # optional; defaults to GOMEMLIMIT/16 or 256 MiB
-  backend:
-    scheme: http # or https
-    insecure_skip_verify: true
-    ca_cert_path: ""
-    client_cert_path: ""
-    client_key_path: ""
 ```
+
+The `server` block holds the settings of the binary, and the `backend` block holds the pod transport. The `epp` block is the YAML form of `engine.Config`, with one key for each field (Section 5.1). The example E/P/D layout needs `allow_experimental_plugins`, because `disaggregatedset-rollout-screener`, `header-profile-handler`, and `p2p-syncer` have Alpha stability.
 
 The HTTP `render` step calls `params.address` directly through its own `http.Client`, not through `gateway.Client`. On `upstream/main`, that address targets a separate render Service (such as `vllm-render`). Under the tokenize-once north star ([PR #3992](https://github.com/llm-d/llm-d-router/pull/3992)), a pod-local Rust frontend sidecar (`vllm-rs` or `sgl-router`) in `Loopback` mode replaces that Service inside the `cmd/router` pod. That layout keeps one deployment per pool.
 
@@ -698,10 +753,11 @@ The same `cmd/router` binary supports three single-pool deployment modes through
 |---|---|---|
 | **One-release chart** | One chart deploys the Coordinator, an Envoy sidecar, and EPP. No Go code changes. | Removes the install work only. Envoy stays at runtime with its configuration, its `ext_proc` failure modes, and its upgrades. Worker calls still cross Envoy and `ext_proc`. The shared secret and the external store for several replicas also stay. |
 | **`ext_proc` client in the Coordinator** | The Coordinator calls EPP over `ext_proc` and dials the worker pod. | Removes Envoy but keeps two deployments, the `ext_proc` protocol, and the shared secret. The Coordinator must also implement the Envoy side of `ext_proc`. |
+| **In-process `ext_proc` loopback** | `cmd/router` links `pkg/epp/handlers` and calls `StreamingServer.Process` with an in-memory stream. No refactor of EPP. | Reaches one binary early with the same handler code and no shared secret (`trustCaller` policy). It keeps Envoy types, the `ext_proc` message order, and `62 KB` chunks on every worker call. It also needs an adapter that plays the Envoy side, which Phase 1 later discards. Phases 3 and 4 need the engine API in any case. |
 | **Option A: Mode on `cmd/coordinator`** | Embed EPP into `cmd/coordinator` behind `gateway.mode: embedded`. | Adds Kubernetes controllers, CEL, ZMQ, and Redis dependencies and Kubernetes RBAC to the slim Coordinator binary. |
 | **Option C: Frontend on `cmd/epp`** | Embed Coordinator into `cmd/epp` behind `--mode=proxy`. | Creates an awkward CLI surface because EPP flags target `ext_proc` gRPC ports rather than HTTP/gRPC ingress. |
 
-The one-release chart is the baseline alternative, because it needs the least work. It is a valid first step for operators that keep Envoy. It does not reach the goal of one component.
+The one-release chart is the baseline alternative, because it needs the least work. It is a valid first step for operators that keep Envoy. It does not reach the goal of one component. The in-process loopback is the closest alternative. It stays an option to ship `cmd/router` early if Phase 1 takes too long.
 
 ## 10. Phased Migration Plan and Verification
 
@@ -716,19 +772,27 @@ The one-release chart is the baseline alternative, because it needs the least wo
 
 ### Phase 2: Add `pkg/epp/proxy` and `cmd/router` (Behavior Parity)
 
-1. Implement `pkg/epp/proxy.RoundTripper` and `eppResponseBody`. Add unit tests for HTTP and trailers-only gRPC local replies (`GET /v1/models`, `412`/`FAILED_PRECONDITION`, `429`, `503`/`UNAVAILABLE`). Also test header mutations, chunk-boundary model rewrites, and dial errors. Test WebSocket `101` pass-through, gRPC trailers, client disconnect cleanup, eviction before and after response headers, and caller trust. Run the adapter tests with the race detector. Test that a decode stream holds no body reservation after the response headers.
-2. Add `gateway.NewWithRoundTripper` to `pkg/coordinator/gateway` and `kv-none` to `pkg/coordinator/connectors/kv`. Add the `steps: []` passthrough mode and `WithReadinessCheck` to `pkg/coordinator/server`.
+1. Implement `pkg/epp/proxy.RoundTripper` and `eppResponseBody`. Run these unit tests with the race detector:
+   - Local replies over HTTP and trailers-only gRPC (`GET /v1/models`, `412`/`FAILED_PRECONDITION`, `429`, `503`/`UNAVAILABLE`).
+   - Header conversion, header mutations, chunk-boundary rewrites, the three body modes, and dial errors.
+   - WebSocket `101` pass-through, gRPC trailers, client disconnect cleanup, and caller trust for signed and unsigned calls.
+   - Eviction before and after response headers.
+   - No body reservation on a decode stream after the response headers.
+   - A JSON call over HTTP/2 that closes before `io.EOF` and still counts as complete.
+   - The response header timer with a call that waits in the flow-control queue.
+2. Add `gateway.NewWithRoundTripper` to `pkg/coordinator/gateway` and `kv-none` to `pkg/coordinator/connectors/kv`. Add the `steps: []` passthrough mode, path canonicalization in `passthroughHandler`, the `RealIP` option, and `WithReadinessCheck` to `pkg/coordinator/server`.
 3. Add the local coordination parameter to `disaggregatedset-rollout-screener`.
 4. Build `cmd/router` and its container image. Wire one engine, the manager, the metrics and admin server, `/readyz`, and the drain order for graceful shutdown.
 5. Add a chart for `cmd/router`. The chart covers the three deployment modes, the `p2p-syncer` values with a NetworkPolicy, and the local coordination parameter.
 6. **Verification:** Run the Coordinator e2e suite (`test/coordinator/e2e/coordinator`) against `cmd/router` with no gateway. The suite selects its topology with `E2E_GATEWAY`, and `cmd/router` becomes a third value next to `envoy` and `agentgateway`. The same suite on the Envoy topology is the parity reference. Add cases for tokenize-once (`[render, decode]` with `kv-none`), pure passthrough (`steps: []`), and `pipeline.max_step_reruns > 0`. Compare p50 and p99 TTFT and ITL with the Envoy topology as a no-regression check.
+7. **Verification (replicas and cost):** Add a case with two replicas, `p2p-syncer`, `localCoordination`, the `flowControl` gate, and a rolling restart. Parity holds against an all-active Envoy deployment with the same replica count. Add a benchmark with large multimodal bodies (`1 MiB`, `16 MiB`, and `64 MiB`) on both topologies. Report TTFT, CPU, and allocations for each request.
 
 Parity in Phase 2 has four known exceptions:
 
 - **HTTP dial failure:** The Coordinator answers `502`, whereas Envoy answers a failed connection itself. Live gRPC dial errors return trailers-only `UNAVAILABLE`, matching Envoy and `pipeline.max_step_reruns`.
 - **Dynamic metadata:** `cmd/router` has no consumer for dynamic metadata, so `request-attribute-reporter` has no effect.
 - **Gateway observability:** Envoy access logs and Envoy metrics do not exist. The Coordinator and EPP metrics and traces cover the request.
-- **Caller trust:** The engine trusts the in-process pipeline and verifies no signature.
+- **Caller trust:** The engine trusts each call that the in-process pipeline signed, and it verifies no HMAC signature.
 
 ### Phase 3: Optional In-Process Fast Paths
 
@@ -741,7 +805,7 @@ Parity in Phase 2 has four known exceptions:
 1. Close the open items in Section 11, and write the detail design for the gate.
 2. Add the optional interface for a hold on one stage to `pkg/epp/framework/interface/flowcontrol`.
 3. Implement the interface in `concurrency-detector`, and forward the hold in `max-saturation-detector`.
-4. Carry the admission state of a client request across its worker calls in `cmd/router`.
+4. Add the request scope to `pkg/epp/engine`. Open and close it for each client request in `cmd/router`.
 5. **Verification:** Test the admission rule and the release of each hold on every exit path. Measure TTFT and throughput with a saturated prefill stage and with a saturated decode stage, against Phase 2.
 
 Phases 3 and 4 do not depend on each other.
@@ -757,7 +821,7 @@ Phases 3 and 4 do not depend on each other.
 5. **Parity in Phase 2:** Keep the admission of each worker call, as in the Envoy topology. The Coordinator e2e suite on both topologies verifies parity.
 6. **Admission gate in Phase 4:** Use one gate at the entrance with a run-ahead limit. Do not hold a decode slot from admission, because that gate leaves prefill idle.
 7. **No connect failover:** `proxy.RoundTripper` dials the first endpoint and never retries. HTTP dial errors return `502`, and live gRPC dial errors return trailers-only `UNAVAILABLE`.
-8. **Caller trust:** The adapter states caller trust, so `cmd/router` needs no shared secret. The engine sanitizes passthrough bodies.
+8. **Caller trust:** The adapter states caller trust for each request that the pipeline signed, so `cmd/router` needs no shared secret. The engine sanitizes passthrough bodies.
 9. **Replica model:** Run EPP in the documented Active-Active mode. Share replica state through `p2p-syncer`, and keep revision decisions local to each engine.
 10. **Non-disaggregated support:** Support and chart `cmd/router` as a single-pool router with no Envoy. Cover tokenize-once (`[render, decode]` with `kv-none`) and pure passthrough (`steps: []`).
 11. **External gateway features:** Keep multi-pool `HTTPRoute`, authentication, and WAF in an external ingress LB or Gateway.
@@ -765,6 +829,9 @@ Phases 3 and 4 do not depend on each other.
 13. **Lifecycle ownership:** The binary owns the controller manager, the leader lease, and all listeners. The engine registers into that manager and returns its admin handlers.
 14. **Session contract:** One goroutine at a time calls a `Session`. The engine signals eviction through the session context, and it builds the eviction reply.
 15. **Body lifetime:** An adapter releases the buffered body and its reservation once the upstream has the request body. A response stream holds no body charge.
+16. **Response header timeout:** One timer runs from `RoundTrip` entry to the response headers. It covers admission, the queue wait, the dial, and the pod, as behind Envoy.
+17. **Configuration blocks:** `server` holds the settings of the binary, and `backend` holds the pod transport. `epp` is the YAML form of `engine.Config`.
+18. **Response contract:** The engine returns the body mode, and `OnResponseBodyChunk(nil, true)` is the only end-of-response signal.
 
 ### Open Items
 

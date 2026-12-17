@@ -129,7 +129,7 @@
   <rect x="232" y="642" width="868" height="44" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.2"/>
   <text x="244" y="659" class="phase-tag" fill="#1e40af">Per SSE / gRPC chunk:</text>
   <text x="394" y="659" class="note">eppResponseBody.Read() calls OnResponseBodyChunk(chunk, false) for metrics, usage, and optional model rewrite.</text>
-  <text x="244" y="676" class="note">No gRPC framing or extra copy when TargetModel == IncomingModel. Coordinator flushes chunks straight to Client.</text>
+  <text x="244" y="676" class="note">No extra copy when the engine rewrites nothing. Coordinator flushes chunks straight to Client.</text>
 
   <line x1="555" y1="706" x2="791" y2="706" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#s-purple)"/>
   <text x="675" y="700" text-anchor="middle" class="msg-sub">EOF: OnResponseTrailers(Trailer) + EOS + Close()</text>
