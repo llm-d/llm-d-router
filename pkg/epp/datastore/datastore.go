@@ -576,11 +576,11 @@ func (ds *datastore) upsertEndpoint(ctx context.Context, meta *fwkdl.EndpointMet
 			if old.Address != meta.Address && !replaced {
 				// A new address under the same ID is a different server. Release the old
 				// endpoint so that plugins drop the state they keep for it, then register
-				// the new one through the create path below. This is done at most once per
-				// call so that the loop always ends: if a concurrent upsert stores another
-				// address meanwhile, the metadata is applied in place as before.
-				replaced = true
+				// the new one through the create path below. A call releases at most once;
+				// a failed CompareAndDelete means another goroutine changed the entry, so
+				// the next iteration looks at it again.
 				if ds.pods.CompareAndDelete(meta.ID, existing) {
+					replaced = true
 					ds.podsVersion.Add(1)
 					ds.releaseEndpoint(ep, stale)
 				}
