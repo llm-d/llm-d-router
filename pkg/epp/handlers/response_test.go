@@ -1065,6 +1065,9 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 		body        []byte
 		endOfStream bool
 	}
+	// streamingBodyWithUsage ends in a partial line, which joins the next chunk.
+	// A row that sends a chunk after the data needs whole lines.
+	wholeLines := strings.TrimRight(streamingBodyWithUsage, "\t")
 	tests := []struct {
 		name          string
 		chunks        []frame
@@ -1129,8 +1132,17 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 		{
 			name: "comment_after_data",
 			chunks: []frame{
-				{body: []byte(streamingBodyWithUsage)},
+				{body: []byte(wholeLines)},
 				{body: []byte(": keepalive\n\n")},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n" + wholeLines)},
 				{body: nil, endOfStream: true},
 			},
 			wantBodyCalls: []bool{false, false, true},
