@@ -64,6 +64,7 @@ var (
 	reqMedia     = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "media")
 	reqLoraName  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "lora_name")
 	reqResponse  = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "response")
+	reqKVHints   = protoscan.FieldNum(&vllmpb.GenerateRequest{}, "kv_hints")
 
 	// respPerTokenFields are the ResponseOptions fields that add per-token or
 	// per-prompt-token data to the reply.
@@ -125,6 +126,10 @@ var (
 		{num: ecTransferParamsJSON, name: "kv.ec_transfer_params_json"},
 	}
 )
+
+// kvHintsName is the canonical name of GenerateRequest.kv_hints, whose
+// actions name a peer the engine connects to.
+const kvHintsName = "kv_hints"
 
 type clientTransferField struct {
 	num  protowire.Number

@@ -557,8 +557,8 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // count_tokens) it keeps any client token IDs and drops kv_transfer_params,
 // ec_transfer_params, and the SGLang bootstrap fields. On native gRPC generate
 // routes it drops the transfer and rank fields that the parser names:
-// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json, and
-// kv.ec_transfer_params_json on vllm.Inference, and bootstrap_host,
+// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json,
+// kv.ec_transfer_params_json, and kv_hints on vllm.Inference, and bootstrap_host,
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
 func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {

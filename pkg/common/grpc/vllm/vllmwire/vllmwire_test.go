@@ -1197,6 +1197,20 @@ func TestRewritePriority(t *testing.T) {
 	require.Error(t, err)
 }
 
+// kvFetchHints returns a one-action KVHintsEnvelope naming source.
+func kvFetchHints(t testing.TB, source string) *vllmpb.KVHintsEnvelope {
+	t.Helper()
+	return &vllmpb.KVHintsEnvelope{
+		ProtocolVersion: "1",
+		MessageId:       "msg-" + source,
+		Actions: []*vllmpb.KVHintAction{{
+			ActionId:        "fetch-0",
+			ActionType:      "kv.fetch",
+			PayloadEncoding: &vllmpb.KVHintAction_Payload{Payload: mustStruct(t, map[string]any{"source": source})},
+		}},
+	}
+}
+
 func TestRewriteModelAndLoraName(t *testing.T) {
 	base, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
 		Model: "old-model", LoraName: "old-lora", Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}, Priority: 99,
@@ -1321,6 +1335,33 @@ func TestDropTransferParams(t *testing.T) {
 		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
 		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
 	}, decodeRequestFrame(t, scannedFrame))
+
+	// kv_hints names a peer the engine connects to, so it is dropped with the
+	// transfer params and reported after them in schema order.
+	withHints := sampleGenerateRequest(t)
+	withHints.KvHints = kvFetchHints(t, "203.0.113.7:7000")
+	hinted, err := grpcframe.MarshalProto(withHints)
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(hinted)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.kv_transfer_params", "kv.ec_transfer_params", "kv_hints"}, dropped)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(hinted) }))
+
+	// The engine merges repeated kv_hints fields, so every one is dropped and
+	// the name is reported once.
+	hintsOnly := cleanSample(t)
+	hintsOnly.KvHints = kvFetchHints(t, "203.0.113.7:7000")
+	repeatedHints, err := grpcframe.FramePayload(concat(
+		mustMarshal(t, hintsOnly),
+		mustMarshal(t, &vllmpb.GenerateRequest{KvHints: kvFetchHints(t, "198.51.100.1:7000")}),
+	))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(repeatedHints)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv_hints"}, dropped)
+	require.Equal(t, len(framed), cap(framed), "pass 1 and pass 2 sizing must match")
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
 
 	framed, dropped, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
 	require.ErrorIs(t, err, ErrMalformed)
