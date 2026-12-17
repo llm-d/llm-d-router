@@ -2240,6 +2240,23 @@ func TestInFlightLoadProducer_PromptLogprobs(t *testing.T) {
 	}
 }
 
+// A single-profile request that asks for prompt logprobs is charged its whole
+// prompt at dispatch.
+func TestInFlightLoadProducer_PromptLogprobs_PreRequest(t *testing.T) {
+	t.Parallel()
+
+	producer := newTestProducer(t)
+	producer.addEstimatedOutputTokens = false
+	res := makeSchedulingResult("pod")
+	ep := res.ProfileResults["default"].TargetEndpoints[0].(*stubSchedulingEndpoint)
+	ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+	req := makeBodyRequest("req-prompt-logprobs", 32768, reqcommon.APITypeCompletions,
+		fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: json.Number("0")})
+
+	require.NoError(t, producer.PreRequest(t.Context(), req, res))
+	require.Equal(t, int64(32768), producer.tokenTracker.get(fullEndpointName("pod")))
+}
+
 // With every stage on combined-role workers, the encode and prefill profiles'
 // requests are capped and read the cache; the primary profile's request asks
 // for prompt logprobs and computes the whole prompt. Produce runs before the
