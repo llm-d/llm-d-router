@@ -18,6 +18,7 @@ package kvblock_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -1136,8 +1137,18 @@ func TestXXH64_PartialTrailingBlockExcluded(t *testing.T) {
 
 func benchmarkTokensToKVBlockKeys(b *testing.B, algorithm string) {
 	b.Helper()
+	benchmarkTokensToKVBlockKeysWithExtras(b, algorithm, nil)
+}
+
+// benchmarkTokensToKVBlockKeysWithExtras hashes 10K tokens in blocks of 16.
+// extra, when not nil, gives the extra features of the block at each index.
+func benchmarkTokensToKVBlockKeysWithExtras(
+	b *testing.B, algorithm string, extra func(block int) *kvblock.BlockExtraFeatures,
+) {
+	b.Helper()
+	const blockSize = 16
 	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
-		BlockSizeTokens: 16,
+		BlockSizeTokens: blockSize,
 		HashAlgorithm:   algorithm,
 	})
 	if err != nil {
@@ -1149,9 +1160,17 @@ func benchmarkTokensToKVBlockKeys(b *testing.B, algorithm string) {
 		tokens[i] = uint32(i) //#nosec G115 -- test data, i is small
 	}
 
+	var extras []*kvblock.BlockExtraFeatures
+	if extra != nil {
+		extras = make([]*kvblock.BlockExtraFeatures, len(tokens)/blockSize)
+		for i := range extras {
+			extras[i] = extra(i)
+		}
+	}
+
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "bench-model", nil); err != nil {
+		if _, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "bench-model", extras); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1163,4 +1182,12 @@ func BenchmarkTokensToKVBlockKeysCBORFNV(b *testing.B) {
 
 func BenchmarkTokensToKVBlockKeysXXH64(b *testing.B) {
 	benchmarkTokensToKVBlockKeys(b, kvblock.HashAlgorithmXXH64)
+}
+
+// Every block overlaps one image, named by a 64-character content hash as in
+// vLLM's multimodal extra keys.
+func BenchmarkTokensToKVBlockKeysCBORFNVMultimodal(b *testing.B) {
+	benchmarkTokensToKVBlockKeysWithExtras(b, kvblock.HashAlgorithmCBORFNV, func(block int) *kvblock.BlockExtraFeatures {
+		return &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: fmt.Sprintf("%064x", block/64)}}}
+	})
 }
