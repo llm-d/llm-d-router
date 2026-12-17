@@ -169,7 +169,14 @@ func TestCalculateSLODeadline(t *testing.T) {
 	accFractional := &mocks.MockQueueItemAccessor{OriginalRequestV: reqFractional}
 	assert.Equal(t, now.Add(250500*time.Microsecond), calculateSLODeadline(accFractional))
 
-	// Non-finite and negative values
+	// 4.1ms scales to 4099999.9999999995ns in float64.
+	reqInexact := mocks.NewMockFlowControlRequest(8, "inexact", testFlowKey)
+	reqInexact.ReceivedTimestampV = now
+	reqInexact.InferenceRequestV = &scheduling.InferenceRequest{Headers: map[string]string{sloTtftHeader: "4.1"}}
+	accInexact := &mocks.MockQueueItemAccessor{OriginalRequestV: reqInexact}
+	assert.Equal(t, now.Add(4100*time.Microsecond), calculateSLODeadline(accInexact))
+
+	// Non-finite and negative values.
 	for _, v := range []string{"NaN", "Inf", "-Inf", "-1.5"} {
 		reqNonFinite := mocks.NewMockFlowControlRequest(7, "non-finite", testFlowKey)
 		reqNonFinite.ReceivedTimestampV = now

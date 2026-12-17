@@ -105,7 +105,7 @@ func calculateSLODeadline(item flowcontrol.QueueItemAccessor) time.Time {
 	if err != nil || !metadata.IsFiniteFloat(ms) || ms < 0 || ms > float64(math.MaxInt64/int64(time.Millisecond)) {
 		return sloMaxDeadlineTime
 	}
-	return req.ReceivedTimestamp().Add(time.Duration(ms * float64(time.Millisecond)))
+	return req.ReceivedTimestamp().Add(time.Duration(math.Round(ms * float64(time.Millisecond))))
 }
 
 // Less returns true if item 'a' should be dispatched before item 'b'.
