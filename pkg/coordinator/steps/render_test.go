@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -541,6 +542,283 @@ func TestRenderStep_RunsEvenWithNoMultimodal(t *testing.T) {
 	}
 	if len(reqCtx.TokenIDs) != 3 {
 		t.Fatalf("expected 3 token_ids, got %d", len(reqCtx.TokenIDs))
+	}
+}
+
+// renderStubCountingCalls answers every render request with token_ids and no
+// features, and counts the requests it receives.
+func renderStubCountingCalls(t *testing.T, calls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token_ids":[1,2,3]}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// A request that carries media reaches render with no replace-media-urls step
+// ahead of it, so MultimodalEntries is empty. render must refuse before calling
+// the renderer, and say how to fix the pipeline, instead of failing on the
+// renderer's mm_hashes count.
+func TestRenderStep_MediaWithoutReplaceMediaURLs_FailsBeforeRender(t *testing.T) {
+	const (
+		dataURI  = "data:image/png;base64,aGk="
+		imageURL = "https://example.com/cat.png"
+	)
+	rawChat := json.RawMessage(`[{"role":"user","content":[` +
+		`{"type":"text","text":"describe this"},` +
+		`{"type":"image_url","image_url":{"url":"` + dataURI + `"}}]}]`)
+
+	for _, tc := range []struct {
+		name         string
+		path         string
+		body         map[string]any
+		payload      string
+		wantCount    int
+		wantLocation string
+	}{
+		{
+			name: "chat_data_uri_decoded",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "text", "text": "describe this"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
+				}},
+			}},
+			payload:      dataURI,
+			wantCount:    1,
+			wantLocation: "message 0 content part 1",
+		},
+		{
+			name:         "chat_data_uri_raw_message",
+			path:         reqcommon.PathChatCompletions,
+			body:         map[string]any{"model": "test", "messages": rawChat},
+			payload:      dataURI,
+			wantCount:    1,
+			wantLocation: "message 0 content part 1",
+		},
+		{
+			name: "chat_http_url",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": imageURL}},
+				}},
+			}},
+			payload:      imageURL,
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "chat_untyped_shorthand",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"image_url": imageURL},
+				}},
+			}},
+			payload:      imageURL,
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "chat_input_audio",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "input_audio", "input_audio": map[string]any{"data": "aGk=", "format": "wav"}},
+				}},
+			}},
+			payload:      "aGk=",
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "chat_two_images",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": imageURL}},
+				}},
+			}},
+			payload:      dataURI,
+			wantCount:    2,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "responses_input_image",
+			path: reqcommon.PathResponses,
+			body: map[string]any{"model": "test", "input": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "input_image", "image_url": imageURL},
+				}},
+			}},
+			payload:      imageURL,
+			wantCount:    1,
+			wantLocation: "input item 0 content part 0",
+		},
+		{
+			name: "messages_image_block",
+			path: reqcommon.PathMessages,
+			body: map[string]any{"model": "test", "max_tokens": 10, "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aGk="}},
+				}},
+			}},
+			payload:      "aGk=",
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "responses_input_image_raw_message",
+			path: reqcommon.PathResponses,
+			body: map[string]any{
+				"model": "test",
+				"input": json.RawMessage(`[{"role":"user","content":[{"type":"input_image","image_url":"` + dataURI + `"}]}]`),
+			},
+			payload:      dataURI,
+			wantCount:    1,
+			wantLocation: "input item 0 content part 0",
+		},
+		{
+			name: "messages_image_block_raw_message",
+			path: reqcommon.PathMessages,
+			body: map[string]any{
+				"model":    "test",
+				"messages": json.RawMessage(`[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAA"}}]}]`),
+			},
+			payload:      "iVBORw0KGgoAAAA",
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+		{
+			name: "chat_escaped_media_key_raw_message",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{
+				"model":    "test",
+				"messages": json.RawMessage(`[{"role":"user","content":[{"type":"image\u005furl","image\u005furl":{"url":"` + dataURI + `"}}]}]`),
+			},
+			payload:      dataURI,
+			wantCount:    1,
+			wantLocation: "message 0 content part 0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Answers as vLLM's renderer does for a request with one image.
+			// Without the guard this response becomes "returned 1 mm_hashes but
+			// expected 0".
+			var calls atomic.Int32
+			server := renderStubCountingCalls(t, &calls)
+
+			step, err := NewRenderStep(nil, map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step.(*RenderStep).SetServiceAddress(server.URL)
+
+			// MultimodalEntries is nil: no replace-media-urls step ran.
+			reqCtx := &pipeline.RequestContext{OriginalPath: tc.path, Body: tc.body}
+
+			err = step.Execute(context.Background(), reqCtx)
+			if err == nil {
+				t.Fatal("expected an error for a media request with no registered multimodal entries")
+			}
+			if !strings.Contains(err.Error(), "replace-media-urls") {
+				t.Errorf("error should name the missing step, got: %v", err)
+			}
+			if want := fmt.Sprintf("carries %d media part", tc.wantCount); !strings.Contains(err.Error(), want) {
+				t.Errorf("error should report the part count (%q), got: %v", want, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantLocation) {
+				t.Errorf("error should locate the first media part (%q), got: %v", tc.wantLocation, err)
+			}
+			if errors.Is(err, pipeline.ErrBadRequest) {
+				t.Errorf("a pipeline gap is not the client's fault, got ErrBadRequest: %v", err)
+			}
+			if strings.Contains(err.Error(), tc.payload) {
+				t.Errorf("error must not echo the media payload, got: %v", err)
+			}
+			if got := calls.Load(); got != 0 {
+				t.Errorf("render service called %d time(s), want 0", got)
+			}
+		})
+	}
+}
+
+// Requests that do not positively show a media part reach the renderer as
+// before, with or without a replace-media-urls step.
+func TestRenderStep_NoMediaWithoutEntries_CallsRender(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{
+			name: "chat_text_only_raw_message",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": json.RawMessage(
+				`[{"role":"user","content":[{"type":"text","text":"describe this"}]}]`)},
+		},
+		{
+			name: "chat_text_only_decoded",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "text", "text": "describe this"},
+				}},
+			}},
+		},
+		{
+			name: "chat_string_content",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": []any{
+				map[string]any{"role": "user", "content": "describe this"},
+			}},
+		},
+		{
+			// The byte gate matches the quoted token inside the text, the walker
+			// finds no media part.
+			name: "chat_text_naming_a_media_type",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": json.RawMessage(
+				`[{"role":"user","content":[{"type":"text","text":"send an \"image_url\" part"}]}]`)},
+		},
+		{
+			// Valid JSON that the byte gate matches but that is not an array of
+			// items, so promptItems cannot walk it.
+			name: "chat_messages_not_an_array",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{"model": "test", "messages": json.RawMessage(`{"type":"image_url"}`)},
+		},
+		{
+			name: "responses_string_input",
+			path: reqcommon.PathResponses,
+			body: map[string]any{"model": "test", "input": "describe this"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := renderStubCountingCalls(t, &calls)
+
+			step, err := NewRenderStep(nil, map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step.(*RenderStep).SetServiceAddress(server.URL)
+
+			reqCtx := &pipeline.RequestContext{OriginalPath: tc.path, Body: tc.body}
+
+			if err := step.Execute(context.Background(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("render service called %d time(s), want 1", got)
+			}
+		})
 	}
 }
 
