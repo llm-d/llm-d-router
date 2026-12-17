@@ -28,8 +28,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -923,6 +927,102 @@ func TestSGLangGeneratePublicMetrics(t *testing.T) {
 			require.Equal(t, 1.0, named)
 			labels := map[string]string{"model_name": "m", "error_code": coordmetrics.ErrorCodeBadRequest}
 			require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, "llm_d_coordinator_request_error_total", labels)))
+		})
+	}
+}
+
+type probeErrorTransport struct {
+	*strings.Reader
+	closed bool
+}
+
+func (w *probeErrorTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusInternalServerError, Body: w}, nil
+}
+
+func (w *probeErrorTransport) Close() error {
+	w.closed = true
+	return nil
+}
+
+func TestSGLangCallbackProbeDrainAtTrace(t *testing.T) {
+	worker := &probeErrorTransport{Reader: strings.NewReader(strings.Repeat("x", 8192))}
+	transport := &http.Transport{}
+	transport.RegisterProtocol("http", worker)
+	srv, err := New(config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+		Engine: config.LoopbackEngineSGLang, FrontendAddr: "127.0.0.1:30000", CallbackAddr: "127.0.0.1:8081",
+	}}, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gateway.NewWithTransport(transport, stubGatewayURL))
+	require.NoError(t, err)
+
+	ctx := log.IntoContext(t.Context(), funcr.NewJSON(func(string) {}, funcr.Options{Verbosity: logging.TRACE}))
+	rec := httptest.NewRecorder()
+	srv.callbackServer.Handler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/model_info", nil))
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Equal(t, 4096, int(worker.Size())-worker.Len())
+	require.True(t, worker.closed)
+}
+
+func TestSGLangCallbackStalledWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name, path   string
+		status, want int
+	}{
+		{"metadata_decode", "/server_info", http.StatusOK, http.StatusBadGateway},
+		{"metadata_error", "/model_info", http.StatusInternalServerError, http.StatusBadGateway},
+		{"health_error", "/health_generate", http.StatusInternalServerError, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flushed := make(chan struct{})
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				w.(http.Flusher).Flush()
+				close(flushed)
+				<-r.Context().Done()
+			}))
+			defer worker.Close()
+
+			srv, err := New(config.ServerConfig{ReadTimeout: 200 * time.Millisecond, Loopback: config.FrontendLoopbackConfig{
+				Engine: config.LoopbackEngineSGLang, FrontendAddr: "127.0.0.1:30000", CallbackAddr: "127.0.0.1:8081",
+			}}, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gateway.New(config.GatewayConfig{Address: worker.URL}))
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			rec := httptest.NewRecorder()
+			srv.callbackServer.Handler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, tc.path, nil))
+			require.NoError(t, ctx.Err())
+			select {
+			case <-flushed:
+			default:
+				t.Fatal("worker did not flush headers")
+			}
+			require.Equal(t, tc.want, rec.Code)
+		})
+	}
+}
+
+func TestSGLangCallbackServerInfoSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"empty", "{}", http.StatusBadGateway},
+		{"null", "null", http.StatusBadGateway},
+		{"missing_streaming_mode", `{"served_model_name":"worker"}`, http.StatusBadGateway},
+		{"null_streaming_mode", `{"incremental_streaming_output":null}`, http.StatusBadGateway},
+		{"minimal", `{"incremental_streaming_output":true}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer worker.Close()
+			srv, err := New(config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+				Engine: config.LoopbackEngineSGLang, FrontendAddr: "127.0.0.1:30000", CallbackAddr: "127.0.0.1:8081",
+			}}, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gateway.New(config.GatewayConfig{Address: worker.URL}))
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			srv.callbackServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/server_info", nil))
+			require.Equal(t, tc.status, rec.Code)
 		})
 	}
 }

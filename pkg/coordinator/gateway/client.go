@@ -205,6 +205,11 @@ func (c *Client) PostStreaming(ctx context.Context, path string, segments [][]by
 	return c.request(ctx, http.MethodPost, path, segments, headers, true)
 }
 
+// GetStreaming sends a GET whose response body must remain unread at TRACE.
+func (c *Client) GetStreaming(ctx context.Context, path string, headers map[string]string) (*http.Response, error) {
+	return c.request(ctx, http.MethodGet, path, nil, headers, true)
+}
+
 func (c *Client) request(ctx context.Context, method, path string, segments [][]byte, headers map[string]string, streaming bool) (*http.Response, error) {
 	url := c.baseURL + path
 

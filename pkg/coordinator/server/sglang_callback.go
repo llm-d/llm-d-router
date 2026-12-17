@@ -224,17 +224,29 @@ func (c *sglangCallback) serverInfo(w http.ResponseWriter, r *http.Request) {
 	c.writeInfo(w, r, pathSGLangServerInfo, &sglangServerInfo{})
 }
 
+func (c *sglangCallback) probeContext(r *http.Request) (context.Context, context.CancelFunc) {
+	timeout := c.server.callbackServer.ReadTimeout
+	if timeout <= 0 {
+		timeout = config.DefaultServerReadTimeout
+	}
+	return context.WithTimeout(r.Context(), timeout)
+}
+
+func drainProbe(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, callbackProbeDrainLimit))
+}
+
 func (c *sglangCallback) writeInfo(w http.ResponseWriter, r *http.Request, path string, info any) {
-	resp, err := c.gateway.Request(r.Context(), http.MethodGet, path, nil, map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhaseDecode})
+	ctx, cancel := c.probeContext(r)
+	defer cancel()
+	resp, err := c.gateway.GetStreaming(ctx, path, map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhaseDecode})
 	if err != nil {
 		serverLog.Error(err, "fetching SGLang worker info")
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	defer resp.Body.Close()
+	defer drainProbe(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -242,6 +254,12 @@ func (c *sglangCallback) writeInfo(w http.ResponseWriter, r *http.Request, path 
 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, c.server.maxRequestBodySize*config.BytesPerMB)).Decode(info); err != nil {
 		serverLog.Error(err, "decoding SGLang worker info")
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	// sgl-router only loads OpenAI settings when the streaming mode is present.
+	if server, ok := info.(*sglangServerInfo); ok && server.IncrementalStreamingOutput == nil {
+		serverLog.Error(errors.New("missing incremental_streaming_output"), "decoding SGLang worker info")
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -258,14 +276,16 @@ func (c *sglangCallback) writeInfo(w http.ResponseWriter, r *http.Request, path 
 }
 
 func (c *sglangCallback) healthGenerate(w http.ResponseWriter, r *http.Request) {
-	resp, err := c.gateway.Request(r.Context(), http.MethodGet, pathSGLangHealthGenerate, nil, map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhaseDecode})
+	ctx, cancel := c.probeContext(r)
+	defer cancel()
+	resp, err := c.gateway.GetStreaming(ctx, pathSGLangHealthGenerate, map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhaseDecode})
 	if err != nil {
 		serverLog.Error(err, "checking SGLang generation health")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, callbackProbeDrainLimit))
+	defer drainProbe(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
