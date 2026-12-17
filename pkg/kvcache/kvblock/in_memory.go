@@ -265,20 +265,19 @@ func (pc *PodCache) size() int {
 	return len(pc.entries)
 }
 
-// filteredEntries returns the entries whose PodOrdinal is in allowedOrdinals
+// filteredEntries returns pc's entries whose PodOrdinal is in allowedOrdinals
 // (all entries when hasFilter is false) plus the unfiltered entry count.
-// Entries are returned with their ordinals resolved through the index's
-// interners, loaded once per call. The lock keeps a concurrent Add from
-// inserting an entry whose name is not in the loaded slices.
-// The index is passed to allow retrieval of the pod and tier names without multiple atomic loads.
-func (pc *PodCache) filteredEntries(index *InMemoryIndex, allowedOrdinals []uint32, hasFilter bool) (filtered []PodEntry, total int) {
+// Names are resolved through the index's interners, each loaded once per call
+// while pc.mu is held: Add assigns an ordinal before it inserts the entry that
+// carries it, so the loaded slices cover every ordinal the cache holds.
+func (m *InMemoryIndex) filteredEntries(pc *PodCache, allowedOrdinals []uint32, hasFilter bool) (filtered []PodEntry, total int) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	total = len(pc.entries)
 	if total == 0 {
 		return nil, 0
 	}
-	pods, tiers := *index.pods.names.Load(), *index.tiers.names.Load()
+	pods, tiers := *m.pods.names.Load(), *m.tiers.names.Load()
 	if !hasFilter {
 		filtered = make([]PodEntry, 0, total)
 	}
@@ -422,7 +421,7 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		}
 		var filtered []PodEntry
 		if pods != nil {
-			filtered, _ = pods.filteredEntries(m, allowedOrdinals, hasFilter)
+			filtered, _ = m.filteredEntries(pods, allowedOrdinals, hasFilter)
 		}
 		visited = idx + 1
 		if len(filtered) == 0 {
