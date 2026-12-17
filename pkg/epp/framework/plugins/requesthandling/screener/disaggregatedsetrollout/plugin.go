@@ -102,12 +102,13 @@ type revisionDistribution struct {
 }
 
 var (
-	_ fwkplugin.Plugin              = (*Screener)(nil)
-	_ fwkplugin.ConsumerPlugin      = (*Screener)(nil)
-	_ fwkrh.Screener                = (*Screener)(nil)
-	_ fwkrh.ResponseHeaderProcessor = (*Screener)(nil)
-	_ fwkdl.Registrant              = (*Screener)(nil)
-	_ fwkdl.NotificationExtractor   = (*podNotificationHandler)(nil)
+	_ fwkplugin.Plugin                   = (*Screener)(nil)
+	_ fwkplugin.ConsumerPlugin           = (*Screener)(nil)
+	_ fwkrh.Screener                     = (*Screener)(nil)
+	_ fwkrh.TrustedRoutingHeaderScreener = (*Screener)(nil)
+	_ fwkrh.ResponseHeaderProcessor      = (*Screener)(nil)
+	_ fwkdl.Registrant                   = (*Screener)(nil)
+	_ fwkdl.NotificationExtractor        = (*podNotificationHandler)(nil)
 )
 
 // ConfigParser decodes the parameters for the config loader, which reads the
@@ -181,6 +182,9 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 }
 
 func (c *Screener) TypedName() fwkplugin.TypedName { return c.typedName }
+
+// TrustedRoutingHeaderName is the configured revision header.
+func (c *Screener) TrustedRoutingHeaderName() string { return c.revisionHeaderName }
 
 // Consumes declares the request attributes named by affinity sources when
 // prefix affinity is enabled, requires PrefixCacheMatchInfo when

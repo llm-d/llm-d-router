@@ -34,6 +34,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	systemHeaders := []string{
 		metadata.FlowFairnessIDKey,
 		metadata.OldFlowFairnessIDKey,
+		metadata.FlowUserIDKey,
 		metadata.InferenceTTLHeaderKey,
 		metadata.ObjectiveKey,
 		metadata.OldObjectiveKey,
@@ -52,6 +53,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
 		reqcommon.TrustedCallerAuthHeaderKey,
+		reqcommon.TrustedRoutingAuthHeaderKey,
 		routing.EndpointPinHeader,
 		metadata.DestinationEndpointKey,
 		metadata.DestinationEndpointServedKey,

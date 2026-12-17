@@ -39,6 +39,16 @@ server:
   # listen_addr is the address:port the coordinator binds to.
   listen_addr: ":8080"
 
+  # Enable a pod-local vLLM Rust frontend for text requests with
+  # pipeline.worker_protocol: grpc. Both addresses must use 127.0.0.1
+  # and distinct ports reserved for the frontend and generation callback.
+  # env: COORDINATOR_SERVER_LOOPBACK_ENGINE, COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR,
+  #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR
+  # loopback:
+  #   engine: vllm
+  #   frontend_addr: "127.0.0.1:8000"
+  #   callback_addr: "127.0.0.1:8081"
+
   # metrics_port is the port for the Prometheus /metrics endpoint. Default 9090.
   # Non-positive disables the endpoint entirely. The --metrics-port CLI flag
   # overrides this.
@@ -217,7 +227,7 @@ pipeline:
   #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
   #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
   # With grpc, the coordinator still requires a render step when worker_format
-  # is tokens because OpenAI text routes continue to call HTTP workers.
+  # is tokens for requests that run directly through the pipeline.
   # Native gRPC paths always use gRPC upstream regardless of this setting.
   # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
   # worker_protocol: http
@@ -547,9 +557,9 @@ pipeline:
     # decode worker first. If the EPP's gate does not require remote
     # prefill (the prompt is short, or little of it is uncached), the
     # worker serves the request aggregated, computing any missing prefill
-    # itself, and encode/prefill are skipped. Otherwise the probe is
-    # deferred with HTTP 412 and the pipeline continues through
-    # encode/prefill/decode as normal.
+    # itself, and encode/prefill are skipped. Otherwise the router answers
+    # HTTP 204 and the pipeline continues through encode/prefill/decode as
+    # normal.
     #
     # Deferred multimodal probes send media again on downstream legs
     # (encode when enabled, or prefill and decode for P/D): inline media

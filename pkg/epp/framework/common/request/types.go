@@ -474,6 +474,10 @@ type ChatCompletionsRequest struct {
 	// method that decodes them once and caches the result, rather than each
 	// plugin decoding Tools on its own.
 	Tools []json.RawMessage `json:"tools,omitempty"`
+	// Modalities is the client-requested output modality list, e.g.
+	// ["text", "audio"]. An absent field means the backend default, which for
+	// some engines includes audio.
+	Modalities []string `json:"modalities,omitempty"`
 	/* parameters from the HuggingFace transformers chat-templates API */
 	// Documents holds each document as raw JSON, for the same reason as Tools.
 	Documents                 []json.RawMessage `json:"documents,omitempty"`

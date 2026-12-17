@@ -179,6 +179,12 @@ func validateKubernetesDiscoveryPluginFlags(opts *runserver.Options) error {
 	if opts.ObjectivesFile != "" {
 		return errObjectivesFileRequiresFileDiscovery
 	}
+	// Only the built-in Pod discovery reads this flag. A discovery plugin takes
+	// its own setting, so a leftover flag would silently start every rank at 0.
+	if opts.DataParallelStartRankLabel != "" {
+		return errors.New("data-parallel-start-rank-label applies only to Pod discovery; " +
+			"set the discovery plugin's dataParallelStartRankLabel parameter instead")
+	}
 	return nil
 }
 

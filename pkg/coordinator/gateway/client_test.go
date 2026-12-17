@@ -25,9 +25,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -444,20 +446,43 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 	}
 
 	type captured struct {
-		profile string
-		authHdr string
-		body    []byte
+		profile        string
+		authHdr        string
+		routingAuthHdr string
+		headers        http.Header
+		body           []byte
 	}
 	gotCh := make(chan captured, 2)
 	srv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		gotCh <- captured{
-			profile: r.Header.Get(reqcommon.EPPProfileHeaderKey),
-			authHdr: r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
-			body:    body,
+			profile:        r.Header.Get(reqcommon.EPPProfileHeaderKey),
+			authHdr:        r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey),
+			routingAuthHdr: r.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey),
+			headers:        r.Header.Clone(),
+			body:           body,
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
+
+	recv := func(t *testing.T) captured {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case got := <-gotCh:
+			return got
+		case <-t.Context().Done():
+			t.Fatal("test context done before the gateway received the request")
+		case <-timer.C:
+			t.Fatal("timed out waiting for the gateway to receive the request")
+		}
+		return captured{}
+	}
+
+	const revisionHeader = "x-rollout-revision"
+	const revision = "ready-revision"
+	routing := url.Values{revisionHeader: {revision}}.Encode()
 
 	c := New(config.GatewayConfig{Address: srv.URL}, WithTrustedCallerAuth(auth))
 
@@ -471,7 +496,7 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 			t.Fatalf("Post: %v", err)
 		}
 		_ = resp.Body.Close()
-		got := <-gotCh
+		got := recv(t)
 		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
 			t.Fatalf("Verify(Post) failed: %v", err)
 		}
@@ -491,7 +516,7 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 			t.Fatalf("PostSegments: %v", err)
 		}
 		_ = resp.Body.Close()
-		got := <-gotCh
+		got := recv(t)
 		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
 			t.Fatalf("Verify(PostSegments) failed: %v", err)
 		}
@@ -506,7 +531,7 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 			t.Fatalf("StreamGRPC: %v", err)
 		}
 		_ = resp.Body.Close()
-		got := <-gotCh
+		got := recv(t)
 		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
 			t.Fatalf("Verify(StreamGRPC) failed: %v", err)
 		}
@@ -522,7 +547,7 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 			t.Fatalf("StreamGRPCUnsigned: %v", err)
 		}
 		_ = resp.Body.Close()
-		got := <-gotCh
+		got := recv(t)
 		if got.authHdr != "" {
 			t.Fatalf("%s = %q, want empty on StreamGRPCUnsigned", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
 		}
@@ -538,9 +563,103 @@ func TestClient_SignsOutboundRequestsWhenAuthConfigured(t *testing.T) {
 			t.Fatalf("Post: %v", err)
 		}
 		_ = resp.Body.Close()
-		got := <-gotCh
+		got := recv(t)
 		if got.authHdr != "" {
 			t.Fatalf("%s = %q, want empty when auth is unconfigured", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
+		}
+	})
+	t.Run("post_signs_routing_headers", func(t *testing.T) {
+		body := []byte(`{"model":"m"}`)
+		resp, err := c.Post(t.Context(), "/v1/chat/completions", body, map[string]string{
+			reqcommon.EPPProfileHeaderKey:         PhaseDecode,
+			revisionHeader:                        revision,
+			reqcommon.TrustedRoutingAuthHeaderKey: routing,
+		})
+		if err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := recv(t)
+		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
+			t.Fatalf("Verify(Post) failed: %v", err)
+		}
+		verified, err := auth.VerifyRoutingHeaders(got.routingAuthHdr, PhaseDecode, got.body)
+		if err != nil {
+			t.Fatalf("VerifyRoutingHeaders(Post) failed: %v", err)
+		}
+		if v := verified.Get(revisionHeader); v != revision {
+			t.Fatalf("verified %s = %q, want %q", revisionHeader, v, revision)
+		}
+	})
+
+	t.Run("grpc_stream_unsigned_signs_routing_headers", func(t *testing.T) {
+		seg1, seg2 := []byte{0, 0, 0, 0, 5}, []byte("hello")
+		resp, err := c.StreamGRPCUnsigned(t.Context(), "/vllm.Inference/Generate", map[string]string{
+			reqcommon.EPPProfileHeaderKey:         PhaseDecode,
+			revisionHeader:                        revision,
+			reqcommon.TrustedRoutingAuthHeaderKey: routing,
+		}, seg1, seg2)
+		if err != nil {
+			t.Fatalf("StreamGRPCUnsigned: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := recv(t)
+		if got.authHdr != "" {
+			t.Fatalf("%s = %q, want empty on StreamGRPCUnsigned", reqcommon.TrustedCallerAuthHeaderKey, got.authHdr)
+		}
+		if v := got.headers.Get(revisionHeader); v != revision {
+			t.Fatalf("forwarded %s = %q, want %q", revisionHeader, v, revision)
+		}
+		verified, err := auth.VerifyRoutingHeaders(got.routingAuthHdr, PhaseDecode, got.body)
+		if err != nil {
+			t.Fatalf("VerifyRoutingHeaders(StreamGRPCUnsigned) failed: %v", err)
+		}
+		if v := verified.Get(revisionHeader); v != revision {
+			t.Fatalf("verified %s = %q, want %q", revisionHeader, v, revision)
+		}
+	})
+
+	t.Run("post_overwrites_forged_routing_proof", func(t *testing.T) {
+		resp, err := c.Post(t.Context(), "/v1/chat/completions", []byte(`{}`), map[string]string{
+			reqcommon.EPPProfileHeaderKey:         PhaseDecode,
+			revisionHeader:                        "evil",
+			reqcommon.TrustedRoutingAuthHeaderKey: revisionHeader + "=evil;v1=0.forged",
+		})
+		if err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		_ = resp.Body.Close()
+		got := recv(t)
+		if got.routingAuthHdr != "" {
+			t.Fatalf("%s = %q, want forged proof stripped", reqcommon.TrustedRoutingAuthHeaderKey, got.routingAuthHdr)
+		}
+		if err := auth.Verify(got.authHdr, got.profile, got.body); err != nil {
+			t.Fatalf("Verify(Post) failed: %v", err)
+		}
+	})
+
+	t.Run("unconfigured_client_strips_routing_auth_header", func(t *testing.T) {
+		plain := New(config.GatewayConfig{Address: srv.URL})
+		headers := map[string]string{
+			reqcommon.EPPProfileHeaderKey:         PhaseDecode,
+			revisionHeader:                        revision,
+			reqcommon.TrustedRoutingAuthHeaderKey: routing,
+		}
+		resp, err := plain.Post(t.Context(), "/v1/chat/completions", []byte(`{}`), headers)
+		if err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		_ = resp.Body.Close()
+		if got := recv(t); got.routingAuthHdr != "" {
+			t.Fatalf("Post %s = %q, want empty when auth is unconfigured", reqcommon.TrustedRoutingAuthHeaderKey, got.routingAuthHdr)
+		}
+		resp, err = plain.StreamGRPCUnsigned(t.Context(), "/vllm.Inference/Generate", headers, []byte{0, 0, 0, 0, 5}, []byte("hello"))
+		if err != nil {
+			t.Fatalf("StreamGRPCUnsigned: %v", err)
+		}
+		_ = resp.Body.Close()
+		if got := recv(t); got.routingAuthHdr != "" {
+			t.Fatalf("StreamGRPCUnsigned %s = %q, want empty when auth is unconfigured", reqcommon.TrustedRoutingAuthHeaderKey, got.routingAuthHdr)
 		}
 	})
 }

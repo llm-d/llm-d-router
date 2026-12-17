@@ -50,6 +50,12 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
+	// RenderFingerprintHeaderKey carries the render-input digest that a
+	// Loopback frontend sidecar sends on its callback calls. Workers and EPP
+	// read it, so the coordinator drops a client copy on public ingress.
+	RenderFingerprintHeaderKey = "x-render-fingerprint"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
@@ -95,6 +101,9 @@ const (
 	FieldContinuousUsageStats = "continuous_usage_stats" // stream_options field: vLLM emits usage on every frame
 	FieldEcho                 = "echo"
 	FieldTruncatePromptTokens = "truncate_prompt_tokens" //#nosec G101 -- request field name, not a credential
+	FieldTruncationSide       = "truncation_side"
+	FieldAddSpecialTokens     = "add_special_tokens"
+	FieldPromptEmbeds         = "prompt_embeds"
 	FieldTools                = "tools"
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"

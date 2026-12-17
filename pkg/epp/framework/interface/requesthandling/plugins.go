@@ -41,13 +41,45 @@ const (
 // DataProducerPhaseRequestHandling.
 const RequestHandlingDataProducerExtensionPoint = "RequestHandlingDataProducer"
 
+// TrustedRoutingHeaderScreener declares a header that requires caller trust
+// before the Director lets it reach scheduling.
+type TrustedRoutingHeaderScreener interface {
+	TrustedRoutingHeaderName() string
+}
+
 // ConditionalDecodeHandledAttributeKey is the request-attribute key a
-// PreRequest plugin sets when it has evaluated the "Prefer: if-available"
-// preference for a request. The director consults this after PreRequest
-// plugins run: a conditional-decode request that no plugin claimed is
-// rejected with 412 so misconfigurations (gate plugin forgotten) surface as a
-// fast fallback rather than a silent forward.
+// PreRequest plugin sets, to a ConditionalDecodeDecision, when it has
+// evaluated the "Prefer: if-available" preference for a request. The director
+// consults this after PreRequest plugins run: a conditional-decode request
+// that no plugin claimed is rejected with 412 so misconfigurations (gate
+// plugin forgotten) surface as a fast fallback rather than a silent forward.
+// A claimed request is forwarded unless the value is ConditionalDecodeMiss.
+// Plugins write the decision with PutConditionalDecodeDecision.
 var ConditionalDecodeHandledAttributeKey = plugin.NewDataKey("conditional-decode.handled", "")
+
+// ConditionalDecodeDecision is the value of ConditionalDecodeHandledAttributeKey.
+type ConditionalDecodeDecision string
+
+const (
+	// ConditionalDecodeForward forwards the request to the chosen decode worker.
+	ConditionalDecodeForward ConditionalDecodeDecision = "forward"
+	// ConditionalDecodeMiss reports that no decode worker can serve the request
+	// from its KV cache. The director answers the caller with 204 and forwards
+	// nothing.
+	ConditionalDecodeMiss ConditionalDecodeDecision = "miss"
+)
+
+// PutConditionalDecodeDecision records a plugin's decision under
+// ConditionalDecodeHandledAttributeKey. It keeps a ConditionalDecodeMiss that
+// an earlier plugin recorded, so one miss among several deciding plugins is
+// enough for the director to answer 204. The plugin declares the key in
+// Produces(), which also lets it read the earlier decision.
+func PutConditionalDecodeDecision(request *fwksched.InferenceRequest, decision ConditionalDecodeDecision) {
+	if prior, _ := request.GetAttribute(ConditionalDecodeHandledAttributeKey); prior == ConditionalDecodeMiss {
+		return
+	}
+	request.PutAttribute(ConditionalDecodeHandledAttributeKey, decision)
+}
 
 // Screener performs preliminary filtering of located endpoints after
 // DataProducerPhaseRequestHandling producers and before DataProducerPhaseScheduling

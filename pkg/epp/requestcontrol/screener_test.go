@@ -18,12 +18,16 @@ package requestcontrol
 
 import (
 	"context"
+	"maps"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -52,6 +56,99 @@ func (f *mockScreener) Screen(
 	endpoints []fwksched.Endpoint,
 ) []fwksched.Endpoint {
 	return f.screen(endpoints)
+}
+
+type revisionScreener struct {
+	mockScreener
+	header      string
+	seenHeaders map[string]string
+}
+
+func (s *revisionScreener) TrustedRoutingHeaderName() string { return s.header }
+
+func (s *revisionScreener) Screen(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	s.seenHeaders = maps.Clone(request.Headers)
+	return endpoints
+}
+
+func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
+	const customHeader = "x-rollout-revision"
+	const revision = "ready-revision"
+	const profile = "decode"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
+	require.NoError(t, err)
+	tests := []struct {
+		name           string
+		policy         reqcommon.BodyFieldsSanitizationPolicy
+		noVerifier     bool
+		signedRevision string
+		bodyAuth       bool
+		unsanitized    bool
+		want           string
+	}{
+		{name: "external", noVerifier: true},
+		{name: "body_auth_only", bodyAuth: true},
+		{name: "different_revision", signedRevision: "other-revision"},
+		{name: "signed_coordinator", signedRevision: revision, want: revision},
+		{name: "isolated_coordinator", noVerifier: true, policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller, want: revision},
+		{name: "passthrough", policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller, signedRevision: revision, unsanitized: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defaultScreener := &revisionScreener{
+				mockScreener: mockScreener{name: "default-revision"},
+				header:       reqcommon.DisaggregatedRevisionHeaderKey,
+			}
+			customScreener := &revisionScreener{
+				mockScreener: mockScreener{name: "custom-revision"},
+				header:       customHeader,
+			}
+			admitter := newMockAdmissionPlugin("routing-trust-admit", nil)
+			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{admitter, defaultScreener, customScreener})
+			director, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+			config := NewConfig().
+				WithAdmissionPlugins(admitter).
+				WithBodyFieldsSanitizationPolicy(tt.policy).
+				WithScreeners(defaultScreener, customScreener)
+			if !tt.noVerifier {
+				config.WithTrustedCallerAuth(auth)
+			}
+			director.requestControlPlugins = *config
+			reqCtx, request := requestHandlingTestRequest(t, "routing-trust")
+			headers := request.Headers
+			headers[reqcommon.EPPProfileHeaderKey] = profile
+			headers[reqcommon.DisaggregatedRevisionHeaderKey] = revision
+			headers[customHeader] = revision
+			headers["x-unrelated"] = "keep"
+			if tt.bodyAuth {
+				headers[reqcommon.TrustedCallerAuthHeaderKey] = auth.Sign(profile, request.RawBody)
+			}
+			if tt.signedRevision != "" {
+				routing := url.Values{
+					reqcommon.DisaggregatedRevisionHeaderKey: {tt.signedRevision},
+					customHeader:                             {tt.signedRevision},
+				}
+				headers[reqcommon.TrustedRoutingAuthHeaderKey] = auth.SignRoutingHeaders(profile, routing.Encode(), request.RawBody)
+			}
+			if tt.unsanitized {
+				headers[reqcommon.UnsanitizedBodyHeaderKey] = "true"
+			}
+
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, headers)
+			require.NoError(t, err)
+			_, err = director.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+			for _, screener := range []*revisionScreener{defaultScreener, customScreener} {
+				require.NotNil(t, screener.seenHeaders, "%s screener did not run", screener.header)
+				if tt.want == "" {
+					assert.NotContains(t, screener.seenHeaders, screener.header, "header at screener boundary")
+				} else {
+					assert.Equal(t, tt.want, screener.seenHeaders[screener.header], "%s at screener boundary", screener.header)
+				}
+				assert.Equal(t, "keep", screener.seenHeaders["x-unrelated"])
+			}
+		})
+	}
 }
 
 func TestConfigAddPluginsCollectsScreeners(t *testing.T) {
