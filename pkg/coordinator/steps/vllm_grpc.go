@@ -754,22 +754,25 @@ func forwardVLLMNativeGRPC(
 	checkParity := parity.enabled()
 	parityChecked := false
 
-	var rewrite frameRewriter
-	if rewriteCached || checkParity {
-		rewrite = func(frame []byte) ([]byte, error) {
-			if checkParity && !parityChecked {
-				if payload, pErr := grpcframe.ParsePayload(frame); pErr == nil {
-					if info, sErr := vllmwire.ScanGenerateResponse(payload); sErr == nil && info.HasPromptInfo {
-						parityChecked = true
-						parity.record(logger, step, reqCtx, int(info.NumPromptTokens))
-					}
+	// One scan per frame serves both the parity check and the output token
+	// count. A frame that cannot be parsed or scanned is forwarded unchanged:
+	// reading the stream for metrics must not fail the response.
+	rewrite := func(frame []byte) ([]byte, error) {
+		if payload, pErr := grpcframe.ParsePayload(frame); pErr == nil {
+			if info, sErr := vllmwire.ScanGenerateResponse(payload); sErr == nil {
+				if checkParity && !parityChecked && info.HasPromptInfo {
+					parityChecked = true
+					parity.record(logger, step, reqCtx, int(info.NumPromptTokens))
+				}
+				if info.HasFinishInfo {
+					setOutputTokens(reqCtx, int(info.NumOutputTokens))
 				}
 			}
-			if rewriteCached {
-				return vllmwire.RewriteTerminalCachedTokens(frame, cachedTokens)
-			}
-			return frame, nil
 		}
+		if rewriteCached {
+			return vllmwire.RewriteTerminalCachedTokens(frame, cachedTokens)
+		}
+		return frame, nil
 	}
 
 	return relayGRPCStream(ctx, logger, step, reqCtx, resp, conditionalProbe, rewrite, nil)
@@ -1045,6 +1048,7 @@ func forwardVLLMAsHTTPStreamGenerate(
 	}
 
 	commitHeaders()
+	setOutputTokens(reqCtx, completionTokens)
 	if includeUsage {
 		cachedPtr := decodeCachedTokens
 		if reqCtx.PrefillCachedTokens != nil {
@@ -1177,6 +1181,7 @@ func buildHTTPGenerateResponse(
 	if reqCtx.PrefillCachedTokens != nil {
 		cachedPtr = reqCtx.PrefillCachedTokens
 	}
+	setOutputTokens(reqCtx, completionTokens)
 
 	outputMode := httpGenerateOutputMode(reply)
 	sc := buildHTTPGenerateStreamChoice(seq, outputMode)

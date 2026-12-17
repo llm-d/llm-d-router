@@ -122,30 +122,29 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 
 // parityResponseWriter returns the writer a leg's response is streamed
 // through, and the function that flushes whatever it buffered. Without a
-// prefill count and without a parity check the client gets the worker's bytes
-// untouched; with only a check the writer is a passthrough that reads usage on
-// the side.
+// prefill count the writer is a passthrough: it forwards the worker's bytes
+// unchanged and reads the usage blocks they carry on the side, for the output
+// token count and for the parity check when one is configured.
 func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
-	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
-		return reqCtx.ResponseWriter, func() error { return nil }
-	}
 	return usage.NewResponseWriter(reqCtx.ResponseWriter, usageOptions(reqCtx, check, injected), reqCtx.Stream)
 }
 
 // usageOptions is what a leg's reply does with its usage blocks: report them to
-// the parity check, write the prefill cache-hit count into them, and, when the
-// step injected include_usage, drop the usage-only frame the client did not ask
-// for.
+// the parity check, read the generated token count off them, write the prefill
+// cache-hit count into them, and, when the step injected include_usage, drop
+// the usage-only frame the client did not ask for.
 func usageOptions(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) usage.Options {
-	opts := usage.Options{
+	return usage.Options{
 		CachedTokens:       reqCtx.PrefillCachedTokens,
 		CreatedCacheTokens: reqCtx.PrefillCreatedCacheTokens,
 		DropUsageOnlyFrame: injected,
+		OnUsage: func(block map[string]any) {
+			if check != nil {
+				check.onUsage(block)
+			}
+			observeOutputTokens(reqCtx, block)
+		},
 	}
-	if check != nil {
-		opts.OnUsage = check.onUsage
-	}
-	return opts
 }
 
 // applyForcedUsage does for a forced reply's usage block what

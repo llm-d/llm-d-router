@@ -302,6 +302,20 @@ type RequestContext struct {
 	// nil semantics of PrefillCachedTokens and is left nil under the same
 	// conditions, including a prefiller that measured no write count.
 	PrefillCreatedCacheTokens *int
+	// OutputTokens is the generated token count the worker reported for this
+	// request, written by whichever step served the client's response and read
+	// once at the ingress boundary for request_ntpot_seconds. A streamed
+	// response reports a running count and then a final one, so each report
+	// replaces the last rather than adding to it: the worker's final number is
+	// the request's output count, and a decode rerun that reports again
+	// corrects the value instead of doubling it.
+	//
+	// A non-nil value, zero included, is a measurement. nil means the response
+	// reported no count: a worker that sends no usage block, a stream that
+	// ended before any frame carried one, and a non-streamed body too large to
+	// observe all leave it nil. A consumer that treats nil as zero reports a
+	// request that generated tokens as one that generated none.
+	OutputTokens *int
 	// PeerTopology carries the prefill endpoint's encoded topology from the
 	// prefill response to the decode request, for topology-affinity-filter
 	// and topology-affinity-scorer running in the decode EPP's profile.

@@ -58,6 +58,16 @@ func RecordRequestTTFT(modelName string, d time.Duration) {
 	requestTTFT.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
 }
 
+// RecordRequestNTPOT observes a request's latency per output token. A count of
+// zero or less records nothing: a request that generated no tokens has no
+// per-token latency to report.
+func RecordRequestNTPOT(modelName string, d time.Duration, outputTokens int) {
+	if outputTokens <= 0 {
+		return
+	}
+	requestNTPOT.WithLabelValues(boundModel(modelName)).Observe(d.Seconds() / float64(outputTokens))
+}
+
 // RecordRequestSize observes a request body size in bytes.
 func RecordRequestSize(modelName string, bytes int) {
 	requestSize.WithLabelValues(boundModel(modelName)).Observe(float64(bytes))

@@ -17,6 +17,7 @@ limitations under the License.
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -47,6 +48,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	cw := newCountingResponseWriter(w)
 	route := inferenceRoute(r.URL.Path)
 	apiType := reqcommon.DetectAPIType(r.URL.Path)
+	// The deferred metric block shadows r with the recover value, so the
+	// client's context is taken here.
+	clientCtx := r.Context()
 	// model is the raw name from the request body, or "" when the client
 	// omitted it. Metric emitters normalize "" to ModelUnknown via
 	// boundModel; the pipeline sees the raw value so upstream requests
@@ -83,7 +87,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
 		}
 		coordmetrics.IncRequestTotal(model)
-		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
+		elapsed := time.Since(receivedAt)
+		coordmetrics.RecordRequestDuration(model, elapsed)
 		if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
 			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
 		}
@@ -91,6 +96,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		stepDuration := time.Duration(0)
 		if reqCtx != nil {
 			stepDuration = reqCtx.StepDuration
+			recordNTPOT(clientCtx, model, elapsed, reqCtx.OutputTokens)
 		}
 		coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
 		coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
@@ -317,6 +323,19 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
 		rejectInference(logger, cw, apiType, status, msg)
 	}
+}
+
+// recordNTPOT observes a request's latency per output token, from the elapsed
+// time request_duration_seconds reports and the count the response carried.
+// outputTokens is nil when the response reported none. A request whose client
+// went away is not observed: the count is then whatever the response had
+// streamed when the client left, while the latency covers the whole request,
+// so the quotient is not that request's per-token latency.
+func recordNTPOT(clientCtx context.Context, model string, elapsed time.Duration, outputTokens *int) {
+	if outputTokens == nil || clientCtx.Err() != nil {
+		return
+	}
+	coordmetrics.RecordRequestNTPOT(model, elapsed, *outputTokens)
 }
 
 // inferenceRoute maps an inbound path onto the bounded route label used by
