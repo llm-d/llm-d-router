@@ -224,6 +224,14 @@ func TestEndpointTargetPorts(t *testing.T) {
 			expectedPorts: []int{8080, -1},
 		},
 		{
+			name: "Invalid zero port",
+			args: []string{
+				"--endpoint-target-ports", "0",
+			},
+			expectError:   true,
+			expectedPorts: []int{0},
+		},
+		{
 			name: "Invalid over max port range",
 			args: []string{
 				"--endpoint-target-ports", "65536",
