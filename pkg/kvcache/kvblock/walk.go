@@ -173,6 +173,11 @@ func (in *interner) name(id uint32) string {
 func (in *interner) lookup(s string) (uint32, bool) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	return in.lookupLocked(s)
+}
+
+// lookupLocked returns the ordinal assigned to s, if any. Called with mu held.
+func (in *interner) lookupLocked(s string) (uint32, bool) {
 	id, ok := in.ids[s]
 	return id, ok
 }

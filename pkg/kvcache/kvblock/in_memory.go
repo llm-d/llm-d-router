@@ -314,13 +314,18 @@ func (pc *PodCache) matching(podOrdinal uint32) []EntryRef {
 // lookupRecords returns the records of the entries whose pod and tier were
 // assigned ordinals, without assigning any.
 func (m *InMemoryIndex) lookupRecords(entries []PodEntry) []EntryRef {
+	m.pods.mu.Lock()
+	defer m.pods.mu.Unlock()
+	m.tiers.mu.Lock()
+	defer m.tiers.mu.Unlock()
+
 	records := make([]EntryRef, 0, len(entries))
 	for _, entry := range entries {
-		pod, ok := m.pods.lookup(entry.PodIdentifier)
+		pod, ok := m.pods.lookupLocked(entry.PodIdentifier)
 		if !ok {
 			continue
 		}
-		tier, ok := m.tiers.lookup(entry.DeviceTier)
+		tier, ok := m.tiers.lookupLocked(entry.DeviceTier)
 		if !ok {
 			continue
 		}
@@ -394,11 +399,13 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	var allowedOrdinals []uint32
 	if hasFilter {
 		allowedOrdinals = make([]uint32, 0, podIdentifierSet.Len())
+		m.pods.mu.Lock()
 		for name := range podIdentifierSet {
-			if ordinal, ok := m.pods.lookup(name); ok {
+			if ordinal, ok := m.pods.lookupLocked(name); ok {
 				allowedOrdinals = append(allowedOrdinals, ordinal)
 			}
 		}
+		m.pods.mu.Unlock()
 		slices.Sort(allowedOrdinals)
 	}
 
