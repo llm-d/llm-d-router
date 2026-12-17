@@ -120,7 +120,7 @@ func TestDecodeStep_SSEObserver(t *testing.T) {
 		require.Equal(t, 10, snap.Usage.CachedTokens)
 	})
 
-	t.Run("in_process_normal_streaming_decode_attaches_no_observer", func(t *testing.T) {
+	t.Run("in_process_normal_streaming_decode_attaches_observer", func(t *testing.T) {
 		var gotObs *usage.SSEResponseObserver
 		gwClient := gateway.NewWithRoundTripper(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			gotObs = usage.SSEResponseObserverFromContext(r.Context())
@@ -141,7 +141,10 @@ func TestDecodeStep_SSEObserver(t *testing.T) {
 		}
 
 		require.NoError(t, step.Execute(t.Context(), reqCtx))
-		require.Nil(t, gotObs)
+		// The writer reads every streamed reply for its output-token count, so
+		// the in-process session reuses that scan.
+		require.NotNil(t, gotObs)
+		require.Equal(t, 1, gotObs.Snapshot().StreamedEvents)
 	})
 
 	t.Run("remote_gateway_attaches_no_observer", func(t *testing.T) {

@@ -350,6 +350,34 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 		ingressTokens, checkIngress = sglangIngressTokens(payload)
 	}
 	ingressMismatch := false
+	// One scan per frame serves the ingress parity check and the output-token
+	// count. A frame that cannot be scanned is left alone: reading the stream
+	// for metrics must not fail the response, and rewriteSGLangDecodeFrame
+	// reports a malformed frame where it already did.
+	observe := func(frame []byte) {
+		item, err := sglangwire.ScanStreamItem(frame[grpcframe.HeaderLen:])
+		if err != nil {
+			return
+		}
+		if checkIngress && item.PromptTokens > 0 {
+			checkIngress = false
+			if got := int(item.PromptTokens); got != ingressTokens {
+				ingressMismatch = true
+				recordPromptTokenMismatch(logger, s.promptTokenParity, DecodeStepName, reqCtx.RequestID, reqCtx.Model,
+					reqcommon.APITypeSGLangGenerate, true, ingressTokens, got)
+			}
+		}
+		if item.HasMetaInfo {
+			setOutputTokens(reqCtx, int(item.CompletionTokens)) //#nosec G115 -- a generated token count cannot exceed int on a 64-bit platform
+		}
+	}
+	// The relay applies a rewriter to every frame, so an always-installed one
+	// carries the observation into a decode-only response that needs no
+	// rewriting.
+	rewrite = func(frame []byte) ([]byte, error) {
+		observe(frame)
+		return frame, nil
+	}
 	if ps != nil || reqCtx.CanRerunStep() || checkIngress {
 		var (
 			committed       bool
@@ -398,16 +426,7 @@ func (s *DecodeStep) executeSGLangGRPC(ctx context.Context, reqCtx *pipeline.Req
 			rerunFrom = PrefillStepName
 		}
 		rewrite = func(frame []byte) ([]byte, error) {
-			if checkIngress {
-				if item, err := sglangwire.ScanStreamItem(frame[grpcframe.HeaderLen:]); err == nil && item.PromptTokens > 0 {
-					checkIngress = false
-					if got := int(item.PromptTokens); got != ingressTokens {
-						ingressMismatch = true
-						recordPromptTokenMismatch(logger, s.promptTokenParity, DecodeStepName, reqCtx.RequestID, reqCtx.Model,
-							reqcommon.APITypeSGLangGenerate, true, ingressTokens, got)
-					}
-				}
-			}
+			observe(frame)
 			if ps == nil && committed {
 				return frame, nil
 			}
