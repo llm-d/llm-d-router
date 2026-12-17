@@ -463,8 +463,8 @@ func tryForceStream(ctx context.Context, logger logr.Logger, gwClient *gateway.C
 	if incremental {
 		n := reqcommon.OutputChoiceCount(reqCtx.Body, reqcommon.DetectAPIType(reqCtx.OriginalPath))
 		if incremental = holdsOneFrame(shape, n); incremental {
-			// The reply is sent a frame at a time as it folds, so it holds at most one
-			// frame of content whatever its token limit.
+			// The reply sends its first content as it folds and a frame at a time after
+			// that, so it holds at most one frame of content whatever its token limit.
 			generated, ok = budget.frameReservation(generated, ok), true
 		}
 	}

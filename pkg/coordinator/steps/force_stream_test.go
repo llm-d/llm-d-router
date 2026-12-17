@@ -3569,6 +3569,36 @@ func requireSameOutcome(t *testing.T, result string, buffered, incremental deliv
 	require.Equal(t, buffered.calls, incremental.calls, "both deliveries make the same upstream calls")
 }
 
+// TestParseForceStreamDelivery covers the delivery setting: unset takes
+// buffered, both names parse, and any other value fails config load with an
+// error naming the setting.
+func TestParseForceStreamDelivery(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		want    forceStreamDelivery
+		wantErr bool
+	}{
+		{name: "unset takes buffered", in: "", want: forceStreamDeliveryBuffered},
+		{name: "buffered", in: "buffered", want: forceStreamDeliveryBuffered},
+		{name: "incremental", in: "incremental", want: forceStreamDeliveryIncremental},
+		{name: "unknown value", in: "bogus", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseForceStreamDelivery(tt.in)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), ParamForceStreamDelivery, "the error names the setting")
+				require.Contains(t, err.Error(), tt.in)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // TestForceStreamDelivery_SameReply runs each upstream stream through both
 // deliveries. The reply carries content, so the incremental response commits at
 // its first piece: it has no Content-Length, and is otherwise what buffered
@@ -3600,8 +3630,9 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 				"[DONE]"),
 		},
 		{
-			// The last fill frame fills the frame and would take the held content
-			// past the reservation, so it is sent before the ceiling is checked.
+			// The last fill frame fills the frame of content and takes the held content
+			// past the one-frame reservation, but the ceiling is the larger buffered
+			// estimate, so both deliveries serve it.
 			name:        "frame_fills_past_reservation",
 			path:        reqcommon.PathChatCompletions,
 			body:        deliveryChatBody,
