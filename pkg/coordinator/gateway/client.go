@@ -155,6 +155,11 @@ func (c *Client) RequestSegments(ctx context.Context, method, path string, segme
 	return c.request(ctx, method, path, segments, headers, false)
 }
 
+// GetStreaming sends a GET whose response body must remain unread at TRACE.
+func (c *Client) GetStreaming(ctx context.Context, path string, headers map[string]string) (*http.Response, error) {
+	return c.request(ctx, http.MethodGet, path, nil, headers, true)
+}
+
 func (c *Client) request(ctx context.Context, method, path string, segments [][]byte, headers map[string]string, streaming bool) (*http.Response, error) {
 	url := c.baseURL + path
 
