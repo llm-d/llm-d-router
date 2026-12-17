@@ -297,9 +297,11 @@ func (c *Screener) removePod(key types.NamespacedName) {
 func (c *Screener) rebuildDistributionLocked() {
 	var requiredRoles []string
 	var mode GatingMode
+	var shareRole string
 	if c.config.RevisionGating.Active() {
 		requiredRoles = c.config.RevisionGating.RequiredRoles
 		mode = c.config.RevisionGating.Mode
+		shareRole = c.config.RevisionGating.ShareRole
 	}
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
@@ -312,7 +314,7 @@ func (c *Screener) rebuildDistributionLocked() {
 		incrementRoleCount(roleCounts, pod)
 	}
 	previous := c.distribution
-	next := newRevisionDistribution(roleCounts, requiredRoles, mode)
+	next := newRevisionDistribution(roleCounts, requiredRoles, mode, shareRole)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
@@ -347,7 +349,7 @@ func incrementRoleCount(counts map[string]map[string]int, pod podInfo) {
 	counts[pod.revision][pod.role]++
 }
 
-func newRevisionDistribution(roleCounts map[string]map[string]int, requiredRoles []string, mode GatingMode) revisionDistribution {
+func newRevisionDistribution(roleCounts map[string]map[string]int, requiredRoles []string, mode GatingMode, shareRole string) revisionDistribution {
 	covered := make(map[string]map[string]int, len(roleCounts))
 	for revision, perRole := range roleCounts {
 		if _, ok := revisionSumWeight(perRole, requiredRoles); ok {
@@ -357,7 +359,10 @@ func newRevisionDistribution(roleCounts map[string]map[string]int, requiredRoles
 
 	weights := make(map[string]int, len(roleCounts))
 	if mode == GatingModeMaxRole {
-		role := dominantRole(covered, requiredRoles)
+		role := shareRole
+		if role == "" {
+			role = dominantRole(covered, requiredRoles)
+		}
 		for revision, perRole := range covered {
 			weights[revision] = perRole[role]
 		}

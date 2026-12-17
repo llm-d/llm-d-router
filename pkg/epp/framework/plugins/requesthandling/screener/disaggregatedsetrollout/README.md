@@ -284,6 +284,29 @@ for the deployment's traffic-limiting capacity. It is less reliable when the
 deployment changes between prefill-heavy and decode-heavy shapes or when the
 role ratios differ substantially between revisions.
 
+Set `revisionGating.shareRole` to name the weighting role instead of taking
+the largest one. Coverage still requires a Ready Pod in every role of
+`requiredRoles`:
+
+```yaml
+revisionGating:
+  mode: max-role
+  requiredRoles: [prefill, decode]
+  shareRole: prefill
+```
+
+```text
+A: 5 prefill, 7 decode
+B: 1 prefill, 2 decode
+without shareRole: decode is dominant, traffic: A 77.8%, B 22.2%
+shareRole prefill: traffic: A 83.3%, B 16.7%
+```
+
+With `shareRole: prefill`, B's share is its fraction of Ready prefill Pods.
+It does not change when a revision adds or removes decode Pods, as long as
+each revision keeps at least one Ready decode Pod. A revision with none has
+share 0.
+
 ### `sum`
 
 The weight of a revision is the total number of Ready Pods across the required
@@ -293,7 +316,7 @@ roles:
 weight(revision) = sum(Ready Pods for every required role)
 ```
 
-For the same example:
+For the 2P:10D example:
 
 ```text
 A: 2 + 9 = 11
@@ -379,6 +402,7 @@ request. Do not add it to a scheduling profile.
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
 | `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
+| `revisionGating.shareRole` | string | No | | With `max-role`, the role in `requiredRoles` whose Ready Pod counts weight every revision. Omit to weight by the role with the most Ready Pods across covered revisions. |
 | `revisionGating.revisionHeaderName` | string | No | `x-llm-d-disagg-revision` | Request and response header carrying the rollout revision. A supplied value is a strict constraint. |
 | `revisionGating.revisionLabelKey` | string | No | `disaggregatedset.x-k8s.io/revision` | Label identifying a rollout revision. |
 | `revisionGating.roleLabelKey` | string | No | `disaggregatedset.x-k8s.io/role` | Label identifying a Pod role. |
