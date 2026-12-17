@@ -149,6 +149,19 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, errors.New("invalid generate request: input_ids or text must be provided")
 	}
 
+	stream, err := parseStream(bodyMap["stream"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+
+	batched, err := checkBatchedPrompts(inputIDsRaw, textRaw, hasInputIDs)
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+	if batched {
+		return batchedGenerateResult(bodyMap, rawBody, stream), nil
+	}
+
 	cacheSalt, err := parseCacheSalt("cache_salt", bodyMap["cache_salt"])
 	if err != nil {
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
@@ -158,11 +171,6 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, fmt.Errorf("unsupported generate request: %w", err)
 	}
 	cacheSalt, err = parsers.ComposeSGLangCacheSalt(extraKey, cacheSalt)
-	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
-	}
-
-	stream, err := parseStream(bodyMap["stream"])
 	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
@@ -202,6 +210,21 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		body.Model = model
 	}
 	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// batchedGenerateResult keeps a batch in the payload map so the director
+// sanitizes and rewrites it. The empty GenerateRequest makes token producers skip it.
+func batchedGenerateResult(bodyMap map[string]any, rawBody []byte, stream bool) *fwkrh.ParseResult {
+	body := &request.InferenceRequestBody{
+		Generate: &request.GenerateRequest{},
+		Payload:  request.PayloadMap(bodyMap),
+		RawBody:  rawBody,
+		Stream:   stream,
+	}
+	if model, ok := bodyMap["model"].(string); ok {
+		body.Model = model
+	}
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, OpaqueResponse: true}
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
@@ -278,6 +301,86 @@ func parseInputIDs(data json.RawMessage) ([]uint32, error) {
 		return nil, errors.New("input_ids cannot be empty")
 	}
 	return ids, nil
+}
+
+var (
+	errBatchedInputIDs = errors.New("batched input_ids must be non-empty arrays of uint32 integers")
+	errBatchedText     = errors.New("batched text must be an array of non-empty strings")
+)
+
+// checkBatchedPrompts reports whether the prompt field holds a batch: an array
+// of token-ID arrays for input_ids, or an array for text. Each prompt is
+// validated in place without decoding it.
+func checkBatchedPrompts(inputIDs, text json.RawMessage, useInputIDs bool) (bool, error) {
+	if useInputIDs {
+		if !startsWithNestedArray(inputIDs) {
+			return false, nil
+		}
+		return true, checkBatch(inputIDs, isTokenIDArray, errBatchedInputIDs)
+	}
+	if bytes.TrimSpace(text)[0] != '[' {
+		return false, nil
+	}
+	return true, checkBatch(text, isNonEmptyString, errBatchedText)
+}
+
+func startsWithNestedArray(data json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	trimmed = bytes.TrimSpace(trimmed[1:])
+	return len(trimmed) > 0 && trimmed[0] == '['
+}
+
+func checkBatch(data json.RawMessage, valid func(json.RawMessage) bool, errInvalid error) error {
+	count := 0
+	ok, err := reqcommon.VisitJSONArrayElements(data, func(elem json.RawMessage) error {
+		if !valid(elem) {
+			return errInvalid
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !ok || count == 0 {
+		return errInvalid
+	}
+	return nil
+}
+
+// isTokenIDArray reports whether elem is a non-empty array of integers in the
+// uint32 range. elem must be valid JSON, so digits are never split by spaces.
+func isTokenIDArray(elem json.RawMessage) bool {
+	if len(elem) < 2 || elem[0] != '[' {
+		return false
+	}
+	value, digits := uint64(0), 0
+	for _, c := range elem[1 : len(elem)-1] {
+		switch {
+		case c >= '0' && c <= '9':
+			value = value*10 + uint64(c-'0')
+			if value > math.MaxUint32 {
+				return false
+			}
+			digits++
+		case c == ',':
+			if digits == 0 {
+				return false
+			}
+			value, digits = 0, 0
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		default:
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func isNonEmptyString(elem json.RawMessage) bool {
+	return len(elem) > 2 && elem[0] == '"'
 }
 
 func maxOutputTokens(data json.RawMessage) *int64 {
@@ -360,7 +463,7 @@ func countMediaInputs(field string, data json.RawMessage) (int, error) {
 		return 1, nil
 	}
 	count := 0
-	ok, err := parserutil.VisitArrayElements(trimmed, func(elem json.RawMessage) error {
+	ok, err := reqcommon.VisitJSONArrayElements(trimmed, func(elem json.RawMessage) error {
 		if len(elem) > 0 && elem[0] == '[' {
 			return fmt.Errorf("unsupported generate request: batched %s is not supported", field)
 		}
@@ -558,6 +661,9 @@ func hasAnyNonEmptyString(values []string) bool {
 }
 
 type sgLangResponse struct {
+	// Index is the sample index of a streamed parallel-sampling event, absent
+	// (zero) for a single-sample request.
+	Index    int      `json:"index"`
 	MetaInfo metaInfo `json:"meta_info"`
 }
 
@@ -640,8 +746,11 @@ func isEventStream(headers map[string]string) bool {
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal
-// SGLang /generate events. Cross-chunk completion_tokens summing for n > 1
-// streaming responses is left to a follow-up.
+// SGLang /generate events. Usage is that of the first sample that finished in
+// the chunk. With sampling_params.n above 1 each sample streams under its own
+// index and reports only its own completion count on its final event, so every
+// finished sample is also listed in SampleCompletionTokens for the EPP to sum
+// across chunks.
 func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 	parsed := &fwkrh.ParsedResponse{}
 	for line := range bytes.SplitSeq(body, []byte("\n")) {
@@ -650,14 +759,21 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		parsed.StreamedEvents++
-		var resp sgLangResponse
-		if err := json.Unmarshal(data, &resp); err != nil {
+		var event sgLangResponse
+		if err := json.Unmarshal(data, &event); err != nil {
 			continue
 		}
-		if hasJSONValue(resp.MetaInfo.FinishReason) {
-			if usage := resp.MetaInfo.tokenUsage(); usage != nil {
-				parsed.Usage = usage
+		if !hasJSONValue(event.MetaInfo.FinishReason) {
+			continue
+		}
+		if parsed.Usage == nil {
+			parsed.Usage = event.MetaInfo.tokenUsage()
+		}
+		if event.MetaInfo.CompletionTokens != nil {
+			if parsed.SampleCompletionTokens == nil {
+				parsed.SampleCompletionTokens = make(map[int]int, 1)
 			}
+			parsed.SampleCompletionTokens[event.Index] = *event.MetaInfo.CompletionTokens
 		}
 	}
 	return parsed

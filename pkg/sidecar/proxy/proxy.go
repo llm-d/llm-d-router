@@ -56,6 +56,8 @@ const (
 type Config struct {
 	// Port is the port the sidecar is listening on.
 	Port string
+	// HealthPath is the path of the sidecar's own health check. Empty means "/health".
+	HealthPath string
 	// DecoderURL is the URL of the local decoder (vLLM) instance.
 	DecoderURL *url.URL
 
@@ -85,6 +87,11 @@ type Config struct {
 	// PrefillTimeout bounds the first prefill attempt and each retry
 	// separately. 0 means no timeout.
 	PrefillTimeout time.Duration
+	// PrefillerPathRewrites rewrite the path of prefill requests, so the
+	// prefill leg can reach a proxy in front of the prefill engine that routes
+	// only its own paths. Rules apply in order and the first match wins; a
+	// request no rule matches keeps its path. Decode requests are unchanged.
+	PrefillerPathRewrites []PathRewrite
 
 	// UseTLSForPrefiller indicates whether to use TLS when sending requests to prefillers.
 	UseTLSForPrefiller bool
@@ -597,10 +604,16 @@ func (s *Server) createRoutes() http.Handler {
 	// Configure handlers
 	mux := http.NewServeMux()
 
-	// Intercept chat requests
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+	// The sidecar's own health check. GET patterns also match HEAD.
+	hp := s.config.HealthPath
+	if hp == "" {
+		hp = defaultHealthPath
+	}
+	mux.HandleFunc("GET "+hp, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+
+	// Intercept inference requests for disaggregated prefill.
 	registerInferenceRoute := func(routePath string, apiType reqcommon.APIType) {
 		handler := s.disaggregatedPrefillHandler(apiType)
 		mux.HandleFunc("POST "+routePath, handler)
@@ -682,12 +695,16 @@ func (s *Server) createProxyHandler(
 }
 
 func (s *Server) prefillerProxyHandler(hostPort string) (http.Handler, error) {
-	return s.createProxyHandler(
+	proxy, err := s.createProxyHandler(
 		hostPort,
 		s.prefillerProxies,
 		s.prefillerURLPrefix,
 		s.config.InsecureSkipVerifyForPrefiller,
 	)
+	if err != nil || len(s.config.PrefillerPathRewrites) == 0 {
+		return proxy, err
+	}
+	return rewritePrefillPath(proxy, s.config.PrefillerPathRewrites), nil
 }
 
 func (s *Server) encoderProxyHandler(hostPort string) (http.Handler, error) {

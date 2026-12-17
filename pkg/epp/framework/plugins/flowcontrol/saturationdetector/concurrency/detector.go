@@ -70,6 +70,7 @@ var (
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
+	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
 
 // detector implements a saturation detector and scheduling filter based on active request concurrency.
@@ -200,6 +201,13 @@ func (d *detector) ReleaseDispatch(requestID string) bool {
 	return true
 }
 
+// ReservationsBoundSaturation is true only in requests mode: tokens mode ignores dispatch
+// reservations, and hybrid mode evaluates token and per-endpoint ratios that reservations do not
+// update.
+func (d *detector) ReservationsBoundSaturation() bool {
+	return d.config.mode == modeRequests
+}
+
 // getIncomingTokens returns the uncached tokens the current request would add to the endpoint.
 func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 	if val, ok := m.Get(d.uncachedRequestTokensDataKey); ok {
@@ -212,16 +220,20 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 
 // Saturation calculates the saturation level of the pool.
 //
-// In "requests" and "tokens" mode it returns an aggregate signal, evaluated as:
+// In "requests" mode it returns an aggregate signal, evaluated as:
 //
 //	Saturation = Total Inflight / Total Capacity.
 //
+// In "tokens" mode each endpoint's in-flight token count is capped at its token
+// capacity before summing, so a single oversized request admitted onto an idle
+// endpoint cannot saturate the pool while other endpoints have token capacity.
+//
 // In "hybrid" mode saturation is the largest of three terms: the per-endpoint
-// max(requestRatio, tokenRatio) averaged across endpoints, the aggregate request
-// ratio (including pending dispatches) and the aggregate token ratio. Evaluating
-// each endpoint independently ensures an endpoint saturated on either dimension is
-// reflected in the pool signal; the aggregate ratios cover endpoints whose
-// capacity exceeds the average.
+// max(requestRatio, clampedTokenRatio) averaged across endpoints, the aggregate
+// request ratio (including pending dispatches) and the clamped aggregate token
+// ratio. Evaluating each endpoint independently ensures an endpoint saturated on
+// either dimension is reflected in the pool signal; the aggregate ratios cover
+// endpoints whose capacity exceeds the average.
 //
 // The inflight counts are read from the InFlightLoad attribute, which the
 // InFlightLoadProducer increments at dispatch and decrements on request
@@ -253,10 +265,13 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 
 		load := d.getLoad(e.GetAttributes())
 		reqInflight += load.Requests
-		tokInflight += load.Tokens
+		// Cap each endpoint's token contribution at its capacity so an oversized
+		// request on one endpoint does not mask available token capacity on peers.
+		clampedTokens := min(load.Tokens, tokCap)
+		tokInflight += clampedTokens
 		hybridSatSum += max(
 			ratio(load.Requests, reqCap),
-			ratio(load.Tokens, tokCap),
+			ratio(clampedTokens, tokCap),
 		)
 	}
 	d.recordCapacity(stage, reqCapacity, tokCapacity)

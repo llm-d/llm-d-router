@@ -815,6 +815,67 @@ func TestCreateMissingDataProducers_MayConsume(t *testing.T) {
 	}
 }
 
+// TestCreateMissingDataProducers_UnproducedOptionalKey verifies that the warning for an
+// unproduced optional key names the registered producers of the same data type.
+func TestCreateMissingDataProducers_UnproducedOptionalKey(t *testing.T) {
+	const (
+		typeA      = "producer-a"
+		typeB      = "producer-b"
+		noProducer = "Warning: optional data key has no producer"
+	)
+	keyA := fwkplugin.NewDataKey("keyA", typeA)
+	keyB := fwkplugin.NewDataKey("keyB", typeB)
+	consumer := &mockMayConsumerPlugin{name: "consumer", optionalConsumes: map[fwkplugin.DataKey]any{keyA: nil}}
+
+	testCases := []struct {
+		name            string
+		existingPlugins []fwkplugin.Plugin
+		wantFields      string
+	}{
+		{
+			name: "same_type_producers_under_other_names_are_named",
+			existingPlugins: []fwkplugin.Plugin{
+				consumer,
+				&mockDataProducerP{name: "second", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyA.WithNonEmptyProducerName("second"): nil}},
+				&mockDataProducerP{name: "first", pluginType: typeA, produces: map[fwkplugin.DataKey]any{keyA.WithNonEmptyProducerName("first"): nil}},
+			},
+			wantFields: `"plugin"="consumer" "dataKey"="keyA/producer-a" "producersOfDataType"=["first/producer-a" "second/producer-b"]`,
+		},
+		{
+			name: "producer_of_another_data_type_is_not_named",
+			existingPlugins: []fwkplugin.Plugin{
+				consumer,
+				&mockDataProducerP{name: "other", pluginType: typeB, produces: map[fwkplugin.DataKey]any{keyB.WithNonEmptyProducerName("other"): nil}},
+			},
+			wantFields: `"plugin"="consumer" "dataKey"="keyA/producer-a"`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs []string
+			logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
+			ctx := log.IntoContext(context.Background(), logger)
+			handle := fwkplugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return nil })
+			for _, p := range tc.existingPlugins {
+				handle.AddPlugin(p.TypedName().Name, p)
+			}
+
+			err := CreateMissingDataProducers(ctx, map[string]string{}, map[string]fwkplugin.FactoryFunc{}, handle)
+			assert.NoError(t, err)
+
+			var got []string
+			for _, line := range logs {
+				if strings.Contains(line, noProducer) {
+					_, fields, _ := strings.Cut(line, `"plugin"=`)
+					got = append(got, `"plugin"=`+fields)
+				}
+			}
+			assert.Equal(t, []string{tc.wantFields}, got)
+		})
+	}
+}
+
 // TestCreateMissingDataProducers_UnconsumedConfiguredProducer verifies that a configured
 // producer whose data key is read by no other plugin is reported when a consumer of the
 // same data type falls back to an auto-created default producer.
@@ -1043,6 +1104,39 @@ func TestCreateMissingDataProducers_AlphaStabilityBlocked(t *testing.T) {
 	// 2. With allowExperimentalPlugins -> should succeed
 	err = fwkplugin.ValidatePluginStability(handle, true)
 	assert.NoError(t, err)
+}
+
+func TestCreateMissingDataProducers_PassesNonNilDecoder(t *testing.T) {
+	const producerType = "default-decoder-check-producer"
+	key := fwkplugin.NewDataKey("decoderCheckKey", producerType)
+	called := false
+	factories := map[string]fwkplugin.FactoryFunc{
+		producerType: func(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			called = true
+			if parameters == nil {
+				t.Error("default producer factory received nil decoder")
+			} else {
+				var cfg struct {
+					Enabled bool `json:"enabled"`
+				}
+				if err := parameters.Decode(&cfg); err != nil {
+					return nil, err
+				}
+			}
+			return &mockDataProducerP{
+				name:       name,
+				pluginType: producerType,
+				produces:   map[fwkplugin.DataKey]any{key: nil},
+			}, nil
+		},
+	}
+
+	handle := fwkplugin.NewEppHandle(t.Context(), func() []k8stypes.NamespacedName { return nil })
+	handle.AddPlugin("consumer", &MockSchedulingPlugin{consumes: map[fwkplugin.DataKey]any{key: nil}})
+
+	err := CreateMissingDataProducers(t.Context(), map[string]string{key.String(): producerType}, factories, handle)
+	assert.NoError(t, err)
+	assert.True(t, called)
 }
 
 // TestValidateAndOrder_RegistryChecks exercises the registry layer added in

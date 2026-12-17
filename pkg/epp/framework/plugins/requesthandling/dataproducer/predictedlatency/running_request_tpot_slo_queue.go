@@ -89,9 +89,15 @@ func (pq *requestPriorityQueue) Clone() *requestPriorityQueue {
 // Len is the number of items in the queue.
 func (pq *requestPriorityQueue) Len() int { return len(pq.items) }
 
-// Less reports whether the item with index i should sort before the item with index j.
+// Less reports whether the item with index i should sort before the item with index j. A request
+// without a TPOT SLO carries 0 and sorts after every request with one, so Peek returns the tightest
+// SLO among the requests that set one.
 func (pq *requestPriorityQueue) Less(i, j int) bool {
-	return pq.items[i].tpot < pq.items[j].tpot
+	a, b := pq.items[i].tpot, pq.items[j].tpot
+	if a == 0 || b == 0 {
+		return a != 0
+	}
+	return a < b
 }
 
 // Swap swaps the items with indexes i and j.

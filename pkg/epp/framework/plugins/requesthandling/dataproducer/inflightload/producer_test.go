@@ -287,6 +287,22 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
 	require.Equal(t, int64(500), load2.Tokens)
 }
 
+func TestInFlightLoadProducer_LocalInFlightLoadExcludesPeers(t *testing.T) {
+	t.Parallel()
+	producer := newTestProducer(t)
+	endpointID := fullEndpointName("local-endpoint")
+	producer.requestTracker.add(endpointID, 2)
+	producer.tokenTracker.add(endpointID, 20)
+
+	spec := producer.CrossReplicaState()
+	aggregate := spec.Aggregate([]any{spec.Read(endpointID), &attrconcurrency.InFlightLoad{Requests: 3, Tokens: 30}})
+	require.Equal(t, int64(5), aggregate.(*attrconcurrency.InFlightLoad).Requests)
+
+	requests, tokens := producer.LocalInFlightLoad(endpointID)
+	require.Equal(t, int64(2), requests)
+	require.Equal(t, int64(20), tokens)
+}
+
 func TestInFlightLoadProducer_Lifecycle(t *testing.T) {
 	t.Parallel()
 
@@ -440,7 +456,7 @@ func TestInFlightLoadProducer_DumpState(t *testing.T) {
 			{Endpoint: podA, Requests: 0, Tokens: 10},
 		},
 		TotalEndpoints: 2,
-		MaxEndpoints:   maxDebugDumpEndpoints,
+		MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 	}, state)
 }
 
@@ -451,7 +467,7 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 		requestTracker: newConcurrencyTracker(),
 		tokenTracker:   newConcurrencyTracker(),
 	}
-	for i := range maxDebugDumpEndpoints + 5 {
+	for i := range fwkplugin.MaxDebugDumpEndpoints + 5 {
 		endpointID := fullEndpointName(fmt.Sprintf("pod-%03d", i))
 		producer.requestTracker.add(endpointID, int64(i))
 	}
@@ -462,9 +478,9 @@ func TestInFlightLoadProducer_DumpStateCapsEndpoints(t *testing.T) {
 	var state inFlightLoadState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	require.True(t, state.Truncated)
-	require.Equal(t, maxDebugDumpEndpoints+5, state.TotalEndpoints)
-	require.Equal(t, maxDebugDumpEndpoints, state.MaxEndpoints)
-	require.Len(t, state.Endpoints, maxDebugDumpEndpoints)
+	require.Equal(t, fwkplugin.MaxDebugDumpEndpoints+5, state.TotalEndpoints)
+	require.Equal(t, fwkplugin.MaxDebugDumpEndpoints, state.MaxEndpoints)
+	require.Len(t, state.Endpoints, fwkplugin.MaxDebugDumpEndpoints)
 	require.Equal(t, fullEndpointName("pod-104"), state.Endpoints[0].Endpoint)
 	require.Equal(t, int64(104), state.Endpoints[0].Requests)
 }
@@ -1485,6 +1501,54 @@ func TestUncachedInputTokens_UsesCachedBlockCount(t *testing.T) {
 	})
 }
 
+func TestUncachedInputTokens_PartialFinalBlock(t *testing.T) {
+	tests := []struct {
+		name        string
+		inputTokens int64
+		matchBlocks int
+		totalBlocks int
+		blockSize   int
+		want        int64
+	}{
+		{
+			// 100 tokens round up to 2 blocks of 64 (128 indexed); nothing is
+			// cached, so the charge stays at the prompt's own 100.
+			name:        "partial_final_block_no_match",
+			inputTokens: 100,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        100,
+		},
+		{
+			// 128 tokens are exactly 2 blocks, so the clamp does not bite.
+			name:        "exact_block_alignment",
+			inputTokens: 128,
+			matchBlocks: 0,
+			totalBlocks: 2,
+			blockSize:   64,
+			want:        128,
+		},
+		{
+			// 8 indexed minus 4 cached (input 5) is the smaller count and wins.
+			name:        "indexed_smaller_than_input",
+			inputTokens: 5,
+			matchBlocks: 1,
+			totalBlocks: 2,
+			blockSize:   4,
+			want:        4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := newStubSchedulingEndpoint("test-ep")
+			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.matchBlocks, tt.totalBlocks, tt.blockSize))
+
+			require.Equal(t, tt.want, uncachedInputTokens(endpoint, tt.inputTokens, attrprefix.PrefixCacheMatchInfoDataKey))
+		})
+	}
+}
+
 func TestInFlightLoadProducer_PanicSafety(t *testing.T) {
 	producer := newTestProducer(t)
 	ctx := context.Background()
@@ -1691,6 +1755,52 @@ func newStubSchedulingEndpointWithRole(name, role string) *stubSchedulingEndpoin
 	return ep
 }
 
+func TestInFlightLoadProducer_EmbeddingLoad(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		role         string
+		cachedBlocks int
+		want         int64
+	}{
+		{name: "unlabeled", want: 32},
+		{name: "decode", role: bylabel.RoleDecode, want: 32},
+		{name: "combined", role: bylabel.RolePrefillDecode, cachedBlocks: 1, want: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			producer := newTestProducer(t)
+			ep := newStubSchedulingEndpoint(tc.name)
+			if tc.role != "" {
+				ep.metadata.Labels = map[string]string{bylabel.RoleLabel: tc.role}
+			}
+			if tc.cachedBlocks > 0 {
+				ep.Put(producer.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(tc.cachedBlocks, 2, 16))
+			}
+			req := makeTokenRequest("embedding", 32)
+			req.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+			endpoints := []fwksched.Endpoint{ep}
+
+			require.NoError(t, producer.Produce(t.Context(), req, endpoints))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tc.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+			req.SchedulingResult = &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: endpoints},
+				},
+			}
+			require.NoError(t, producer.PreRequest(t.Context(), req, req.SchedulingResult))
+			id := ep.GetMetadata().ID.String()
+			require.Equal(t, tc.want, producer.tokenTracker.get(id))
+			producer.ResponseBody(t.Context(), req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, producer.tokenTracker.get(id))
+		})
+	}
+}
+
 // TestInFlightLoadProducer_PDRoleAwareLoad verifies that estimateRequestTokens
 // applies a role-based load split in P/D deployments:
 //   - prefill-only endpoint: input tokens only   (output is the decode pod's cost)
@@ -1822,6 +1932,11 @@ func TestInFlightLoadProducer_WarnsOnceOnMissingOutlenBucket(t *testing.T) {
 	ctx := log.IntoContext(context.Background(), logger)
 
 	res := makeSchedulingResult("warn-endpoint")
+	embedding := makeTokenRequest("embedding", 4)
+	embedding.Body.Embeddings = &fwkrequest.EmbeddingsRequest{}
+	require.NoError(t, producer.PreRequest(ctx, embedding, res))
+	require.Zero(t, warnings)
+
 	// makeTokenRequest sets no outlen-bucket attribute, so each PreRequest hits the
 	// missing-attribute branch; the sync.Once must collapse them to one warning.
 	require.NoError(t, producer.PreRequest(ctx, makeTokenRequest("w1", 4), res))

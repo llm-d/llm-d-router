@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -147,6 +148,19 @@ func (p *Pipeline) Steps() []Step {
 	return p.steps
 }
 
+// Close releases resources held by any pipeline step implementing io.Closer.
+func (p *Pipeline) Close() error {
+	var errs []error
+	for _, s := range p.steps {
+		if c, ok := s.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", s.Name(), err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SetMaxStepReruns sets how many times one request may honor a
 // StepRerunError. Zero, the default, disables re-runs. Call it before the
 // pipeline serves requests.
@@ -210,6 +224,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	if reqCtx.RevisionDecisionID == "" {
 		reqCtx.RevisionDecisionID = uuid.NewString()
 	}
+	defer reqCtx.RunDeferred()
 
 	timings := make([]stepTiming, len(p.steps))
 	started := map[string]bool{}
@@ -373,7 +388,7 @@ func IsClientCancellation(ctx context.Context, err error) bool {
 // two in sync.
 func classifyExecutionPath(started, executed map[string]bool, doneBy, cancelledIn string) (string, bool) {
 	// A conditional-decode probe is the decode phase unless it deferred to
-	// prefill (412) or the client abandoned it before the worker answered; in
+	// prefill (cache miss) or the client abandoned it before the worker answered; in
 	// those cases the decode phase is the decode step, so the path is unknown
 	// until that step starts.
 	probeDeferred := executed["conditional-decode"] && doneBy != "conditional-decode"

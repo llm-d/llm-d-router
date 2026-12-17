@@ -65,18 +65,7 @@ type Parameters struct {
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
 // disables eviction.
 func (p Parameters) evictionDurations() (ttl, sweep time.Duration, err error) {
-	if p.EvictionTTLSeconds < 0 {
-		return 0, 0, fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", p.EvictionTTLSeconds)
-	}
-	if p.EvictionTTLSeconds > 0 {
-		if ttl, err = duration.FromSeconds("evictionTtlSeconds", p.EvictionTTLSeconds); err != nil {
-			return 0, 0, err
-		}
-	}
-	if sweep, err = duration.FromSeconds("evictionSweepSeconds", p.EvictionSweepSeconds); err != nil {
-		return 0, 0, err
-	}
-	return ttl, sweep, nil
+	return duration.TTLAndSweep("evictionTtlSeconds", p.EvictionTTLSeconds, "evictionSweepSeconds", p.EvictionSweepSeconds)
 }
 
 // validate checks the parameters other than the eviction durations, which

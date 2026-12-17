@@ -32,6 +32,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -135,7 +136,7 @@ func runModelRewrite(t *testing.T, cut int) []byte {
 	t.Helper()
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: modelRewriteReqs(cut)}
-	server := NewStreamingServer(nil, &modelRewriteDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := NewStreamingServer(nil, &modelRewriteDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 	require.NoError(t, server.Process(srv))
 	return forwardedBody(srv.sentResponses)
 }
@@ -170,7 +171,7 @@ func TestStreamedResponseWithoutModelRewriteForwardsEveryByte(t *testing.T) {
 		reqs := modelRewriteReqs(cut)
 		srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
 		// Equal names: the rewrite is a no-op, so each chunk must be forwarded as it arrived.
-		server := NewStreamingServer(nil, &modelRewriteSameNameDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+		server := NewStreamingServer(nil, &modelRewriteSameNameDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 		require.NoError(t, server.Process(srv))
 		require.Equal(t, []string{string(stream[:cut]), string(stream[cut:])}, forwardedBodies(srv.sentResponses), "cut %d", cut)
 	}
@@ -194,7 +195,7 @@ func TestStreamedResponseFlushesModelRewriteCarryBeforeTrailers(t *testing.T) {
 	})
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
-	server := NewStreamingServer(nil, &modelRewriteDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := NewStreamingServer(nil, &modelRewriteDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 	require.NoError(t, server.Process(srv))
 
 	require.Equal(t, modelRewriteUpstreamStream[:cut], string(forwardedBody(srv.sentResponses)))

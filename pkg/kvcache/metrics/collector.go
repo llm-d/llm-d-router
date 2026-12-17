@@ -115,6 +115,14 @@ var (
 			"Block hashes forwarded for eviction after the KV-event dedup filter (block hashes, not BlockRemoved events)",
 			compbasemetrics.ALPHA),
 	})
+	// DedupFilterEntries reports the block hash counts the kvevents dedup
+	// filters hold, one per hash and pod scope, summed across filters.
+	DedupFilterEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_dedup_filter_entries",
+		Help: metricsutil.HelpMsgWithStability(
+			"Block hash counts held by the KV-event dedup filters (one per hash and pod scope), summed across filters",
+			compbasemetrics.ALPHA),
+	})
 	// KVEventStoresSkipped counts group-aware stores that cannot safely
 	// contribute to prefix indexing.
 	KVEventStoresSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -173,12 +181,12 @@ var (
 			"Total number of ZMQ subscriber errors", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, "operation"})
 	// LiveOnlySubscribers counts subscribers indexing live events without a
-	// snapshot or replay base after a load failed, from the first such event
+	// snapshot base after a load failed, from the first such event
 	// until the subscriber follows a complete event sequence again or is removed.
 	LiveOnlySubscribers = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_live_only_subscribers",
 		Help: metricsutil.HelpMsgWithStability(
-			"Number of ZMQ subscribers indexing from live events only after a failed snapshot or replay load",
+			"Number of ZMQ subscribers indexing from live events only after a failed snapshot load",
 			compbasemetrics.ALPHA),
 	})
 	// SnapshotLoadDuration observes successful snapshot loads, from the request
@@ -279,7 +287,7 @@ func Collectors() []prometheus.Collector {
 	return []prometheus.Collector{
 		Admissions, Evictions,
 		LookupRequests, LookupHits, LookupLatency, MaxPodHitCount,
-		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded,
+		DedupRemovedHashesSuppressed, DedupRemovedHashesForwarded, DedupFilterEntries,
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
@@ -303,10 +311,57 @@ func RecordUnknownTagSkipped(tag string) string {
 	return label
 }
 
+var subscriberMetricRefs = struct {
+	sync.Mutex
+	refs map[string]int
+}{refs: make(map[string]int)}
+
+// SubscriberMetrics owns one receiver's registration. Its mutable state is
+// guarded by subscriberMetricRefs.
+type SubscriberMetrics struct {
+	podIdentifier string
+	released      bool
+}
+
+// RetainSubscriberMetrics retains shared series for one registered receiver.
+// Release runs after removal and receiver exit. Queued decode failures use
+// the handle to avoid recreating series after release.
+func RetainSubscriberMetrics(podIdentifier string) *SubscriberMetrics {
+	subscriberMetricRefs.Lock()
+	subscriberMetricRefs.refs[podIdentifier]++
+	subscriberMetricRefs.Unlock()
+	return &SubscriberMetrics{podIdentifier: podIdentifier}
+}
+
+// Release is idempotent; the final registration deletes the shared series.
+func (m *SubscriberMetrics) Release() {
+	subscriberMetricRefs.Lock()
+	defer subscriberMetricRefs.Unlock()
+	if m.released {
+		return
+	}
+	m.released = true
+	subscriberMetricRefs.refs[m.podIdentifier]--
+	if subscriberMetricRefs.refs[m.podIdentifier] == 0 {
+		delete(subscriberMetricRefs.refs, m.podIdentifier)
+		CleanupSubscriber(m.podIdentifier)
+	}
+}
+
+// RecordEventDropped ignores queued writes from a released receiver, including
+// when another receiver has registered the same pod identifier.
+func (m *SubscriberMetrics) RecordEventDropped(reason string) {
+	subscriberMetricRefs.Lock()
+	defer subscriberMetricRefs.Unlock()
+	if !m.released && subscriberMetricRefs.refs[m.podIdentifier] > 0 {
+		EventsDropped.WithLabelValues(m.podIdentifier, reason).Inc()
+	}
+}
+
 // CleanupSubscriber drops every per-pod kvevents series for podIdentifier so
 // stale time series do not linger after a subscriber is removed. Callers must
-// invoke it only once the subscriber's goroutine has exited, otherwise a late
-// increment resurrects the series.
+// exclude all receivers using that identifier and wait for their metric writes
+// to finish. Managed subscribers use SubscriberMetrics to coordinate this.
 func CleanupSubscriber(podIdentifier string) {
 	SubscriberReconnections.DeleteLabelValues(podIdentifier)
 	MessagesReceived.DeleteLabelValues(podIdentifier)

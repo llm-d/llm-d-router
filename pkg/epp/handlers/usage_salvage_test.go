@@ -32,6 +32,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // A chat-completions usage line over maxSSELineBytes must still record its usage
@@ -44,7 +45,7 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 		"data: [DONE]"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -72,7 +73,7 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 		"data: [DONE]"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -95,7 +96,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -122,11 +123,52 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	}, reqCtx.Usage)
 }
 
+// A parallel-sampling final event over maxSSELineBytes loses its sample index
+// when salvaged, but its completion tokens must still add to the other samples
+// whichever order the samples finish in.
+func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
+	t.Parallel()
+
+	pad := strings.Repeat("x", maxSSELineBytes)
+	small := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"length"}}}` + "\n\n"
+	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
+		`data: {"text":"x","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n"
+
+	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+
+	for name, stream := range map[string]string{
+		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
+		"oversized sample first": running + big + small + "data: [DONE]\n\n",
+		// No chunk lists a sample, so only the salvaged counts can be summed.
+		"every sample oversized": running + big0 + big + "data: [DONE]\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				Request:           &Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+				Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			}
+			for i := 0; i < len(stream); i += 65536 {
+				end := min(i+65536, len(stream))
+				server.HandleResponseBody(t.Context(), reqCtx, []byte(stream[i:end]), end == len(stream))
+			}
+			assert.Equal(t, 8, reqCtx.Usage.CompletionTokens, "the salvaged sample must add to the indexed one")
+			assert.Equal(t, 18, reqCtx.Usage.TotalTokens)
+		})
+	}
+}
+
 func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -389,7 +431,7 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 		`"}}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -444,7 +486,7 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 		`"}}],"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998}}` + "\n"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
