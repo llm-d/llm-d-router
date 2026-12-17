@@ -56,7 +56,13 @@ func (c *Screener) overflowRevision(ctx context.Context, request *fwksched.Infer
 			byRevision[revision] = append(byRevision[revision], endpoint)
 		}
 	}
+	// A revision of a listed traffic-split class must not take overflow, or
+	// it would exceed its percent.
+	capped := c.distributionSnapshot().capped
 	hasRoom := func(revision string) bool {
+		if _, isCapped := capped[revision]; isCapped && revision != chosen {
+			return false
+		}
 		candidates := byRevision[revision]
 		return len(candidates) > 0 && c.hasRoom(ctx, request, candidates)
 	}

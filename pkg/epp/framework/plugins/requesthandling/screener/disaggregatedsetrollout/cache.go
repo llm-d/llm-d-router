@@ -117,6 +117,11 @@ func (c *Screener) cacheDecision(matched map[string]int, found bool, shares map[
 	// Without the budget, a prefix shared by many sessions (such as a system
 	// prompt) cached only on the old revision would keep the new revision from
 	// ever receiving that traffic.
+	// A listed class is never chosen by cache: the lagging budget would raise
+	// it above its percent.
+	if _, capped := c.distributionSnapshot().capped[best]; capped {
+		return "", cacheOverBudget
+	}
 	if c.selections.fraction(best) > shares[best]+*c.prefixCache.ShareSlack {
 		return "", cacheOverBudget
 	}
