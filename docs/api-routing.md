@@ -134,13 +134,13 @@ table.
 | POST | `/inference/v1/generate` | served | served [5] | no route |
 | POST | `/v1/responses` | served | served | forwards a stateless request |
 | POST | `/v1/messages` | served | served | forwards |
-| POST | `/generate` | served | passthrough [1] | no route |
+| POST | `/generate` | served | served for native SGLang HTTP [1], otherwise passthrough | no route |
 | POST | `/sglang.api.v1.SglangService/Generate` | served when `--kv-connector=sglang`, otherwise passthrough | served | no route |
 | POST | `/sglang.api.v1.SglangService/{other}` | passthrough | passthrough [6] | no route |
 | POST | `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | served | served | no route |
 | POST | `/vllm.Inference/{other}`, `/vllm.Control/{any}` | passthrough | passthrough [6] | no route |
 | not POST | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/inference/v1/generate`, `/sglang.api.v1.SglangService/Generate`, `/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream` | passthrough [3] | 405 | terminates `GET /v1/responses` (WebSocket) |
-| not POST | `/generate` | passthrough [3] | passthrough [3] | no route |
+| not POST | `/generate` | passthrough [3] | 405 or passthrough [1] | no route |
 | POST | `/v1/messages/count_tokens` | passthrough | passthrough | forwards |
 | POST | `/v1/conversations` | passthrough | passthrough | forwards |
 | GET | `/v1/models` | passthrough [4] | passthrough [4] | forwards |
@@ -161,8 +161,9 @@ table.
 | GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
 | any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
-1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
-   request reaches a decode pod's sidecar, which serves it.
+1. With [native SGLang HTTP prefill and decode](coordinator_architecture.md#native-sglang-http-prefill-and-decode),
+   the coordinator serves `POST /generate` and returns 405 for other methods.
+   Otherwise, the request passes through to the decode pod's sidecar.
 2. Stateful. Without the agentic-api gateway, the request reaches whichever
    decode pod EPP selects, and any state the engine keeps exists on that pod
    only. The router does not support these requests without the gateway.

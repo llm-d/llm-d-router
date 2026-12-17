@@ -359,7 +359,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		r.Post(reqcommon.PathResponses, s.handleInference)
 		r.Post(reqcommon.PathMessages, s.handleInference)
 		r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-		// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		if p.SGLangHTTPGenerate {
+			r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		}
 		for _, gr := range grpcRoutes {
 			scan := gr.scan
 			r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {

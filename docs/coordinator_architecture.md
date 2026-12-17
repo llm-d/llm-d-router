@@ -234,6 +234,18 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
+### Native SGLang HTTP prefill and decode
+
+For `POST /generate`, use HTTP workers and configure a single `prefill` step
+immediately followed by a single terminal `decode` step. Both steps must use
+`kv-sglang`. Once the prefill response headers arrive, decode uses the selected
+prefill host, bootstrap room, port, and optional data-parallel rank. The
+coordinator drains the prefill stream concurrently and cancels decode if
+prefill fails.
+
+When the `render` step sets a positive `max_total_tokens`, send a flat, nonempty `input_ids`
+array. The render step cannot enforce this limit for text, embeddings, or batches.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at

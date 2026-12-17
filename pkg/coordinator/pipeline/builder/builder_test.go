@@ -598,3 +598,33 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSGLangHTTPGenerate(t *testing.T) {
+	prefill := config.StepConfig{Type: steps.PrefillStepName}
+	decode := config.StepConfig{Type: steps.DecodeStepName}
+	override := config.StepConfig{Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		steps    []config.StepConfig
+		want     bool
+	}{
+		{"http", config.WorkerProtocolHTTP, []config.StepConfig{prefill, decode}, true},
+		{"grpc", config.WorkerProtocolGRPC, []config.StepConfig{prefill, decode}, false},
+		{"decode_only", "", []config.StepConfig{decode}, false},
+		{"connector_override", "", []config.StepConfig{prefill, override}, false},
+		{"duplicate_prefill", "", []config.StepConfig{prefill, prefill, decode}, false},
+		{"conditional_decode", "", []config.StepConfig{{Type: steps.ConditionalDecodeStepName}, prefill, decode}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{Pipeline: config.PipelineConfig{WorkerProtocol: tc.protocol, KVConnector: kv.SGLang, Steps: tc.steps}}
+			p, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.SGLangHTTPGenerate != tc.want {
+				t.Fatalf("SGLangHTTPGenerate = %v, want %v", p.SGLangHTTPGenerate, tc.want)
+			}
+		})
+	}
+}

@@ -33,6 +33,7 @@ import (
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 )
 
@@ -132,6 +133,8 @@ func (e *StepRerunError) Unwrap() error { return e.Cause }
 
 // Pipeline orchestrates the sequential execution of steps.
 type Pipeline struct {
+	// SGLangHTTPGenerate enables the native /generate route for a matching prefill/decode pair.
+	SGLangHTTPGenerate     bool
 	steps                  []Step
 	forwardResponseHeaders map[string]struct{}
 	maxStepReruns          int
@@ -252,12 +255,13 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			coordmetrics.IncExecutionPath(reqCtx.Model, path)
 			span.SetAttributes(semconv.LLMDCoordinatorPipelineExecutionPath(path))
 		}
-		// Render populates TokenIDs on every JSON success path (including a
-		// valid empty prompt array in the completions branch), so gate on the
-		// step having run rather than on len > 0. gRPC Generate skips render
-		// and leaves TokenIDs unset.
 		if executed["render"] && !reqCtx.IsGRPC() {
-			coordmetrics.RecordRequestInputTokens(reqCtx.Model, len(reqCtx.TokenIDs))
+			if reqCtx.OriginalPath != reqcommon.PathSGLangGenerate {
+				// An empty completions prompt is a valid zero-token observation.
+				coordmetrics.RecordRequestInputTokens(reqCtx.Model, len(reqCtx.TokenIDs))
+			} else if reqCtx.SGLangInputTokens != nil {
+				coordmetrics.RecordRequestInputTokens(reqCtx.Model, *reqCtx.SGLangInputTokens)
+			}
 		}
 		coordmetrics.RecordEncodeSubrequests(reqCtx.Route, reqCtx.EncodeFanout)
 	}()
