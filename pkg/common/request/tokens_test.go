@@ -283,6 +283,24 @@ func TestCapSingleToken(t *testing.T) {
 			},
 		},
 		{
+			name:    "generate_strips_prompt_scoring_fields_inside_sampling_params",
+			apiType: APITypeVLLMGenerate,
+			body: map[string]any{
+				"model": "m",
+				"sampling_params": map[string]any{
+					"max_tokens":               100,
+					FieldPromptLogprobs:        1,
+					FieldPromptLogprobTokenIDs: []any{[]any{1}},
+					FieldPromptLogprobStart:    4096,
+				},
+			},
+			want: map[string]any{
+				"model":           "m",
+				"sampling_params": map[string]any{"max_tokens": 1},
+				"stream":          false,
+			},
+		},
+		{
 			name:    "generate synthesizes sampling_params when absent",
 			apiType: APITypeVLLMGenerate,
 			body:    map[string]any{"model": "m"},

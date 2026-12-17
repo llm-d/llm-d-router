@@ -78,6 +78,7 @@ func CapSingleToken(body map[string]any, apiType APIType) map[string]any {
 	delete(limits, FieldN)
 	delete(limits, FieldPromptLogprobs)
 	delete(limits, FieldPromptLogprobTokenIDs)
+	delete(limits, FieldPromptLogprobStart)
 	delete(limits, FieldLogprobs)
 	delete(limits, FieldTopLogprobs)
 	delete(body, FieldEcho)
