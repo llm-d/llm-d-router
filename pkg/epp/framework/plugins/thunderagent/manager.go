@@ -145,7 +145,7 @@ func (p *endpointState) occupancy(now time.Time) float64 {
 // another turn: it is admitted and counted in full, has no turn in flight,
 // and has been idle for at least idleGracePeriod since its last response.
 func (m *sessionManager) reclaimableLocked(s *session, now time.Time) bool {
-	return s.turnCount > 0 && !s.paused && !now.Before(s.reservedUntil) && s.inflightTokens == 0 &&
+	return s.committedTokens > 0 && !s.paused && !now.Before(s.reservedUntil) && s.inflightTokens == 0 &&
 		now.Sub(s.lastResponseAt) >= m.idleGracePeriod
 }
 

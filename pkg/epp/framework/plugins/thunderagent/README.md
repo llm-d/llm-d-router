@@ -39,7 +39,8 @@ Ledger: each session's KV footprint is the larger of the
 estimates of its turns in flight (each turn resends the history, so the two
 describe the same KV). A turn that ends with an error status and no usage
 adds nothing: the engine rejected it before allocating KV. A session whose
-turns were all rejected this way is still new to the gate. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
+turns were all rejected this way leaves the ledger, so its next turn is
+placed like a session never seen. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
 a configured fallback.
 
 When a pod leaves the pool, the plugin drops it from the ledger; its sessions

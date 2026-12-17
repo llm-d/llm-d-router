@@ -184,8 +184,11 @@ func TestReclaimable(t *testing.T) {
 	s.reservedUntil = later.Add(time.Second)
 	require.False(t, m.reclaimableLocked(s, later), "live reservation")
 	s = idle()
-	s.turnCount = 0
+	s.turnCount, s.committedTokens = 0, 0
 	require.False(t, m.reclaimableLocked(s, later), "never dispatched")
+	s = idle()
+	s.committedTokens = 0
+	require.False(t, m.reclaimableLocked(s, later), "only turn rejected")
 }
 
 // A session with a turn queued is never offered for reclaim, and the

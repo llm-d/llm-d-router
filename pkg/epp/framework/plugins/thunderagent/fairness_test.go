@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 // A new session is admitted only when a pod has room for its estimate.
@@ -66,6 +67,33 @@ func TestRejectedFirstTurnHeldWhenNoRoom(t *testing.T) {
 	primeFitView(a, dlEndpoint("pod-a"))
 
 	require.Nil(t, pick(t, a, makeQueue("s2", time.Now(), 400)))
+}
+
+// A session whose only turn the model server rejected leaves the ledger: the
+// scorer abstains for it, and a forced admission reserves nothing on the pod
+// that rejected it.
+func TestRejectedFirstTurnUnpinsSession(t *testing.T) {
+	cfg := testConfig()
+	cfg.ForceAdmitTimeout = metav1.Duration{Duration: time.Second}
+	a := newTestAgent(cfg)
+	podA := schedEndpoint("pod-a", 0, 0)
+	podB := schedEndpoint("pod-b", 0, 0)
+	startTurn(t, a, "s1", podA, 4000) // 1000 of 1000 in flight
+	startTurn(t, a, "s2", podB, 4000) // 1000 of 1000 in flight
+	req := startTurn(t, a, "s3", podA, 400)
+	a.ResponseBody(context.Background(), req, &fwkrh.Response{
+		EndOfStream: true,
+		Headers:     map[string]string{":status": "500"},
+	}, nil)
+	primeFitView(a, dlEndpoint("pod-a"), dlEndpoint("pod-b"))
+
+	_, ok := sessionOf(a, "s3")
+	require.False(t, ok)
+	require.Nil(t, a.Score(context.Background(), newRequest("s3", 400), []fwksched.Endpoint{podA, podB}))
+
+	q := makeQueue("s3", time.Now().Add(-2*time.Second), 400)
+	require.Equal(t, q, pick(t, a, q))
+	require.Equal(t, float64(1000), endpointTokens(a, "default/pod-a"))
 }
 
 // A picked turn of an admitted session holds its room until PreRequest:
