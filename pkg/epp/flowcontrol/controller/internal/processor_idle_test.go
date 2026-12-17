@@ -19,6 +19,7 @@ package internal
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
@@ -308,5 +310,81 @@ func TestProcessor_NilPickKeepsFastCadence(t *testing.T) {
 	tickAndWait(t, timer, h.ctx.Done())
 	assert.Equal(t, time.Millisecond, timer.intervalNow(), "a non-empty band with nil Pick must not idle")
 	assert.Equal(t, 1, q.Len())
+	h.Stop()
+}
+
+// TestProcessor_SubmitPassThroughKeepsIdleCadence covers a Submit whose item
+// dispatches immediately while the processor is idle: occupancy stays zero, so
+// the idle interval must hold and the armed idle timer must not be re-armed.
+func TestProcessor_SubmitPassThroughKeepsIdleCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	key := testFlow
+	q := h.addQueue(key)
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		return 0 // Unsaturated: the arrival dispatches immediately.
+	}
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Equal(t, idleDispatchInterval, timer.intervalNow())
+
+	before := timer.resetCount()
+	item := h.newTestItem("req-pass-through", key, testTTL)
+	require.NoError(t, h.processor.Submit(item))
+	outcome, err := h.waitForFinalization(item)
+	require.NoError(t, err)
+	require.Equal(t, types.QueueOutcomeDispatched, outcome)
+	require.Zero(t, q.Len())
+
+	// Drive one idle tick so the assertions run after the enqueue case has fully
+	// returned to the select, then check that only that tick re-armed the timer.
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, idleDispatchInterval, timer.intervalNow(), "a pass-through Submit must keep the idle cadence")
+	assert.Equal(t, before+1, timer.resetCount(), "only the driven tick may re-arm the idle timer")
+	h.Stop()
+}
+
+// TestProcessor_RepeatedSubmitKeepsArmedTimer covers arrivals while the fast
+// cadence is already armed: re-arming on every arrival would keep the timer from
+// ever firing under sub-millisecond traffic, starving drainBurst and the
+// periodic retry of held work.
+func TestProcessor_RepeatedSubmitKeepsArmedTimer(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, testCleanupTick)
+	mc := newManualDispatchClock(h.clock)
+	h.processor.clock = mc
+	key := testFlow
+	q := h.addQueue(key)
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 {
+		return 1.0 // Fully saturated: arrivals stay queued and the fast cadence holds.
+	}
+	require.NoError(t, q.Add(h.newTestItem("req-held", key, testTTL)))
+
+	h.Start()
+	h.Go()
+	timer := mc.waitTimer(t)
+	tickAndWait(t, timer, h.ctx.Done())
+	require.Equal(t, time.Millisecond, timer.intervalNow())
+
+	before := timer.resetCount()
+	for i := range 5 {
+		require.NoError(t, h.processor.Submit(h.newTestItem(fmt.Sprintf("req-arrival-%d", i), key, testTTL)))
+	}
+	// Wait until Run has consumed every arrival (queue occupancy is the proof)
+	// so the reset-count assertion cannot race the enqueue cases.
+	require.Eventually(t, func() bool { return q.Len() == 6 }, testWaitTimeout, 100*time.Microsecond)
+	assert.Equal(t, before, timer.resetCount(), "arrivals at an unchanged cadence must not re-arm the timer")
+	assert.Equal(t, time.Millisecond, timer.intervalNow())
+
+	// The armed timer must still fire and keep the fast cadence.
+	tickAndWait(t, timer, h.ctx.Done())
+	assert.Equal(t, time.Millisecond, timer.intervalNow())
 	h.Stop()
 }

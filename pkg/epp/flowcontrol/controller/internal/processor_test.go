@@ -183,16 +183,18 @@ func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...h
 	// reports real queue occupancy, so syncBusy can distinguish idle from queued.
 	h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
 		h.mu.Lock()
-		var queued uint64
-		for _, key := range h.priorityFlows[priority] {
-			if q, ok := h.queues[key]; ok {
-				queued += uint64(q.Len()) //#nosec G115 -- test queue length is small
+		var bandLen, globalLen uint64
+		for key, q := range h.queues {
+			n := uint64(q.Len()) //#nosec G115 -- test queue length is small
+			globalLen += n
+			if key.Priority == priority {
+				bandLen += n
 			}
 		}
 		h.mu.Unlock()
 		return contracts.CapacitySnapshot{
-			Global: contracts.CapacityDimension{CapacityBytes: 1e9, Len: queued},
-			Band:   contracts.CapacityDimension{CapacityBytes: 1e9, Len: queued},
+			Global: contracts.CapacityDimension{CapacityBytes: 1e9, Len: globalLen},
+			Band:   contracts.CapacityDimension{CapacityBytes: 1e9, Len: bandLen},
 		}, nil
 	}
 

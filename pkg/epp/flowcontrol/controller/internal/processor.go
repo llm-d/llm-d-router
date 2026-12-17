@@ -278,21 +278,25 @@ func (p *Processor) Run(ctx context.Context) {
 	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
 	// 100 endpoints that is ~2.6 us and 6.8 KB per cycle. A new item still dispatches immediately
 	// through the enqueue case below, and a queue that holds work keeps the 1 ms interval.
-	dispatchTimer := p.clock.NewTimer(time.Millisecond)
+	dispatchInterval := time.Millisecond
+	dispatchTimer := p.clock.NewTimer(dispatchInterval)
 	defer dispatchTimer.Stop()
 
-	resetDispatchTimer := func() {
+	nextDispatchInterval := func() time.Duration {
+		if p.queued {
+			return time.Millisecond
+		}
+		return idleDispatchInterval
+	}
+	resetDispatchTimer := func(interval time.Duration) {
 		if !dispatchTimer.Stop() {
 			select {
 			case <-dispatchTimer.C():
 			default:
 			}
 		}
-		if p.queued {
-			dispatchTimer.Reset(time.Millisecond)
-			return
-		}
-		dispatchTimer.Reset(idleDispatchInterval)
+		dispatchInterval = interval
+		dispatchTimer.Reset(interval)
 	}
 
 	var gcCh <-chan time.Time
@@ -334,14 +338,19 @@ func (p *Processor) Run(ctx context.Context) {
 			}
 			p.enqueue(item)
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
-			resetDispatchTimer()
+			// Re-arm only when the target interval changes. Stopping and re-arming on every
+			// arrival would keep the timer from ever firing while arrivals come faster than
+			// its interval, starving drainBurst and the periodic retry of held work.
+			if want := nextDispatchInterval(); want != dispatchInterval {
+				resetDispatchTimer(want)
+			}
 		case <-dispatchTimer.C():
 			if p.burstDrain {
 				p.drainBurst(ctx)
 			} else {
 				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
 			}
-			resetDispatchTimer()
+			resetDispatchTimer(nextDispatchInterval())
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
