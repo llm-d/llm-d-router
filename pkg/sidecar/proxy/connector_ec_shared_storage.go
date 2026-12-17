@@ -73,6 +73,13 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 		encodeStart := time.Now()
 		total, err := s.fanoutEncoderPrimer(r.Context(), r, body, encodeEndPoints, requestID, apiType)
 		if err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers 502 itself before the
+			// response headers and aborts the body copy after them.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(jsonErrorForLog(err), "encoder processing failed", "requestID", requestID)
 			if err := errorBadGateway(w, r); err != nil {
