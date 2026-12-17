@@ -1809,6 +1809,59 @@ func TestEndpointUpsert_AddressChangeReleasesThenRecreates(t *testing.T) {
 	assert.Equal(t, addr2, eps[0].GetMetadata().Address)
 }
 
+// hookedEndpoint runs onGetMetadata once, the next time its metadata is read.
+type hookedEndpoint struct {
+	fwkdl.Endpoint
+	onGetMetadata func()
+}
+
+func (e *hookedEndpoint) GetMetadata() *fwkdl.EndpointMetadata {
+	if hook := e.onGetMetadata; hook != nil {
+		e.onGetMetadata = nil
+		hook()
+	}
+	return e.Endpoint.GetMetadata()
+}
+
+func TestEndpointUpsert_LosingAddressRaceStillReleases(t *testing.T) {
+	ctx := context.Background()
+	id := types.NamespacedName{Name: "ep1", Namespace: "default"}
+
+	var calls []string
+	var first *hookedEndpoint
+	factory := &datalayer.FakeEndpointFactory{
+		NewEndpointFn: func(_ context.Context, meta *fwkdl.EndpointMetadata) fwkdl.Endpoint {
+			calls = append(calls, "new "+meta.Address)
+			ep := &hookedEndpoint{Endpoint: fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())}
+			if first == nil {
+				first = ep
+			}
+			return ep
+		},
+		UpdateEndpointFn: func(_ context.Context, ep fwkdl.Endpoint) {
+			calls = append(calls, "update "+ep.GetMetadata().Address)
+		},
+		ReleaseEndpointFn: func(ep fwkdl.Endpoint) {
+			calls = append(calls, "release "+ep.GetMetadata().Address)
+		},
+	}
+	ds := NewDatastore(ctx, factory)
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: "10.0.0.1"})
+
+	// While the upsert to 10.0.0.3 is between its Load and CompareAndDelete, another
+	// upsert moves the endpoint to 10.0.0.2.
+	first.onGetMetadata = func() {
+		ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: "10.0.0.2"})
+	}
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{ID: id, Address: "10.0.0.3"})
+
+	assert.Equal(t, []string{
+		"new 10.0.0.1",
+		"release 10.0.0.1", "new 10.0.0.2",
+		"release 10.0.0.2", "new 10.0.0.3",
+	}, calls)
+}
+
 func TestEndpointUpsert_SemanticallyEqualMetadataDoesNotNotify(t *testing.T) {
 	const addr = "10.0.0.1"
 	ctx := context.Background()
