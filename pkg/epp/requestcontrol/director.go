@@ -312,10 +312,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
-	// that leaves HandleRequest without reaching PreRequest: a RequestHeader
-	// error, a flow-control rejection, no endpoint candidates, screeners
-	// eliminating every candidate, an Admitter denial, a scheduler error, or a
-	// prepareRequest failure.
+	// that leaves HandleRequest before prepareRequest succeeds, including a
+	// RequestHeader error, a flow-control rejection, no endpoint candidates,
+	// screeners eliminating every candidate, an Admitter denial, a scheduler
+	// error, or a prepareRequest failure even after PreRequest plugins ran.
 	reachedPreRequest := false
 	defer func() {
 		if !reachedPreRequest {
