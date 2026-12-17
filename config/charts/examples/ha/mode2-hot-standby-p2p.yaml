@@ -1,0 +1,26 @@
+# Mode 2a (recommended): Hot standby with peer-to-peer (P2P) state sync using
+# standalone Envoy priority routing. The primary EPP pod continuously streams
+# capped approximate prefix-cache state to the standby over gRPC port 9005.
+#
+# Isolate TCP port 9005 to EPP pods with a Kubernetes NetworkPolicy.
+#
+# Install with the llm-d-router-standalone chart:
+#   helm install my-router config/charts/llm-d-router-standalone \
+#     -f config/charts/examples/ha/mode2-hot-standby-p2p.yaml
+router:
+  inferencePool:
+    create: false
+  modelServers:
+    matchLabels:
+      app: vllm
+  proxy:
+    mode: service
+    replicas: 2
+    priorityRouting:
+      enabled: true
+      primaryReplicas: 1
+      standbyReplicas: 1
+  epp:
+    crossReplica:
+      enabled: true
+      type: p2p
