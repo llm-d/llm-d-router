@@ -535,8 +535,8 @@ type forceStreamSizes struct {
 
 // executeForceStream sends the forced body upstream, reassembles the streamed
 // frames into one non-streaming reply, and writes that reply to the client. It
-// releases reserved, the whole reservation, on every exit; generated is the part
-// of it bounding the generated reply, which the per-request ceiling enforces.
+// releases sizes.reserved, the whole reservation, on every exit; sizes.ceiling
+// bounds the content the reply relays and sizes the scanner's frame cap.
 //
 // Buffered delivery writes nothing until the whole response is folded.
 // Incremental delivery sends the reply in pieces as it folds, committing the
@@ -828,19 +828,19 @@ func forceStreamBody(src map[string]any, shape sseShape) map[string]any {
 
 // maxFrameBytes caps a single SSE line the scanner will buffer. For the chunk
 // shapes (and Messages, which reassembles text incrementally) the cap is the
-// generated reservation, with forceStreamMaxFrameBytes only as a ceiling for the
-// rare case a reservation exceeds 1 MiB; under the default per-request cap the
-// reservation stays below 1 MiB and is the binding limit. The Responses shape
-// delivers its whole reply in one terminal frame that echoes the request's fields
-// (tools, instructions, schema) back, so it is allowed the generated reservation
-// plus echoBytes, both reserved from the shared budget (see responsesEchoBytes).
+// relayed-content ceiling, with forceStreamMaxFrameBytes only as a ceiling for the
+// rare case it exceeds 1 MiB; under the default per-request cap the ceiling stays
+// below 1 MiB and is the binding limit. The Responses shape delivers its whole
+// reply in one terminal frame that echoes the request's fields (tools,
+// instructions, schema) back, so it is allowed the ceiling plus echoBytes, both
+// reserved from the shared budget (see responsesEchoBytes).
 // The result is clamped to int so a cap above the platform int width cannot wrap
 // negative when it sizes the scanner buffer (reachable only with a multi-GiB
 // per-request size on a 32-bit build).
-func maxFrameBytes(shape sseShape, generated, echoBytes int64) int {
-	frameCap := generated
+func maxFrameBytes(shape sseShape, ceiling, echoBytes int64) int {
+	frameCap := ceiling
 	if shape == sseShapeResponses {
-		frameCap = generated + echoBytes
+		frameCap = ceiling + echoBytes
 	} else if frameCap > forceStreamMaxFrameBytes {
 		frameCap = forceStreamMaxFrameBytes
 	}
@@ -934,8 +934,8 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 	}
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			// The Responses terminal frame is allowed the generated reservation plus
-			// the echo reservation, enough for the generated text plus the request
+			// The Responses terminal frame is allowed the relayed-content ceiling
+			// plus the echo reservation, enough for the generated text plus the request
 			// fields it echoes. A frame past even that carries bytes the reservation
 			// does not account for, so it falls back to the pass-through rather than
 			// failing. For the other shapes an oversized frame is anomalous: a
@@ -1042,8 +1042,8 @@ func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *s
 func (ir *incrementalReply) flush() error {
 	// Encode every frame so the bytes the reply holds sit in the buffer. The gate
 	// measures the encoded bytes: encoding/json escapes <, > and & to six bytes
-	// each, so the decoded content pendingBytes reports would understate what the
-	// reply holds and the reservation accounts for.
+	// each, so the decoded content would understate what the reply holds and the
+	// reservation accounts for.
 	ir.stream.drain(false)
 	if len(ir.stream.e.buf) == 0 {
 		return nil
