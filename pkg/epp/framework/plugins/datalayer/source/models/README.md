@@ -8,7 +8,7 @@ The Models Data Source polls inference server pods for model information and pas
 
 1. Iterates over every ready endpoint associated with the `InferencePool`.
 2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request to each endpoint.
-3. Parses the `/v1/models` response.
+3. Rejects `/v1/models` responses larger than 8 MiB, reading at most 8 MiB plus one probe byte, and parses accepted responses as JSON.
 4. Returns the parsed response to the datalayer runtime, which forwards it to any extractors wired to this source via `data: sources:`.
 
 ## Inputs consumed

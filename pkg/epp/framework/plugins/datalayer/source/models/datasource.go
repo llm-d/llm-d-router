@@ -18,6 +18,7 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -28,6 +29,10 @@ import (
 )
 
 const ModelsDataSourceType = "models-data-source"
+
+const maxResponseBytes = 8 << 20
+
+var errResponseTooLarge = errors.New("models response body exceeds size limit")
 
 // Default values for the models data source configuration.
 const (
@@ -120,9 +125,12 @@ func defaultDataSourceConfigParams() *modelsDatasourceParams {
 }
 
 func parseModels(data io.Reader) (*extmodels.ModelResponse, error) {
-	body, err := io.ReadAll(data)
+	body, err := io.ReadAll(io.LimitReader(data, maxResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+	if len(body) > maxResponseBytes {
+		return nil, fmt.Errorf("%w: maximum %d bytes", errResponseTooLarge, maxResponseBytes)
 	}
 	var modelsResponse extmodels.ModelResponse
 	if err := json.Unmarshal(body, &modelsResponse); err != nil {
