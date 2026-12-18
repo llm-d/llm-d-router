@@ -51,7 +51,10 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	// If the decode node is below the threshold, it won't process the request and return a "cache_threshold" finish reason. In that case,
 	// we fall back to P/D disaggregation: perform prefill and then decode.
 	// For more information refer to the RFC https://github.com/vllm-project/vllm/issues/24256
-	if _, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]; hasCacheHitThreshold {
+	// After an encoder ran, skip decode-first: runPDPipeline sends cache_hit_threshold=0, which a decoder
+	// never rejects, and prefill must run to consume the encoder cache.
+	_, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]
+	if encodeRan, _ := r.Context().Value(encodeRanKey).(bool); hasCacheHitThreshold && !encodeRan {
 		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
 		decodeReq := cloneRequestWithBody(r.Context(), r, original)
 		attemptStart := time.Now()
@@ -92,6 +95,8 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 
 	logger.V(logging.DEBUG).Info("forwarding to decoder after prefill")
 	body[reqcommon.FieldCacheHitThreshold] = 0
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(body, reqcommon.FieldECTransferParams)
 	decodeRequestBody, err := json.Marshal(body)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
