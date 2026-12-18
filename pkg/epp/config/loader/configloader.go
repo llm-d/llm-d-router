@@ -45,7 +45,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/util"
 )
@@ -170,6 +170,11 @@ func InstantiateAndConfigure(
 	if err != nil {
 		return nil, fmt.Errorf("parser registry build failed: %w", err)
 	}
+	httpPaths, err := reqcommon.NewHTTPPathAllowlist(rawConfig.RequestHandler.HTTPAllowedPaths)
+	if err != nil {
+		return nil, fmt.Errorf("requestHandler.httpAllowedPaths: %w", err)
+	}
+	parserRegistry.SetHTTPPathAllowlist(httpPaths)
 	grpcMethods, err := reqcommon.NewGRPCMethodAllowlist(rawConfig.RequestHandler.GRPCAllowedMethods)
 	if err != nil {
 		return nil, fmt.Errorf("requestHandler.grpcAllowedMethods: %w", err)
@@ -484,7 +489,7 @@ func buildDataProducerPhases(rawConfigs []configapiv1.DataProducerConfig, handle
 	return phases, nil
 }
 
-func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*handlers.ParserRegistry, error) {
+func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwkplugin.Handle, logger logr.Logger) (*parsing.ParserRegistry, error) {
 	if len(rawParserConfigs) == 0 {
 		return nil, errors.New("no parsers configured")
 	}
@@ -501,7 +506,7 @@ func buildParserRegistry(rawParserConfigs []configapiv1.ParserConfig, handle fwk
 		}
 		parsers = append(parsers, v)
 	}
-	return handlers.NewParserRegistry(parsers, logger), nil
+	return parsing.NewParserRegistry(parsers, logger), nil
 }
 
 func buildDataLayerConfig(rawDataConfig *configapiv1.DataLayerConfig, handle fwkplugin.Handle) (*datalayer.Config, error) {

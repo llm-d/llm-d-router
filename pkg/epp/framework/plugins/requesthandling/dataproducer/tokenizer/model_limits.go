@@ -71,15 +71,19 @@ func (p *discoveredEndpointPicker) watchModelLimits(ctx context.Context, client 
 // refreshModelLimits probes a bounded snapshot. Replaced endpoints cannot inherit
 // results from probes of their predecessors.
 func (p *discoveredEndpointPicker) refreshModelLimits(ctx context.Context, client *http.Client, model string) {
+	type target struct {
+		id         string
+		capability *renderCapability
+	}
 	p.mu.RLock()
-	snapshot := make(map[string]*renderCapability, len(p.capabilities))
+	byURL := make(map[string][]target, len(p.ordered))
 	for id, c := range p.capabilities {
-		snapshot[id] = c
+		byURL[c.url] = append(byURL[c.url], target{id, c})
 	}
 	p.mu.RUnlock()
 	semaphore := make(chan struct{}, 4)
 	var wg sync.WaitGroup
-	for id, c := range snapshot {
+	for url, targets := range byURL {
 		select {
 		case semaphore <- struct{}{}:
 		case <-ctx.Done():
@@ -87,27 +91,30 @@ func (p *discoveredEndpointPicker) refreshModelLimits(ctx context.Context, clien
 			return
 		}
 		wg.Add(1)
-		go func(id string, c *renderCapability) {
+		go func() {
 			defer wg.Done()
 			defer func() { <-semaphore }()
 			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			limit, err := readModelLimit(probeCtx, client, c.url, model)
-			p.mu.Lock()
-			changed := false
-			if p.capabilities[id] == c {
-				changed = c.observed != limit
-				c.observed = limit
-				c.refreshed = time.Now()
+			limit, err := readModelLimit(probeCtx, client, url, model)
+			for _, t := range targets {
+				id, c := t.id, t.capability
+				p.mu.Lock()
+				changed := false
+				if p.capabilities[id] == c {
+					changed = c.observed != limit
+					c.observed = limit
+					c.refreshed = time.Now()
+				}
+				p.mu.Unlock()
+				if err != nil {
+					log.FromContext(ctx).Error(err, "renderer model discovery failed", "endpoint", id)
+				}
+				if changed && err == nil {
+					log.FromContext(ctx).V(logging.DEBUG).Info("renderer model limit discovered", "endpoint", id, "maxModelLen", limit)
+				}
 			}
-			p.mu.Unlock()
-			if err != nil {
-				log.FromContext(ctx).Error(err, "renderer model discovery failed", "endpoint", id)
-			}
-			if changed && err == nil {
-				log.FromContext(ctx).V(logging.DEBUG).Info("renderer model limit discovered", "endpoint", id, "maxModelLen", limit)
-			}
-		}(id, c)
+		}()
 	}
 	wg.Wait()
 }

@@ -35,7 +35,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -375,7 +374,7 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		return
 	}
 
-	reqUUID, err := uuid.NewUUID()
+	requestID, err := requestIDFor(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -383,7 +382,6 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		}
 		return
 	}
-	requestID := reqUUID.String()
 
 	if len(encodeEndPoints) > 0 {
 		fail := func(err error) {
@@ -397,6 +395,13 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		encodeStart := time.Now()
 		items, err := s.fanoutEncoderMooncake(r.Context(), r, body, encodeEndPoints, requestID, apiType, prefillEndPoint)
 		if err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers 502 itself before the
+			// response headers and aborts the body copy after them.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			fail(err)
 			return
 		}

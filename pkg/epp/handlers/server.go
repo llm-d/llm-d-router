@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -61,6 +62,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -73,7 +75,7 @@ type EvictChannelLookup interface {
 	Deregister(requestID string)
 }
 
-func NewStreamingServer(datastore Datastore, director Director, parserRegistry *ParserRegistry, maxPoolBufferSize int) *StreamingServer {
+func NewStreamingServer(datastore Datastore, director Director, parserRegistry *parsing.ParserRegistry, maxPoolBufferSize int) *StreamingServer {
 	return &StreamingServer{
 		director:          director,
 		datastore:         datastore,
@@ -148,7 +150,6 @@ type Director interface {
 	HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext
 	HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext
 	GetRandomEndpoint() *fwkdl.EndpointMetadata
-	GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata
 }
 
 type Datastore interface {
@@ -161,7 +162,7 @@ type Datastore interface {
 type StreamingServer struct {
 	datastore         Datastore
 	director          Director
-	parserRegistry    *ParserRegistry
+	parserRegistry    *parsing.ParserRegistry
 	evictionLookup    EvictChannelLookup // optional, set for eviction support
 	bufferPool        sync.Pool
 	maxPoolBufferSize int
@@ -197,6 +198,19 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 // Exported fields are read and written by the request-control layers (director and
 // admission control). Unexported fields are private to this package.
 type RequestContext struct {
+	// AnswerStatus, when set after HandleRequest, is the status of a bodiless
+	// immediate response sent to the caller in place of forwarding the request.
+	// The handler sends each answer with the conditional-decode contract: gRPC
+	// status FAILED_PRECONDITION and outcome "deferred" on
+	// llm_d_epp_request_outcome_total. A second use of AnswerStatus must first
+	// carry these two values with the answer.
+	AnswerStatus envoyTypePb.StatusCode
+	// AnswerReason says why the EPP answers. It is the reason label of the
+	// deferred outcome on llm_d_epp_request_outcome_total.
+	AnswerReason string
+	// answered reports that the AnswerStatus response reached Envoy.
+	answered bool
+
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
@@ -248,13 +262,19 @@ type RequestContext struct {
 	xRequestID string
 
 	// Lifecycle bookkeeping.
-	apiSurface                 reqcommon.APISurface
-	firstTokenTimestamp        time.Time
+	apiSurface reqcommon.APISurface
+	// FirstTokenTimestamp is when the first response body bytes were received; zero if none were.
+	// The handler sets it.
+	FirstTokenTimestamp        time.Time
 	lastChunkReceivedTimestamp time.Time
-	responseCompleteTimestamp  time.Time
-	responseSize               int
-	responseComplete           bool
-	responseStatusCode         string
+	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
+	// sets it.
+	ResponseCompleteTimestamp time.Time
+	// ResponseSize is the number of response body bytes received from the model server so far.
+	// The handler sets it.
+	ResponseSize       int
+	responseComplete   bool
+	responseStatusCode string
 	// ResponseGRPCStatus is the grpc-status the response carried, in its
 	// headers for a trailers-only response or in its trailers otherwise. The
 	// director writes it onto the end-of-stream response headers, after the
@@ -266,7 +286,7 @@ type RequestContext struct {
 	// as the status on the end-of-stream response headers, so response
 	// plugins classify the request as they would a response with that status.
 	ResponseStreamErrorStatus int
-	requestRunning            bool
+	runningRequestsGauge      prometheus.Gauge
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -335,7 +355,9 @@ type RequestContext struct {
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
-	modelServerStreaming bool
+	// ModelServerStreaming reports whether the model server answered with an event stream. The
+	// handler sets it.
+	ModelServerStreaming bool
 	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
 	opaqueResponse bool
 
@@ -389,6 +411,13 @@ type Response struct {
 	duplicateInbound sets.Set[string]
 	inboundPopulated bool
 }
+
+// HasAnswer reports whether the EPP answers the caller itself in place of
+// forwarding the request to a model server.
+func (r *RequestContext) HasAnswer() bool {
+	return r.AnswerStatus != envoyTypePb.StatusCode_Empty
+}
+
 type streamRequestState int
 
 const (
@@ -435,15 +464,6 @@ func (s *StreamingServer) getOrResolveParser(reqCtx *RequestContext) (fwkrh.Pars
 	reqCtx.Parser = parser
 	return parser, nil
 }
-
-// FirstTokenTimestamp returns when the first response body bytes were received; zero if none were.
-func (r *RequestContext) FirstTokenTimestamp() time.Time { return r.firstTokenTimestamp }
-
-// ResponseCompleteTimestamp returns when the response completed; zero until it does.
-func (r *RequestContext) ResponseCompleteTimestamp() time.Time { return r.responseCompleteTimestamp }
-
-// ModelServerStreaming reports whether the model server answered with an event stream.
-func (r *RequestContext) ModelServerStreaming() bool { return r.modelServerStreaming }
 
 // apiType classifies the request by its path. A request rejected before its
 // headers are copied has no path and classifies as chat completions.
@@ -567,6 +587,8 @@ func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCau
 	switch {
 	case reqCtx.requestState == requestEvicted:
 		return fwkrh.TerminationCauseEvicted
+	case reqCtx.answered:
+		return fwkrh.TerminationCauseAnswered
 	case reqCtx.requestState == requestResponseProcessingSkipped:
 		return fwkrh.TerminationCauseNotObserved
 	case ctxErr != nil:
@@ -576,15 +598,26 @@ func terminationCause(reqCtx *RequestContext, ctxErr error) fwkrh.TerminationCau
 	}
 }
 
+// sendImmediateResponse sends resp, which ends the request at Envoy. A send that fails on a
+// cancelled stream returns the context error. Any other failure is logged and returned as
+// an Unknown status.
+func sendImmediateResponse(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, logger logr.Logger, resp *extProcPb.ProcessingResponse) error {
+	if err := srv.Send(resp); err != nil {
+		if ctx.Err() == context.Canceled {
+			logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
+			return ctx.Err()
+		}
+		logger.Error(err, "Send failed")
+		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+	}
+	return nil
+}
+
 // grpcStatusFromTrailers returns the grpc-status value the response trailers
 // carry, or "" when they carry none.
 func grpcStatusFromTrailers(trailers *extProcPb.HttpTrailers) string {
-	if trailers == nil || trailers.GetTrailers() == nil {
-		return ""
-	}
-
 	for _, header := range trailers.GetTrailers().GetHeaders() {
-		if header.Key == grpcframe.HeaderStatus {
+		if header.GetKey() == grpcframe.HeaderStatus {
 			return envoy.GetHeaderValue(header)
 		}
 	}
@@ -609,7 +642,12 @@ const (
 	outcomeEvicted   = "evicted"
 	outcomeCancelled = "cancelled"
 	outcomeFailed    = "failed"
+	outcomeDeferred  = "deferred"
 )
+
+// AnswerReasonCacheMiss is the AnswerReason of a conditional-decode request
+// that no decode worker can serve from its KV cache.
+const AnswerReasonCacheMiss = "cache_miss"
 
 // requestOutcome reports how a request ended. ok is false when the EPP did not
 // see the ending: no body was received, or the route skipped response processing.
@@ -634,6 +672,8 @@ func requestOutcome(reqCtx *RequestContext, err, ctxErr error) (outcome, reason 
 		return outcomeFailed, errcommon.CanonicalCode(err), true
 	case reqCtx.responseStatusCode != "":
 		return outcomeFailed, reqCtx.responseStatusCode, true
+	case reqCtx.answered:
+		return outcomeDeferred, reqCtx.AnswerReason, true
 	case reqCtx.responseComplete:
 		if reqCtx.TerminationCause == fwkrh.TerminationCauseError {
 			return outcomeFailed, errcommon.ModelServerError, true
@@ -825,8 +865,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				span.SetStatus(otelcodes.Error, reqCtx.responseStatusCode)
 			}
 		}
-		if reqCtx.requestRunning {
-			metrics.DecRunningRequests(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+		if reqCtx.runningRequestsGauge != nil {
+			reqCtx.runningRequestsGauge.Dec()
 		}
 
 		// If we scheduled a pod (TargetPod != nil) but never marked the response  as complete (e.g. error, disconnect,
@@ -888,7 +928,15 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			return status.Errorf(codes.Unknown, "cannot receive stream request: %v", recvErr)
 		}
 
-		switch v := req.Request.(type) {
+		// An in-process caller can pass a typed nil in the request oneof.
+		switch req.GetRequest() {
+		case (*extProcPb.ProcessingRequest_RequestHeaders)(nil), (*extProcPb.ProcessingRequest_RequestBody)(nil),
+			(*extProcPb.ProcessingRequest_RequestTrailers)(nil), (*extProcPb.ProcessingRequest_ResponseHeaders)(nil),
+			(*extProcPb.ProcessingRequest_ResponseBody)(nil), (*extProcPb.ProcessingRequest_ResponseTrailers)(nil):
+			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
+		}
+
+		switch v := req.GetRequest().(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
 			if headersReceived || requestEnded || buf != nil {
 				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
@@ -1088,6 +1136,28 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					}
 				}
 
+				if reqCtx.HasAnswer() {
+					recordRequestProcessing()
+					// TargetPod stays set and the response is not marked complete, so the
+					// deferred cleanup releases per-request plugin state on return, with
+					// TerminationCauseAnswered. request_total does not count the answer.
+					// Envoy applies grpc_status to a gRPC request only. Without it Envoy
+					// derives UNKNOWN from the HTTP status, which a gRPC caller reads as a
+					// failure.
+					resp := envoy.BuildImmediateResponse(reqCtx.AnswerStatus, nil, nil,
+						&extProcPb.GrpcStatus{Status: uint32(codes.FailedPrecondition)})
+					if sendErr := sendImmediateResponse(ctx, srv, logger, resp); sendErr != nil {
+						// A cancelled stream ends as cancelled, so it is not a request error.
+						if !errors.Is(sendErr, context.Canceled) {
+							err = sendErr
+						}
+						return sendErr
+					}
+					reqCtx.answered = true
+					logger.V(logutil.DEFAULT).Info("Answered request without forwarding", "status", reqCtx.AnswerStatus, "reason", reqCtx.AnswerReason)
+					return nil
+				}
+
 				// After scheduling, look up the eviction channel for eviction support.
 				// Setting evictCh from nil to a real channel dynamically enables the
 				// eviction case in the main select.
@@ -1097,7 +1167,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 
 				if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Body != nil {
-					reqCtx.modelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
+					reqCtx.ModelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
 				reqCtx.opaqueResponse = parseResult.OpaqueResponse
 
@@ -1132,7 +1202,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				reqCtx.responseStatusCode = meta.statusCode
 			}
 			if meta.isEventStream {
-				reqCtx.modelServerStreaming = true
+				reqCtx.ModelServerStreaming = true
 				reqCtx.toolCallingResponseEventStream = true
 				if loggerTrace.Enabled() {
 					loggerTrace.Info("model server is streaming response")
@@ -1156,9 +1226,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx.responseHeadersReceivedAt = respHeadersReceivedAt
 			// A trailers-only response, such as a gRPC error, ends with its headers and no body message follows.
 			// An opaque response completes here so its parser still gets the final call with an empty body.
-			if v.ResponseHeaders.EndOfStream && reqCtx.opaqueResponse {
+			if v.ResponseHeaders.GetEndOfStream() && reqCtx.opaqueResponse {
 				reqCtx.responseComplete = true
-				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
+				reqCtx.ResponseCompleteTimestamp = respHeadersReceivedAt
 				s.HandleResponseBody(ctx, reqCtx, nil, true)
 				// No body response follows, so the headers response carries the final dynamic metadata.
 				reqCtx.respHeaderResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
@@ -1166,16 +1236,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			reqCtx.responseProcessingDuration += time.Since(respHeadersReceivedAt)
 
 		case *extProcPb.ProcessingRequest_ResponseBody:
-			endOfStream := v.ResponseBody.EndOfStream
-			chunk := v.ResponseBody.Body
+			endOfStream := v.ResponseBody.GetEndOfStream()
+			chunk := v.ResponseBody.GetBody()
 
 			switch {
-			case reqCtx.modelServerStreaming:
+			case reqCtx.ModelServerStreaming:
 				upstreamChunk := chunk
 				respBodyStart := time.Now()
 				if endOfStream {
 					reqCtx.responseComplete = true
-					reqCtx.responseCompleteTimestamp = time.Now()
+					reqCtx.ResponseCompleteTimestamp = time.Now()
 				}
 				reqCtx.observeToolCallingResponse(upstreamChunk, endOfStream, false, span)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
@@ -1187,14 +1257,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
 			case reqCtx.opaqueResponse:
 				respBodyStart := time.Now()
-				reqCtx.responseSize += len(chunk)
-				if reqCtx.firstTokenTimestamp.IsZero() && len(chunk) > 0 {
-					reqCtx.firstTokenTimestamp = respBodyStart
+				reqCtx.ResponseSize += len(chunk)
+				if reqCtx.FirstTokenTimestamp.IsZero() && len(chunk) > 0 {
+					reqCtx.FirstTokenTimestamp = respBodyStart
 				}
 				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
 				if endOfStream {
 					reqCtx.responseComplete = true
-					reqCtx.responseCompleteTimestamp = respBodyStart
+					reqCtx.ResponseCompleteTimestamp = respBodyStart
 					s.HandleResponseBody(ctx, reqCtx, nil, true)
 				}
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
@@ -1202,7 +1272,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			default:
 				respBody = append(respBody, chunk...)
 				if endOfStream {
-					s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, true, span)
+					s.finishResponse(ctx, reqCtx, respBody, reqCtx.ModelServerStreaming, true, span)
 				}
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
@@ -1218,11 +1288,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 			}
 			wasComplete := reqCtx.responseComplete
-			s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, false, span)
+			s.finishResponse(ctx, reqCtx, respBody, reqCtx.ModelServerStreaming, false, span)
 			// Trailers end a stream whose last body chunk had no end of stream, so
 			// the line dropRequestedUsageFrame still holds is forwarded here, behind
 			// any model-name prefix held back from the chunk before it.
-			if reqCtx.modelServerStreaming {
+			if reqCtx.ModelServerStreaming {
 				held := reqCtx.dropRequestedUsageFrame(nil, true)
 				if len(held) > 0 || len(reqCtx.modelNameRewriteCarry) > 0 {
 					pending := reqCtx.rewriteStreamedModelName(held, true)
@@ -1239,6 +1309,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			if !wasComplete && len(reqCtx.respBodyResp) == 0 && reqCtx.Response.DynamicMetadata != nil {
 				reqCtx.respTrailerResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
 			}
+		default:
+			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
 		}
 
 		// Handle the err and fire an immediate response.
@@ -1286,15 +1358,7 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 	if err != nil {
 		return err
 	}
-	if err := srv.Send(resp); err != nil {
-		if ctx.Err() == context.Canceled {
-			logger.V(logutil.DEBUG).Info("Request stream cancelled while sending response")
-			return ctx.Err()
-		}
-		logger.Error(err, "Send failed")
-		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
-	}
-	return nil
+	return sendImmediateResponse(ctx, srv, logger, resp)
 }
 
 // finishResponse ensures all post-response logic, such as metric recording
@@ -1308,7 +1372,7 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 
 	start := time.Now()
 	reqCtx.responseComplete = true
-	reqCtx.responseCompleteTimestamp = time.Now()
+	reqCtx.ResponseCompleteTimestamp = time.Now()
 	reqCtx.observeToolCallingResponse(body, true, false, span)
 	reqCtx = s.HandleResponseBody(ctx, reqCtx, body, true)
 	if !modelStreaming {
@@ -1568,8 +1632,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		logger.V(logutil.DEFAULT).Info("EPP sent request body response(s) to proxy", "modelName", r.IncomingModelName, "targetModelName", r.TargetModelName)
 		r.requestState = bodyRequestResponsesComplete
 		fairnessID, priority := extractFairnessAndPriority(r)
-		metrics.IncRunningRequests(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
-		r.requestRunning = true
+		r.runningRequestsGauge = metrics.TrackRunningRequest(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
 		// Dump the response so a new stream message can begin
 		r.reqBodyResp = nil
 		r.releaseRequestBody()

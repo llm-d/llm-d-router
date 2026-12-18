@@ -23,9 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -133,6 +136,7 @@ type Options struct {
 	EnableToolCallingTelemetry bool     // Enables tool-calling request and response telemetry.
 	HealthChecking             bool     // Enables health checking.
 	MetricsPort                uint16   // The metrics port exposed by EPP.
+	MetricsBindAddress         string   // IP address the metrics server listens on. Empty listens on all interfaces.
 	GRPCHealthPort             uint16   // The port used for gRPC liveness and readiness probes.
 	EnablePprof                bool     // Enables pprof handlers.
 	EnableEndpointsAPI         bool     // Serves the read-only endpoints API on the metrics server.
@@ -156,6 +160,12 @@ type Options struct {
 	// operator-configured fairness IDs do not count against the cap. Bounds metric cardinality in deployments with
 	// many distinct fairness IDs.
 	FairnessIDMetricLabelLimit int
+	// SchedulingDecisionsHistory is the number of recent scheduling decisions retained for
+	// /debug/scheduling/recent. 0 disables the endpoint and decision collection.
+	SchedulingDecisionsHistory int
+	// SchedulingDecisionsTopEndpoints is the number of highest-scoring endpoints recorded per
+	// profile in each retained decision.
+	SchedulingDecisionsTopEndpoints int
 	//
 	// Configuration.
 	//
@@ -226,6 +236,8 @@ func NewOptions() *Options {
 		FairnessIDMetricLabelLimit:       metricsutil.DefaultFairnessIDLabelLimit,
 		GRPCHealthPort:                   9003,
 		EnablePprof:                      true,
+		SchedulingDecisionsHistory:       0,
+		SchedulingDecisionsTopEndpoints:  5,
 		SecureServing:                    true,
 		MetricsEndpointAuth:              true,
 	}
@@ -270,7 +282,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 			"Only `inference.networking.k8s.io` is currently supported.")
 	fs.StringVar(&opts.PoolNamespace, "pool-namespace", opts.PoolNamespace,
 		"Namespace of the InferencePool this Endpoint Picker is associated with.")
-	fs.StringVar(&opts.PoolName, "pool-name", opts.PoolName, "Name of the InferencePool this Endpoint Picker is associated with.")
+	fs.StringVar(&opts.PoolName, "pool-name", opts.PoolName, "Name of the InferencePool this Endpoint Picker is associated with. "+
+		"With file discovery or a Kubernetes-backed discovery plugin, a logical name for the lease, metrics and flow control scope; no InferencePool is read.")
 	fs.StringVar(&opts.endpointSelectorStr, "endpoint-selector", opts.endpointSelectorStr,
 		"Selector to filter model server pods on. "+
 			"Supports Kubernetes label selector syntax: equality-based (e.g., 'app=vllm,env=prod'), "+
@@ -323,6 +336,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&opts.EnableToolCallingTelemetry, "enable-tool-calling-telemetry", opts.EnableToolCallingTelemetry, "Enable tool-calling request and response telemetry.")
 	fs.BoolVar(&opts.HealthChecking, "health-checking", opts.HealthChecking, "Enables health checking.")
 	fs.Uint16Var(&opts.MetricsPort, "metrics-port", opts.MetricsPort, "The metrics port exposed by EPP.")
+	fs.StringVar(&opts.MetricsBindAddress, "metrics-bind-address", opts.MetricsBindAddress,
+		"IP address the metrics server listens on, with the port from --metrics-port. Empty listens on all interfaces.")
 	fs.Uint16Var(&opts.GRPCHealthPort, "grpc-health-port", opts.GRPCHealthPort,
 		"The port used for gRPC liveness and readiness probes.")
 	fs.BoolVar(&opts.EnableSchedulingCapture, "enable-scheduling-capture", opts.EnableSchedulingCapture,
@@ -332,6 +347,12 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
 		"Serves a read-only list of the pool's endpoints and their labels at "+EndpointsAPIPath+" on the metrics server. Defaults to false.")
+	fs.IntVar(&opts.SchedulingDecisionsHistory, "scheduling-decisions-history", opts.SchedulingDecisionsHistory,
+		"Number of recent scheduling decisions retained for the /debug/scheduling/recent endpoint. "+
+			"0 disables the endpoint and decision collection. Defaults to 0.")
+	fs.IntVar(&opts.SchedulingDecisionsTopEndpoints, "scheduling-decisions-top-endpoints", opts.SchedulingDecisionsTopEndpoints,
+		"Number of highest-scoring endpoints recorded per scheduler profile in each retained decision. "+
+			"Only effective when scheduling-decisions-history is greater than 0. Defaults to 5.")
 	fs.StringVar(&opts.CertPath, "cert-path", opts.CertPath,
 		"Directory with tls.crt and tls.key for secure serving. Empty generates a self-signed certificate, which is only suitable for testing.")
 	fs.BoolVar(&opts.EnableCertReload, "enable-cert-reload", opts.EnableCertReload,
@@ -535,7 +556,17 @@ func ConfigureMetricsTLS(opts *Options, mo *metricsserver.Options) error {
 	return nil
 }
 
+// MetricsAddr returns the address the metrics server listens on.
+func (opts *Options) MetricsAddr() string {
+	return net.JoinHostPort(opts.MetricsBindAddress, strconv.Itoa(int(opts.MetricsPort)))
+}
+
 func (opts *Options) Validate() error {
+	if opts.MetricsBindAddress != "" {
+		if _, err := netip.ParseAddr(opts.MetricsBindAddress); err != nil {
+			return fmt.Errorf("invalid metrics-bind-address %q: must be an IP address without a port; set the port with --metrics-port", opts.MetricsBindAddress)
+		}
+	}
 	// pool-name and endpoint-selector are checked on the Kubernetes discovery
 	// path only; file discovery reads neither.
 	if opts.EndpointSelector != nil {
@@ -543,7 +574,7 @@ func (opts *Options) Validate() error {
 			return fmt.Errorf("flag %q should have length from 1 to 8", "endpoint-target-ports")
 		}
 		for _, port := range opts.EndpointTargetPorts { // valid port range
-			if port < 0 || port > 65535 {
+			if port < 1 || port > 65535 {
 				return fmt.Errorf("invalid port number %d in %q", port, "endpoint-target-ports")
 			}
 		}
@@ -554,6 +585,13 @@ func (opts *Options) Validate() error {
 	}
 	if opts.WatchConfigFile && opts.ConfigFile == "" {
 		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
+	}
+
+	if opts.SchedulingDecisionsHistory < 0 {
+		return fmt.Errorf("flag %q must not be negative", "scheduling-decisions-history")
+	}
+	if opts.SchedulingDecisionsHistory > 0 && opts.SchedulingDecisionsTopEndpoints < 1 {
+		return fmt.Errorf("flag %q must be at least 1 when decision history is enabled", "scheduling-decisions-top-endpoints")
 	}
 
 	if opts.MetricsClientCAFile != "" && opts.MetricsCertDir == "" {

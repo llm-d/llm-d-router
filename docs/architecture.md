@@ -162,9 +162,9 @@ valid `x-llm-d-trusted-caller-auth` signature.
 On a native gRPC generate route, the EPP drops client transfer and rank fields under
 `strip` and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth`
 signature. Those fields are `kv.kv_transfer_params`, `kv.ec_transfer_params`,
-`kv.kv_transfer_params_json`, and `kv.ec_transfer_params_json` on `vllm.Inference`,
-and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
-`disagg_prefill_dp_rank` on `sglang.api.v1`.
+`kv.kv_transfer_params_json`, `kv.ec_transfer_params_json`, and `kv_hints` on
+`vllm.Inference`, and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`.
 
 A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
 `Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP
@@ -240,7 +240,7 @@ The EPP accepts two configuration API versions:
 | `llm-d.ai/v1` | Current. |
 | `llm-d.ai/v1alpha1` | Deprecated, reported on startup. Support ends in a later release. |
 
-The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document. The field placements that differ are all under `dataLayer`:
+The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document for shared fields. `metrics`, `requestHandler.dataProducers`, and `flowControl.crossReplica` exist only in `llm-d.ai/v1` and are rejected by strict decoding under `llm-d.ai/v1alpha1`. The field placements that differ are all under `dataLayer`:
 
 | `v1alpha1` | `v1` |
 |---|---|
@@ -271,7 +271,7 @@ dataLayer:
     publishTimeout: 2s
 ```
 
-All other fields keep their names, defaults, and meaning.
+All other shared fields keep their names, defaults, and meaning.
 
 ### `Plugins` Configuration
 
@@ -403,9 +403,9 @@ Scheduling:
 
 RequestHandler:
 - When no parsers are configured, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, and
-  `systemone-parser` are used, followed by `passthrough-parser`, which forwards requests on paths
-  none of them claims without interpreting their payloads. On such a path, a gRPC call is
-  forwarded only for a health check or a method in `requestHandler.grpcAllowedMethods`.
+  `systemone-parser` are used, followed by `passthrough-parser`. The fallback parser forwards
+  [client HTTP paths](api-routing.md#client-http-paths), gRPC health checks and methods in
+  `requestHandler.grpcAllowedMethods` without interpreting the payload.
 
 FlowControl:
 - The flow control admission layer itself is off by default; enable it with
@@ -414,6 +414,10 @@ FlowControl:
 - `fcfs-ordering-policy`, `global-strict-fairness-policy`, `static-usage-limit-policy`, and
   `strict-band-selection-policy` are configured when absent.
 - `utilization-detector` is configured as the saturation detector when none is set.
+- With the `flowControl` feature gate enabled and a `utilization-detector` gating dispatch, directly
+  or as a child of a `max-saturation-detector`, `inflight-load-producer` is added when the detector
+  reads the default producer and it is not configured. A detector whose `inFlightLoadProducerName`
+  names a producer that is not configured fails the configuration load.
 - When the saturation detector implements the scheduling filter interface, as `utilization-detector`
   does, it is also appended as a filter to every scheduling profile that does not list it, whether or
   not the `flowControl` feature gate is enabled. With default parameters, `utilization-detector`
@@ -424,12 +428,14 @@ FlowControl:
 DataLayer:
 - `metrics-data-source` and `core-metrics-extractor` are injected and wired together. Skipped when
   `dataLayer.injectDefaults` is `false`, or when the config's own `dataLayer.sources` already lists a
-  `metrics-data-source` entry.
+  `metrics-data-source` or `multicluster-metrics-data-source` entry.
 
 DataProducer:
 - When a plugin needs data from a producer but none is configured, the default producer for that data
   is created automatically. Defaults: `token-producer`, `approx-prefix-cache-producer`,
-  `mm-embeddings-cache-producer`, `inflight-load-producer`, `predicted-latency-producer`, `session-id-producer`.
+  `mm-embeddings-cache-producer`, `inflight-load-producer`, `predicted-latency-producer`, `session-id-producer`,
+  `session-state-producer` (Alpha; requires `--allow-experimental-plugins`), and
+  `latency-observer-producer-hub` (Alpha; requires `--allow-experimental-plugins`).
   Creation is transitive, since an auto-created producer can itself require a data key with a default,
   and is bounded by the number of distinct default producers. Startup fails if a required data key is
   still unproduced when creation stops.
@@ -455,8 +461,9 @@ OpenAI-compatible `GET /v1/models` response and its request-control screening. T
 response does not expose endpoint identity. Inference screening uses the endpoint attributes
 before profile selection.
 
-Polling sources share one Collector goroutine per endpoint. The base tick is
-`--refresh-metrics-interval` (default 50ms). Each polling source plugin accepts an
+Polling sources share one Collector goroutine per endpoint. The base tick starts at
+`--refresh-metrics-interval` (default 50ms) and is lowered to the smallest positive
+polling source `interval` when that is smaller, with a 50ms floor. Each polling source plugin accepts an
 `interval` parameter (e.g. `"1s"`) that is rounded to the nearest multiple of the base tick;
 when omitted, the source runs on every base tick. The runtime converts each source's
 interval to base-tick multiples and schedules dispatches accordingly.
@@ -499,7 +506,10 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
-It applies at the decode stage regardless of whether P/D disaggregation is in use.
+It applies to HTTP decode requests on the decoder-only, P2P-source, and serial NIXLv2 P/D paths
+when they are not taken by data-parallel forwarding; other P/D connectors
+(shared-storage, mooncake, sglang, offloading, MoRI-IO parallel write) and EC-only decode invoke
+the decoder proxy directly without chunking.
 After each chunk the generated text is appended to the conversation context so the next
 chunk continues seamlessly from where the previous one left off.
 
@@ -553,6 +563,11 @@ Chunked decode is enabled with the deprecated pd-sidecar flag:
 An `InferenceObjective` sets request priority within a pool.
 An `InferenceModelRewrite` tells the EPP how to rewrite a request's model name,
 with weighted targets for A/B tests and canary rollouts.
+Requests that carry the same `x-llm-d-revision-decision-id` get the same weighted
+target, so every coordinator phase of one request uses the same model. Requests
+without the header get a random target in proportion to the weights. Without the
+coordinator, a client that sets the header chooses its target among the rule's
+targets.
 
 ### Current Assumptions
 
@@ -566,7 +581,8 @@ with weighted targets for A/B tests and canary rollouts.
   inspect the JSON request body.
 - Size each pool's EPP from its traffic, prefix-matching configuration, and
   number of model-serving pods. See [EPP sizing](./operations.md#1-endpoint-picker-epp-sizing)
-  for resource and replica sizing, including high availability.
+  for resource and replica sizing, and [high availability](./operations.md#4-high-availability-ha)
+  for multi-replica scaling and failover topologies.
 
 > [!NOTE]
 > The llm-d Router repository defines `InferenceObjective` in `apix/v1` and
@@ -579,7 +595,7 @@ with weighted targets for A/B tests and canary rollouts.
 
 - [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension)
 - [Envoy External Processing](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_proc_filter)
-- [EPP Container Sizing Guide](./operations.md)
+- [Operations, Sizing, and High Availability Guide](./operations.md)
 - [Inference API Routing](./api-routing.md)
 
 ### Canonical llm-d architecture (upstream)

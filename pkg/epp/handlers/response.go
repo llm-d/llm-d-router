@@ -66,8 +66,8 @@ func recordUsageOnSpan(span trace.Span, reqCtx *RequestContext, ttftRecorded boo
 	if reqCtx.Usage.PromptTokenDetails != nil {
 		attrs = append(attrs, semconv.GenAIUsageCacheReadInputTokens(reqCtx.Usage.PromptTokenDetails.CachedTokens))
 	}
-	if ttftRecorded && reqCtx.modelServerStreaming {
-		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
+	if ttftRecorded && reqCtx.ModelServerStreaming {
+		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.FirstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
 	}
 	span.SetAttributes(attrs...)
 }
@@ -92,13 +92,13 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
-	reqCtx.responseSize += len(responseBytes)
+	reqCtx.ResponseSize += len(responseBytes)
 
-	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		reqCtx.firstTokenTimestamp = time.Now()
+	if reqCtx.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+		reqCtx.FirstTokenTimestamp = time.Now()
 	}
 
-	if reqCtx.modelServerStreaming && len(responseBytes) > 0 {
+	if reqCtx.ModelServerStreaming && len(responseBytes) > 0 {
 		now := time.Now()
 		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
@@ -122,7 +122,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		// reports the failure in an error event, so the request is counted like a
 		// response that carried the event's status.
 		if reqCtx.responseStatusCode == "" {
-			if status := reqcommon.SSEChunkErrorStatus(parseBytes); status != 0 {
+			status := reqcommon.SSEChunkErrorStatus(parseBytes)
+			if status == 0 && reqCtx.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
+				status = reqcommon.SGLangGenerateAbortStatus(parseBytes)
+			}
+			if status != 0 {
 				reqCtx.ResponseStreamErrorStatus = status
 				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
 			}
@@ -184,11 +188,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		if reqCtx.Usage.PromptTokenDetails != nil {
 			metrics.RecordPromptCachedTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.Usage.PromptTokenDetails.CachedTokens)
 		}
-		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
-		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp)
-		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.responseSize)
-		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
-		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.ResponseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.ResponseCompleteTimestamp)
+		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.ResponseSize)
+		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.ModelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.FirstTokenTimestamp)
+		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.ModelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.FirstTokenTimestamp, reqCtx.ResponseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), reqCtx, ttftRecorded)
 	}
 	// Plugins treat their first body call as the first response byte, so a
@@ -603,6 +607,9 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 	traceEnabled := traceLogger.Enabled()
 	var seenGRPCStatus bool
 	for _, header := range rawHeaders {
+		if header == nil {
+			continue
+		}
 		val := envoy.GetHeaderValue(header)
 		if traceEnabled {
 			traceLogger.Info("header", "key", header.Key, "value", val)

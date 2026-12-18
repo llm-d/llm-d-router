@@ -32,6 +32,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // A chat-completions usage line over maxSSELineBytes must still record its usage
@@ -44,7 +45,7 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 		"data: [DONE]"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -72,7 +73,7 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 		"data: [DONE]"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -95,7 +96,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -145,7 +146,7 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
@@ -167,7 +168,7 @@ func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -430,7 +431,7 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 		`"}}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
@@ -485,7 +486,7 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 		`"}}],"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998}}` + "\n"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{

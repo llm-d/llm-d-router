@@ -1,0 +1,21 @@
+# Mode 1: Hot standby (active-passive, no state sync) using Kubernetes Lease
+# leader election. One EPP replica is Ready and serves traffic; standby
+# replicas stay NotReady until leadership transfers.
+#
+# Install with llm-d-router-gateway (or llm-d-router-standalone with
+# --set router.inferencePool.create=false):
+#   helm install my-router config/charts/llm-d-router-gateway \
+#     -f config/charts/examples/ha/mode1-hot-standby-leader-elected.yaml
+router:
+  modelServers:
+    matchLabels:
+      app: vllm
+  epp:
+    replicas: 2
+    haMode: leader-elected
+    # Allow Helm --wait to succeed while standby replicas report NotReady.
+    deploymentStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 1
+        maxSurge: 0

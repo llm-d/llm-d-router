@@ -59,6 +59,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -197,7 +198,7 @@ func TestProcessAttributesAPISurface(t *testing.T) {
 					Body: []byte(tt.body), EndOfStream: true,
 				}}})
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			srv := &scriptedProcessServer{ctx: context.Background(), reqs: reqs}
 			_ = NewStreamingServer(nil, &agentIdentityDirector{}, registry, 0).Process(srv)
 
@@ -253,7 +254,7 @@ func TestProcessRefreshesRequestSpanAfterDirectorResolvesFairness(t *testing.T) 
 					}}},
 				},
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			_ = NewStreamingServer(nil, &agentIdentityDirector{err: directorErr}, registry, 0).Process(srv)
 
 			var requestSpans []sdktrace.ReadOnlySpan
@@ -455,7 +456,7 @@ func TestProcessToolCallingPassthroughWithNonRecordingSpan(t *testing.T) {
 						for i, chunk := range chunks {
 							srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk), EndOfStream: i == len(chunks)-1}}})
 						}
-						registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+						registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 						server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
 						server.SetToolCallingTelemetryEnabled(true)
 						require.NoError(t, server.Process(srv))
@@ -622,7 +623,7 @@ func TestProcessExportsToolCallingTelemetryOverOTLP(t *testing.T) {
 				for i, chunk := range chunks {
 					srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk), EndOfStream: i == len(chunks)-1}}})
 				}
-				registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+				registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 				server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
 				server.SetToolCallingTelemetryEnabled(true)
 				require.NoError(t, server.Process(srv))

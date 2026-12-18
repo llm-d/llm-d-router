@@ -52,12 +52,6 @@ const (
 	// low-level raw prediction service (maps to aiplatformpb.RawPredictRequest).
 	// See: https://github.com/googleapis/googleapis/blob/89c3153888201c9e80bc5ec78d6ffca0debe6b52/google/cloud/aiplatform/v1beta1/prediction_service.proto#L71 for definition.
 	rawPredictServiceMethod = "PredictionService/RawPredict"
-	// openAIChatCompletionsPath is the standard OpenAI endpoint path for Chat Completions,
-	// used to route extracted JSON payloads to the OpenAI parser.
-	openAIChatCompletionsPath = "/chat/completions"
-	// openAIResponsesPath is the OpenAI-compatible path for raw responses, used to route
-	// extracted StreamRawPredict JSON payloads to the OpenAI parser.
-	openAIResponsesPath = "/responses"
 )
 
 // compile-time type validation
@@ -115,13 +109,13 @@ func (p *VertexAIParser) ParseRequest(ctx context.Context, body []byte, headers 
 
 	switch {
 	case strings.HasSuffix(path, chatCompletionsMethod):
-		return p.parseVertexRequest(ctx, body, headers, &aiplatformpb.ChatCompletionsRequest{}, "ChatCompletionsRequest", openAIChatCompletionsPath)
+		return p.parseVertexRequest(ctx, body, headers, &aiplatformpb.ChatCompletionsRequest{}, "ChatCompletionsRequest", reqcommon.PathChatCompletions)
 
 	case strings.HasSuffix(path, streamRawPredictServiceMethod):
-		return p.parseVertexRequest(ctx, body, headers, &aiplatformpb.StreamRawPredictRequest{}, "StreamRawPredictRequest", openAIResponsesPath)
+		return p.parseVertexRequest(ctx, body, headers, &aiplatformpb.StreamRawPredictRequest{}, "StreamRawPredictRequest", reqcommon.PathResponses)
 
 	case strings.HasSuffix(path, rawPredictServiceMethod):
-		return p.parseVertexRequest(ctx, body, headers, &aiplatformpb.RawPredictRequest{}, "RawPredictRequest", openAIResponsesPath)
+		return p.parseVertexRequest(ctx, body, headers, &aiplatformpb.RawPredictRequest{}, "RawPredictRequest", reqcommon.PathResponses)
 
 	default:
 		return &fwkrh.ParseResult{
@@ -222,5 +216,6 @@ func (p *VertexAIParser) parseVertexRequest(ctx context.Context, body []byte, he
 
 	inferenceRequestBody := parseResult.Body
 	inferenceRequestBody.Payload = fwkrequest.PayloadProto{Message: req}
+	inferenceRequestBody.ParsedPath = targetPath
 	return &fwkrh.ParseResult{Body: inferenceRequestBody, SkipResponseProcessing: parseResult.SkipResponseProcessing}, nil
 }

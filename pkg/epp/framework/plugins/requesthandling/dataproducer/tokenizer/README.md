@@ -209,11 +209,12 @@ EPP contract does not establish parity for them.
 | `vllm.circuitBreaker.openDuration` | `10s`           | Open duration each time the circuit opens from closed.                       |
 | `vllm.circuitBreaker.maxOpenDuration` | `2m`         | Cap on the open duration, which doubles on each failed probe.                |
 
-The `estimate` backend tunes multimodal image placeholder estimation (empty uses
+The `estimate` backend tunes multimodal placeholder estimation (empty uses
 the defaults below):
 
 | Parameter                          | Default   | Description                                                                |
 | ---------------------------------- | --------- | -------------------------------------------------------------------------- |
+| `estimate.maxMultimodalTokens`     | `32768`   | Placeholder budget for all multimodal assets in one request (0 = default, negative rejected at startup, hard ceiling `1048576`). |
 | `estimate.image.mode`              | `dynamic` | `dynamic` (width×height/factor) or `static` (a constant per-image count).  |
 | `estimate.image.defaultResolution` | 640×360   | Dynamic-mode fallback when an image's dimensions can't be decoded.         |
 | `estimate.image.dynamic.factor`    | `1024`    | Dynamic-mode pixels-per-placeholder-token divisor.                         |
@@ -242,13 +243,13 @@ apply to every video in the request.
 | `estimate.video.frames.mode`          | `sampled` | `sampled` (clamp(duration×sampleFPS, minFrames, maxFrames) / temporalPatchSize) or `strided` (clamp(duration×sourceFPS/frameStride, minFrames, maxFrames)). |
 | `estimate.video.frames.minFrames`     | –         | Sampled/strided frame floor (0 = none). Models a processor's minimum frames.                                                                                |
 | `estimate.video.frames.maxFrames`     | –         | Sampled/strided frame cap (0 = uncapped).                                                                                                                   |
-| `estimate.video.frames.sampled.sampleFPS`     | `1`       | Sampled-mode sampling rate.                                                                                                                                 |
+| `estimate.video.frames.sampled.sampleFPS`     | `2`       | Sampled-mode sampling rate.                                                                                                                                 |
 | `estimate.video.frames.sampled.temporalPatchSize` | –     | Sampled-mode: merge every N sampled frames into one token group (qwen3-vl = 2; <2 = no merge).                                                              |
 | `estimate.video.frames.strided.defaultSourceFPS` | `24`   | Strided-mode source frame rate; fallback for the `x-llm-d-video-fps` header.                                                                                |
 | `estimate.video.frames.strided.frameStride`   | `1`       | Strided-mode divisor: keep every Nth source frame.                                                                                                          |
 | `estimate.video.defaultResolution`    | 640×360   | Per-frame resolution for dynamic tokens-per-frame; fallback for the `x-llm-d-video-resolution` header.                                                      |
 | `estimate.video.defaultDuration`      | `10`      | Video length in seconds for frame counting; fallback for the `x-llm-d-video-duration-seconds` header.                                                       |
-| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = uncapped).                                                                                                         |
+| `estimate.video.maxVideoTokens`       | –         | Overall placeholder cap for a video (0 = no per-video cap; negative rejected at startup; `estimate.maxMultimodalTokens` still bounds the request).                                                                                                         |
 
 Audio estimation is `min(duration × tokensPerSecond, maxAudioTokens) +
 overheadTokens`. Audio towers turn a clip into encoder frames at a fixed rate and
@@ -273,14 +274,15 @@ per 40ms of audio (`tokensPerSecond: 25`), Qwen3-Omni's encoder 13 per 1s chunk
 | `estimate.audio.overheadTokens`                 | `14`      | Constant added to every clip, modeling the prompt template and per-clip markers. |
 | `estimate.audio.defaultBytesPerSecond`          | `16000`   | Byte rate used for a non-WAV payload when the request does not declare one (~128kbps). |
 | `estimate.audio.defaultDuration`                | `10`      | Clip length in seconds when neither the header nor a payload supplies one.    |
-| `estimate.audio.maxAudioTokens`                 | –         | Cap on the tower's tokens for a clip, before `overheadTokens`; use the model's own limit, e.g. 750 for gemma4 (0 = uncapped). |
+| `estimate.audio.maxAudioTokens`                 | –         | Cap on the tower's tokens for a clip, before `overheadTokens`; use the model's own limit, e.g. 750 for gemma4 (0 = no per-clip cap; negative rejected at startup; `estimate.maxMultimodalTokens` still bounds the request). |
 
 Image sizes and the video and audio headers are declared by the client, so the
-backend bounds what they can add: placeholders stop growing a request once its
-estimated stream reaches 1,048,576 (2^20) tokens, and any further image, video,
-or audio part keeps a single placeholder. This bound applies after the
-per-modality caps above and sits above the context window of current
-multimodal models.
+backend bounds what they can add. Placeholders stop growing a request once its
+multimodal assets reach `estimate.maxMultimodalTokens` (32768 by default), and
+any further image, video, or audio part keeps a single placeholder. This bound
+applies after the per-modality caps above. Independently, the estimated stream
+never grows past 1,048,576 (2^20) tokens, which bounds the memory the placeholder
+tokens themselves occupy.
 
 ## Failure mode
 
@@ -312,9 +314,10 @@ endpoint:
   prompt still run and take their no-token path.
 - After the open duration, one request renders with its normal budget while
   the others keep skipping. A timeout opens the circuit again with twice the
-  open duration, up to `maxOpenDuration`. Any other outcome closes it, and the
-  next trip opens it for `openDuration` again. The probe is a real request
-  because it carries the client's `Authorization` header.
+  open duration, up to `maxOpenDuration`. Caller cancellation keeps the
+  circuit half-open so the next admitted request probes. Any other outcome
+  closes it, and the next trip opens it for `openDuration` again. The probe is
+  a real request because it carries the client's `Authorization` header.
 - A render call admitted before the last state change, such as one in flight
   when the circuit opened, does not change the circuit when it completes.
 
@@ -561,7 +564,7 @@ across the eligible endpoint list.
 
 Each named token producer maintains its own endpoint set and balancing state.
 Its HTTP/1.1 transport retains up to 16 idle connections per endpoint, with no
-global idle-connection cap; idle connections expire after 90 seconds.
+global idle-connection cap; idle connections expire after 4 seconds.
 Alternative algorithms can be implemented in the tokenizer package through
 `endpointLoadBalancer` and registered in `endpointLoadBalancerFactories`.
 The picker supplies an independent snapshot without holding its endpoint lock;
@@ -633,7 +636,7 @@ client sent for either field are overridden. vLLM versions without these fields
 ignore them and return the tensors. The option is false by default and works
 with `vllm.url` and `vllm.endpointDiscovery`.
 
-A deployment-shaped config that pairs this with `precise-prefix-cache-producer` and `prefix-cache-scorer` is at [`test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml`](../../../../../../../test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml); the producer subscribes to each discovered endpoint's KV-event socket. The e2e variant at [`test/e2e/artifacts/config/sim-epp-tokenizer-vllm-http-config.yaml`](../../../../../../../test/e2e/artifacts/config/sim-epp-tokenizer-vllm-http-config.yaml) instead binds one socket the simulator publishes to (`kvEventsConfig.zmqEndpoint` with `allowUntrustedPublishers`), which is not a deployment setting.
+A deployment-shaped config that pairs this with `precise-prefix-cache-producer` and `prefix-cache-scorer` is at [`test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml`](../../../../../../../test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml); the producer subscribes to each discovered endpoint's KV-event socket.
 
 ## Live verification
 
