@@ -128,6 +128,22 @@ type SaturationDetector interface {
 	Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64
 }
 
+// CapacitySource names where a saturation detector resolved an endpoint's capacity from.
+type CapacitySource string
+
+const (
+	// CapacitySourceOverride is capacity set by a matched endpointOverrides entry.
+	CapacitySourceOverride CapacitySource = "override"
+	// CapacitySourceEngine is capacity derived from the serving engine's own configuration.
+	CapacitySourceEngine CapacitySource = "engine"
+	// CapacitySourceConfig is capacity the operator explicitly configured at the pool level.
+	CapacitySourceConfig CapacitySource = "config"
+	// CapacitySourceDefault is the detector's built-in default, used when no override
+	// matches, no capacity is explicitly configured, and the engine's configuration is
+	// unknown.
+	CapacitySourceDefault CapacitySource = "default"
+)
+
 // Pipeline stages named by WithSaturationStage.
 const (
 	SaturationStagePrefill = "prefill"
