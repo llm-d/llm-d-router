@@ -198,8 +198,8 @@ EPP contract does not establish parity for them.
 | `vllm.endpointDiscovery.contextLimitLabel` | unset | Label supplying a positive context capacity, optionally bounded by probes. |
 | `vllm.prefillOnly` | `false` | Use a one-token output budget only for rendering; see [Render-only output budget](#render-only-output-budget). |
 | `vllm.omitMMKwargs` | `false` | Ask vLLM to leave processed multimodal tensors out of render responses; see [Render responses without multimodal tensors](#render-responses-without-multimodal-tensors). |
-| `vllm.timeout`             | `5s`                    | Completions timeout and minimum Chat/Messages/Responses timeout.            |
-| `vllm.mmTimeout`           | `30s`                   | Chat/Messages/Responses timeout budget, including multimodal processing.     |
+| `vllm.timeout`             | `5s`                    | Completions timeout and minimum Chat/Messages/Responses timeout. Must be a positive duration. |
+| `vllm.mmTimeout`           | `30s`                   | Chat/Messages/Responses timeout budget, including multimodal processing. Must be a positive duration. |
 | `vllm.caCertPath`          | system CA pool          | PEM CA bundle for verifying the render endpoint when using `https://`.       |
 | `vllm.clientCertPath`      | –                       | Client certificate for mTLS with the render endpoint; requires `clientKeyPath`. |
 | `vllm.clientKeyPath`       | –                       | Client private key for mTLS; requires `clientCertPath`.                      |
