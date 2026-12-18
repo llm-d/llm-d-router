@@ -120,6 +120,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		testAddMappingOneToMany(t, ctx, index)
 	})
 
+	t.Run("AddMappingLargeMisaligned", func(t *testing.T) {
+		index := indexFactory(t)
+		testAddMappingLargeMisaligned(t, ctx, index)
+	})
+
 	t.Run("get_request_keys", func(t *testing.T) {
 		index := indexFactory(t)
 		testGetRequestKeys(t, ctx, index)
@@ -887,6 +892,67 @@ func testAddMappingOneToMany(t *testing.T, ctx context.Context, index Index) {
 	for _, rk := range requestKeys {
 		assert.Empty(t, result[rk], "request key %d should be empty after eviction", rk)
 	}
+}
+
+func testAddMappingLargeMisaligned(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	engineKeys := []BlockHash{101, 102, 103, 104}
+	requestKeys := make([]BlockHash, 33)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(9000 + i)
+	}
+	pod := []PodEntry{{PodIdentifier: "pod-misaligned", DeviceTier: "gpu"}}
+	geometry := EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}
+	require.NoError(t, index.Add(ctx, engineKeys, requestKeys, pod, geometry))
+
+	wantRanges := [][]BlockHash{
+		requestKeys[:8], requestKeys[8:16], requestKeys[16:24], requestKeys[24:],
+	}
+	assertMapping := func(keys []BlockHash) {
+		t.Helper()
+		got, err := index.GetRequestKeys(ctx, keys)
+		require.NoError(t, err)
+		require.Len(t, got, len(keys))
+		for i := range keys {
+			assert.Equal(t, wantRanges[i], got[i], "engine key %d", i)
+		}
+	}
+	assertMapping(engineKeys)
+
+	for i, offset := range []int{0, 16, 32, 48} {
+		from := i * 8
+		to := from + 8
+		if i == 3 {
+			to = len(requestKeys)
+		}
+		require.NoError(t, index.Add(ctx, engineKeys[i:i+1], requestKeys[from:to], pod,
+			EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: offset}))
+	}
+	assertMapping(engineKeys)
+
+	for i := 0; i < len(engineKeys)-1; i++ {
+		_, err := index.GetRequestKey(ctx, engineKeys[i])
+		assert.Error(t, err, "engine block %d ends inside a canonical block", i)
+	}
+	last, err := index.GetRequestKey(ctx, engineKeys[len(engineKeys)-1])
+	require.NoError(t, err)
+	assert.Equal(t, requestKeys[len(requestKeys)-1], last)
+
+	resident, err := index.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for _, key := range requestKeys {
+		require.Equal(t, pod, resident[key], "request key %s", key)
+	}
+
+	invalidKey, invalidRequestKey := BlockHash(9901), BlockHash(9902)
+	err = index.Add(ctx, []BlockHash{invalidKey}, []BlockHash{invalidRequestKey}, pod,
+		EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 16})
+	require.Error(t, err, "inconsistent geometry must not be mapped by key-count ratio")
+	resident, err = index.Lookup(ctx, []BlockHash{invalidRequestKey}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, resident[invalidRequestKey])
+	_, err = index.GetRequestKey(ctx, invalidKey)
+	assert.Error(t, err)
 }
 
 // testGetRequestKeys verifies the batch lookup returns every request key an

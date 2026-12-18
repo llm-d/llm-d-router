@@ -405,7 +405,8 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 // Add adds a set of engineKeys/requestKeys and their associated pod entries to the index backend.
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
-// When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
+// When engineKeys is non-nil, EngineGeometry maps by token positions when
+// provided; otherwise the mapping type is inferred from the array lengths.
 func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
@@ -430,12 +431,15 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	defer m.mu.Unlock()
 
 	// Build engine->request mappings when engine keys are provided.
-	// The ratio of array lengths determines the mapping type:
+	// With token geometry, ranges use token positions. Otherwise, the ratio
+	// of array lengths determines the mapping type:
 	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		m.setEngineMappings(engineKeys, requestKeys, geometry...)
+		if err := m.setEngineMappings(engineKeys, requestKeys, geometry...); err != nil {
+			return err
+		}
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys.
@@ -478,7 +482,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	return nil
 }
 
-// setEngineMappings stores the proportional engine-key mappings without
+// setEngineMappings stores engine-key mappings without
 // building the intermediate map. Distribution position i maps to engine key
 // i*len(engineKeys)/n and request key i*len(requestKeys)/n, both monotone in
 // i, so each engine key's request keys are one contiguous subslice of
@@ -492,18 +496,38 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 // key's run. Engine keys within one Add are distinct
 // (per-event block hashes are chained); a repeated engine key would keep
 // only its last run, where the map-based build accumulated all of them. The
-// caller holds mu.
-func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) {
+// caller holds mu. Large engine blocks with geometry use token-position ranges
+// directly so their mapping does not depend on event batching.
+func (m *InMemoryIndex) setEngineMappings(
+	engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry,
+) error {
 	e, r := len(engineKeys), len(requestKeys)
 	if e == 0 || r == 0 {
-		return
+		return nil
 	}
-	requestKeys = slices.Clone(requestKeys)
-	n := max(e, r)
+	if len(geometry) > 1 {
+		return fmt.Errorf("expected at most one engine geometry, got %d", len(geometry))
+	}
 	var sizes EngineGeometry
 	if len(geometry) > 0 {
 		sizes = geometry[0]
+		if err := sizes.validate(e, r); err != nil {
+			return err
+		}
 	}
+	requestKeys = slices.Clone(requestKeys)
+	if sizes.tokenGeometry() && sizes.BlockSize >= sizes.CanonicalBlockSize {
+		for i, engineKey := range engineKeys {
+			lo, hi := sizes.span(i)
+			rks := requestKeys[lo:hi:hi]
+			if !sizes.boundary(i) {
+				rks = append(slices.Clone(rks), EmptyBlockHash)
+			}
+			m.engineToRequestKeys.Add(engineKey, rks)
+		}
+		return nil
+	}
+	n := max(e, r)
 	for prev := 0; prev < n; {
 		pe := prev * e / n
 		next := prev + 1
@@ -525,6 +549,7 @@ func (m *InMemoryIndex) setEngineMappings(engineKeys, requestKeys []BlockHash, g
 		m.engineToRequestKeys.Add(engineKeys[pe], rks)
 		prev = next
 	}
+	return nil
 }
 
 // Evict removes keys and their associated pod entries from the index backend.

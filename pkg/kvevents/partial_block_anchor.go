@@ -25,8 +25,7 @@ import (
 )
 
 // anchorNode holds what a later store needs to continue the canonical hash
-// chain from any engine block of one BlockStored event whose engine blocks are
-// smaller than the canonical block.
+// chain from any engine block of one BlockStored event.
 type anchorNode struct {
 	// tokens are the event's tokens, blockSize per engine block, and engineKeys
 	// its engine keys.
@@ -41,6 +40,11 @@ type anchorNode struct {
 	head residual
 	// keys are the request keys of the canonical blocks completed by head and tokens.
 	keys []kvblock.BlockHash
+	// snapshots hold the bounded residual after each large engine block.
+	snapshots []residual
+	// dependencies records which engine blocks own request keys completed over
+	// residuals from earlier engine blocks.
+	dependencies []anchorDependency
 }
 
 // residual is a run of engine blocks that follows a canonical boundary and
@@ -54,13 +58,25 @@ type residual struct {
 	features   []*kvblock.BlockExtraFeatures
 }
 
+type anchorDependency struct {
+	requestKey kvblock.BlockHash
+	sourceKeys []kvblock.BlockHash
+	ownerKeys  []kvblock.BlockHash
+}
+
+type anchorDependencyRef struct {
+	sourceKey  kvblock.BlockHash
+	requestKey kvblock.BlockHash
+}
+
 // headBlocks returns how many of the event's leading engine blocks fall in the
 // canonical block that head starts, or 0 when the event does not complete it.
 func (n *anchorNode) headBlocks(canonicalBlockSize int) int {
-	if len(n.head.tokens) == 0 || len(n.keys) == 0 {
+	if len(n.head.tokens) == 0 || len(n.keys) == 0 || n.blockSize <= 0 {
 		return 0
 	}
-	return (canonicalBlockSize - len(n.head.tokens)) / n.blockSize
+	needed := canonicalBlockSize - len(n.head.tokens)
+	return min((needed+n.blockSize-1)/n.blockSize, len(n.engineKeys))
 }
 
 // anchorRef locates one engine block within its event.
@@ -74,6 +90,9 @@ type anchorRef struct {
 // does not hold the parent event's arrays.
 func (r anchorRef) resume(canonicalBlockSize int) residual {
 	n := r.node
+	if int(r.block) < len(n.snapshots) {
+		return n.snapshots[r.block]
+	}
 	blocks := int(r.block) + 1
 	end := blocks * n.blockSize
 	span := len(n.head.tokens) + end
@@ -139,6 +158,31 @@ func trimFeatures(features []*kvblock.BlockExtraFeatures) []*kvblock.BlockExtraF
 	return nil
 }
 
+func cloneResidual(r residual) residual {
+	r.tokens = slices.Clone(r.tokens)
+	r.engineKeys = slices.Clone(r.engineKeys)
+	r.features = cloneFeatures(r.features)
+	return r
+}
+
+func cloneFeatures(features []*kvblock.BlockExtraFeatures) []*kvblock.BlockExtraFeatures {
+	if features == nil {
+		return nil
+	}
+	cloned := make([]*kvblock.BlockExtraFeatures, len(features))
+	for i, feature := range features {
+		if feature == nil {
+			continue
+		}
+		copy := *feature
+		copy.MMHashes = slices.Clone(feature.MMHashes)
+		copy.MMOffsets = slices.Clone(feature.MMOffsets)
+		copy.MMLengths = slices.Clone(feature.MMLengths)
+		cloned[i] = &copy
+	}
+	return trimFeatures(cloned)
+}
+
 // podAnchors holds one pod's anchors.
 type podAnchors struct {
 	entries map[kvblock.BlockHash]anchorRef
@@ -146,7 +190,10 @@ type podAnchors struct {
 	// completed over it. Such a request key is mapped in the index from the
 	// later store's engine keys only, so removing the block has to evict it by
 	// request key.
-	dependents map[kvblock.BlockHash]map[kvblock.BlockHash]struct{}
+	dependents map[kvblock.BlockHash]map[kvblock.BlockHash]map[kvblock.BlockHash]struct{}
+	// ownerDependencies provides the reverse links needed to discard stale
+	// dependencies when either endpoint is released.
+	ownerDependencies map[kvblock.BlockHash]map[anchorDependencyRef]struct{}
 }
 
 // partialBlockAnchors maps each engine block of a sub-canonical store to its
@@ -198,19 +245,51 @@ func (a *partialBlockAnchors) record(podIdentifier string, node *anchorNode, can
 			pod.entries[key] = anchorRef{node: node, block: int32(i)} //#nosec G115 -- bounded by the event's block count
 		}
 	}
-	if node.headBlocks(canonicalBlockSize) == 0 {
-		return
+	dependencies := node.dependencies
+	if len(dependencies) == 0 && node.headBlocks(canonicalBlockSize) > 0 {
+		dependencies = []anchorDependency{{
+			requestKey: node.keys[0],
+			sourceKeys: node.head.engineKeys,
+			ownerKeys:  node.engineKeys[:node.headBlocks(canonicalBlockSize)],
+		}}
 	}
-	if pod.dependents == nil {
-		pod.dependents = make(map[kvblock.BlockHash]map[kvblock.BlockHash]struct{})
-	}
-	for _, key := range node.head.engineKeys {
-		requestKeys := pod.dependents[key]
-		if requestKeys == nil {
-			requestKeys = make(map[kvblock.BlockHash]struct{}, 1)
-			pod.dependents[key] = requestKeys
+	for _, dependency := range dependencies {
+		if pod.dependents == nil {
+			pod.dependents = make(map[kvblock.BlockHash]map[kvblock.BlockHash]map[kvblock.BlockHash]struct{})
 		}
-		requestKeys[node.keys[0]] = struct{}{}
+		for _, source := range dependency.sourceKeys {
+			owners := pod.dependents[source]
+			var matchingOwners []kvblock.BlockHash
+			for _, owner := range dependency.ownerKeys {
+				if _, ok := pod.entries[owner]; ok {
+					matchingOwners = append(matchingOwners, owner)
+				}
+			}
+			if len(matchingOwners) == 0 {
+				continue
+			}
+			if owners == nil {
+				owners = make(map[kvblock.BlockHash]map[kvblock.BlockHash]struct{})
+				pod.dependents[source] = owners
+			}
+			ownerKeys := owners[dependency.requestKey]
+			if ownerKeys == nil {
+				ownerKeys = make(map[kvblock.BlockHash]struct{})
+				owners[dependency.requestKey] = ownerKeys
+			}
+			for _, owner := range matchingOwners {
+				ownerKeys[owner] = struct{}{}
+				if pod.ownerDependencies == nil {
+					pod.ownerDependencies = make(map[kvblock.BlockHash]map[anchorDependencyRef]struct{})
+				}
+				refs := pod.ownerDependencies[owner]
+				if refs == nil {
+					refs = make(map[anchorDependencyRef]struct{})
+					pod.ownerDependencies[owner] = refs
+				}
+				refs[anchorDependencyRef{sourceKey: source, requestKey: dependency.requestKey}] = struct{}{}
+			}
+		}
 	}
 }
 
@@ -281,7 +360,7 @@ func (a *partialBlockAnchors) features(
 // blocks in evicted, which the caller evicts from the index for the event's
 // scope.
 func (a *partialBlockAnchors) remove(
-	podIdentifier string, modelSeed uint64, released, evicted []uint64, canonicalBlockSize int,
+	podIdentifier string, modelSeed uint64, released, evicted []uint64,
 ) []kvblock.BlockHash {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -303,25 +382,15 @@ func (a *partialBlockAnchors) remove(
 		}
 	}
 
-	// The blocks of one event are released together, so remembering the last
-	// node avoids forgetting its head once per block.
-	var lastForgotten *anchorNode
 	for _, hash := range released {
 		key := namespacedEngineKey(modelSeed, hash)
-		ref, ok := pod.entries[key]
+		_, ok := pod.entries[key]
 		if !ok {
 			continue
 		}
 		delete(pod.entries, key)
-		delete(pod.dependents, key)
-		// The request key this event completed over its head is mapped from its
-		// first engine blocks and leaves the index with them.
-		if n := ref.node; n != lastForgotten && int(ref.block) < n.headBlocks(canonicalBlockSize) {
-			for _, headKey := range n.head.engineKeys {
-				pod.forget(headKey, n.keys[0])
-			}
-			lastForgotten = n
-		}
+		pod.forgetOwner(key)
+		pod.forgetSource(key)
 	}
 	if len(pod.entries) == 0 {
 		delete(a.pods, podIdentifier)
@@ -330,13 +399,39 @@ func (a *partialBlockAnchors) remove(
 	return dependents
 }
 
-// forget drops requestKey from the dependents of engineKey.
-func (p *podAnchors) forget(engineKey, requestKey kvblock.BlockHash) {
-	requestKeys := p.dependents[engineKey]
-	delete(requestKeys, requestKey)
-	if len(requestKeys) == 0 {
-		delete(p.dependents, engineKey)
+// forgetOwner drops every dependency held by an engine block that is released.
+func (p *podAnchors) forgetOwner(ownerKey kvblock.BlockHash) {
+	for ref := range p.ownerDependencies[ownerKey] {
+		p.forgetDependency(ref.sourceKey, ref.requestKey, ownerKey)
 	}
+	delete(p.ownerDependencies, ownerKey)
+}
+
+// forgetSource drops every dependency that requires a released engine block.
+func (p *podAnchors) forgetSource(sourceKey kvblock.BlockHash) {
+	for requestKey, owners := range p.dependents[sourceKey] {
+		for ownerKey := range owners {
+			refs := p.ownerDependencies[ownerKey]
+			delete(refs, anchorDependencyRef{sourceKey: sourceKey, requestKey: requestKey})
+			if len(refs) == 0 {
+				delete(p.ownerDependencies, ownerKey)
+			}
+		}
+	}
+	delete(p.dependents, sourceKey)
+}
+
+func (p *podAnchors) forgetDependency(sourceKey, requestKey, ownerKey kvblock.BlockHash) {
+	requestKeys := p.dependents[sourceKey]
+	owners := requestKeys[requestKey]
+	delete(owners, ownerKey)
+	if len(owners) == 0 {
+		delete(requestKeys, requestKey)
+	}
+	if len(requestKeys) == 0 {
+		delete(p.dependents, sourceKey)
+	}
+	delete(p.ownerDependencies[ownerKey], anchorDependencyRef{sourceKey: sourceKey, requestKey: requestKey})
 }
 
 func (a *partialBlockAnchors) clear(podIdentifier string) {

@@ -94,6 +94,287 @@ func processStores(t *testing.T, pool *Pool, events ...GenericEvent) {
 	pool.processEventBatch(ctx, &EventBatch{Events: events}, "pod-a", anchorTestModel)
 }
 
+const (
+	misalignedEngineBlockSize = 528
+	misalignedEngineHashBase  = uint64(7000)
+)
+
+func misalignedEngineKeys() []uint64 {
+	return []uint64{
+		misalignedEngineHashBase,
+		misalignedEngineHashBase + 1,
+		misalignedEngineHashBase + 2,
+		misalignedEngineHashBase + 3,
+	}
+}
+
+func storeMisalignedBlocks(
+	t *testing.T, pool *Pool, pod string, tokens []uint32, from, to int, oneEvent bool,
+) {
+	t.Helper()
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	hashes := misalignedEngineKeys()
+	if oneEvent {
+		parent := uint64(0)
+		if from > 0 {
+			parent = hashes[from-1]
+		}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: hashes[from:to],
+			Tokens:      tokens[from*misalignedEngineBlockSize : to*misalignedEngineBlockSize],
+			ParentHash:  parent,
+			BlockSize:   misalignedEngineBlockSize,
+		}}}, pod, anchorTestModel)
+		return
+	}
+	for i := from; i < to; i++ {
+		parent := uint64(0)
+		if i > 0 {
+			parent = hashes[i-1]
+		}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: []uint64{hashes[i]},
+			Tokens:      tokens[i*misalignedEngineBlockSize : (i+1)*misalignedEngineBlockSize],
+			ParentHash:  parent,
+			BlockSize:   misalignedEngineBlockSize,
+		}}}, pod, anchorTestModel)
+	}
+}
+
+func assertMisalignedPrefix(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor,
+	tokens []uint32, pod string,
+) []kvblock.BlockHash {
+	t.Helper()
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	require.Len(t, requestKeys, len(tokens)/64)
+
+	hits, err := idx.Lookup(context.Background(), requestKeys, nil)
+	require.NoError(t, err)
+	for _, key := range requestKeys {
+		require.Contains(t, hits[key], kvblock.PodEntry{PodIdentifier: pod, DeviceTier: defaultEventSourceDeviceTier})
+	}
+	return requestKeys
+}
+
+func TestMisalignedLargeEngineBlocksRestoreAllCanonicalMatches(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(misalignedEngineBlockSize * 4)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 4, false)
+
+	requestKeys := assertMisalignedPrefix(t, idx, tp, tokens, "pod-a")
+	stats := idx.(*kvblock.InMemoryIndex).Stats()
+	require.Equal(t, 33, stats.ResidentKeys)
+	require.Equal(t, 4, stats.EngineMappings)
+
+	engineKeys := misalignedEngineKeys()
+	namespaced := make([]kvblock.BlockHash, len(engineKeys))
+	for i, key := range engineKeys {
+		namespaced[i] = ModelEngineKey(anchorTestModel, key)
+	}
+	groups, err := idx.GetRequestKeys(context.Background(), namespaced)
+	require.NoError(t, err)
+	wantRanges := [][]kvblock.BlockHash{
+		requestKeys[:8], requestKeys[8:16], requestKeys[16:24], requestKeys[24:],
+	}
+	require.Len(t, groups, 4)
+	for i := range groups {
+		assert.Equal(t, wantRanges[i], groups[i], "engine key range %d", i)
+	}
+}
+
+func TestMisalignedLargeEngineBlocksOneEventHasSameRanges(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(misalignedEngineBlockSize * 4)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 4, true)
+
+	requestKeys := assertMisalignedPrefix(t, idx, tp, tokens, "pod-a")
+	stats := idx.(*kvblock.InMemoryIndex).Stats()
+	require.Equal(t, 33, stats.ResidentKeys)
+	require.Equal(t, 4, stats.EngineMappings)
+
+	namespaced := make([]kvblock.BlockHash, 4)
+	for i, key := range misalignedEngineKeys() {
+		namespaced[i] = ModelEngineKey(anchorTestModel, key)
+	}
+	groups, err := idx.GetRequestKeys(context.Background(), namespaced)
+	require.NoError(t, err)
+	wantRanges := [][]kvblock.BlockHash{
+		requestKeys[:8], requestKeys[8:16], requestKeys[16:24], requestKeys[24:],
+	}
+	for i := range groups {
+		assert.Equal(t, wantRanges[i], groups[i], "engine key range %d", i)
+	}
+}
+
+func TestMisalignedDifferentEventShapesPreserveOtherPodAfterRemoval(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(misalignedEngineBlockSize * 4)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 4, true)
+	storeMisalignedBlocks(t, pool, "pod-b", tokens, 0, 4, false)
+
+	requestKeys := assertMisalignedPrefix(t, idx, tp, tokens, "pod-a")
+	assertMisalignedPrefix(t, idx, tp, tokens, "pod-b")
+	pool.processEventBatch(logging.NewTestLoggerIntoContext(context.Background()),
+		&EventBatch{Events: []GenericEvent{&BlockRemovedEvent{BlockHashes: misalignedEngineKeys()}}},
+		"pod-a", anchorTestModel)
+
+	hits, err := idx.Lookup(context.Background(), requestKeys, nil)
+	require.NoError(t, err)
+	podBHits := 0
+	for _, key := range requestKeys {
+		var hasA, hasB bool
+		for _, entry := range hits[key] {
+			hasA = hasA || entry.PodIdentifier == "pod-a"
+			hasB = hasB || entry.PodIdentifier == "pod-b"
+		}
+		assert.False(t, hasA, "removed pod A still has request key %s", key)
+		if hasB {
+			podBHits++
+		}
+	}
+	assert.Equal(t, 33, podBHits)
+	assert.False(t, pool.anchors.hasPod("pod-a"))
+	assert.True(t, pool.anchors.hasPod("pod-b"))
+	stats := idx.(*kvblock.InMemoryIndex).Stats()
+	assert.Equal(t, 33, stats.ResidentKeys)
+}
+
+func TestMisalignedParentRemovalEvictsDependentRequestKey(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(misalignedEngineBlockSize * 2)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 1, false)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 1, 2, false)
+	storeMisalignedBlocks(t, pool, "pod-b", tokens, 0, 2, true)
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 16)
+	pool.processEventBatch(logging.NewTestLoggerIntoContext(context.Background()),
+		&EventBatch{Events: []GenericEvent{&BlockRemovedEvent{
+			BlockHashes: []uint64{misalignedEngineHashBase},
+		}}}, "pod-a", anchorTestModel)
+
+	for i, key := range requestKeys {
+		hits, err := idx.Lookup(context.Background(), []kvblock.BlockHash{key}, nil)
+		require.NoError(t, err)
+		var hasA, hasB bool
+		for _, entry := range hits[key] {
+			hasA = hasA || entry.PodIdentifier == "pod-a"
+			hasB = hasB || entry.PodIdentifier == "pod-b"
+		}
+		assert.True(t, hasB, "pod B lost request key %d", i)
+		if i <= 8 {
+			assert.False(t, hasA, "dependent or parent request key %d remained for pod A", i)
+		} else {
+			assert.True(t, hasA, "unrelated request key %d was evicted for pod A", i)
+		}
+	}
+	assert.Empty(t, pool.anchors.pods["pod-a"].dependents)
+}
+
+func TestMisalignedParentResolutionIsSafe(t *testing.T) {
+	t.Run("missing interior anchor is skipped", func(t *testing.T) {
+		first, idx, tp := newTestPool(t, 64)
+		tokens := makeTokens(misalignedEngineBlockSize * 2)
+		storeMisalignedBlocks(t, first, "pod-a", tokens, 0, 1, false)
+
+		restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+		require.NoError(t, err)
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(""), reasonUnresolvedMisalignedParent)
+		before := counterValue(t, skipped)
+		storeMisalignedBlocks(t, restarted, "pod-a", tokens, 1, 2, false)
+		assert.Equal(t, 1.0, counterValue(t, skipped)-before)
+
+		child := ModelEngineKey(anchorTestModel, misalignedEngineHashBase+1)
+		groups, err := idx.GetRequestKeys(context.Background(), []kvblock.BlockHash{child})
+		require.NoError(t, err)
+		assert.Empty(t, groups[0])
+	})
+
+	t.Run("missing boundary anchor resumes from index", func(t *testing.T) {
+		first, idx, tp := newTestPool(t, 64)
+		tokens := makeTokens(misalignedEngineBlockSize * 5)
+		storeMisalignedBlocks(t, first, "pod-a", tokens, 0, 4, true)
+
+		restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+		require.NoError(t, err)
+		lastHash := misalignedEngineHashBase + 3
+		restarted.processEventBatch(logging.NewTestLoggerIntoContext(context.Background()),
+			&EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes: []uint64{misalignedEngineHashBase + 4},
+				Tokens:      tokens[4*misalignedEngineBlockSize:],
+				ParentHash:  lastHash,
+				BlockSize:   misalignedEngineBlockSize,
+			}}}, "pod-a", anchorTestModel)
+
+		requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+		require.NoError(t, err)
+		require.Len(t, requestKeys, 41)
+		hits, err := idx.Lookup(context.Background(), requestKeys, nil)
+		require.NoError(t, err)
+		for _, key := range requestKeys {
+			require.True(t, slices.ContainsFunc(hits[key], func(entry kvblock.PodEntry) bool {
+				return entry.PodIdentifier == "pod-a"
+			}), "request key %s", key)
+		}
+	})
+
+	t.Run("parent block size mismatch is skipped", func(t *testing.T) {
+		pool, idx, _ := newTestPool(t, 64)
+		tokens := makeTokens(misalignedEngineBlockSize + 520)
+		storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 1, false)
+
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(""), reasonUnresolvedMisalignedParent)
+		before := counterValue(t, skipped)
+		pool.processEventBatch(logging.NewTestLoggerIntoContext(context.Background()),
+			&EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes: []uint64{misalignedEngineHashBase + 10},
+				Tokens:      tokens[misalignedEngineBlockSize:],
+				ParentHash:  misalignedEngineHashBase,
+				BlockSize:   520,
+			}}}, "pod-a", anchorTestModel)
+		assert.Equal(t, 1.0, counterValue(t, skipped)-before)
+
+		child := ModelEngineKey(anchorTestModel, misalignedEngineHashBase+10)
+		groups, err := idx.GetRequestKeys(context.Background(), []kvblock.BlockHash{child})
+		require.NoError(t, err)
+		assert.Empty(t, groups[0])
+	})
+}
+
+func TestMisalignedLargeEngineBlocksCanonical16Control(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	tokens := makeTokens(misalignedEngineBlockSize * 4)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 4, false)
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 132)
+	hits, err := idx.Lookup(context.Background(), requestKeys, nil)
+	require.NoError(t, err)
+	for _, key := range requestKeys {
+		require.True(t, slices.ContainsFunc(hits[key], func(entry kvblock.PodEntry) bool {
+			return entry.PodIdentifier == "pod-a"
+		}), "request key %s", key)
+	}
+}
+
+func TestMisalignedChildResumesFromEarlierBlockInEvent(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(misalignedEngineBlockSize * 3)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 0, 2, true)
+	storeMisalignedBlocks(t, pool, "pod-a", tokens, 2, 3, false)
+
+	requestKeys := assertMisalignedPrefix(t, idx, tp, tokens, "pod-a")
+	require.Len(t, requestKeys, 24)
+	stats := idx.(*kvblock.InMemoryIndex).Stats()
+	assert.Equal(t, 24, stats.ResidentKeys)
+	assert.Equal(t, 3, stats.EngineMappings)
+}
+
 func TestSubCanonicalStores_MultiTurnChain(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -375,7 +656,7 @@ func TestPartialBlockAnchors_PodCountFollowsThePods(t *testing.T) {
 	assert.True(t, anchors.hasPod("pod-b"))
 	assert.EqualValues(t, 1, anchors.podCount.Load())
 
-	anchors.remove("pod-b", 1, []uint64{7}, nil, 16)
+	anchors.remove("pod-b", 1, []uint64{7}, nil)
 	assert.False(t, anchors.hasPod("pod-b"))
 	assert.Zero(t, anchors.podCount.Load())
 }
@@ -714,8 +995,8 @@ func TestSubCanonicalStores_RandomizedTiers(t *testing.T) {
 								wholeBlockHeld := heldOn(tier, engineBlocks)
 								neverRemoved := !slices.ContainsFunc(engineBlocks, func(h uint64) bool { return removed[tier][h] })
 								if indexed && !wholeBlockHeld {
-									t.Fatalf("sequence %d step %d: node %d block %d is indexed on %s without its engine blocks",
-										sequence, step, nodeIndex, block, tier)
+									t.Fatalf("sequence %d step %d: node %d block %d is indexed on %s without its engine blocks %v\n%s",
+										sequence, step, nodeIndex, block, tier, engineBlocks, strings.Join(opsLog, "\n"))
 								}
 								if !indexed && wholeBlockHeld && neverRemoved {
 									t.Fatalf("sequence %d step %d: node %d block %d is held on %s and not indexed (blocks %v)\n%s",
