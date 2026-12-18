@@ -40,7 +40,7 @@ type renderCapability struct {
 	refreshed time.Time
 }
 
-// eligible is called with the picker read lock held.
+// eligible is called with the picker lock held.
 func (p *discoveredEndpointPicker) eligible(c *renderCapability, now time.Time) bool {
 	limit := c.declared
 	if p.config.DiscoverModelLimits {
