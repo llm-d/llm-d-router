@@ -311,6 +311,7 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | `agent-lineage` | Local only | Maintains a bounded TTL map of session-to-parent lineage links per tenant in process memory. |
 | `thunder-agent` | Local only | Tracks per-pod agentic session bindings and KV-cache token footprints (including idle sessions) in process memory. |
 | `endpoint-health-filter` | Local only | Tracks per-endpoint poll failure counts, response failure counts, stall timers, and ejection windows in process memory. |
+| `retry-avoidance-filter` | Local only | A retry avoids a failed endpoint only on the replica that recorded the failure. |
 
 ### Disambiguation: Redis Roles and P2P Terminology
 
