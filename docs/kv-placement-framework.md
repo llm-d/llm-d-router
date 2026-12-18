@@ -34,7 +34,7 @@ vLLM accepts KV hints on a request. The hints travel in the KV hint envelope, th
 | vLLM storage tiers (file system, object store) | None. The engine moves blocks to and from storage on its own. | |
 | A secondary tier behind vLLM | `kv.fetch`, `kv.evict_on_fetch`, `kv.prefetch`, `kv.move`, `kv.no_retain`, `kv.invalidate`. vLLM forwards these untouched (vLLM #53624). | Implemented by at least one secondary tier. vLLM needs no change for them, since it only forwards. |
 | vLLM GPU memory | `vllm.set_priority`, `vllm.clear_priority`. The contract also allows CPU and storage. | Open (vLLM #59714). vLLM #38514 implements them for GPU memory, and it is open too. |
-| SGLang | No `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. | |
+| SGLang | No `cpu.*` actions. Only its storage backend for one secondary tier reads hints, and only `kv.fetch`. GPU memory can evict by request priority. That priority is set on the request, not by a hint. | GPU pin and storage prefetch with no request are proposed (SGLang #45189, #54180). |
 | Shared node pool (llm-d #3047) | None. The pool is another place blocks can land. | Proposed |
 
 Every tier above that exists today reports its blocks through KV events. So the router can see SGLang's blocks, but it cannot retain or invalidate them with hints today.
@@ -42,9 +42,9 @@ Every tier above that exists today reports its blocks through KV events. So the 
 - **A CPU-tier lease protects blocks from eviction for a time to live.** It carries no priority. `cpu.retain` grants a lease. `cpu.release` clears the lease and leaves the blocks to normal eviction. `cpu.invalidate` drops the blocks.
 - **A secondary tier is a KV store that a deployment adds behind the engine's CPU offload.** vLLM does not act on `kv.*` actions itself.
 - **Each `vllm.*` hint names blocks, a priority, a time to live and a tier.**
-- **Two names need care.** On a secondary tier, `kv.prefetch` sends blocks to another location. An open vLLM PR (#70499) uses the same name for loading an engine's own blocks from its CPU tier into its GPU. Retention exists as `cpu.retain` today and as the proposed `vllm.set_priority`.
+- **Two names need care.** On a secondary tier, `kv.prefetch` sends blocks to another location. An open vLLM PR (#70499, RFC #72810) uses the same name for loading an engine's own blocks from its CPU tier into its GPU. Retention exists as `cpu.retain` today and as the proposed `vllm.set_priority`.
 
-Hints arrive only on a request today. Nothing on llm-d-router main writes `kv_hints` yet. llm-d-router #4303 is open and would be the first.
+Hints arrive only on a request today. Both engines have open proposals for hints with no request: vLLM #57103 and SGLang #45189. Nothing on llm-d-router main writes `kv_hints` yet. llm-d-router #4303 is open and would be the first.
 
 Three more things exist or are proposed outside the hints:
 
@@ -348,10 +348,12 @@ Proposed sizing, to be confirmed with owners:
 * vLLM #53624: secondary-tier KV hint envelope adapter
 * vLLM #69888: CPU offloading tier, best-effort KV hint retention (RFC)
 * vLLM #70151 / #71189: CPU-tier retention leases and invalidate
-* vLLM #70499: `kv.prefetch` from an engine's CPU tier into its GPU (open)
+* vLLM #72810 / #70499: `kv.prefetch` from an engine's CPU tier into its GPU (RFC and PR, open)
 * vLLM #71018: lossless JSON forms (`payload_json`) for gRPC `Struct` fields, fixing 64-bit `block_hashes` (bug #68216)
 * vLLM #68331: generic control RPC channel (`POST /v1/kv_connector/rpc`)
 * vLLM #59714 / #38514: `vllm.set_priority` hint contract, and priority-based retention in GPU memory (open)
+* vLLM #57103: Programmable KV Cache, with hints that can arrive with no request (RFC, open)
+* SGLang #45189 / #57065 / #54180: session-aware KV orchestration, engine control plane, GPU pin and storage prefetch (RFC and PRs, open)
 * llm-d guide: tiered prefix cache
 * llm-d-router #1979: session-centric prefix-cache affinity and KV-lifecycle orchestration (RFC)
 * llm-d-router #2273: cost-aware P2P KV pulls and KV leases
