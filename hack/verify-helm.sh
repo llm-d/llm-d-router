@@ -17,6 +17,7 @@
 SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
+AGENTGATEWAY_VERSION="${AGENTGATEWAY_VERSION:-v1.8.1}"
 GIE_VERSION="${GIE_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api-inference-extension" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 : "${GATEWAY_API_VERSION:?not set and not found in go.mod}" "${GIE_VERSION:?not set and not found in go.mod}"
 HELM="${HELM:-${SCRIPT_ROOT}/bin/helm}"
@@ -46,6 +47,8 @@ fetch_crds "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/refs/t
 # GKE CRD
 fetch_crds "https://raw.githubusercontent.com/GoogleCloudPlatform/gke-gateway-api/refs/tags/${GKE_GATEWAY_API_VERSION}/config/crd/networking.gke.io_gcpbackendpolicies.yaml"
 fetch_crds "https://raw.githubusercontent.com/GoogleCloudPlatform/gke-gateway-api/refs/tags/${GKE_GATEWAY_API_VERSION}/config/crd/networking.gke.io_healthcheckpolicies.yaml"
+# agentgateway CRD
+fetch_crds "https://raw.githubusercontent.com/agentgateway/agentgateway/refs/tags/${AGENTGATEWAY_VERSION}/controller/install/helm/agentgateway-crds/files/crds/agentgateway.dev_agentgatewaypolicies.yaml"
 
 # Read the first argument, default to "ci" if not provided
 MODE=${1:-ci}
@@ -67,6 +70,8 @@ test_cases_llm_d_router_gateway["basic"]="--set router.modelServers.matchLabels.
 test_cases_llm_d_router_gateway["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
 test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
 test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["agentgateway-provider"]="--set provider.name=agentgateway --set router.modelServers.matchLabels.app=llm-instance-gateway"
+test_cases_llm_d_router_gateway["agentgateway-provider-timeout"]="--set provider.name=agentgateway --set provider.agentgateway.endpointPickerTimeout=900s --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -111,6 +116,25 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
     echo "Kubectl validation failed for test: ${key}"
     exit 1
   fi
+
+  agw_yaml="${output_dir}/llm-d-router-gateway/templates/agentgateway.yaml"
+  case "${key}" in
+    agentgateway-provider|agentgateway-provider-timeout)
+      want_timeout=300s
+      [ "${key}" == "agentgateway-provider-timeout" ] && want_timeout=900s
+      if ! grep -q "kind: AgentgatewayPolicy" "${agw_yaml}" || ! grep -q "requestTimeout: \"${want_timeout}\"" "${agw_yaml}" \
+        || [ "$(${YQ} '.spec.targetRefs[0].name' "${agw_yaml}")" != "$(${YQ} 'select(.kind == "InferencePool") | .spec.endpointPickerRef.name' "${output_dir}/llm-d-router-gateway/templates/epp.yaml")" ]; then
+        echo "Validation failed: AgentgatewayPolicy with requestTimeout ${want_timeout} on the InferencePool's endpoint picker Service not rendered for test: ${key}"
+        exit 1
+      fi
+      ;;
+    *)
+      if [ -e "${agw_yaml}" ]; then
+        echo "Validation failed: AgentgatewayPolicy rendered without provider.name=agentgateway for test: ${key}"
+        exit 1
+      fi
+      ;;
+  esac
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
     epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
@@ -253,6 +277,15 @@ for bad_digest in "sha256:abc" "sha256:0123456789ABCDEF0123456789abcdef012345678
   if ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway \
       --set router.epp.image.digest="${bad_digest}" > /dev/null 2>&1; then
     echo "Invalid router.epp.image.digest ${bad_digest} rendered without an error"
+    exit 1
+  fi
+done
+
+echo "Verifying an invalid agentgateway endpoint picker timeout fails the render..."
+for bad_timeout in "" "300" "0s" "0m0s" "1.5h" "five minutes"; do
+  if ${HELM} template ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set router.modelServers.matchLabels.app=llm-instance-gateway \
+      --set provider.name=agentgateway --set-string provider.agentgateway.endpointPickerTimeout="${bad_timeout}" > /dev/null 2>&1; then
+    echo "Invalid provider.agentgateway.endpointPickerTimeout '${bad_timeout}' rendered without an error"
     exit 1
   fi
 done

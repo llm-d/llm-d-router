@@ -110,7 +110,7 @@ To deploy provider-specific resources (like health check policies or destination
 ```bash
 helm install vllm-qwen3-32b ./config/charts/llm-d-router-gateway \
   --set router.modelServers.matchLabels.app=vllm-qwen3-32b \
-  --set provider.name=gke # Options: [none, gke, istio]
+  --set provider.name=gke # Options: [none, agentgateway, gke, istio]
 ```
 ---
 
@@ -1035,7 +1035,8 @@ Configures routing policies, target Gateway interfaces, and priority objectives 
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `provider.name` | Name of Gateway implementation. Options: `[none, gke, istio]`. | `none` |
+| `provider.name` | Name of Gateway implementation. Options: `[none, agentgateway, gke, istio]`. | `none` |
+| `provider.agentgateway.endpointPickerTimeout` | `requestTimeout` of the `AgentgatewayPolicy` on the EPP Service: how long agentgateway waits for EPP to answer a request (its own default is 10s). Raise it above the longest time EPP can hold a request in its flow-control queue. Takes effect with agentgateway v1.8.0 or later. | `300s` |
 | `provider.istio.destinationRule.host` | Custom host value for Istio DestinationRule. | `""` |
 | `provider.istio.destinationRule.trafficPolicy.connectionPool` | Connection pool settings for Istio DestinationRule. | `{}` |
 | `provider.gke.backendTimeoutSec` | `timeoutSec` of the `GCPBackendPolicy`. Raise it above the longest time EPP can hold a request in its flow-control queue. | `300` |
