@@ -490,6 +490,11 @@ type ChatCompletionsRequest struct {
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
 
+func (r *ChatCompletionsRequest) UnmarshalJSON(data []byte) error {
+	type chatCompletionsRequest ChatCompletionsRequest
+	return jsonv2.Unmarshal(data, (*chatCompletionsRequest)(r), exactCaseOptions)
+}
+
 func (r *ChatCompletionsRequest) String() string {
 	if r == nil {
 		return nilStr
@@ -1143,6 +1148,11 @@ type Message struct {
 	ToolCalls []any `json:"tool_calls,omitempty"`
 }
 
+func (m *Message) UnmarshalJSON(data []byte) error {
+	type message Message
+	return jsonv2.Unmarshal(data, (*message)(m), exactCaseOptions)
+}
+
 type Content struct {
 	Raw        string
 	Structured []ContentBlock
@@ -1174,7 +1184,7 @@ type VideoBlock struct {
 	URL string `json:"url,omitempty"`
 }
 
-// exactCaseOptions make encoding/json/v2 read the keys of a chat content part
+// exactCaseOptions make encoding/json/v2 read chat request keys
 // the way vLLM does: with exact case (the v2 default), the last of duplicate
 // keys winning, and invalid UTF-8 accepted as encoding/json accepts it.
 var exactCaseOptions = jsonv2.JoinOptions(

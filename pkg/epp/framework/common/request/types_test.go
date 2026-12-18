@@ -139,6 +139,44 @@ func TestPrompt_UnmarshalJSON(t *testing.T) {
 	}
 }
 
+func TestChatCompletionsRequest_UnmarshalJSON(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		want  ChatCompletionsRequest
+	}{
+		{name: "case_variants", input: `{"messages":[{"role":"user","content":"hi"}],"Messages":[],"cache_salt":"a","Cache_Salt":"b","tools":[{}],"Tools":[]}`, want: ChatCompletionsRequest{Messages: []Message{{Role: "user", Content: Content{Raw: "hi"}}}, CacheSalt: "a", Tools: []json.RawMessage{json.RawMessage(`{}`)}}},
+		{name: "variants_only", input: `{"Messages":[],"Cache_Salt":"b","Tools":[{}]}`},
+		{name: "duplicate_keys", input: `{"cache_salt":"a","cache_salt":"b"}`, want: ChatCompletionsRequest{CacheSalt: "b"}},
+		{name: "invalid_utf8", input: "{\"cache_salt\":\"a\xffb\"}", want: ChatCompletionsRequest{CacheSalt: "a\uFFFDb"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got ChatCompletionsRequest
+			require.NoError(t, json.Unmarshal([]byte(tt.input), &got))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMessage_UnmarshalJSON(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		want  Message
+	}{
+		{name: "case_variants", input: `{"role":"user","Role":"assistant","content":"hi","Content":"injected"}`, want: Message{Role: "user", Content: Content{Raw: "hi"}}},
+		{name: "variants_only", input: `{"Role":"assistant","Content":"injected"}`},
+		{name: "duplicate_keys", input: `{"content":"a","content":"b"}`, want: Message{Content: Content{Raw: "b"}}},
+		{name: "invalid_utf8", input: "{\"content\":\"a\xffb\"}", want: Message{Content: Content{Raw: "a\uFFFDb"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got Message
+			require.NoError(t, json.Unmarshal([]byte(tt.input), &got))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestContent_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		name    string
