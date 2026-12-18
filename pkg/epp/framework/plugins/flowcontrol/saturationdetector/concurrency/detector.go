@@ -39,6 +39,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -62,7 +63,9 @@ func ConcurrencyDetectorFactory(
 	if err != nil {
 		return nil, err
 	}
-	return newDetector(name, *cfg, log.FromContext(handle.Context())), nil
+	d := newDetector(name, *cfg, log.FromContext(handle.Context()))
+	d.handle = handle
+	return d, nil
 }
 
 var (
@@ -82,6 +85,7 @@ type detector struct {
 	dispatchReservations         sync.Map
 	pendingDispatches            atomic.Int64
 	peers                        atomic.Pointer[peerSource]
+	handle                       fwkplugin.Handle
 }
 
 type peerSource struct{ flowcontrol.PeerDemand }
@@ -182,11 +186,25 @@ func (d *detector) ReserveDispatch(requestID string) bool {
 // SetPeerDemand implements flowcontrol.PeerDemandConsumer. Requests a peer replica released from its queue and
 // has not placed yet count as pending dispatches, since no endpoint shows them until the peer places them.
 func (d *detector) SetPeerDemand(peers flowcontrol.PeerDemand) {
-	if peers == nil {
+	if peers == nil || d.inFlightLoadIsLocal() {
 		d.peers.Store(nil)
 		return
 	}
 	d.peers.Store(&peerSource{peers})
+}
+
+// inFlightLoadIsLocal reports whether the in-flight load producer opted out of cross-replica sync. Its counts then
+// hold no request a peer placed, so a request a peer has not placed yet does not count either.
+func (d *detector) inFlightLoadIsLocal() bool {
+	if d.handle == nil {
+		return false
+	}
+	name := d.config.inFlightLoadProducerName
+	if name == "" {
+		name = inflightloadconstants.InFlightLoadProducerType
+	}
+	producer, ok := d.handle.Plugin(name).(datalayer.CrossReplicaContributor)
+	return ok && producer.CrossReplicaState().SyncDisabled
 }
 
 // ReleaseDispatch removes a dispatch reservation. Duplicate and unknown releases are no-ops.

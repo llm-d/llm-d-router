@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,6 +41,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -526,6 +528,47 @@ func TestDetector_NilPeerViewClearsThePeers(t *testing.T) {
 	d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
 	d.SetPeerDemand(nil)
 	require.InDelta(t, 2.0/8, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+}
+
+func TestDetector_LocalInFlightLoadIgnoresPeerDispatches(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		producerName   string
+		producerParams string
+		detectorParams string
+		want           float64
+	}{
+		{name: "synced_producer_counts_peer_dispatches", producerName: "inflight-load-producer",
+			producerParams: `{}`, detectorParams: `{"maxConcurrency":8}`, want: 5.0 / 8},
+		{name: "local_producer_ignores_peer_dispatches", producerName: "inflight-load-producer",
+			producerParams: `{"syncCrossReplicaState":false}`, detectorParams: `{"maxConcurrency":8}`, want: 2.0 / 8},
+		{name: "named_local_producer_ignores_peer_dispatches", producerName: "local-load",
+			producerParams: `{"syncCrossReplicaState":false}`,
+			detectorParams: `{"maxConcurrency":8,"inFlightLoadProducerName":"local-load"}`, want: 2.0 / 8},
+		{name: "missing_producer_counts_peer_dispatches", producerName: "local-load",
+			producerParams: `{"syncCrossReplicaState":false}`,
+			detectorParams: `{"maxConcurrency":8,"inFlightLoadProducerName":"other"}`, want: 5.0 / 8},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			handle := fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+			p, err := ConcurrencyDetectorFactory("test", fwkplugin.StrictDecoder([]byte(tc.detectorParams)), handle)
+			require.NoError(t, err)
+			d := p.(*detector)
+			// The runner adds default producers to the handle after it instantiates the detector.
+			producer, err := inflightload.InFlightLoadProducerFactory(tc.producerName, fwkplugin.StrictDecoder([]byte(tc.producerParams)), handle)
+			require.NoError(t, err)
+			handle.AddPlugin(tc.producerName, producer)
+			d.ReserveDispatch("local-1")
+			d.ReserveDispatch("local-2")
+			d.SetPeerDemand(&fakePeers{dispatching: 3, current: true})
+			endpoint := newFakeEndpoint(newLocalRegistry(), "endpoint-a")
+			require.InDelta(t, tc.want, d.Saturation(context.Background(), []datalayer.Endpoint{endpoint}), 1e-6)
+		})
+	}
 }
 
 // TestDetector_Lifecycle verifies the full state transition cycle.
