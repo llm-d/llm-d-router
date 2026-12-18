@@ -15,13 +15,13 @@ limitations under the License.
 */
 
 // Package enginecapacity provides a datalayer plugin that stamps each endpoint
-// with an EngineCapacity attribute carrying the concurrency limits the serving
-// engine was configured with.
+// with an EngineCapacity attribute carrying the request concurrency limit the
+// serving engine was configured with.
 //
-// The limits are parsed from the pod's serving container command line
-// (--max-num-seqs, --max-num-batched-tokens) at Pod notification time and
-// cached per pod. An engine whose command line sets neither limit yields no
-// attribute, and consumers keep their configured capacity.
+// The limit is parsed from the pod's serving container command line
+// (--max-num-seqs) at Pod notification time and cached per pod. An engine whose
+// command line does not set it yields no attribute, and consumers keep their
+// configured capacity.
 package enginecapacity
 
 import (
@@ -231,9 +231,7 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 // parsePodEngineCapacity extracts the engine's request concurrency limit
 // (--max-num-seqs) from the pod's containers. The first container whose
 // command line sets it supplies the value. Returns nil when no container sets
-// it. The engine's --max-num-batched-tokens is deliberately not parsed: it
-// bounds the tokens of a single engine step, which is not the in-flight token
-// capacity a detector's token accounting needs.
+// it.
 func parsePodEngineCapacity(obj *unstructured.Unstructured) *int64 {
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
 	for _, c := range containers {

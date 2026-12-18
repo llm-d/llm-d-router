@@ -21,12 +21,14 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -1762,8 +1765,6 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		req, tok, reqSource, tokSource := d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
 		require.EqualValues(t, 256, req)
 		require.Equal(t, flowcontrol.CapacitySourceEngine, reqSource)
-		// The token limit never resolves from the engine: --max-num-batched-tokens bounds one
-		// engine step, not in-flight tokens.
 		require.EqualValues(t, 1000000, tok)
 		require.Equal(t, flowcontrol.CapacitySourceDefault, tokSource)
 
@@ -1888,23 +1889,35 @@ func TestDetector_EngineCapacity(t *testing.T) {
 		t.Parallel()
 		cfg, err := buildConfig(&apiConfig{})
 		require.NoError(t, err)
-		d := newDetector("engine-warn", *cfg, logr.Discard())
+
+		var mu sync.Mutex
+		var warnings []string
+		logger := funcr.New(func(_, args string) {
+			if strings.Contains(args, "resolved from the built-in default") {
+				mu.Lock()
+				warnings = append(warnings, args)
+				mu.Unlock()
+			}
+		}, funcr.Options{Verbosity: int(logutil.DEFAULT)})
+		d := newDetector("engine-warn", *cfg, logger)
 
 		ep := newEngineEndpoint(newLocalRegistry(), "engine-7", nil)
 		_, _, reqSource, _ := d.capacityFor(ep.GetMetadata(), ep.GetAttributes())
 		require.Equal(t, flowcontrol.CapacitySourceDefault, reqSource)
-		require.True(t, d.warnedConfigFallback.Load(), "the first default fallback logs a warning")
 
 		// A second defaulted endpoint does not warn again: the warning is once per detector.
 		second := newEngineEndpoint(newLocalRegistry(), "engine-7b", nil)
 		_, _, _, _ = d.capacityFor(second.GetMetadata(), second.GetAttributes())
-		require.True(t, d.warnedConfigFallback.Load())
 
 		// A detector whose endpoints all resolve from the engine never warns.
-		covered := newDetector("engine-warn-covered", *cfg, logr.Discard())
+		covered := newDetector("engine-warn-covered", *cfg, logger)
 		known := newEngineEndpoint(newLocalRegistry(), "engine-8", &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs})
 		covered.capacityFor(known.GetMetadata(), known.GetAttributes())
-		require.False(t, covered.warnedConfigFallback.Load())
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, warnings, 1, "exactly one warning across the defaulted endpoints")
+		require.Contains(t, warnings[0], "engine-7", "the warning names the first defaulted endpoint")
 	})
 
 	t.Run("tokens mode keeps the token limit off the engine", func(t *testing.T) {

@@ -12,9 +12,7 @@ the serving container's command line.
 - **Fields**:
   - `MaxNumSeqs`: The engine's `--max-num-seqs`, the maximum number of
     sequences it runs concurrently. Nil when the engine's command line does
-    not set it. The engine's `--max-num-batched-tokens` is deliberately not
-    carried: it bounds the tokens of a single engine step, which is not
-    in-flight token capacity.
+    not set it.
 
 ## Producers
 

@@ -189,9 +189,7 @@ func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer
 	if override != nil {
 		overrideSeqs, overrideTokens = override.maxConcurrency, override.maxTokenConcurrency
 	}
-	// The engine-derived tier applies to the request limit only: --max-num-batched-tokens
-	// bounds one engine step, not in-flight tokens, so the token limit never resolves from
-	// the engine.
+	// Engine-derived capacity applies to the request limit only.
 	var engineSeqs *int64
 	if engine != nil {
 		engineSeqs = engine.MaxNumSeqs

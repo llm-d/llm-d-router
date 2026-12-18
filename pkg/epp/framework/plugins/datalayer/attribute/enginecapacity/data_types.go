@@ -40,10 +40,7 @@ var EngineCapacityAttributeKey = plugin.NewDataKey("EngineCapacity", EngineCapac
 type EngineCapacity struct {
 	// MaxNumSeqs is the engine's --max-num-seqs: the maximum number of
 	// sequences it runs concurrently. It is the engine-derived request
-	// capacity of the endpoint. The engine's --max-num-batched-tokens is
-	// deliberately not carried: it bounds the tokens of a single engine step,
-	// which is not the in-flight token capacity a detector's token accounting
-	// needs.
+	// capacity of the endpoint.
 	MaxNumSeqs *int64
 }
 
