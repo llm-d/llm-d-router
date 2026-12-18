@@ -343,3 +343,28 @@ func TestStripHopByHopHeaders_RemovesConnectionNominatedHeaders(t *testing.T) {
 		t.Errorf("X-Keep = %q, want %q", got, "kept")
 	}
 }
+
+func TestForwardedHeaders_ExcludesClientOverrides(t *testing.T) {
+	names := []string{
+		"x-override-bootstrap-host",
+		"x-override-bootstrap-port",
+		"x-override-bootstrap-room",
+		"x-override-routed-dp-rank",
+		"x-override-disagg-prefill-dp-rank",
+	}
+	rc := &RequestContext{OriginalHeaders: http.Header{"X-Keep": {"kept"}}}
+	for _, name := range names {
+		rc.OriginalHeaders.Set(name, "client-value")
+	}
+
+	out := rc.ForwardedHeaders()
+
+	for _, name := range names {
+		if _, ok := out[name]; ok {
+			t.Errorf("%s should not be forwarded: %v", name, out)
+		}
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
+	}
+}

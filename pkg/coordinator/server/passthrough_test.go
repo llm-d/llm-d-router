@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
@@ -991,4 +992,29 @@ func TestPassthrough_ConnectionHeaderDropsNominatedForwardingHeadersAndKeepsVali
 	}
 
 	require.Equal(t, "kept", headers.Get("X-Keep"))
+}
+
+func TestPassthrough_DataParallelRank(t *testing.T) {
+	gwURL, err := url.Parse(stubGatewayURL)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                string
+		markUnsanitizedBody bool
+		contentType         string
+		want                string
+	}{
+		{"http", true, reqcommon.ContentTypeJSON, ""},
+		{"trusted_http", false, reqcommon.ContentTypeJSON, "3"},
+		{"grpc", true, grpcframe.MediaType, "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathEmbeddings, nil)
+			req.Header.Set(reqcommon.HeaderContentType, tc.contentType)
+			req.Header.Set(routing.DataParallelRankHeader, "3")
+			out := req.Clone(t.Context())
+			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.URL.Path, tc.markUnsanitizedBody)
+			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
+			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
+		})
+	}
 }
