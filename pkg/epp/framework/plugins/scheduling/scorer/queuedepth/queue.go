@@ -82,22 +82,38 @@ func (s *QueueScorer) WithName(name string) *QueueScorer {
 	return s
 }
 
+const stackEndpointLimit = 128
+
 // Score scores each endpoint by waiting-queue depth, min-max normalized across
 // endpoints that have written metrics: the shortest queue scores 1, the longest
 // 0, and equal queues score a neutral 1. Endpoints with no written metrics are
 // left unscored and do not participate in the range.
 func (s *QueueScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
-	queues := make(map[fwksched.Endpoint]int, len(endpoints))
+	var stackQueues [stackEndpointLimit]int
+	var stackUpdated [stackEndpointLimit]bool
+	var queues []int
+	var updated []bool
+	if len(endpoints) <= stackEndpointLimit {
+		queues = stackQueues[:len(endpoints)]
+		updated = stackUpdated[:len(endpoints)]
+	} else {
+		queues = make([]int, len(endpoints))
+		updated = make([]bool, len(endpoints))
+	}
+
 	minQueueSize := math.MaxInt
 	maxQueueSize := math.MinInt
+	updatedCount := 0
 
-	for _, endpoint := range endpoints {
+	for i, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
 		if !podMetrics.Updated() {
 			continue
 		}
 		queueSize := podMetrics.WaitingQueueSize
-		queues[endpoint] = queueSize
+		queues[i] = queueSize
+		updated[i] = true
+		updatedCount++
 		if queueSize < minQueueSize {
 			minQueueSize = queueSize
 		}
@@ -106,13 +122,23 @@ func (s *QueueScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, end
 		}
 	}
 
-	scores := make(map[fwksched.Endpoint]float64, len(queues))
-	for endpoint, queueSize := range queues {
-		if maxQueueSize == minQueueSize {
-			scores[endpoint] = 1.0
-			continue
+	scores := make(map[fwksched.Endpoint]float64, updatedCount)
+	if updatedCount == 0 {
+		return scores
+	}
+	if maxQueueSize == minQueueSize {
+		for i, endpoint := range endpoints {
+			if updated[i] {
+				scores[endpoint] = 1.0
+			}
 		}
-		scores[endpoint] = float64(maxQueueSize-queueSize) / float64(maxQueueSize-minQueueSize)
+		return scores
+	}
+	span := float64(maxQueueSize - minQueueSize)
+	for i, endpoint := range endpoints {
+		if updated[i] {
+			scores[endpoint] = float64(maxQueueSize-queues[i]) / span
+		}
 	}
 	return scores
 }

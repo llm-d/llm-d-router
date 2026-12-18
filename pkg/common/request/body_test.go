@@ -17,9 +17,14 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestDecodeRequestBody(t *testing.T) {
@@ -72,10 +77,60 @@ func TestDecodeRequestBody(t *testing.T) {
 				"tools":      json.RawMessage(`{"b":{},"a":{}}`),
 			},
 		},
+		{
+			name:      "empty_object",
+			raw:       `{}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{},
+		},
+		{
+			name:      "whitespace_empty_object",
+			raw:       " \t\r\n{ \n }\t ",
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{},
+		},
+		{
+			name:      "duplicate_keys_last_wins",
+			raw:       `{"model":"first","messages":[1],"model":"second","messages":[2]}`,
+			inspected: map[string]struct{}{"model": {}},
+			want: map[string]any{
+				"model":    "second",
+				"messages": json.RawMessage(`[2]`),
+			},
+		},
+		{
+			name:      "escaped_key_matches_inspected",
+			raw:       `{"\u006dodel":"m","tools":{"a":"b\"}\\\""}}`,
+			inspected: map[string]struct{}{"model": {}},
+			want: map[string]any{
+				"model": "m",
+				"tools": json.RawMessage(`{"a":"b\"}\\\""}`),
+			},
+		},
+		{
+			name:      "duplicate_inspected_overflow_then_valid",
+			raw:       `{"model":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{"model": "ok"},
+		},
+		{
+			name:      "escaped_duplicate_inspected_overflow_then_valid",
+			raw:       `{"\u006dodel":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{"model": "ok"},
+		},
+		{
+			name:      "inspected_field_overflow_errors",
+			raw:       `{"model":1e1000}`,
+			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
 		{name: "array body errors", raw: `[1,2]`, wantErr: true},
 		{name: "null body errors", raw: `null`, wantErr: true},
 		{name: "string body errors", raw: `"text"`, wantErr: true},
 		{name: "invalid JSON errors", raw: `{`, wantErr: true},
+		{name: "trailing_data_errors", raw: `{"model":"m"} {}`, wantErr: true},
+		{name: "empty_input_errors", raw: ``, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,4 +171,149 @@ func TestDecodeRequestBody(t *testing.T) {
 			t.Errorf("MarshalRequestBody round-trip = %s, want %s", spliced, raw)
 		}
 	})
+}
+
+func TestDecodeRequestBodyAliasesInputAndCapsCapacity(t *testing.T) {
+	t.Parallel()
+	data := []byte(`{"model":"Qwen/Qwen3-32B","messages":[{"role":"user","content":"hello"}],"tools":{"b":{},"a":{}}}`)
+	orig := bytes.Clone(data)
+
+	got, err := DecodeRequestBody(data, map[string]struct{}{"model": {}})
+	if err != nil {
+		t.Fatalf("DecodeRequestBody() error = %v", err)
+	}
+	for _, key := range []string{"messages", "tools"} {
+		raw, ok := got[key].(json.RawMessage)
+		if !ok {
+			t.Fatalf("%s type = %T, want json.RawMessage", key, got[key])
+		}
+		start := bytes.Index(data, raw)
+		if start < 0 {
+			t.Fatalf("%s slice %q not found in input", key, raw)
+		}
+		if &raw[0] != &data[start] {
+			t.Errorf("%s copied bytes instead of aliasing input", key)
+		}
+		if cap(raw) != len(raw) {
+			t.Errorf("%s cap = %d, want %d so append cannot overwrite input", key, cap(raw), len(raw))
+		}
+		_ = append(raw, 'X')
+	}
+	if !bytes.Equal(data, orig) {
+		t.Fatalf("appending to raw field modified input bytes")
+	}
+}
+
+func TestDecodeRequestBodyAllocationsConstantAcrossPayloadSizes(t *testing.T) {
+	inspected := map[string]struct{}{
+		"model":          {},
+		"stream":         {},
+		"stream_options": {},
+		"max_tokens":     {},
+	}
+	measure := func(msgSize int) float64 {
+		data := []byte(`{"model":"Qwen/Qwen3-32B","stream":true,"max_tokens":256,"messages":[{"role":"user","content":"` +
+			strings.Repeat("x", msgSize) + `"}]}`)
+		return testing.AllocsPerRun(50, func() {
+			if _, err := DecodeRequestBody(data, inspected); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	small, large := measure(1<<10), measure(256<<10)
+	if large > small+2 {
+		t.Fatalf("allocations grew with messages size: 1KiB = %.0f, 256KiB = %.0f", small, large)
+	}
+}
+
+func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
+	inspected := map[string]struct{}{"model": {}, "stream": {}, "max_tokens": {}}
+	for _, input := range []string{
+		`{}`, ` { } `, `null`, `[]`, `"text"`, `{`, `{} {}`,
+		`{"model":"a","model":"b","a":1,"a":2}`,
+		`{"model":1e1000}`,
+		`{"model":1e1000,"model":"ok"}`,
+		`{"\u006dodel":1e1000,"model":"ok"}`,
+		`{"\u006dodel":"x","é":1,"\ud800":2}`,
+		"{\"k\xff\":1}",
+		"{\"model\":\"v\xff\",\"raw\":\"a\xffb\"}",
+		`{"s":"a\"b\\c]}{[","n":-1.5e+3,"t":true,"f":false,"z":null}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}],"stream":true}`,
+		"{\n\t\"a\" :\r\n[ 1 , {\"b\" : [ ] } ] ,\"c\":{}\n}",
+	} {
+		f.Add([]byte(input))
+	}
+
+	referenceDecode := func(raw []byte) (map[string]any, error) {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
+		if fields == nil {
+			return nil, errors.New("request body is not a JSON object")
+		}
+		parsed := make(map[string]any, len(fields))
+		for k, v := range fields {
+			if _, ok := inspected[k]; !ok {
+				parsed[k] = v
+				continue
+			}
+			var decoded any
+			if err := json.Unmarshal(v, &decoded); err != nil {
+				return nil, err
+			}
+			parsed[k] = decoded
+		}
+		return parsed, nil
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got, gotErr := DecodeRequestBody(data, inspected)
+		want, wantErr := referenceDecode(data)
+		if (gotErr == nil) != (wantErr == nil) {
+			t.Fatalf("DecodeRequestBody(%q) err=%v, want err=%v", data, gotErr, wantErr)
+		}
+		if gotErr != nil {
+			return
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("DecodeRequestBody(%q) mismatch (-want +got):\n%s", data, diff)
+		}
+	})
+}
+
+func BenchmarkDecodeRequestBody(b *testing.B) {
+	inspected := map[string]struct{}{
+		FieldModel:            {},
+		FieldStream:           {},
+		FieldStreamOptions:    {},
+		FieldPrompt:           {},
+		FieldKVTransferParams: {},
+		FieldECTransferParams: {},
+		FieldSamplingParams:   {},
+	}
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "Chat1KiB", size: 1 << 10},
+		{name: "Chat64KiB", size: 64 << 10},
+		{name: "Chat512KiB", size: 512 << 10},
+	} {
+		raw := []byte(`{"model":"Qwen/Qwen3-32B","stream":true,"stream_options":{"include_usage":true},"temperature":0.2,"top_p":0.95,"max_tokens":256,"messages":[{"role":"system","content":"` +
+			strings.Repeat("Summarize the distributed systems latency budget and tail behavior across replication groups. ", tc.size/94+1) +
+			`"},{"role":"user","content":"Provide a concise summary."}]}`)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for b.Loop() {
+				out, err := DecodeRequestBody(raw, inspected)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = out
+			}
+		})
+	}
 }

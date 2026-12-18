@@ -8,7 +8,7 @@ Stability: Alpha.
 
 Let `S` be the pool saturation reported by the referenced saturation detector, `T` the shed threshold and `H` the minimum hit ratio.
 
-Requests with priority `>= 0` are admitted. Only priority `< 0` can be shed, the same split `probabilistic-admitter` and `latency-slo-admitter` use.
+A request is sheddable when its priority is below `sheddablePriorityBelow`; the others are admitted. At the default of `0` only priority `< 0` can be shed, the same split `probabilistic-admitter` and `latency-slo-admitter` use.
 
 - `S < T`: every sheddable request is admitted.
 - `S >= T`: a sheddable request is admitted when some endpoint has a prefix cache hit ratio `>= H` for it, when the prefix attribute is present and the prompt is shorter than one KV block (`TotalBlocks == 0`), or when it adds fewer than `minUncachedTokens` uncached tokens on some endpoint (`minUncachedTokens` off at `0`). Otherwise the request is denied. A missing prefix attribute counts as cold. These checks use the pods the referenced detector's `Filter` keeps. `S` is still the full post-screener pool. When that `Filter` drops every pod and returns the original list (its fail-open), every pod counts, because the scheduler will consider them again. A detector that does not implement `Filter` contributes every post-screener pod. A profile filter that is not this detector still runs later and is not part of this decision.
@@ -35,6 +35,7 @@ Below `T` the admitter changes nothing.
 | `shedThreshold` | required | `T`, in `(0, 1]`. |
 | `minHitRatio` | required | `H`, in `[0, 1]`. An explicit `0` admits every request that has a prefix attribute. |
 | `minUncachedTokens` | `0` | Cost floor: a request that adds fewer uncached tokens than this on its cheapest endpoint is never shed, because its prefill is too small to matter for the TTFT or ITL of other requests. A fraction of the model server's prefill chunk (for example a quarter of `max_num_batched_tokens`) is a reasonable value. `0` disables. When set, `UncachedRequestTokens` becomes a required attribute; an endpoint without it is ignored, and a request with the count unknown on every endpoint is not exempted. A value larger than any prompt (for example `1000000000`) exempts everything and so acts as a kill switch without removing the plugin. |
+| `sheddablePriorityBelow` | `0` | A request with priority below this value is sheddable; priority at or above it is always admitted. Raise it to apply the shed rule to a pool whose traffic all runs at priority `>= 0`, for example `1` for a pool of default-priority requests. |
 | `shedStatusCode` | `429` | `429` or `503`. |
 | `prefixMatchInfoProducerName` | approx producer | Producer of `PrefixCacheMatchInfo`. |
 | `inFlightLoadProducerName` | in-flight load producer | Producer of `UncachedRequestTokens` when `minUncachedTokens` is set. The admitter also declares every key the referenced detector consumes, including `InFlightLoad` and `DeferredQueueSize`, under the producer name that detector uses. A `max-saturation-detector` contributes its children's keys. |
@@ -79,8 +80,8 @@ Admitters are not listed in a scheduling profile; declaring the plugin is enough
 
 | Metric | Labels | Description |
 | --- | --- | --- |
-| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. Priority `>= 0` and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
-| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including priority `>= 0`. A nil request and an empty candidate list leave it unchanged. |
+| `llm_d_epp_prefix_cache_aware_admitter_decisions_total` | `plugin_name`, `outcome` | One per sheddable `Admit` call. Outcomes: `admitted_below_threshold`, `admitted_hot`, `admitted_sub_block`, `shed_cold`, `admitted_small_request`, `not_applicable`. A request that is not sheddable and a nil request return before a decision is recorded. `not_applicable` is an empty candidate list. |
+| `llm_d_epp_prefix_cache_aware_admitter_saturation` | `plugin_name` | `S` read on the last `Admit` call that had at least one endpoint, including requests that are not sheddable. A nil request and an empty candidate list leave it unchanged. |
 
 ## Relation to `failOpen: false` and to flow control
 

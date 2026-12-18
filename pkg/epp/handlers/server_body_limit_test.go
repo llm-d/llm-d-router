@@ -62,7 +62,7 @@ func TestProcessRejectsOversizedRequestBody(t *testing.T) {
 			chunks:      []string{body[:10], body[10:] + " "},
 			endOfStream: false,
 			wantStatus:  envoyTypePb.StatusCode_PayloadTooLarge,
-			wantBody:    `{"error":{"message":"request body exceeds the 27-byte limit","type":"invalid_request_error","code":413}}`,
+			wantBody:    `{"error":{"message":"request body exceeds the 27-byte limit (request_id: req-1)","type":"invalid_request_error","code":413}}`,
 		},
 		{
 			name:        "Messages API uses the Anthropic envelope",
@@ -71,7 +71,7 @@ func TestProcessRejectsOversizedRequestBody(t *testing.T) {
 			chunks:      []string{body + " "},
 			endOfStream: true,
 			wantStatus:  envoyTypePb.StatusCode_PayloadTooLarge,
-			wantBody:    `{"type":"error","error":{"type":"request_too_large","message":"request body exceeds the 27-byte limit"}}`,
+			wantBody:    `{"type":"error","error":{"type":"request_too_large","message":"request body exceeds the 27-byte limit (request_id: req-1)"}}`,
 		},
 		{
 			name:        "zero disables the limit",
@@ -89,7 +89,7 @@ func TestProcessRejectsOversizedRequestBody(t *testing.T) {
 			eppmetrics.Reset()
 			t.Cleanup(eppmetrics.Reset)
 
-			reqs := []*extProcPb.ProcessingRequest{newRequestHeaders(map[string]string{":path": tt.path})}
+			reqs := []*extProcPb.ProcessingRequest{newRequestHeaders(map[string]string{":path": tt.path, "x-request-id": "req-1"})}
 			for i, chunk := range tt.chunks {
 				reqs = append(reqs, &extProcPb.ProcessingRequest{
 					Request: &extProcPb.ProcessingRequest_RequestBody{

@@ -340,8 +340,15 @@ func (s *SessionIDHeader) boundPod(sessionID string) string {
 // PreRequest is the only place a session is bound or migrated. A session
 // migrates only when its bound pod is absent from the candidate set. The request
 // counts as running on the picked pod until ctx, the ext_proc stream context,
-// is done.
+// is done. PreRequest also releases the presence record Choose wrote for this
+// request, which is read only here.
 func (s *SessionIDHeader) PreRequest(ctx context.Context, request *scheduling.InferenceRequest, schedulingResult *scheduling.SchedulingResult) {
+	if request == nil {
+		return
+	}
+	// The record is keyed by request ID, so the release cannot sit behind the
+	// session lookup: an earlier PreRequest plugin may have rewritten the headers.
+	defer s.pluginState.Delete(request.RequestID)
 	sessionID := s.resolveSessionID(ctx, request)
 	if sessionID == "" {
 		return

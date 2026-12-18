@@ -56,7 +56,7 @@ func pickHeaders(h http.Header, names []string) map[string]string {
 		if v == "" {
 			continue
 		}
-		if n == reqcommon.RequestIDHeaderKey && !validRequestID.MatchString(v) {
+		if n == reqcommon.RequestIDHeaderKey && !reqcommon.ValidRequestID(v) {
 			v = "<redacted>"
 		}
 		out[n] = v
@@ -232,7 +232,11 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	if err != nil {
 		return nil, fmt.Errorf("server: grpc_allowed_methods: %w", err)
 	}
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods)
+	httpPaths, err := reqcommon.NewHTTPPathAllowlist(cfg.HTTPAllowedPaths)
+	if err != nil {
+		return nil, fmt.Errorf("server: http_allowed_paths: %w", err)
+	}
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods, httpPaths)
 	if err != nil {
 		return nil, err
 	}
