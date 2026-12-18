@@ -197,6 +197,20 @@ type ReservationBoundedDetector interface {
 	ReservationsBoundSaturation() bool
 }
 
+// RequiredStagesDetector is an optional interface for a SaturationDetector configured with the
+// stages the pool cannot serve requests without.
+//
+// The flow controller skips a stage that has no endpoints, because a pool that is not split by
+// role has an empty prefill stage. While a stage returned by RequiredStages has no endpoints and
+// the pool has others, the flow controller treats the pool as it treats an empty pool: dispatch is
+// gated and queued requests wait on the no-endpoint budget. RequiredStages is queried once at
+// processor initialization.
+type RequiredStagesDetector interface {
+	// RequiredStages returns the required stages, each SaturationStagePrefill or
+	// SaturationStageDecode.
+	RequiredStages() []string
+}
+
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.
 //
 // The goal of this policy is to enable adaptive capacity management by gating lower-priority traffic
