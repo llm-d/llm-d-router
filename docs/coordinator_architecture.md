@@ -268,11 +268,9 @@ The gateway must route `/model_info`, `/server_info`, and `/health_generate`
 to an HTTP decode worker. The worker must return a nonempty `served_model_name`
 in `/model_info` and a boolean `incremental_streaming_output` in `/server_info`.
 
-**Media URLs.** The coordinator forwards media URLs in chat requests to
-`sgl-router` as-is. The `replace-media-urls` validation and download
-restrictions do not apply. The frontend and workers enforce their own media
-fetching policies. If you require coordinator media controls, keep SGLang
-loopback disabled for media traffic.
+**Media URLs.** Requests containing recognized media parts enter the
+coordinator pipeline directly. Configure `replace-media-urls` before `render`
+to validate media and inline remote URLs.
 
 **Cancellation.** `POST /abort_request` cancels only matching callbacks
 already registered with the coordinator. An abort that arrives while the

@@ -682,7 +682,8 @@ func TestServerLoopbackDispatch(t *testing.T) {
 	}{
 		{"chat", reqcommon.PathChatCompletions, `{"prompt_token_ids":[1]}`, true},
 		{"text_completions", reqcommon.PathCompletions, `{"prompt":"hello"}`, true},
-		{"chat_image", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":[{"image_url":"https://example.org/i"}]}]}`, true},
+		{"chat_text", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":"hello"}]}`, true},
+		{"chat_image", reqcommon.PathChatCompletions, `{"messages":[{"role":"user","content":[{"image_url":"https://example.org/i"}]}]}`, false},
 		{"batched_text_completions", reqcommon.PathCompletions, `{"prompt":["hello","world"]}`, true},
 		{"missing_completions_prompt", reqcommon.PathCompletions, `{}`, true},
 		{"messages", reqcommon.PathMessages, `{"messages":[]}`, true},

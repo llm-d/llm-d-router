@@ -171,12 +171,11 @@ table.
 | GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
 | any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
-1. With SGLang Loopback enabled, the coordinator sends chat completions,
-   completions with a string or batch of strings, Messages, and stateless
-   Responses to the local `sgl-router` after ingress validation.
-   Chat media URLs pass through unchanged, bypassing the coordinator's
-   [media validation and download restrictions](coordinator_architecture.md#pod-local-sglang-frontend).
-   Token-array completions, gRPC Generate, and public and callback
+1. With SGLang Loopback enabled, the coordinator sends text-only chat completions,
+   completions with a string or batch of strings, text-only Messages, and
+   stateless text-only Responses to the local `sgl-router` after ingress validation.
+   Requests containing [recognized media parts](coordinator_architecture.md#pod-local-sglang-frontend),
+   token-array completions, gRPC Generate, and public and callback
    `POST /generate` requests go directly to the existing pipeline steps.
    Other methods on `/generate` return 405. Without SGLang Loopback,
    when using [native SGLang HTTP prefill and decode](coordinator_architecture.md#native-sglang-http-prefill-and-decode),
