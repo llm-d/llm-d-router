@@ -114,6 +114,15 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			outcome: outcomeSticky,
 		},
 		{
+			name:   "congested_cold_targets_without_sticky_signal_stay_sticky",
+			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
+			input: []fwksched.Endpoint{
+				makeEndpointWithKV("a", 90, -1, 0, -1, 0.96),
+				makeEndpointWithKV("b", 10, 50, 0, -1, 0.90),
+			},
+			outcome: outcomeSticky,
+		},
+		{
 			name:    "missing signal returns all endpoints",
 			config:  Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor},
 			input:   []fwksched.Endpoint{makeEndpoint("a", 90, -1, 0, -1), makeEndpoint("b", 10, 50, 0, -1)},
