@@ -1019,30 +1019,42 @@ func (p *dataProducer) makeserver(targetEndpoint endpointCapacity) server {
 // one, so an endpoint whose metrics have not been scraped yet does not decide
 // the block size for the request.
 func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
+	var m *datalayer.Metrics
 	if p.config.AutoTune {
 		for _, ep := range endpoints {
-			if m := ep.GetMetrics(); m != nil && (m.CachePrefixMatchUnit > 0 || m.CacheBlockSize > 0) {
-				return p.blockSizeFor(m)
+			if em := ep.GetMetrics(); reportedBlockSize(em) > 0 {
+				m = em
+				break
 			}
 		}
 	}
-	return p.blockSizeFor(nil)
+	return p.blockSizeFor(m)
 }
 
 // blockSizeFor is GetBlockSize for one endpoint's metrics, which may be nil.
 func (p *dataProducer) blockSizeFor(m *datalayer.Metrics) int {
 	blockSize := p.config.BlockSizeTokens
-	if p.config.AutoTune && m != nil {
-		if pmu := m.CachePrefixMatchUnit; pmu > 0 {
-			blockSize = pmu
-		} else if bs := m.CacheBlockSize; bs > 0 {
-			blockSize = bs
+	if p.config.AutoTune {
+		if r := reportedBlockSize(m); r > 0 {
+			blockSize = r
 		}
 	}
 	if blockSize < minBlockSizeTokens {
 		return minBlockSizeTokens
 	}
 	return blockSize
+}
+
+// reportedBlockSize returns the block size in tokens that m reports, or 0 if
+// it reports none.
+func reportedBlockSize(m *datalayer.Metrics) int {
+	if m == nil {
+		return 0
+	}
+	if m.CachePrefixMatchUnit > 0 {
+		return m.CachePrefixMatchUnit
+	}
+	return max(m.CacheBlockSize, 0)
 }
 
 // resolveMaxBlocks returns the per-request cap on hashed prefix blocks.
