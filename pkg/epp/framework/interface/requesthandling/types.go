@@ -60,6 +60,21 @@ const (
 	TerminationCauseNotObserved TerminationCause = "not-observed"
 )
 
+// BatchPrefillProgress is a per-frame snapshot of a multi-prompt stream.
+type BatchPrefillProgress uint8
+
+const (
+	// BatchPrefillUntracked means the parser supplied no progress observer.
+	BatchPrefillUntracked BatchPrefillProgress = iota
+	// BatchPrefillPending means at least one prompt still lacks output.
+	BatchPrefillPending
+	// BatchPrefillDone marks the first frame covering all prompts, or the
+	// terminal frame if the batch could not be resolved earlier.
+	BatchPrefillDone
+	// BatchPrefillReported means an earlier frame already signaled completion.
+	BatchPrefillReported
+)
+
 // Response contains information from the response received to be passed to the Response requesthandling plugins
 type Response struct {
 	// RequestID is the unique identifier for the request; see scheduling.InferenceRequest.RequestID.
@@ -70,6 +85,7 @@ type Response struct {
 	Headers map[string]string
 	// StartOfStream when true indicates that this invocation contains the first chunk of the response
 	StartOfStream bool
+	BatchPrefill  BatchPrefillProgress
 	// EndOfStream when true indicates that this invocation contains the last chunk of the response
 	EndOfStream bool
 	// ReqMetadata is a map of metadata that can be passed from Envoy.

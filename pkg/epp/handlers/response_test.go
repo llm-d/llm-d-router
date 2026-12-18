@@ -1054,6 +1054,39 @@ func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *Reques
 	return reqCtx
 }
 
+func TestHandleResponseBodyBatchPrefill(t *testing.T) {
+	parser := openai.NewOpenAIParser()
+	result, err := parser.ParseRequest(t.Context(), []byte(`{"prompt":["x","y"],"stream":true,"n":2}`), map[string]string{":path": "/v1/completions"})
+	require.NoError(t, err)
+	server := &StreamingServer{director: &recordingDirector{}}
+	req := &RequestContext{
+		Parser:              parser,
+		Response:            &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+		SchedulingRequest:   &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		observeBatchPrefill: result.ObserveBatchPrefill,
+	}
+	for _, tc := range []struct {
+		chunk    string
+		progress fwkrh.BatchPrefillProgress
+	}{
+		{"data: {\"choices\":[{\"index\":1,\"text\":\"a\"}]}\n\n", fwkrh.BatchPrefillPending},
+		{"data: {\"choices\":[{\"index\":0,\"text\":\"b\"}]}\n\ndata: {\"cho", fwkrh.BatchPrefillPending},
+		{"ices\":[{\"index\":2,\"text\":\"c\"}]}\r\n\r\n", fwkrh.BatchPrefillDone},
+		{"data: {\"choices\":[{\"index\":3,\"text\":\"d\"}]}\n\n", fwkrh.BatchPrefillReported},
+	} {
+		server.HandleResponseBody(t.Context(), req, []byte(tc.chunk), false)
+		require.Equal(t, tc.progress, req.TakeBatchPrefillProgress(false))
+	}
+	require.Nil(t, req.observeBatchPrefill)
+	require.EqualValues(t, 4, req.StreamedEvents)
+}
+
+func TestBatchPrefillDisconnect(t *testing.T) {
+	req := &RequestContext{observeBatchPrefill: func([]byte) bool { return false }}
+	require.Equal(t, fwkrh.BatchPrefillDone, req.TakeBatchPrefillProgress(true))
+	require.Nil(t, req.observeBatchPrefill)
+}
+
 // TestHandleResponseBodySkipsEmptyIntermediateChunks covers body frames that
 // carry no bytes: the plugins see a chunk only when it delivers bytes, so the
 // first chunk they see is the first response byte, and they always see the

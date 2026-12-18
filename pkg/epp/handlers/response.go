@@ -118,6 +118,10 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
 	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		if reqCtx.observeBatchPrefill != nil && len(parseBytes) > 0 && !endOfStream && reqCtx.observeBatchPrefill(parseBytes) {
+			reqCtx.observeBatchPrefill = nil
+			reqCtx.batchPrefill = fwkrh.BatchPrefillDone
+		}
 		// A model server that fails after it sent the headers of a streamed response
 		// reports the failure in an error event, so the request is counted like a
 		// response that carried the event's status.
@@ -201,6 +205,23 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		return reqCtx
 	}
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
+}
+
+// TakeBatchPrefillProgress snapshots progress before asynchronous dispatch.
+// A disconnect can reach the director without a final parsed body.
+func (r *RequestContext) TakeBatchPrefillProgress(endOfStream bool) fwkrh.BatchPrefillProgress {
+	if r.observeBatchPrefill != nil {
+		if !endOfStream {
+			return fwkrh.BatchPrefillPending
+		}
+		r.observeBatchPrefill = nil
+		r.batchPrefill = fwkrh.BatchPrefillDone
+	}
+	progress := r.batchPrefill
+	if progress == fwkrh.BatchPrefillDone {
+		r.batchPrefill = fwkrh.BatchPrefillReported
+	}
+	return progress
 }
 
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
