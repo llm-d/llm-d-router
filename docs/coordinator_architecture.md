@@ -757,14 +757,35 @@ On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-st
 `kv-offloading`, `ec-nixl`, and `ec-shared-storage`. Wire helpers in
 [pkg/common/grpc/vllm/vllmwire](../pkg/common/grpc/vllm/vllmwire) drop client
 `kv_transfer_params` and `ec_transfer_params` and preserve `cache_salt` and
-`bypass_prefix_cache`. The coordinator sends full `media` items (`MediaAll`) on `encode`,
-on `conditional-decode` probes, and on `prefill` and `decode` when `encode` does not run.
-It sends metadata-only `media` items (`MediaMetadataOnly`) on `prefill` after `encode` and
-strips all `media` items (`MediaNone`) on `decode` when both `encode` and `prefill` ran. Both
-`encode` and `prefill` call unary `Generate` with `max_new_tokens=1` and
-`min_new_tokens=0` and read transfer descriptors from `FinishInfo`. When prefill reports
-cached tokens, the coordinator overwrites `FinishInfo.num_cached_tokens` on the terminal
-decode frame.
+`bypass_prefix_cache`. Both `encode` and `prefill` call unary `Generate` with
+`max_new_tokens=1` and `min_new_tokens=0` and read transfer descriptors from
+`FinishInfo`. When prefill reports cached tokens, the coordinator overwrites
+`FinishInfo.num_cached_tokens` on the terminal decode frame.
+
+`encode` receives the client prompt and full media and requests the prepared
+prompt: expanded `PromptInfo.token_ids` and `PromptInfo.media` with CPU-only
+kwargs. When the encoder returns both, `prefill` and `decode` receive them
+without `media_io_kwargs`, except as listed below. Otherwise they receive the
+client prompt and full media. Each fallback logs at `V(DEFAULT)`.
+
+- The leg that loads the encoder cache (`prefill`, or `decode` without
+  prefill) falls back with `ec-nixl` when a media item has no descriptor under
+  its `features.identifier`, and still sends the descriptors it has.
+- After prefill, `decode` loads KV and never receives `ec_transfer_params`.
+  With `kv-shared-storage` and `kv-offloading`, which transfer whole blocks
+  only and leave the prompt tail for decode to compute, it receives the client
+  prompt and full media. With `kv-nixl`, whose remote blocks cover the whole
+  prompt, it receives the prepared prompt and falls back when prefill returns
+  no `remote_block_ids` or when the last prompt token, which decode
+  recomputes, is a media embedding position.
+
+Decode workers started with `--language-model-only --enable-mm-embeds` reject
+full media, so every fallback above fails on them. Behind `prefill` they need
+`kv-nixl`. `conditional-decode` sends full media and must not run ahead of
+`encode` for such pools. The coordinator chooses the prepared prompt from the
+`encode` response alone, so `prefill` and `decode` workers must run a vLLM
+version at least as new as the `encode` workers; during an upgrade, upgrade
+them before `encode`.
 
 ### Cross-phase metadata
 
