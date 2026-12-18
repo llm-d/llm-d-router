@@ -315,11 +315,11 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 	})
 
 	t.Run("error_status_after_first_chunk_removes_the_entries", func(t *testing.T) {
-		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+		p, _ := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
 		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
 		p.wg.Wait()
 
-		p.ResponseBody(context.Background(), req, &fwkrh.Response{
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
 			RequestID:        req.RequestID,
 			EndOfStream:      true,
 			TerminationCause: fwkrh.TerminationCauseError,

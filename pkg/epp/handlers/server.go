@@ -1273,19 +1273,25 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
-			// A non-zero grpc-status indicates a gRPC error. Record the error cause and
-			// the mapped HTTP status before finishResponse marks the response complete,
-			// so the end-of-stream record is not reported as a natural termination and
-			// the request is counted like the HTTP status the code maps to.
+			// A non-zero grpc-status indicates a gRPC error. Record the error cause
+			// before finishResponse marks the response complete, so the end-of-stream
+			// record is not reported as a natural termination. Record the mapped HTTP
+			// status after it, so an SGLang error item in a buffered body sets the
+			// status first, as it does in a streamed body.
 			// More info: https://chromium.googlesource.com/external/github.com/grpc/grpc/+/HEAD/doc/PROTOCOL-HTTP2.md#responses
+			var grpcErrStatus string
 			if grpcStatus := grpcStatusFromTrailers(v.ResponseTrailers); grpcStatus != "" {
 				reqCtx.ResponseGRPCStatus = grpcStatus
 				if grpcStatus != grpcframe.StatusOK {
-					setGRPCStatusError(reqCtx, grpcStatus)
+					reqCtx.TerminationCause = fwkrh.TerminationCauseError
+					grpcErrStatus = grpcStatus
 				}
 			}
 			wasComplete := reqCtx.responseComplete
 			s.finishResponse(ctx, reqCtx, respBody, reqCtx.ModelServerStreaming, false, span)
+			if grpcErrStatus != "" {
+				setGRPCStatusError(reqCtx, grpcErrStatus)
+			}
 			// Trailers end a stream whose last body chunk had no end of stream, so
 			// the line dropRequestedUsageFrame still holds is forwarded here, behind
 			// any model-name prefix held back from the chunk before it.

@@ -306,11 +306,16 @@ func TestProcessClassifiesGRPCStatus(t *testing.T) {
 	}
 }
 
-// streamStatusDirector records the stream error status the director sees at
-// the end of the stream.
+// streamStatusDirector takes the stream flag from the request body and records
+// the stream error status the director sees at the end of the stream.
 type streamStatusDirector struct {
 	mockDirector
 	endStatus int
+}
+
+func (d *streamStatusDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.stream = body != nil && body.Stream
+	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
 }
 
 func (d *streamStatusDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
@@ -386,6 +391,10 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 		}}})
 	}
 	kvError := sglGRPCError(502, nil)
+	sglGRPCBufferedReq := string(grpctest.Frame(t, &sglangapiv1.GenerateRequest{
+		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}}},
+	}))
+	emptyError := grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{}}})
 	vllmGRPCReq := string(grpctest.Frame(t, &vllmpb.GenerateRequest{
 		Model:  "m",
 		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
@@ -506,6 +515,38 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			wantOutcome: "completed",
 		},
 		{
+			name:        "sglang_grpc_error_item_with_index_0",
+			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCError(502, proto.Uint32(0)), sglGRPCFrame)...),
+			wantOutcome: "completed",
+		},
+		{
+			name:            "sglang_grpc_empty_error_item",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, emptyError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 500,
+		},
+		{
+			name:            "sglang_grpc_buffered_error_item",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCBufferedReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, kvError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 502,
+		},
+		{
+			name:            "sglang_grpc_buffered_client_error_item_with_error_trailers",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCBufferedReq), outcomeGRPCStreamResponse("13", sglGRPCError(400, nil))...),
+			wantCode:        errcommon.ModelServerClientError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 400,
+		},
+		{
+			name:        "sglang_grpc_buffered_error_trailers_without_error_item",
+			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCBufferedReq), outcomeGRPCStreamResponse("13", sglGRPCFrame)...),
+			wantCode:    errcommon.ModelServerError,
+			wantOutcome: "failed",
+		},
+		{
 			name:        "sglang_grpc_stream_without_error_item",
 			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCFrame)...),
 			wantOutcome: "completed",
@@ -544,7 +585,7 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser(),
 				sglanggrpc.NewSGLangGRPCParser(), vllminference.NewVllmInferenceParser()}, logr.Discard())
-			director := &streamStatusDirector{mockDirector: mockDirector{stream: true}}
+			director := &streamStatusDirector{}
 
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
 

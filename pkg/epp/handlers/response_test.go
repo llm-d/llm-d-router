@@ -3002,11 +3002,13 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 	tests := []struct {
 		name        string
 		statusCode  string
+		cause       fwkrh.TerminationCause
 		endOfStream bool
 		want        *fwkrh.Completion
 	}{
 		{name: "200 response", endOfStream: true, want: &fwkrh.Completion{Text: "hello", FinishReason: "stop"}},
 		{name: "error status", statusCode: errcommon.ModelServerError, endOfStream: true},
+		{name: "error_termination", cause: fwkrh.TerminationCauseError, endOfStream: true},
 		{name: "before end of stream"},
 	}
 	for _, test := range tests {
@@ -3019,6 +3021,7 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 				Response:           &Response{},
 				SchedulingRequest:  &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				responseStatusCode: test.statusCode,
+				TerminationCause:   test.cause,
 			}
 			server.HandleResponseBody(ctx, reqCtx, completionBody, test.endOfStream)
 			if diff := cmp.Diff(test.want, reqCtx.Completion); diff != "" {
