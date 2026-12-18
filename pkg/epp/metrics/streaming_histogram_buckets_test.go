@@ -24,6 +24,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // Interactive decoding sits in this range, so the defaults are held to a
@@ -205,4 +207,58 @@ func TestMaxHistogramBucketsLeavesRoomAboveTheDefaults(t *testing.T) {
 			require.Greater(t, MaxHistogramBuckets, 2*len(edges))
 		})
 	}
+}
+
+func TestIsConfigurableHistogram(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		metric string
+		want   bool
+	}{
+		{name: "request_duration", metric: "llm_d_epp_request_duration_seconds", want: true},
+		{name: "request_ttft", metric: "llm_d_epp_request_ttft_seconds", want: true},
+		{name: "request_tpot", metric: RequestTPOTMetricName, want: true},
+		{name: "request_itl", metric: RequestITLMetricName, want: true},
+		{name: "scheduler_e2e", metric: "llm_d_epp_scheduler_e2e_duration_seconds", want: true},
+		{name: "extproc_stream_duration", metric: "llm_d_epp_extproc_stream_duration_seconds", want: true},
+		{name: "kvcache_lookup_latency", metric: "llm_d_epp_kv_cache_index_lookup_latency_seconds", want: true},
+		{name: "unknown_metric", metric: "llm_d_epp_does_not_exist", want: false},
+		{name: "counter_metric", metric: "llm_d_epp_request_total", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, IsConfigurableHistogram(tc.metric))
+		})
+	}
+}
+
+// TestSchedulerE2ESpecMatchesGeneratedDescriptor guards llmdSchedulerE2ELatencySpec
+// against drifting from zz_generated.scheduler_metrics.go.
+func TestSchedulerE2ESpecMatchesGeneratedDescriptor(t *testing.T) {
+	require.Equal(t, collectorDescString(llmdSchedulerE2ELatency), collectorDescString(llmdSchedulerE2ELatencySpec.new(nil)))
+}
+
+func TestHistogramSpecsCopyEdges(t *testing.T) {
+	vecEdges := []float64{0.1, 0.2, 0.3}
+	vec := llmdRequestLatenciesSpec.new(vecEdges)
+	vecEdges[1] = 99
+	gotVec := gatherSingle(t, vec, 0.15)
+	require.Equal(t, []float64{0.1, 0.2, 0.3}, bucketEdges(gotVec))
+
+	histEdges := []float64{0.5, 1.0}
+	hist := extProcStreamDurationSpec.new(histEdges)
+	histEdges[0] = 99
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(hist))
+	hist.Observe(0.75)
+	gotHist := gatherFrom(t, reg)
+	require.Equal(t, []float64{0.5, 1.0}, bucketEdges(gotHist))
+
+	// Ensure kvcache metrics package is also reachable through IsConfigurableHistogram.
+	require.True(t, kvcachemetrics.IsConfigurableHistogram("llm_d_epp_kv_cache_index_lookup_latency_seconds"))
+}
+
+func collectorDescString(c prometheus.Collector) string {
+	ch := make(chan *prometheus.Desc, 1)
+	c.Describe(ch)
+	return (<-ch).String()
 }

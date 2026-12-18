@@ -20,6 +20,8 @@ package v1
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -606,6 +608,14 @@ type MetricsConfig struct {
 	// request_streaming_itl_seconds histogram, under the same rules and the same
 	// cardinality cost as RequestTPOTBuckets.
 	RequestITLBuckets []float64 `json:"requestITLBuckets,omitempty"`
+
+	// +optional
+	// HistogramBuckets overrides bucket edges for EPP histograms keyed by full
+	// Prometheus metric name (for example, llm_d_epp_request_duration_seconds).
+	// Edges must be finite, positive, strictly increasing, and within the
+	// maximum bucket limit; unknown metric names and entries that duplicate
+	// RequestTPOTBuckets or RequestITLBuckets are rejected.
+	HistogramBuckets map[string][]float64 `json:"histogramBuckets,omitempty"`
 }
 
 func (mc *MetricsConfig) String() string {
@@ -615,6 +625,13 @@ func (mc *MetricsConfig) String() string {
 	}
 	if len(mc.RequestITLBuckets) > 0 {
 		parts = append(parts, fmt.Sprintf("RequestITLBuckets: %v", mc.RequestITLBuckets))
+	}
+	if len(mc.HistogramBuckets) > 0 {
+		entries := make([]string, 0, len(mc.HistogramBuckets))
+		for _, name := range slices.Sorted(maps.Keys(mc.HistogramBuckets)) {
+			entries = append(entries, fmt.Sprintf("%s: %v", name, mc.HistogramBuckets[name]))
+		}
+		parts = append(parts, "HistogramBuckets: {"+strings.Join(entries, ", ")+"}")
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

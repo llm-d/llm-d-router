@@ -20,6 +20,8 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -99,10 +101,16 @@ func validateTrustedCallerAuth(cfg *configapiv1.EndpointPickerConfig) error {
 	return nil
 }
 
+// ValidateMetrics validates the metrics section of the configuration file.
+func ValidateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
+	return validateMetrics(cfg)
+}
+
 // validateMetrics validates the metrics section of the configuration file. A
-// nil ladder was left out of the file and keeps its built-in edges; a present
-// one is checked. The ladders are walked in a fixed order so a file with two
-// invalid ladders always names the same one.
+// nil ladder on requestTPOTBuckets/requestITLBuckets was left out of the file
+// and keeps its built-in edges; a present one is checked. The ladders and
+// histogramBuckets keys are walked in a fixed order so a file with multiple
+// invalid entries always reports the same one.
 func validateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
 	if cfg.Metrics == nil {
 		return nil
@@ -119,6 +127,20 @@ func validateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
 		}
 		if err := eppmetrics.ValidateHistogramBuckets(ladder.edges); err != nil {
 			return fmt.Errorf("metrics.%s: %w", ladder.field, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Metrics.HistogramBuckets)) {
+		if !eppmetrics.IsConfigurableHistogram(name) {
+			return fmt.Errorf("metrics.histogramBuckets.%s: unknown histogram metric", name)
+		}
+		if name == eppmetrics.RequestTPOTMetricName && cfg.Metrics.RequestTPOTBuckets != nil {
+			return fmt.Errorf("metrics.histogramBuckets.%s: conflicts with metrics.requestTPOTBuckets", name)
+		}
+		if name == eppmetrics.RequestITLMetricName && cfg.Metrics.RequestITLBuckets != nil {
+			return fmt.Errorf("metrics.histogramBuckets.%s: conflicts with metrics.requestITLBuckets", name)
+		}
+		if err := eppmetrics.ValidateHistogramBuckets(cfg.Metrics.HistogramBuckets[name]); err != nil {
+			return fmt.Errorf("metrics.histogramBuckets.%s: %w", name, err)
 		}
 	}
 	return nil

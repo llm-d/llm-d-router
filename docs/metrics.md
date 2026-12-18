@@ -225,19 +225,25 @@ for counters and histogram buckets to combine surfaces while preserving other la
 Queries joining these metrics to metrics without `api_surface` need explicit aggregation
 or vector matching.
 
-#### Streaming latency buckets
+#### Histogram buckets
 
 `llm_d_epp_request_streaming_tpot_seconds` and `llm_d_epp_request_streaming_itl_seconds` use
 5 ms bucket spacing from 5 ms through 50 ms, the range interactive decoding falls in, and keep
 the original edges outside it.
 
-Either ladder can be replaced independently, in the `metrics` section of the EPP
-configuration file:
+Any EPP histogram ladder (including KV-cache index and event histograms) can be replaced in the
+`metrics.histogramBuckets` map of the EPP configuration file, keyed by full Prometheus metric
+name. `requestTPOTBuckets` and `requestITLBuckets` remain supported for those two histograms;
+setting both a dedicated field and the matching key in `histogramBuckets` fails validation:
 
 ```yaml
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 metrics:
+  histogramBuckets:
+    llm_d_epp_request_duration_seconds: [0.005, 0.05, 0.5, 5]
+    llm_d_epp_request_ttft_seconds: [0.01, 0.05, 0.1, 0.25, 0.5, 1]
+    llm_d_epp_kv_cache_index_lookup_latency_seconds: [0.0001, 0.0005, 0.001, 0.005]
   requestTPOTBuckets: [0.005, 0.01, 0.02]
   requestITLBuckets: [0.005, 0.01]
 plugins:
@@ -246,24 +252,27 @@ schedulingProfiles:
   # ...
 ```
 
-Both histograms are process-wide and are built once during metric registration, which happens
-after the configuration file is parsed, so this is a global setting rather than a plugin
-parameter. Edges are in seconds and must be finite, positive and strictly increasing, and a
-ladder is limited to 64 edges; the `+Inf` bucket is implicit, and an invalid list fails startup
-rather than falling back silently. **A histogram whose key is omitted uses the refined default
-edges described above**, and setting one key does not change the other. An explicitly empty
-list is rejected, so a typo cannot silently restore the defaults.
+Histograms are process-wide and are built once during startup metric registration, so bucket
+overrides are fixed at process start and are not applied by `--watch-config-file` config
+reload. Edges are float64 values in the metric's native unit (seconds, bytes, or tokens) and
+must be finite, positive and strictly increasing, up to 64 edges per ladder; the `+Inf` bucket
+is implicit. Unknown metric names, empty lists, invalid edges, and duplicate TPOT/ITL overrides
+fail startup rather than falling back silently. Any histogram omitted from `metrics` keeps its
+built-in default edges.
 
-Longer ladders increase series cardinality and can affect rolling-upgrade query windows:
+Overriding histogram ladders carries three operational trade-offs:
 
 - **Cardinality.** Every edge is one more series per label combination, on top of `_sum` and
-  `_count`, so the cost scales with the number of distinct
-  `model_name`/`target_model_name`/`fairness_id`/`priority`/`api_surface` combinations a deployment produces.
-  The 64-edge limit bounds that growth; it leaves room above both default ladders, which have
-  25 and 21 edges.
+  `_count`, so the cost scales with the number of distinct label combinations a deployment
+  produces. The 64-edge limit bounds that growth.
 - **Rolling upgrades.** Pods on the old and new layouts expose different `le` sets at the same
   time, so a query window spanning both can combine two bucket layouts until the rollout
   finishes.
+- **Cross-component PromQL comparability.** Shared ladders in `pkg/common/observability/metrics`
+  (`GeneralLatencyBuckets`, `RequestSizeBuckets`, `TokenCountBuckets`, `ResponseSizeBuckets`)
+  align bucket boundaries across EPP, coordinator, and sidecar so cross-component queries can
+  aggregate buckets directly. Overriding a shared ladder in EPP improves local quantile
+  resolution at the cost of cross-component bucket alignment.
 
 #### Request outcomes
 
@@ -1666,8 +1675,8 @@ request.
 series. The mapping differs from the conventions in these points:
 
 - The histograms keep the EPP bucket edges instead of the conventions' advisory boundaries, because
-  a Collector cannot re-bucket a histogram. `metrics.requestITLBuckets` sets the
-  `time_per_output_chunk` edges; see [Streaming latency buckets](#streaming-latency-buckets).
+  a Collector cannot re-bucket a histogram. `metrics.histogramBuckets` (and `metrics.requestITLBuckets`)
+  can override those edges; see [Histogram buckets](#histogram-buckets).
 - `error.type` is not set. A model server error response is counted in
   `gen_ai.client.inference.duration` without it. Interrupted requests and requests the EPP rejects
   before dispatch are not recorded.

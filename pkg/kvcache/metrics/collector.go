@@ -51,6 +51,60 @@ var unknownTagLimiter = metricsutil.NewBoundedLabel(maxUnknownTagLabelValues)
 // string. Prometheus treats an empty label value as a missing label.
 const emptyTagLabel = "empty"
 
+type histogramSpec struct {
+	opts prometheus.HistogramOpts
+}
+
+func (s histogramSpec) fullName() string {
+	return s.opts.Subsystem + "_" + s.opts.Name
+}
+
+func (s histogramSpec) new(edges []float64) prometheus.Histogram {
+	opts := s.opts
+	if len(edges) > 0 {
+		opts.Buckets = append([]float64(nil), edges...)
+	}
+	return prometheus.NewHistogram(opts)
+}
+
+var (
+	lookupLatencySpec = histogramSpec{
+		opts: prometheus.HistogramOpts{
+			Subsystem: routerSubsystem, Name: "kv_cache_index_lookup_latency_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Duration of Lookup and WalkKeys calls in seconds, including WalkKeys callbacks",
+				compbasemetrics.ALPHA),
+			Buckets: prometheus.DefBuckets,
+		},
+	}
+	snapshotLoadDurationSpec = histogramSpec{
+		opts: prometheus.HistogramOpts{
+			Subsystem: routerSubsystem, Name: "kv_cache_events_snapshot_load_duration_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Duration of successful snapshot loads in seconds, until the batches are queued for indexing",
+				compbasemetrics.ALPHA),
+			Buckets: prometheus.ExponentialBuckets(0.05, 2, 10),
+		},
+	}
+	eventsProcessingLagSpec = histogramSpec{
+		opts: prometheus.HistogramOpts{
+			Subsystem: routerSubsystem, Name: "kv_cache_events_processing_lag_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Elapsed time between KV-event batch timestamp and worker-pool processing in seconds", compbasemetrics.ALPHA),
+			Buckets: prometheus.DefBuckets,
+		},
+	}
+	indexClearDurationSpec = histogramSpec{
+		opts: prometheus.HistogramOpts{
+			Subsystem: routerSubsystem, Name: "kv_cache_index_clear_duration_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Duration of index Clear calls in seconds",
+				compbasemetrics.ALPHA),
+			Buckets: prometheus.DefBuckets,
+		},
+	}
+)
+
 var (
 	Admissions = prometheus.NewCounter(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_index_admissions_total",
@@ -88,13 +142,7 @@ var (
 			"Contiguous prefix blocks matched by the best pod per lookup",
 			compbasemetrics.ALPHA),
 	})
-	LookupLatency = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Subsystem: routerSubsystem, Name: "kv_cache_index_lookup_latency_seconds",
-		Help: metricsutil.HelpMsgWithStability(
-			"Duration of Lookup and WalkKeys calls in seconds, including WalkKeys callbacks",
-			compbasemetrics.ALPHA),
-		Buckets: prometheus.DefBuckets,
-	})
+	LookupLatency = lookupLatencySpec.new(nil)
 
 	// DedupRemovedHashesSuppressed counts individual block hashes whose removal
 	// was suppressed by the kvevents reference-count dedup filter because another
@@ -191,13 +239,7 @@ var (
 	})
 	// SnapshotLoadDuration observes successful snapshot loads, from the request
 	// until the snapshot's batches are queued for indexing.
-	SnapshotLoadDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Subsystem: routerSubsystem, Name: "kv_cache_events_snapshot_load_duration_seconds",
-		Help: metricsutil.HelpMsgWithStability(
-			"Duration of successful snapshot loads in seconds, until the batches are queued for indexing",
-			compbasemetrics.ALPHA),
-		Buckets: prometheus.ExponentialBuckets(0.05, 2, 10),
-	})
+	SnapshotLoadDuration = snapshotLoadDurationSpec.new(nil)
 	// PoolQueueDepth tracks the total number of messages queued across all
 	// worker shards of the event processing pool.
 	PoolQueueDepth = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -233,12 +275,7 @@ var (
 	}, []string{podIdentifierLabel, reasonLabel})
 	// EventsProcessingLag observes the elapsed time between the engine-emitted
 	// batch timestamp and worker-pool processing.
-	EventsProcessingLag = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Subsystem: routerSubsystem, Name: "kv_cache_events_processing_lag_seconds",
-		Help: metricsutil.HelpMsgWithStability(
-			"Elapsed time between KV-event batch timestamp and worker-pool processing in seconds", compbasemetrics.ALPHA),
-		Buckets: prometheus.DefBuckets,
-	})
+	EventsProcessingLag = eventsProcessingLagSpec.new(nil)
 
 	// IndexEvictions counts request keys removed by the memory backend's own
 	// eviction paths, labeled by cause: "capacity" (the main-store LRU
@@ -259,13 +296,7 @@ var (
 			compbasemetrics.ALPHA),
 	})
 	// IndexClearDuration observes the duration of index Clear calls.
-	IndexClearDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Subsystem: routerSubsystem, Name: "kv_cache_index_clear_duration_seconds",
-		Help: metricsutil.HelpMsgWithStability(
-			"Duration of index Clear calls in seconds",
-			compbasemetrics.ALPHA),
-		Buckets: prometheus.DefBuckets,
-	})
+	IndexClearDuration = indexClearDurationSpec.new(nil)
 	// IndexResidentKeys and IndexResidentBytes report the memory backend's
 	// residency, refreshed at the end of each mutating call.
 	IndexResidentKeys = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -371,13 +402,56 @@ func CleanupSubscriber(podIdentifier string) {
 	EventsDropped.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 }
 
-var registerMetricsOnce = sync.Once{}
+var (
+	registerMetricsMu sync.Mutex
+	metricsRegistered bool
+
+	histogramRebuilders = map[string]func([]float64){
+		lookupLatencySpec.fullName():        func(e []float64) { LookupLatency = lookupLatencySpec.new(e) },
+		snapshotLoadDurationSpec.fullName(): func(e []float64) { SnapshotLoadDuration = snapshotLoadDurationSpec.new(e) },
+		eventsProcessingLagSpec.fullName():  func(e []float64) { EventsProcessingLag = eventsProcessingLagSpec.new(e) },
+		indexClearDurationSpec.fullName():   func(e []float64) { IndexClearDuration = indexClearDurationSpec.new(e) },
+	}
+)
+
+// IsConfigurableHistogram reports whether name is a KV-cache histogram whose
+// bucket edges can be overridden via ConfigureHistogramBuckets.
+func IsConfigurableHistogram(name string) bool {
+	_, ok := histogramRebuilders[name]
+	return ok
+}
+
+// ConfigureHistogramBuckets rebuilds matching KV-cache histograms with custom
+// bucket edges before Register freezes them in the Prometheus registry. Calls
+// after Register have no effect.
+func ConfigureHistogramBuckets(overrides map[string][]float64) {
+	if len(overrides) == 0 {
+		return
+	}
+	registerMetricsMu.Lock()
+	defer registerMetricsMu.Unlock()
+	if metricsRegistered {
+		return
+	}
+	for name, edges := range overrides {
+		if len(edges) == 0 {
+			continue
+		}
+		if rebuild, ok := histogramRebuilders[name]; ok {
+			rebuild(edges)
+		}
+	}
+}
 
 // Register registers all metrics with K8s registry.
 func Register() {
-	registerMetricsOnce.Do(func() {
-		metrics.Registry.MustRegister(Collectors()...)
-	})
+	registerMetricsMu.Lock()
+	defer registerMetricsMu.Unlock()
+	if metricsRegistered {
+		return
+	}
+	metricsRegistered = true
+	metrics.Registry.MustRegister(Collectors()...)
 }
 
 // StartMetricsLogging spawns a goroutine that logs current metric values every

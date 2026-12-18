@@ -37,6 +37,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 const (
@@ -52,8 +53,10 @@ const (
 // ladder, so a gathered histogram carrying them cannot have come from the
 // built-in edges.
 var (
-	configuredTPOTEdges = []float64{0.004, 0.009, 0.019}
-	configuredITLEdges  = []float64{0.003, 0.007}
+	configuredTPOTEdges     = []float64{0.004, 0.009, 0.019}
+	configuredITLEdges      = []float64{0.003, 0.007}
+	configuredDurationEdges = []float64{0.011, 0.099, 0.777}
+	configuredKVLookupEdges = []float64{0.0003, 0.0017}
 )
 
 // TestFileDiscoveryStartupUsesConfiguredBuckets drives runWithFileDiscovery,
@@ -85,6 +88,9 @@ kind: EndpointPickerConfig
 metrics:
   requestTPOTBuckets: [0.004, 0.009, 0.019]
   requestITLBuckets: [0.003, 0.007]
+  histogramBuckets:
+    llm_d_epp_request_duration_seconds: [0.011, 0.099, 0.777]
+    llm_d_epp_kv_cache_index_lookup_latency_seconds: [0.0003, 0.0017]
 plugins:
   - name: file-discovery
     type: file-discovery
@@ -166,12 +172,17 @@ dataLayer:
 
 	// A histogram with no children is absent from a gather, so each one needs an
 	// observation before its buckets can be read.
+	kvcachemetrics.Register()
 	require.True(t, eppmetrics.RecordRequestTPOT(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", true,
 		time.Now().Add(-2*time.Second), time.Now().Add(-time.Second), time.Now(), 4))
 	require.True(t, eppmetrics.RecordInterTokenLatency(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", 0.005))
+	eppmetrics.RecordRequestLatencies(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", time.Now().Add(-50*time.Millisecond), time.Now())
+	kvcachemetrics.LookupLatency.Observe(0.001)
 
 	assert.Equal(t, configuredTPOTEdges, gatheredBucketEdges(t, "llm_d_epp_request_streaming_tpot_seconds"))
 	assert.Equal(t, configuredITLEdges, gatheredBucketEdges(t, "llm_d_epp_request_streaming_itl_seconds"))
+	assert.Equal(t, configuredDurationEdges, gatheredBucketEdges(t, "llm_d_epp_request_duration_seconds"))
+	assert.Equal(t, configuredKVLookupEdges, gatheredBucketEdges(t, "llm_d_epp_kv_cache_index_lookup_latency_seconds"))
 	assert.NotEqual(t, eppmetrics.DefaultRequestTPOTBuckets, gatheredBucketEdges(t, "llm_d_epp_request_streaming_tpot_seconds"))
 
 	cancel()

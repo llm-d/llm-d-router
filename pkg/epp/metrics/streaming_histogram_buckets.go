@@ -25,6 +25,17 @@ import (
 	compbasemetrics "k8s.io/component-base/metrics"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
+)
+
+const (
+	requestTPOTName = "request_streaming_tpot_seconds"
+	requestITLName  = "request_streaming_itl_seconds"
+
+	// RequestTPOTMetricName is the full Prometheus name of the streaming TPOT histogram.
+	RequestTPOTMetricName = LLMDRouterEndpointPickerSubsystem + "_" + requestTPOTName
+	// RequestITLMetricName is the full Prometheus name of the streaming ITL histogram.
+	RequestITLMetricName = LLMDRouterEndpointPickerSubsystem + "_" + requestITLName
 )
 
 // Interactive decoding sits between 5ms and 50ms per output token, so both
@@ -85,7 +96,7 @@ func newRequestTPOTHistogram(edges []float64) *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_streaming_tpot_seconds",
+			Name:      requestTPOTName,
 			Help:      metricsutil.HelpMsgWithStability("Average time per output token in seconds for streaming requests, computed as (e2e - TTFT) / (output_tokens - 1).", compbasemetrics.ALPHA),
 			Buckets:   append([]float64(nil), edges...),
 		},
@@ -99,10 +110,116 @@ func newInterTokenLatencyHistogram(edges []float64) *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_streaming_itl_seconds",
+			Name:      requestITLName,
 			Help:      metricsutil.HelpMsgWithStability("Inter-token latency in seconds for streaming requests, measured as the time between consecutive response body chunks.", compbasemetrics.ALPHA),
 			Buckets:   append([]float64(nil), edges...),
 		},
 		requestLabelsWithAPISurface,
 	)
+}
+
+type histogramVecSpec struct {
+	opts   prometheus.HistogramOpts
+	labels []string
+}
+
+func (s histogramVecSpec) fullName() string {
+	return s.opts.Subsystem + "_" + s.opts.Name
+}
+
+func (s histogramVecSpec) new(edges []float64) *prometheus.HistogramVec {
+	opts := s.opts
+	if len(edges) > 0 {
+		opts.Buckets = append([]float64(nil), edges...)
+	}
+	return prometheus.NewHistogramVec(opts, s.labels)
+}
+
+type histogramSpec struct {
+	opts prometheus.HistogramOpts
+}
+
+func (s histogramSpec) fullName() string {
+	return s.opts.Subsystem + "_" + s.opts.Name
+}
+
+func (s histogramSpec) new(edges []float64) prometheus.Histogram {
+	opts := s.opts
+	if len(edges) > 0 {
+		opts.Buckets = append([]float64(nil), edges...)
+	}
+	return prometheus.NewHistogram(opts)
+}
+
+// llmdSchedulerE2ELatencySpec mirrors the generated llmdSchedulerE2ELatency
+// definition in zz_generated.scheduler_metrics.go so its buckets can be rebuilt
+// without editing generated code.
+var llmdSchedulerE2ELatencySpec = histogramVecSpec{
+	opts: prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "scheduler_e2e_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("End-to-end scheduling latency distribution in seconds.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1},
+	},
+	labels: []string{},
+}
+
+var histogramRebuilders = map[string]func([]float64){
+	llmdRequestLatenciesSpec.fullName(): func(e []float64) { llmdRequestLatencies = llmdRequestLatenciesSpec.new(e) },
+	llmdRequestSizesSpec.fullName():     func(e []float64) { llmdRequestSizes = llmdRequestSizesSpec.new(e) },
+	llmdResponseSizesSpec.fullName():    func(e []float64) { llmdResponseSizes = llmdResponseSizesSpec.new(e) },
+	llmdInputTokensSpec.fullName():      func(e []float64) { llmdInputTokens = llmdInputTokensSpec.new(e) },
+	llmdOutputTokensSpec.fullName():     func(e []float64) { llmdOutputTokens = llmdOutputTokensSpec.new(e) },
+	llmdPromptCachedTokensSpec.fullName(): func(e []float64) {
+		llmdPromptCachedTokens = llmdPromptCachedTokensSpec.new(e)
+	},
+	llmdNormalizedTimePerOutputTokenSpec.fullName(): func(e []float64) {
+		llmdNormalizedTimePerOutputToken = llmdNormalizedTimePerOutputTokenSpec.new(e)
+	},
+	llmdRequestTTFTSpec.fullName(): func(e []float64) { llmdRequestTTFT = llmdRequestTTFTSpec.new(e) },
+	RequestTPOTMetricName:          func(e []float64) { llmdRequestTPOT = newRequestTPOTHistogram(e) },
+	RequestITLMetricName:           func(e []float64) { llmdInterTokenLatency = newInterTokenLatencyHistogram(e) },
+	llmdSchedulerE2ELatencySpec.fullName(): func(e []float64) {
+		llmdSchedulerE2ELatency = llmdSchedulerE2ELatencySpec.new(e)
+	},
+	llmdPluginProcessingLatenciesSpec.fullName(): func(e []float64) {
+		llmdPluginProcessingLatencies = llmdPluginProcessingLatenciesSpec.new(e)
+	},
+	llmdRequestProcessingLatencySpec.fullName(): func(e []float64) {
+		llmdRequestProcessingLatency = llmdRequestProcessingLatencySpec.new(e)
+	},
+	llmdResponseProcessingLatencySpec.fullName(): func(e []float64) {
+		llmdResponseProcessingLatency = llmdResponseProcessingLatencySpec.new(e)
+	},
+	extProcStreamDurationSpec.fullName(): func(e []float64) { extProcStreamDuration = extProcStreamDurationSpec.new(e) },
+	llmdFlowControlRequestQueueDurationSpec.fullName(): func(e []float64) {
+		llmdFlowControlRequestQueueDuration = llmdFlowControlRequestQueueDurationSpec.new(e)
+	},
+	llmdFlowControlDispatchCycleDurationSpec.fullName(): func(e []float64) {
+		llmdFlowControlDispatchCycleDuration = llmdFlowControlDispatchCycleDurationSpec.new(e)
+	},
+	llmdFlowControlRequestEnqueueDurationSpec.fullName(): func(e []float64) {
+		llmdFlowControlRequestEnqueueDuration = llmdFlowControlRequestEnqueueDurationSpec.new(e)
+	},
+	llmdFlowControlResumedRequestQueueDurationSpec.fullName(): func(e []float64) {
+		llmdFlowControlResumedRequestQueueDuration = llmdFlowControlResumedRequestQueueDurationSpec.new(e)
+	},
+	llmdFlowControlRevocationConfirmationDurationSpec.fullName(): func(e []float64) {
+		llmdFlowControlRevocationConfirmationDuration = llmdFlowControlRevocationConfirmationDurationSpec.new(e)
+	},
+	llmdDataLayerPollDurationSpec.fullName(): func(e []float64) {
+		LlmdDataLayerPollDuration = llmdDataLayerPollDurationSpec.new(e)
+	},
+	llmdCrossReplicaPublishCycleDurationSpec.fullName(): func(e []float64) {
+		LlmdCrossReplicaPublishCycleDuration = llmdCrossReplicaPublishCycleDurationSpec.new(e)
+	},
+}
+
+// IsConfigurableHistogram reports whether name is an EPP histogram whose bucket
+// edges can be overridden via RegisterOptions.HistogramBuckets.
+func IsConfigurableHistogram(name string) bool {
+	if _, ok := histogramRebuilders[name]; ok {
+		return true
+	}
+	return kvcachemetrics.IsConfigurableHistogram(name)
 }
