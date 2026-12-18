@@ -86,7 +86,7 @@ func TestSGLangCallbackRoutes(t *testing.T) {
 		response                 string
 	}{
 		{"generate", http.MethodPost, "/generate", `{"input_ids":[1,2],"bootstrap_host":"example.invalid"}`, http.StatusCreated, ""},
-		{"server_info", http.MethodGet, "/server_info", "", http.StatusOK, settings},
+		{"server_info", http.MethodGet, "/server_info", "", http.StatusOK, `{"incremental_streaming_output":false}`},
 		{"model_info", http.MethodGet, "/model_info", "", http.StatusOK, `{"served_model_name":"worker-model"}`},
 		{"health", http.MethodGet, "/health", "", http.StatusOK, ""},
 		{"health_generate", http.MethodGet, "/health_generate", "", http.StatusOK, ""},
@@ -595,6 +595,9 @@ func TestSGLangCallbackServerInfoSettings(t *testing.T) {
 			rec := httptest.NewRecorder()
 			srv.callbackServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/server_info", nil))
 			require.Equal(t, tc.status, rec.Code)
+			if tc.status == http.StatusOK {
+				require.JSONEq(t, tc.body, rec.Body.String())
+			}
 		})
 	}
 }
