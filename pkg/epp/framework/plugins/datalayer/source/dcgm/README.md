@@ -10,8 +10,8 @@ passes the response to a paired `dcgm-extractor`.
 1. Iterates over every ready endpoint associated with the `InferencePool`.
 2. Issues a `GET <scheme>://<host>:<port>/<path>` request to the DCGM Exporter.
 3. Parses the Prometheus text response. The parser reads at most 8 MiB of a response.
-4. Returns the parsed metric families to the datalayer runtime, which forwards
-   them to any extractors wired to this source via `dataLayer: sources:`.
+4. Dispatches the parsed metric families directly to any extractors wired to
+   this source via `dataLayer: sources:`.
 
 The scrape host is either the pod IP (sidecar) or the node IP (DaemonSet),
 controlled by `useNodeAddress`. In both cases `port` overrides the inference
@@ -19,7 +19,7 @@ server port via `HTTPDataSource` options.
 
 ## Inputs consumed
 
-- Pod list from the `InferencePool` (polled individually on each scheduling cycle).
+- Pod list from the `InferencePool` (each endpoint is polled periodically on the collector's polling interval via `--refresh-metrics-interval` and `interval`).
 - When `useNodeAddress` is true, each endpoint's `NodeAddress` (`pod.Status.HostIP`).
 
 ## Configuration
