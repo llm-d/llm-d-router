@@ -85,14 +85,13 @@ const (
 	objectMessage     = "message"
 	fieldMessage      = "message"
 	fieldContentBlock = "content_block"
-	fieldStopReason   = "stop_reason"
 	fieldStopSequence = "stop_sequence"
 )
 
 // Choice and envelope fields of a vLLM chat, completions or generate stream. A
 // choice's stop_reason is the stop string or token id that ended it, null when no
 // stop matched; it is a different field from the Anthropic Messages stop_reason
-// (fieldStopReason). foldedChoiceKeys and foldedFrameKeys list, per shape, the
+// (reqcommon.FieldStopReason). foldedChoiceKeys and foldedFrameKeys list, per shape, the
 // keys the fold reassembles into the reply; a non-null key outside them carries
 // data the forced reply would drop.
 const (
@@ -348,7 +347,7 @@ func (r *sseReassembler) addMessages(frame map[string]any) {
 		}
 	case reqcommon.MessageEventDelta:
 		if delta, ok := frame[fieldDelta].(map[string]any); ok {
-			if sr, ok := delta[fieldStopReason]; ok {
+			if sr, ok := delta[reqcommon.FieldStopReason]; ok {
 				r.stopReason = sr
 			}
 			if ss, ok := delta[fieldStopSequence]; ok {
@@ -683,7 +682,7 @@ func (r *sseReassembler) encodeMessagesTail(e *replyEncoder) {
 	}
 	e.field(reqcommon.FieldRole, role)
 	if r.stopReason != nil {
-		e.field(fieldStopReason, r.stopReason)
+		e.field(reqcommon.FieldStopReason, r.stopReason)
 	}
 	if r.stopSequence != nil {
 		e.field(fieldStopSequence, r.stopSequence)
