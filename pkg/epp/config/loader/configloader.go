@@ -44,6 +44,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -193,6 +194,26 @@ func InstantiateAndConfigure(
 	saturationDetector, ok := plugin.(fwkfc.SaturationDetector)
 	if !ok {
 		return nil, fmt.Errorf("plugin '%s' is not a fwkfc.SaturationDetector", rawConfig.FlowControl.SaturationDetector.PluginRef)
+	}
+
+	for name, p := range handle.GetAllPluginsWithNames() {
+		guard, ok := p.(interface{ ProjectedAdmissionProducer() string })
+		if !ok || guard.ProjectedAdmissionProducer() == "" {
+			continue
+		}
+		detector := saturationDetector.TypedName().Name
+		if wrapper, ok := saturationDetector.(childDetectors); ok && len(wrapper.ChildDetectors()) == 1 {
+			detector = wrapper.ChildDetectors()[0].TypedName().Name
+		}
+		profiles := rawConfig.SchedulingProfiles
+		if flowControlConfig == nil || detector != name || len(profiles) != 1 ||
+			len(profiles[0].Plugins) == 0 || profiles[0].Plugins[0].PluginRef != name {
+			return nil, fmt.Errorf("projected admission requires flowControl with %q as the sole detector and first plugin of one profile", name)
+		}
+		producer := handle.Plugin(guard.ProjectedAdmissionProducer())
+		if producer == nil || producer.TypedName().Type != inflightloadconstants.InFlightLoadProducerType {
+			return nil, fmt.Errorf("projected admission requires an explicit %s", inflightloadconstants.InFlightLoadProducerType)
+		}
 	}
 
 	sanitizationPolicy := reqcommon.BodyFieldsSanitizationPolicy(rawConfig.RequestHandler.BodyFieldsSanitizationPolicy)

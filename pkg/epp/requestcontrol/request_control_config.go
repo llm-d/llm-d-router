@@ -45,6 +45,7 @@ func NewConfig() *Config {
 
 // Config provides a configuration for the requestcontrol plugins.
 type Config struct {
+	projection                   projectedGuard
 	requestHeaderPlugins         []fwkrh.RequestHeaderProcessor
 	responders                   []fwkrh.Responder
 	screeners                    []fwkrh.Screener
@@ -261,6 +262,9 @@ func (c *Config) WithAdmissionPlugins(plugins ...fwkrh.Admitter) *Config {
 // If a plugin implements multiple plugin interfaces, it will be added to each corresponding list.
 func (c *Config) AddPlugins(pluginObjects ...plugin.Plugin) {
 	for _, plugin := range pluginObjects {
+		if g, ok := plugin.(projectedGuard); ok && g.ProjectedAdmissionProducer() != "" {
+			c.projection = g
+		}
 		if requestHeaderProcessor, ok := plugin.(fwkrh.RequestHeaderProcessor); ok {
 			c.requestHeaderPlugins = append(c.requestHeaderPlugins, requestHeaderProcessor)
 		}

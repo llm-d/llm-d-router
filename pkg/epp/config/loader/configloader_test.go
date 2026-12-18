@@ -2474,3 +2474,53 @@ func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectedAdmissionConfig(t *testing.T) {
+	useRealInFlightLoadPlugins(t)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	const configText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: load
+  type: inflight-load-producer
+- name: guard
+  type: concurrency-detector
+  parameters:
+    projectedAdmission: true
+    inFlightLoadProducerName: load
+    concurrencyMode: hybrid
+    maxConcurrency: 16
+    maxTokenConcurrency: 1000000
+- name: pick
+  type: max-score-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: guard
+  - pluginRef: pick
+featureGates:
+- flowControl
+flowControl:
+  saturationDetector:
+    pluginRef: guard
+`
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"enabled", "", "", ""},
+		{"disabled_gate", "- flowControl", "- flowControl=false", "projected admission requires flowControl"},
+		{"wrong_mode", "concurrencyMode: hybrid", "concurrencyMode: requests", "requires uniform hybrid capacity"},
+		{"wrong_producer", "inFlightLoadProducerName: load", "inFlightLoadProducerName: pick", "requires an explicit inflight-load-producer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			raw, _, err := LoadRawConfig([]byte(strings.Replace(configText, tc.from, tc.to, 1)), logger)
+			require.NoError(t, err)
+			_, err = InstantiateAndConfigure(raw, testutils.NewTestHandle(t.Context()), logger)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}

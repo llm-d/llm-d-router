@@ -32,6 +32,9 @@ import (
 //
 // It is designed to be deserialized from JSON via the plugin's raw parameters.
 type apiConfig struct {
+	// ProjectedAdmission checks the selected request against its band ceiling before dispatch.
+	ProjectedAdmission bool `json:"projectedAdmission,omitempty"`
+
 	// MaxConcurrency defines the request-based saturation threshold for an endpoint.
 	//
 	// This limit serves as the "ideal" request capacity for a single endpoint. The plugin aggregates
@@ -137,6 +140,7 @@ const (
 
 // config is the internal, fully-validated configuration used by the detector.
 type config struct {
+	projectedAdmission       bool
 	maxConcurrency           int64
 	headroom                 float64
 	mode                     concurrencyMode
@@ -183,6 +187,7 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 	}
 
 	return &config{
+		projectedAdmission:       safeCfg.ProjectedAdmission,
 		maxConcurrency:           *safeCfg.MaxConcurrency,
 		headroom:                 *safeCfg.Headroom,
 		mode:                     *safeCfg.ConcurrencyMode,
@@ -216,6 +221,12 @@ func applyDefaults(cfg *apiConfig) {
 // It aggregates all validation failures.
 func validateConfig(cfg *apiConfig) error {
 	var errs []error
+	if cfg.ProjectedAdmission && cfg.InFlightLoadProducerName == "" {
+		errs = append(errs, errors.New("projectedAdmission requires inFlightLoadProducerName"))
+	}
+	if cfg.ProjectedAdmission && (*cfg.ConcurrencyMode != modeHybrid || len(cfg.EndpointOverrides) > 0) {
+		errs = append(errs, errors.New("projectedAdmission requires uniform hybrid capacity"))
+	}
 
 	if cfg.MaxConcurrency != nil && *cfg.MaxConcurrency <= 0 {
 		errs = append(errs, fmt.Errorf("maxConcurrency must be strictly positive, got %d", *cfg.MaxConcurrency))

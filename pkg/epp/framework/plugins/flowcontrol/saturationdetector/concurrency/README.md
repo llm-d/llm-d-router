@@ -40,7 +40,17 @@ This approach allows the Flow Controller to manage average pool load, while the 
 
 **Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. With `failOpen: false` the filter returns no endpoints instead, so the profile finds no endpoint and the request fails rather than overloading one. The rejection is a 429 with `x-llm-d-request-dropped-reason: rejected-saturated` when every failed scheduling profile was drained by a saturation detector filter such as this one. When another failed profile was drained by a filter that is not a saturation detector, the rejection is a 503 with `rejected-no-endpoints`.
 
-`failOpen: false` sheds requests, it does not queue them. With flow control enabled, the two gates use different inputs: flow control releases a request when pool saturation, computed from current load, is below 1, while the filter checks current load plus the incoming request. A request that flow control has released can therefore still be rejected by the filter when it fits on no endpoint.
+With the default admission settings, `failOpen: false` sheds requests. With flow control enabled, the two gates use different inputs: flow control releases a request when pool saturation, computed from current load, is below 1, while the filter checks current load plus the incoming request. A request that flow control has released can therefore still be rejected by the filter when it fits on no endpoint.
+
+### Projected admission
+
+With `projectedAdmission: true`, flow control checks the selected request against each endpoint's limits and the priority band's ceiling. It uses the uncached token estimate for that endpoint. Only endpoints that fit reach scheduling, even when `failOpen` is true. If none fit, the request keeps its queue position and original deadline. A cache hit behind a blocked request in the same FIFO queue waits its turn.
+
+For example, eight endpoints each carry 627,000 tokens and two are idle. With a token capacity of 1,000,000 per endpoint and a 55% ceiling, another 627,000 tokens would raise pool usage from 50.16% to 56.43%. That request waits. A request from another queue with 626,944 tokens cached on a busy endpoint can fit there for 56 tokens if the request limits also allow it.
+
+Use a single scheduling profile with this detector first, uniform hybrid capacities, flow control and an explicit `inFlightLoadProducerName`. The detector must be the pool detector or the only child of the pool detector. Requests need tokenized input. Producer errors fail admission. Candidate preparation can run while queued. Pool membership changes invalidate prepared candidates, and the router checks prefix credit again when a blocked estimate fits.
+
+The router reserves capacity for concurrent placements. Until the picker selects a target, each eligible endpoint must have room for its share of the pending work if selected. The pool counts each pending request once at its highest possible cost. After selection, only the chosen endpoint's estimate counts. The reservation ends when `PreRequest` publishes the load or placement fails. Peer dispatch counts contribute to request pressure. Token reservations are local to each router.
 
 ## Inputs consumed
 
@@ -56,6 +66,7 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `maxConcurrency` (`int64`): Maximum requests in flight. Serves as the "ideal" request capacity for a single endpoint. Must be > 0. (Default: `100`)
 - `maxTokenConcurrency` (`int64`): Maximum tokens in flight. The "tokens" mode equivalent of `maxConcurrency`. Must be > 0. (Default: `1000000`)
 - `headroom` (`float64`): Allowed burst capacity above the ideal threshold, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)
+- `projectedAdmission` (`bool`): Check the incoming cost before dispatch. Defaults to `false`.
 - `failOpen` (`bool`): Whether the filter returns all candidates when every candidate is over its limit. When `false` it returns none. (Default: `true`)
 - `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` instance to read. Unset selects the instance named `inflight-load-producer`, the name an unnamed instance gets. (Default: unset)
 - `endpointOverrides` (`[]object`): Per-endpoint capacities for pools that mix hardware classes. Each entry is a Kubernetes label selector (`matchLabels` and/or `matchExpressions`, at least one required) matched against the endpoint's pod labels, plus `maxConcurrency` and/or `maxTokenConcurrency` (at least one required, each > 0). An entry that sets only the limit the mode does not read (`maxTokenConcurrency` in `requests` mode, `maxConcurrency` in `tokens` mode) is rejected. Entries are evaluated in order and the first match applies; a limit left unset in the entry keeps the pool-level value; endpoints matching no entry use the pool-level values. (Default: none)
