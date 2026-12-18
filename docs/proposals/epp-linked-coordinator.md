@@ -158,7 +158,7 @@ The table compares the architectural pros and cons of the separate-component top
 | EPP scheduling, flow control, and datalayer | None |
 | EPP plugins | One new parameter on `disaggregatedset-rollout-screener` (Section 7.4). No other change |
 | `pkg/epp/framework/interface/**` | None in Phases 1 to 3. Phase 4 adds one optional interface in `flowcontrol` (Section 5.5) |
-| `pkg/epp/requestcontrol` | Owns `RequestContext` and `ParserRegistry`. Reads caller trust from the `Session` |
+| `pkg/epp/requestcontrol` | Owns `RequestContext`. Reads caller trust from the `Session`. `ParserRegistry` lives in `pkg/epp/requestcontrol/parsing` ([PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)) |
 | `pkg/epp/handlers` | Becomes the `ext_proc` adapter over the engine |
 | `pkg/common/error` | Already done in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202): dropped its Envoy import and moved `BuildErrResponse` to `pkg/common/envoy` |
 | `cmd/epp` | Same flags and behavior. Engine assembly moves into `pkg/epp/engine`. The manager, the leader lease, the health server, and the drain sequence stay |
@@ -207,7 +207,7 @@ Three core packages pull Envoy protobuf types down the dependency tree:
 | Package | Current dependency | Reason |
 |---|---|---|
 | `pkg/epp/requestcontrol` | `pkg/epp/handlers` | Reads and writes `*handlers.RequestContext`, which holds `*extProcPb.ProcessingResponse` fields. |
-| `pkg/epp/config` and `pkg/epp/config/loader` | `pkg/epp/handlers` | References `*handlers.ParserRegistry`. |
+| `pkg/epp/config` and `pkg/epp/config/loader` | Already resolved in [PR #5362](https://github.com/llm-d/llm-d-router/pull/5362) | Moved `ParserRegistry` to the leaf package `pkg/epp/requestcontrol/parsing`. |
 | `pkg/common/error` | Already resolved in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202) | Moved `BuildErrResponse` to `pkg/common/envoy/error.go` and added `FormatError` returning `Response` with HTTP and gRPC status. |
 
 ### 4.3 Envoy Conventions in Plugins and Interfaces
@@ -254,9 +254,10 @@ The package graph places `pkg/epp/engine` beneath both transport adapters and re
 
 #### Package Moves
 
-1. Move `ParserRegistry` from `pkg/epp/handlers/parsers.go` to `pkg/epp/requestcontrol`. Update `pkg/epp/config` and `pkg/epp/config/loader` to import it from `pkg/epp/requestcontrol`.
+1. Reuse `ParserRegistry` from the leaf package `pkg/epp/requestcontrol/parsing` (moved from `pkg/epp/handlers` in [PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)). That avoids an import cycle and keeps `pkg/epp/config` decoupled from `pkg/epp/requestcontrol`.
 2. Move the transport-neutral fields of `RequestContext`, `Request`, and `Response` from `pkg/epp/handlers/server.go` into `pkg/epp/requestcontrol` (or `pkg/epp/engine`). Remove `*extProcPb.ProcessingResponse` fields and `streamRequestState` from the core struct.
 3. Reuse `errcommon.FormatError` (already split from `pkg/common/envoy.BuildErrResponse` in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202)). `FormatError` returns `errcommon.Response` with `StatusCode`, `GRPCCode`, `Headers`, and `Body`.
+4. Move `controller_config.go` and `controller_manager.go` from `pkg/epp/server` to `pkg/epp/controller`. Neither file imports Envoy or `pkg/epp/handlers`, while `pkg/epp/server` imports both in `runserver.go` and `grpc_stream_metrics.go`. Export the `ControllerConfig` fields that `engine` reads, or add a small helper in `pkg/epp/controller`.
 
 #### Engine Lifecycle API
 
@@ -305,7 +306,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error)
 
 // SetupWithManager registers the reconcilers, the notification sources, and
 // peer discovery. The binary calls it with Kubernetes discovery only.
-func (e *Engine) SetupWithManager(mgr ctrl.Manager) error
+func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.ControllerConfig) error
 
 // Start runs the serving components and blocks until ctx ends. It returns the
 // first component error.
@@ -326,7 +327,7 @@ Phase 1 assigns every field of `runserver.Options` and every duty of `ExtProcSer
 | `cmd/epp` only | The `ext_proc` server: `GRPCPort`, the message size limits, `RequestBodyTimeout`, `EnableGRPCStreamMetrics`. The gRPC health server: `GRPCHealthPort`, `HealthChecking`. Leader election: `EnableLeaderElection` and the lease fields. |
 | Each binary | The manager and `DrainTimeout`. Listener TLS: `SecureServing`, `CertPath`, `EnableCertReload`, `ClientCAFile`, `TLSMinVersion`, `TLSCipherSuites`. The metrics and admin server: `MetricsPort`, `MetricsEndpointAuth`, `MetricsClientCAFile`, `MetricsCertDir`, `EnablePprof`, `EnableEndpointsAPI`. Process setup: `Tracing`, `ValidateConfig`, `POD_NAME`, `NAMESPACE`. |
 
-The binary owns the controller manager, the leader lease, and all listeners. Both binaries build the manager with `runserver.NewDefaultManager`, which keeps the Pod cache scope. With Kubernetes discovery, `SetupWithManager` registers the reconcilers, the notification sources, and peer discovery into that manager. File discovery needs no manager, and the binary skips that call.
+The binary owns the controller manager, the leader lease, and all listeners. With Kubernetes discovery, the binary builds `controller.ControllerConfig` once and passes it to `controller.NewDefaultManager` and `SetupWithManager`. `NewDefaultManager` keeps the Pod cache scope. `SetupWithManager` registers the reconcilers, the notification sources, and peer discovery into that manager. File discovery needs no manager, and the binary skips that call.
 
 `Engine.Start` takes one serving context and blocks until that context ends. It returns the first component error, so the binary can drain and exit. `cmd/epp` keeps `serveWithDrain` in `cmd/epp/runner/runner.go` with no change. It stops its manager at `SIGTERM` to release the lease, tracks `mgr.Elected()` for readiness, and cancels the serving context after the drain. `cmd/router` holds no lease and stops its manager after its HTTP server stops (Section 7.1).
 
@@ -432,7 +433,7 @@ func (s *Session) Close(ctx context.Context)
 Key contract details for `Session`:
 
 - **One caller goroutine.** Only one goroutine at a time calls a `Session`, as the `Process` loop does in `pkg/epp/handlers`. The engine writes no session state from another goroutine.
-- **Eviction.** `Context` derives from the context that `NewSession` receives. After scheduling, the engine binds its cancel function to the `EvictionRegistry` entry, and the evictor calls it next to `close(item.EvictCh)`. The adapter observes `Context().Done()` and then calls `EvictionReply`, which returns a `429` with `x-llm-d-request-dropped-reason`, or `RESOURCE_EXHAUSTED` for a gRPC call. `Close` reads the eviction state from the registry and records `Evicted`. `pkg/epp/framework/interface/**` does not change.
+- **Eviction.** `Context` derives from the context that `NewSession` receives, and `RequestEvictor.PreRequest` calls `EvictionRegistry.Register` before `queue.Track`. After scheduling, the engine binds its cancel function to that entry under a per-entry lock. The evictor calls that function when it closes `item.EvictCh`, or the bind call invokes it if `item.EvictCh` is already closed. The adapter reads `Context().Done()` and calls `EvictionReply`, which returns `429` with `x-llm-d-request-dropped-reason`, or `RESOURCE_EXHAUSTED` for gRPC. `Close` reads the eviction state from the registry and records `Evicted`, and `pkg/epp/framework/interface/**` does not change.
 - **Framework interface compatibility.** `OnRequestHeaders` populates `":method"` and `":path"` in the internal request header map. `OnResponseHeaders` populates `":status"` in the response header map. It also maps `ServedEndpoint` into `envoy.lb/x-gateway-destination-endpoint-served` when `in.Metadata` omits that key. Plugins in `pkg/epp/framework/plugins/**` need no code changes.
 - **Header maps.** Header and trailer maps use lowercase keys with one value for each key, as the `ext_proc` handler builds them. The last value of a repeated header wins. The maps are the view of the engine, and an adapter forwards the original header values.
 - **Pass-through without a second marshal.** If no rewriter or `PreRequest` plugin mutates the request body, `RoutingDecision.MutatedBody` stays `nil`. The proxy then sends the original bytes and does not marshal the body again. Similarly, `OnResponseBodyChunk` returns the input slice unchanged when the engine rewrites nothing. The engine rewrites a model name, and it removes a usage frame that the director requested.
@@ -763,7 +764,7 @@ The one-release chart is the baseline alternative, because it needs the least wo
 
 ### Phase 1: Extract `pkg/epp/engine` (No Behavioral Change)
 
-1. Move `ParserRegistry` and transport-neutral `RequestContext` out of `pkg/epp/handlers`.
+1. Move transport-neutral `RequestContext` out of `pkg/epp/handlers`, and move `controller_config.go` and `controller_manager.go` into `pkg/epp/controller`. `ParserRegistry` already lives in `pkg/epp/requestcontrol/parsing` via [PR #5362](https://github.com/llm-d/llm-d-router/pull/5362).
 2. Reuse `errcommon.FormatError` from [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202) inside `engine.Session` so `pkg/common/error` stays free of `envoyproxy/go-control-plane`.
 3. Extract `engine.Engine` and `engine.Session` from `cmd/epp/runner` and `pkg/epp/handlers/server.go`. Keep the manager, the leader lease, the health server, and `serveWithDrain` in `cmd/epp`.
 4. Rewrite `pkg/epp/handlers.StreamingServer` as a thin `ext_proc` adapter over `engine.Session`.
