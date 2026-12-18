@@ -49,6 +49,7 @@ const (
 	// pinLabel is the cluster label listing pinned tenants (fairness IDs), comma separated.
 	pinLabel = "pins"
 	// weightLabel is the cluster label multiplying its ready pods, for clusters whose pods differ in capacity.
+	// multicluster-file-discovery rejects a value that is not 0 or a number from 0.001 to 1000.
 	weightLabel = "weight"
 	// defaultStickTTLSeconds is the default Config.StickTTLSeconds.
 	defaultStickTTLSeconds = 1800
@@ -689,10 +690,10 @@ func weight(endpoint scheduling.Endpoint) float64 {
 	return pods * podWeight(endpoint)
 }
 
-// podWeight is the endpoint's weight label, or 1 when missing, not a number, or not positive.
+// podWeight is the endpoint's weight label, or 1 when missing or invalid. 0 excludes the cluster like 0 ready pods.
 func podWeight(endpoint scheduling.Endpoint) float64 {
-	w, err := strconv.ParseFloat(strings.TrimSpace(endpoint.GetMetadata().Labels[weightLabel]), 64)
-	if err != nil || w <= 0 || !metadata.IsFiniteFloat(w) {
+	w, err := strconv.ParseFloat(endpoint.GetMetadata().Labels[weightLabel], 64)
+	if err != nil || !finiteNonNegative(w) {
 		return 1
 	}
 	return w

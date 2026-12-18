@@ -64,7 +64,7 @@ Also:
 Cluster labels (in `clusters.yaml`):
 
 - `pins`: comma-separated tenants for that cluster.
-- `weight`: multiplies the cluster's ready pods, for pods of different capacity (default 1; a value that is not a positive number is ignored). For example, if a GB200 pod serves about 2.5 times what an H100 pod serves, give the GB200 cluster `weight: "2.5"`. Changing it moves conversations, and they lose their KV cache.
+- `weight`: multiplies the cluster's ready pods, for pods of different capacity (default 1). `0` excludes the cluster like 0 ready pods. Any other value than 0 or a number from 0.001 to 1000 fails the startup, and on a reload discovery logs an error and skips that cluster. For example, if a GB200 pod serves about 2.5 times what an H100 pod serves, give the GB200 cluster `weight: "2.5"`. Changing it moves conversations, and they lose their KV cache.
 
 ## Metrics
 

@@ -132,7 +132,7 @@ A peer may serve its pool metrics on a different host or port than its routable 
 
 A `pins` label (comma-separated tenants, matched against `x-llm-d-inference-fairness-id`) sends those tenants to that cluster; see the [rendezvous filter](../../../scheduling/filter/rendezvous/README.md).
 
-A `weight` label multiplies the cluster's ready pods in the rendezvous hash, for clusters whose pods differ in capacity.
+A `weight` label (0, or a number from 0.001 to 1000) multiplies the cluster's ready pods in the rendezvous hash, for clusters whose pods differ in capacity. A cluster with any other value is skipped.
 
 ## Endpoint attributes
 
