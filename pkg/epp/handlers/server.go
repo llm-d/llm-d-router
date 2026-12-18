@@ -356,6 +356,9 @@ type RequestContext struct {
 	ModelServerStreaming bool
 	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
 	opaqueResponse bool
+	// Only the stream handler updates the parser's per-request progress.
+	observeBatchPrefill func([]byte) bool
+	batchPrefill        fwkrh.BatchPrefillProgress
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -1166,6 +1169,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					reqCtx.ModelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
 				reqCtx.opaqueResponse = parseResult.OpaqueResponse
+				reqCtx.observeBatchPrefill = parseResult.ObserveBatchPrefill
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 				reqCtx.Request.inboundHeaders = nil

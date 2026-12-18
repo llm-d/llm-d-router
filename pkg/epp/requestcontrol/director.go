@@ -1409,6 +1409,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 	startOfStream := !reqCtx.ResponseBodyStarted
 	reqCtx.ResponseBodyStarted = true
 	response := &fwkrh.Response{
+		BatchPrefill:   reqCtx.TakeBatchPrefillProgress(endOfStream),
 		RequestID:      reqCtx.Request.ID,
 		Headers:        reqCtx.Response.Headers,
 		ReqMetadata:    reqCtx.Request.Metadata,

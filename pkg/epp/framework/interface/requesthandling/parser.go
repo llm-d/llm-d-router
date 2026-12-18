@@ -157,6 +157,9 @@ type ParseResult struct {
 	// and calls ParseResponse once, at the end of the response, with an empty body.
 	// A response the EPP already streams, such as text/event-stream, is handled as a stream.
 	OpaqueResponse bool
+	// ObserveBatchPrefill consumes complete SSE lines for one request until every
+	// prompt has produced output. A nil observer provides no per-prompt signal.
+	ObserveBatchPrefill func([]byte) bool
 }
 
 type ParsedResponse struct {

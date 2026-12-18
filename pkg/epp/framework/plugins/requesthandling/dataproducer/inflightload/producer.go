@@ -650,7 +650,9 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	var stamp string
 	var ownStamp bool
 	var targets map[string]fwksched.Endpoint
-	if p.prefillFromKVEvents && request.Body != nil && request.Body.TokenizedRequest != nil {
+	// A KV store carries no prompt index. Even distinct final blocks can
+	// occur inside another prompt of the same batch.
+	if p.prefillFromKVEvents && singleKVPrompt(request.Body) {
 		if stamp, ownStamp, _ = sessionStamp(request, p.kvEventsEngineType, p.kvEventsStampSessionID); stamp != "" {
 			targets = make(map[string]fwksched.Endpoint, len(result.ProfileResults))
 		}
@@ -811,6 +813,28 @@ func (p *InFlightLoadProducer) warnMissingOutlenBucket(ctx context.Context) {
 	})
 }
 
+func singleKVPrompt(body *fwkrequest.InferenceRequestBody) bool {
+	if body == nil || body.TokenizedRequest == nil || len(body.TokenizedRequest.Prompts) != 1 {
+		return false
+	}
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	return payload[reqcommon.FieldPromptEmbeds] == nil
+}
+
+// Use the response snapshot even after the janitor has reclaimed the load.
+func prefillComplete(body *fwkrequest.InferenceRequestBody, resp *fwkrh.Response) bool {
+	if resp.BatchPrefill != fwkrh.BatchPrefillUntracked {
+		return resp.BatchPrefill == fwkrh.BatchPrefillDone
+	}
+	if !resp.StartOfStream && !resp.EndOfStream {
+		return false
+	}
+	if body != nil && body.TokenizedRequest != nil && len(body.TokenizedRequest.Prompts) > 1 {
+		return resp.EndOfStream
+	}
+	return resp.StartOfStream
+}
+
 func (p *InFlightLoadProducer) ResponseBody(
 	ctx context.Context,
 	request *fwksched.InferenceRequest,
@@ -826,15 +850,8 @@ func (p *InFlightLoadProducer) ResponseBody(
 		return
 	}
 
-	// The first response byte means the prefill worker has finished and handed
-	// off. It is the fallback completion signal; with KVEventsSourceRef
-	// the engine's store events usually report completion before it.
-	// The prefill endpoint finishes its part of the request at the first chunk,
-	// unless another profile of the request also uses it. A route that skips
-	// response processing closes the stream at dispatch, so its request is not
-	// counted as a completion.
 	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
-	if resp.StartOfStream {
+	if prefillComplete(request.Body, resp) {
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
 			p.completionTracker.record(eid, time.Now())
 		}
@@ -844,7 +861,7 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// Full cleanup on completion vs. lifetime extension on an intermediate chunk.
 	// PluginState.Delete iterates remaining entries via per-key LoadAndDelete,
 	// firing OnEvicted at most once per entry; entries already released at
-	// StartOfStream are gracefully no-op'd (LoadAndDelete miss / atomic Swap-to-0).
+	// prefill completion cannot be decremented twice.
 	if resp.EndOfStream {
 		if observed {
 			p.recordEndOfStreamCompletions(result)
@@ -866,8 +883,10 @@ func (p *InFlightLoadProducer) ResponseBody(
 		p.PluginState.Delete(request.RequestID)
 	} else {
 		// Refresh access time before unbinding so a concurrent janitor sweep cannot
-		// reap the first chunk when prefill exceeded stalenessThreshold.
+		// reap a request whose prefill exceeded stalenessThreshold.
 		p.PluginState.Touch(request.RequestID)
+		// Once bytes arrive, inactivity bounds the lifetime even if the
+		// parser cannot identify the last prompt (for example, with echo).
 		if resp.StartOfStream {
 			p.PluginState.UnbindLiveness(request.RequestID)
 		}
@@ -908,9 +927,7 @@ func isImageGeneration(request *fwksched.InferenceRequest) bool {
 		fwkrequest.MatchPathSuffix(path, reqcommon.PathImagesEdits)
 }
 
-// recordEndOfStreamCompletions records one completion on each endpoint the
-// request was sent to, except the prefill endpoint, which finishes at the first
-// chunk. An endpoint chosen by several profiles is counted once.
+// recordEndOfStreamCompletions counts each endpoint once across profiles.
 func (p *InFlightLoadProducer) recordEndOfStreamCompletions(result *fwksched.SchedulingResult) {
 	now := time.Now()
 	var buf [4]string
@@ -975,7 +992,7 @@ func (p *InFlightLoadProducer) release(endpoint fwksched.Endpoint, requestID str
 }
 
 // releaseTokensEarly frees only the token portion of a profile's entry
-// (request counter stays held), used at StartOfStream for the
+// (request counter stays held), used at prefill completion for the
 // addEstimatedOutputTokens=false path where prefill completion frees tokens
 // but the request remains in-flight until EndOfStream.
 func (p *InFlightLoadProducer) releaseTokensEarly(endpoint fwksched.Endpoint, requestID string, profileName string) {
