@@ -132,8 +132,9 @@ func TestExtractTraceContext(t *testing.T) {
 			}
 
 			r := &Request{}
-			r.populateFromEnvoyHeaders(req)
-			ctx := extractTraceContextFromRequest(context.Background(), r)
+			var in inboundRequest
+			in.populate(r, req)
+			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
 			sc := trace.SpanContextFromContext(ctx)
 
 			assert.Equal(t, tc.wantHasTrace, sc.IsValid(), "span context validity should match")
@@ -160,8 +161,9 @@ func TestExtractTraceContextPrefersHTTPHeadersOverGRPCMetadata(t *testing.T) {
 	}
 
 	r := &Request{}
-	r.populateFromEnvoyHeaders(req)
-	sc := trace.SpanContextFromContext(extractTraceContextFromRequest(ctx, r))
+	var in inboundRequest
+	in.populate(r, req)
+	sc := trace.SpanContextFromContext(extractTraceContextFromRequest(ctx, r, in.traceHeaders))
 
 	assert.True(t, sc.IsValid())
 	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", sc.TraceID().String())
@@ -336,8 +338,9 @@ func TestGenerateHeaders_ForwardsTraceContextWhenTracingDisabled(t *testing.T) {
 		}},
 	}}
 	r := &Request{}
-	r.populateFromEnvoyHeaders(req)
-	ctx := extractTraceContextFromRequest(context.Background(), r)
+	var in inboundRequest
+	in.populate(r, req)
+	ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
 	ctx, span := tracing.Tracer("test").Start(ctx, "request", trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 
@@ -368,8 +371,9 @@ func TestGenerateHeaders_MergesMultipleBaggageHeaders(t *testing.T) {
 		}},
 	}}
 	r := &Request{}
-	r.populateFromEnvoyHeaders(req)
-	ctx := extractTraceContextFromRequest(context.Background(), r)
+	var in inboundRequest
+	in.populate(r, req)
+	ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
 
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
@@ -431,10 +435,11 @@ func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.
 				clientHeaders = append(clientHeaders, &configPb.HeaderValue{Key: k, RawValue: []byte(v)})
 			}
 			r := &Request{}
-			r.populateFromEnvoyHeaders(&extProcPb.ProcessingRequest_RequestHeaders{
+			var in inboundRequest
+			in.populate(r, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: clientHeaders}},
 			})
-			ctx := extractTraceContextFromRequest(context.Background(), r)
+			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
 			ctx, span := tracing.Tracer("test").Start(ctx, "request", trace.WithSpanKind(trace.SpanKindServer))
 			defer span.End()
 
@@ -1298,8 +1303,9 @@ func TestIsWebSocketUpgrade(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &Request{}
-			r.populateFromEnvoyHeaders(headersFrame(tc.headers))
-			assert.Equal(t, tc.want, r.webSocketUpgrade)
+			var in inboundRequest
+			in.populate(r, headersFrame(tc.headers))
+			assert.Equal(t, tc.want, in.webSocketUpgrade)
 		})
 	}
 }
@@ -1681,8 +1687,9 @@ func TestIsWebSocketUpgradeMultiLineHeaders(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &Request{}
-			r.populateFromEnvoyHeaders(headersFrameLines(tc.lines...))
-			assert.Equal(t, tc.want, r.webSocketUpgrade)
+			var in inboundRequest
+			in.populate(r, headersFrameLines(tc.lines...))
+			assert.Equal(t, tc.want, in.webSocketUpgrade)
 		})
 	}
 }
@@ -1999,13 +2006,14 @@ func TestRequestAttributionAtIngress(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &Request{}
-			r.populateFromEnvoyHeaders(&extProcPb.ProcessingRequest_RequestHeaders{
+			var in inboundRequest
+			in.populate(r, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{
 					Headers:     &configPb.HeaderMap{Headers: tc.headers},
 					EndOfStream: true,
 				},
 			})
-			ctx := extractTraceContextFromRequest(context.Background(), r)
+			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
 
 			_, span := tracing.Tracer().Start(ctx, "request")
 			span.End()
@@ -2922,7 +2930,7 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 					assert.Contains(t, mutation.GetRemoveHeaders(), metadata.ObjectiveKey)
 				}
 				assert.Contains(t, mutation.GetRemoveHeaders(), reqcommon.TrustedCallerAuthHeaderKey)
-				assert.Nil(t, reqCtx.Request.inboundHeaders, "inboundHeaders must be cleared after generating header response")
+				assert.Nil(t, reqCtx.reqInbound.headers, "the inbound header snapshot must be cleared after generating header response")
 			})
 		}
 	})

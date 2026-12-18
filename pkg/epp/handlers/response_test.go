@@ -3360,6 +3360,7 @@ func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 
 	t.Run("repopulating clears previous frame headers and first grpc-status wins even when empty", func(t *testing.T) {
 		r := &Response{}
+		var in inboundResponse
 		first := &extProcPb.ProcessingRequest_ResponseHeaders{
 			ResponseHeaders: &extProcPb.HttpHeaders{
 				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
@@ -3368,10 +3369,10 @@ func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 				}},
 			},
 		}
-		r.populateFromEnvoyHeaders(first, logr.Discard())
+		in.populate(r, first, logr.Discard())
 		assert.Equal(t, "stale", r.Headers["x-first-only"])
 
-		r.inboundPopulated = false
+		in.populated = false
 		second := &extProcPb.ProcessingRequest_ResponseHeaders{
 			ResponseHeaders: &extProcPb.HttpHeaders{
 				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
@@ -3381,7 +3382,7 @@ func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 				}},
 			},
 		}
-		meta := r.populateFromEnvoyHeaders(second, logr.Discard())
+		meta := in.populate(r, second, logr.Discard())
 		assert.NotContains(t, r.Headers, "x-first-only", "stale header from earlier frame must be cleared")
 		assert.Empty(t, meta.grpcStatus, "empty first grpc-status must win over a later value")
 	})

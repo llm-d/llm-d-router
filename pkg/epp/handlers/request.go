@@ -51,11 +51,11 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
-func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_RequestHeaders) {
-	if r.inboundPopulated {
+func (in *inboundRequest) populate(r *Request, req *extProcPb.ProcessingRequest_RequestHeaders) {
+	if in.populated {
 		return
 	}
-	r.inboundPopulated = true
+	in.populated = true
 	if req == nil || req.RequestHeaders == nil || req.RequestHeaders.Headers == nil {
 		if r.Headers == nil {
 			r.Headers = make(map[string]string)
@@ -67,7 +67,7 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 	if len(r.Headers) == 0 {
 		r.Headers = make(map[string]string, len(rawHeaders))
 	}
-	r.inboundHeaders = make(map[string]string, len(rawHeaders))
+	in.headers = make(map[string]string, len(rawHeaders))
 
 	toWebSocket := false
 	connectionUpgrades := false
@@ -80,11 +80,11 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 		switch key {
 		case reqcommon.HeaderContentType:
 			if grpcframe.IsContentType(val) {
-				r.grpcContentType = true
+				in.grpcContentType = true
 			}
 		case grpcframe.HeaderTE:
 			if grpcframe.HasTETrailers(val) {
-				r.grpcTETrailers = true
+				in.grpcTETrailers = true
 			}
 		case "upgrade":
 			if strings.EqualFold(strings.TrimSpace(val), "websocket") {
@@ -99,25 +99,25 @@ func (r *Request) populateFromEnvoyHeaders(req *extProcPb.ProcessingRequest_Requ
 				}
 			}
 		case "traceparent", "tracestate", "baggage":
-			if r.traceHeaders == nil {
-				r.traceHeaders = make(http.Header, 3)
+			if in.traceHeaders == nil {
+				in.traceHeaders = make(http.Header, 3)
 			}
-			r.traceHeaders.Add(key, val)
+			in.traceHeaders.Add(key, val)
 		}
 		if request.InternalRoutingHeaders.Has(key) {
 			continue
 		}
-		prevLen := len(r.inboundHeaders)
+		prevLen := len(in.headers)
 		r.Headers[key] = val
-		r.inboundHeaders[key] = val
-		if len(r.inboundHeaders) == prevLen {
-			if r.duplicateInbound == nil {
-				r.duplicateInbound = sets.New[string]()
+		in.headers[key] = val
+		if len(in.headers) == prevLen {
+			if in.duplicates == nil {
+				in.duplicates = sets.New[string]()
 			}
-			r.duplicateInbound.Insert(key)
+			in.duplicates.Insert(key)
 		}
 	}
-	r.webSocketUpgrade = toWebSocket && connectionUpgrades
+	in.webSocketUpgrade = toWebSocket && connectionUpgrades
 }
 
 func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) error {
@@ -125,11 +125,11 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		return nil
 	}
 	reqCtx.RequestReceivedTimestamp = time.Now()
-	reqCtx.Request.populateFromEnvoyHeaders(req)
+	reqCtx.reqInbound.populate(reqCtx.Request, req)
 
 	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
-	isGRPC := reqCtx.Request.grpcContentType ||
-		(reqCtx.Request.grpcTETrailers && grpcframe.HasPackageQualifiedMethodPath(path))
+	isGRPC := reqCtx.reqInbound.grpcContentType ||
+		(reqCtx.reqInbound.grpcTETrailers && grpcframe.HasPackageQualifiedMethodPath(path))
 	if isGRPC && !s.parserRegistry.AllowsGRPCMethod(path) {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
 		return errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
@@ -150,7 +150,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	// body-end scheduling trigger never arrives: route the upgrade here and
 	// close the ext_proc stream. The check precedes the EndOfStream fallback
 	// so an upgrade marked EoS still schedules.
-	if reqCtx.Request.webSocketUpgrade {
+	if reqCtx.reqInbound.webSocketUpgrade {
 		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
 		// past admission control.
 		if reqCtx.Request.Headers[":method"] != http.MethodGet {
@@ -168,8 +168,8 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 			return directorErr
 		}
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
-		reqCtx.Request.inboundHeaders = nil
-		reqCtx.Request.duplicateInbound = nil
+		reqCtx.reqInbound.headers = nil
+		reqCtx.reqInbound.duplicates = nil
 		// Count the upgrade in the request counter, like the body path; the
 		// zero body size stays out of the size histogram, and eviction
 		// tracking is bounded by the ext_proc stream, not the session.
@@ -255,8 +255,8 @@ func (s *StreamingServer) fallbackToEndpoint(ctx context.Context, reqCtx *Reques
 	reqCtx.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
 	reqCtx.RequestSize = requestSize
 	reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
-	reqCtx.Request.inboundHeaders = nil
-	reqCtx.Request.duplicateInbound = nil
+	reqCtx.reqInbound.headers = nil
+	reqCtx.reqInbound.duplicates = nil
 
 	if requestSize > 0 {
 		reqCtx.reqBodyResp = envoy.GenerateRequestBodyResponses(reqCtx.Request.RawBody, true)
@@ -288,7 +288,7 @@ func (s *StreamingServer) generateRequestHeaderResponse(ctx context.Context, req
 					ClearRouteCache: true,
 					HeaderMutation: &extProcPb.HeaderMutation{
 						SetHeaders:    setHeaders,
-						RemoveHeaders: unsetRoutingHeaders(reqCtx.Request, setHeaders, s.forwardInputControlHeaders),
+						RemoveHeaders: unsetRoutingHeaders(reqCtx.Request, reqCtx.reqInbound.headers, setHeaders, s.forwardInputControlHeaders),
 					},
 				},
 			},
@@ -340,9 +340,9 @@ func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestCo
 
 	// Emit only non-system-owned headers added or changed relative to what Envoy
 	// already carries on the request.
-	inbound := reqCtx.Request.inboundHeaders
+	inbound := reqCtx.reqInbound.headers
 	for key, value := range reqCtx.Request.Headers {
-		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.Request.duplicateInbound.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.reqInbound.duplicates.Has(key) {
 			continue
 		}
 		// A hub forwards the client's input-control headers, raw, to the cluster EPP
@@ -387,7 +387,7 @@ func hasSetHeader(setHeaders []*configPb.HeaderValueOption, lowerKey string) boo
 // unsetRoutingHeaders lists the EPP-owned headers that setHeaders does not
 // carry, and the client headers a plugin deleted from req. Envoy forwards a
 // client header unless the mutation removes it.
-func unsetRoutingHeaders(req *Request, setHeaders []*configPb.HeaderValueOption, forwardInputControlHeaders bool) []string {
+func unsetRoutingHeaders(req *Request, inbound map[string]string, setHeaders []*configPb.HeaderValueOption, forwardInputControlHeaders bool) []string {
 	remove := make([]string, 0, len(eppOwnedHeaderList))
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, key) {
@@ -401,7 +401,7 @@ func unsetRoutingHeaders(req *Request, setHeaders []*configPb.HeaderValueOption,
 		remove = append(remove, key)
 	}
 	addedDeleted := false
-	for key := range req.inboundHeaders {
+	for key := range inbound {
 		if strings.HasPrefix(key, ":") || key == "host" {
 			continue
 		}

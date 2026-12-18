@@ -308,13 +308,15 @@ func TestGRPCStatusFromHeaders(t *testing.T) {
 			}
 
 			r := &Response{}
-			meta := r.populateFromEnvoyHeaders(&extProcPb.ProcessingRequest_ResponseHeaders{
+			var in inboundResponse
+			meta := in.populate(r, &extProcPb.ProcessingRequest_ResponseHeaders{
 				ResponseHeaders: headers,
 			}, logr.Discard())
 			assert.Equal(t, tt.want, meta.grpcStatus)
 
 			nilResp := &Response{}
-			assert.Empty(t, nilResp.populateFromEnvoyHeaders(nil, logr.Discard()).grpcStatus)
+			var nilIn inboundResponse
+			assert.Empty(t, nilIn.populate(nilResp, nil, logr.Discard()).grpcStatus)
 		})
 	}
 }
