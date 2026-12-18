@@ -235,7 +235,8 @@ var _ Index = &CostAwareMemoryIndex{}
 // Add adds a set of keys and their associated pod entries to the index backend.
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
-// When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
+// When engineKeys is non-nil, EngineGeometry maps by token positions when
+// provided; otherwise the mapping type is inferred from the array lengths.
 func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -247,12 +248,16 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.CostAwareMemoryIndex.Add")
 
 	// Build engine->request mappings when engine keys are provided.
-	// The ratio of array lengths determines the mapping type:
+	// With token geometry, ranges use token positions. Otherwise, the ratio
+	// of array lengths determines the mapping type:
 	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		mappings, err := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		if err != nil {
+			return err
+		}
 		for ek, rks := range mappings {
 			m.requestKeys.Add(ek, rks)
 		}

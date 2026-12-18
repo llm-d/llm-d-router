@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -123,10 +124,9 @@ type Index interface {
 	// mappings. If engineKeys is nil, only requestKey -> pod mappings are created
 	// (used for speculative entries where engine keys are not yet known).
 	//
-	// When engineKeys is non-nil, the backend infers the mapping from the ratio
-	// of len(engineKeys) to len(requestKeys). Both lengths derive from the same
-	// token count divided by their respective block sizes, so they always divide
-	// evenly. Examples with 256 tokens:
+	// When engineKeys is non-nil, EngineGeometry maps keys by token positions.
+	// Without geometry, the backend infers the mapping from the ratio of
+	// len(engineKeys) to len(requestKeys). Examples with 256 tokens:
 	//
 	//   1:1   (engine=64, canonical=64)  -> 4 eng, 4 req  -> E0->R0, E1->R1, ...
 	//   many:1 (engine=16, canonical=64) -> 16 eng, 4 req -> E0..E3->R0, E4..E7->R1, ...
@@ -137,9 +137,8 @@ type Index interface {
 	// EmptyBlockHash and GetRequestKey rejects them: a child chained on such a key
 	// would be hashed from that block's offset.
 	//
-	// A sub-canonical store passes EngineGeometry so the boundaries come from token
-	// positions. Without it the key counts stand in, which is exact only when the
-	// store ends on a canonical block boundary.
+	// EngineGeometry includes the starting residual offset when the event
+	// continues from an engine block ending inside a canonical block.
 	Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error
 	// Evict removes keys and their associated pod entries from the index backend.
 	// keyType indicates whether the keys are EngineKeys (each resolved
@@ -213,23 +212,47 @@ func (e *PodEntry) String() string {
 	return fmt.Sprintf("%s@%s%s", e.PodIdentifier, e.DeviceTier, suffix)
 }
 
-// EngineGeometry carries the block sizes behind an Add call: the engine block
-// size the event reported and the canonical block size the request keys use.
+// EngineGeometry carries the token geometry behind an Add call. TokenOffset is
+// the number of residual tokens before the event's first engine block.
 type EngineGeometry struct {
 	BlockSize          int
 	CanonicalBlockSize int
+	TokenOffset        int
 }
 
-// engineToRequestMapping computes engine-key → request-key mappings from the
-// lengths of both slices. With a many:1 store the block sizes name the canonical
-// block a boundary engine block ends.
+// engineToRequestMapping computes engine-key → request-key mappings from token
+// positions when geometry is available, or from the slice lengths otherwise.
+// A canonical request key belongs to the engine block containing its final token.
 // Each engine key maps to an ordered slice of request keys; callers that need
 // positional scores (e.g. Redis ZAdd) can iterate the slice and use the index.
 // Returns an empty map if either slice is empty.
-func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry) map[BlockHash][]BlockHash {
+func engineToRequestMapping(
+	engineKeys, requestKeys []BlockHash, geometry ...EngineGeometry,
+) (map[BlockHash][]BlockHash, error) {
 	mappings := make(map[BlockHash][]BlockHash, len(engineKeys))
 	if len(engineKeys) == 0 || len(requestKeys) == 0 {
-		return mappings
+		return mappings, nil
+	}
+	if len(geometry) > 1 {
+		return nil, fmt.Errorf("expected at most one engine geometry, got %d", len(geometry))
+	}
+	var sizes EngineGeometry
+	if len(geometry) > 0 {
+		sizes = geometry[0]
+		if err := sizes.validate(len(engineKeys), len(requestKeys)); err != nil {
+			return nil, err
+		}
+	}
+	if sizes.tokenGeometry() && sizes.BlockSize >= sizes.CanonicalBlockSize {
+		for i, key := range engineKeys {
+			lo, hi := sizes.span(i)
+			rks := slices.Clone(requestKeys[lo:hi])
+			if !sizes.boundary(i) {
+				rks = append(rks, EmptyBlockHash)
+			}
+			mappings[key] = rks
+		}
+		return mappings, nil
 	}
 	n := max(len(engineKeys), len(requestKeys))
 	for i := 0; i < n; i++ {
@@ -242,10 +265,6 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 	// that block's offset. Mark the others for GetRequestKey; the request key they
 	// map to stays in the slice so eviction still reaches it.
 	if len(engineKeys) > len(requestKeys) {
-		var sizes EngineGeometry
-		if len(geometry) > 0 {
-			sizes = geometry[0]
-		}
 		for i, key := range engineKeys {
 			if !endsCanonicalBlock(i, len(engineKeys), len(requestKeys), sizes) {
 				mappings[key] = append(mappings[key], EmptyBlockHash)
@@ -260,7 +279,7 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 			}
 		}
 	}
-	return mappings
+	return mappings, nil
 }
 
 // trimInteriorMark returns the request keys of an engine key mapping without
@@ -277,9 +296,43 @@ func (g EngineGeometry) valid() bool {
 	return g.BlockSize > 0 && g.BlockSize < g.CanonicalBlockSize
 }
 
+func (g EngineGeometry) tokenGeometry() bool {
+	return g.BlockSize > 0 && g.CanonicalBlockSize > 0
+}
+
+func (g EngineGeometry) validate(engineBlocks, requestBlocks int) error {
+	if !g.tokenGeometry() {
+		if g.TokenOffset != 0 {
+			return fmt.Errorf("token offset %d requires positive engine and canonical block sizes", g.TokenOffset)
+		}
+		return nil
+	}
+	if g.TokenOffset < 0 || g.TokenOffset >= g.CanonicalBlockSize {
+		return fmt.Errorf("token offset %d is outside canonical block size %d",
+			g.TokenOffset, g.CanonicalBlockSize)
+	}
+	if g.TokenOffset != 0 && g.BlockSize < g.CanonicalBlockSize {
+		return fmt.Errorf("token offset %d is unsupported for sub-canonical engine block size %d",
+			g.TokenOffset, g.BlockSize)
+	}
+	want := (g.TokenOffset + engineBlocks*g.BlockSize) / g.CanonicalBlockSize
+	if want != requestBlocks {
+		return fmt.Errorf("engine geometry produces %d request keys, got %d (engine blocks=%d, block size=%d, canonical block size=%d, token offset=%d)",
+			want, requestBlocks, engineBlocks, g.BlockSize, g.CanonicalBlockSize, g.TokenOffset)
+	}
+	return nil
+}
+
+// span returns the request-key range completed by engine block i.
+func (g EngineGeometry) span(i int) (int, int) {
+	start := g.TokenOffset + i*g.BlockSize
+	end := start + g.BlockSize
+	return start / g.CanonicalBlockSize, end / g.CanonicalBlockSize
+}
+
 // boundary reports whether engine block i ends where a canonical block ends.
 func (g EngineGeometry) boundary(i int) bool {
-	return (i+1)*g.BlockSize%g.CanonicalBlockSize == 0
+	return (g.TokenOffset+(i+1)*g.BlockSize)%g.CanonicalBlockSize == 0
 }
 
 // endsCanonicalBlock reports whether engine block i ends where a canonical block

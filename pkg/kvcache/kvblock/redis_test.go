@@ -165,6 +165,33 @@ func TestRedisBatchEvictPreservesMappingAndPrunesNext(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRedisInteriorMarkerSortsAfterLaterRangeUpdates(t *testing.T) {
+	ctx := t.Context()
+	index := createRedisIndexForTesting(t)
+	requestKeys := []BlockHash{9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008}
+	pod := []PodEntry{{PodIdentifier: "pod-marker", DeviceTier: "gpu"}}
+	engineKey := BlockHash(7001)
+
+	require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, requestKeys, pod,
+		EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 48}))
+	require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, requestKeys[:8], pod,
+		EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}))
+
+	redisIndex := index.(*RedisIndex)
+	sorted, err := redisIndex.RedisClient.ZRange(ctx, "engine:"+engineKey.String(), 0, -1).Result()
+	require.NoError(t, err)
+	require.Equal(t, EmptyBlockHash.String(), sorted[len(sorted)-1],
+		"the marker must sort after real keys left by an earlier range")
+
+	got, err := index.GetRequestKeys(ctx, []BlockHash{engineKey})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.NotContains(t, got[0], EmptyBlockHash)
+
+	_, err = index.GetRequestKey(ctx, engineKey)
+	require.Error(t, err, "GetRequestKey must reject the interior marker")
+}
+
 // TestRedisIndexEngineEvictKeepsMappingAddedConcurrently holds pod B's HSET,
 // which Add sends after its ZADD, until pod A's engine-key eviction of the same
 // block has finished. Pod B's entry must stay reachable through its engine key,
