@@ -483,6 +483,49 @@ func TestMetricsExtractionCustomScalarFromConfig(t *testing.T) {
 	assert.Zero(t, ep.GetMetrics().KVCacheUsagePercent)
 }
 
+func TestMetricsExtractionCustomScalarQuotedSelectorFromConfig(t *testing.T) {
+	const attributeKey = "custom.queue_depth"
+
+	srv := createMockServer([]MetricMock{
+		{
+			Name:  "custom_queue_depth",
+			Value: 42.5,
+			Labels: map[string]string{
+				"model_name": "a,b",
+				"tier":       "gold",
+			},
+		},
+	})
+	defer srv.Close()
+
+	params := &modelServerExtractorParams{
+		EngineConfigs: []engineConfigParams{
+			{
+				Name: "vllm",
+				CustomMetrics: []customMetricConfigParams{
+					{
+						AttributeKey: attributeKey,
+						MetricSpec:   `custom_queue_depth{model_name="a,b",tier='gold'}`,
+					},
+				},
+			},
+		},
+	}
+
+	p, err := buildPipeline(t, srv.URL, params)
+	require.NoError(t, err)
+
+	ep := newEndpointAt(mustHost(t, srv.URL), map[string]string{
+		DefaultEngineTypeLabelKey: "vllm",
+	})
+
+	require.NoError(t, p.Poll(context.Background(), ep))
+
+	got, ok := attrmetrics.ReadScalarMetricValue(ep.GetAttributes(), attrmetrics.ScalarMetricDataKey(attributeKey))
+	require.True(t, ok, "custom scalar metric should be stored as an endpoint attribute")
+	assert.InDelta(t, 42.5, float64(got), 0.001)
+}
+
 func TestMetricsExtractionCustomCounterFromConfig(t *testing.T) {
 	const attributeKey = "custom.total_requests"
 
