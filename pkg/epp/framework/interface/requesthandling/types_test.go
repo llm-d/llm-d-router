@@ -137,6 +137,8 @@ func TestResponseIsErrorResponse(t *testing.T) {
 		{name: "empty_headers", headers: nil, want: false},
 		{name: "http_200_ok", headers: map[string]string{":status": "200"}, want: false},
 		{name: "grpc_ok", headers: map[string]string{":status": "200", "grpc-status": "0"}, want: false},
+		{name: "padded_success", headers: map[string]string{":status": " 200 ", "grpc-status": " 0 "}, want: false},
+		{name: "redirect", headers: map[string]string{":status": "302"}, want: true},
 		{name: "http_400", headers: map[string]string{":status": "400"}, want: true},
 		{name: "http_503_status_header", headers: map[string]string{"status": "503"}, want: true},
 		{name: "non_numeric_status", headers: map[string]string{":status": "bad"}, want: true},

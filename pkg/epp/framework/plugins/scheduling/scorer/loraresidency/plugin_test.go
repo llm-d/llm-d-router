@@ -468,6 +468,35 @@ func TestPlainStatusKeyErrorIsNotExecution(t *testing.T) {
 	}
 }
 
+func TestUnsuccessfulOneShotResponseIsNotExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     string
+		endHeaders map[string]string
+		cause      fwkrh.TerminationCause
+	}{
+		{"redirect", "302", map[string]string{":status": "302"}, fwkrh.TerminationCauseNatural},
+		{"stream_error", "200", map[string]string{":status": "500"}, fwkrh.TerminationCauseNatural},
+		{"grpc_error_trailer", "200", map[string]string{":status": "200", "grpc-status": "14"}, fwkrh.TerminationCauseError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, nil, 1, "p0")
+			req := r.route("a", "p0")
+			r.header(req, tc.status)
+			r.p.ResponseBody(ctx, req, &fwkrh.Response{
+				RequestID:        req.RequestID,
+				StartOfStream:    true,
+				EndOfStream:      true,
+				TerminationCause: tc.cause,
+				Headers:          tc.endHeaders,
+			}, nil)
+			if got := r.tier("p0", "a"); got != residency.Absent {
+				t.Fatalf("Tier = %v, want Absent after an unsuccessful response", got)
+			}
+		})
+	}
+}
+
 // When a scheduled request exits before any body, the server's deferred
 // cleanup makes the director send one call with StartOfStream AND EndOfStream set and a non-natural
 // cause. That is not evidence of execution.

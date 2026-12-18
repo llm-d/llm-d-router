@@ -18,13 +18,12 @@ limitations under the License.
 package requesthandling
 
 import (
-	"strconv"
+	"net/http"
 	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
@@ -165,15 +164,9 @@ func (r *Response) IsErrorResponse() bool {
 	if r == nil {
 		return false
 	}
-	status := r.Headers[reqcommon.PseudoHeaderStatus]
-	if status == "" {
-		status = r.Headers[reqcommon.HeaderStatus]
+	if errcommon.IsResponseError(r.Headers) {
+		return true
 	}
-	if status != "" {
-		if code, err := strconv.Atoi(status); err != nil || code < 200 || code >= 300 {
-			return true
-		}
-	}
-	grpcStatus := r.Headers[grpcframe.HeaderStatus]
-	return grpcStatus != "" && grpcStatus != grpcframe.StatusOK
+	code, ok := errcommon.ResponseHTTPStatus(r.Headers)
+	return ok && (code < http.StatusOK || code >= http.StatusMultipleChoices)
 }
