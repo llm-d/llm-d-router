@@ -1,0 +1,268 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package inflightload
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
+
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	testutils "github.com/llm-d/llm-d-router/test/utils"
+)
+
+type kvGrowthTestRequest struct {
+	held, outputCap, sequences, output int64
+}
+
+func TestKVGrowthProjected(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		maxOutputTokens int64
+		requests        []kvGrowthTestRequest
+		want            int64
+	}{
+		{name: "no_requests", maxOutputTokens: 100, want: 0},
+		{name: "own_limit_below_configured", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 40, outputCap: 30}}, want: 30},
+		{name: "configured_limit_without_own", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 40}}, want: 100},
+		{name: "own_limit_above_configured", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 40, outputCap: 500}}, want: 100},
+		// The two batches of #4369: 16 sequences decode 128 tokens (2,048), then the 8 that stop free
+		// their prompts, of 960 or 64 tokens, while the other 8 decode to 1,024.
+		{
+			name: "long_prompts_end_first", maxOutputTokens: 1024,
+			requests: slices.Concat(slices.Repeat([]kvGrowthTestRequest{{held: 960, outputCap: 128}}, 8), slices.Repeat([]kvGrowthTestRequest{{held: 64}}, 8)),
+			want:     2048,
+		},
+		{
+			name: "short_prompts_end_first", maxOutputTokens: 1024,
+			requests: slices.Concat(slices.Repeat([]kvGrowthTestRequest{{held: 64, outputCap: 128}}, 8), slices.Repeat([]kvGrowthTestRequest{{held: 960}}, 8)),
+			want:     1024*8 - 64*8,
+		},
+		{name: "requests_ending_together", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 500, outputCap: 50}, {held: 500, outputCap: 50}}, want: 100},
+		// 60 of 100 generated: 40 left, and the request frees its prompt and the 60.
+		{name: "progress_shortens_remaining", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 10, output: 60}, {held: 0, outputCap: 70}}, want: 80},
+		{name: "sequences_grow_together", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 10, outputCap: 10, sequences: 3, output: 15}}, want: 15},
+		// The request at its cap keeps its 1000 tokens rather than freeing them.
+		{name: "request_at_cap_keeps_tokens", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 1000, outputCap: 10, output: 10}, {held: 0}}, want: 100},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracker := newKVGrowthTracker(tc.maxOutputTokens)
+			for _, r := range tc.requests {
+				tracker.add("ep", r.held, r.outputCap, r.sequences).request.output.Store(r.output)
+			}
+			require.Equal(t, tc.want, tracker.projected("ep", time.Now()))
+		})
+	}
+}
+
+func TestRequestedSequences(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		request *fwksched.InferenceRequest
+		want    int64
+	}{
+		{
+			name: "chat_choices",
+			request: &fwksched.InferenceRequest{
+				Headers: map[string]string{":path": "/v1/chat/completions"},
+				Body:    &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap{"n": float64(3)}},
+			},
+			want: 3,
+		},
+		{
+			name: "completions_prompts_and_choices",
+			request: &fwksched.InferenceRequest{
+				Headers: map[string]string{":path": "/v1/completions"},
+				Body: &fwkrequest.InferenceRequestBody{
+					Payload:     fwkrequest.PayloadMap{"n": float64(2)},
+					Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Strings: []string{"a", "b", "c"}}},
+				},
+			},
+			want: 6,
+		},
+		{
+			name: "generate_choices_in_sampling_params",
+			request: &fwksched.InferenceRequest{
+				Headers: map[string]string{":path": "/inference/v1/generate"},
+				Body:    &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap{"sampling_params": map[string]any{"n": float64(4)}}},
+			},
+			want: 4,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, requestedSequences(tc.request))
+		})
+	}
+}
+
+func makeKVGrowthRequest(requestID string, inputTokens int, maxOutputTokens int64) *fwksched.InferenceRequest {
+	req := makeTokenRequest(requestID, inputTokens)
+	req.Body.MaxOutputTokens = ptr.To(maxOutputTokens)
+	return req
+}
+
+// makeKVGrowthSchedulingResult places the request on ep under profile; the primary profile is decode.
+func makeKVGrowthSchedulingResult(ep datalayer.Endpoint, profile string) *fwksched.SchedulingResult {
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			profile: {TargetEndpoints: []fwksched.Endpoint{fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())}},
+		},
+	}
+}
+
+func TestInFlightLoadProducer_KVGrowthLifecycle(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 100})
+		ep := newModelServerWithRole("decode-ep", bylabel.RoleDecode)
+		require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
+
+		long := makeKVGrowthRequest("req-long", 1000, 10)
+		short := makeKVGrowthRequest("req-short", 10, 10)
+		other := makeKVGrowthRequest("req-other", 0, 100)
+		long.SchedulingResult = makeKVGrowthSchedulingResult(ep, "decode")
+		require.NoError(t, p.PreRequest(ctx, long, long.SchedulingResult))
+		require.Equal(t, int64(10), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+		other.SchedulingResult = makeKVGrowthSchedulingResult(ep, "decode")
+		require.NoError(t, p.PreRequest(ctx, other, other.SchedulingResult))
+		require.Equal(t, int64(20), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+		payload, err := p.DumpState()
+		require.NoError(t, err)
+		var state inFlightLoadState
+		require.NoError(t, json.Unmarshal(payload, &state))
+		require.Equal(t, int64(20), state.Endpoints[0].KVGrowthTokens)
+
+		p.ResponseBody(ctx, long, &fwkrh.Response{EndOfStream: true}, nil)
+		short.SchedulingResult = makeKVGrowthSchedulingResult(ep, "decode")
+		require.NoError(t, p.PreRequest(ctx, short, short.SchedulingResult))
+		require.Equal(t, int64(90), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+
+		// Stream progress is read once the projection is older than kvGrowthRefreshInterval.
+		p.ResponseBody(ctx, other, &fwkrh.Response{StartOfStream: true, StreamedEvents: 50}, nil)
+		require.Equal(t, int64(90), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+		time.Sleep(kvGrowthRefreshInterval)
+		require.Equal(t, int64(40), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+		// Reported usage takes precedence over the event count.
+		p.ResponseBody(ctx, other, &fwkrh.Response{StreamedEvents: 62, Usage: fwkrequest.Usage{CompletionTokens: 60}}, nil)
+		time.Sleep(kvGrowthRefreshInterval)
+		require.Equal(t, int64(30), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+
+		p.ResponseBody(ctx, short, &fwkrh.Response{EndOfStream: true}, nil)
+		p.ResponseBody(ctx, other, &fwkrh.Response{EndOfStream: true}, nil)
+		require.Zero(t, readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+	})
+}
+
+func TestInFlightLoadProducer_KVGrowthRedispatchReleasesBothEndpoints(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 100})
+	first := newModelServerWithRole("first", bylabel.RoleDecode)
+	second := newModelServerWithRole("second", bylabel.RoleDecode)
+	req := makeKVGrowthRequest("req", 10, 30)
+	require.NoError(t, p.PreRequest(ctx, req, makeKVGrowthSchedulingResult(first, "decode")))
+	req.SchedulingResult = makeKVGrowthSchedulingResult(second, "decode")
+	require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+
+	p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+	require.Zero(t, p.kvGrowthTokens(first.GetMetadata().ID.String(), time.Now()))
+	require.Zero(t, p.kvGrowthTokens(second.GetMetadata().ID.String(), time.Now()))
+}
+
+func TestInFlightLoadProducer_KVGrowthUntrackedRequests(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		cfg     Config
+		role    string
+		profile string
+		request *fwksched.InferenceRequest
+	}{
+		{name: "disabled", role: bylabel.RoleDecode, profile: "decode", request: makeKVGrowthRequest("req", 10, 10)},
+		{name: "prefill_endpoint", cfg: Config{KVGrowthMaxOutputTokens: 100}, role: bylabel.RolePrefill, profile: "decode", request: makeKVGrowthRequest("req", 10, 10)},
+		{name: "secondary_profile", cfg: Config{KVGrowthMaxOutputTokens: 100}, role: bylabel.RoleDecode, profile: "prefill", request: makeKVGrowthRequest("req", 10, 10)},
+		{
+			name: "embeddings", cfg: Config{KVGrowthMaxOutputTokens: 100}, role: bylabel.RoleDecode, profile: "decode",
+			request: &fwksched.InferenceRequest{RequestID: "req", Body: &fwkrequest.InferenceRequestBody{Embeddings: &fwkrequest.EmbeddingsRequest{}}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			p := newEngineLoadTestProducer(ctx, t, tc.cfg)
+			ep := newModelServerWithRole("ep", tc.role)
+			require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
+			require.NoError(t, p.PreRequest(ctx, tc.request, makeKVGrowthSchedulingResult(ep, tc.profile)))
+			require.Equal(t, int64(1), readInFlightLoad(t, ep, p.dk).Requests)
+			require.Zero(t, readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+		})
+	}
+}
+
+func TestInFlightLoadProducer_KVGrowthCrossReplica(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 100})
+	ep := newModelServerWithRole("ep", bylabel.RoleDecode)
+	req := makeKVGrowthRequest("req", 10, 30)
+	require.NoError(t, p.PreRequest(ctx, req, makeKVGrowthSchedulingResult(ep, "decode")))
+
+	spec := p.CrossReplicaState()
+	aggregate := spec.Aggregate([]any{spec.Read(ep.GetMetadata().ID.String()), &attrconcurrency.InFlightLoad{KVGrowthTokens: 70}})
+	require.Equal(t, int64(100), aggregate.(*attrconcurrency.InFlightLoad).KVGrowthTokens)
+
+	require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventDelete, Endpoint: ep}))
+	require.Zero(t, spec.Read(ep.GetMetadata().ID.String()).(*attrconcurrency.InFlightLoad).KVGrowthTokens)
+}
+
+func TestInFlightLoadProducer_KVGrowthConfigInvalid(t *testing.T) {
+	t.Parallel()
+	raw, err := json.Marshal(Config{KVGrowthMaxOutputTokens: -1})
+	require.NoError(t, err)
+	_, err = InFlightLoadProducerFactory("inflight-load-producer", json.NewDecoder(bytes.NewReader(raw)), testutils.NewTestHandle(t.Context()))
+	require.Error(t, err)
+}
