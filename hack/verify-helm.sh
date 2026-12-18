@@ -2038,11 +2038,11 @@ reload_config='{
   "apiVersion": "llm-d.ai/v1",
   "kind": "EndpointPickerConfig",
   "plugins": [
-    {"type": "queue-scorer"},
+    {"type": "prefix-cache-scorer"},
     {"type": "metrics-data-source", "parameters": {"path": "/metrics"}}
   ],
   "schedulingProfiles": [
-    {"name": "default", "plugins": [{"pluginRef": "queue-scorer", "weight": 1}]}
+    {"name": "default", "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 1}]}
   ]
 }'
 reload_config_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml" | from_yaml'

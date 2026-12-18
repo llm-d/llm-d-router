@@ -54,4 +54,4 @@ schedulingProfiles:
 
 ## See also
 
-The `active-request-scorer`, `running-requests-scorer`, `queue-scorer`, and `kv-cache-utilization-scorer` plugins are the scoring counterparts of this filter: instead of dropping endpoints, they rank them by the same signals, except that `queue-scorer` ranks by the full waiting queue size. The `endpoint-attribute-filter` plugin filters by arbitrary custom metrics configured through the metrics extraction layer.
+The `active-request-scorer` plugin and `endpoint-attribute-scorer` instances on `RunningRequestsSize`, `WaitingQueueSize`, and `KVCacheUsagePercent` are the scoring counterparts of this filter: instead of dropping endpoints, they rank them by the same signals, except that the `WaitingQueueSize` scorer ranks by the full waiting queue size. The `endpoint-attribute-filter` plugin filters by arbitrary custom metrics configured through the metrics extraction layer.

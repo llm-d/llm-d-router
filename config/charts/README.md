@@ -439,7 +439,14 @@ router:
         apiVersion: llm-d.ai/v1
         kind: EndpointPickerConfig
         plugins:
-        - type: queue-scorer
+        - name: queue-scorer
+          type: endpoint-attribute-scorer
+          parameters:
+            attributeKey: WaitingQueueSize
+            algorithm:
+              type: linear_lower_is_better
+              normalization:
+                adaptiveRange: {}
         - type: custom-scorer
           parameters:
             threshold: 64
@@ -488,7 +495,14 @@ router:
       apiVersion: llm-d.ai/v1
       kind: EndpointPickerConfig
       plugins:
-        - type: queue-scorer
+        - name: queue-scorer
+          type: endpoint-attribute-scorer
+          parameters:
+            attributeKey: WaitingQueueSize
+            algorithm:
+              type: linear_lower_is_better
+              normalization:
+                adaptiveRange: {}
       schedulingProfiles:
         - name: default
           plugins:

@@ -670,7 +670,15 @@ plugins:
       watchFile: true
 
   - name: kv-cache-scorer
-    type: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
 
   - name: random-picker
     type: random-picker
