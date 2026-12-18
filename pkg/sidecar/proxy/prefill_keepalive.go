@@ -160,7 +160,8 @@ func (w *prefillKeepaliveWriter) WriteHeader(statusCode int) {
 		w.errorStatus = statusCode
 		w.errorBody = &bytes.Buffer{}
 		// net/http does not send a second status, but the wrappers below
-		// record the failure.
+		// record the failure. net/http logs a superfluous WriteHeader call
+		// for it, as for a chunk that fails in streaming chunked decode.
 		w.dst.WriteHeader(statusCode)
 	}
 }
