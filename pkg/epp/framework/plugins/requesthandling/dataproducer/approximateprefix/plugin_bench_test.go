@@ -287,3 +287,38 @@ func attachChurnWindows(endpoints []fwksched.Endpoint, p *dataProducer, prompts,
 	}
 	return sets
 }
+
+func BenchmarkProduceBatch(b *testing.B) {
+	for _, count := range []int{1, 32, 128} {
+		for _, n := range []int{8, 32, 128, 256} {
+			b.Run(fmt.Sprintf("prompts=%d/pods=%d", count, n), func(b *testing.B) {
+				p, err := newDataProducer(b.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+				if err != nil {
+					b.Fatal(err)
+				}
+				pods, eps := benchPods(n)
+				body := tokenizedBody(benchTokens(1, 128))
+				for k := 1; k < count; k++ {
+					prompt := tokenizedBody(benchTokens(uint32(k+1), 128))
+					body.TokenizedRequest.Prompts = append(body.TokenizedRequest.Prompts, prompt.TokenizedRequest.Prompts[0])
+				}
+				// Each prompt is cached on a quarter of the candidates.
+				for j, s := range pods {
+					s.NumOfGPUBlocks = 1024
+					p.indexerInst.Add(benchHashes(p, benchTokens(777, 128)), s)
+					for k := j % 4; k < count; k += 4 {
+						p.indexerInst.Add(benchHashes(p, body.TokenizedRequest.Prompts[k].TokenIDs), s)
+					}
+				}
+				req := &fwksched.InferenceRequest{RequestID: "bench", TargetModel: "bench-model", Body: body}
+				ctx := b.Context()
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := p.Produce(ctx, req, eps); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}

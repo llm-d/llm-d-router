@@ -403,16 +403,22 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	}
 
 	concreteIdx, isConcreteIdx := p.indexerInst.(*indexer)
+	var stackCaches [stackCandidateLimit]*podCache
+	var caches []*podCache
 	var fallbackCandidates []ServerID
-	if !isConcreteIdx && len(perPromptHashes) > 0 {
-		// Copy once for non-concrete test indexers so candidates stays stack-allocated on the hot path.
-		fallbackCandidates = append([]ServerID(nil), candidates...)
+	if len(perPromptHashes) > 0 {
+		if isConcreteIdx {
+			caches = concreteIdx.candidateCaches(candidates, stackCaches[:])
+		} else {
+			// Copy once for non-concrete test indexers so candidates stays stack-allocated on the hot path.
+			fallbackCandidates = append([]ServerID(nil), candidates...)
+		}
 	}
 	totalBlocks := 0
 	for i, hashes := range perPromptHashes {
 		var lens []int
 		if isConcreteIdx {
-			concreteIdx.matchLongestPrefixInto(hashes, candidates, promptLens)
+			matchLongestPrefixInto(hashes, caches, promptLens)
 			lens = promptLens
 		} else {
 			lens = p.indexerInst.MatchLongestPrefix(hashes, fallbackCandidates)
