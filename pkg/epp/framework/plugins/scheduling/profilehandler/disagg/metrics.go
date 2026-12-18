@@ -27,6 +27,9 @@ import (
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
+// DisaggPathFallback is the decision_type of a request routed to the fallback profile.
+const DisaggPathFallback = "fallback"
+
 var (
 	// LlmdDisaggDecisionCount records disaggregation routing decisions, covering all stages:
 	// decode-only, prefill-decode, encode-decode, encode-prefill-decode.
@@ -91,7 +94,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 var boundModelName = eppmetrics.BoundModelName
 
 // RecordDisaggDecision increments the counter for a disaggregation routing decision.
-// The decisionType must be one of the metricsutil.DisaggPath* constants.
+// The decisionType must be DisaggPathFallback or one of the metricsutil.DisaggPath* constants.
 // The model parameter should be the target model name; if empty, "unknown" is used.
 // The target model falls back to the model in the request body, so it goes through
 // the EPP model label cap and folds to "other" once that cap is full.

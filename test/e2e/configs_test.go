@@ -68,6 +68,11 @@ var generatePrefillConfig string
 //go:embed testdata/configs/pd.yaml
 var pdConfig string
 
+// EPP configuration for falling back to an aggregated worker when a P/D stage has no eligible endpoint.
+//
+//go:embed testdata/configs/aggregated-fallback.yaml
+var aggregatedFallbackConfig string
+
 // EPP configuration for running decode-only using disagg-profile-handler (no prefill, no encode).
 //
 //go:embed testdata/configs/decode-only.yaml

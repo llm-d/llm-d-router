@@ -19,6 +19,7 @@ package loader
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,12 +28,18 @@ import (
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -153,4 +160,86 @@ func TestScheduleDefaultProfileFilterWithPrefixAffinity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFallbackScheduling(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityStable, concurrency.ConcurrencyDetectorFactory)
+	fwkplugin.Register(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.DisaggProfileHandlerType, fwkplugin.StabilityStable,
+		disagg.HandlerFactory, disagg.DisaggProfileHandlerConfigParser)
+
+	const configText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: dedicated-decode
+  type: label-selector-filter
+  parameters: {matchLabels: {llm-d.ai/role: decode}}
+- name: aggregated-worker
+  type: label-selector-filter
+  parameters: {matchLabels: {llm-d.ai/role: prefill-decode}}
+- type: disagg-profile-handler
+  parameters: {profiles: {fallback: fallback}}
+- type: concurrency-detector
+  parameters: {maxConcurrency: 1, failOpen: false}
+flowControl:
+  saturationDetector: {pluginRef: concurrency-detector}
+schedulingProfiles:
+- name: decode
+  plugins: [{pluginRef: dedicated-decode}]
+- name: fallback
+  plugins: [{pluginRef: aggregated-worker}]
+`
+	configure := func(t *testing.T, text string) (*config.Config, error) {
+		t.Helper()
+		logger := logging.NewTestLogger()
+		raw, _, err := LoadRawConfig([]byte(text), logger)
+		require.NoError(t, err)
+		return InstantiateAndConfigure(raw, testutils.NewTestHandle(t.Context()), logger)
+	}
+
+	t.Run("omitted", func(t *testing.T) {
+		_, err := configure(t, strings.Replace(configText, "  parameters: {profiles: {fallback: fallback}}\n", "", 1))
+		require.NoError(t, err)
+	})
+	for _, tc := range []struct {
+		name, parameters, wantError string
+	}{
+		{"blank_fallback_name", "profiles: {fallback: ' '}", "profiles.fallback must name a non-empty scheduling profile"},
+		{"unknown_profile", "profiles: {fallback: missing}", `profiles.fallback references unknown scheduling profile "missing"`},
+		{"prefill_first", "stageOrder: prefill-first, profiles: {fallback: fallback}", "aggregated fallback is only supported in decode-first"},
+		{"decode_name", "profiles: {fallback: decode}", "profiles.fallback must differ from profiles.decode"},
+		{"default_prefill_name", "profiles: {prefill: remote-prefill, fallback: prefill}", "profiles.fallback must differ from the default prefill profile name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := configure(t, strings.Replace(configText, "profiles: {fallback: fallback}", tc.parameters, 1))
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+
+	t.Run("saturation_detector", func(t *testing.T) {
+		cfg, err := configure(t, configText)
+		require.NoError(t, err)
+		scheduler := scheduling.NewSchedulerWithConfig(cfg.SchedulerConfig)
+		pod := func(name, role string, requests int64) fwksched.Endpoint {
+			endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				ID: k8stypes.NamespacedName{Name: name}, Labels: map[string]string{bylabel.RoleLabel: role},
+			}, &fwkdl.Metrics{UpdateTime: time.Now()}, fwkdl.NewAttributes())
+			endpoint.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: requests})
+			return endpoint
+		}
+		req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model"}
+		result, err := scheduler.Schedule(t.Context(), req, []fwksched.Endpoint{
+			pod("decode", bylabel.RoleDecode, 1), pod("fallback", bylabel.RolePrefillDecode, 0),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "fallback", result.PrimaryProfileName)
+
+		_, err = scheduler.Schedule(t.Context(), req, []fwksched.Endpoint{
+			pod("decode", bylabel.RoleDecode, 1), pod("fallback", bylabel.RolePrefillDecode, 1),
+		})
+		var rejection errcommon.Error
+		require.ErrorAs(t, err, &rejection)
+		assert.Equal(t, errcommon.ServiceUnavailable, rejection.Code)
+	})
 }
