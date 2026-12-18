@@ -186,6 +186,41 @@ func TestContent_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
+			name:  "case_variant_type_key_is_not_the_part_type",
+			input: `[{"type":"text","text":"hi","Type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]`,
+			want: Content{Structured: []ContentBlock{
+				{Type: "text", Text: "hi", ImageURL: ImageBlock{URL: "data:image/png;base64,AAAA"}},
+			}},
+		},
+		{
+			name:  "case_variant_type_key_alone_leaves_the_part_untyped",
+			input: `[{"Type":"image_url","Text":"hi"}]`,
+			want:  Content{Structured: []ContentBlock{{}}},
+		},
+		{
+			name:  "case_variant_media_keys_are_not_media",
+			input: `[{"type":"text","text":"hi","Image_URL":{"url":"https://example.com/a.jpg"},"Audio_url":"https://example.com/b.wav","INPUT_AUDIO":{"data":"AAAA"},"Video_URL":"https://example.com/c.mp4"}]`,
+			want:  Content{Structured: []ContentBlock{{Type: "text", Text: "hi"}}},
+		},
+		{
+			name:  "case_variant_nested_media_keys_are_not_read",
+			input: `[{"image_url":{"URL":"https://example.com/a.jpg"}},{"type":"input_audio","input_audio":{"Data":"AAAA","Format":"wav"}}]`,
+			want: Content{Structured: []ContentBlock{
+				{},
+				{Type: "input_audio"},
+			}},
+		},
+		{
+			name:  "duplicate_keys_keep_the_last_value",
+			input: `[{"type":"image_url","type":"text","text":"a","text":"b"}]`,
+			want:  Content{Structured: []ContentBlock{{Type: "text", Text: "b"}}},
+		},
+		{
+			name:  "invalid_utf8_in_text_is_replaced",
+			input: "[{\"type\":\"text\",\"text\":\"a\xffb\"}]",
+			want:  Content{Structured: []ContentBlock{{Type: "text", Text: "a\uFFFDb"}}},
+		},
+		{
 			name:    "content block with mistyped media URL is rejected",
 			input:   `[{"image_url":1}]`,
 			wantErr: true,
@@ -853,4 +888,30 @@ func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
 
 	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
 	require.Error(t, err)
+}
+
+func TestResponsesRequestHasTools(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		tools string
+		want  bool
+	}{
+		{name: "absent", tools: "", want: false},
+		{name: "null", tools: `null`, want: false},
+		{name: "empty_array", tools: `[]`, want: false},
+		{name: "empty_array_with_whitespace", tools: " [ \n ] ", want: false},
+		{name: "one_tool", tools: `[{"type":"function"}]`, want: true},
+		{name: "one_tool_with_whitespace", tools: ` [ {"type":"web_search"} ] `, want: true},
+		{name: "object", tools: `{"type":"function"}`, want: false},
+		{name: "string", tools: `"tools"`, want: false},
+		{name: "number", tools: `123`, want: false},
+		{name: "truncated_array", tools: `[ab`, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ResponsesRequest{Tools: json.RawMessage(tt.tools)}
+			assert.Equal(t, tt.want, r.HasTools())
+		})
+	}
+	var nilRequest *ResponsesRequest
+	assert.False(t, nilRequest.HasTools())
 }

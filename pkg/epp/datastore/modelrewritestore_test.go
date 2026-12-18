@@ -17,6 +17,7 @@ limitations under the License.
 package datastore
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -222,5 +223,56 @@ func TestConfiguredModelNames(t *testing.T) {
 	want := []string{"generic-fallback", "model1", "model1-v1", "model1-v2"}
 	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
 		t.Errorf("configuredModelNames() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// The rule lists hold more than 12 entries because sort.Slice keeps equal
+// elements in order only for shorter slices.
+func TestModelRewriteStoreKeepsRuleListOrder(t *testing.T) {
+	now := time.Now()
+	newer := &v1alpha2.InferenceModelRewrite{
+		ObjectMeta: metav1.ObjectMeta{Name: "newer", Namespace: "default", CreationTimestamp: metav1.NewTime(now)},
+		Spec: v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{
+			{
+				Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model1"}}},
+				Targets: []v1alpha2.TargetModel{{ModelRewrite: "newer-exact"}},
+			},
+			{Targets: []v1alpha2.TargetModel{{ModelRewrite: "newer-generic"}}},
+		}},
+	}
+	older := &v1alpha2.InferenceModelRewrite{
+		ObjectMeta: metav1.ObjectMeta{Name: "older", Namespace: "default", CreationTimestamp: metav1.NewTime(now.Add(-time.Minute))},
+	}
+	const rulesPerKind = 20
+	for i := range rulesPerKind {
+		older.Spec.Rules = append(older.Spec.Rules, v1alpha2.InferenceModelRewriteRule{
+			Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "model1"}}},
+			Targets: []v1alpha2.TargetModel{{ModelRewrite: fmt.Sprintf("older-exact-%d", i)}},
+		})
+	}
+	for i := range rulesPerKind {
+		older.Spec.Rules = append(older.Spec.Rules, v1alpha2.InferenceModelRewriteRule{
+			Targets: []v1alpha2.TargetModel{{ModelRewrite: fmt.Sprintf("older-generic-%d", i)}},
+		})
+	}
+
+	store := newModelRewriteStore()
+	store.set(newer)
+	store.set(older)
+
+	gotRule, gotName := store.getRule("model1")
+	if diff := cmp.Diff(&older.Spec.Rules[0], gotRule); diff != "" {
+		t.Errorf("getRule(exact) mismatch (-want +got):\n%s", diff)
+	}
+	if gotName != older.Name {
+		t.Errorf("getRule(exact) returned name %q, want %q", gotName, older.Name)
+	}
+
+	gotRule, gotName = store.getRule("model2")
+	if diff := cmp.Diff(&older.Spec.Rules[rulesPerKind], gotRule); diff != "" {
+		t.Errorf("getRule(generic) mismatch (-want +got):\n%s", diff)
+	}
+	if gotName != older.Name {
+		t.Errorf("getRule(generic) returned name %q, want %q", gotName, older.Name)
 	}
 }

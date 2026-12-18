@@ -4,9 +4,9 @@
 GIE_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api-inference-extension)
 GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api)
 # Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
-VLLM_REF ?= 9ee2a58385840d2860afd6d3875aec51f306cd8d
+VLLM_REF ?= 1785f8e0df295c59def127fb84c3d0b771a113cd
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
-SGLANG_REF ?= 77ea01507438ee57194148696ca9c4e72b2f349e
+SGLANG_REF ?= 4b6833dca6e56c5cdbe6a0daaf75674f4a70614b
 
 ## Location to install dependencies to
 LOCALBIN ?= $(shell pwd)/bin

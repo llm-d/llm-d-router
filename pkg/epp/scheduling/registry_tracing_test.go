@@ -24,8 +24,10 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -82,7 +84,8 @@ func TestSchedulingSpansMatchRegistry(t *testing.T) {
 		PickRes:   k8stypes.NamespacedName{Name: "pod1"},
 	}
 	profile := NewSchedulerProfile().WithFilters(plugin).WithPicker(plugin)
-	_, err := runSchedulerProfile(context.Background(), "decode", profile,
+	ctx := context.Background()
+	_, err := runSchedulerProfile(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), "decode", profile,
 		&fwksched.InferenceRequest{TargetModel: "m1", Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}, newTestEndpoints("pod1", "pod2"))
 	if err != nil {
 		t.Fatal(err)
