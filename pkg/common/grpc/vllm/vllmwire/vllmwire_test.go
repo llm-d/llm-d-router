@@ -944,6 +944,7 @@ func TestFrameSegmentsMediaOverride(t *testing.T) {
 	require.Nil(t, got.Media[2].GetFeatures().Kwargs)
 	require.Equal(t, "hash-vid", got.Media[2].GetFeatures().GetMmHash())
 	require.Equal(t, uint64(1), got.Media[2].GetFeatures().GetOffset())
+	require.Equal(t, []bool{true, true}, got.Media[2].GetFeatures().GetIsEmbed())
 
 	// Restore client bytes.
 	require.NoError(t, scanned.SetMediaBodies(nil))

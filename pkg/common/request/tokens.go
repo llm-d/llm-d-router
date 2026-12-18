@@ -165,6 +165,37 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 	return 1
 }
 
+// PlaceholderIsEmbed reads the optional is_embed mask of a JSON-decoded
+// mm_placeholders entry. Absent or null means every position takes an
+// embedding and returns nil. vLLM rejects a mask whose length is not the span
+// length, so a mask must be an array of exactly length booleans.
+func PlaceholderIsEmbed(raw any, length int) ([]bool, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("must be an array of booleans or null, got %T", raw)
+	}
+	if len(arr) != length {
+		return nil, fmt.Errorf("has %d entries, want length %d", len(arr), length)
+	}
+	if length == 0 {
+		// gRPC cannot tell an empty repeated field from an absent one, so the
+		// HTTP body sends no key either.
+		return nil, nil
+	}
+	mask := make([]bool, len(arr))
+	for i, v := range arr {
+		b, isBool := v.(bool)
+		if !isBool {
+			return nil, fmt.Errorf("entry %d must be a boolean, got %T", i, v)
+		}
+		mask[i] = b
+	}
+	return mask, nil
+}
+
 // NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client
 // body decodes a number as float64, a body decoded with UseNumber as
 // json.Number, and a body built in-process may hold a Go integer. A value that

@@ -1177,9 +1177,6 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	if !ok || len(hashesMap) == 0 {
-		return nil, 0, 0, nil
-	}
 	placeholdersMap, hasPlaceholders, err := decodeOptionalObjectField(features, "mm_placeholders")
 	if err != nil {
 		return nil, 0, 0, err
@@ -1187,6 +1184,18 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 	kwargsMap, hasKwargsMap, err := decodeOptionalObjectField(features, "kwargs_data")
 	if err != nil {
 		return nil, 0, 0, err
+	}
+	// Placeholders or kwargs without hashes would otherwise be dropped unchecked
+	// (including their is_embed mask); the HTTP path rejects them the same way.
+	for _, m := range []map[string]any{placeholdersMap, kwargsMap} {
+		for k, v := range m {
+			if v != nil && hashesMap[k] == nil {
+				return nil, 0, 0, errors.New("features.mm_placeholders and kwargs_data modalities must have matching mm_hashes")
+			}
+		}
+	}
+	if !ok || len(hashesMap) == 0 {
+		return nil, 0, 0, nil
 	}
 
 	modalities := make([]string, 0, len(hashesMap))
@@ -1217,6 +1226,11 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 		}
 		n := len(rawHashes)
 		if n == 0 {
+			for _, m := range []map[string]any{placeholdersMap, kwargsMap} {
+				if arr, isArr := m[modKey].([]any); m[modKey] != nil && (!isArr || len(arr) != 0) {
+					return nil, 0, 0, errors.New("features.mm_placeholders and kwargs_data length must match mm_hashes")
+				}
+			}
 			continue
 		}
 		if !hasPlaceholders {
@@ -1253,6 +1267,10 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 			if err != nil {
 				return nil, 0, 0, errors.New("features.mm_placeholders.length must be a non-negative integer")
 			}
+			isEmbed, err := reqcommon.PlaceholderIsEmbed(pMap["is_embed"], length)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("features.mm_placeholders[%s][%d].is_embed: %w", modKey, i, err)
+			}
 			if tokenCount >= 0 && (offset >= tokenCount || length > tokenCount-offset) {
 				return nil, 0, 0, errors.New("features.mm_placeholders span exceeds token_ids length")
 			}
@@ -1286,6 +1304,7 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 						Offset:     uint64(offset), //#nosec G115 -- NonNegativeInt verified >= 0
 						Length:     uint64(length), //#nosec G115 -- NonNegativeInt verified >= 0
 						MmHash:     proto.String(hash),
+						IsEmbed:    isEmbed,
 					},
 				},
 			})

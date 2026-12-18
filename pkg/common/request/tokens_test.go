@@ -689,6 +689,45 @@ func TestNonNegativeInt(t *testing.T) {
 	}
 }
 
+func TestPlaceholderIsEmbed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		length  int
+		want    []bool
+		wantErr string
+	}{
+		{name: "absent", raw: "", length: 2},
+		{name: "null", raw: `null`, length: 2},
+		{name: "mask", raw: `[false,true]`, length: 2, want: []bool{false, true}},
+		{name: "empty_mask_on_empty_span_is_no_mask", raw: `[]`, length: 0},
+		{name: "short", raw: `[true]`, length: 2, wantErr: "has 1 entries, want length 2"},
+		{name: "long", raw: `[true,true,true]`, length: 2, wantErr: "has 3 entries, want length 2"},
+		{name: "null_entry", raw: `[true,null]`, length: 2, wantErr: "entry 1 must be a boolean"},
+		{name: "number_entry", raw: `[1,0]`, length: 2, wantErr: "entry 0 must be a boolean"},
+		{name: "not_an_array", raw: `{"0":true}`, length: 1, wantErr: "must be an array of booleans or null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw any
+			if tc.raw != "" {
+				if err := json.Unmarshal([]byte(tc.raw), &raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := PlaceholderIsEmbed(raw, tc.length)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PlaceholderIsEmbed(%s, %d) = (%#v, %v), want (%#v, nil)", tc.raw, tc.length, got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestStreamRequested(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

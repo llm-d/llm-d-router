@@ -469,10 +469,13 @@ type MultimodalEntry struct {
 
 // PlaceholderRange is the span of placeholder tokens for one multimodal entry
 // in the tokenized prompt: Offset is the index of the first placeholder token
-// and Length is the number of placeholder tokens.
+// and Length is the number of placeholder tokens. IsEmbed, when set, has Length
+// entries marking which positions in the span take an embedding (vLLM's
+// is_embed); nil means every position does.
 type PlaceholderRange struct {
-	Offset int `json:"offset"`
-	Length int `json:"length"`
+	Offset  int    `json:"offset"`
+	Length  int    `json:"length"`
+	IsEmbed []bool `json:"is_embed,omitempty"`
 }
 
 // ConnectionTokens returns the lowercase header names nominated by Connection.
