@@ -60,6 +60,26 @@ else
   echo "🔹 MODE: CI/CD (Strict) - Using 'helm dependency build'"
 fi
 
+# Checks the caller-auth Secret of the EPP in a rendered epp.yaml: with a Secret name, the EPP mounts it and
+# the built-in config verifies with it; with an empty name, the render has no trace of it.
+verify_caller_auth() {
+  local epp_yaml="$1" secret_name="$2" key="$3"
+  local epp='select(.kind == "Deployment" and .metadata.name == "release-name-epp") | .spec.template.spec'
+  local volume mount secret_file
+  volume="$("${YQ}" -N "${epp} | .volumes[] | select(.name == \"caller-auth\") | .secret.secretName" "${epp_yaml}")"
+  mount="$("${YQ}" -N "${epp} | .containers[] | select(.name == \"epp\") | .volumeMounts[] | select(.name == \"caller-auth\") | .mountPath + \" \" + (.readOnly | tostring)" "${epp_yaml}")"
+  secret_file="$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}" | "${YQ}" '.requestHandler.trustedCallerAuth.secretFile // ""')"
+  local want_mount="" want_file=""
+  if [ -n "${secret_name}" ]; then
+    want_mount="/etc/llm-d/caller-auth true"
+    want_file="/etc/llm-d/caller-auth/secret"
+  fi
+  if [ "${volume}" != "${secret_name}" ] || [ "${mount}" != "${want_mount}" ] || [ "${secret_file}" != "${want_file}" ]; then
+    echo "Validation failed: caller-auth volume '${volume}', mount '${mount}' or secretFile '${secret_file}' is wrong for test: ${key}"
+    exit 1
+  fi
+}
+
 declare -A test_cases_llm_d_router_gateway
 
 # llm_d_router_gateway Helm Chart test cases
@@ -80,6 +100,7 @@ test_cases_llm_d_router_gateway["latency-predictor-service"]="--set router.laten
 test_cases_llm_d_router_gateway["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["image-digest"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.enabled=true --set router.latencyPredictor.trainingServer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.predictionServers.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+test_cases_llm_d_router_gateway["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.callerAuth.secretName=caller-auth"
 
 # Run the install command in case this script runs from a different bash
 # source (such as in the verify-all script)
@@ -110,6 +131,14 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ $? -ne 0 ]; then
     echo "Kubectl validation failed for test: ${key}"
     exit 1
+  fi
+
+  if [ "${key}" == "caller-auth" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-gateway/templates/epp.yaml" caller-auth "${key}"
+  fi
+
+  if [ "${key}" == "basic" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-gateway/templates/epp.yaml" "" "${key}"
   fi
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
@@ -345,6 +374,7 @@ declare -A test_cases_llm_d_router_standalone
 
 # llm_d_router_standalone Helm Chart test cases
 test_cases_llm_d_router_standalone["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.callerAuth.secretName=caller-auth"
 test_cases_llm_d_router_standalone["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_standalone["pdb-proxy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podDisruptionBudget.enabled=true --set router.proxy.podDisruptionBudget.maxUnavailable=1"
 test_cases_llm_d_router_standalone["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
@@ -397,6 +427,12 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ $? -ne 0 ]; then
     echo "Kubectl validation failed for test: ${key}"
     exit 1
+  fi
+  if [ "${key}" == "caller-auth" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" caller-auth "${key}"
+  fi
+  if [ "${key}" == "basic" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
   fi
   if [ "${key}" == "tokenizer-rust" ]; then
     if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
@@ -595,6 +631,22 @@ verify_pdb_render llm-d-router-gateway \
 verify_pdb_render llm-d-router-standalone \
   --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
 echo "PodDisruptionBudget validation checks passed."
+
+echo "Verifying caller-auth validations..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  # The EPP config loader rejects trustedCallerAuth together with trustCaller, so the chart must not render the two.
+  if output=$("${HELM}" template caller-auth "${SCRIPT_ROOT}/config/charts/${chart}" \
+      --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+      --set router.callerAuth.secretName=caller-auth --set router.epp.bodyFieldsSanitizationPolicy=trustCaller 2>&1); then
+    echo "${chart}: caller-auth validation failed to reject a Secret together with trustCaller"
+    exit 1
+  fi
+  if ! grep -q "router.callerAuth.secretName" <<<"${output}"; then
+    echo "${chart}: caller-auth validation rejected the values without naming the values path: ${output}"
+    exit 1
+  fi
+done
+echo "Caller-auth validation checks passed."
 
 echo "Verifying leader-election RBAC..."
 verify_leader_election_rbac() {

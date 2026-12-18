@@ -315,6 +315,9 @@
           volumeMounts:
             - name: plugins-config-volume
               mountPath: "/config"
+        {{- with include "llm-d-router.callerAuth.volumeMount" . }}
+        {{- . | nindent 12 }}
+        {{- end }}
         {{- if .Values.router.epp.volumeMounts }}
         {{- toYaml .Values.router.epp.volumeMounts | nindent 12 }}
         {{- end }}
@@ -396,6 +399,9 @@
         - name: plugins-config-volume
           configMap:
             name: {{ include "llm-d-router.name" . }}
+      {{- with include "llm-d-router.callerAuth.volume" . }}
+      {{- . | nindent 8 }}
+      {{- end }}
       {{- include "llm-d-router.latencyPredictor.volumes" . | nindent 8 }}
       {{- with .Values.router.epp.nodeSelector }}
       nodeSelector:

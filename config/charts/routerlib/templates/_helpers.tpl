@@ -937,3 +937,31 @@ checksum/config: {{ $config | sha256sum }}
 {{- toYaml . | nindent 0 }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Caller auth (router.callerAuth): the Secret that the EPP verifies the signature of a Coordinator call
+with, and its mount in the EPP.
+*/}}
+{{- define "llm-d-router.callerAuth.secretName" -}}
+{{- dig "secretName" "" (.Values.router.callerAuth | default dict) -}}
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.secretFile" -}}
+/etc/llm-d/caller-auth/secret
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.volumeMount" -}}
+{{- if include "llm-d-router.callerAuth.secretName" . -}}
+- name: caller-auth
+  mountPath: {{ include "llm-d-router.callerAuth.secretFile" . | dir }}
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.volume" -}}
+{{- with include "llm-d-router.callerAuth.secretName" . -}}
+- name: caller-auth
+  secret:
+    secretName: {{ . | quote }}
+{{- end -}}
+{{- end -}}
