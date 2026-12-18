@@ -19,6 +19,7 @@ package engineadapter //nolint:testpackage // Tests access unexported functions
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
@@ -32,6 +33,12 @@ func TestParseTopic_Valid(t *testing.T) {
 	podID, modelName := parseTopic("kv@pod-123@llama-2-7b")
 	assert.Equal(t, "pod-123", podID)
 	assert.Equal(t, "llama-2-7b", modelName)
+}
+
+func TestParseTopicStripsOwnerTopicSuffix(t *testing.T) {
+	podID, modelName := parseTopic("kv@pod-1@Qwen/Qwen3-8B/owner/" + strings.Repeat("0123456789abcdef", 4))
+	assert.Equal(t, "pod-1", podID)
+	assert.Equal(t, "Qwen/Qwen3-8B", modelName)
 }
 
 // TestParseTopic_NoModel tests topic parsing with only two segments.
@@ -51,9 +58,13 @@ func TestParseTopic_Plain(t *testing.T) {
 // TestTopicIdentity tests that a per-pod subscription takes the model from a
 // topic that names no pod.
 func TestTopicIdentity(t *testing.T) {
+	suffix := "/owner/" + strings.Repeat("0123456789abcdef", 4)
 	for _, tc := range []struct {
 		name, topic, source, wantPod, wantModel string
 	}{
+		{"owner_suffix_model_only", "kv@Qwen/Qwen3-8B" + suffix, "10.0.0.5:5557", "10.0.0.5:5557", "Qwen/Qwen3-8B"},
+		{"owner_suffix_pod_and_model", "kv@pod-1@Qwen/Qwen3-8B" + suffix, "", "pod-1", "Qwen/Qwen3-8B"},
+		{"owner_suffix_pod_and_model_per_pod", "kv@pod-1@Qwen/Qwen3-8B" + suffix, "10.0.0.5:5557", "pod-1", "Qwen/Qwen3-8B"},
 		{"model only, per pod", "kv@Qwen/Qwen3-32B", "10.0.0.5:5556", "10.0.0.5:5556", "Qwen/Qwen3-32B"},
 		{"pod and model, per pod", "kv@pod-1@Qwen/Qwen3-32B", "10.0.0.5:5556", "pod-1", "Qwen/Qwen3-32B"},
 		{"model only, bound socket", "kv@Qwen/Qwen3-32B", "", "kv@Qwen/Qwen3-32B", ""},
@@ -65,6 +76,31 @@ func TestTopicIdentity(t *testing.T) {
 			podID, modelName := topicIdentity(&kvevents.RawMessage{Topic: tc.topic, SourceEndpoint: tc.source})
 			assert.Equal(t, tc.wantPod, podID)
 			assert.Equal(t, tc.wantModel, modelName)
+		})
+	}
+}
+
+func TestStripOwnerTopicSuffix(t *testing.T) {
+	digest := strings.Repeat("0123456789abcdef", 4)
+	for _, tc := range []struct {
+		name, model, want string
+	}{
+		{"valid", "Qwen/Qwen3-8B/owner/" + digest, "Qwen/Qwen3-8B"},
+		{"single_character_model", "m/owner/" + digest, "m"},
+		{"empty", "", ""},
+		{"plain_model", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B"},
+		{"uppercase", "model/owner/" + strings.ToUpper(digest), "model/owner/" + strings.ToUpper(digest)},
+		{"short", "model/owner/" + digest[:63], "model/owner/" + digest[:63]},
+		{"long", "model/owner/" + digest + "0", "model/owner/" + digest + "0"},
+		{"non_hex", "model/owner/g" + digest[1:], "model/owner/g" + digest[1:]},
+		{"owner_in_middle", "org/owner/model", "org/owner/model"},
+		{"empty_model_prefix", "/owner/" + digest, "/owner/" + digest},
+		{"trailing_slash", "model/owner/" + digest + "/", "model/owner/" + digest + "/"},
+		{"trailing_segment", "model/owner/" + digest + "/extra", "model/owner/" + digest + "/extra"},
+		{"missing_marker", "model/" + digest, "model/" + digest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, stripOwnerTopicSuffix(tc.model))
 		})
 	}
 }
