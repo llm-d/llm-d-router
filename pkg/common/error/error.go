@@ -25,9 +25,11 @@ import (
 	"maps"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
@@ -113,6 +115,43 @@ func ModelServerStatusCode(status string) string {
 	default:
 		return ""
 	}
+}
+
+func rawHTTPStatus(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if status := strings.TrimSpace(headers[reqcommon.PseudoHeaderStatus]); status != "" {
+		return status
+	}
+	return strings.TrimSpace(headers[reqcommon.HeaderStatus])
+}
+
+// ResponseHTTPStatus parses the HTTP status code from response headers,
+// reading ":status" first and falling back to "status".
+func ResponseHTTPStatus(headers map[string]string) (int, bool) {
+	status := rawHTTPStatus(headers)
+	if status == "" {
+		return 0, false
+	}
+	code, err := strconv.Atoi(status)
+	return code, err == nil
+}
+
+// IsResponseError reports whether model-server response headers carry an error
+// status: a non-OK grpc-status, an HTTP 4xx/5xx status, or a non-numeric HTTP
+// status value. Absent status headers return false.
+func IsResponseError(headers map[string]string) bool {
+	if len(headers) == 0 {
+		return false
+	}
+	if grpcStatus := strings.TrimSpace(headers[grpcframe.HeaderStatus]); grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
+		return true
+	}
+	if status := rawHTTPStatus(headers); status != "" {
+		return ModelServerStatusCode(status) != ""
+	}
+	return false
 }
 
 // httpCodes maps a canonical code to the HTTP status it is answered with. The
