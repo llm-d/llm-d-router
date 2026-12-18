@@ -291,7 +291,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
 
-	viaLoopback = s.frontendProxy != nil && textRoute && (s.loopback.Engine == config.LoopbackEngineSGLang || !steps.HasMediaParts(reqCtx))
+	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
 	if viaLoopback {
 		s.forwardToFrontend(ctx, r, reqCtx)
 		if cw.transportErr != nil {
