@@ -901,7 +901,14 @@ func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.Pa
 			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 	}
-	req.HasPromptEmbeds = bodyMap[reqcommon.FieldPromptEmbeds] != nil
+	embeds := bodyMap[reqcommon.FieldPromptEmbeds]
+	req.HasPromptEmbeds = embeds != nil
+	if raw, ok := embeds.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+			req.HasPromptEmbeds = len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+	}
 	if req.Prompt.IsEmpty() && !req.HasPromptEmbeds {
 		return errInvalidCompletionsPrompt
 	}

@@ -1053,6 +1053,16 @@ type ConversationItem struct {
 	Content any `json:"content,omitempty"`
 }
 
+// NonEmptyJSON reports whether a JSON field is present, non-null, and not "".
+type NonEmptyJSON bool
+
+// UnmarshalJSON inspects b in place without copying the underlying slice.
+func (n *NonEmptyJSON) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	*n = NonEmptyJSON(len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`)))
+	return nil
+}
+
 // Message represents a single message in a chat-completions request.
 type Message struct {
 	// Role is the message Role, optional values are 'user', 'assistant', ...
@@ -1061,10 +1071,10 @@ type Message struct {
 	Content Content `json:"content"`
 	// ToolCalls contains assistant tool calls for chat template rendering.
 	ToolCalls []any `json:"tool_calls,omitempty"`
-	// ReasoningContent and Reasoning keep optional replayed reasoning fields
-	// raw so malformed values never fail request parsing.
-	ReasoningContent json.RawMessage `json:"reasoning_content,omitempty"`
-	Reasoning        json.RawMessage `json:"reasoning,omitempty"`
+	// ReasoningContent and Reasoning record whether optional replayed reasoning
+	// fields are present and non-empty without copying their payloads.
+	ReasoningContent NonEmptyJSON `json:"reasoning_content,omitempty"`
+	Reasoning        NonEmptyJSON `json:"reasoning,omitempty"`
 }
 
 type Content struct {

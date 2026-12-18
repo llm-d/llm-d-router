@@ -939,3 +939,25 @@ func TestTokenizedRequestEffectivePromptTokenScale(t *testing.T) {
 		})
 	}
 }
+
+func TestNonEmptyJSON_UnmarshalJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "null", raw: `null`, want: false},
+		{name: "padded_null", raw: `  null  `, want: false},
+		{name: "empty_string", raw: `""`, want: false},
+		{name: "non_empty_string", raw: `"step"`, want: true},
+		{name: "object", raw: `{"a":1}`, want: true},
+		{name: "array", raw: `[1]`, want: true},
+		{name: "number", raw: `0`, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := !NonEmptyJSON(tc.want)
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &n))
+			assert.Equal(t, tc.want, bool(n))
+		})
+	}
+}

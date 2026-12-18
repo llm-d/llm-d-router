@@ -366,16 +366,12 @@ func hasNonNullPayloadField(payload fwkrequest.PayloadMap, key string) bool {
 	}
 	if raw, ok := v.(json.RawMessage); ok {
 		trimmed := bytes.TrimSpace(raw)
-		return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("[]")) && !bytes.Equal(trimmed, []byte(`""`))
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+			return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+		return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`))
 	}
 	return true
-}
-
-// hasNonEmptyJSONValue reports whether raw carries a JSON value other than
-// absent, null, or empty string.
-func hasNonEmptyJSONValue(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`))
 }
 
 // promptTokens wraps one prompt's tokens and multimodal features, the shape
@@ -562,7 +558,7 @@ func (b estimateBackend) appendChatMessages(p *tokenPacker, features []fwkreques
 // tool_calls follow the content, matching tool_use blocks in messages and
 // function_call items in appendResponsesItem.
 func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest.MultiModalFeature, msg fwkrequest.Message, meta mmMetadata) []fwkrequest.MultiModalFeature {
-	if hasNonEmptyJSONValue(msg.ReasoningContent) || hasNonEmptyJSONValue(msg.Reasoning) {
+	if msg.ReasoningContent || msg.Reasoning {
 		p.nonCalibratable = true
 	}
 	if msg.Role != "" {

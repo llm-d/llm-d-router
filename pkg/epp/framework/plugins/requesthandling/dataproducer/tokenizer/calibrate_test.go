@@ -433,7 +433,7 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 			body: fwkrequest.InferenceRequestBody{
 				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 					Messages: []fwkrequest.Message{
-						{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: json.RawMessage(`null`), Reasoning: json.RawMessage(`""`)},
+						{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: false, Reasoning: false},
 					},
 				},
 			},
@@ -623,7 +623,7 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 			body: fwkrequest.InferenceRequestBody{
 				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 					Messages: []fwkrequest.Message{
-						{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: json.RawMessage(`"chain of thought"`)},
+						{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ReasoningContent: true},
 					},
 				},
 			},
@@ -918,6 +918,27 @@ func TestCalibratingPlugin_ParserBoundaryEligibility(t *testing.T) {
 			raw:              []byte(`{"model":"m","prompt":"` + longText + `","prompt_embeds":"AAAA"}`),
 			headers:          map[string]string{":path": "/v1/completions"},
 			wantCalibratable: false,
+		},
+		{
+			name:             "openai_completions_with_empty_prompt_embeds_eligible",
+			parser:           openai.NewOpenAIParser(),
+			raw:              []byte(`{"model":"m","prompt":"` + longText + `","prompt_embeds":[]}`),
+			headers:          map[string]string{":path": "/v1/completions"},
+			wantCalibratable: true,
+		},
+		{
+			name:             "openai_completions_with_padded_empty_prompt_embeds_eligible",
+			parser:           openai.NewOpenAIParser(),
+			raw:              []byte(`{"model":"m","prompt":"` + longText + `","prompt_embeds":[ ]}`),
+			headers:          map[string]string{":path": "/v1/completions"},
+			wantCalibratable: true,
+		},
+		{
+			name:             "openai_chat_with_null_and_empty_reasoning_eligible",
+			parser:           openai.NewOpenAIParser(),
+			raw:              []byte(`{"model":"m","messages":[{"role":"assistant","content":"` + longText + `","reasoning_content":null,"reasoning":""}]}`),
+			headers:          map[string]string{":path": "/v1/chat/completions"},
+			wantCalibratable: true,
 		},
 		{
 			name:             "openai_chat_with_reasoning_content_excluded",
