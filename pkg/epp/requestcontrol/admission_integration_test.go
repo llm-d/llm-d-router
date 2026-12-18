@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/clock"
 	testclock "k8s.io/utils/clock/testing"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -40,7 +41,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -63,7 +66,9 @@ type realFlowControlHarness struct {
 // requests queued), the candidate pool (empty vs. non-empty steers capacity-rejection
 // classification), the controller-default request TTL, and optional per-band and per-flow request caps.
 type realFlowControlOpts struct {
+	poolName        string
 	saturation      float64
+	saturationFn    func(ctx context.Context, endpoints []fwkdl.Endpoint) float64
 	candidates      []fwkdl.Endpoint
 	requestTTL      time.Duration // Defaults to one minute (effectively "never" for these tests).
 	bandMaxRequests uint64        // Zero means unbounded.
@@ -105,16 +110,23 @@ func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlow
 	if requestTTL == 0 {
 		requestTTL = time.Minute
 	}
+	poolName := opts.poolName
+	if poolName == "" {
+		poolName = "test-pool"
+	}
 	detector := &mockSaturationDetector{
-		SaturationFunc: func(context.Context, []fwkdl.Endpoint) float64 {
+		SaturationFunc: func(ctx context.Context, eps []fwkdl.Endpoint) float64 {
 			if opts.onProbe != nil {
 				opts.onProbe()
+			}
+			if opts.saturationFn != nil {
+				return opts.saturationFn(ctx, eps)
 			}
 			return opts.saturation
 		},
 	}
 	candidates := &mocks.MockEndpointCandidates{Candidates: opts.candidates}
-	fc := fccontroller.NewFlowController(ctx, "test-pool", &fccontroller.Config{
+	fc := fccontroller.NewFlowController(ctx, poolName, &fccontroller.Config{
 		DefaultRequestTTL: requestTTL,
 		// Both unavailability regimes share one budget, as they do under the shipped defaults, so requestTTL
 		// bounds queue wait whether or not the pool has endpoints.
@@ -132,7 +144,7 @@ func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlow
 
 	return &realFlowControlHarness{
 		cancel: cancel,
-		ac:     NewFlowControlAdmissionController(fc, "test-pool", candidates),
+		ac:     NewFlowControlAdmissionController(fc, poolName, candidates),
 		reg:    reg,
 	}
 }
@@ -377,5 +389,191 @@ func TestFlowControlAdmissionController_RealControllerSeam(t *testing.T) {
 
 		err := waitAdmit(t, admitAsync(ctx, h.ac, "shutdown-req"))
 		requireDropped(t, err, errcommon.ServiceUnavailable, errcommon.RequestDroppedReasonShuttingDown)
+	})
+}
+
+func stageRejectionCounterValue(t *testing.T, poolName, stage, outcome string) (float64, bool) {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_stage_rejections_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			matched := 0
+			for _, lp := range m.GetLabel() {
+				switch {
+				case lp.GetName() == "stage" && lp.GetValue() == stage:
+					matched++
+				case lp.GetName() == "outcome" && lp.GetValue() == outcome:
+					matched++
+				case lp.GetName() == "priority" && lp.GetValue() == "0":
+					matched++
+				case lp.GetName() == "inference_pool" && lp.GetValue() == poolName:
+					matched++
+				}
+			}
+			if matched == 4 {
+				return m.GetCounter().GetValue(), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func roleEndpoint(role string) fwkdl.Endpoint {
+	return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		Labels: map[string]string{bylabel.RoleLabel: role},
+	}, nil)
+}
+
+func TestFlowControlAdmissionController_RealControllerSeam_DisaggregatedStageAttribution(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+	metrics.Register()
+
+	capacityCases := []struct {
+		name       string
+		poolName   string
+		candidates []fwkdl.Endpoint
+		prefillSat float64
+		decodeSat  float64
+		wantStage  string
+	}{
+		{
+			name:       "disaggregated_prefill_saturated",
+			poolName:   "seam-pdd-prefill",
+			candidates: []fwkdl.Endpoint{roleEndpoint(bylabel.RolePrefill), roleEndpoint(bylabel.RoleDecode)},
+			prefillSat: 1.0,
+			decodeSat:  0.3,
+			wantStage:  flowcontrol.SaturationStagePrefill,
+		},
+		{
+			name:       "disaggregated_decode_saturated",
+			poolName:   "seam-pdd-decode",
+			candidates: []fwkdl.Endpoint{roleEndpoint(bylabel.RolePrefill), roleEndpoint(bylabel.RoleDecode)},
+			prefillSat: 0.2,
+			decodeSat:  1.0,
+			wantStage:  flowcontrol.SaturationStageDecode,
+		},
+		{
+			name:       "disaggregated_both_saturated",
+			poolName:   "seam-pdd-both",
+			candidates: []fwkdl.Endpoint{roleEndpoint(bylabel.RolePrefill), roleEndpoint(bylabel.RoleDecode)},
+			prefillSat: 1.0,
+			decodeSat:  1.0,
+			wantStage:  flowcontrol.SaturationStageBoth,
+		},
+		{
+			name:       "monolithic_omits_stage",
+			poolName:   "seam-monolithic",
+			candidates: nonEmptyEndpoints(),
+			prefillSat: 1.0,
+			decodeSat:  1.0,
+			wantStage:  "",
+		},
+		{
+			name:       "colocated_only_omits_stage",
+			poolName:   "seam-colocated",
+			candidates: []fwkdl.Endpoint{roleEndpoint(bylabel.RolePrefillDecode), roleEndpoint(bylabel.RolePrefillDecode)},
+			prefillSat: 1.0,
+			decodeSat:  1.0,
+			wantStage:  "",
+		},
+	}
+
+	for _, tc := range capacityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics.Reset()
+			var probes atomic.Int64
+			h := newRealFlowControlHarness(t, realFlowControlOpts{
+				poolName:        tc.poolName,
+				candidates:      tc.candidates,
+				bandMaxRequests: 1,
+				onProbe:         func() { probes.Add(1) },
+				saturationFn: func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+					if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStagePrefill {
+						return tc.prefillSat
+					}
+					return tc.decodeSat
+				},
+			})
+
+			filler := admitAsync(ctx, h.ac, "filler-req")
+			require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 1 && probes.Load() >= 2 },
+				time.Second, time.Millisecond, "filler should be queued after stage evaluation")
+
+			err := waitAdmit(t, admitAsync(ctx, h.ac, "overflow-req"))
+			headers := requireDropped(t, err, errcommon.ResourceExhausted, errcommon.RequestDroppedReasonSaturated)
+			if tc.wantStage == "" {
+				assert.NotContains(t, headers, errcommon.SaturatedStageHeaderKey)
+				for _, s := range []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode, flowcontrol.SaturationStageBoth} {
+					_, ok := stageRejectionCounterValue(t, tc.poolName, s, "RejectedCapacity")
+					assert.False(t, ok, "non-disaggregated pool must not emit stage rejection metric")
+				}
+			} else {
+				assert.Equal(t, tc.wantStage, headers[errcommon.SaturatedStageHeaderKey])
+				val, ok := stageRejectionCounterValue(t, tc.poolName, tc.wantStage, "RejectedCapacity")
+				require.True(t, ok, "expected stage rejection metric for %s", tc.wantStage)
+				assert.Equal(t, float64(1), val)
+			}
+
+			h.cancel()
+			require.Error(t, waitAdmit(t, filler))
+		})
+	}
+
+	t.Run("disaggregated_flow_limit_omits_stage_and_metric", func(t *testing.T) {
+		metrics.Reset()
+		const poolName = "seam-pdd-flow-limit"
+		var probes atomic.Int64
+		h := newRealFlowControlHarness(t, realFlowControlOpts{
+			poolName:        poolName,
+			candidates:      []fwkdl.Endpoint{roleEndpoint(bylabel.RolePrefill), roleEndpoint(bylabel.RoleDecode)},
+			flowMaxRequests: 1,
+			onProbe:         func() { probes.Add(1) },
+			saturationFn: func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+				if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStagePrefill {
+					return 1.0
+				}
+				return 0.2
+			},
+		})
+
+		filler := admitAsync(ctx, h.ac, "filler-req")
+		require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 1 && probes.Load() >= 2 },
+			time.Second, time.Millisecond)
+
+		err := waitAdmit(t, admitAsync(ctx, h.ac, "overflow-req"))
+		headers := requireDropped(t, err, errcommon.ResourceExhausted, errcommon.RequestDroppedReasonFlowLimit)
+		assert.NotContains(t, headers, errcommon.SaturatedStageHeaderKey)
+		_, ok := stageRejectionCounterValue(t, poolName, flowcontrol.SaturationStagePrefill, "RejectedCapacity")
+		assert.False(t, ok, "flow-limit rejection must not increment stage rejection metric")
+
+		h.cancel()
+		require.Error(t, waitAdmit(t, filler))
+	})
+
+	t.Run("disaggregated_evicted_ttl_emits_stage_and_metric", func(t *testing.T) {
+		metrics.Reset()
+		const poolName = "seam-pdd-ttl"
+		h := newRealFlowControlHarness(t, realFlowControlOpts{
+			poolName:   poolName,
+			candidates: []fwkdl.Endpoint{roleEndpoint(bylabel.RolePrefill), roleEndpoint(bylabel.RoleDecode)},
+			requestTTL: 100 * time.Millisecond,
+			saturationFn: func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+				if flowcontrol.SaturationStageFromContext(ctx) == flowcontrol.SaturationStagePrefill {
+					return 1.0
+				}
+				return 0.2
+			},
+		})
+
+		err := waitAdmit(t, admitAsync(ctx, h.ac, "ttl-req"))
+		headers := requireDropped(t, err, errcommon.ResourceExhausted, errcommon.RequestDroppedReasonTTLExpired)
+		assert.Equal(t, flowcontrol.SaturationStagePrefill, headers[errcommon.SaturatedStageHeaderKey])
+		val, ok := stageRejectionCounterValue(t, poolName, flowcontrol.SaturationStagePrefill, "EvictedTTL")
+		require.True(t, ok)
+		assert.Equal(t, float64(1), val)
 	})
 }

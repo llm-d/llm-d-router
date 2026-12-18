@@ -575,6 +575,19 @@ var (
 		[]string{"outcome", "priority", "inference_pool"},
 	)
 
+	llmdFlowControlStageRejectionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_stage_rejections_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Total number of saturation-driven Flow Control rejections and TTL evictions in disaggregated "+
+					"pools, labeled by the blocking pipeline stage ('prefill', 'decode', or 'both'). Omitted "+
+					"for monolithic or co-located-only pools and for rejections unrelated to stage saturation.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"stage", "outcome", "priority", "inference_pool"},
+	)
+
 	llmdFlowControlResumedQueueSize = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

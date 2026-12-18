@@ -125,6 +125,12 @@ type Processor struct {
 	// the emptiness and its timestamp as one consistent sample. Never nil.
 	regime atomic.Pointer[regimeSample]
 
+	// stageSnapshot caches per-priority blocking pipeline stages ("prefill", "decode", "both") for disaggregated pools
+	// from the most recent dispatchStep. Nil when the pool is not disaggregated (monolithic, co-located-only,
+	// single-stage, or empty). Written only by the Run goroutine; read lock-free on saturation rejections and TTL
+	// expiries.
+	stageSnapshot atomic.Pointer[stageSnapshot]
+
 	// ceilings is the reusable output buffer handed to the UsageLimitPolicy each dispatch cycle,
 	// avoiding a per-cycle allocation. Only accessed from the Run goroutine, so it needs no
 	// synchronization.
@@ -157,6 +163,96 @@ type regimeSample struct {
 	empty bool
 	// since is the wall-clock time at which empty last changed value, or the zero time if it has never changed.
 	since time.Time
+}
+
+type bandStage struct {
+	priority int
+	stage    string
+}
+
+type stageSnapshot struct {
+	defaultStage string
+	bands        []bandStage
+}
+
+func (s *stageSnapshot) stageForPriority(priority int) string {
+	if s == nil {
+		return ""
+	}
+	for _, b := range s.bands {
+		if b.priority == priority {
+			return b.stage
+		}
+	}
+	return s.defaultStage
+}
+
+func blockingStage(prefillSat, decodeSat, ceiling float64) string {
+	prefillBlocked := prefillSat >= ceiling
+	decodeBlocked := decodeSat >= ceiling
+	switch {
+	case prefillBlocked && decodeBlocked:
+		return flowcontrol.SaturationStageBoth
+	case prefillBlocked:
+		return flowcontrol.SaturationStagePrefill
+	case decodeBlocked:
+		return flowcontrol.SaturationStageDecode
+	default:
+		return ""
+	}
+}
+
+func wrapSaturatedStage(err error, stage string) error {
+	if stage == "" {
+		return err
+	}
+	return &types.SaturatedStageError{Stage: stage, Err: err}
+}
+
+// SaturatedStage returns the pipeline stage(s) ("prefill", "decode", or "both") currently
+// blocking dispatch for priority in a disaggregated pool, or "" when the pool is not disaggregated
+// or neither stage is blocking.
+func (p *Processor) SaturatedStage(priority int) string {
+	return p.stageSnapshot.Load().stageForPriority(priority)
+}
+
+func (p *Processor) updateStageSnapshot(
+	disaggregated bool,
+	prefillSat, decodeSat float64,
+	priorities []int,
+	ceilings []float64,
+) {
+	if !disaggregated {
+		if p.stageSnapshot.Load() != nil {
+			p.stageSnapshot.Store(nil)
+		}
+		return
+	}
+	defaultStage := blockingStage(prefillSat, decodeSat, 1.0)
+	prev := p.stageSnapshot.Load()
+	if prev != nil && prev.defaultStage == defaultStage && len(prev.bands) == len(priorities) {
+		same := true
+		for i, prio := range priorities {
+			if prev.bands[i].priority != prio || prev.bands[i].stage != blockingStage(prefillSat, decodeSat, ceilings[i]) {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	bands := make([]bandStage, len(priorities))
+	for i, prio := range priorities {
+		bands[i] = bandStage{
+			priority: prio,
+			stage:    blockingStage(prefillSat, decodeSat, ceilings[i]),
+		}
+	}
+	p.stageSnapshot.Store(&stageSnapshot{
+		defaultStage: defaultStage,
+		bands:        bands,
+	})
 }
 
 // NewProcessor creates a new Processor instance.
@@ -361,7 +457,7 @@ func (p *Processor) enqueue(item *FlowItem) {
 	// The active queue-wait budget includes time spent in the processor's enqueue buffer.
 	regime := p.regime.Load()
 	if isExpired(item, p.clock.Now(), regime, p.noEndpointRequestTTL) {
-		p.finalizeAndRecordDrop(item, expiryError(regime.empty))
+		p.finalizeAndRecordDrop(item, expiryError(regime.empty, p.SaturatedStage(key.Priority)))
 		return
 	}
 
@@ -402,22 +498,24 @@ func (p *Processor) enqueue(item *FlowItem) {
 		var (
 			rejectErr error
 			hint      time.Duration
+			stage     string
 		)
 		if flowLimit {
 			rejectErr = fmt.Errorf("%w: %w", types.ErrQueueAtCapacity, types.ErrFlowAtCapacity)
 		} else {
 			hint = p.drain.retryAfterHint(stats, key.Priority, req.ByteSize(), p.clock.Now())
+			stage = p.SaturatedStage(key.Priority)
 			rejectErr = &types.QueueCapacityError{RetryAfterHint: hint}
 		}
 		p.logger.V(logutil.DEBUG).Info("Rejecting request, queue at capacity",
 			"flowKey", key, "requestID", req.ID(), "reqByteSize", req.ByteSize(), "flowAtLimit", flowLimit,
-			"retryAfterHint", hint,
+			"retryAfterHint", hint, "saturatedStage", stage,
 			"maxRequestsPerFlow", stats.MaxRequestsPerFlow, "maxBytesPerFlow", stats.MaxBytesPerFlow,
 			"bandLen", stats.Band.Len, "bandCapacityRequests", stats.Band.CapacityRequests,
 			"bandByteSize", stats.Band.ByteSize, "bandCapacityBytes", stats.Band.CapacityBytes,
 			"totalLen", stats.Global.Len, "totalCapacityRequests", stats.Global.CapacityRequests,
 			"totalByteSize", stats.Global.ByteSize, "totalCapacityBytes", stats.Global.CapacityBytes)
-		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, rejectErr))
+		p.finalizeAndRecordDrop(item, wrapSaturatedStage(fmt.Errorf("%w: %w", types.ErrRejected, rejectErr), stage))
 		return
 	}
 
@@ -576,19 +674,23 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	}
 
 	prefill, decode, interleaved := partitionEndpoints(pool)
+	dedicatedPrefill, dedicatedDecode := len(prefill), len(decode)
 
 	// Interleaved pods serve both stages, so they contribute capacity to both pools,
 	// mirroring how the scheduling filters route requests.
 	prefill = append(prefill, interleaved...)
 	decode = append(decode, interleaved...)
+	disaggregated := len(prefill) > 0 && len(decode) > 0 && (dedicatedPrefill > 0 || dedicatedDecode > 0)
 
+	var prefillSat, decodeSat float64
 	saturation := -1.0
 	for _, part := range []struct {
 		name      string
 		endpoints []fwkdl.Endpoint
+		dst       *float64
 	}{
-		{flowcontrol.SaturationStagePrefill, prefill},
-		{flowcontrol.SaturationStageDecode, decode},
+		{flowcontrol.SaturationStagePrefill, prefill, &prefillSat},
+		{flowcontrol.SaturationStageDecode, decode, &decodeSat},
 	} {
 		if len(part.endpoints) == 0 {
 			metrics.DeleteFlowControlPoolSaturation(p.poolName, part.name)
@@ -598,6 +700,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 			continue
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		*part.dst = stageSat
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat
@@ -623,6 +726,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
+	p.updateStageSnapshot(disaggregated, prefillSat, decodeSat, priorities, ceilings)
 
 	// --- Viability Check (Saturation/HoL Blocking) ---
 	// Ceilings are monotonically non-increasing per the UsageLimitPolicy contract, so the gated bands form a
@@ -860,9 +964,11 @@ func (p *Processor) runCleanupSweep(ctx context.Context) {
 func (p *Processor) sweepFinalizedItems() {
 	now := p.clock.Now()
 	regime := p.regime.Load()
-	expiryErr := expiryError(regime.empty)
+	stages := p.stageSnapshot.Load()
 
 	processFn := func(managedQ contracts.ManagedQueue, logger logr.Logger) {
+		priority := managedQ.FlowQueueAccessor().FlowKey().Priority
+		expiryErr := expiryError(regime.empty, stages.stageForPriority(priority))
 		predicate := func(itemAcc flowcontrol.QueueItemAccessor) bool {
 			item, ok := itemAcc.(*FlowItem)
 			if !ok {
@@ -931,11 +1037,11 @@ func isExpired(
 
 // expiryError builds the error accompanying an expiry eviction, wrapping the sentinels that callers match on. The
 // no-endpoint regime adds `types.ErrNoEndpoints` so the eviction classifies as genuine unavailability.
-func expiryError(poolEmpty bool) error {
+func expiryError(poolEmpty bool, saturatedStage string) error {
 	if poolEmpty {
 		return fmt.Errorf("%w: %w: %w", types.ErrEvicted, types.ErrTTLExpired, types.ErrNoEndpoints)
 	}
-	return fmt.Errorf("%w: %w", types.ErrEvicted, types.ErrTTLExpired)
+	return wrapSaturatedStage(fmt.Errorf("%w: %w", types.ErrEvicted, types.ErrTTLExpired), saturatedStage)
 }
 
 // shutdown handles the graceful termination of the processor, ensuring all pending items (in channel and queues) are

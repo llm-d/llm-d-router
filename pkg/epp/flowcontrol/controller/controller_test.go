@@ -240,13 +240,21 @@ func (m *mockRegistryClient) ExecuteGCCycle() {}
 
 // mockProcessor is a mock for the internal `Processor` interface.
 type mockProcessor struct {
-	SubmitFunc        func(item *internal.FlowItem) error
-	SubmitOrBlockFunc func(ctx context.Context, item *internal.FlowItem) error
+	SubmitFunc         func(item *internal.FlowItem) error
+	SubmitOrBlockFunc  func(ctx context.Context, item *internal.FlowItem) error
+	SaturatedStageFunc func(priority int) string
 	// runCtx captures the context provided to the Run method for lifecycle assertions.
 	runCtx   context.Context
 	runCtxMu sync.RWMutex
 	// runStarted is closed when the Run method is called, allowing tests to synchronize with worker startup.
 	runStarted chan struct{}
+}
+
+func (m *mockProcessor) SaturatedStage(priority int) string {
+	if m.SaturatedStageFunc != nil {
+		return m.SaturatedStageFunc(priority)
+	}
+	return ""
 }
 
 func (m *mockProcessor) Submit(item *internal.FlowItem) error {
@@ -1362,6 +1370,106 @@ func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T
 
 	_, hasOrphanedTotal := counterValue("100")
 	assert.False(t, hasOrphanedTotal, "RequestsTotal must not record a series at unprovisioned priority 100")
+}
+
+func TestFlowController_EnqueueAndWait_StageRejectionsMetric(t *testing.T) {
+	ctx := context.Background()
+	metrics.Register()
+	const poolName = "stage-rejection-pool"
+
+	stageCounter := func(stage, outcome, priority string) (float64, bool) {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() != "llm_d_epp_flow_control_stage_rejections_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				if hasLabels(m, map[string]string{
+					"stage":          stage,
+					"outcome":        outcome,
+					"priority":       priority,
+					"inference_pool": poolName,
+				}) {
+					return m.GetCounter().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	t.Run("records_metric_for_processor_saturated_stage_rejection", func(t *testing.T) {
+		metrics.Reset()
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				go item.FinalizeWithError(&types.SaturatedStageError{
+					Stage: flowcontrol.SaturationStagePrefill,
+					Err:   fmt.Errorf("%w: %w", types.ErrRejected, &types.QueueCapacityError{}),
+				})
+				return nil
+			},
+		}
+		h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+		req := newTestRequest(flowcontrol.FlowKey{ID: "f1", Priority: 0})
+		req.InferencePoolNameV = poolName
+
+		outcome, err := h.fc.EnqueueAndWait(ctx, req)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, outcome)
+		var stageErr *types.SaturatedStageError
+		require.ErrorAs(t, err, &stageErr)
+		assert.Equal(t, flowcontrol.SaturationStagePrefill, stageErr.Stage)
+
+		val, ok := stageCounter(flowcontrol.SaturationStagePrefill, types.QueueOutcomeRejectedCapacity.String(), "0")
+		require.True(t, ok)
+		assert.Equal(t, float64(1), val)
+	})
+
+	t.Run("attaches_stage_and_records_metric_on_async_ttl_expiry", func(t *testing.T) {
+		metrics.Reset()
+		processor := &mockProcessor{
+			SaturatedStageFunc: func(int) string { return flowcontrol.SaturationStageDecode },
+			SubmitFunc:         func(*internal.FlowItem) error { return nil },
+		}
+		h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+		req := newTestRequest(flowcontrol.FlowKey{ID: "f2", Priority: 10})
+		req.InferencePoolNameV = poolName
+
+		reqCtx, cancel := context.WithDeadlineCause(ctx, time.Now().Add(-time.Second), types.ErrTTLExpired)
+		defer cancel()
+		outcome, err := h.fc.EnqueueAndWait(reqCtx, req)
+		assert.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+		var stageErr *types.SaturatedStageError
+		require.ErrorAs(t, err, &stageErr)
+		assert.Equal(t, flowcontrol.SaturationStageDecode, stageErr.Stage)
+
+		val, ok := stageCounter(flowcontrol.SaturationStageDecode, types.QueueOutcomeRejectedOther.String(), "10")
+		require.True(t, ok)
+		assert.Equal(t, float64(1), val)
+	})
+
+	t.Run("omits_metric_when_no_stage_is_attached", func(t *testing.T) {
+		metrics.Reset()
+		processor := &mockProcessor{
+			SubmitFunc: func(item *internal.FlowItem) error {
+				go item.FinalizeWithError(fmt.Errorf("%w: %w: %w", types.ErrRejected, types.ErrQueueAtCapacity, types.ErrFlowAtCapacity))
+				return nil
+			},
+		}
+		h := newUnitHarness(ctx, t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+		req := newTestRequest(flowcontrol.FlowKey{ID: "f3", Priority: 0})
+		req.InferencePoolNameV = poolName
+
+		outcome, err := h.fc.EnqueueAndWait(ctx, req)
+		assert.Equal(t, types.QueueOutcomeRejectedCapacity, outcome)
+		require.ErrorIs(t, err, types.ErrFlowAtCapacity)
+
+		_, ok := stageCounter(flowcontrol.SaturationStagePrefill, types.QueueOutcomeRejectedCapacity.String(), "0")
+		assert.False(t, ok)
+		_, ok = stageCounter(flowcontrol.SaturationStageDecode, types.QueueOutcomeRejectedCapacity.String(), "0")
+		assert.False(t, ok)
+		_, ok = stageCounter(flowcontrol.SaturationStageBoth, types.QueueOutcomeRejectedCapacity.String(), "0")
+		assert.False(t, ok)
+	})
 }
 
 // TestFlowController_EnqueueAndWait_ResumedMetrics verifies that resumed requests emit

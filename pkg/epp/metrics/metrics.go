@@ -154,6 +154,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlRequestEnqueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlStageRejectionsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlResumedQueueSize)
 		metrics.Registry.MustRegister(llmdFlowControlResumedRequestsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlResumedRequestQueueDuration)
@@ -247,6 +248,7 @@ func Reset() {
 	llmdFlowControlRequestEnqueueDuration.Reset()
 	llmdFlowControlDispatchCycleDuration.Reset()
 	llmdFlowControlRequestsTotal.Reset()
+	llmdFlowControlStageRejectionsTotal.Reset()
 	llmdFlowControlResumedQueueSize.Reset()
 	llmdFlowControlResumedRequestsTotal.Reset()
 	llmdFlowControlResumedRequestQueueDuration.Reset()
@@ -951,6 +953,12 @@ func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.
 func IncFlowControlRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// IncFlowControlStageRejectionsTotal increments the disaggregated stage rejection counter for a
+// saturation-driven rejection or TTL eviction.
+func IncFlowControlStageRejectionsTotal(stage, outcome, priority, inferencePool string) {
+	llmdFlowControlStageRejectionsTotal.WithLabelValues(stage, outcome, priority, inferencePool).Inc()
 }
 
 // IncFlowControlResumedQueueSize increments the resumed Flow Control queue size gauge.

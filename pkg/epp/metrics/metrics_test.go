@@ -1305,6 +1305,32 @@ func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	require.Equal(t, float64(1), val)
 }
 
+func TestFlowControlStageRejectionsTotalMetric(t *testing.T) {
+	Reset()
+
+	const pool = "test-stage-pool"
+
+	IncFlowControlStageRejectionsTotal("prefill", "RejectedCapacity", "0", pool)
+	IncFlowControlStageRejectionsTotal("prefill", "RejectedCapacity", "0", pool)
+	IncFlowControlStageRejectionsTotal("decode", "EvictedTTL", "10", pool)
+	IncFlowControlStageRejectionsTotal("both", "RejectedCapacity", "-1", pool)
+
+	val, err := testutil.GetCounterMetricValue(llmdFlowControlStageRejectionsTotal.WithLabelValues("prefill", "RejectedCapacity", "0", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(2), val)
+
+	val, err = testutil.GetCounterMetricValue(llmdFlowControlStageRejectionsTotal.WithLabelValues("decode", "EvictedTTL", "10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), val)
+
+	val, err = testutil.GetCounterMetricValue(llmdFlowControlStageRejectionsTotal.WithLabelValues("both", "RejectedCapacity", "-1", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), val)
+
+	Reset()
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlStageRejectionsTotal))
+}
+
 func TestFlowControlResumedMetrics(t *testing.T) {
 	Reset()
 

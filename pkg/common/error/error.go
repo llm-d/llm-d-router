@@ -39,6 +39,11 @@ const RequestDroppedReasonHeaderKey = "x-llm-d-request-dropped-reason"
 // rejections, in RFC 9110 delta-seconds.
 const RetryAfterHeaderKey = "retry-after"
 
+// SaturatedStageHeaderKey is the HTTP response header naming the pipeline stage(s)
+// ("prefill", "decode", or "both") blocking admission on a saturation-driven 429 response
+// in a disaggregated pool.
+const SaturatedStageHeaderKey = "x-llm-d-saturated-stage"
+
 // RequestDroppedReason is the reason a request was rejected before dispatch or evicted after dispatch.
 type RequestDroppedReason string
 

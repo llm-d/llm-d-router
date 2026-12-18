@@ -359,6 +359,80 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 	}
 }
 
+func TestLegacyAdmissionController_Admit_SaturatedStageHeader(t *testing.T) {
+	t.Parallel()
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	labeled := func(role string, queueSize int) fwkdl.Endpoint {
+		return fwkdl.NewEndpoint(
+			&fwkdl.EndpointMetadata{Labels: map[string]string{bylabel.RoleLabel: role}},
+			&fwkdl.Metrics{WaitingQueueSize: queueSize},
+		)
+	}
+	queueLoad := func(_ context.Context, eps []fwkdl.Endpoint) float64 {
+		var total int
+		for _, ep := range eps {
+			total += ep.GetMetrics().WaitingQueueSize
+		}
+		return float64(total) / float64(len(eps)*5)
+	}
+
+	tests := []struct {
+		name      string
+		pods      []fwkdl.Endpoint
+		wantStage string
+	}{
+		{
+			name:      "disaggregated_prefill_saturated",
+			pods:      []fwkdl.Endpoint{labeled(bylabel.RolePrefill, 10), labeled(bylabel.RoleDecode, 0)},
+			wantStage: flowcontrol.SaturationStagePrefill,
+		},
+		{
+			name:      "disaggregated_decode_saturated",
+			pods:      []fwkdl.Endpoint{labeled(bylabel.RolePrefill, 0), labeled(bylabel.RoleDecode, 10)},
+			wantStage: flowcontrol.SaturationStageDecode,
+		},
+		{
+			name:      "disaggregated_both_saturated",
+			pods:      []fwkdl.Endpoint{labeled(bylabel.RolePrefill, 10), labeled(bylabel.RoleDecode, 10)},
+			wantStage: flowcontrol.SaturationStageBoth,
+		},
+		{
+			name:      "colocated_only_omits_header",
+			pods:      []fwkdl.Endpoint{labeled(bylabel.RolePrefillDecode, 10), labeled(bylabel.RolePrefillDecode, 10)},
+			wantStage: "",
+		},
+		{
+			name:      "monolithic_unlabeled_omits_header",
+			pods:      []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, &fwkdl.Metrics{WaitingQueueSize: 10})},
+			wantStage: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reqCtx := &handlers.RequestContext{
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
+				Request:           &handlers.Request{Metadata: map[string]any{}},
+			}
+			ac := NewLegacyAdmissionController(
+				&mockSaturationDetector{SaturationFunc: queueLoad},
+				&mocks.MockEndpointCandidates{Candidates: tc.pods},
+			)
+			err := ac.Admit(ctx, reqCtx, -1)
+			var e errcommon.Error
+			require.ErrorAs(t, err, &e)
+			assert.Equal(t, errcommon.ResourceExhausted, e.Code)
+			if tc.wantStage == "" {
+				assert.NotContains(t, e.Headers, errcommon.SaturatedStageHeaderKey)
+			} else {
+				assert.Equal(t, tc.wantStage, e.Headers[errcommon.SaturatedStageHeaderKey])
+			}
+		})
+	}
+}
+
 // Admit evaluates the stages for every sheddable request, so a pool that is a single stage is passed to the detector
 // as is and must not cost an allocation per endpoint.
 func TestLegacyAdmissionController_Admit_SingleStagePoolAllocations(t *testing.T) {
@@ -543,6 +617,45 @@ func TestFlowControlAdmissionController_Admit(t *testing.T) {
 				errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated),
 				errcommon.RetryAfterHeaderKey:           "7",
 			},
+		},
+		{
+			name:            "fc_reject_capacity_with_saturated_stage_and_retry_after",
+			priority:        0,
+			fcOutcome:       fctypes.QueueOutcomeRejectedCapacity,
+			fcErr:           &fctypes.SaturatedStageError{Stage: flowcontrol.SaturationStagePrefill, Err: fmt.Errorf("%w: %w", fctypes.ErrRejected, &fctypes.QueueCapacityError{RetryAfterHint: 5 * time.Second})},
+			expectErr:       true,
+			expectErrCode:   errcommon.ResourceExhausted,
+			expectErrSubstr: "queue at capacity",
+			expectHeaders: map[string]string{
+				errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated),
+				errcommon.RetryAfterHeaderKey:           "5",
+				errcommon.SaturatedStageHeaderKey:       flowcontrol.SaturationStagePrefill,
+			},
+		},
+		{
+			name:            "fc_evict_ttl_with_saturated_stage",
+			priority:        0,
+			fcOutcome:       fctypes.QueueOutcomeEvictedTTL,
+			fcErr:           &fctypes.SaturatedStageError{Stage: flowcontrol.SaturationStageDecode, Err: fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrTTLExpired)},
+			locatorPods:     []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)},
+			expectErr:       true,
+			expectErrCode:   errcommon.ResourceExhausted,
+			expectErrSubstr: "request timed out in queue",
+			expectHeaders: map[string]string{
+				errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired),
+				errcommon.SaturatedStageHeaderKey:       flowcontrol.SaturationStageDecode,
+			},
+		},
+		{
+			name:            "fc_evict_ttl_empty_pool_omits_saturated_stage",
+			priority:        0,
+			fcOutcome:       fctypes.QueueOutcomeEvictedTTL,
+			fcErr:           &fctypes.SaturatedStageError{Stage: flowcontrol.SaturationStageBoth, Err: fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrTTLExpired)},
+			locatorPods:     []fwkdl.Endpoint{},
+			expectErr:       true,
+			expectErrCode:   errcommon.ServiceUnavailable,
+			expectErrSubstr: "request timed out in queue and no endpoints are available",
+			expectHeaders:   map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
 		},
 		{
 			name:            "fc_reject_flow_limit",

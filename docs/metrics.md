@@ -1218,6 +1218,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_stage_rejections_total` | Counter | `stage`, `outcome`, `priority`, `inference_pool` | Saturation-driven rejections and TTL evictions in disaggregated pools, by blocking pipeline stage (`prefill`, `decode`, or `both`). |
 | `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
 | `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
 | `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
@@ -1387,6 +1388,23 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_stage_rejections_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `stage`: blocking pipeline stage in a disaggregated pool, one of `prefill`, `decode`, or
+        `both`
+    *   `outcome`: terminal flow control outcome (`RejectedCapacity`, `EvictedTTL`, or
+        `RejectedOther` for pre-queue TTL expiry)
+    *   `priority`, `inference_pool`
+*   **Description:** Total saturation-driven Flow Control rejections and TTL evictions attributed
+    to the blocking pipeline stage(s) in disaggregated prefill/decode pools. Omitted for monolithic
+    or co-located-only pools and for rejections unrelated to stage saturation (such as per-flow
+    limits or empty-pool 503 responses).
+*   **Usage:** Attributes HTTP 429 saturation drops directly to prefill vs. decode capacity
+    shortages without correlating against the `llm_d_epp_flow_control_pool_saturation` gauge across
+    scrape intervals.
 
 #### `llm_d_epp_flow_control_resumed_queue_size`
 

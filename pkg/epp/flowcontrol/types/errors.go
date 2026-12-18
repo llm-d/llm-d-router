@@ -72,6 +72,20 @@ func (e *QueueCapacityError) Error() string { return ErrQueueAtCapacity.Error() 
 // Unwrap returns ErrQueueAtCapacity.
 func (e *QueueCapacityError) Unwrap() error { return ErrQueueAtCapacity }
 
+// SaturatedStageError wraps a saturation-driven rejection or eviction error to record which
+// pipeline stage(s) ("prefill", "decode", or "both") were blocking admission in a disaggregated
+// pool.
+type SaturatedStageError struct {
+	Stage string
+	Err   error
+}
+
+// Error returns the wrapped error's message.
+func (e *SaturatedStageError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the wrapped error.
+func (e *SaturatedStageError) Unwrap() error { return e.Err }
+
 // --- Post-Enqueue Eviction Errors ---
 
 // The following errors occur when a request, already in a SafeQueue, is removed for reasons other than dispatch.
