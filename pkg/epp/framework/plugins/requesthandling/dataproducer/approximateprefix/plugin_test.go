@@ -663,7 +663,7 @@ func TestProduceAutoTuneBlockSizeIgnoresCandidateOrder(t *testing.T) {
 				MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
 				LRUCapacityPerServer:   defaultLRUCapacityPerServer,
 			}
-			p, err := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+			p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
 			require.NoError(t, err)
 
 			warm := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "warm"}},
@@ -673,8 +673,8 @@ func TestProduceAutoTuneBlockSizeIgnoresCandidateOrder(t *testing.T) {
 
 			// Seed the index: the prompt is served by the warm endpoint.
 			seed := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
-			require.NoError(t, p.Produce(context.Background(), seed, []fwksched.Endpoint{warm}))
-			require.NoError(t, p.PreRequest(context.Background(), seed, &fwksched.SchedulingResult{
+			require.NoError(t, p.Produce(t.Context(), seed, []fwksched.Endpoint{warm}))
+			require.NoError(t, p.PreRequest(t.Context(), seed, &fwksched.SchedulingResult{
 				PrimaryProfileName: "default",
 				ProfileResults: map[string]*fwksched.ProfileRunResult{
 					"default": {TargetEndpoints: []fwksched.Endpoint{warm}},
@@ -685,7 +685,7 @@ func TestProduceAutoTuneBlockSizeIgnoresCandidateOrder(t *testing.T) {
 			candidates := []fwksched.Endpoint{warm}
 			candidates = slices.Insert(candidates, tc.unscrapedIdx, unscraped)
 			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
-			require.NoError(t, p.Produce(context.Background(), req, candidates))
+			require.NoError(t, p.Produce(t.Context(), req, candidates))
 
 			key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(ApproxPrefixCachePluginType)
 			info, ok := warm.Get(key)

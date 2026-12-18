@@ -1015,13 +1015,15 @@ func (p *dataProducer) makeserver(targetEndpoint endpointCapacity) server {
 // warning is logged in newDataProducer when a configured value triggers the
 // override. See #1158.
 //
-// The first endpoint that reports a block size is used, so an endpoint whose
-// metrics have not been scraped yet does not decide the block size for the
-// request.
+// With autoTune, the block size comes from the first endpoint that reports
+// one, so an endpoint whose metrics have not been scraped yet does not decide
+// the block size for the request.
 func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
-	for _, ep := range endpoints {
-		if m := ep.GetMetrics(); m != nil && (m.CachePrefixMatchUnit > 0 || m.CacheBlockSize > 0) {
-			return p.blockSizeFor(m)
+	if p.config.AutoTune {
+		for _, ep := range endpoints {
+			if m := ep.GetMetrics(); m != nil && (m.CachePrefixMatchUnit > 0 || m.CacheBlockSize > 0) {
+				return p.blockSizeFor(m)
+			}
 		}
 	}
 	return p.blockSizeFor(nil)
