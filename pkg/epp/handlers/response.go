@@ -92,32 +92,23 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
+	received := time.Now()
 	reqCtx.ResponseSize += len(responseBytes)
-
-	if reqCtx.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		reqCtx.FirstTokenTimestamp = time.Now()
-	}
-
-	if reqCtx.ModelServerStreaming && len(responseBytes) > 0 {
-		now := time.Now()
-		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
-			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
-			if itl >= 0 && reqCtx.itlObserver == nil {
-				fairnessID, priority := extractFairnessAndPriority(reqCtx)
-				reqCtx.itlObserver = metrics.InterTokenLatencyObserver(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
-			}
-			metrics.ObserveInterTokenLatency(ctx, reqCtx.itlObserver, itl)
-		}
-		reqCtx.lastChunkReceivedTimestamp = now
-	}
 
 	// Oversized SSE lines use the selected parser's usage field.
 	parser, err := s.getOrResolveParser(reqCtx)
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
+	// openingComments reports a chunk that holds only the SSE comment lines a
+	// stream opens with, such as the keepalives the P/D sidecar sends while
+	// prefill runs. Such a chunk carries no response content, so it is not the
+	// first response byte.
+	openingComments := false
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
 	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		openingComments = reqCtx.FirstTokenTimestamp.IsZero() && !reqCtx.sseLineDiscarding &&
+			reqcommon.SSEHoldsOnlyComments(parseBytes) && reqcommon.SSEHoldsOnlyComments(reqCtx.sseLineCarry)
 		// A model server that fails after it sent the headers of a streamed response
 		// reports the failure in an error event, so the request is counted like a
 		// response that carried the event's status.
@@ -134,6 +125,23 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
 	}
+
+	if !openingComments && reqCtx.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+		reqCtx.FirstTokenTimestamp = received
+	}
+
+	if !openingComments && reqCtx.ModelServerStreaming && len(responseBytes) > 0 {
+		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
+			itl := received.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
+			if itl >= 0 && reqCtx.itlObserver == nil {
+				fairnessID, priority := extractFairnessAndPriority(reqCtx)
+				reqCtx.itlObserver = metrics.InterTokenLatencyObserver(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority)
+			}
+			metrics.ObserveInterTokenLatency(ctx, reqCtx.itlObserver, itl)
+		}
+		reqCtx.lastChunkReceivedTimestamp = received
+	}
+
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
 	} else if len(parseBytes) > 0 || endOfStream {
@@ -196,8 +204,9 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		recordUsageOnSpan(trace.SpanFromContext(ctx), reqCtx, ttftRecorded)
 	}
 	// Plugins treat their first body call as the first response byte, so a
-	// frame without bytes reaches them only when it ends the stream.
-	if !endOfStream && len(responseBytes) == 0 {
+	// frame without bytes, or with only the comments a stream opens with,
+	// reaches them only when it ends the stream.
+	if !endOfStream && (len(responseBytes) == 0 || openingComments) {
 		return reqCtx
 	}
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)

@@ -154,6 +154,21 @@ func SSEChunkErrorStatus(chunk []byte) int {
 	return 0
 }
 
+// SSEHoldsOnlyComments reports whether a chunk of whole SSE lines holds only
+// comment lines, which start with a colon, and blank lines. An empty chunk
+// holds only comments.
+func SSEHoldsOnlyComments(chunk []byte) bool {
+	for len(chunk) > 0 {
+		line, rest, _ := bytes.Cut(chunk, []byte{'\n'})
+		chunk = rest
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(line) > 0 && line[0] != ':' {
+			return false
+		}
+	}
+	return true
+}
+
 // sglangGenerateChunk is how an SGLang /generate stream chunk reports the end
 // of a request. Only a batched request (n > 1, a list of prompts) sets Index.
 type sglangGenerateChunk struct {

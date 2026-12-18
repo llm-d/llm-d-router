@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -1055,14 +1056,18 @@ func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *Reques
 }
 
 // TestHandleResponseBodySkipsEmptyIntermediateChunks covers body frames that
-// carry no bytes: the plugins see a chunk only when it delivers bytes, so the
-// first chunk they see is the first response byte, and they always see the
-// end of the stream.
+// carry no bytes, or only the SSE comment lines a stream opens with: the
+// plugins see a chunk only when it delivers response content, so the first
+// chunk they see is the first response byte, and they always see the end of
+// the stream.
 func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 	type frame struct {
 		body        []byte
 		endOfStream bool
 	}
+	// streamingBodyWithUsage ends in a partial line, which joins the next chunk.
+	// A row that sends a chunk after the data needs whole lines.
+	wholeLines := strings.TrimRight(streamingBodyWithUsage, "\t")
 	tests := []struct {
 		name          string
 		chunks        []frame
@@ -1087,6 +1092,61 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 			},
 			wantBodyCalls: []bool{true},
 		},
+		{
+			name: "keepalives_before_data",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(streamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_split_across_frames",
+			chunks: []frame{
+				{body: []byte(": keep")},
+				{body: []byte("alive\n\n")},
+				{body: []byte(streamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_and_data_in_one_frame",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n" + streamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "data_line_split_across_frames",
+			chunks: []frame{
+				{body: []byte(streamingBodyWithUsage[:10])},
+				{body: []byte(streamingBodyWithUsage[10:])},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "comment_after_data",
+			chunks: []frame{
+				{body: []byte(wholeLines)},
+				{body: []byte(": keepalive\n\n")},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n" + wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1109,6 +1169,32 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 			assert.Equal(t, 10, reqCtx.Usage.CompletionTokens, "the empty chunks do not change the parsed usage")
 		})
 	}
+}
+
+// The keepalives a stream opens with set neither the first token time nor an
+// inter-token latency sample: TTFT is the time of the first event.
+func TestHandleResponseBodyTimesFirstTokenPastOpeningComments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &StreamingServer{
+			parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			director:       &recordingDirector{},
+		}
+		reqCtx := &RequestContext{
+			Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		}
+		reqCtx.ModelServerStreaming = true
+
+		server.HandleResponseBody(t.Context(), reqCtx, []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		server.HandleResponseBody(t.Context(), reqCtx, []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		dataReceived := time.Now()
+		server.HandleResponseBody(t.Context(), reqCtx, []byte(streamingBodyWithUsage), false)
+
+		assert.Equal(t, dataReceived, reqCtx.FirstTokenTimestamp)
+		assert.Nil(t, reqCtx.itlObserver, "no inter-token latency is observed before the second event chunk")
+	})
 }
 
 // Cache read and cache creation counts reported by message_start must survive

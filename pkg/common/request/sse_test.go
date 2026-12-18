@@ -159,6 +159,33 @@ func TestSSEChunkErrorStatus(t *testing.T) {
 	}
 }
 
+func TestSSEHoldsOnlyComments(t *testing.T) {
+	tests := []struct {
+		name  string
+		chunk string
+		want  bool
+	}{
+		{"keepalive", ": keepalive\n\n", true},
+		{"keepalives", ": keepalive\n\n: keepalive\n\n", true},
+		{"crlf_keepalive", ": keepalive\r\n\r\n", true},
+		{"partial_comment", ": keep", true},
+		{"blank_lines", "\n\r\n", true},
+		{"empty", "", true},
+		{"data_line", "data: {}\n\n", false},
+		{"keepalive_then_data", ": keepalive\n\ndata: {}\n\n", false},
+		{"event_line", "event: message_start\n", false},
+		{"partial_data_line", "data: {", false},
+		{"space_before_colon", " : keepalive\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SSEHoldsOnlyComments([]byte(tt.chunk)); got != tt.want {
+				t.Fatalf("SSEHoldsOnlyComments(%q) = %v, want %v", tt.chunk, got, tt.want)
+			}
+		})
+	}
+}
+
 // A healthy chunk that holds the name error is rejected before any decoding.
 func TestSSEChunkErrorStatusHealthyChunkAllocs(t *testing.T) {
 	tests := []struct {
