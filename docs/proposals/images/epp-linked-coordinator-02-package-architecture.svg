@@ -114,12 +114,12 @@
   <rect x="514" y="360" width="176" height="62" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
   <text x="602" y="381" text-anchor="middle" class="pkg-title">pkg/epp/requestcontrol</text>
   <text x="602" y="399" text-anchor="middle" class="pkg-sub">Director, RequestContext,</text>
-  <text x="602" y="413" text-anchor="middle" class="pkg-sub">ParserRegistry, Admission</text>
+  <text x="602" y="413" text-anchor="middle" class="pkg-sub">Admission, parsing/</text>
 
   <rect x="706" y="360" width="176" height="62" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
   <text x="794" y="381" text-anchor="middle" class="pkg-title">pkg/epp/config</text>
   <text x="794" y="399" text-anchor="middle" class="pkg-sub">Config + loader</text>
-  <text x="794" y="413" text-anchor="middle" class="pkg-sub">(imports ParserRegistry)</text>
+  <text x="794" y="413" text-anchor="middle" class="pkg-sub">(imports parsing/)</text>
 
   <rect x="898" y="360" width="178" height="62" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.4"/>
   <text x="987" y="381" text-anchor="middle" class="pkg-title">scheduling / flowcontrol</text>
