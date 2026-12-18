@@ -466,10 +466,22 @@ end
 return 0
 `)
 
+// unCancelClusterScript deletes a cancellation marker only while it still holds
+// the token matched against the active key. Operating on a single key avoids
+// CROSSSLOT errors in Redis Cluster while preventing a race from deleting a
+// newer submission's cancellation marker.
+var unCancelClusterScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
 // reviveCancelled clears a cancellation marker matching the active token and
 // reports whether a cancellation marker was removed. In cluster mode the two
-// llm-d-async keys do not share a hash tag, so it falls back to individual
-// GET/DEL commands to avoid CROSSSLOT errors.
+// llm-d-async keys do not share a hash tag, so it reads them individually and
+// compares-and-deletes the cancellation key to avoid CROSSSLOT errors without
+// clobbering a newer submission's cancellation marker.
 func (s *Step) reviveCancelled(ctx context.Context, eid string) (bool, error) {
 	cancelKey := api.RequestCancellationKey(eid)
 	activeKey := api.RequestActiveTokenKey(eid)
@@ -497,8 +509,8 @@ func (s *Step) reviveCancelled(ctx context.Context, eid string) (bool, error) {
 	if activeTok != cancelTok {
 		return false, nil
 	}
-	n, err := s.rdb.Del(ctx, cancelKey).Result()
-	return n > 0, err
+	n, err := unCancelClusterScript.Run(ctx, s.rdb, []string{cancelKey}, cancelTok).Int()
+	return n == 1, err
 }
 
 // reattachRetry resolves a client-chosen id against the broker before

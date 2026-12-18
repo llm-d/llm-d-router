@@ -387,12 +387,24 @@ func (c *asyncBrokerConfig) validate() error {
 			return fmt.Errorf("timeouts.%s: default_seconds %d exceeds max_seconds %d", mode, b.DefaultSeconds, b.MaxSeconds)
 		}
 	}
+	primaryCluster := normalizeRedisMode(c.RedisMode) == redisModeCluster
 	if c.Quota.WindowSeconds < 0 {
 		return fmt.Errorf("quota.window_seconds must not be negative, got %d", c.Quota.WindowSeconds)
 	}
 	for tenant, limit := range c.Quota.Limits {
 		if limit < 0 {
 			return fmt.Errorf("quota.limits.%s must not be negative, got %d", tenant, limit)
+		}
+		if primaryCluster {
+			counterKey := fmt.Sprintf("%s%s:%s", c.Quota.Prefix, c.Quota.Attribute, tenant)
+			if err := validateClusterSlotKey("quota.limits."+tenant, counterKey); err != nil {
+				return err
+			}
+		}
+	}
+	if primaryCluster && len(c.Quota.Limits) == 0 {
+		if err := validateClusterSlotKey("quota", c.Quota.Prefix+c.Quota.Attribute); err != nil {
+			return err
 		}
 	}
 	for _, h := range c.ForwardHeaders {
@@ -420,7 +432,17 @@ func (c *asyncBrokerConfig) validate() error {
 		for _, ep := range primaryEndpoints {
 			seenRedis[ep] = "primary redis_url"
 		}
+		evalCluster := c.evalTransportUsesCluster()
+		if evalCluster {
+			if err := validateClusterSlotKey("eval_queue", c.EvalQueue); err != nil {
+				return err
+			}
+		}
 		seenEvalQueues := map[string]string{c.EvalQueue: "eval_queue"}
+		var seenReadyLists map[string]string
+		if evalCluster {
+			seenReadyLists = map[string]string{evalReadyListKey(c.EvalQueue, true): "eval_queue"}
+		}
 		for i := range c.MirroringConfig {
 			m := &c.MirroringConfig[i]
 			prefix := fmt.Sprintf("mirroring_config[%d]", i)
@@ -450,10 +472,22 @@ func (c *asyncBrokerConfig) validate() error {
 			if m.TimeoutSeconds < 0 {
 				return fmt.Errorf("%s.timeout_seconds must not be negative, got %d", prefix, m.TimeoutSeconds)
 			}
+			if evalCluster {
+				if err := validateClusterSlotKey(prefix+".eval_queue", m.EvalQueue); err != nil {
+					return err
+				}
+			}
 			if other, dup := seenEvalQueues[m.EvalQueue]; dup {
 				return fmt.Errorf("%s.eval_queue must differ from %s, both are %q", prefix, other, m.EvalQueue)
 			}
 			seenEvalQueues[m.EvalQueue] = prefix + ".eval_queue"
+			if evalCluster {
+				readyKey := evalReadyListKey(m.EvalQueue, true)
+				if other, dup := seenReadyLists[readyKey]; dup {
+					return fmt.Errorf("%s.eval_queue ready list %q collides with %s in Redis cluster mode", prefix, readyKey, other)
+				}
+				seenReadyLists[readyKey] = prefix + ".eval_queue"
+			}
 			for idx, modelName := range m.Models {
 				if strings.TrimSpace(modelName) == "" {
 					return fmt.Errorf("%s.models[%d] must not be empty", prefix, idx)
@@ -467,6 +501,16 @@ func (c *asyncBrokerConfig) validate() error {
 		}
 	}
 	return nil
+}
+
+func (c *asyncBrokerConfig) evalTransportUsesCluster() bool {
+	if c.EvalTransport != nil && c.EvalTransport.Params != nil {
+		if rawURL, ok := c.EvalTransport.Params["redis_url"].(string); ok && rawURL != "" {
+			rawMode, _ := c.EvalTransport.Params["redis_mode"].(string)
+			return normalizeRedisMode(rawMode) == redisModeCluster
+		}
+	}
+	return normalizeRedisMode(c.RedisMode) == redisModeCluster
 }
 
 // fetchGrace resolves the mailbox TTL applied after a delivered fetch, per
