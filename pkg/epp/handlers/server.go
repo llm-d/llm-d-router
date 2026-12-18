@@ -278,9 +278,10 @@ type RequestContext struct {
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
 	// ResponseStreamErrorStatus is the HTTP status named by the error event
-	// that a 2xx event-stream response carried, or 0. The director writes it
-	// as the status on the end-of-stream response headers, so response
-	// plugins classify the request as they would a response with that status.
+	// that a 2xx event-stream response carried, or by the error item of an
+	// SGLang gRPC stream, or 0. The director writes it as the status on the
+	// end-of-stream response headers, so response plugins classify the
+	// request as they would a response with that status.
 	ResponseStreamErrorStatus int
 	runningRequestsGauge      prometheus.Gauge
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
@@ -1272,19 +1273,25 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
-			// A non-zero grpc-status indicates a gRPC error. Record the error cause and
-			// the mapped HTTP status before finishResponse marks the response complete,
-			// so the end-of-stream record is not reported as a natural termination and
-			// the request is counted like the HTTP status the code maps to.
+			// A non-zero grpc-status indicates a gRPC error. Record the error cause
+			// before finishResponse marks the response complete, so the end-of-stream
+			// record is not reported as a natural termination. Record the mapped HTTP
+			// status after it, so an SGLang error item in a buffered body sets the
+			// status first, as it does in a streamed body.
 			// More info: https://chromium.googlesource.com/external/github.com/grpc/grpc/+/HEAD/doc/PROTOCOL-HTTP2.md#responses
+			var grpcErrStatus string
 			if grpcStatus := grpcStatusFromTrailers(v.ResponseTrailers); grpcStatus != "" {
 				reqCtx.ResponseGRPCStatus = grpcStatus
 				if grpcStatus != grpcframe.StatusOK {
-					setGRPCStatusError(reqCtx, grpcStatus)
+					reqCtx.TerminationCause = fwkrh.TerminationCauseError
+					grpcErrStatus = grpcStatus
 				}
 			}
 			wasComplete := reqCtx.responseComplete
 			s.finishResponse(ctx, reqCtx, respBody, reqCtx.ModelServerStreaming, false, span)
+			if grpcErrStatus != "" {
+				setGRPCStatusError(reqCtx, grpcErrStatus)
+			}
 			// Trailers end a stream whose last body chunk had no end of stream, so
 			// the line dropRequestedUsageFrame still holds is forwarded here, behind
 			// any model-name prefix held back from the chunk before it.

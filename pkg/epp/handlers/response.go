@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -133,6 +134,16 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, reqCtx, responseBytes, endOfStream)
+		// SGLang's gRPC stream reports a failure after its headers in a
+		// GenerateStreamItem error item, and its grpc-status can stay OK.
+		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+		// streams are scanned.
+		if reqCtx.responseStatusCode == "" && reqCtx.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
+			if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
+				reqCtx.ResponseStreamErrorStatus = status
+				reqCtx.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			}
+		}
 	}
 	if err != nil {
 		logger.Error(err, "parsing response: failed to resolve parser")
@@ -174,7 +185,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	if len(samples) > 0 || reqCtx.sampleCompletionTokens != nil {
 		mergeSampleCompletionTokens(&reqCtx.Usage, &reqCtx.sampleCompletionTokens, samples, reqCtx.salvagedCompletionTokens)
 	}
-	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
+	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" && reqCtx.TerminationCause == "" {
 		reqCtx.Completion = parsedResp.Completion
 	}
 	if endOfStream {
