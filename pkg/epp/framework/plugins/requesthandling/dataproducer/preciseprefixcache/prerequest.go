@@ -20,8 +20,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -29,10 +27,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -376,7 +373,7 @@ func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *
 	if r.speculative == nil || !r.speculativeLifecycleRelease || response == nil || !response.EndOfStream {
 		return
 	}
-	if !responseStatusFailed(response.Headers) {
+	if !errcommon.IsResponseError(response.Headers) {
 		switch response.TerminationCause {
 		case fwkrh.TerminationCauseClientDisconnect, fwkrh.TerminationCauseError, fwkrh.TerminationCauseEvicted:
 			if !response.FirstTokenTimestamp.IsZero() {
@@ -396,21 +393,6 @@ func (r *speculativeLifecycleReleaser) ResponseBody(_ context.Context, request *
 		return
 	}
 	r.speculative.Release(requestID)
-}
-
-func responseStatusFailed(headers map[string]string) bool {
-	if len(headers) == 0 {
-		return false
-	}
-	if grpcStatus := strings.TrimSpace(headers[grpcframe.HeaderStatus]); grpcStatus != "" && grpcStatus != grpcframe.StatusOK {
-		return true
-	}
-	status := headers[reqcommon.PseudoHeaderStatus]
-	if status == "" {
-		status = headers[reqcommon.HeaderStatus]
-	}
-	code, err := strconv.Atoi(strings.TrimSpace(status))
-	return err == nil && code >= 400
 }
 
 // RequestAbandoned releases the per-request state when the request is abandoned

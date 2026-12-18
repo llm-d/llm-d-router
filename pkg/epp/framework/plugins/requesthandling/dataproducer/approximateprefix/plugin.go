@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,8 +31,8 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -820,12 +819,7 @@ func responseFailed(response *fwkrh.Response) bool {
 	if response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
 		return response.StartOfStream
 	}
-	status := response.Headers[reqcommon.PseudoHeaderStatus]
-	if status == "" {
-		status = response.Headers[reqcommon.HeaderStatus]
-	}
-	code, err := strconv.Atoi(status)
-	return err == nil && code >= 400
+	return errcommon.IsResponseError(response.Headers)
 }
 
 // bestAmongScored returns the highest prediction the picker could have chosen.

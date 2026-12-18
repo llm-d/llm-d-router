@@ -33,6 +33,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -263,6 +264,33 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 		_, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.PluginState(), req.RequestID, indexUpdateStateKey)
 		assert.Error(t, err, "the index-update record is released at end of stream")
 	})
+
+	grpcError := map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "14"}
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		cause   fwkrh.TerminationCause
+		first   bool
+		want    []int
+	}{
+		{"grpc_error_before_first_chunk", grpcError, fwkrh.TerminationCauseError, true, []int{0, 0}},
+		{"grpc_error_after_first_chunk", grpcError, fwkrh.TerminationCauseError, false, []int{3, 3}},
+		{"unparsable_status", map[string]string{reqcommon.PseudoHeaderStatus: "bad"}, fwkrh.TerminationCauseNatural, true, []int{0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+			req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+			p.wg.Wait()
+			p.ResponseBody(t.Context(), req, &fwkrh.Response{
+				RequestID:        req.RequestID,
+				StartOfStream:    tc.first,
+				EndOfStream:      true,
+				TerminationCause: tc.cause,
+				Headers:          tc.headers,
+			}, nil)
+			assert.Equal(t, tc.want, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
+		})
+	}
 
 	t.Run("stream terminated before its first chunk removes the entries", func(t *testing.T) {
 		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
