@@ -186,9 +186,8 @@ table.
    `POST /generate`, `POST /abort_request`, and GET requests to
    `/server_info`, `/model_info`, `/health`, and `/health_generate`.
    The gateway must route `/server_info`, `/model_info`, and `/health_generate`
-   to an HTTP worker. The callback returns the served model name, OpenAI
-   request settings, and inline system message support. It omits worker
-   topology and KV-event publisher configuration.
+   to an HTTP worker. The callback returns only `served_model_name` from
+   `/model_info` and `incremental_streaming_output` from `/server_info`.
 2. Stateful. Without the agentic-api gateway, the request reaches whichever
    decode pod EPP selects, and any state the engine keeps exists on that pod
    only. The router does not support these requests without the gateway.

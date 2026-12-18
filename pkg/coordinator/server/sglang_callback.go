@@ -48,25 +48,9 @@ type sglangModelInfo struct {
 	ServedModelName string `json:"served_model_name"`
 }
 
-// Only expose OpenAI request settings and inline system support to the frontend.
+// The pointer distinguishes a disabled streaming mode from a missing or null value.
 type sglangServerInfo struct {
-	AllowAutoTruncate                   *bool                      `json:"allow_auto_truncate,omitempty"`
-	CompletionTemplate                  *string                    `json:"completion_template,omitempty"`
-	ContextLength                       *uint64                    `json:"context_length,omitempty"`
-	DefaultChatTemplateKwargs           map[string]json.RawMessage `json:"default_chat_template_kwargs,omitempty"`
-	EnableCacheReport                   *bool                      `json:"enable_cache_report,omitempty"`
-	IncrementalStreamingOutput          *bool                      `json:"incremental_streaming_output,omitempty"`
-	SupportsMistralCommonThinking       *bool                      `json:"supports_mistral_common_thinking,omitempty"`
-	ReasoningParser                     *string                    `json:"reasoning_parser,omitempty"`
-	ReturnInputIDs                      *bool                      `json:"return_input_ids,omitempty"`
-	ReturnOutputIDs                     *bool                      `json:"return_output_ids,omitempty"`
-	SamplingDefaults                    *string                    `json:"sampling_defaults,omitempty"`
-	ServedModelName                     *string                    `json:"served_model_name,omitempty"`
-	StreamResponseDefaultIncludeUsage   *bool                      `json:"stream_response_default_include_usage,omitempty"`
-	TokenizerMetricsCustomLabelsHeader  *string                    `json:"tokenizer_metrics_custom_labels_header,omitempty"`
-	TokenizerMetricsAllowedCustomLabels []string                   `json:"tokenizer_metrics_allowed_custom_labels,omitempty"`
-	ToolCallParser                      *string                    `json:"tool_call_parser,omitempty"`
-	SupportsInlineSystem                *bool                      `json:"supports_inline_system,omitempty"`
+	IncrementalStreamingOutput *bool `json:"incremental_streaming_output,omitempty"`
 }
 
 type ridBucket struct {
