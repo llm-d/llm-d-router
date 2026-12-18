@@ -19,6 +19,7 @@ package pipeline
 import (
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -65,12 +66,19 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
+	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
 	routing.PreferHeader:                  true,
 	routing.KVCachePrefillHeader:          true,
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+	// SGLang can override the request body's bootstrap and rank fields from headers.
+	"x-override-bootstrap-host":         true,
+	"x-override-bootstrap-port":         true,
+	"x-override-bootstrap-room":         true,
+	"x-override-routed-dp-rank":         true,
+	"x-override-disagg-prefill-dp-rank": true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -136,6 +144,24 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 		out[reqcommon.RevisionDecisionIDHeaderKey] = rc.RevisionDecisionID
 	}
 	return out
+}
+
+// PhaseRequestHeaders is for the gateway client, which replaces the captured
+// routing metadata with its signed proof or removes it when signing is disabled.
+func (rc *RequestContext) PhaseRequestHeaders() map[string]string {
+	headers := rc.ForwardedHeaders()
+	routing := make(url.Values, len(rc.downstreamHeaders))
+	for name, value := range rc.downstreamHeaders {
+		// Match ForwardedHeaders so the proof covers only headers that are sent.
+		if !isForwardableHeader(name) {
+			continue
+		}
+		routing.Set(name, value)
+	}
+	if len(routing) > 0 {
+		headers[reqcommon.TrustedRoutingAuthHeaderKey] = routing.Encode()
+	}
+	return headers
 }
 
 // CaptureResponseHeaders records configured response headers for subsequent
@@ -288,6 +314,7 @@ type RequestContext struct {
 	// stepRerunsLeft counts the StepRerunError requests that the pipeline
 	// still honors for this request. Pipeline.Execute sets it.
 	stepRerunsLeft int
+	deferred       []func()
 
 	// ResponseWriter is used by decode steps to stream the final response to the client.
 	ResponseWriter http.ResponseWriter
@@ -357,9 +384,11 @@ type VLLMGRPCRequest struct {
 	// HTTP is non-nil when Req was translated from an inbound HTTP POST
 	// /inference/v1/generate request rather than a native gRPC RPC.
 	HTTP *HTTPGenerateReply
-	// EncodeRan reports whether EncodeStep ran on this request, so downstream
-	// legs strip preprocessed media bytes to metadata-only.
+	// EncodeRan reports whether EncodeStep completed, even without a prepared prompt.
 	EncodeRan bool
+	// PreparedPrompt owns the expanded token IDs and media from EncodeStep.
+	// It is nil when encode did not run or either field was empty.
+	PreparedPrompt *vllmwire.PreparedPrompt
 	// PrefillRan reports whether PrefillStep ran on this request,
 	// distinguishing P/D handoff from decode-only or encode->decode.
 	PrefillRan bool
@@ -394,6 +423,24 @@ func (rc *RequestContext) CanRerunStep() bool {
 func (rc *RequestContext) ClosePrefillStream() {
 	if rc != nil && rc.GRPC != nil {
 		rc.GRPC.closeStream()
+	}
+}
+
+// Defer registers a callback to run once pipeline execution finishes (in LIFO
+// order), allowing early pipeline steps such as async-broker to finalize
+// post-response recording after terminal steps complete.
+func (rc *RequestContext) Defer(fn func()) {
+	if fn != nil {
+		rc.deferred = append(rc.deferred, fn)
+	}
+}
+
+// RunDeferred executes and clears all callbacks registered via Defer in LIFO order.
+func (rc *RequestContext) RunDeferred() {
+	fns := rc.deferred
+	rc.deferred = nil
+	for i := len(fns) - 1; i >= 0; i-- {
+		fns[i]()
 	}
 }
 

@@ -1,4 +1,22 @@
-# KV Cache Utilization Scorer Plugin
+# KV Cache Utilization Scorer Plugin (Deprecated)
+
+> [!WARNING]
+> `kv-cache-utilization-scorer` is deprecated in `v1.2.0` and scheduled for removal in `v1.4.0`. Use [`endpoint-attribute-scorer`](../endpointattribute/README.md) with the configuration below. It scores endpoints the same way as long as `core-metrics-extractor` publishes `KVCacheUsagePercent`:
+>
+> ```yaml
+> - name: kv-cache-utilization-scorer
+>   type: endpoint-attribute-scorer
+>   parameters:
+>     attributeKey: KVCacheUsagePercent
+>     algorithm:
+>       type: linear_lower_is_better
+>       normalization:
+>         fixedRange:
+>           min: 0
+>           max: 1
+> ```
+>
+> `kv-cache-utilization-scorer` declares `KVCacheUsagePercent` as required, so a configuration without `core-metrics-extractor` fails to load. `endpoint-attribute-scorer` declares it as optional: the same configuration loads, logs `optional data key has no producer`, and every endpoint scores 0. The EPP injects `metrics-data-source` and `core-metrics-extractor` by default, but not when `dataLayer.injectDefaults` is `false` or `dataLayer.sources` already lists a `metrics-data-source` or `multicluster-metrics-data-source`; in that case, list `core-metrics-extractor` under the source's `extractors`.
 
 **Type:** `kv-cache-utilization-scorer`
 
@@ -51,4 +69,4 @@ schedulingProfiles:
 ```
 ## Multi-cluster support
 
-`multicluster-kv-cache-utilization-scorer` is the cluster-scoped variant. The stock per-pod KV field is empty on a cluster-endpoint, so it scores on the `llm-d.ai/multicluster-kv-cache-utilization` attribute. The `multicluster-metrics-data-source` scrapes the peer cluster and the `multicluster-metrics-extractor` writes that attribute from the pool's aggregate KV metric. Configure both in `dataLayer`, otherwise this scorer sees no pool metric and returns no score. See the [wiring example](../../../README.md#example). With [`multicluster-rendezvous-filter`](../../filter/rendezvous/README.md), this scorer picks the cluster for spilled conversations and requests with no session key.
+`multicluster-kv-cache-utilization-scorer` is the cluster-scoped variant. The stock per-pod KV field is empty on a cluster-endpoint, so it scores on the `llm-d.ai/multicluster-kv-cache-utilization` attribute. The `multicluster-metrics-data-source` scrapes the peer cluster and the `multicluster-metrics-extractor` writes that attribute from the pool's aggregate KV metric. Configure both in `dataLayer`, otherwise this scorer sees no pool metric and returns no score. A cluster whose `llm-d.ai/multicluster-ready-endpoints` is 0 is left unscored too, since its pool aggregate reads 0 with no pods behind it. See the [wiring example](../../../README.md#example). With [`multicluster-rendezvous-filter`](../../filter/rendezvous/README.md), this scorer picks the cluster for spilled conversations and requests with no session key.

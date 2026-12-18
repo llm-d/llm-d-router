@@ -52,6 +52,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // ExtProcServerRunner provides methods to manage an external process server.
@@ -75,7 +76,7 @@ type ExtProcServerRunner struct {
 	RefreshPrometheusMetricsInterval time.Duration
 	MetricsStalenessThreshold        time.Duration
 	Director                         *requestcontrol.Director
-	ParserRegistry                   *handlers.ParserRegistry
+	ParserRegistry                   *parsing.ParserRegistry
 	SaturationDetector               fwkfc.SaturationDetector
 	PriorityBandControlPlane         contracts.PriorityBandControlPlane
 	GRPCMaxRecvMsgSize               int
@@ -121,7 +122,7 @@ func NewExtProcServerRunner(
 	controllerCfg ControllerConfig,
 	ds datastore.Datastore,
 	director *requestcontrol.Director,
-	parserRegistry *handlers.ParserRegistry,
+	parserRegistry *parsing.ParserRegistry,
 	saturationDetector fwkfc.SaturationDetector,
 	priorityBandControlPlane contracts.PriorityBandControlPlane,
 ) *ExtProcServerRunner {

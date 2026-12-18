@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package requestcontrol
+package requestcontrol_test
 
 import (
 	"context"
@@ -36,6 +36,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/latencyreporter"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // TestLatencyReporterIgnoresRequestsThatSkipResponseProcessing drives the real
@@ -88,20 +90,21 @@ func TestLatencyReporterIgnoresRequestsThatSkipResponseProcessing(t *testing.T) 
 				Port:    "8000",
 				ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
 			}, nil, fwkdl.NewAttributes())
-			director, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+			scheduler := requestcontrol.NewMockScheduler(&fwksched.SchedulingResult{
 				PrimaryProfileName: "decode",
 				ProfileResults: map[string]*fwksched.ProfileRunResult{
 					"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
 				},
 			})
-			director.requestControlPlugins = *NewConfig().
-				WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+			cfg := requestcontrol.NewConfig().
+				WithAdmissionPlugins(requestcontrol.NewMockAdmissionPlugin("admit", nil)).
 				WithResponseReceivedPlugins(reporter).
 				WithResponseStreamingPlugins(reporter)
+			director, ctx := requestcontrol.NewSinglePodDirectorWith(t, scheduler, cfg)
 
 			before := latencyRequestsByOutcome(t, reg)
 			stream := &schedulingMetricsStream{ctx: ctx, requests: tt.reqs}
-			parsers := handlers.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+			parsers := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			server := handlers.NewStreamingServer(nil, director, parsers, 0)
 			require.NoError(t, server.Process(stream))
 

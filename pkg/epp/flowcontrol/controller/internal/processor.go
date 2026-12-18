@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -100,6 +101,7 @@ type Processor struct {
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
 	burstDrain           bool
+	requiredStages       []string
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -169,9 +171,10 @@ func (p *Processor) QueueWait(priority int) float64 {
 	return 0
 }
 
-// regimeSample is one observation of the unavailability regime: whether the candidate pool was empty, and when that
-// answer last changed. The two travel together because a reader that mixed an emptiness from one observation with a
-// timestamp from another would charge queue wait against the wrong regime.
+// regimeSample is one observation of the unavailability regime: whether the candidate pool was empty or had no
+// endpoints for a required stage (flowcontrol.RequiredStagesDetector), and when that answer last changed. The two
+// travel together because a reader that mixed an emptiness from one observation with a timestamp from another would
+// charge queue wait against the wrong regime.
 type regimeSample struct {
 	empty bool
 	// since is the wall-clock time at which empty last changed value, or the zero time if it has never changed.
@@ -201,6 +204,7 @@ func NewProcessor(
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
 		burstDrain:           reservationsBoundSaturation(saturationDetector),
+		requiredStages:       requiredStages(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -565,6 +569,14 @@ func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
 	return ok && bounded.ReservationsBoundSaturation()
 }
 
+// requiredStages returns the stages sd declares through flowcontrol.RequiredStagesDetector, or nil.
+func requiredStages(sd flowcontrol.SaturationDetector) []string {
+	if required, ok := sd.(flowcontrol.RequiredStagesDetector); ok {
+		return required.RequiredStages()
+	}
+	return nil
+}
+
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
 // order chosen by the BandSelectionPolicy. It applies the configured policies for each band to select an item
 // and then attempts to dispatch it. It returns true if an item was successfully dispatched, and false
@@ -589,11 +601,6 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 
 	pool := p.endpointCandidates.Locate(ctx, nil)
 
-	// Run is the sole writer, so the load and the store cannot interleave with another write.
-	if empty := len(pool) == 0; empty != p.regime.Load().empty {
-		p.regime.Store(&regimeSample{empty: empty, since: p.clock.Now()})
-	}
-
 	prefill, decode, interleaved := partitionEndpoints(pool)
 
 	// Interleaved pods serve both stages, so they contribute capacity to both pools,
@@ -602,6 +609,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	decode = append(decode, interleaved...)
 
 	saturation := -1.0
+	unavailable := len(pool) == 0
 	for _, part := range []struct {
 		name      string
 		endpoints []fwkdl.Endpoint
@@ -614,6 +622,11 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
 			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
+			if len(pool) > 0 && slices.Contains(p.requiredStages, part.name) {
+				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
+				unavailable = true
+				saturation = max(saturation, 1.0)
+			}
 			continue
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
@@ -629,6 +642,11 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		metrics.DeleteFlowControlDetectorSaturationStage("")
 		metrics.DeleteFlowControlDetectorCapacityStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
+	}
+
+	// Run is the sole writer, so the load and the store cannot interleave with another write.
+	if unavailable != p.regime.Load().empty {
+		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
 	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
@@ -713,9 +731,9 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
 			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		// An empty pool has no measured load to reclaim against, and the blocked work cannot dispatch
+		// A pool that is empty or has no endpoints for a required stage cannot dispatch the blocked work
 		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
-		if p.reclamation != nil && len(pool) > 0 {
+		if p.reclamation != nil && !unavailable {
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}

@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +51,10 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	// If the decode node is below the threshold, it won't process the request and return a "cache_threshold" finish reason. In that case,
 	// we fall back to P/D disaggregation: perform prefill and then decode.
 	// For more information refer to the RFC https://github.com/vllm-project/vllm/issues/24256
-	if _, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]; hasCacheHitThreshold {
+	// After an encoder ran, skip decode-first: runPDPipeline sends cache_hit_threshold=0, which a decoder
+	// never rejects, and prefill must run to consume the encoder cache.
+	_, hasCacheHitThreshold := body[reqcommon.FieldCacheHitThreshold]
+	if encodeRan, _ := r.Context().Value(encodeRanKey).(bool); hasCacheHitThreshold && !encodeRan {
 		logger.V(logging.DEBUG).Info("cache_hit_threshold field found in the request, trying to decode first")
 		decodeReq := cloneRequestWithBody(r.Context(), r, original)
 		attemptStart := time.Now()
@@ -91,6 +95,8 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 
 	logger.V(logging.DEBUG).Info("forwarding to decoder after prefill")
 	body[reqcommon.FieldCacheHitThreshold] = 0
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(body, reqcommon.FieldECTransferParams)
 	decodeRequestBody, err := json.Marshal(body)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
@@ -201,12 +207,12 @@ func (s *Server) tryDecodeStreaming(w *responseWriterWithBuffer, r *http.Request
 	}()
 
 	// Wait for either:
-	// - firstChunkReady(): first body data is available in buffer
+	// - firstChunkReady(): the initial SSE events are available for inspection
 	// - done: request completed (possibly with no body, e.g., error response)
 	select {
 	case <-w.firstChunkReady():
 	case <-done:
-		logger.V(logging.DEBUG).Info("request completed without body data")
+		logger.V(logging.DEBUG).Info("decode attempt completed during inspection")
 	}
 
 	statusCode := w.getStatusCode()
@@ -288,27 +294,33 @@ func (s *Server) hasCacheThresholdFinishReason(response map[string]any) bool {
 // checkBufferedResponseForCacheThreshold checks the buffered SSE response for cache_threshold finish reason.
 // This is only called for streaming responses, so data is always in SSE format.
 func (s *Server) checkBufferedResponseForCacheThreshold(logger logr.Logger, data string) bool {
-	// Parse SSE format: "data: {...json...}\n\ndata: {...json...}\n\n"
-	for _, line := range strings.Split(data, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		jsonData, ok := reqcommon.SSEDataPayload([]byte(line))
-		if !ok || len(jsonData) == 0 || reqcommon.SSEIsDone(jsonData) {
-			continue
+	var event []byte
+	checkEvent := func() bool {
+		if len(bytes.TrimSpace(event)) == 0 || reqcommon.SSEIsDone(event) {
+			return false
 		}
 		var response map[string]any
-		if err := json.Unmarshal(jsonData, &response); err != nil {
-			logger.V(logging.DEBUG).Info("skipping malformed SSE chunk", "chunk", string(jsonData))
-			continue
+		if err := json.Unmarshal(event, &response); err != nil {
+			logger.V(logging.DEBUG).Info("skipping malformed SSE event", logBodyBytesKey, len(event))
+			return false
 		}
+		return s.hasCacheThresholdFinishReason(response)
+	}
 
-		if s.hasCacheThresholdFinishReason(response) {
-			return true
+	// A blank line dispatches one event. Its data fields form a single payload.
+	for line := range strings.SplitSeq(data, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			if checkEvent() {
+				return true
+			}
+			event = event[:0]
+		} else if payload, ok := reqcommon.SSEDataPayload([]byte(line)); ok {
+			event = append(event, payload...)
+			event = append(event, '\n')
 		}
 	}
-	return false
+	return checkEvent()
 }
 
 // prefill routes a request to a prefill node. On success it returns the

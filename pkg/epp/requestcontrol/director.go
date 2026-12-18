@@ -28,6 +28,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -205,8 +206,9 @@ type Director struct {
 	poolName string
 
 	// warnedCoordinatorStrip tracks a bitmask of distinct misconfiguration
-	// reasons already warned for sanitized Coordinator transfer parameters,
-	// ensuring each reason logs at most once per Director.
+	// reasons already warned for sanitized Coordinator transfer parameters and
+	// dropped routing headers, ensuring each reason logs at most once per
+	// Director.
 	warnedCoordinatorStrip atomic.Uint32
 }
 
@@ -269,6 +271,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	d.sanitizeRoutingHeaders(ctx, reqCtx)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -312,10 +315,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
-	// that leaves HandleRequest without reaching PreRequest: a RequestHeader
-	// error, a flow-control rejection, no endpoint candidates, screeners
-	// eliminating every candidate, an Admitter denial, a scheduler error, or a
-	// prepareRequest failure.
+	// that leaves HandleRequest before prepareRequest succeeds, including a
+	// RequestHeader error, a flow-control rejection, no endpoint candidates,
+	// screeners eliminating every candidate, an Admitter denial, a scheduler
+	// error, or a prepareRequest failure even after PreRequest plugins ran.
 	reachedPreRequest := false
 	defer func() {
 		if !reachedPreRequest {
@@ -554,8 +557,8 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // count_tokens) it keeps any client token IDs and drops kv_transfer_params,
 // ec_transfer_params, and the SGLang bootstrap fields. On native gRPC generate
 // routes it drops the transfer and rank fields that the parser names:
-// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json, and
-// kv.ec_transfer_params_json on vllm.Inference, and bootstrap_host,
+// kv.kv_transfer_params, kv.ec_transfer_params, kv.kv_transfer_params_json,
+// kv.ec_transfer_params_json, and kv_hints on vllm.Inference, and bootstrap_host,
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
 func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
@@ -593,6 +596,66 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	return nil
 }
 
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *handlers.RequestContext) {
+	headers := reqCtx.Request.Headers
+	unsanitized := hasUnsanitizedBodyHeader(headers)
+	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		return
+	}
+
+	var verified url.Values
+	auth := d.requestControlPlugins.TrustedCallerAuth()
+	proof := headers[reqcommon.TrustedRoutingAuthHeaderKey]
+	hasProof := proof != ""
+	var (
+		verifyAttempted bool
+		recordedFailure bool
+		dropped         []string
+	)
+	// Several screeners can protect headers on one request; count one failure.
+	recordFailure := func(reason string) {
+		if recordedFailure {
+			return
+		}
+		recordedFailure = true
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
+	}
+	for _, screener := range d.requestControlPlugins.screeners {
+		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
+		}
+		name := protected.TrustedRoutingHeaderName()
+		if name == "" || headers[name] == "" {
+			continue
+		}
+		if !unsanitized && auth != nil && !verifyAttempted {
+			verifyAttempted = true
+			if !hasProof {
+				recordFailure(metrics.TrustedCallerAuthFailureMissing)
+			} else {
+				var err error
+				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				if err != nil {
+					recordFailure(trustedCallerAuthFailureReason(err))
+					verified = nil
+				}
+			}
+		}
+		if headers[name] != verified.Get(name) {
+			delete(headers, name)
+			dropped = append(dropped, name)
+			if !unsanitized && auth != nil {
+				// Also covers a valid proof signed for a different value.
+				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
+			}
+		}
+	}
+	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
+		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
+	}
+}
+
 // verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
 // profile and unmodified wire body when trustedCallerAuth is configured and the
 // caller did not mark the body as unsanitized passthrough traffic. It runs only
@@ -608,7 +671,7 @@ func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, e
 		reqCtx.Request.RawBody,
 	)
 	if err != nil {
-		metrics.RecordTrustedCallerAuthFailure(trustedCallerAuthFailureReason(err))
+		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
 		return false, err
 	}
 	return true, nil
@@ -636,6 +699,7 @@ const (
 	warnCoordinatorAuthExpired
 	warnCoordinatorAuthInvalid
 	warnCoordinatorAuthOther
+	warnCoordinatorRoutingAuthMissing
 )
 
 func coordinatorStripWarnBit(authErr error) uint32 {
@@ -708,6 +772,21 @@ func (d *Director) emitCoordinatorTransferSanitizedWarning(ctx context.Context, 
 	}
 	logger.Info("WARNING: sanitized transfer fields on a request carrying x-llm-d-epp-profile. Disaggregated transfer handoffs fail unless EPP trusts Coordinator calls. Configure requestHandler.trustedCallerAuth with the shared secret configured on Coordinator, or set requestHandler.bodyFieldsSanitizationPolicy to trustCaller when clients cannot reach EPP directly.",
 		"fields", found)
+}
+
+// emitCoordinatorRoutingAuthMissingWarning logs at most once per Director when
+// a protected routing header on a request carrying x-llm-d-epp-profile is
+// dropped because x-llm-d-trusted-routing-auth is missing. Only header names
+// are logged: the values are caller-controlled.
+func (d *Director) emitCoordinatorRoutingAuthMissingWarning(ctx context.Context, headers map[string]string, dropped []string) {
+	if len(dropped) == 0 || len(headers) == 0 || headers[reqcommon.EPPProfileHeaderKey] == "" || hasUnsanitizedBodyHeader(headers) {
+		return
+	}
+	if d.warnedCoordinatorStrip.Or(warnCoordinatorRoutingAuthMissing)&warnCoordinatorRoutingAuthMissing != 0 {
+		return
+	}
+	log.FromContext(ctx).Info("WARNING: dropped protected routing headers on a request carrying x-llm-d-epp-profile because x-llm-d-trusted-routing-auth is missing. Upgrade Coordinator before EPP so it signs forwarded routing headers, and check gateway.auth_secret_env or gateway.auth_secret_file on Coordinator.",
+		"headers", dropped)
 }
 
 // rejectClientFields records the rejection metric, logs the field names and
@@ -1330,6 +1409,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 	startOfStream := !reqCtx.ResponseBodyStarted
 	reqCtx.ResponseBodyStarted = true
 	response := &fwkrh.Response{
+		BatchPrefill:   reqCtx.TakeBatchPrefillProgress(endOfStream),
 		RequestID:      reqCtx.Request.ID,
 		Headers:        reqCtx.Response.Headers,
 		ReqMetadata:    reqCtx.Request.Metadata,
@@ -1341,12 +1421,12 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	if endOfStream {
 		response.TerminationCause = cause
-		response.ResponseSizeBytes = reqCtx.ResponseSize()
+		response.ResponseSizeBytes = reqCtx.ResponseSize
 		response.Completion = reqCtx.Completion
 		response.ReceivedTimestamp = reqCtx.RequestReceivedTimestamp
-		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp()
-		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp()
-		response.Streaming = reqCtx.ModelServerStreaming()
+		response.FirstTokenTimestamp = reqCtx.FirstTokenTimestamp
+		response.CompleteTimestamp = reqCtx.ResponseCompleteTimestamp
+		response.Streaming = reqCtx.ModelServerStreaming
 		// Drain the async queue: close the channel and wait for the goroutine to finish
 		// processing all previously queued chunks before running the final chunk synchronously.
 		var plugins []scopedResponseStreamingPlugin

@@ -95,9 +95,9 @@ var (
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "trusted_caller_auth_failures_total",
-			Help:      metricsutil.HelpMsgWithStability("Total number of requests carrying router-owned body fields that failed trusted caller authentication, by reason.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Total number of trusted caller authentication checks (body fields or routing headers) that failed, by check and reason.", compbasemetrics.ALPHA),
 		},
-		[]string{"reason"},
+		[]string{"check", "reason"},
 	)
 
 	llmdRequestLatencies = prometheus.NewHistogramVec(

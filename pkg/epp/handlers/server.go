@@ -62,6 +62,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // EvictChannelLookup is an optional interface for looking up eviction channels by request ID.
@@ -73,7 +74,7 @@ type EvictChannelLookup interface {
 	Deregister(requestID string)
 }
 
-func NewStreamingServer(datastore Datastore, director Director, parserRegistry *ParserRegistry, maxPoolBufferSize int) *StreamingServer {
+func NewStreamingServer(datastore Datastore, director Director, parserRegistry *parsing.ParserRegistry, maxPoolBufferSize int) *StreamingServer {
 	return &StreamingServer{
 		director:          director,
 		datastore:         datastore,
@@ -160,7 +161,7 @@ type Datastore interface {
 type StreamingServer struct {
 	datastore         Datastore
 	director          Director
-	parserRegistry    *ParserRegistry
+	parserRegistry    *parsing.ParserRegistry
 	evictionLookup    EvictChannelLookup // optional, set for eviction support
 	bufferPool        sync.Pool
 	maxPoolBufferSize int
@@ -257,13 +258,19 @@ type RequestContext struct {
 	xRequestID string
 
 	// Lifecycle bookkeeping.
-	apiSurface                 reqcommon.APISurface
-	firstTokenTimestamp        time.Time
+	apiSurface reqcommon.APISurface
+	// FirstTokenTimestamp is when the first response body bytes were received; zero if none were.
+	// The handler sets it.
+	FirstTokenTimestamp        time.Time
 	lastChunkReceivedTimestamp time.Time
-	responseCompleteTimestamp  time.Time
-	responseSize               int
-	responseComplete           bool
-	responseStatusCode         string
+	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
+	// sets it.
+	ResponseCompleteTimestamp time.Time
+	// ResponseSize is the number of response body bytes received from the model server so far.
+	// The handler sets it.
+	ResponseSize       int
+	responseComplete   bool
+	responseStatusCode string
 	// ResponseGRPCStatus is the grpc-status the response carried, in its
 	// headers for a trailers-only response or in its trailers otherwise. The
 	// director writes it onto the end-of-stream response headers, after the
@@ -344,9 +351,14 @@ type RequestContext struct {
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
-	modelServerStreaming bool
+	// ModelServerStreaming reports whether the model server answered with an event stream. The
+	// handler sets it.
+	ModelServerStreaming bool
 	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
 	opaqueResponse bool
+	// Only the stream handler updates the parser's per-request progress.
+	observeBatchPrefill func([]byte) bool
+	batchPrefill        fwkrh.BatchPrefillProgress
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -451,18 +463,6 @@ func (s *StreamingServer) getOrResolveParser(reqCtx *RequestContext) (fwkrh.Pars
 	reqCtx.Parser = parser
 	return parser, nil
 }
-
-// FirstTokenTimestamp returns when the first response body bytes were received; zero if none were.
-func (r *RequestContext) FirstTokenTimestamp() time.Time { return r.firstTokenTimestamp }
-
-// ResponseCompleteTimestamp returns when the response completed; zero until it does.
-func (r *RequestContext) ResponseCompleteTimestamp() time.Time { return r.responseCompleteTimestamp }
-
-// ModelServerStreaming reports whether the model server answered with an event stream.
-func (r *RequestContext) ModelServerStreaming() bool { return r.modelServerStreaming }
-
-// ResponseSize returns the number of response body bytes received from the model server so far.
-func (r *RequestContext) ResponseSize() int { return r.responseSize }
 
 // apiType classifies the request by its path. A request rejected before its
 // headers are copied has no path and classifies as chat completions.
@@ -1166,9 +1166,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 
 				if reqCtx.SchedulingRequest != nil && reqCtx.SchedulingRequest.Body != nil {
-					reqCtx.modelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
+					reqCtx.ModelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
 				reqCtx.opaqueResponse = parseResult.OpaqueResponse
+				reqCtx.observeBatchPrefill = parseResult.ObserveBatchPrefill
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 				reqCtx.Request.inboundHeaders = nil
@@ -1201,7 +1202,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				reqCtx.responseStatusCode = meta.statusCode
 			}
 			if meta.isEventStream {
-				reqCtx.modelServerStreaming = true
+				reqCtx.ModelServerStreaming = true
 				reqCtx.toolCallingResponseEventStream = true
 				if loggerTrace.Enabled() {
 					loggerTrace.Info("model server is streaming response")
@@ -1227,7 +1228,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// An opaque response completes here so its parser still gets the final call with an empty body.
 			if v.ResponseHeaders.GetEndOfStream() && reqCtx.opaqueResponse {
 				reqCtx.responseComplete = true
-				reqCtx.responseCompleteTimestamp = respHeadersReceivedAt
+				reqCtx.ResponseCompleteTimestamp = respHeadersReceivedAt
 				s.HandleResponseBody(ctx, reqCtx, nil, true)
 				// No body response follows, so the headers response carries the final dynamic metadata.
 				reqCtx.respHeaderResp.DynamicMetadata = reqCtx.Response.DynamicMetadata
@@ -1239,12 +1240,12 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			chunk := v.ResponseBody.GetBody()
 
 			switch {
-			case reqCtx.modelServerStreaming:
+			case reqCtx.ModelServerStreaming:
 				upstreamChunk := chunk
 				respBodyStart := time.Now()
 				if endOfStream {
 					reqCtx.responseComplete = true
-					reqCtx.responseCompleteTimestamp = time.Now()
+					reqCtx.ResponseCompleteTimestamp = time.Now()
 				}
 				reqCtx.observeToolCallingResponse(upstreamChunk, endOfStream, false, span)
 				s.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
@@ -1256,14 +1257,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
 			case reqCtx.opaqueResponse:
 				respBodyStart := time.Now()
-				reqCtx.responseSize += len(chunk)
-				if reqCtx.firstTokenTimestamp.IsZero() && len(chunk) > 0 {
-					reqCtx.firstTokenTimestamp = respBodyStart
+				reqCtx.ResponseSize += len(chunk)
+				if reqCtx.FirstTokenTimestamp.IsZero() && len(chunk) > 0 {
+					reqCtx.FirstTokenTimestamp = respBodyStart
 				}
 				reqCtx.observeToolCallingResponse(chunk, endOfStream, false, span)
 				if endOfStream {
 					reqCtx.responseComplete = true
-					reqCtx.responseCompleteTimestamp = respBodyStart
+					reqCtx.ResponseCompleteTimestamp = respBodyStart
 					s.HandleResponseBody(ctx, reqCtx, nil, true)
 				}
 				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
@@ -1271,7 +1272,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			default:
 				respBody = append(respBody, chunk...)
 				if endOfStream {
-					s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, true, span)
+					s.finishResponse(ctx, reqCtx, respBody, reqCtx.ModelServerStreaming, true, span)
 				}
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
@@ -1287,11 +1288,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				}
 			}
 			wasComplete := reqCtx.responseComplete
-			s.finishResponse(ctx, reqCtx, respBody, reqCtx.modelServerStreaming, false, span)
+			s.finishResponse(ctx, reqCtx, respBody, reqCtx.ModelServerStreaming, false, span)
 			// Trailers end a stream whose last body chunk had no end of stream, so
 			// the line dropRequestedUsageFrame still holds is forwarded here, behind
 			// any model-name prefix held back from the chunk before it.
-			if reqCtx.modelServerStreaming {
+			if reqCtx.ModelServerStreaming {
 				held := reqCtx.dropRequestedUsageFrame(nil, true)
 				if len(held) > 0 || len(reqCtx.modelNameRewriteCarry) > 0 {
 					pending := reqCtx.rewriteStreamedModelName(held, true)
@@ -1371,7 +1372,7 @@ func (s *StreamingServer) finishResponse(ctx context.Context, reqCtx *RequestCon
 
 	start := time.Now()
 	reqCtx.responseComplete = true
-	reqCtx.responseCompleteTimestamp = time.Now()
+	reqCtx.ResponseCompleteTimestamp = time.Now()
 	reqCtx.observeToolCallingResponse(body, true, false, span)
 	reqCtx = s.HandleResponseBody(ctx, reqCtx, body, true)
 	if !modelStreaming {

@@ -128,6 +128,22 @@ type SaturationDetector interface {
 	Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64
 }
 
+// CapacitySource names where a saturation detector resolved an endpoint's capacity from.
+type CapacitySource string
+
+const (
+	// CapacitySourceOverride is capacity set by a matched endpointOverrides entry.
+	CapacitySourceOverride CapacitySource = "override"
+	// CapacitySourceEngine is capacity derived from the serving engine's own configuration.
+	CapacitySourceEngine CapacitySource = "engine"
+	// CapacitySourceConfig is capacity the operator explicitly configured at the pool level.
+	CapacitySourceConfig CapacitySource = "config"
+	// CapacitySourceDefault is the detector's built-in default, used when no override
+	// matches, no capacity is explicitly configured, and the engine's configuration is
+	// unknown.
+	CapacitySourceDefault CapacitySource = "default"
+)
+
 // Pipeline stages named by WithSaturationStage.
 const (
 	SaturationStagePrefill = "prefill"
@@ -179,6 +195,20 @@ type ReservationBoundedDetector interface {
 	// ReservationsBoundSaturation reports whether a reservation taken by ReserveDispatch is
 	// reflected, before ReserveDispatch returns, in every signal Saturation reports.
 	ReservationsBoundSaturation() bool
+}
+
+// RequiredStagesDetector is an optional interface for a SaturationDetector configured with the
+// stages the pool cannot serve requests without.
+//
+// The flow controller skips a stage that has no endpoints, because a pool that is not split by
+// role has an empty prefill stage. While a stage returned by RequiredStages has no endpoints and
+// the pool has others, the flow controller treats the pool as it treats an empty pool: dispatch is
+// gated and queued requests wait on the no-endpoint budget. RequiredStages is queried once at
+// processor initialization.
+type RequiredStagesDetector interface {
+	// RequiredStages returns the required stages, each SaturationStagePrefill or
+	// SaturationStageDecode.
+	RequiredStages() []string
 }
 
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.

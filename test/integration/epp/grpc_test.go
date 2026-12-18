@@ -50,8 +50,24 @@ const (
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: prefix-cache-scorer
   - type: lora-affinity-scorer
   - type: vllmgrpc-parser
@@ -433,8 +449,24 @@ const testConfigWithSGLangGRPCParser = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: prefix-cache-scorer
   - type: sglanggrpc-parser
   - type: passthrough-parser
@@ -668,8 +700,24 @@ const testConfigWithVllmInferenceParser = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: prefix-cache-scorer
   - type: vllminference-parser
   - type: passthrough-parser

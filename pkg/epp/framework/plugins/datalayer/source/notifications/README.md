@@ -20,7 +20,7 @@ Multiple extractors can be attached to the notification sources.
 ## Configuration
 
 Plugins are declared in the top-level `plugins` list and wired into the data layer via the
-`data.sources` section. When no `name` is specified the plugin name defaults to its `type`
+`dataLayer.sources` section. When no `name` is specified the plugin name defaults to its `type`
 string, which is the value used in `pluginRef` entries.
 
 ### Watching a Kubernetes GVK
@@ -34,7 +34,7 @@ plugins:
       kind: Pod
   - type: my-pod-extractor   # user-provided extractor plugin
 
-data:
+dataLayer:
   sources:
     - pluginRef: k8s-notification-source
       extractors:
@@ -48,7 +48,7 @@ plugins:
   - type: endpoint-notification-source
   - type: my-endpoint-extractor   # user-provided extractor plugin
 
-data:
+dataLayer:
   sources:
     - pluginRef: endpoint-notification-source
       extractors:
@@ -59,9 +59,9 @@ data:
 
 ### GVK extractor (`NotificationExtractor`)
 
-Implement `NotificationExtractor` to process events from a `k8s-notification-source`.
-The framework calls `ExtractNotification` for every add, update, and delete event on
-the watched GVK.
+Implement `NotificationExtractor` (`Extractor[NotificationEvent]`) to process events from a
+`k8s-notification-source`. The framework calls `Extract` with a `NotificationEvent` for every add,
+update, and delete event on the watched GVK, and `GVK()` must match the watched resource.
 
 ```go
 package myplugin
@@ -69,7 +69,6 @@ package myplugin
 import (
 	"context"
 	"fmt"
-	"reflect"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -84,18 +83,11 @@ func (e *PodEventLogger) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "my-pod-extractor", Name: "my-pod-extractor"}
 }
 
-func (e *PodEventLogger) ExpectedInputType() reflect.Type {
-	return fwkdl.NotificationEventType
-}
-
-// Extract is the base Extractor method — not called for notification extractors.
-func (e *PodEventLogger) Extract(_ context.Context, _ any, _ fwkdl.Endpoint) error { return nil }
-
 func (e *PodEventLogger) GVK() schema.GroupVersionKind {
 	return schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
 }
 
-func (e *PodEventLogger) ExtractNotification(_ context.Context, event fwkdl.NotificationEvent) error {
+func (e *PodEventLogger) Extract(_ context.Context, event fwkdl.NotificationEvent) error {
 	action := "added/updated"
 	if event.Type == fwkdl.EventDelete {
 		action = "removed"
@@ -107,8 +99,9 @@ func (e *PodEventLogger) ExtractNotification(_ context.Context, event fwkdl.Noti
 
 ### Endpoint extractor (`EndpointExtractor`)
 
-Implement `EndpointExtractor` to process events from an `endpoint-notification-source`.
-The framework calls `ExtractEndpoint` for every add/update and delete event on an endpoint.
+Implement `EndpointExtractor` (`Extractor[EndpointEvent]`) to process events from an
+`endpoint-notification-source`. The framework calls `Extract` with an `EndpointEvent` for every
+add/update and delete event on an endpoint.
 
 ```go
 package myplugin
@@ -116,7 +109,6 @@ package myplugin
 import (
 	"context"
 	"fmt"
-	"reflect"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -129,14 +121,7 @@ func (e *EndpointEventLogger) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: "my-endpoint-extractor", Name: "my-endpoint-extractor"}
 }
 
-func (e *EndpointEventLogger) ExpectedInputType() reflect.Type {
-	return fwkdl.EndpointEventReflectType
-}
-
-// Extract is the base Extractor method — not called for endpoint extractors.
-func (e *EndpointEventLogger) Extract(_ context.Context, _ any, _ fwkdl.Endpoint) error { return nil }
-
-func (e *EndpointEventLogger) ExtractEndpoint(_ context.Context, event fwkdl.EndpointEvent) error {
+func (e *EndpointEventLogger) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
 	action := "added/updated"
 	if event.Type == fwkdl.EventDelete {
 		action = "removed"

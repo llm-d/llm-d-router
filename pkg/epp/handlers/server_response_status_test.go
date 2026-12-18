@@ -41,6 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 type apiSurfaceDirector struct {
@@ -95,7 +96,7 @@ func TestProcessRequestMetricsByAPISurface(t *testing.T) {
 					}}},
 				)
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			srv := &scriptedProcessServer{ctx: context.Background(), reqs: reqs}
 			require.NoError(t, NewStreamingServer(nil, &apiSurfaceDirector{rewritePath: tt.rewritePath}, registry, 0).Process(srv))
 
@@ -164,7 +165,7 @@ func TestProcessCountsModelServerErrorFromResponseStatus(t *testing.T) {
 					},
 				}},
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
@@ -202,7 +203,7 @@ func TestProcessClassifiesModelServerStatus(t *testing.T) {
 				ctx:  logutil.NewTestLoggerIntoContext(context.Background()),
 				reqs: append(outcomeRequest("/v1/completions", outcomeTestBody), outcomeResponse(tt.status)...),
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
@@ -274,7 +275,7 @@ func TestProcessClassifiesGRPCStatus(t *testing.T) {
 			useTracerProvider(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
@@ -430,7 +431,7 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			t.Cleanup(eppmetrics.Reset)
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
 			director := &streamStatusDirector{}
 
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
@@ -466,7 +467,7 @@ func TestProcessCountsEvictionAsRequestError(t *testing.T) {
 			}},
 		},
 	}}
-	server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 	server.SetEvictChannelLookup(closedEvictLookup{})
 
 	require.NoError(t, server.Process(srv))

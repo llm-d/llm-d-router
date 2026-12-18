@@ -96,6 +96,9 @@ func (s *Step) handleFetch(w http.ResponseWriter, r *http.Request) {
 		if _, err := writeResult(w, res); err != nil {
 			s.logger.Error(err, "failed to deliver result, retaining mailbox", "id", id)
 		} else {
+			if s.mirrors != nil {
+				s.mirrors.enqueuePrimaryFetchClaim(tenant, id, res)
+			}
 			graceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if grace := s.cfg.fetchGrace(); grace > 0 {
@@ -126,6 +129,9 @@ func (s *Step) handleDelete(w http.ResponseWriter, r *http.Request) {
 	// and its result then sits out the mailbox TTL.
 	if err := s.sub.CancelRequests(r.Context(), []string{envelopeID(tenant, id)}); err != nil {
 		s.logger.Error(err, "failed to cancel request on delete", "id", id)
+	}
+	if s.mirrors != nil {
+		s.mirrors.removePendingPrimary(r.Context(), envelopeID(tenant, id))
 	}
 	if err := s.rdb.Del(r.Context(), resultKey(tenant, id)).Err(); err != nil {
 		s.logger.Error(err, "failed to delete result", "id", id)

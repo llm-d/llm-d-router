@@ -28,6 +28,8 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 )
 
 var (
@@ -71,7 +73,9 @@ func (fds *MetricsDataSource) SetErrors(errors map[types.NamespacedName]error) {
 
 // Dispatch satisfies PollingDispatcher. It returns the error configured for
 // the endpoint without touching its metrics; otherwise it writes the metrics
-// configured for the endpoint, if any.
+// configured for the endpoint, if any, and the WaitingQueueSize,
+// RunningRequestsSize and KVCacheUsagePercent scalar attributes that
+// core-metrics-extractor publishes from them.
 func (fds *MetricsDataSource) Dispatch(_ context.Context, ep fwkdl.Endpoint) error {
 	atomic.AddInt64(&fds.CallCount, 1)
 	fds.mu.RLock()
@@ -84,6 +88,10 @@ func (fds *MetricsDataSource) Dispatch(_ context.Context, ep fwkdl.Endpoint) err
 		clone := metrics.Clone()
 		clone.UpdateTime = time.Now()
 		ep.UpdateMetrics(clone)
+		attrs := ep.GetAttributes()
+		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey), attrmetrics.ScalarMetricValue(float64(clone.WaitingQueueSize)))
+		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.RunningRequestsSizeKey), attrmetrics.ScalarMetricValue(float64(clone.RunningRequestsSize)))
+		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.KVCacheUsagePercentKey), attrmetrics.ScalarMetricValue(clone.KVCacheUsagePercent))
 	}
 	return nil
 }

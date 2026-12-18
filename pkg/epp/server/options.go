@@ -570,7 +570,7 @@ func (opts *Options) Validate() error {
 			return fmt.Errorf("flag %q should have length from 1 to 8", "endpoint-target-ports")
 		}
 		for _, port := range opts.EndpointTargetPorts { // valid port range
-			if port < 0 || port > 65535 {
+			if port < 1 || port > 65535 {
 				return fmt.Errorf("invalid port number %d in %q", port, "endpoint-target-ports")
 			}
 		}

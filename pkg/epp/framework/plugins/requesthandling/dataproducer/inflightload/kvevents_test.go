@@ -879,14 +879,17 @@ func TestKVEventPrefillCompletion_MultiPrompt(t *testing.T) {
 
 	first, second, short := seq(0, 200), seq(1000, 100), seq(5000, 30)
 	req := newStampedRequest("req-6", first, second, short)
-	require.NoError(t, producer.PreRequest(ctx, req, pdResult(prefill, decode)))
+	req.SchedulingResult = pdResult(prefill, decode)
+	require.NoError(t, producer.PreRequest(ctx, req, req.SchedulingResult))
 
 	source := kvevents.EventSource{Endpoint: decodeSource}
 	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("req-6", first[:192])))
 	require.Equal(t, int64(1), producer.requestTracker.get(prefillID), "second prompt not stored yet")
-	// The 30-token prompt never fills a block; the second prompt's only full block completes the request.
 	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("req-6", second[:64])))
-	require.Equal(t, int64(0), producer.requestTracker.get(prefillID))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillID), "store events lack prompt indices")
+	require.Empty(t, producer.watch.byRequest)
+	producer.ResponseBody(ctx, req, &fwkrh.Response{StartOfStream: true, EndOfStream: true}, nil)
+	require.Zero(t, producer.requestTracker.get(prefillID))
 }
 
 func TestKVEventPrefillCompletion_ShortPromptCompletesAtFirstByte(t *testing.T) {

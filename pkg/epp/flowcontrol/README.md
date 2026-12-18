@@ -85,7 +85,9 @@ Tuning knobs, all under the `flowControl:` config section:
   `EvictedNoEndpoints` and returns 503 rather than 429. Which budget applies is
   re-evaluated while a request is queued, so a pool that scales up moves its queued requests onto
   `defaultRequestTTL`. A long budget only helps if the caller waits, so pair it with a gateway request
-  timeout at least as long.
+  timeout at least as long. In a pool split by role, a stage listed in the `requiredStages` parameter
+  of [`max-saturation-detector`](../framework/plugins/flowcontrol/saturationdetector/composite/README.md)
+  that has no endpoints is handled as a pool with no endpoints.
 * The priority-holdback usage-limit policy — a gating knob, not a shedding one. It lowers the
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via

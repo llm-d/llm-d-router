@@ -104,11 +104,13 @@ Before request control starts, the EPP drops client copies of router-owned body 
 - On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
   `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
   `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
-  `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`. A worker uses client token IDs
+  `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `data_parallel_rank`, `routed_dp_rank`, and
+  `disagg_prefill_dp_rank`. A worker uses client token IDs
   in place of the chat template.
 - On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
   `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
-  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, and `bootstrap_room`.
+  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+  `data_parallel_rank`, `routed_dp_rank`, and `disagg_prefill_dp_rank`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
 or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
@@ -134,6 +136,10 @@ requestHandler:
   # front of this EPP.
   bodyFieldsSanitizationPolicy: reject
 ```
+
+SGLang OpenAI routes give the `x-data-parallel-rank` header precedence over
+`routed_dp_rank` in the body. The Coordinator strips the header from incoming
+HTTP requests unless its `server.body_fields_sanitization_policy` is `trustCaller`.
 
 To trust an internal caller such as the Coordinator while still sanitizing
 direct client traffic, configure `requestHandler.trustedCallerAuth` with a
@@ -162,9 +168,9 @@ valid `x-llm-d-trusted-caller-auth` signature.
 On a native gRPC generate route, the EPP drops client transfer and rank fields under
 `strip` and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth`
 signature. Those fields are `kv.kv_transfer_params`, `kv.ec_transfer_params`,
-`kv.kv_transfer_params_json`, and `kv.ec_transfer_params_json` on `vllm.Inference`,
-and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `routed_dp_rank`, and
-`disagg_prefill_dp_rank` on `sglang.api.v1`.
+`kv.kv_transfer_params_json`, `kv.ec_transfer_params_json`, and `kv_hints` on
+`vllm.Inference`, and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
+`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`.
 
 A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
 `Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP
@@ -240,7 +246,7 @@ The EPP accepts two configuration API versions:
 | `llm-d.ai/v1` | Current. |
 | `llm-d.ai/v1alpha1` | Deprecated, reported on startup. Support ends in a later release. |
 
-The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document. The field placements that differ are all under `dataLayer`:
+The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document for shared fields. `metrics`, `requestHandler.dataProducers`, and `flowControl.crossReplica` exist only in `llm-d.ai/v1` and are rejected by strict decoding under `llm-d.ai/v1alpha1`. The field placements that differ are all under `dataLayer`:
 
 | `v1alpha1` | `v1` |
 |---|---|
@@ -271,7 +277,7 @@ dataLayer:
     publishTimeout: 2s
 ```
 
-All other fields keep their names, defaults, and meaning.
+All other shared fields keep their names, defaults, and meaning.
 
 ### `Plugins` Configuration
 
@@ -433,7 +439,9 @@ DataLayer:
 DataProducer:
 - When a plugin needs data from a producer but none is configured, the default producer for that data
   is created automatically. Defaults: `token-producer`, `approx-prefix-cache-producer`,
-  `mm-embeddings-cache-producer`, `inflight-load-producer`, `predicted-latency-producer`, `session-id-producer`.
+  `mm-embeddings-cache-producer`, `inflight-load-producer`, `predicted-latency-producer`, `session-id-producer`,
+  `session-state-producer` (Alpha; requires `--allow-experimental-plugins`), and
+  `latency-observer-producer-hub` (Alpha; requires `--allow-experimental-plugins`).
   Creation is transitive, since an auto-created producer can itself require a data key with a default,
   and is bounded by the number of distinct default producers. Startup fails if a required data key is
   still unproduced when creation stops.
@@ -459,8 +467,9 @@ OpenAI-compatible `GET /v1/models` response and its request-control screening. T
 response does not expose endpoint identity. Inference screening uses the endpoint attributes
 before profile selection.
 
-Polling sources share one Collector goroutine per endpoint. The base tick is
-`--refresh-metrics-interval` (default 50ms). Each polling source plugin accepts an
+Polling sources share one Collector goroutine per endpoint. The base tick starts at
+`--refresh-metrics-interval` (default 50ms) and is lowered to the smallest positive
+polling source `interval` when that is smaller, with a 50ms floor. Each polling source plugin accepts an
 `interval` parameter (e.g. `"1s"`) that is rounded to the nearest multiple of the base tick;
 when omitted, the source runs on every base tick. The runtime converts each source's
 interval to base-tick multiples and schedules dispatches accordingly.
@@ -503,7 +512,10 @@ The **vLLM sidecar** handles orchestration between Encode, Prefill and Decode st
 
 Chunked decode is an experimental feature of the pd-sidecar that splits the decode stage into a
 sequence of shorter decode calls, each capped at a configurable token budget.
-It applies at the decode stage regardless of whether P/D disaggregation is in use.
+It applies to HTTP decode requests on the decoder-only, P2P-source, and serial NIXLv2 P/D paths
+when they are not taken by data-parallel forwarding; other P/D connectors
+(shared-storage, mooncake, sglang, offloading, MoRI-IO parallel write) and EC-only decode invoke
+the decoder proxy directly without chunking.
 After each chunk the generated text is appended to the conversation context so the next
 chunk continues seamlessly from where the previous one left off.
 

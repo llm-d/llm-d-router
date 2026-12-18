@@ -64,7 +64,7 @@ func upstreamError(step string, statusCode int, body []byte) error {
 
 // gatewayHeaders returns a fresh map per call, so the caller may modify it.
 func gatewayHeaders(reqCtx *pipeline.RequestContext, phase string) map[string]string {
-	headers := reqCtx.ForwardedHeaders()
+	headers := reqCtx.PhaseRequestHeaders()
 	headers[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
 	headers[reqcommon.EPPProfileHeaderKey] = phase
 	return headers
@@ -460,6 +460,16 @@ func generateContentParts(reqCtx *pipeline.RequestContext) ([]map[string]any, er
 		parts[i] = part
 	}
 	return parts, nil
+}
+
+// HasMediaParts reports whether the prompt contains media parts.
+func HasMediaParts(reqCtx *pipeline.RequestContext) bool {
+	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if !mayContainMedia(reqCtx.Body, apiType) {
+		return false
+	}
+	items, ok := promptItems(reqCtx.Body, apiType)
+	return ok && len(collectMediaParts(items, apiType)) != 0
 }
 
 // clientMediaParts groups the media parts of the client's own request body.
