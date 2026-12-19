@@ -158,6 +158,11 @@ var defaultEngineConfigs = []engineConfigParams{
 			{AttributeKey: attrmetrics.NixlKVExpiredRequestsKey, MetricSpec: "vllm:nixl_num_kv_expired_reqs_total", Aggregation: metricAggregationSum, Optional: true},
 			// vLLM reports this only when the served model supports the realtime task, which exposes /v1/realtime.
 			{AttributeKey: attrmetrics.ActiveWebSocketsKey, MetricSpec: "vllm:websocket_connections_active", Optional: true},
+			// Prompt and prefix-cache counters for exact uncached-token estimation in predictive autoscaling.
+			{AttributeKey: "prompt_tokens_local_compute", MetricSpec: `vllm:prompt_tokens_by_source_total{source="local_compute"}`, Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: "prompt_tokens_total", MetricSpec: "vllm:prompt_tokens_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: "prefix_cache_hits", MetricSpec: "vllm:prefix_cache_hits_total", Aggregation: metricAggregationSum, Optional: true},
+			{AttributeKey: "prefix_cache_queries", MetricSpec: "vllm:prefix_cache_queries_total", Aggregation: metricAggregationSum, Optional: true},
 		},
 	},
 	{
