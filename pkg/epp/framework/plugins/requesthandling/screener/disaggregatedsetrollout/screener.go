@@ -221,7 +221,7 @@ func revisionDecisionID(request *fwksched.InferenceRequest) string {
 // none is, and whether a revision was already stored.
 func (c *Screener) getOrSetRevision(ctx context.Context, id, candidate string) (string, bool, error) {
 	syncer := c.crossReplicaSyncer()
-	if syncer == nil {
+	if syncer == nil || c.config.RevisionGating.LocalCoordination {
 		// Parallel encode requests can share a decision ID and reach this EPP
 		// without an earlier x-llm-d-disagg-revision response to forward. Local state
 		// makes them reuse the first revision selected for that decision ID.
@@ -249,7 +249,8 @@ var _ fwkdl.CoordinationConsumer = (*Screener)(nil)
 // RequiresCoordination reports whether revision decisions go through the
 // syncer's GetOrSet once Pods from more than one revision are observed.
 func (c *Screener) RequiresCoordination() bool {
-	return c.config.RevisionGating.Active() && c.config.RevisionGating.coordinationEnabled()
+	return c.config.RevisionGating.Active() && c.config.RevisionGating.coordinationEnabled() &&
+		!c.config.RevisionGating.LocalCoordination
 }
 
 func (c *Screener) crossReplicaSyncer() fwkdl.CrossReplicaSyncer {

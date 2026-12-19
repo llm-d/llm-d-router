@@ -68,6 +68,7 @@ type RevisionGating struct {
 	RevisionLabelKey    string            `json:"revisionLabelKey,omitempty"`
 	RoleLabelKey        string            `json:"roleLabelKey,omitempty"`
 	DisableCoordination bool              `json:"disableCoordination,omitempty"`
+	LocalCoordination   bool              `json:"localCoordination,omitempty"`
 	Mode                GatingMode        `json:"mode"`
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
 	ShareRole           string            `json:"shareRole,omitempty"`
@@ -220,6 +221,9 @@ func (c *Config) Validate() error {
 	}
 	if c.RevisionGating.RoleLabelKey == "" {
 		c.RevisionGating.RoleLabelKey = DefaultRoleLabel
+	}
+	if c.RevisionGating.LocalCoordination && c.RevisionGating.DisableCoordination {
+		return errors.New("revisionGating.localCoordination and revisionGating.disableCoordination are mutually exclusive")
 	}
 	switch c.RevisionGating.Mode {
 	case GatingModeDisabled:

@@ -228,9 +228,9 @@ revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
 
-With revision gating active and `disableCoordination` unset, EPP fails at
-startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,
-such as `p2p-syncer`.
+With revision gating active and `disableCoordination` and `localCoordination`
+unset, EPP fails at startup when the configured `CrossReplicaSyncer` does not
+support `GetOrSet`, such as `p2p-syncer`.
 
 ### Parallel Encode Requests (E/P/D)
 
@@ -244,6 +244,21 @@ different rollout revisions. E/P/D configurations must keep
 replicas. A single EPP process can use the local fallback. As soon as a phase
 response supplies `x-llm-d-disagg-revision`, the coordinator forwards that
 header to later requests, which use strict filtering instead of `GetOrSet`.
+
+When every request of a logical request reaches one EPP process, such as when
+EPP runs in the same process as the Coordinator, set `localCoordination` to keep
+revision decisions in that process while a `CrossReplicaSyncer` such as
+`p2p-syncer` shares other state across replicas:
+
+```yaml
+revisionGating:
+  localCoordination: true
+```
+
+`localCoordination` is not correct for EPP behind Envoy or another gateway with
+several EPP replicas. Parallel encode requests of one logical request can reach
+different replicas there, and each replica then makes its own decision, so
+those requests can select different rollout revisions.
 
 ### One EPP
 
@@ -407,6 +422,7 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.revisionLabelKey` | string | No | `disaggregatedset.x-k8s.io/revision` | Label identifying a rollout revision. |
 | `revisionGating.roleLabelKey` | string | No | `disaggregatedset.x-k8s.io/role` | Label identifying a Pod role. |
 | `revisionGating.disableCoordination` | boolean | No | `false` | Disables coordination of rollout revisions across parallel requests. Set only for known sequential P/D deployments; E/P/D requires coordination. |
+| `revisionGating.localCoordination` | boolean | No | `false` | Stores revision decisions in the local process instead of the `CrossReplicaSyncer`, so a syncer without `GetOrSet` passes startup. Set only when every request of a logical request reaches one process; see [Parallel Encode Requests (E/P/D)](#parallel-encode-requests-epd). Cannot be combined with `disableCoordination`. |
 | `revisionGating.overflow.guardPluginName` | string | No | | Enables overflow: when this filter admits no endpoint of `overflow.role` in the drawn revision, the request goes to a revision where it admits one; see [Revision Overflow](#revision-overflow). A fail-closed scheduling filter. |
 | `revisionGating.overflow.role` | string | No | `prefill` | The role whose endpoints must have room; one of `requiredRoles`. |
 | `revisionGating.affinity.mode` | string | No | `none` | `none` draws each request's revision at random. `prefix` keys weighted rendezvous selection on a session identifier from `affinity.sources` or the text conversation prefix; see [Revision Affinity](#revision-affinity). |
