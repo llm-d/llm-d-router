@@ -61,10 +61,11 @@ effectively routing to the endpoint with the lowest predicted latency.
 | `least` (default) | Prefer endpoints closest to SLO (bin-packing to preserve capacity) |
 | `most` | Prefer endpoints with most headroom (conservative, max safety margin) |
 
-`least` applies to both positive and negative headroom (closest to SLO boundary in
-either direction). `most` only applies to positive headroom endpoints. For negative
-headroom, `least` is always used regardless of config, since `most` would incorrectly
-prefer the most overloaded endpoint.
+`headroomSelectionStrategy` applies only to the positive headroom tier. In
+negative headroom buckets (idle endpoints and deficit buckets), the scorer
+normalizes signed headroom and always prefers higher signed headroom regardless
+of config: smaller deficits on violated dimensions, larger margins on satisfied
+dimensions, and satisfied dimensions ahead of violated ones.
 
 ### Range-based weight re-normalization
 
@@ -88,3 +89,5 @@ combination of KV cache utilization, queue depth, and prefix cache score.
 | `compositeKVWeight` | `float64` | No | `1` | KV cache weight in composite fallback. Range: [0, ∞) |
 | `compositeQueueWeight` | `float64` | No | `1` | Queue depth weight in composite fallback. Range: [0, ∞) |
 | `compositePrefixWeight` | `float64` | No | `1` | Prefix cache weight in composite fallback. Range: [0, ∞) |
+| `latencyPredictionInfoProducerName` | `string` | No | `"predicted-latency-producer"` | Instance name of the `predicted-latency-producer` plugin to read `LatencyPredictionInfo` from. Empty uses the default |
+| `prefixMatchInfoProducerName` | `string` | No | `"approx-prefix-cache-producer"` | Instance name of the prefix cache producer to read `PrefixCacheMatchInfo` from. Empty uses the default |

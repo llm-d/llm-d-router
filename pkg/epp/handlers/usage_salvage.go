@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -58,6 +59,14 @@ func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped 
 			reqCtx.salvagedUsage = &fwkrequest.Usage{}
 		}
 		mergeUsage(reqCtx.salvagedUsage, *usage)
+		reqCtx.salvagedCompletionTokens += usage.CompletionTokens
+		// A salvaged event of a parser that reports per-sample counts is one
+		// sample's final event. Start the per-sample sum here, so it also
+		// applies when every sample's final event was dropped and no chunk
+		// lists a sample; otherwise the last-wins merge keeps one sample.
+		if _, ok := reqCtx.Parser.(fwkrh.SSEUsageSalvager); ok && reqCtx.sampleCompletionTokens == nil {
+			reqCtx.sampleCompletionTokens = map[int]int{}
+		}
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("salvaged usage from a dropped oversized SSE line",
 			"limit", maxSSELineBytes)
 	}
@@ -77,26 +86,34 @@ func scanDroppedSSEUsage(data []byte) *fwkrequest.Usage {
 // maxSalvageObjectBytes is discarded and skipped to its closing brace.
 // Everything else is processed byte by byte, so the memory overhead stays flat.
 type usageSalvager struct {
-	field        string
-	decode       func([]byte) *fwkrequest.Usage
-	topLevelOnly bool
-	state        int // one of the states below
-	depth        int // enclosing JSON objects and arrays
-	escape       bool
-	str          []byte // a string key being read, truncated just past len(field)
-	obj          []byte // the usage object being collected
-	objInString  bool
-	objEscape    bool
-	objDepth     int
-	last         *fwkrequest.Usage
+	field       string
+	wrappers    []string
+	decode      func([]byte) *fwkrequest.Usage
+	state       int  // one of the states below
+	depth       int  // enclosing JSON objects and arrays
+	wrapped     bool // the depth-2 value being scanned is under one of wrappers
+	escape      bool
+	keyBytes    int    // the length of the longest key matched
+	str         []byte // a string being read, truncated just past keyBytes
+	obj         []byte // the usage object being collected
+	objInString bool
+	objEscape   bool
+	objDepth    int
+	last        *fwkrequest.Usage
 }
 
 func newUsageSalvager(parser fwkrh.Parser) *usageSalvager {
 	if parser, ok := parser.(fwkrh.SSEUsageSalvager); ok {
 		field, decode := parser.SSEUsageSalvage()
-		return &usageSalvager{field: field, decode: decode, topLevelOnly: true}
+		return &usageSalvager{field: field, keyBytes: len(field), decode: decode}
 	}
-	return &usageSalvager{field: reqcommon.FieldUsage, decode: parseSalvagedUsage}
+	// A usage key under any other object can be request data the server
+	// echoes, such as Responses metadata.
+	s := &usageSalvager{field: reqcommon.FieldUsage, wrappers: usagepkg.WrapperFields, keyBytes: len(reqcommon.FieldUsage), decode: parseSalvagedUsage}
+	for _, wrapper := range s.wrappers {
+		s.keyBytes = max(s.keyBytes, len(wrapper))
+	}
+	return s
 }
 
 const (
@@ -125,6 +142,10 @@ func (s *usageSalvager) step(c byte) {
 			s.state = scanInString
 		case '{', '[':
 			s.depth++
+			if s.depth == 2 {
+				// In an event object, the last string read at the top level is this value's key.
+				s.wrapped = slices.Contains(s.wrappers, string(s.str))
+			}
 		case '}', ']':
 			s.depth--
 		}
@@ -134,19 +155,19 @@ func (s *usageSalvager) step(c byte) {
 			s.escape = false
 		case c == '\\':
 			s.escape = true
-			if len(s.str) <= len(s.field) {
+			if len(s.str) <= s.keyBytes {
 				s.str = append(s.str, c)
 			}
 		case c == '"':
-			if string(s.str) == s.field && (!s.topLevelOnly || s.depth == 1) {
+			if string(s.str) == s.field && (s.depth == 1 || s.depth == 2 && s.wrapped) {
 				s.state = scanAfterUsageKey
 			} else {
 				s.state = scanOutsideString
 			}
 		default:
-			// Longer strings are not the key, but keep one extra byte so an
-			// overlong string never equals the candidate.
-			if len(s.str) <= len(s.field) {
+			// Longer strings match no key, but keep one extra byte so an
+			// overlong string never equals one.
+			if len(s.str) <= s.keyBytes {
 				s.str = append(s.str, c)
 			}
 		}

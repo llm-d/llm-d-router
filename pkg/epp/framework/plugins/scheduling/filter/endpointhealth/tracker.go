@@ -17,6 +17,7 @@ limitations under the License.
 package endpointhealth
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,20 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
+
+// pendingRequest tracks when an endpoint began waiting to produce output for a
+// request, along with any paired prefill endpoint ID for stall ejection logs.
+type pendingRequest struct {
+	dispatchedAt time.Time
+	peer         fwkdl.ID
+}
+
+// stallStrike records a tracked request that terminated silently after waiting
+// at least stallDuration while the endpoint made no progress.
+type stallStrike struct {
+	at   time.Time
+	peer fwkdl.ID
+}
 
 // endpointState is the health state of one endpoint.
 type endpointState struct {
@@ -50,11 +65,69 @@ type endpointState struct {
 	// lastProgress is when the endpoint last returned response body bytes
 	// of a successful response. Zero until it does.
 	lastProgress time.Time
-	// pending maps the ID of each request the EPP sent to the endpoint, and
-	// whose response has not ended, to when it was sent. It is cleared when
-	// the endpoint is readmitted, so the requests that waited before cannot
-	// stall-eject it again on their own.
-	pending map[string]time.Time
+	// pending maps the ID of each request tracked on the endpoint, and whose
+	// response has not ended, to its wait start and optional paired prefill
+	// endpoint. It is cleared when the endpoint is readmitted, so the requests
+	// that waited before cannot stall-eject it again on their own.
+	pending map[string]pendingRequest
+	// silentStalls holds bounded, timestamped strikes (capped at
+	// stallMinRequests) for tracked requests that terminated silently after
+	// waiting at least stallDuration while the endpoint made no progress.
+	// Strikes expire after 2*stallDuration and are cleared on progress,
+	// ejection, or readmission.
+	silentStalls []stallStrike
+}
+
+func (s *endpointState) clearSilentStalls() {
+	s.silentStalls = nil
+}
+
+// pruneSilentStalls drops strikes whose age is at least ttl relative to now.
+func (s *endpointState) pruneSilentStalls(now time.Time, ttl time.Duration) {
+	if len(s.silentStalls) == 0 {
+		return
+	}
+	n := 0
+	for _, strike := range s.silentStalls {
+		if now.Sub(strike.at) < ttl {
+			s.silentStalls[n] = strike
+			n++
+		}
+	}
+	clear(s.silentStalls[n:])
+	s.silentStalls = s.silentStalls[:n]
+}
+
+// stalledPeers returns the sorted distinct paired prefill endpoint IDs from
+// aged pending requests and retained silent-stall strikes.
+func (s *endpointState) stalledPeers(now time.Time, stallDuration time.Duration) []string {
+	var seen map[fwkdl.ID]struct{}
+	addPeer := func(peer fwkdl.ID) {
+		if peer == (fwkdl.ID{}) {
+			return
+		}
+		if seen == nil {
+			seen = make(map[fwkdl.ID]struct{})
+		}
+		seen[peer] = struct{}{}
+	}
+	for _, strike := range s.silentStalls {
+		addPeer(strike.peer)
+	}
+	for _, req := range s.pending {
+		if now.Sub(req.dispatchedAt) >= stallDuration {
+			addPeer(req.peer)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	peers := make([]string, 0, len(seen))
+	for peer := range seen {
+		peers = append(peers, peer.String())
+	}
+	slices.Sort(peers)
+	return peers
 }
 
 func (s *endpointState) ejected() bool {
@@ -142,6 +215,7 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address endpointAddr
 				"consecutiveFailures", status.ConsecutiveFailures, "failingFor", now.Sub(status.FailingSince))
 		} else {
 			st.pending = nil
+			st.clearSilentStalls()
 			readmissions.WithLabelValues(t.pluginName, reasonPoll).Inc()
 			logger.Info("Endpoint metric polls recovered, clearing its poll unhealthy mark",
 				"endpoint", id, "source", t.cfg.pollSource, "excluded", st.ejected())
@@ -151,6 +225,7 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address endpointAddr
 	if st.ejected() && !now.Before(st.ejectedUntil) {
 		st.ejectedUntil = time.Time{}
 		st.pending = nil
+		st.clearSilentStalls()
 		readmissions.WithLabelValues(t.pluginName, st.ejectionReason).Inc()
 		logger.Info("Endpoint ejection expired",
 			"endpoint", id, "reason", st.ejectionReason, "excluded", st.pollUnhealthy)
@@ -165,23 +240,28 @@ func (t *tracker) evaluate(logger logr.Logger, id fwkdl.ID, address endpointAddr
 }
 
 // evaluateStall ejects the endpoint when it has returned no response body
-// bytes for stallDuration while at least stallMinRequests requests sent to it
-// since its last readmission have each waited that long. Callers hold mu.
+// bytes for stallDuration while at least stallMinRequests requests tracked on
+// it since its last readmission have each waited that long (including requests
+// that terminated silently after waiting stallDuration within the strike window).
+// Callers hold mu.
 func (t *tracker) evaluateStall(logger logr.Logger, id fwkdl.ID, st *endpointState, now time.Time) {
+	st.pruneSilentStalls(now, t.strikeTTL())
 	if !st.lastProgress.IsZero() && now.Sub(st.lastProgress) < t.cfg.stallDuration {
 		return
 	}
 	// Filter calls this for every request while the endpoint stays in the pool,
 	// so the scan stops at stallMinRequests.
-	if len(st.pending) < t.cfg.stallMinRequests {
+	if len(st.pending)+len(st.silentStalls) < t.cfg.stallMinRequests {
 		return
 	}
-	stalled := 0
-	for _, dispatchedAt := range st.pending {
-		if now.Sub(dispatchedAt) >= t.cfg.stallDuration {
-			stalled++
-			if stalled == t.cfg.stallMinRequests {
-				break
+	stalled := len(st.silentStalls)
+	if stalled < t.cfg.stallMinRequests {
+		for _, req := range st.pending {
+			if now.Sub(req.dispatchedAt) >= t.cfg.stallDuration {
+				stalled++
+				if stalled == t.cfg.stallMinRequests {
+					break
+				}
 			}
 		}
 	}
@@ -193,9 +273,26 @@ func (t *tracker) evaluateStall(logger logr.Logger, id fwkdl.ID, st *endpointSta
 			"endpoint", id, "pendingRequests", len(st.pending))
 		return
 	}
+	peers := st.stalledPeers(now, t.cfg.stallDuration)
+	silentStalls := len(st.silentStalls)
 	duration := t.eject(st, reasonStall, now)
-	logger.Info("Endpoint made no progress while requests waited on it, ejecting it",
-		"endpoint", id, "pendingRequests", len(st.pending), "stallDuration", t.cfg.stallDuration, "ejectionDuration", duration)
+	switch {
+	case len(peers) > 0 && silentStalls > 0:
+		logger.Info("Endpoint made no progress while requests waited on it, ejecting it",
+			"endpoint", id, "pendingRequests", len(st.pending), "silentStalls", silentStalls,
+			"stallDuration", t.cfg.stallDuration, "ejectionDuration", duration, "prefillPeers", peers)
+	case len(peers) > 0:
+		logger.Info("Endpoint made no progress while requests waited on it, ejecting it",
+			"endpoint", id, "pendingRequests", len(st.pending),
+			"stallDuration", t.cfg.stallDuration, "ejectionDuration", duration, "prefillPeers", peers)
+	case silentStalls > 0:
+		logger.Info("Endpoint made no progress while requests waited on it, ejecting it",
+			"endpoint", id, "pendingRequests", len(st.pending), "silentStalls", silentStalls,
+			"stallDuration", t.cfg.stallDuration, "ejectionDuration", duration)
+	default:
+		logger.Info("Endpoint made no progress while requests waited on it, ejecting it",
+			"endpoint", id, "pendingRequests", len(st.pending), "stallDuration", t.cfg.stallDuration, "ejectionDuration", duration)
+	}
 }
 
 // eject starts an ejection of the endpoint for the given reason and returns
@@ -206,6 +303,7 @@ func (t *tracker) eject(st *endpointState, reason string, now time.Time) time.Du
 	duration := min(t.cfg.ejectionDuration*time.Duration(st.ejections), t.cfg.maxEjectionDuration)
 	st.ejectedUntil = now.Add(duration)
 	st.ejectionReason = reason
+	st.clearSilentStalls()
 	ejections.WithLabelValues(t.pluginName, reason).Inc()
 	return duration
 }
@@ -214,23 +312,32 @@ func (t *tracker) stallEnabled() bool {
 	return t.cfg.stallDuration > 0
 }
 
-// observeDispatch records a request the EPP sent to the endpoint.
-func (t *tracker) observeDispatch(id fwkdl.ID, address endpointAddress, requestID string, now time.Time) {
+// strikeTTL returns how long a silent-termination strike stays eligible to
+// contribute to a stall ejection.
+func (t *tracker) strikeTTL() time.Duration {
+	return 2 * t.cfg.stallDuration
+}
+
+// observeDispatch records a request tracked for stall health on the endpoint.
+// peer is the optional paired prefill endpoint ID for diagnostic logging.
+func (t *tracker) observeDispatch(id fwkdl.ID, address endpointAddress, requestID string, peer fwkdl.ID, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	st := t.state(id, address)
 	if st.pending == nil {
-		st.pending = make(map[string]time.Time)
+		st.pending = make(map[string]pendingRequest)
 	}
-	st.pending[requestID] = now
+	st.pending[requestID] = pendingRequest{dispatchedAt: now, peer: peer}
 }
 
 // observeBody records a response body event of a request sent to the
 // endpoint. progress reports whether it delivered body bytes of a successful
-// response, and end whether the response ended, in which case the request no
-// longer waits on the endpoint.
-func (t *tracker) observeBody(id fwkdl.ID, address endpointAddress, requestID string, progress, end bool, now time.Time) {
+// response, end whether the response ended, and silentEnd whether the end was a
+// silent termination (disconnect, stream error, or unobserved termination
+// without a server error status).
+func (t *tracker) observeBody(id fwkdl.ID, address endpointAddress, requestID string,
+	progress, end, silentEnd bool, now time.Time) {
 	if !progress && !end {
 		return
 	}
@@ -242,7 +349,21 @@ func (t *tracker) observeBody(id fwkdl.ID, address endpointAddress, requestID st
 		return
 	}
 	if end {
-		delete(st.pending, requestID)
+		if entry, exists := st.pending[requestID]; exists {
+			delete(st.pending, requestID)
+			if silentEnd && !progress && !st.excluded() &&
+				now.Sub(entry.dispatchedAt) >= t.cfg.stallDuration &&
+				(st.lastProgress.IsZero() || now.Sub(st.lastProgress) >= t.cfg.stallDuration) {
+				st.pruneSilentStalls(now, t.strikeTTL())
+				strike := stallStrike{at: now, peer: entry.peer}
+				if len(st.silentStalls) >= t.cfg.stallMinRequests {
+					copy(st.silentStalls, st.silentStalls[1:])
+					st.silentStalls[len(st.silentStalls)-1] = strike
+				} else {
+					st.silentStalls = append(st.silentStalls, strike)
+				}
+			}
+		}
 	}
 	if !progress {
 		return
@@ -255,6 +376,7 @@ func (t *tracker) observeBody(id fwkdl.ID, address endpointAddress, requestID st
 	// Progress during an ejection neither ends it nor resets the backoff of
 	// the next one, as for responses.
 	if !st.ejected() {
+		st.clearSilentStalls()
 		st.resetBackoff()
 	}
 }
@@ -270,19 +392,22 @@ func (t *tracker) forget(id fwkdl.ID, address endpointAddress, requestID string)
 	}
 }
 
-// prunePending drops requests that have waited longer than ttl. The EPP
-// observes the end of every request it sends, so this only bounds the state
-// of a request whose end was never observed.
+// prunePending drops requests that have waited longer than ttl and silent-stall
+// strikes that have expired. The EPP observes the end of every request it
+// sends, so request pruning only bounds the state of a request whose end was
+// never observed.
 func (t *tracker) prunePending(now time.Time, ttl time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	strikeTTL := t.strikeTTL()
 	for _, st := range t.endpoints {
-		for requestID, dispatchedAt := range st.pending {
-			if now.Sub(dispatchedAt) > ttl {
+		for requestID, req := range st.pending {
+			if now.Sub(req.dispatchedAt) > ttl {
 				delete(st.pending, requestID)
 			}
 		}
+		st.pruneSilentStalls(now, strikeTTL)
 	}
 }
 

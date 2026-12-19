@@ -28,6 +28,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 func TestProcessSchedulesRequestWithTrailers(t *testing.T) {
@@ -38,7 +39,7 @@ func TestProcessSchedulesRequestWithTrailers(t *testing.T) {
 		{Request: &extProcPb.ProcessingRequest_RequestTrailers{RequestTrailers: &extProcPb.HttpTrailers{}}},
 	}
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: reqs}
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
 	sent := srv.sentResponses

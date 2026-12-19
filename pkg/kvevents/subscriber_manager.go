@@ -41,6 +41,7 @@ type subscriberEntry struct {
 	endpoint         string
 	sourceEndpoint   string
 	snapshotEndpoint string
+	releaseMetrics   func()
 	// done is closed once the subscriber's goroutine has returned.
 	done chan struct{}
 }
@@ -146,13 +147,12 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 			"newSnapshotEndpoint", snapshotEndpoint)
 		sm.retireSubscriber(entry)
 		delete(sm.subscribers, podIdentifier)
+		// Register the replacement before releasing the retired receiver's metrics.
+		defer cleanupSubscriberMetrics(entry)
 		if err := ctx.Err(); err != nil {
 			metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
-			cleanupSubscriberMetrics(podIdentifier, entry.done)
 			return err
 		}
-		// The replacement subscriber below reuses podIdentifier, so its series
-		// are kept rather than cleaned up.
 	}
 
 	// Create new subscriber
@@ -164,6 +164,8 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	subscriberMetrics := metrics.RetainSubscriberMetrics(podIdentifier)
+	subscriber.subscriberMetrics = subscriberMetrics
 	if sm.pool.consumer != nil && sourceEndpoint != "" {
 		sm.pool.AddTask(&RawMessage{SourceEndpoint: sourceEndpoint, reset: true})
 	}
@@ -179,6 +181,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 		endpoint:         endpoint,
 		sourceEndpoint:   sourceEndpoint,
 		snapshotEndpoint: snapshotEndpoint,
+		releaseMetrics:   subscriberMetrics.Release,
 		done:             done,
 	}
 	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
@@ -212,7 +215,7 @@ func (sm *SubscriberManager) removeSubscriberLocked(
 	sm.retireSubscriber(entry)
 	delete(sm.subscribers, podIdentifier)
 	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
-	cleanupSubscriberMetrics(podIdentifier, entry.done)
+	cleanupSubscriberMetrics(entry)
 	return true
 }
 
@@ -247,13 +250,12 @@ func (sm *SubscriberManager) retireSubscriber(entry *subscriberEntry) {
 	entry.subscriber.retire(resetSource)
 }
 
-// cleanupSubscriberMetrics drops the per-pod series for a removed subscriber
-// once its goroutine has exited. Cancellation is asynchronous, so cleaning up
-// eagerly would let a final message or error increment resurrect the series.
-func cleanupSubscriberMetrics(podIdentifier string, done <-chan struct{}) {
+// cleanupSubscriberMetrics releases a removed receiver's registration after its
+// receive loop exits. Queued decode errors are guarded by the released handle.
+func cleanupSubscriberMetrics(entry *subscriberEntry) {
 	go func() {
-		<-done
-		metrics.CleanupSubscriber(podIdentifier)
+		<-entry.done
+		entry.releaseMetrics()
 	}()
 }
 
@@ -270,7 +272,7 @@ func (sm *SubscriberManager) Shutdown(ctx context.Context) {
 	for podIdentifier, entry := range sm.subscribers {
 		debugLogger.Info("Shutting down subscriber", "podIdentifier", podIdentifier)
 		entry.cancel()
-		cleanupSubscriberMetrics(podIdentifier, entry.done)
+		cleanupSubscriberMetrics(entry)
 		dones = append(dones, entry.done)
 	}
 

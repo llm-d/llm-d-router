@@ -73,9 +73,7 @@ var (
 	_ datalayer.CrossReplicaImporter    = (*dataProducer)(nil)
 )
 
-// indexUpdateStateKey identifies the per-request record of indexer entries
-// PreRequest added. The record lives until the response arrives so a failed
-// response can remove the entries.
+// indexUpdateStateKey identifies the optimistic index update for a request.
 const indexUpdateStateKey plugin.StateKey = "indexUpdate"
 
 // errEndpointNotReady is returned by ImportCrossReplica for an endpoint whose
@@ -368,6 +366,8 @@ func (p *dataProducer) PluginState() *plugin.PluginState {
 	return p.pluginState
 }
 
+const stackCandidateLimit = 128
+
 // Produce is called by the director before scheduling requests.
 func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error {
 	if !p.peerImportOffPath() {
@@ -377,37 +377,89 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	blockSize := p.GetBlockSize(pods)
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
 
-	candidates := make([]ServerID, len(pods))
-	for i, pod := range pods {
-		candidates[i] = ServerID(pod.GetMetadata().ID)
+	var stackCandidates [stackCandidateLimit]ServerID
+	candidates := stackCandidates[:0]
+	if len(pods) > len(stackCandidates) {
+		candidates = make([]ServerID, 0, len(pods))
 	}
-	prefixCacheServers := make(map[ServerID]int)
-	predictedCachedTokens := make(map[ServerID]int)
+	for _, pod := range pods {
+		candidates = append(candidates, ServerID(pod.GetMetadata().ID))
+	}
+
+	var stackMatchBlocks [stackCandidateLimit]int
+	var stackCachedTokens [stackCandidateLimit]int
+	var stackPromptLens [stackCandidateLimit]int
+	var matchBlocks, cachedTokens, promptLens []int
+	if len(pods) <= stackCandidateLimit {
+		matchBlocks = stackMatchBlocks[:len(pods)]
+		cachedTokens = stackCachedTokens[:len(pods)]
+		promptLens = stackPromptLens[:len(pods)]
+	} else {
+		matchBlocks = make([]int, len(pods))
+		cachedTokens = make([]int, len(pods))
+		promptLens = make([]int, len(pods))
+	}
+
+	concreteIdx, isConcreteIdx := p.indexerInst.(*indexer)
+	var fallbackCandidates []ServerID
+	if !isConcreteIdx && len(perPromptHashes) > 0 {
+		// Copy once for non-concrete test indexers so candidates stays stack-allocated on the hot path.
+		fallbackCandidates = append([]ServerID(nil), candidates...)
+	}
 	totalBlocks := 0
 	for i, hashes := range perPromptHashes {
-		for j, matchLen := range p.indexerInst.MatchLongestPrefix(hashes, candidates) {
+		var lens []int
+		if isConcreteIdx {
+			concreteIdx.matchLongestPrefixInto(hashes, candidates, promptLens)
+			lens = promptLens
+		} else {
+			lens = p.indexerInst.MatchLongestPrefix(hashes, fallbackCandidates)
+		}
+		for j, matchLen := range lens {
 			if matchLen == 0 {
 				continue
 			}
-			prefixCacheServers[candidates[j]] += matchLen
-			predictedCachedTokens[candidates[j]] += min(matchLen*blockSize, perPromptTokens[i])
+			matchBlocks[j] += matchLen
+			cachedTokens[j] += min(matchLen*blockSize, perPromptTokens[i])
 		}
 		totalBlocks += len(hashes)
 	}
+
+	var scratch attrprefix.PrefixCacheMatchInfo
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
+	matchedCount := 0
+	bestAvailable := 0
+	for j, pod := range pods {
+		mb := matchBlocks[j]
+		if mb > 0 {
+			matchedCount++
+			bestAvailable = max(bestAvailable, cachedTokens[j])
+		}
+		scratch.Reset(mb, totalBlocks, blockSize)
+		slot.Put(pod, &scratch)
+	}
+
+	var prefixCacheServers map[ServerID]int
+	var predictedCachedTokens map[ServerID]int
+	if matchedCount > 0 {
+		prefixCacheServers = make(map[ServerID]int, matchedCount)
+		predictedCachedTokens = make(map[ServerID]int, matchedCount)
+		for j, mb := range matchBlocks {
+			if mb == 0 {
+				continue
+			}
+			id := candidates[j]
+			prefixCacheServers[id] = mb
+			predictedCachedTokens[id] = cachedTokens[j]
+		}
+	}
+
 	if v := log.FromContext(ctx).V(logutil.TRACE); v.Enabled() {
 		matched := make(map[string]int, len(prefixCacheServers))
 		for server, blocks := range prefixCacheServers {
 			matched[server.String()] = blocks
 		}
 		v.Info("Prefix cache match", "matchedBlocks", matched, "totalBlocks", totalBlocks)
-	}
-
-	bestAvailable := 0
-	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
-	for _, pod := range pods {
-		id := ServerID(pod.GetMetadata().ID)
-		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
-		bestAvailable = max(bestAvailable, predictedCachedTokens[id])
 	}
 
 	state := &SchedulingContextState{
@@ -572,16 +624,7 @@ func (s *mergedKeySet) record(ctx context.Context, key string) bool {
 // peekPrefixHashSet returns the sync attribute without cloning when the
 // endpoint supports Peek. The result must not be mutated.
 func peekPrefixHashSet(pod fwksched.Endpoint, key plugin.DataKey) (*attrprefix.PrefixHashSet, bool) {
-	type peeker interface {
-		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
-	}
-	var val datalayer.Cloneable
-	var ok bool
-	if p, okp := pod.(peeker); okp {
-		val, ok = p.Peek(key)
-	} else {
-		val, ok = pod.Get(key)
-	}
+	val, ok := attrprefix.PeekAttribute(pod, key)
 	if !ok {
 		return nil, false
 	}
@@ -616,12 +659,11 @@ func (p *dataProducer) forgetPeerMerged(endpointID string) {
 
 // PreRequest records in the shared indexer the result of the scheduling selection.
 // It updates the indexer with the prefix hashes for the selected endpoint(s).
-// The entries are optimistic: ResponseBody removes them when the response
-// reports the request never ran, so a retry is not routed as cached.
+// RequestAbandoned and ResponseBody roll back the optimistic entries when
+// the director rejects the request or the response indicates it never ran.
 // See https://github.com/llm-d/llm-d-router/issues/3919.
 func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error {
-	// Release the scheduling state; the index-update record and continuation
-	// state written below are kept until the response arrives.
+	// Keep the index update and continuation state until abandonment or end of stream.
 	defer p.pluginState.DeleteKey(request.RequestID, plugin.StateKey(p.typedName.Name))
 	primaryProfileResult := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]
 	if len(primaryProfileResult.TargetEndpoints) == 0 {
@@ -692,7 +734,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		total += len(hashes)
 	}
 	matchLen := state.PrefixCacheServers[ServerID(targetEndpoint.GetMetadata().ID)]
-	blockSize := p.GetBlockSize(primaryProfileResult.TargetEndpoints)
+	blockSize := state.BlockSize
 	recordPrefixCacheMatch(p.typedName.Name, p.typedName.Type, matchLen*blockSize*fwkrequest.BytesPerToken, total*blockSize*fwkrequest.BytesPerToken)
 	if request.Body != nil {
 		predictionProfile, role := prefixmetrics.PredictionTarget(schedulingResult)
@@ -729,7 +771,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	}
 	record, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	if err != nil {
-		// PreRequest never ran, or the staleness janitor already reaped the record.
+		// PreRequest never ran or the record was already released.
 		return
 	}
 	continuation, _ := plugin.ReadPluginStateKey[*continuationState](p.pluginState, request.RequestID, continuationStateKey)
@@ -739,6 +781,12 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 		return
 	}
 
+	p.rollbackIndexUpdate(record)
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("Removed prefix index entries for failed request",
+		"requestID", request.RequestID, "terminationCause", response.TerminationCause)
+}
+
+func (p *dataProducer) rollbackIndexUpdate(record *indexUpdateRecord) {
 	record.cell.mu.Lock()
 	defer record.cell.mu.Unlock()
 	if record.cell.rolledBack {
@@ -759,8 +807,6 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 			}
 		}
 	}
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("Removed prefix index entries for failed request",
-		"requestID", request.RequestID, "terminationCause", response.TerminationCause)
 }
 
 // responseFailed reports whether the response says the request did not run to
@@ -1044,8 +1090,12 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 	return p, nil
 }
 
-// RequestAbandoned releases the per-request state when the request is abandoned
-// before reaching PreRequest.
+// RequestAbandoned releases per-request state and rolls back any optimistic
+// index update if PreRequest ran before the director rejected the request.
 func (p *dataProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	record, _ := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	p.pluginState.Delete(request.RequestID)
+	if record != nil {
+		p.rollbackIndexUpdate(record)
+	}
 }

@@ -67,14 +67,27 @@ func schedulingResultFor(endpoint fwksched.Endpoint) *fwksched.SchedulingResult 
 // agent-identity plugin does; an empty sessionID leaves the request
 // anonymous.
 func newRequest(sessionID string, sizeBytes int) *fwksched.InferenceRequest {
+	return newRequestWithID("req-"+sessionID, sessionID, sizeBytes)
+}
+
+func newRequestWithID(requestID, sessionID string, sizeBytes int) *fwksched.InferenceRequest {
 	req := &fwksched.InferenceRequest{
-		RequestID:        "req-" + sessionID,
+		RequestID:        requestID,
 		RequestSizeBytes: sizeBytes,
 	}
 	if sessionID != "" {
 		req.PutAttribute(agentidentity.AgentIdentityKey, sessionID)
 	}
 	return req
+}
+
+func observeRequestHeader(t *testing.T, a *ThunderAgent, req *fwksched.InferenceRequest) {
+	t.Helper()
+	require.NoError(t, a.RequestHeader(context.Background(), req))
+}
+
+func abandonRequest(a *ThunderAgent, req *fwksched.InferenceRequest) {
+	a.RequestAbandoned(context.Background(), req)
 }
 
 func endOfStream(totalTokens, promptTokens int) *fwkrh.Response {

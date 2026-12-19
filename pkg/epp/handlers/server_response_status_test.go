@@ -41,6 +41,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 type apiSurfaceDirector struct {
@@ -48,7 +50,7 @@ type apiSurfaceDirector struct {
 	rewritePath string
 }
 
-func (d *apiSurfaceDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *apiSurfaceDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.IncomingModelName = "m"
 	reqCtx.TargetModelName = "m"
 	if d.rewritePath != "" {
@@ -95,7 +97,7 @@ func TestProcessRequestMetricsByAPISurface(t *testing.T) {
 					}}},
 				)
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			srv := &scriptedProcessServer{ctx: context.Background(), reqs: reqs}
 			require.NoError(t, NewStreamingServer(nil, &apiSurfaceDirector{rewritePath: tt.rewritePath}, registry, 0).Process(srv))
 
@@ -164,7 +166,7 @@ func TestProcessCountsModelServerErrorFromResponseStatus(t *testing.T) {
 					},
 				}},
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
@@ -202,7 +204,7 @@ func TestProcessClassifiesModelServerStatus(t *testing.T) {
 				ctx:  logutil.NewTestLoggerIntoContext(context.Background()),
 				reqs: append(outcomeRequest("/v1/completions", outcomeTestBody), outcomeResponse(tt.status)...),
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
@@ -274,7 +276,7 @@ func TestProcessClassifiesGRPCStatus(t *testing.T) {
 			useTracerProvider(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
 			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
 
@@ -306,7 +308,7 @@ type streamStatusDirector struct {
 	endStatus int
 }
 
-func (d *streamStatusDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *streamStatusDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if endOfStream {
 		d.endStatus = reqCtx.ResponseStreamErrorStatus
 	}
@@ -340,6 +342,8 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 		done      = "data: [DONE]\n\n"
 		chatBody  = `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`
 		msgBody   = `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+		// The chunk SGLang 1.0.0 streams for a request that finds the waiting queue full.
+		sglAbort = `data: {"text":"","output_ids":[],"meta_info":{"id":"r","finish_reason":{"type":"abort","status_code":503,"message":"The request queue is full."},"completion_tokens":0}}` + "\n\n"
 	)
 	tests := []struct {
 		name            string
@@ -390,6 +394,18 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			wantDirectorEnd: 500,
 		},
 		{
+			name:            "sglang_generate_abort",
+			reqs:            append(outcomeRequest(reqcommon.PathSGLangGenerate, `{"text":"hi","stream":true}`), outcomeEventStreamResponse("200", sglAbort, done)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 503,
+		},
+		{
+			name:        "sglang_abort_chunk_on_another_route",
+			reqs:        append(outcomeRequest(reqcommon.PathChatCompletions, chatBody), outcomeEventStreamResponse("200", sglAbort, done)...),
+			wantOutcome: "completed",
+		},
+		{
 			name:        "stream_without_error_event",
 			reqs:        append(outcomeRequest(reqcommon.PathChatCompletions, chatBody), outcomeEventStreamResponse("200", roleChunk, done)...),
 			wantOutcome: "completed",
@@ -416,7 +432,7 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			t.Cleanup(eppmetrics.Reset)
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
 			director := &streamStatusDirector{}
 
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
@@ -452,7 +468,7 @@ func TestProcessCountsEvictionAsRequestError(t *testing.T) {
 			}},
 		},
 	}}
-	server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
 	server.SetEvictChannelLookup(closedEvictLookup{})
 
 	require.NoError(t, server.Process(srv))
@@ -493,16 +509,22 @@ func (closedEvictLookup) Deregister(string) {}
 // requestErrorCount sums llm_d_epp_request_error_total over every series with the given error code.
 func requestErrorCount(t *testing.T, code string) float64 {
 	t.Helper()
+	return counterSum(t, "llm_d_epp_request_error_total", map[string]string{"error_code": code})
+}
+
+// counterSum sums the counter name over every series that has the given labels.
+func counterSum(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
 
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
 	var total float64
 	for _, family := range families {
-		if family.GetName() != "llm_d_epp_request_error_total" {
+		if family.GetName() != name {
 			continue
 		}
 		for _, metric := range family.GetMetric() {
-			if metricHasLabels(metric, map[string]string{"error_code": code}) {
+			if metricHasLabels(metric, labels) {
 				total += metric.GetCounter().GetValue()
 			}
 		}

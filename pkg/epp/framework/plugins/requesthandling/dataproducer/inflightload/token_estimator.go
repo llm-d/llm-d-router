@@ -19,9 +19,11 @@ package inflightload
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -93,13 +95,19 @@ const (
 	// values belong in per-pool configuration.
 	asrDefaultClipSeconds    = 30.0
 	asrDefaultOverlapSeconds = 1.0
+
+	// chatAudioWorkFactor scales a chat-completions text estimate for audio
+	// output, whose codec frames track the generated tokens one for one. Caps
+	// apply to the token count before the scale.
+	chatAudioWorkFactor = 2.0
 )
 
 // SimpleTokenEstimator reads input tokens from the tokenized prompt and maps the
 // output-length bucket published by the outlen-bucket plugin, the request's
-// diffusion work for images, or an audio duration for transcriptions and
-// translations to an output estimate. Text estimates are bounded by the
-// client-requested cap and an optional operator cap; image work is not.
+// diffusion work for images, an audio duration for transcriptions and
+// translations, or a chat-completions audio-output scale to an output estimate.
+// Text estimates are bounded by the client-requested cap and an optional
+// operator cap; image work is not.
 type SimpleTokenEstimator struct {
 	// MaxEstimatedOutputTokens optionally caps the text output estimate
 	// regardless of the client-requested cap. nil means no cap. Image work is
@@ -132,12 +140,13 @@ func (e *SimpleTokenEstimator) EstimateInput(request *fwksched.InferenceRequest)
 // EstimateOutputFromRequest returns the estimated output work for a request:
 // diffusion work for images, audio-duration work for transcriptions and
 // translations, otherwise a text estimate from the output-length bucket
-// published by the outlen-bucket plugin. The text estimate maps LONG (reasoning)
-// to a flat 4096-token estimate, SHORT (tool-call) to 100, and UNKNOWN to the
-// running average of observed UNKNOWN completion tokens (1000 before the first
-// one), kept within [SHORT, LONG] to preserve the ranking
-// SHORT <= UNKNOWN <= LONG. Text estimates are bounded by the client-requested
-// cap and the estimator's operator cap; image work is not.
+// published by the outlen-bucket plugin, scaled when a chat-completions request
+// asks for audio output. The text estimate maps LONG (reasoning) to a flat
+// 4096-token estimate, SHORT (tool-call) to 100, and UNKNOWN to the running
+// average of observed UNKNOWN completion tokens (1000 before the first one),
+// kept within [SHORT, LONG] to preserve the ranking SHORT <= UNKNOWN <= LONG.
+// Text estimates are bounded by the client-requested cap and the estimator's
+// operator cap; image work is not.
 //
 // Ordering dependency: the bucket comes from an attribute that the outlen-bucket
 // plugin publishes in its RequestHeader hook, which this method reads. The read is
@@ -187,7 +196,11 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 			est = UnknownOutputTokens
 		}
 	}
-	return e.clampOutput(est, request.Body.MaxOutputTokens)
+	est = e.clampOutput(est, request.Body.MaxOutputTokens)
+	if chat := request.Body.ChatCompletions; chat != nil && slices.Contains(chat.Modalities, string(reqcommon.ModalityAudio)) {
+		est = int64(math.Ceil(float64(est) * chatAudioWorkFactor))
+	}
+	return est
 }
 
 // ObserveOutput folds the completion tokens of a finished UNKNOWN request into the

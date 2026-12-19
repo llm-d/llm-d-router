@@ -36,6 +36,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -69,9 +70,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -178,20 +182,16 @@ type mockDirector struct {
 	usageRequested bool
 }
 
-func (m *mockDirector) HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (m *mockDirector) HandleResponseBody(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	return reqCtx
 }
-func (m *mockDirector) HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext {
+func (m *mockDirector) HandleResponseHeader(ctx context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	return reqCtx
 }
 func (m *mockDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	return &fwkdl.EndpointMetadata{}
 }
-
-func (m *mockDirector) GetRandomDecodeEndpoint() *fwkdl.EndpointMetadata {
-	return &fwkdl.EndpointMetadata{}
-}
-func (m *mockDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (m *mockDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	if m.stream {
 		reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{Stream: true}}
 	}
@@ -244,14 +244,16 @@ func TestHandleResponseBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 			}
 			server.director = &mockDirector{}
 			reqCtx := test.reqCtx
 			if reqCtx == nil {
 				reqCtx = &RequestContext{
-					Response:          &Response{},
-					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+					RequestContext: requestcontrol.RequestContext{
+						Response:          &requestcontrol.Response{},
+						SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+					},
 				}
 			}
 			server.HandleResponseBody(ctx, reqCtx, test.body, true)
@@ -438,7 +440,7 @@ func TestProcessRetainsToolCallingTelemetryOnResponseTermination(t *testing.T) {
 						ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{}},
 					}})
 				}
-				registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+				registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 				server := NewStreamingServer(nil, &mockDirector{stream: tt.streamRequest}, registry, 0)
 				server.SetToolCallingTelemetryEnabled(!tt.telemetryDisabled)
 				if tt.evicted {
@@ -738,16 +740,18 @@ func TestHandleStreamedResponseBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 			}
 			server.director = &mockDirector{}
 			reqCtx := &RequestContext{
-				Response: &Response{
-					Headers: map[string]string{
-						"content-type": "text/event-stream; charset=utf-8",
+				RequestContext: requestcontrol.RequestContext{
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{
+							"content-type": "text/event-stream; charset=utf-8",
+						},
 					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 			server.HandleResponseBody(ctx, reqCtx, test.body, true) // Hard coded to true since openAIParser does not endOfStream to switch logic.
 
@@ -765,18 +769,20 @@ func TestHandleResponseBodyWithoutSchedulingRequest(t *testing.T) {
 	t.Cleanup(eppmetrics.Reset)
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 	}
 	server.director = &mockDirector{}
 	timeBaseline := time.Now()
 	reqCtx := &RequestContext{
-		IncomingModelName:         "incoming-model",
-		TargetModelName:           "target-model",
-		Priority:                  3,
-		RequestReceivedTimestamp:  timeBaseline,
-		responseCompleteTimestamp: timeBaseline.Add(time.Second),
-		Response: &Response{
-			Headers: map[string]string{},
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName:         "incoming-model",
+			TargetModelName:           "target-model",
+			Priority:                  3,
+			RequestReceivedTimestamp:  timeBaseline,
+			ResponseCompleteTimestamp: timeBaseline.Add(time.Second),
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{},
+			},
 		},
 	}
 
@@ -875,21 +881,24 @@ func TestHandleResponseMetricsByAPISurface(t *testing.T) {
 						}
 					}
 				}
-				server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{
+				server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{
 					openai.NewOpenAIParser(), anthropic.NewAnthropicParser(),
 				}, logr.Discard()), 0)
 				reqCtx := &RequestContext{
-					IncomingModelName: "model", TargetModelName: "model", apiSurface: apiType.Surface(),
-					RequestReceivedTimestamp: time.Now().Add(-time.Second), modelServerStreaming: streaming,
-					Request:  &Request{Headers: map[string]string{":path": apiType.Path()}},
-					Response: &Response{Headers: map[string]string{reqcommon.HeaderContentType: contentType}},
+					RequestContext: requestcontrol.RequestContext{
+						IncomingModelName: "model", TargetModelName: "model",
+						RequestReceivedTimestamp: time.Now().Add(-time.Second), ModelServerStreaming: streaming,
+						Request:  &requestcontrol.Request{Headers: map[string]string{":path": apiType.Path()}},
+						Response: &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: contentType}},
+					},
+					apiSurface: apiType.Surface(),
 				}
 				ctx := logutil.NewTestLoggerIntoContext(context.Background())
 				size := 0
 				for i, chunk := range chunks {
 					last := complete && i == len(chunks)-1
 					if last {
-						reqCtx.responseCompleteTimestamp = time.Now()
+						reqCtx.ResponseCompleteTimestamp = time.Now()
 					}
 					server.HandleResponseBody(ctx, reqCtx, chunk, last)
 					size += len(chunk)
@@ -1023,16 +1032,18 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response: &Response{
-					Headers: map[string]string{
-						"content-type": "text/event-stream",
+				RequestContext: requestcontrol.RequestContext{
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{
+							"content-type": "text/event-stream",
+						},
 					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 
 			for _, chunk := range tc.chunks {
@@ -1050,9 +1061,44 @@ type recordingDirector struct {
 	bodyCalls []bool
 }
 
-func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	d.bodyCalls = append(d.bodyCalls, endOfStream)
 	return reqCtx
+}
+
+func TestHandleResponseBodyBatchPrefill(t *testing.T) {
+	parser := openai.NewOpenAIParser()
+	result, err := parser.ParseRequest(t.Context(), []byte(`{"prompt":["x","y"],"stream":true,"n":2}`), map[string]string{":path": "/v1/completions"})
+	require.NoError(t, err)
+	server := &StreamingServer{director: &recordingDirector{}}
+	req := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Parser:              parser,
+			Response:            &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest:   &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			ObserveBatchPrefill: result.ObserveBatchPrefill,
+		},
+	}
+	for _, tc := range []struct {
+		chunk    string
+		progress fwkrh.BatchPrefillProgress
+	}{
+		{"data: {\"choices\":[{\"index\":1,\"text\":\"a\"}]}\n\n", fwkrh.BatchPrefillPending},
+		{"data: {\"choices\":[{\"index\":0,\"text\":\"b\"}]}\n\ndata: {\"cho", fwkrh.BatchPrefillPending},
+		{"ices\":[{\"index\":2,\"text\":\"c\"}]}\r\n\r\n", fwkrh.BatchPrefillDone},
+		{"data: {\"choices\":[{\"index\":3,\"text\":\"d\"}]}\n\n", fwkrh.BatchPrefillReported},
+	} {
+		server.HandleResponseBody(t.Context(), req, []byte(tc.chunk), false)
+		require.Equal(t, tc.progress, req.TakeBatchPrefillProgress(false))
+	}
+	require.Nil(t, req.ObserveBatchPrefill)
+	require.EqualValues(t, 4, req.StreamedEvents)
+}
+
+func TestBatchPrefillDisconnect(t *testing.T) {
+	req := &RequestContext{RequestContext: requestcontrol.RequestContext{ObserveBatchPrefill: func([]byte) bool { return false }}}
+	require.Equal(t, fwkrh.BatchPrefillDone, req.TakeBatchPrefillProgress(true))
+	require.Nil(t, req.ObserveBatchPrefill)
 }
 
 // TestHandleResponseBodySkipsEmptyIntermediateChunks covers body frames that
@@ -1093,14 +1139,16 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			director := &recordingDirector{}
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       director,
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
-			reqCtx.modelServerStreaming = true
+			reqCtx.ModelServerStreaming = true
 
 			for _, chunk := range tc.chunks {
 				server.HandleResponseBody(t.Context(), reqCtx, chunk.body, chunk.endOfStream)
@@ -1229,15 +1277,17 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 		for _, layout := range layouts {
 			t.Run(tc.name+"/"+layout.name, func(t *testing.T) {
 				server := &StreamingServer{
-					parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+					parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 					director:       &mockDirector{},
 				}
 				reqCtx := &RequestContext{
-					Response: &Response{
-						Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+					RequestContext: requestcontrol.RequestContext{
+						Response: &requestcontrol.Response{
+							Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+						},
+						Request:           &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.APITypeMessages.Path()}},
+						SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 					},
-					Request:           &Request{Headers: map[string]string{":path": reqcommon.APITypeMessages.Path()}},
-					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				}
 
 				chunks := layout.chunks(
@@ -1251,6 +1301,119 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 				assert.Equal(t, tc.want, reqCtx.Usage)
 			})
 		}
+	}
+}
+
+// With sampling_params.n above 1 SGLang streams each sample under its own index
+// and reports only that sample's completion tokens on its final event, so the
+// samples must be summed across chunks rather than merged last-wins.
+func TestHandleResponseBodySGLangParallelSamplingAcrossChunks(t *testing.T) {
+	t.Parallel()
+
+	sse := func(index int, completion int, finished bool) string {
+		finish := "null"
+		if finished {
+			finish = `{"type":"stop"}`
+		}
+		return fmt.Sprintf(`data: {"text":"x","index":%d,"meta_info":{"prompt_tokens":10,"completion_tokens":%d,"cached_tokens":4,"finish_reason":%s}}`+"\n\n",
+			index, completion, finish)
+	}
+	grpcFrame := func(index uint32, completion uint64, finished bool) string {
+		meta := &sglangapiv1.GenerateMetaInfo{PromptTokens: 10, CompletionTokens: completion, CachedTokens: 4}
+		if finished {
+			meta.FinishReason = &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{
+				Length: &sglangapiv1.FinishLength{Length: proto.Uint64(completion)},
+			}}
+		}
+		framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{
+			Frame: &sglangapiv1.GenerateResponse{Text: "x", Index: proto.Uint32(index), MetaInfo: meta},
+		}})
+		require.NoError(t, err)
+		return string(framed)
+	}
+
+	tests := []struct {
+		name        string
+		parser      fwkrh.Parser
+		path        string
+		contentType string
+		chunks      []string
+		want        fwkrequest.Usage
+	}{
+		{
+			name:        "http samples finishing in separate chunks",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				sse(0, 1, false) + sse(1, 1, false),
+				sse(1, 5, true),
+				sse(0, 2, false),
+				sse(0, 3, true) + "data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 8, TotalTokens: 18,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+		{
+			name:        "http samples finishing in one chunk",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				sse(0, 1, false) + sse(1, 1, false) + sse(2, 1, false),
+				sse(2, 4, true) + sse(0, 3, true) + sse(1, 6, true) + "data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 13, TotalTokens: 23,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+		{
+			name:        "http single sample without index",
+			parser:      sglanghttp.NewSGLangHTTPParser(),
+			path:        "/generate",
+			contentType: reqcommon.MediaTypeEventStream,
+			chunks: []string{
+				`data: {"text":"he","meta_info":{"prompt_tokens":10,"completion_tokens":2,"finish_reason":null}}` + "\n\n",
+				`data: {"text":"hello","meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"stop"}}}` + "\n\n",
+				"data: [DONE]\n\n",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+		},
+		{
+			name:        "grpc samples finishing in separate chunks",
+			parser:      sglanggrpc.NewSGLangGRPCParser(),
+			path:        sglangapiv1.SglangService_Generate_FullMethodName,
+			contentType: grpcframe.MediaType + "+proto",
+			chunks: []string{
+				grpcFrame(0, 1, false) + grpcFrame(1, 1, false),
+				grpcFrame(0, 3, true),
+				grpcFrame(1, 7, true),
+				"",
+			},
+			want: fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				RequestContext: requestcontrol.RequestContext{
+					Request:              &requestcontrol.Request{Headers: map[string]string{":path": tc.path}},
+					Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+					SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+					ModelServerStreaming: true,
+				},
+			}
+			for i, chunk := range tc.chunks {
+				server.HandleResponseBody(t.Context(), reqCtx, []byte(chunk), i == len(tc.chunks)-1)
+			}
+			assert.Equal(t, tc.want, reqCtx.Usage)
+		})
 	}
 }
 
@@ -1268,12 +1431,14 @@ func TestHandleResponseBodyModelStreaming_LargeResponsesCompletedSplit(t *testin
 	for _, chunkSize := range []int{len(stream), 65536, 16384, 1000} {
 		t.Run(strconv.Itoa(chunkSize), func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			for i := 0; i < len(stream); i += chunkSize {
 				end := min(i+chunkSize, len(stream))
@@ -1416,8 +1581,10 @@ func TestDropRequestedUsageFrame(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				StreamUsageRequested: tc.requested,
-				Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+				RequestContext: requestcontrol.RequestContext{
+					StreamUsageRequested: tc.requested,
+					Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+				},
 			}
 			require.Equal(t, tc.want, string(reqCtx.dropRequestedUsageFrame([]byte(usageStream), true)))
 		})
@@ -1500,24 +1667,27 @@ func TestHandleResponseBodyModelStreaming_AnthropicUsageAccumulation(t *testing.
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		IncomingModelName: "incoming-model",
-		TargetModelName:   "target-model",
-		apiSurface:        reqcommon.APITypeMessages.Surface(),
-		Request: &Request{
-			Headers: map[string]string{
-				":path": "/v1/messages",
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "incoming-model",
+			TargetModelName:   "target-model",
+
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					":path": "/v1/messages",
+				},
 			},
-		},
-		Response: &Response{
-			Headers: map[string]string{
-				"content-type": "text/event-stream",
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"content-type": "text/event-stream",
+				},
 			},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		apiSurface: reqcommon.APITypeMessages.Surface(),
 	}
 
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1571,24 +1741,27 @@ func TestHandleResponseBodyModelStreaming_AnthropicCumulativeUsage(t *testing.T)
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		IncomingModelName: "incoming-model",
-		TargetModelName:   "target-model",
-		apiSurface:        reqcommon.APITypeMessages.Surface(),
-		Request: &Request{
-			Headers: map[string]string{
-				":path": "/v1/messages",
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "incoming-model",
+			TargetModelName:   "target-model",
+
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					":path": "/v1/messages",
+				},
 			},
-		},
-		Response: &Response{
-			Headers: map[string]string{
-				"content-type": "text/event-stream",
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"content-type": "text/event-stream",
+				},
 			},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		apiSurface: reqcommon.APITypeMessages.Surface(),
 	}
 
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1637,23 +1810,25 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		IncomingModelName: "incoming-model",
-		TargetModelName:   "target-model",
-		Request: &Request{
-			Headers: map[string]string{
-				":path": "/v1/messages",
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "incoming-model",
+			TargetModelName:   "target-model",
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					":path": "/v1/messages",
+				},
 			},
-		},
-		Response: &Response{
-			Headers: map[string]string{
-				"content-type": "text/event-stream",
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"content-type": "text/event-stream",
+				},
 			},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 	}
 
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1674,18 +1849,151 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 	assert.Zero(t, histogramSampleCount(t, "llm_d_epp_request_output_tokens", labels))
 }
 
+func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
+	usageChunk := `data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":64}}}` + "\n"
+	tests := []struct {
+		name      string
+		chunks    []string
+		streaming bool
+		endStream bool
+		wantTTFT  bool
+		want      map[attribute.Key]attribute.Value
+	}{
+		{
+			name:      "usage with cached tokens",
+			chunks:    []string{`data: {"choices":[{"text":"Hello"}]}` + "\n", usageChunk + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:          attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey:         attribute.IntValue(10),
+				semconv.GenAIUsageCacheReadInputTokensKey: attribute.IntValue(64),
+			},
+		},
+		{
+			name:      "no usage reported",
+			chunks:    []string{`data: {"choices":[{"text":"Hello"}]}` + "\n", `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			name:      "usage without cache details",
+			chunks:    []string{`data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}` + "\n" + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:  attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey: attribute.IntValue(10),
+			},
+		},
+		{
+			name:      "zero cached tokens reported",
+			chunks:    []string{`data: {"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":0}}}` + "\n" + `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			wantTTFT:  true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:          attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey:         attribute.IntValue(10),
+				semconv.GenAIUsageCacheReadInputTokensKey: attribute.IntValue(0),
+			},
+		},
+		{
+			name:      "stream does not reach its end",
+			chunks:    []string{usageChunk},
+			streaming: true,
+			endStream: false,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			name:      "stream ends without body bytes",
+			chunks:    []string{""},
+			streaming: true,
+			endStream: true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
+			// The first chunk of a non-streaming response is the whole response.
+			name:      "non-streaming response",
+			chunks:    []string{`{"choices":[{"text":"Hello"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`},
+			endStream: true,
+			want: map[attribute.Key]attribute.Value{
+				semconv.GenAIUsageInputTokensKey:  attribute.IntValue(100),
+				semconv.GenAIUsageOutputTokensKey: attribute.IntValue(10),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+			ctx, span := provider.Tracer("test").Start(context.Background(), "request")
+
+			server := &StreamingServer{
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			contentType := "application/json"
+			if tc.streaming {
+				contentType = "text/event-stream"
+			}
+			reqCtx := &RequestContext{
+				RequestContext: requestcontrol.RequestContext{
+					RequestReceivedTimestamp: time.Now().Add(-time.Second),
+					ModelServerStreaming:     tc.streaming,
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{"content-type": contentType},
+					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
+			}
+			for i, chunk := range tc.chunks {
+				server.HandleResponseBody(ctx, reqCtx, []byte(chunk), tc.endStream && i == len(tc.chunks)-1)
+			}
+			span.End()
+
+			require.Len(t, recorder.Ended(), 1)
+			got := map[attribute.Key]attribute.Value{}
+			var ttft attribute.Value
+			for _, kv := range recorder.Ended()[0].Attributes() {
+				if kv.Key == semconv.LLMDEPPTTFTMsKey {
+					ttft = kv.Value
+					continue
+				}
+				got[kv.Key] = kv.Value
+			}
+			assert.Equal(t, tc.want, got)
+			if tc.wantTTFT {
+				wantTTFT := float64(reqCtx.FirstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp)) / float64(time.Millisecond)
+				assert.Equal(t, attribute.FLOAT64, ttft.Type())
+				assert.InDelta(t, wantTTFT, ttft.AsFloat64(), 1e-6)
+			} else {
+				assert.Equal(t, attribute.EMPTY, ttft.Type(), "unexpected TTFT")
+			}
+		})
+	}
+}
+
 func TestGenerateResponseHeaders_Sanitization(t *testing.T) {
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		Response: &Response{
-			Headers: map[string]string{
-				"x-backend-server":              "vllm-v0.6.3",                 // should passthrough
-				metadata.ObjectiveKey:           "sensitive-objective-id",      // should be stripped
-				metadata.OldObjectiveKey:        "old-sensitive-objective-id",  // should be stripped
-				metadata.DestinationEndpointKey: "10.2.0.5:8080",               // should be stripped
-				"content-length":                "500",                         // should be stripped
-				"x-llm-d-peer-topology":         "host=node12,zone=us-east1-a", // stamped by topology-stamp-handler, must reach the coordinator
-				errcommon.RetryAfterHeaderKey:   "5",                           // upstream model-server Retry-After must pass through unchanged
+		RequestContext: requestcontrol.RequestContext{
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"x-backend-server":              "vllm-v0.6.3",                 // should passthrough
+					metadata.ObjectiveKey:           "sensitive-objective-id",      // should be stripped
+					metadata.OldObjectiveKey:        "old-sensitive-objective-id",  // should be stripped
+					metadata.DestinationEndpointKey: "10.2.0.5:8080",               // should be stripped
+					"content-length":                "500",                         // should be stripped
+					"x-llm-d-peer-topology":         "host=node12,zone=us-east1-a", // stamped by topology-stamp-handler, must reach the coordinator
+					errcommon.RetryAfterHeaderKey:   "5",                           // upstream model-server Retry-After must pass through unchanged
+				},
 			},
 		},
 	}
@@ -1741,9 +2049,11 @@ func TestGenerateResponseHeaders_FlowQueueDuration(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				FlowControlAdmitted:      tc.admitted,
-				FlowControlQueueDuration: tc.duration,
-				Response:                 &Response{Headers: map[string]string{}},
+				RequestContext: requestcontrol.RequestContext{
+					FlowControlAdmitted:      tc.admitted,
+					FlowControlQueueDuration: tc.duration,
+					Response:                 &requestcontrol.Response{Headers: map[string]string{}},
+				},
 			}
 
 			gotHeaders := make(map[string]string)
@@ -1886,8 +2196,10 @@ func TestRewriteModelName(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				TargetModelName:   tc.targetModel,
-				IncomingModelName: tc.incomingModel,
+				RequestContext: requestcontrol.RequestContext{
+					TargetModelName:   tc.targetModel,
+					IncomingModelName: tc.incomingModel,
+				},
 			}
 			got, mutated := reqCtx.rewriteModelName([]byte(tc.body))
 			assert.Equal(t, tc.want, string(got))
@@ -1898,8 +2210,10 @@ func TestRewriteModelName(t *testing.T) {
 
 func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
 	reqCtx := &RequestContext{
-		TargetModelName:   "vllm-backend-01",
-		IncomingModelName: "gpt-4-proxy",
+		RequestContext: requestcontrol.RequestContext{
+			TargetModelName:   "vllm-backend-01",
+			IncomingModelName: "gpt-4-proxy",
+		},
 	}
 
 	chunks := []struct {
@@ -1994,8 +2308,10 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				TargetModelName:   tc.targetModel,
-				IncomingModelName: tc.incomingModel,
+				RequestContext: requestcontrol.RequestContext{
+					TargetModelName:   tc.targetModel,
+					IncomingModelName: tc.incomingModel,
+				},
 			}
 			work := make([]byte, len(tc.body))
 			copy(work, tc.body)
@@ -2073,7 +2389,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}
+			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}}
 			got := make([]string, len(tc.chunks))
 			for i, chunk := range tc.chunks {
 				got[i] = string(reqCtx.rewriteStreamedModelName([]byte(chunk), i == len(tc.chunks)-1))
@@ -2084,7 +2400,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	t.Run("one-byte chunks", func(t *testing.T) {
 		const body = `{"model":"llama-canary"}`
-		reqCtx := &RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}
+		reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}}
 
 		got := make([]string, 0, len(body))
 		for i := 0; i < len(body); i++ {
@@ -2106,7 +2422,7 @@ type modelRewritingDirector struct {
 	targetModel   string
 }
 
-func (d *modelRewritingDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *modelRewritingDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.IncomingModelName = d.incomingModel
 	reqCtx.TargetModelName = d.targetModel
 	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
@@ -2157,7 +2473,7 @@ func TestProcessRewritesModelNameAcrossChunks(t *testing.T) {
 				incomingModel: tc.incomingModel,
 				targetModel:   tc.targetModel,
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
 
 			var forwarded []byte
@@ -2213,8 +2529,10 @@ func BenchmarkRewriteModelName(b *testing.B) {
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			reqCtx := &RequestContext{
-				TargetModelName:   tc.targetModel,
-				IncomingModelName: tc.incomingModel,
+				RequestContext: requestcontrol.RequestContext{
+					TargetModelName:   tc.targetModel,
+					IncomingModelName: tc.incomingModel,
+				},
 			}
 			work := make([]byte, len(tc.body))
 			copy(work, tc.body)
@@ -2262,20 +2580,22 @@ func TestResponseSizeAccumulation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response: &Response{
-					Headers: map[string]string{},
+				RequestContext: requestcontrol.RequestContext{
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{},
+					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 			for i, chunk := range tt.chunks {
 				endOfStream := i == len(tt.chunks)-1
 				server.HandleResponseBody(ctx, reqCtx, chunk, endOfStream)
 			}
-			assert.Equal(t, tt.wantResponseSize, reqCtx.responseSize)
+			assert.Equal(t, tt.wantResponseSize, reqCtx.ResponseSize)
 		})
 	}
 }
@@ -2324,12 +2644,14 @@ func TestStreamedEventAccumulation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: tt.headers},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: tt.headers},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			for i, chunk := range tt.chunks {
 				server.HandleResponseBody(ctx, reqCtx, chunk, i == len(tt.chunks)-1)
@@ -2505,12 +2827,14 @@ func TestUsageFinalEventWins(t *testing.T) {
 	}
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: hdr},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: hdr},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	chunks := []string{
 		usageLine(1) + `data: {"usage":{"prompt_tokens":5,"completion_to`,
@@ -2546,13 +2870,15 @@ func TestRequestContextLifecycleAccessors(t *testing.T) {
 	first := time.Unix(100, 0)
 	complete := time.Unix(105, 0)
 	reqCtx := &RequestContext{
-		firstTokenTimestamp:       first,
-		responseCompleteTimestamp: complete,
-		modelServerStreaming:      true,
+		RequestContext: requestcontrol.RequestContext{
+			FirstTokenTimestamp:       first,
+			ResponseCompleteTimestamp: complete,
+			ModelServerStreaming:      true,
+		},
 	}
-	assert.Equal(t, first, reqCtx.FirstTokenTimestamp())
-	assert.Equal(t, complete, reqCtx.ResponseCompleteTimestamp())
-	assert.True(t, reqCtx.ModelServerStreaming())
+	assert.Equal(t, first, reqCtx.FirstTokenTimestamp)
+	assert.Equal(t, complete, reqCtx.ResponseCompleteTimestamp)
+	assert.True(t, reqCtx.ModelServerStreaming)
 }
 
 func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
@@ -2593,15 +2919,17 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 
 	t.Run("frames split across header and payload boundaries", func(t *testing.T) {
 		server := &StreamingServer{
-			parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
 			director:       &mockDirector{},
 		}
 		combined := append(append([]byte{}, frame1...), frame2...)
 		reqCtx := &RequestContext{
-			Request:              &Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
-			Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType + "+proto"}},
-			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-			modelServerStreaming: true,
+			RequestContext: requestcontrol.RequestContext{
+				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
+				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType + "+proto"}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				ModelServerStreaming: true,
+			},
 		}
 		// Cut inside the 5-byte header of frame1, then inside frame2's payload, then finish on trailer.
 		cut1 := 3
@@ -2626,14 +2954,16 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 
 	t.Run("oversized frame skipped without buffering while preserving subsequent terminal frame", func(t *testing.T) {
 		server := &StreamingServer{
-			parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
 			director:       &mockDirector{},
 		}
 		reqCtx := &RequestContext{
-			Request:              &Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
-			Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
-			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-			modelServerStreaming: true,
+			RequestContext: requestcontrol.RequestContext{
+				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
+				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				ModelServerStreaming: true,
+			},
 		}
 		oversizedLen := uint32(maxGRPCFrameBytes + 32)
 		headerAndHead := make([]byte, grpcframe.HeaderLen+16)
@@ -2684,15 +3014,17 @@ func TestHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
 	})
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	combined := slices.Concat(startFrame, deltaFrame, endFrame)
 	reqCtx := &RequestContext{
-		Request:              &Request{Headers: map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}},
-		Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
-		SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-		modelServerStreaming: true,
+		RequestContext: requestcontrol.RequestContext{
+			Request:              &requestcontrol.Request{Headers: map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}},
+			Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
+			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			ModelServerStreaming: true,
+		},
 	}
 
 	// Cut inside deltaFrame's header, then inside endFrame's header.
@@ -2733,10 +3065,14 @@ func TestGenerateResponseHeaderResponseStripsFailedStage(t *testing.T) {
 		return "", false
 	}
 
-	withMarker := &RequestContext{Response: &Response{Headers: map[string]string{
-		routing.FailedStageHeader: routing.StagePrefill,
-		"content-type":            "application/json",
-	}}}
+	withMarker := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Response: &requestcontrol.Response{Headers: map[string]string{
+				routing.FailedStageHeader: routing.StagePrefill,
+				"content-type":            "application/json",
+			}},
+		},
+	}
 	mutation := server.generateResponseHeaderResponse(withMarker).
 		GetResponseHeaders().GetResponse().GetHeaderMutation()
 	require.Equal(t, []string{routing.FailedStageHeader}, mutation.GetRemoveHeaders())
@@ -2746,9 +3082,13 @@ func TestGenerateResponseHeaderResponseStripsFailedStage(t *testing.T) {
 	require.True(t, present)
 	assert.Equal(t, "application/json", value)
 
-	withoutMarker := &RequestContext{Response: &Response{Headers: map[string]string{
-		"content-type": "application/json",
-	}}}
+	withoutMarker := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Response: &requestcontrol.Response{Headers: map[string]string{
+				"content-type": "application/json",
+			}},
+		},
+	}
 	mutation = server.generateResponseHeaderResponse(withoutMarker).
 		GetResponseHeaders().GetResponse().GetHeaderMutation()
 	assert.Empty(t, mutation.GetRemoveHeaders())
@@ -2773,12 +3113,14 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := &StreamingServer{
-				parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:           &Response{},
-				SchedulingRequest:  &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 				responseStatusCode: test.statusCode,
 			}
 			server.HandleResponseBody(ctx, reqCtx, completionBody, test.endOfStream)
@@ -2804,7 +3146,7 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
 	ctx := log.IntoContext(context.Background(), logger)
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqHeaders := map[string]string{":path": reqcommon.PathChatCompletions}
@@ -2814,21 +3156,24 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 
 	runStream := func(priority int) {
 		reqCtx := &RequestContext{
-			IncomingModelName:        "meta-llama/Llama-3.1-8B-Instruct",
-			TargetModelName:          "meta-llama/Llama-3.1-8B-Instruct",
-			Priority:                 priority,
-			RequestReceivedTimestamp: received,
-			apiSurface:               reqcommon.APITypeChatCompletions.Surface(),
-			modelServerStreaming:     true,
-			Request:                  &Request{Headers: reqHeaders},
-			Response:                 &Response{Headers: respHeaders},
-			SchedulingRequest:        schedReq,
+			RequestContext: requestcontrol.RequestContext{
+				IncomingModelName:        "meta-llama/Llama-3.1-8B-Instruct",
+				TargetModelName:          "meta-llama/Llama-3.1-8B-Instruct",
+				Priority:                 priority,
+				RequestReceivedTimestamp: received,
+
+				ModelServerStreaming: true,
+				Request:              &requestcontrol.Request{Headers: reqHeaders},
+				Response:             &requestcontrol.Response{Headers: respHeaders},
+				SchedulingRequest:    schedReq,
+			},
+			apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 		}
 		for range contentChunks {
 			server.HandleResponseBody(ctx, reqCtx, contentChunk, false)
 		}
 		server.HandleResponseBody(ctx, reqCtx, usageChunk, false)
-		reqCtx.responseCompleteTimestamp = time.Now().Add(time.Millisecond)
+		reqCtx.ResponseCompleteTimestamp = time.Now().Add(time.Millisecond)
 		server.HandleResponseBody(ctx, reqCtx, doneChunk, true)
 	}
 
@@ -2869,7 +3214,7 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	chunks := [][]byte{
@@ -2898,20 +3243,23 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 
 		received := time.Now().Add(-time.Second)
 		reqCtx := &RequestContext{
-			IncomingModelName:        "model-a",
-			TargetModelName:          "target-a",
-			Priority:                 1000,
-			RequestReceivedTimestamp: received,
-			apiSurface:               reqcommon.APITypeChatCompletions.Surface(),
-			modelServerStreaming:     true,
-			Request:                  &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
-			Response:                 &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-			SchedulingRequest:        &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+			RequestContext: requestcontrol.RequestContext{
+				IncomingModelName:        "model-a",
+				TargetModelName:          "target-a",
+				Priority:                 1000,
+				RequestReceivedTimestamp: received,
+
+				ModelServerStreaming: true,
+				Request:              &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+			},
+			apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 		}
 		for i, chunk := range chunks {
 			eos := i == len(chunks)-1
 			if eos {
-				reqCtx.responseCompleteTimestamp = time.Now().Add(time.Millisecond)
+				reqCtx.ResponseCompleteTimestamp = time.Now().Add(time.Millisecond)
 			}
 			server.HandleResponseBody(ctx, reqCtx, chunk, eos)
 		}
@@ -2950,16 +3298,19 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 	// A single-chunk stream has no inter-token interval and must not create an ITL series.
 	eppmetrics.Reset()
 	singleCtx := &RequestContext{
-		IncomingModelName:         "model-a",
-		TargetModelName:           "target-a",
-		Priority:                  1000,
-		RequestReceivedTimestamp:  time.Now().Add(-time.Second),
-		responseCompleteTimestamp: time.Now().Add(time.Millisecond),
-		apiSurface:                reqcommon.APITypeChatCompletions.Surface(),
-		modelServerStreaming:      true,
-		Request:                   &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
-		Response:                  &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest:         &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName:         "model-a",
+			TargetModelName:           "target-a",
+			Priority:                  1000,
+			RequestReceivedTimestamp:  time.Now().Add(-time.Second),
+			ResponseCompleteTimestamp: time.Now().Add(time.Millisecond),
+
+			ModelServerStreaming: true,
+			Request:              &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+			Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		},
+		apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 	}
 	server.HandleResponseBody(logutil.NewTestLoggerIntoContext(t.Context()), singleCtx, chunks[2], true)
 	require.Nil(t, singleCtx.itlObserver)
@@ -2984,19 +3335,22 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 	// third-party logger implementation details.
 	ctx := log.IntoContext(t.Context(), logr.Discard())
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	chunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
 	reqCtx := &RequestContext{
-		IncomingModelName:    "meta-llama/Llama-3.1-8B-Instruct",
-		TargetModelName:      "meta-llama/Llama-3.1-8B-Instruct",
-		Priority:             1000,
-		apiSurface:           reqcommon.APITypeChatCompletions.Surface(),
-		modelServerStreaming: true,
-		Request:              &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
-		Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "meta-llama/Llama-3.1-8B-Instruct",
+			TargetModelName:   "meta-llama/Llama-3.1-8B-Instruct",
+			Priority:          1000,
+
+			ModelServerStreaming: true,
+			Request:              &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+			Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		},
+		apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 	}
 
 	// Warm the first two chunks so parser and per-request metric observers are resolved.
@@ -3013,4 +3367,132 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 	if allocs > maxAllocsPerChunk {
 		t.Errorf("steady-state streaming chunk allocations regressed: got %.1f, ceiling %d", allocs, maxAllocsPerChunk)
 	}
+}
+
+func TestGenerateResponseHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	server := &StreamingServer{director: &mockDirector{}}
+	reqCtx := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{},
+			Response: &requestcontrol.Response{},
+		},
+	}
+	envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extProcPb.HttpHeaders{
+			Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("200")},
+				{Key: "content-type", RawValue: []byte("application/json")},
+				{Key: "x-backend-server", RawValue: []byte("vllm")},
+				{Key: "x-rewritten", RawValue: []byte("old")},
+				{Key: routing.FailedStageHeader, RawValue: []byte(routing.StagePrefill)},
+			}},
+		},
+	}
+
+	reqCtx = server.HandleResponseHeaders(ctx, reqCtx, envoyResp)
+	reqCtx.Response.Headers["x-rewritten"] = "new"
+	reqCtx.Response.Headers["x-llm-d-peer-topology"] = "host=node12"
+
+	mutation := server.generateResponseHeaderResponse(reqCtx).
+		GetResponseHeaders().GetResponse().GetHeaderMutation()
+
+	gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+	for _, h := range mutation.GetSetHeaders() {
+		gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+
+	assert.Equal(t, map[string]string{
+		"x-went-into-resp-headers": "true",
+		"x-rewritten":              "new",
+		"x-llm-d-peer-topology":    "host=node12",
+	}, gotSet)
+	assert.Equal(t, []string{routing.FailedStageHeader}, mutation.GetRemoveHeaders())
+}
+
+func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
+	t.Run("duplicate inbound response header is re-emitted so Envoy collapses it", func(t *testing.T) {
+		ctx := log.IntoContext(t.Context(), logr.Discard())
+		server := &StreamingServer{director: &mockDirector{}}
+		reqCtx := &RequestContext{
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{},
+				Response: &requestcontrol.Response{},
+			},
+		}
+		envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "x-dup", RawValue: []byte("first")},
+					{Key: "x-dup", RawValue: []byte("second")},
+					{Key: "x-unique", RawValue: []byte("stay")},
+				}},
+			},
+		}
+
+		reqCtx = server.HandleResponseHeaders(ctx, reqCtx, envoyResp)
+		mutation := server.generateResponseHeaderResponse(reqCtx).
+			GetResponseHeaders().GetResponse().GetHeaderMutation()
+
+		gotSet := make(map[string]string, len(mutation.GetSetHeaders()))
+		for _, h := range mutation.GetSetHeaders() {
+			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+
+		assert.Equal(t, "second", gotSet["x-dup"], "duplicate inbound response header must be re-emitted")
+		assert.NotContains(t, gotSet, "x-unique")
+	})
+
+	t.Run("repopulating clears previous frame headers and first grpc-status wins even when empty", func(t *testing.T) {
+		r := &requestcontrol.Response{}
+		var in inboundResponse
+		first := &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte("100")},
+					{Key: "x-first-only", RawValue: []byte("stale")},
+				}},
+			},
+		}
+		in.populate(r, first, logr.Discard())
+		assert.Equal(t, "stale", r.Headers["x-first-only"])
+
+		in.populated = false
+		second := &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte("200")},
+					{Key: "grpc-status", RawValue: []byte("")},
+					{Key: "grpc-status", RawValue: []byte("13")},
+				}},
+			},
+		}
+		meta := in.populate(r, second, logr.Discard())
+		assert.NotContains(t, r.Headers, "x-first-only", "stale header from earlier frame must be cleared")
+		assert.Empty(t, meta.grpcStatus, "empty first grpc-status must win over a later value")
+	})
+}
+
+func TestGenerateResponseHeaderResponse_ConstantAllocsForUnchangedHeaders(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), logr.Discard())
+	measure := func(count int) float64 {
+		server := &StreamingServer{director: &mockDirector{}}
+		reqCtx := &RequestContext{
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{},
+				Response: &requestcontrol.Response{},
+			},
+		}
+		reqCtx = server.HandleResponseHeaders(ctx, reqCtx, buildBenchEnvoyResponseHeaders(count))
+		return testing.AllocsPerRun(50, func() {
+			_ = server.generateResponseHeaderResponse(reqCtx)
+		})
+	}
+
+	allocs15 := measure(15)
+	allocs40 := measure(40)
+	assert.Equal(t, allocs15, allocs40,
+		"unchanged upstream headers must not scale generateResponseHeaderResponse allocations (15 headers: %.1f, 40 headers: %.1f)",
+		allocs15, allocs40)
 }

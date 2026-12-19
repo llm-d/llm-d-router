@@ -70,6 +70,7 @@ type RevisionGating struct {
 	DisableCoordination bool              `json:"disableCoordination,omitempty"`
 	Mode                GatingMode        `json:"mode"`
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
+	ShareRole           string            `json:"shareRole,omitempty"`
 	Overflow            *RevisionOverflow `json:"overflow,omitempty"`
 	Affinity            *RevisionAffinity `json:"affinity,omitempty"`
 }
@@ -177,6 +178,7 @@ const (
 	// each required role across every covered revision, and selects the role
 	// with the largest total. Every revision is then weighted by its Ready pod
 	// count for that same role. RequiredRoles order resolves equal totals.
+	// ShareRole names the weighting role instead; coverage is unchanged.
 	GatingModeMaxRole GatingMode = "max-role"
 	// GatingModeDisabled turns off revision coverage and weighted selection.
 	// Revision header filtering and response stamping remain enabled.
@@ -241,6 +243,15 @@ func (c *Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("revisionGating.mode %q must be one of sum|max-role|disabled", c.RevisionGating.Mode)
+	}
+
+	if shareRole := c.RevisionGating.ShareRole; shareRole != "" {
+		if c.RevisionGating.Mode != GatingModeMaxRole {
+			return fmt.Errorf("revisionGating.shareRole requires revisionGating.mode=%s", GatingModeMaxRole)
+		}
+		if !slices.Contains(c.RevisionGating.RequiredRoles, shareRole) {
+			return fmt.Errorf("revisionGating.shareRole %q must be one of revisionGating.requiredRoles", shareRole)
+		}
 	}
 
 	if overflow := c.RevisionGating.Overflow; overflow != nil {

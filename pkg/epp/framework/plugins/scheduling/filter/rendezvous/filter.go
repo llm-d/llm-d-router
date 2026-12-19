@@ -178,7 +178,7 @@ func newRoomCheck(maxQueue, maxWait float64) (*roomCheck, error) {
 		return nil, fmt.Errorf("invalid parameters of the '%s' filter - maxQueue and maxWaitSeconds must be finite numbers > 0",
 			MultiClusterFilterType)
 	}
-	params := fmt.Sprintf(`{"attribute":%q,"producer":"","onMissing":"Fail",
+	params := fmt.Sprintf(`{"attributeKey":%q,"producer":"","onMissing":"Fail",
 		"algorithm":{"type":"threshold","threshold":{"operator":"LessThan","value":%v}}}`,
 		attrmetrics.MultiClusterQueueSizeKey, maxQueue)
 	queue, err := endpointattribute.EndpointAttributeFilterFactory(defaultGuardName+"-queue",

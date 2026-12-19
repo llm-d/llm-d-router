@@ -1305,6 +1305,39 @@ func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	require.Equal(t, float64(1), val)
 }
 
+func TestFlowControlResumedMetrics(t *testing.T) {
+	Reset()
+
+	const pool = "test-resumed-pool"
+
+	IncFlowControlResumedQueueSize("-10", pool)
+	IncFlowControlResumedQueueSize("-10", pool)
+	DecFlowControlResumedQueueSize("-10", pool)
+	gaugeVal, err := testutil.GetGaugeMetricValue(llmdFlowControlResumedQueueSize.WithLabelValues("-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), gaugeVal)
+
+	IncFlowControlResumedRequestsTotal("Dispatched", "-10", pool)
+	IncFlowControlResumedRequestsTotal("RejectedCapacity", "-10", pool)
+	counterVal, err := testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("Dispatched", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+	counterVal, err = testutil.GetCounterMetricValue(llmdFlowControlResumedRequestsTotal.WithLabelValues("RejectedCapacity", "-10", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), counterVal)
+
+	RecordFlowControlResumedRequestQueueDuration(t.Context(), "-10", "Dispatched", pool, 150*time.Millisecond)
+	h, err := getHistogramVecLabelValues(t, llmdFlowControlResumedRequestQueueDuration, "-10", "Dispatched", pool)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), h.GetSampleCount())
+	require.InDelta(t, 0.15, h.GetSampleSum(), 1e-6)
+
+	Reset()
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedQueueSize))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestsTotal))
+	require.Equal(t, 0, promtestutil.CollectAndCount(llmdFlowControlResumedRequestQueueDuration))
+}
+
 func TestRecordRequestTTFT(t *testing.T) {
 	Reset()
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1684,4 +1717,53 @@ llm_d_epp_datalayer_polls_total{outcome="timeout",source_type="http-type"} 0
 	RecordDataLayerPoll("http-type", DataLayerPollOutcomeTimeout, time.Second)
 	require.Equal(t, 3, promtestutil.CollectAndCount(LlmdDataLayerPollsTotal), "no new series after a poll")
 	require.Equal(t, float64(1), promtestutil.ToFloat64(LlmdDataLayerPollsTotal.WithLabelValues("http-type", DataLayerPollOutcomeTimeout)))
+}
+
+// TestFlowControlWaitTotals: dispatched waits accumulate per outcome and priority, and Reset clears them.
+func TestFlowControlWaitTotals(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	ctx := context.Background()
+	before := time.Now()
+	RecordFlowControlRequestQueueDuration(ctx, "f", "60", "Dispatched", "pool", "m", "m", 2*time.Second)
+	RecordFlowControlRequestQueueDuration(ctx, "g", "60", "Dispatched", "pool", "m", "m", 4*time.Second)
+	RecordFlowControlRequestQueueDuration(ctx, "f", "60", "EvictedTTL", "pool", "m", "m", time.Second)
+	RecordFlowControlRequestQueueDuration(ctx, "f", "x", "Dispatched", "pool", "m", "m", time.Second)
+
+	got := FlowControlWaitTotalsByPriority("Dispatched")
+	require.Len(t, got, 1, "other outcomes and non-numeric priorities are not counted")
+	require.InDelta(t, 6, got[60].Sum, 1e-9)
+	require.Equal(t, uint64(2), got[60].Count)
+	require.False(t, got[60].Last.Before(before))
+	require.True(t, FlowControlWaitTotalsByPriority("EvictedTTL")[60].Last.IsZero(), "only a dispatch sets Last")
+
+	Reset()
+	require.Empty(t, FlowControlWaitTotalsByPriority("Dispatched"))
+}
+
+// TestFlowControlReplicasGauges: Record sets the three gauges of a band and Delete removes only that band's.
+func TestFlowControlReplicasGauges(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	RecordFlowControlReplicas("60", "pool", 7, 2.5, 100)
+	RecordFlowControlReplicas("0", "pool", 1, 0, 0)
+	DeleteFlowControlReplicas("0", "pool")
+
+	for gauge, want := range map[*prometheus.GaugeVec]float64{
+		llmdFlowControlReplicasQueueSize: 7, llmdFlowControlReplicasRecentWait: 2.5, llmdFlowControlReplicasLastDispatch: 100,
+	} {
+		require.Equal(t, 1, promtestutil.CollectAndCount(gauge), "only band 60 is left")
+		require.Equal(t, want, promtestutil.ToFloat64(gauge.WithLabelValues("60", "pool")))
+	}
+}
+
+func TestDeleteSchedulerAttemptsEndpoint_EmptyLabelsKeepSharedSeries(t *testing.T) {
+	Register()
+	Reset()
+	RecordSchedulerAttempt(errors.New("no endpoints"), "modelA", nil)
+	RecordSchedulerAttempt(nil, "modelB", nil)
+
+	DeleteSchedulerAttemptsEndpoint("", "", "")
+
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdSchedulerAttemptsTotal))
 }

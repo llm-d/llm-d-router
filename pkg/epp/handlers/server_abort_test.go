@@ -34,6 +34,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 // mockProcessServer implements ExternalProcessor_ProcessServer for testing.
@@ -113,6 +114,42 @@ func TestUpdateStateAndSendIfNeeded_Evicted(t *testing.T) {
 	}
 }
 
+func TestUpdateStateAndSendIfNeeded_EvictedCarriesRequestID(t *testing.T) {
+	t.Parallel()
+	srv := &mockProcessServer{}
+
+	reqCtx := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Request: &requestcontrol.Request{},
+		},
+		requestState: requestEvicted,
+		xRequestID:   "req-1",
+	}
+
+	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
+	require.Len(t, srv.sentResponses, 1)
+	assert.Equal(t, `{"error":{"message":"request evicted by flow control (request_id: req-1)","type":"rate_limit_error","code":429}}`,
+		string(srv.sentResponses[0].GetImmediateResponse().GetBody()))
+}
+
+func TestUpdateStateAndSendIfNeeded_EvictedReplacesInvalidRequestID(t *testing.T) {
+	t.Parallel()
+	srv := &mockProcessServer{}
+
+	reqCtx := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Request: &requestcontrol.Request{ID: "epp-1"},
+		},
+		requestState: requestEvicted,
+		xRequestID:   "bad id <script>",
+	}
+
+	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
+	require.Len(t, srv.sentResponses, 1)
+	assert.Equal(t, `{"error":{"message":"request evicted by flow control (request_id: epp-1)","type":"rate_limit_error","code":429}}`,
+		string(srv.sentResponses[0].GetImmediateResponse().GetBody()))
+}
+
 func TestUpdateStateAndSendIfNeeded_NotEvicted(t *testing.T) {
 	t.Parallel()
 	srv := &mockProcessServer{}
@@ -132,11 +169,19 @@ func TestTerminationCause(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		state  streamRequestState
-		ctxErr error
-		want   fwkrh.TerminationCause
+		name     string
+		state    streamRequestState
+		answered bool
+		ctxErr   error
+		want     fwkrh.TerminationCause
 	}{
+		{
+			name:     "a delivered answer is answered",
+			state:    requestReceived,
+			answered: true,
+			ctxErr:   context.Canceled,
+			want:     fwkrh.TerminationCauseAnswered,
+		},
 		{
 			name:   "evicted outranks a cancelled context",
 			state:  requestEvicted,
@@ -170,7 +215,7 @@ func TestTerminationCause(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			reqCtx := &RequestContext{requestState: tt.state}
+			reqCtx := &RequestContext{requestState: tt.state, answered: tt.answered}
 			assert.Equal(t, tt.want, terminationCause(reqCtx, tt.ctxErr))
 		})
 	}
@@ -267,8 +312,16 @@ func TestGRPCStatusFromHeaders(t *testing.T) {
 				}}
 			}
 
-			assert.Equal(t, tt.want, grpcStatusFromHeaders(headers))
-			assert.Equal(t, "", grpcStatusFromHeaders(nil))
+			r := &requestcontrol.Response{}
+			var in inboundResponse
+			meta := in.populate(r, &extProcPb.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: headers,
+			}, logr.Discard())
+			assert.Equal(t, tt.want, meta.grpcStatus)
+
+			nilResp := &requestcontrol.Response{}
+			var nilIn inboundResponse
+			assert.Empty(t, nilIn.populate(nilResp, nil, logr.Discard()).grpcStatus)
 		})
 	}
 }

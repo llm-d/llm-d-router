@@ -29,6 +29,8 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // usageCapturingDirector records the usage the response carried when it ends.
@@ -37,7 +39,7 @@ type usageCapturingDirector struct {
 	usage fwkrequest.Usage
 }
 
-func (d *usageCapturingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *usageCapturingDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if endOfStream {
 		d.usage = reqCtx.Usage
 	}
@@ -101,7 +103,7 @@ func TestProcessDropsRequestedUsageFrame(t *testing.T) {
 				}})
 			}
 			director := &usageCapturingDirector{mockDirector: mockDirector{stream: true, usageRequested: tt.requested}}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
 
 			var forwarded []byte

@@ -22,7 +22,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"regexp"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -35,18 +34,13 @@ import (
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
-
-// validRequestID bounds a client-supplied x-request-id to alphanumerics and
-// dashes, at most 128 characters. handleInference replaces a header that fails
-// the match with a generated UUID before it reaches error responses; the
-// request-logging middleware redacts it. This keeps attacker-controlled content
-// out of both surfaces.
-var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
 
 func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	receivedAt := time.Now()
@@ -74,12 +68,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	var parseDuration time.Duration
 	var stream bool
 	var reqCtx *pipeline.RequestContext
+	var viaLoopback bool
+	var logger logr.Logger
 	defer func() {
-		// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
-		// below; recovering here records the panic under error_code=internal
-		// and re-panics so chi Recoverer at the server edge still answers 500.
 		r := recover()
-		if r != nil {
+		if viaLoopback && r == http.ErrAbortHandler {
+			// ReverseProxy aborts a partial response without calling ErrorHandler.
+			logger.Error(http.ErrAbortHandler, "frontend response interrupted", "status", cw.status, "bytesWritten", cw.BytesWritten())
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
+		} else if r != nil {
+			// A pipeline panic bypasses the err-branch call to IncRequestErrorTotal
+			// below; recovering here records the panic under error_code=internal
+			// and re-panics so chi Recoverer at the server edge still answers 500.
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
 		}
 		coordmetrics.IncRequestTotal(model)
@@ -116,7 +116,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
@@ -126,7 +126,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	// is logged.
 	reject := func(status int, msg string) {
 		reqLog.V(logutil.DEFAULT).Info("request rejected", "status", status, "route", route)
-		rejectInference(reqLog, cw, apiType, status, fmt.Sprintf("%s (request_id: %s)", msg, requestID))
+		rejectInference(reqLog, cw, apiType, status, reqcommon.WithRequestID(msg, requestID))
 	}
 
 	var err error
@@ -155,9 +155,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	// Not every step rebuilds the body, so client copies of router-owned
 	// fields are dropped once here unless the coordinator trusts its caller.
+	textRoute := reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt])
 	var droppedFields []string
 	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
-		if reqcommon.IsExternalTextRoute(apiType, parsed[reqcommon.FieldPrompt]) {
+		if textRoute {
 			if found := reqcommon.FindExternalTextFields(parsed); len(found) > 0 {
 				if s.bodyFieldsSanitizationPolicy == reqcommon.BodyFieldsSanitizationPolicyReject {
 					coordmetrics.IncBodyFieldsSanitized(route, metricsutil.SanitizeActionRejected)
@@ -222,6 +223,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	headers := r.Header.Clone()
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
+	headers.Del(reqcommon.RenderFingerprintHeaderKey)
+	// SGLang prefers this header over routed_dp_rank, so both use the same trust policy.
+	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		headers.Del(routing.DataParallelRankHeader)
+	}
 
 	reqCtx = &pipeline.RequestContext{
 		RequestID:        requestID,
@@ -258,7 +264,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	logger := ctrl.Log.WithName("handler").WithValues(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
+	logger = ctrl.Log.WithName("handler").WithValues(reqcommon.RequestIDHeaderKey, reqCtx.RequestID)
 	ctx := log.IntoContext(r.Context(), logger)
 	ctx = tracing.LoggerWithSpanContext(ctx, trace.SpanFromContext(ctx))
 
@@ -274,6 +280,24 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
+
+	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	if viaLoopback {
+		s.forwardToFrontend(ctx, r, reqCtx)
+		if cw.transportErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Error(cw.transportErr, "frontend request failed")
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeUpstreamTransport)
+			rejectInference(logger, cw, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID))
+		} else if cw.status >= http.StatusBadRequest {
+			err := &pipeline.UpstreamError{Step: "frontend", StatusCode: cw.status}
+			logger.Error(err, "frontend request failed")
+			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		}
+		return
+	}
 
 	if err := s.pipeline.Execute(ctx, reqCtx); err != nil {
 		if pipeline.IsClientCancellation(ctx, err) {
@@ -386,11 +410,11 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
-		return http.StatusBadRequest, fmt.Sprintf("bad request (request_id: %s)", requestID)
+		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
-		return http.StatusServiceUnavailable, fmt.Sprintf("%s service unavailable (request_id: %s)", upstream.Step, requestID)
+		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
 	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
@@ -403,9 +427,9 @@ func classifyPipelineError(err error, requestID string) (int, string) {
 // when the body has none.
 func upstreamRejectionMessage(upstream *pipeline.UpstreamError, requestID string) string {
 	if msg := reqcommon.APIErrorMessage([]byte(upstream.Body)); msg != "" {
-		return fmt.Sprintf("%s (request_id: %s)", msg, requestID)
+		return reqcommon.WithRequestID(msg, requestID)
 	}
-	return fmt.Sprintf("%s rejected the request: HTTP %d (request_id: %s)", upstream.Step, upstream.StatusCode, requestID)
+	return reqcommon.WithRequestID(fmt.Sprintf("%s rejected the request: HTTP %d", upstream.Step, upstream.StatusCode), requestID)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

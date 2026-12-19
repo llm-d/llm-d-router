@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
@@ -148,7 +149,6 @@ outer:
 func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	groups := map[string][]*entry{}
 	order := []string{}
-	var replicas []fwksched.Endpoint
 	for _, e := range entries {
 		key := groupKey(e.hashes)
 		if key == "" {
@@ -158,17 +158,17 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			order = append(order, key)
 		}
 		groups[key] = append(groups[key], e)
-		if replicas == nil {
-			replicas = e.pods
-		}
-	}
-	if len(replicas) == 0 {
-		return
 	}
 
 	shared := sharedPrefixKeys(groups, order, minColocateBlocks)
 	var groupUnits, singleUnits []string
 	counts := map[string]int{} // prefix-block count per placed unit, computed once
+	// Screeners narrow candidates per request, so a unit is split into parts
+	// whose members share a candidate, and each part is placed only on those.
+	// The fair share spans the candidates of every part.
+	parts := map[string][]unitPart{}
+	var replicas []fwksched.Endpoint
+	seen := map[fwkdl.ID]bool{}
 	for _, key := range order {
 		switch {
 		case len(groups[key]) >= 2:
@@ -179,8 +179,17 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			continue
 		}
 		counts[key] = totalBlocks(groups[key][0].hashes)
+		parts[key] = splitByReach(groups[key])
+		for _, part := range parts[key] {
+			for _, r := range part.pods {
+				if id := r.GetMetadata().ID; !seen[id] {
+					seen[id] = true
+					replicas = append(replicas, r)
+				}
+			}
+		}
 	}
-	if len(groupUnits) == 0 && len(singleUnits) == 0 {
+	if len(replicas) == 0 {
 		return
 	}
 
@@ -207,11 +216,51 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	// Groups first, then prefix-sharing singletons: same order as before, without
 	// allocating a combined slice.
 	for _, key := range groupUnits {
-		placeGroup(groups[key], replicas, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		perReplica := map[string]int{} // shared by the unit's parts so they share k
+		for _, part := range parts[key] {
+			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
+		}
 	}
 	for _, key := range singleUnits {
-		placeGroup(groups[key], replicas, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		perReplica := map[string]int{} // shared by the unit's parts so they share k
+		for _, part := range parts[key] {
+			placeGroup(part.members, part.pods, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
+		}
 	}
+}
+
+// unitPart is a set of a unit's members with the same candidate endpoints.
+type unitPart struct {
+	key     string // the sorted candidate IDs
+	members []*entry
+	pods    []fwksched.Endpoint
+}
+
+// splitByReach groups a unit's members by their exact candidate set. Parts are
+// ordered narrowest first (ties by candidates), so a narrowed member takes its
+// few endpoints before members that can go elsewhere fill them, and the result
+// does not depend on arrival order.
+func splitByReach(members []*entry) []unitPart {
+	var parts []unitPart
+	index := map[string]int{}
+	for _, m := range members {
+		ids := make([]string, len(m.pods))
+		for i, p := range m.pods {
+			ids[i] = p.GetMetadata().ID.String()
+		}
+		slices.Sort(ids)
+		key := strings.Join(ids, "\x00")
+		if i, ok := index[key]; ok {
+			parts[i].members = append(parts[i].members, m)
+			continue
+		}
+		index[key] = len(parts)
+		parts = append(parts, unitPart{key: key, members: []*entry{m}, pods: m.pods})
+	}
+	slices.SortFunc(parts, func(a, b unitPart) int {
+		return cmp.Or(cmp.Compare(len(a.pods), len(b.pods)), cmp.Compare(a.key, b.key))
+	})
+	return parts
 }
 
 // sortByPrefixLen orders keys by descending prefix-block count (stable).
@@ -225,8 +274,9 @@ func sortByPrefixLen(keys []string, counts map[string]int) {
 // request). The first (primary) replica is chosen with the inter-unit prefix
 // preference bounded by the fair-share cap; remaining samples (when k caps the
 // group) spill to least-loaded replicas. The unit's blocks are then recorded so
-// later units can match against it.
-func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load map[string]int, byTokens bool) {
+// later units can match against it. perReplica counts the unit's requests
+// already on each replica, across all of its parts.
+func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load, perReplica map[string]int, byTokens bool) {
 	if len(replicas) == 0 {
 		return
 	}
@@ -241,7 +291,6 @@ func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBl
 		matches = idx.longestPrefix(hashes)
 	}
 
-	perReplica := map[string]int{} // requests of this unit already on a replica
 	i := 0
 	for i < len(members) {
 		target := pickReplica(replicas, perReplica, k, load, matches, minColocateBlocks, maxShare, preferMatch)

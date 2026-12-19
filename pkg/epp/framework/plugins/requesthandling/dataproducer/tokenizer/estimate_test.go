@@ -50,10 +50,399 @@ func hashTokens(t []uint32) uint64 {
 	return xxhash.Sum64(unsafe.Slice((*byte)(unsafe.Pointer(&t[0])), len(t)*4)) //#nosec G103 -- mirrors HashBlock's production reinterpretation, length guarded above
 }
 
+// referencePack packs raw into little-endian tokens one 4-byte group at a time,
+// the encoding the estimate backend's cache keys depend on. It shares no code
+// with the streaming packer, so the tests can compare the two against it.
+func referencePack(raw []byte) []uint32 {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]uint32, (len(raw)+fwkrequest.BytesPerToken-1)/fwkrequest.BytesPerToken)
+	for i := range out {
+		var group [fwkrequest.BytesPerToken]byte
+		copy(group[:], raw[i*fwkrequest.BytesPerToken:])
+		out[i] = binary.LittleEndian.Uint32(group[:])
+	}
+	return out
+}
+
 func TestPackBytes(t *testing.T) {
 	assert.Nil(t, PackBytes(nil))
 	assert.Equal(t, []uint32{0x64636261}, PackBytes([]byte("abcd")))
 	assert.Equal(t, []uint32{0x64636261, 0x65}, PackBytes([]byte("abcde")), "tail is zero-padded")
+	for _, raw := range [][]byte{{}, []byte("a"), []byte("abcd"), []byte("abcde"), []byte("日本語")} {
+		assert.Equal(t, referencePack(raw), PackBytes(raw), "PackBytes(%q)", raw)
+	}
+}
+
+// TestPackString_MatchesReferencePack asserts the string path produces exactly
+// the tokens the byte path produces, including the zero-padded tail, so a
+// prompt packed either way gets the same cache keys.
+func TestPackString_MatchesReferencePack(t *testing.T) {
+	assert.Nil(t, PackString(""))
+	for _, s := range []string{
+		"a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+		"the quick brown fox jumps over!!",
+		"", "\x00", "\x00\x00\x00\x00", "héllo wörld", "日本語のテキスト",
+		strings.Repeat("x", 1000), strings.Repeat("x", 1001),
+	} {
+		assert.Equal(t, referencePack([]byte(s)), PackString(s), "PackString(%q)", s)
+	}
+}
+
+// TestPackString_KeyPreserving asserts the string path keeps the scorer's cache
+// keys, the property TestPackBytes_KeyPreserving pins for the byte path.
+func TestPackString_KeyPreserving(t *testing.T) {
+	s := "the quick brown fox jumps over!!" // len 32, 4-byte aligned
+	require.Zero(t, len(s)%fwkrequest.BytesPerToken, "fixture must be %d-byte aligned, got len %d", fwkrequest.BytesPerToken, len(s))
+	tokens := PackString(s)
+	require.Len(t, tokens, len(s)/fwkrequest.BytesPerToken)
+	assert.Equal(t, xxhash.Sum64String(s), hashTokens(tokens), "packed-token hash != string hash; estimate path is not key-preserving")
+}
+
+// FuzzPackString asserts every input packs to the same tokens the reference
+// encoder produces and never panics on a length the tail path has not seen.
+func FuzzPackString(f *testing.F) {
+	for _, s := range []string{"", "a", "abcd", "abcde", "日本語"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		require.Equal(t, referencePack([]byte(s)), PackString(s), "PackString(%q)", s)
+	})
+}
+
+// TestTokenPacker_SplitWrites asserts that writing a stream in pieces packs to
+// the tokens of the same bytes written at once. A token that spans two writes
+// is the case the packer's tail buffer exists for: role, text, and placeholder
+// tokens all meet at boundaries the stream does not control.
+func TestTokenPacker_SplitWrites(t *testing.T) {
+	const whole = "the quick brown fox jumps over the lazy dog"
+	want := referencePack([]byte(whole))
+	for split := 0; split <= len(whole); split++ {
+		var p tokenPacker
+		p.WriteString(whole[:split])
+		p.WriteString(whole[split:])
+		assert.Equal(t, want, p.Finish(), "string split at %d", split)
+
+		p = tokenPacker{}
+		p.WriteBytes([]byte(whole[:split]))
+		p.WriteBytes([]byte(whole[split:]))
+		assert.Equal(t, want, p.Finish(), "byte split at %d", split)
+
+		p = tokenPacker{}
+		p.WriteString(whole[:split])
+		p.WriteBytes([]byte(whole[split:]))
+		assert.Equal(t, want, p.Finish(), "mixed split at %d", split)
+	}
+}
+
+// TestTokenPacker_AlignPadsTail asserts Align finishes a short tail as one
+// zero-padded token and reports the offset the next token lands on, the
+// contract the multimodal placeholder offsets rely on.
+func TestTokenPacker_AlignPadsTail(t *testing.T) {
+	var p tokenPacker
+	p.WriteString("abcdab")
+	assert.Equal(t, 2, p.Align(), "offset is the token count the padding leaves, where the next token lands")
+	assert.Equal(t, []uint32{0x64636261, 0x6261}, p.Finish(), "the short tail is one zero-padded token")
+
+	p = tokenPacker{}
+	p.AppendToken(0x7f, 2)
+	assert.Equal(t, 2, p.Align(), "a token boundary needs no padding")
+	p.WriteString("abcd")
+	assert.Equal(t, []uint32{0x7f, 0x7f, 0x64636261}, p.Finish())
+}
+
+// packedSink keeps the packer results alive so the compiler cannot elide the
+// allocation an allocation test counts.
+var packedSink []uint32
+
+// sizeBaseline counts what reserving bytes for a stream costs, which is the
+// floor a walk that writes them along it can pay. Tests compare against it
+// rather than against 1: under -race every allocation is counted twice, so a
+// fixed count would be wrong there while an extra grow is still an extra count.
+func sizeBaseline(bytes int) float64 {
+	return testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		p.Grow(bytes)
+		packedSink = p.Finish()
+	})
+}
+
+// TestTokenPacker_ReservesTail writes into a packer that was not sized first:
+// the token a partial tail needs is reserved by the write that creates the tail,
+// so Finish pads in place instead of copying the tokens already written. A grow
+// that reserves only the whole tokens is short by one for these lengths, which a
+// size class does not round up to a spare token.
+func TestTokenPacker_ReservesTail(t *testing.T) {
+	for _, n := range []int{1025, 1026, 1027, 1153, 1<<20 + 1, 1<<20 + 2, 1<<20 + 3} {
+		s := strings.Repeat("x", n)
+		raw := []byte(s)
+		want := (n + fwkrequest.BytesPerToken - 1) / fwkrequest.BytesPerToken
+		baseline := sizeBaseline(n)
+
+		allocs := testing.AllocsPerRun(3, func() {
+			var p tokenPacker
+			p.WriteString(s)
+			packedSink = p.Finish()
+		})
+		assert.Equal(t, baseline, allocs, "WriteString of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "WriteString of %d bytes", n)
+
+		allocs = testing.AllocsPerRun(3, func() {
+			var p tokenPacker
+			p.WriteBytes(raw)
+			packedSink = p.Finish()
+		})
+		assert.Equal(t, baseline, allocs, "WriteBytes of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "WriteBytes of %d bytes", n)
+
+		// A write that has to flush the tail of an earlier write reserves the
+		// token the flush lands on as well.
+		for _, head := range []int{1, 2, 3} {
+			allocs = testing.AllocsPerRun(3, func() {
+				var p tokenPacker
+				p.WriteString(s[:head])
+				p.WriteString(s[head:])
+				packedSink = p.Finish()
+			})
+			assert.Equal(t, baseline, allocs, "WriteString of %d bytes after %d", n, head)
+			require.Equal(t, referencePack(raw), packedSink, "split at %d of %d bytes", head, n)
+		}
+	}
+}
+
+// TestPackString_UnalignedTailIsOneAllocation covers the tail the whole-token
+// loop leaves behind: a prompt whose length is not a multiple of BytesPerToken
+// still needs its padded token, and a grow that reserves only the whole tokens
+// makes Finish copy the entire result. The prompt sizes are the ones a size
+// class does not round up to a spare token, so an undersized grow shows as a
+// second allocation rather than hiding in slack.
+func TestPackString_UnalignedTailIsOneAllocation(t *testing.T) {
+	for _, n := range []int{1025, 1026, 1027, 1153, 1<<20 + 1, 1<<20 + 2, 1<<20 + 3} {
+		s := strings.Repeat("x", n)
+		raw := []byte(s)
+		want := (n + fwkrequest.BytesPerToken - 1) / fwkrequest.BytesPerToken
+		baseline := sizeBaseline(n)
+
+		// The closure holds the packer alone: an assertion inside it would count
+		// the allocations the assertion makes.
+		allocs := testing.AllocsPerRun(3, func() { packedSink = PackString(s) })
+		assert.Equal(t, baseline, allocs, "PackString of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "PackString of %d bytes", n)
+
+		allocs = testing.AllocsPerRun(3, func() { packedSink = PackBytes(raw) })
+		assert.Equal(t, baseline, allocs, "PackBytes of %d bytes packs in one allocation", n)
+		require.Len(t, packedSink, want, "PackBytes of %d bytes", n)
+	}
+}
+
+// TestChatCompletions_OneAllocation asserts a conversation's tokens are one
+// allocation, the property a length pre-pass buys: grown per write instead, the
+// slice reallocates and copies the tokens already written, so a text-only chat
+// allocates its tokens twice over.
+func TestChatCompletions_OneAllocation(t *testing.T) {
+	const messages = 40
+	b := estimateBackend{}
+	text := strings.Repeat("the quick brown fox ", 64<<10/20/messages)
+	chat := &fwkrequest.ChatCompletionsRequest{Messages: make([]fwkrequest.Message, messages)}
+	for i := range chat.Messages {
+		chat.Messages[i] = fwkrequest.Message{
+			Role:    "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
+		}
+	}
+	allocs := testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		_ = b.chatCompletions(&p, chat, mmMetadata{})
+		packedSink = p.Finish()
+	})
+	packed := len(packedSink) // sizeBaseline runs the packer again below
+	assert.Equal(t, sizeBaseline(chatTextBytes(chat.Messages)), allocs,
+		"a text-only chat packs in one allocation")
+	require.Positive(t, packed)
+
+	msgs := &fwkrequest.MessagesRequest{Messages: make([]fwkrequest.AnthropicMessage, messages)}
+	for i := range msgs.Messages {
+		msgs.Messages[i] = fwkrequest.AnthropicMessage{
+			Role:    "user",
+			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
+		}
+	}
+	allocs = testing.AllocsPerRun(3, func() {
+		var p tokenPacker
+		_ = b.messages(&p, msgs)
+		packedSink = p.Finish()
+	})
+	packed = len(packedSink)
+	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages)), allocs,
+		"a text-only messages request packs in one allocation")
+	require.Positive(t, packed)
+}
+
+// TestTextBytes_CoversTextFields asserts the size pass sums exactly the text
+// the two walks write as plain strings or raw JSON. Multimodal assets and
+// object-valued tool arguments are excluded on purpose: they grow the packer
+// when written, and counting them here would repeat the marshal or the media
+// decode the walk already pays for once.
+func TestTextBytes_CoversTextFields(t *testing.T) {
+	const text = "the quick brown fox jumps over the lazy dog"
+	const args = `{"city":"Paris"}`
+	msgs := []fwkrequest.Message{
+		{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: reqcommon.PartTypeText, Text: text},
+			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+		}}},
+		{Role: "assistant", Content: fwkrequest.Content{Raw: text}, ToolCalls: []any{
+			map[string]any{"function": map[string]any{"name": "get_weather", "arguments": args}},
+			map[string]any{"function": map[string]any{"name": "get_time", "arguments": map[string]any{"zone": "UTC"}}},
+		}},
+	}
+	// role + text part of msg 1; role + raw content + tool name and string
+	// arguments of msg 2. The image block and the object arguments are skipped.
+	wantChat := len("user") + len(text) + len("assistant") + len(text) + len("get_weather") + len(args) + len("get_time")
+	assert.Equal(t, wantChat, chatTextBytes(msgs))
+
+	anthropic := []fwkrequest.AnthropicMessage{
+		{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+			{Type: reqcommon.PartTypeText, Text: text},
+			{Type: blockTypeThinking, Thinking: text},
+			{Type: blockTypeToolUse, ID: "toolu_1", Name: "get_weather", Input: json.RawMessage(args)},
+		}}},
+		{Role: "assistant", Content: fwkrequest.AnthropicContent{Raw: text}},
+	}
+	// role + text + thinking + tool_use ID/Name/Input of msg 1; role + raw of msg 2.
+	wantMessages := len("user") + len(text) + len(text) + len("toolu_1") + len("get_weather") + len(args) + len("assistant") + len(text)
+	assert.Equal(t, wantMessages, messagesTextBytes(anthropic))
+}
+
+// TestChatCompletions_UnalignedToolsBeforeImage pins the offset an image lands
+// on when marshaled tools leave a partial token ahead of it. The old dry-mode
+// size pass started counting at zero instead of len(tools), so Align shifted
+// by one token and the reservation came up short. The offset now comes from
+// the real stream, which referencePack computes independently.
+func TestChatCompletions_UnalignedToolsBeforeImage(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}`)}
+	rawTools, err := json.Marshal(tools)
+	require.NoError(t, err)
+	require.NotZero(t, len(rawTools)%fwkrequest.BytesPerToken, "tools must leave a partial token")
+
+	const text = "the quick brown fox jumps over the lazy dog"
+	body := &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
+		Tools: tools,
+		Messages: []fwkrequest.Message{{
+			Role: "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+				{Type: reqcommon.PartTypeText, Text: text},
+				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+			}},
+		}},
+	}}
+	tp, err := estimateBackend{}.produce(context.Background(), body)
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 1)
+	features := tp.Prompts[0].MultiModalFeatures
+	require.Len(t, features, 1)
+
+	// The image is aligned after tools + role + text; referencePack encodes
+	// those bytes whole, so its length is the offset the feature must report.
+	prefix := append(append([]byte{}, rawTools...), "user"...)
+	prefix = append(prefix, text...)
+	assert.Equal(t, len(referencePack(prefix)), features[0].Offset,
+		"unaligned tools must not shift the image offset")
+}
+
+// TestEstimateBackend_Conversations asserts a conversations request is packed
+// from the JSON encoding of its items, the one body whose prompt is a structure
+// rather than a string.
+func TestEstimateBackend_Conversations(t *testing.T) {
+	items := []fwkrequest.ConversationItem{{Type: "message"}}
+	body := &fwkrequest.InferenceRequestBody{Conversations: &fwkrequest.ConversationsRequest{Items: items}}
+	raw, err := json.Marshal(items)
+	require.NoError(t, err)
+	tp, err := estimateBackend{}.produce(context.Background(), body)
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 1)
+	assert.Equal(t, referencePack(raw), tp.Prompts[0].TokenIDs)
+}
+
+// FuzzTokenPacker asserts that any input, split at any point, packs to the
+// tokens the byte path produces for it whole.
+func FuzzTokenPacker(f *testing.F) {
+	f.Add("", uint(0))
+	f.Add("abcd", uint(2))
+	f.Add("abcde", uint(5))
+	f.Add("日本語のテキスト", uint(7))
+	f.Fuzz(func(t *testing.T, s string, split uint) {
+		at := 0
+		if len(s) > 0 {
+			at = int(split) % (len(s) + 1)
+		}
+		var p tokenPacker
+		p.WriteString(s[:at])
+		p.WriteString(s[at:])
+		require.Equal(t, referencePack([]byte(s)), p.Finish(), "split at %d of %q", at, s)
+	})
+}
+
+// BenchmarkEstimateTextPrompt measures a text prompt through produce, the path
+// a completions, embeddings, or generate request with a text input takes on the
+// estimate backend.
+func BenchmarkEstimateTextPrompt(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"4KiB", 4 << 10},
+		{"128KiB", 128 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		text := strings.Repeat("the quick brown fox ", tc.size/20)
+		body := &fwkrequest.InferenceRequestBody{Generate: &fwkrequest.GenerateRequest{Text: text}}
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkEstimateChatPrompt measures a chat-completions conversation of text
+// messages through produce. This is the path that used to grow one []byte over
+// the whole conversation and then copy it into tokens; the packer writes each
+// role and text straight into the token stream instead.
+func BenchmarkEstimateChatPrompt(b *testing.B) {
+	const messages = 40
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"4KiB", 4 << 10},
+		{"128KiB", 128 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		text := strings.Repeat("the quick brown fox ", tc.size/20/messages)
+		chat := &fwkrequest.ChatCompletionsRequest{Messages: make([]fwkrequest.Message, messages)}
+		for i := range chat.Messages {
+			chat.Messages[i] = fwkrequest.Message{
+				Role:    "user",
+				Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
+			}
+		}
+		body := &fwkrequest.InferenceRequestBody{ChatCompletions: chat}
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(text) * messages))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // TestPackBytes_KeyPreserving asserts packed-token hashing matches raw-byte
@@ -96,7 +485,7 @@ func TestEstimateBackend_GenerateTextEstimatesPseudoTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(prompt)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(prompt)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_ImagesEstimatesPromptPseudoTokens asserts an
@@ -111,7 +500,7 @@ func TestEstimateBackend_ImagesEstimatesPromptPseudoTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(prompt)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(prompt)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_ImagesIncludesNegativePrompt asserts an
@@ -124,7 +513,7 @@ func TestEstimateBackend_ImagesIncludesNegativePrompt(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a cat wearing a hat\nblurry")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a cat wearing a hat\nblurry")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_ImagesIgnoresWhitespaceOnlyNegativePrompt asserts a
@@ -135,7 +524,7 @@ func TestEstimateBackend_ImagesIgnoresWhitespaceOnlyNegativePrompt(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
 }
 
 // pngBytes encodes a width x height PNG so a captured image head carries a
@@ -175,7 +564,7 @@ func TestImagesEstimator_CapturedImageDimensionTokens(t *testing.T) {
 	assert.Equal(t, reqcommon.ModalityImage, features[0].Modality)
 	assert.Equal(t, imageTokens(128, 64), features[0].Length)
 	assert.Equal(t, strconv.FormatUint(media.Hash, 16), features[0].Hash)
-	assert.Equal(t, len(PackBytes([]byte("add a hat"))), features[0].Offset)
+	assert.Equal(t, len(referencePack([]byte("add a hat"))), features[0].Offset)
 	assert.Equal(t, features[0].Offset+features[0].Length, tp.TokenCount())
 }
 
@@ -195,7 +584,7 @@ func TestImagesEstimator_MultipleImagesSumTokens(t *testing.T) {
 	require.Len(t, tp.Prompts, 1)
 	features := tp.Prompts[0].MultiModalFeatures
 	require.Len(t, features, 2)
-	textTokens := len(PackBytes([]byte("add a hat")))
+	textTokens := len(referencePack([]byte("add a hat")))
 	assert.Equal(t, textTokens, features[0].Offset)
 	assert.Equal(t, imageTokens(128, 64), features[0].Length)
 	assert.Equal(t, strconv.FormatUint(images[0].Hash, 16), features[0].Hash)
@@ -244,7 +633,7 @@ func TestImagesEstimator_GenerationsCarriesNoFeature(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
 	assert.Empty(t, tp.Prompts[0].MultiModalFeatures)
-	assert.Equal(t, PackBytes([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a cat wearing a hat")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_AudioGenerateEstimatesPromptPseudoTokens asserts an
@@ -257,7 +646,7 @@ func TestEstimateBackend_AudioGenerateEstimatesPromptPseudoTokens(t *testing.T) 
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(prompt)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(prompt)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_AudioGenerateIncludesNegativePrompt asserts an
@@ -270,7 +659,7 @@ func TestEstimateBackend_AudioGenerateIncludesNegativePrompt(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a dog barking\nsilence")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a dog barking\nsilence")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_AudioGenerateIgnoresWhitespaceOnlyNegativePrompt
@@ -281,7 +670,7 @@ func TestEstimateBackend_AudioGenerateIgnoresWhitespaceOnlyNegativePrompt(t *tes
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("a dog barking")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("a dog barking")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechEstimatesPseudoTokens asserts TTS input text
@@ -293,7 +682,7 @@ func TestEstimateBackend_TextToSpeechEstimatesPseudoTokens(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte(input)), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte(input)), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIncludesInstructions asserts TTS
@@ -305,7 +694,7 @@ func TestEstimateBackend_TextToSpeechIncludesInstructions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello\ncheerful radio voice")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello\ncheerful radio voice")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyInstructions asserts
@@ -318,7 +707,7 @@ func TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyInstructions(t *testin
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIncludesRefText asserts a voice-cloning
@@ -331,7 +720,7 @@ func TestEstimateBackend_TextToSpeechIncludesRefText(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello\nthis is the reference clip")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello\nthis is the reference clip")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIncludesInstructionsAndRefText asserts
@@ -342,7 +731,7 @@ func TestEstimateBackend_TextToSpeechIncludesInstructionsAndRefText(t *testing.T
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello\ncheerful\nreference clip")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello\ncheerful\nreference clip")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyRefText asserts a
@@ -353,7 +742,7 @@ func TestEstimateBackend_TextToSpeechIgnoresWhitespaceOnlyRefText(t *testing.T) 
 	})
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
-	assert.Equal(t, PackBytes([]byte("hello")), tp.Prompts[0].TokenIDs)
+	assert.Equal(t, referencePack([]byte("hello")), tp.Prompts[0].TokenIDs)
 }
 
 // TestEstimateBackend_CompletionsTokenIDsPassthrough asserts token-ID completions
@@ -424,9 +813,72 @@ func TestEstimateBackend_EmbeddingsTextEstimatesPlainText(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Len(t, tp.Prompts, 1)
-			assert.Equal(t, PackBytes([]byte(tt.want)), tp.Prompts[0].TokenIDs)
+			assert.Equal(t, referencePack([]byte(tt.want)), tp.Prompts[0].TokenIDs)
 		})
 	}
+}
+
+// TestEstimateBackend_EmbeddingsMessagesMatchChat asserts each embeddings
+// conversation is estimated as its own prompt, the same way as a chat request
+// carrying that conversation, including its multimodal features.
+func TestEstimateBackend_EmbeddingsMessagesMatchChat(t *testing.T) {
+	image := []fwkrequest.Message{{
+		Role: "user",
+		Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: "text", Text: "a page"},
+			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+		}},
+	}}
+	query := []fwkrequest.Message{{Role: "query", Content: fwkrequest.Content{Raw: "what is shown"}}}
+
+	tp, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+		Embeddings: &fwkrequest.EmbeddingsRequest{Messages: fwkrequest.EmbeddingsMessages{image, query}},
+	})
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 2)
+	for i, conversation := range [][]fwkrequest.Message{image, query} {
+		chat, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: conversation},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, chat.Prompts[0], tp.Prompts[i], "conversation %d", i)
+	}
+	require.Len(t, tp.Prompts[0].MultiModalFeatures, 1)
+	assert.Equal(t, reqcommon.ModalityImage, tp.Prompts[0].MultiModalFeatures[0].Modality)
+	assert.Empty(t, tp.Prompts[1].MultiModalFeatures)
+}
+
+// TestEstimateBackend_EmbeddingsMessagesShareMMBudget asserts that batched
+// embeddings conversations share the request-wide multimodal placeholder budget
+// instead of resetting it per conversation.
+func TestEstimateBackend_EmbeddingsMessagesShareMMBudget(t *testing.T) {
+	b := estimateBackend{
+		img:         newImageEstimator(&estimateConfig{Image: &imageEstimateConfig{Mode: imageModeStatic, Static: &staticImageConfig{StaticToken: 60}}}),
+		maxMMTokens: 100,
+	}
+	conv := func(url string) []fwkrequest.Message {
+		return []fwkrequest.Message{{
+			Role: "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: url}},
+			}},
+		}}
+	}
+
+	tp, err := b.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+		Embeddings: &fwkrequest.EmbeddingsRequest{
+			Messages: fwkrequest.EmbeddingsMessages{
+				conv("https://example.com/1.png"),
+				conv("https://example.com/2.png"),
+				conv("https://example.com/3.png"),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 3)
+	assert.Equal(t, 60, tp.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, 40, tp.Prompts[1].MultiModalFeatures[0].Length)
+	assert.Equal(t, 1, tp.Prompts[2].MultiModalFeatures[0].Length)
 }
 
 // TestEstimateBackend_CompletionsDeterministic asserts the same prompt produces
@@ -560,6 +1012,32 @@ func TestEstimateBackend_ResponsesAgenticItemsCounted(t *testing.T) {
 		"summary": []any{map[string]any{"type": "summary_text", "text": long}},
 	})
 	assert.Greater(t, withSummary, empty, "reasoning summary must count toward the estimate")
+}
+
+// TestEstimateBackend_ResponsesTools checks that raw Responses tools seed the
+// prefix stream compacted, and that a literal null tools field adds nothing,
+// the same as an absent one.
+func TestEstimateBackend_ResponsesTools(t *testing.T) {
+	build := func(tools string) *fwkrequest.InferenceRequestBody {
+		return &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+			Input: "hello world",
+			Tools: json.RawMessage(tools),
+		}}
+	}
+	produce := func(tools string) []uint32 {
+		tp, err := estimateBackend{}.produce(context.Background(), build(tools))
+		require.NoError(t, err)
+		require.Len(t, tp.Prompts, 1)
+		return tp.Prompts[0].TokenIDs
+	}
+
+	none := produce("")
+	assert.Equal(t, none, produce(`null`), "null tools must not change the stream")
+	assert.Equal(t, none, produce(" null \n"), "null tools with whitespace must not change the stream")
+	compact := produce(`[{"type":"function","name":"get_weather"}]`)
+	assert.NotEqual(t, none, compact, "tools were ignored by the prefix estimator")
+	assert.Equal(t, compact, produce("[ {\"type\": \"function\",\n \"name\": \"get_weather\"} ]"),
+		"insignificant whitespace in tools must not change the stream")
 }
 
 // TestEstimateBackend_ResponsesSkipsUnrecognizedItems documents that an item
@@ -849,6 +1327,22 @@ func TestParseVideoMetadataHeaders(t *testing.T) {
 			headers: map[string]string{metadata.VideoResolutionHeaderKey: "1920x"},
 			want:    videoMetadata{},
 		},
+		{
+			name: "non-finite ignored",
+			headers: map[string]string{
+				metadata.VideoFPSHeaderKey:      "+Inf",
+				metadata.VideoDurationHeaderKey: "Inf",
+			},
+			want: videoMetadata{},
+		},
+		{
+			name: "nan and negative infinity ignored",
+			headers: map[string]string{
+				metadata.VideoFPSHeaderKey:      "NaN",
+				metadata.VideoDurationHeaderKey: "-Inf",
+			},
+			want: videoMetadata{},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, parseVideoMetadataHeaders(tc.headers))
@@ -1055,6 +1549,16 @@ func TestParseAudioMetadataHeaders(t *testing.T) {
 		{
 			name:    "non-positive ignored",
 			headers: map[string]string{metadata.AudioDurationHeaderKey: "-1"},
+			want:    audioMetadata{},
+		},
+		{
+			name:    "positive infinity ignored",
+			headers: map[string]string{metadata.AudioDurationHeaderKey: "+Inf"},
+			want:    audioMetadata{},
+		},
+		{
+			name:    "nan ignored",
+			headers: map[string]string{metadata.AudioDurationHeaderKey: "NaN"},
 			want:    audioMetadata{},
 		},
 	} {
@@ -1320,7 +1824,7 @@ func TestTranscriptionsEstimator_WAVDuration(t *testing.T) {
 	assert.Equal(t, reqcommon.ModalityAudio, features[0].Modality)
 	assert.Equal(t, audioTokens(1.5), features[0].Length)
 	assert.Equal(t, strconv.FormatUint(media.Hash, 16), features[0].Hash)
-	assert.Equal(t, len(PackBytes([]byte("hint"))), features[0].Offset)
+	assert.Equal(t, len(referencePack([]byte("hint"))), features[0].Offset)
 	assert.Equal(t, features[0].Offset+features[0].Length, tp.TokenCount())
 }
 
@@ -1335,7 +1839,7 @@ func TestTranscriptionsEstimator_Hotwords(t *testing.T) {
 
 	features := tp.Prompts[0].MultiModalFeatures
 	require.Len(t, features, 1)
-	assert.Equal(t, len(PackBytes([]byte("hint\nllm-d router"))), features[0].Offset)
+	assert.Equal(t, len(referencePack([]byte("hint\nllm-d router"))), features[0].Offset)
 }
 
 // TestTranscriptionsEstimator_NonWAVUsesByteRate asserts an uploaded file that
@@ -1456,7 +1960,7 @@ func TestEstimateBackend_MessagesDeterministic(t *testing.T) {
 // before the system message, so requests sharing tools but differing in system
 // share their leading tokens.
 func TestEstimateBackend_ChatToolsBeforeSystem(t *testing.T) {
-	tools := []any{map[string]any{"name": "search_for_long_enough_byte_segment_for_this_ordering_test"}}
+	tools := []json.RawMessage{json.RawMessage(`{"name":"search_for_long_enough_byte_segment_for_this_ordering_test"}`)}
 	toolsJSON, err := json.Marshal(tools)
 	require.NoError(t, err)
 	// -1 skips the token straddling the tools/system byte boundary.
@@ -1514,7 +2018,7 @@ func TestEstimateBackend_MessagesToolsBeforeSystem(t *testing.T) {
 // TestEstimateBackend_ChatToolsAffectPrefix asserts the tools list participates
 // in the prefix stream so distinct tool sets do not collide on the same key.
 func TestEstimateBackend_ChatToolsAffectPrefix(t *testing.T) {
-	chat := func(tools []any) *fwkrequest.InferenceRequestBody {
+	chat := func(tools []json.RawMessage) *fwkrequest.InferenceRequestBody {
 		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello world"}}},
 			Tools:    tools,
@@ -1522,17 +2026,11 @@ func TestEstimateBackend_ChatToolsAffectPrefix(t *testing.T) {
 	}
 	noTools, err := estimateBackend{}.produce(context.Background(), chat(nil))
 	require.NoError(t, err)
-	weather := []any{map[string]any{
-		"type":     "function",
-		"function": map[string]any{"name": "get_weather"},
-	}}
+	weather := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"get_weather"}}`)}
 	withTools, err := estimateBackend{}.produce(context.Background(), chat(weather))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(noTools.Prompts[0].TokenIDs), hashTokens(withTools.Prompts[0].TokenIDs), "tools list was ignored by the prefix estimator")
-	stock := []any{map[string]any{
-		"type":     "function",
-		"function": map[string]any{"name": "get_stock_price"},
-	}}
+	stock := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"get_stock_price"}}`)}
 	otherTools, err := estimateBackend{}.produce(context.Background(), chat(stock))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(withTools.Prompts[0].TokenIDs), hashTokens(otherTools.Prompts[0].TokenIDs), "different tools lists produced identical tokens")

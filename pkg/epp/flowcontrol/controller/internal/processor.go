@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,31 @@ import (
 // maxCleanupWorkers caps the number of concurrent workers for background cleanup tasks. This prevents the processor
 // from overwhelming the Go scheduler with too many goroutines.
 const maxCleanupWorkers = 4
+
+// maxDispatchesPerTick bounds how many dispatch steps a single burst-drain tick can execute,
+// capping burst throughput at 8,000 dispatches/s at the 1ms tick interval. Requests dispatched in
+// one tick are scheduled against the same per-endpoint in-flight counts, so the cap also bounds
+// how many of them can land on one endpoint before PreRequest publishes their load.
+const maxDispatchesPerTick = 8
+
+// burstDrainTimeBudget ends a burst once the steps run so far have taken this long, so a burst
+// leaves part of each 1ms tick for ctx.Done(), enqueueChan, priority-band updates, and registry
+// GC. Step cost grows with the number of endpoints the saturation detector scans, so on large
+// pools this budget, not maxDispatchesPerTick, sets the burst size. The step that crosses the
+// budget completes, so a burst can overrun it by one step, and every burst runs at least one step.
+const burstDrainTimeBudget = 500 * time.Microsecond
+
+type dispatchStepOutcome uint8
+
+const (
+	// dispatchStepBlocked indicates the pool is saturated or no band yielded an item.
+	dispatchStepBlocked dispatchStepOutcome = iota
+	// dispatchStepProgressed indicates an already-finalized (zombie) or concurrently swept head
+	// item was cleared without dispatching, so the band may still hold live items behind it.
+	dispatchStepProgressed
+	// dispatchStepDispatched indicates an item was dispatched to downstream scheduling.
+	dispatchStepDispatched
+)
 
 // ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
@@ -74,6 +100,8 @@ type Processor struct {
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
+	burstDrain           bool
+	requiredStages       []string
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -124,9 +152,10 @@ type Processor struct {
 	dropCounts [types.NumQueueOutcomes]atomic.Uint64
 }
 
-// regimeSample is one observation of the unavailability regime: whether the candidate pool was empty, and when that
-// answer last changed. The two travel together because a reader that mixed an emptiness from one observation with a
-// timestamp from another would charge queue wait against the wrong regime.
+// regimeSample is one observation of the unavailability regime: whether the candidate pool was empty or had no
+// endpoints for a required stage (flowcontrol.RequiredStagesDetector), and when that answer last changed. The two
+// travel together because a reader that mixed an emptiness from one observation with a timestamp from another would
+// charge queue wait against the wrong regime.
 type regimeSample struct {
 	empty bool
 	// since is the wall-clock time at which empty last changed value, or the zero time if it has never changed.
@@ -155,6 +184,8 @@ func NewProcessor(
 		registryBackground:   registryBackground,
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
+		burstDrain:           reservationsBoundSaturation(saturationDetector),
+		requiredStages:       requiredStages(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -282,7 +313,11 @@ func (p *Processor) Run(ctx context.Context) {
 			p.enqueue(item)
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
 		case <-dispatchTicker.C():
-			p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			if p.burstDrain {
+				p.drainBurst(ctx)
+			} else {
+				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			}
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -488,6 +523,41 @@ func (p *Processor) recordCapacityUtilization() {
 	}
 }
 
+// drainBurst dispatches queued items in a bounded burst within a single dispatch tick. It continues past
+// finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
+// saturation, empty queues, pending arrivals on enqueueChan, context cancellation, or once the
+// burst has run for burstDrainTimeBudget.
+func (p *Processor) drainBurst(ctx context.Context) {
+	start := p.clock.Now()
+	for range maxDispatchesPerTick {
+		if ctx.Err() != nil {
+			return
+		}
+		if p.dispatchStep(ctx) == dispatchStepBlocked {
+			return
+		}
+		if len(p.enqueueChan) > 0 {
+			return
+		}
+		if p.clock.Since(start) >= burstDrainTimeBudget {
+			return
+		}
+	}
+}
+
+func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
+	bounded, ok := sd.(flowcontrol.ReservationBoundedDetector)
+	return ok && bounded.ReservationsBoundSaturation()
+}
+
+// requiredStages returns the stages sd declares through flowcontrol.RequiredStagesDetector, or nil.
+func requiredStages(sd flowcontrol.SaturationDetector) []string {
+	if required, ok := sd.(flowcontrol.RequiredStagesDetector); ok {
+		return required.RequiredStages()
+	}
+	return nil
+}
+
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
 // order chosen by the BandSelectionPolicy. It applies the configured policies for each band to select an item
 // and then attempts to dispatch it. It returns true if an item was successfully dispatched, and false
@@ -501,17 +571,16 @@ func (p *Processor) recordCapacityUtilization() {
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
 func (p *Processor) dispatchCycle(ctx context.Context) bool {
+	return p.dispatchStep(ctx) == dispatchStepDispatched
+}
+
+func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	dispatchCycleStart := p.clock.Now()
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
 
 	pool := p.endpointCandidates.Locate(ctx, nil)
-
-	// Run is the sole writer, so the load and the store cannot interleave with another write.
-	if empty := len(pool) == 0; empty != p.regime.Load().empty {
-		p.regime.Store(&regimeSample{empty: empty, since: p.clock.Now()})
-	}
 
 	prefill, decode, interleaved := partitionEndpoints(pool)
 
@@ -521,6 +590,7 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	decode = append(decode, interleaved...)
 
 	saturation := -1.0
+	unavailable := len(pool) == 0
 	for _, part := range []struct {
 		name      string
 		endpoints []fwkdl.Endpoint
@@ -533,6 +603,11 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
 			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
+			if len(pool) > 0 && slices.Contains(p.requiredStages, part.name) {
+				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
+				unavailable = true
+				saturation = max(saturation, 1.0)
+			}
 			continue
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
@@ -548,6 +623,11 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		metrics.DeleteFlowControlDetectorSaturationStage("")
 		metrics.DeleteFlowControlDetectorCapacityStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
+	}
+
+	// Run is the sole writer, so the load and the store cannot interleave with another write.
+	if unavailable != p.regime.Load().empty {
+		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
 	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
@@ -614,10 +694,10 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 		if !dispatched {
 			// The band may still hold live items. End the cycle so the next one re-selects from it
 			// before any lower-ranked band is offered the slot.
-			return false
+			return dispatchStepProgressed
 		}
 		p.bandSelectionPolicy.RecordDispatch(ctx, priority)
-		return true
+		return dispatchStepDispatched
 	}
 
 	// The cycle dispatched nothing. When a band is gated, the break is where head-of-line blocking bit, and
@@ -625,11 +705,13 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
 			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		if p.reclamation != nil {
+		// A pool that is empty or has no endpoints for a required stage cannot dispatch the blocked work
+		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
+		if p.reclamation != nil && !unavailable {
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}
-	return false
+	return dispatchStepBlocked
 }
 
 // ceilingsBuffer returns the reusable ceilings buffer sized to n, every element reset to 1.0 (no
@@ -670,16 +752,17 @@ func partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, interleave
 		if ep == nil {
 			continue
 		}
-		meta := ep.GetMetadata()
-		if meta == nil || meta.Labels == nil {
-			decode = append(decode, ep)
-			continue
+		role, ok := "", false
+		if meta := ep.GetMetadata(); meta != nil {
+			role, ok = meta.Labels[bylabel.RoleLabel]
 		}
-		role := meta.Labels[bylabel.RoleLabel]
+		if !ok {
+			role = bylabel.RoleDecode
+		}
 		switch role {
 		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
 			prefill = append(prefill, ep)
-		case bylabel.RoleDecode, "":
+		case bylabel.RoleDecode:
 			decode = append(decode, ep)
 		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
 			interleaved = append(interleaved, ep)

@@ -32,6 +32,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // A chat-completions usage line over maxSSELineBytes must still record its usage
@@ -44,12 +46,14 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 		"data: [DONE]"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
@@ -72,12 +76,14 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 		"data: [DONE]"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	for i := 0; i < len(event); i += 16384 {
 		end := min(i+16384, len(event))
@@ -91,17 +97,63 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 	assert.Equal(t, 775, reqCtx.Usage.PromptTokenDetails.CachedTokens)
 }
 
+// response.completed echoes the request's metadata, which can hold a client
+// "usage" object. Over the cap, the salvaged usage must be the response's own,
+// as the parser reads it under the cap.
+func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
+	t.Parallel()
+
+	usage := `"usage":{"input_tokens":35,"output_tokens":2,"total_tokens":37}`
+	echoed := `"metadata":{"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	tests := []struct {
+		name     string
+		padBytes int
+		members  string
+	}{
+		{name: "echoed_usage_after_usage", padBytes: maxSSELineBytes, members: usage + "," + echoed},
+		{name: "echoed_usage_before_usage", padBytes: maxSSELineBytes, members: echoed + "," + usage},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stream := "event: response.completed\n" +
+				`data: {"type":"response.completed","response":{"id":"r","output":[{"type":"message","content":[{"type":"output_text","text":"` +
+				strings.Repeat("x", tc.padBytes) + `"}]}],` + tc.members + `}}` + "\n\n" +
+				"data: [DONE]"
+
+			server := &StreamingServer{
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
+			}
+			for i := 0; i < len(stream); i += 65536 {
+				end := min(i+65536, len(stream))
+				server.HandleResponseBody(t.Context(), reqCtx, []byte(stream[i:end]), end == len(stream))
+			}
+
+			assert.Equal(t, fwkrequest.Usage{PromptTokens: 35, CompletionTokens: 2, TotalTokens: 37}, reqCtx.Usage)
+		})
+	}
+}
+
 func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Request:           &Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
-		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	pad := strings.Repeat("x", maxSSELineBytes)
 	chunks := []string{
@@ -122,17 +174,62 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	}, reqCtx.Usage)
 }
 
+// A parallel-sampling final event over maxSSELineBytes loses its sample index
+// when salvaged, but its completion tokens must still add to the other samples
+// whichever order the samples finish in.
+func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
+	t.Parallel()
+
+	pad := strings.Repeat("x", maxSSELineBytes)
+	small := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+	big := `data: {"text":"` + pad + `","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":5,"finish_reason":{"type":"length"}}}` + "\n\n"
+	running := `data: {"text":"x","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n" +
+		`data: {"text":"x","index":1,"meta_info":{"prompt_tokens":10,"completion_tokens":1,"finish_reason":null}}` + "\n\n"
+
+	big0 := `data: {"text":"` + pad + `","index":0,"meta_info":{"prompt_tokens":10,"completion_tokens":3,"finish_reason":{"type":"stop"}}}` + "\n\n"
+
+	for name, stream := range map[string]string{
+		"oversized sample last":  running + small + big + "data: [DONE]\n\n",
+		"oversized sample first": running + big + small + "data: [DONE]\n\n",
+		// No chunk lists a sample, so only the salvaged counts can be summed.
+		"every sample oversized": running + big0 + big + "data: [DONE]\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server := &StreamingServer{
+				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+				director:       &mockDirector{},
+			}
+			reqCtx := &RequestContext{
+				RequestContext: requestcontrol.RequestContext{
+					Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
+			}
+			for i := 0; i < len(stream); i += 65536 {
+				end := min(i+65536, len(stream))
+				server.HandleResponseBody(t.Context(), reqCtx, []byte(stream[i:end]), end == len(stream))
+			}
+			assert.Equal(t, 8, reqCtx.Usage.CompletionTokens, "the salvaged sample must add to the indexed one")
+			assert.Equal(t, 18, reqCtx.Usage.TotalTokens)
+		})
+	}
+}
+
 func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 	t.Parallel()
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Request:           &Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
-		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
+			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) +
 		`","meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}}}`
@@ -170,10 +267,14 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 			name: "nested_metadata",
 			line: `data: {"debug":[{"meta_info":{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}]}`,
 		},
+		{
+			name: "nested_under_response",
+			line: `data: {"response":{"meta_info":{"prompt_tokens":5,"completion_tokens":1,"finish_reason":{"type":"stop"}}}}`,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}
+			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
 			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
 			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
 		})
@@ -232,6 +333,26 @@ func TestScanDroppedSSEUsage(t *testing.T) {
 			line: `data: {"text":"hi","meta_info":{"prompt_tokens":3,"completion_tokens":4,"finish_reason":{"type":"stop"}}}`,
 			want: fwkrequest.Usage{},
 		},
+		{
+			name: "anthropic_message_start",
+			line: `data: {"type":"message_start","message":{"id":"m","content":[],"usage":{"input_tokens":25,"output_tokens":1}}}`,
+			want: fwkrequest.Usage{PromptTokens: 25, CompletionTokens: 1, TotalTokens: 26},
+		},
+		{
+			name: "chat_completions_ignore_usage_under_other_object",
+			line: `data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":10,"total_tokens":15},"metadata":{"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}}`,
+			want: fwkrequest.Usage{PromptTokens: 5, CompletionTokens: 10, TotalTokens: 15},
+		},
+		{
+			name: "ignore_usage_under_object_after_wrapper",
+			line: `data: {"response":{"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}},"debug":{"usage":{"input_tokens":1,"output_tokens":1}}}`,
+			want: fwkrequest.Usage{PromptTokens: 31, CompletionTokens: 7, TotalTokens: 38},
+		},
+		{
+			name: "ignore_wrapper_below_top_level",
+			line: `data: {"debug":{"response":{"usage":{"input_tokens":1,"output_tokens":1}}}}`,
+			want: fwkrequest.Usage{},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,7 +381,7 @@ func TestSalvageStringValuedUsageKey(t *testing.T) {
 	}{
 		{
 			name: "string none before real usage",
-			line: `{"metadata":{"usage":"none"},"response":{"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}`,
+			line: `{"usage":"none","response":{"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}`,
 			want: fwkrequest.Usage{PromptTokens: 31, CompletionTokens: 7, TotalTokens: 38},
 		},
 		{
@@ -275,7 +396,7 @@ func TestSalvageStringValuedUsageKey(t *testing.T) {
 		},
 		{
 			name: "whitespace around colon and string value",
-			line: `{"metadata":{"usage" : "none"},"response":{"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}`,
+			line: `{"usage" : "none","response":{"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}`,
 			want: fwkrequest.Usage{PromptTokens: 31, CompletionTokens: 7, TotalTokens: 38},
 		},
 	}
@@ -333,7 +454,7 @@ func TestSalvageSkipsOversizedUsageObject(t *testing.T) {
 		t.Parallel()
 
 		blob := strings.Repeat("x", maxSalvageObjectBytes+32)
-		got := scanDroppedSSEUsage([]byte(`{"debug":{"usage":{"blob":"` + blob + `"}}` + real))
+		got := scanDroppedSSEUsage([]byte(`{"response":{"usage":{"blob":"` + blob + `"}}` + real))
 		require.NotNil(t, got)
 		assert.Equal(t, want.PromptTokens, got.PromptTokens)
 		assert.Equal(t, want.CompletionTokens, got.CompletionTokens)
@@ -344,7 +465,7 @@ func TestSalvageSkipsOversizedUsageObject(t *testing.T) {
 		t.Parallel()
 
 		blob := strings.Repeat("x", maxSalvageObjectBytes) + `\"usage\":{\"input_tokens\":999,\"output_tokens\":1}`
-		got := scanDroppedSSEUsage([]byte(`{"debug":{"usage":{"blob":"` + blob + `"}}` + real))
+		got := scanDroppedSSEUsage([]byte(`{"response":{"usage":{"blob":"` + blob + `"}}` + real))
 		require.NotNil(t, got)
 		assert.Equal(t, want.PromptTokens, got.PromptTokens)
 		assert.Equal(t, want.CompletionTokens, got.CompletionTokens)
@@ -389,12 +510,14 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 		`"}}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
@@ -444,12 +567,14 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 		`"}}],"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998}}` + "\n"
 
 	server := &StreamingServer{
-		parserRegistry: NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	server.HandleResponseBody(context.Background(), reqCtx, []byte(small+big), true)
 

@@ -43,6 +43,9 @@ const (
 	Control_FinishWeightUpdate_FullMethodName       = "/vllm.Control/FinishWeightUpdate"
 	Control_UpdateWeightVersion_FullMethodName      = "/vllm.Control/UpdateWeightVersion"
 	Control_GetWeightVersion_FullMethodName         = "/vllm.Control/GetWeightVersion"
+	Control_ResetPrefixCache_FullMethodName         = "/vllm.Control/ResetPrefixCache"
+	Control_StartProfile_FullMethodName             = "/vllm.Control/StartProfile"
+	Control_StopProfile_FullMethodName              = "/vllm.Control/StopProfile"
 )
 
 // ControlClient is the client API for Control service.
@@ -77,6 +80,15 @@ type ControlClient interface {
 	FinishWeightUpdate(ctx context.Context, in *FinishWeightUpdateRequest, opts ...grpc.CallOption) (*FinishWeightUpdateResponse, error)
 	UpdateWeightVersion(ctx context.Context, in *UpdateWeightVersionRequest, opts ...grpc.CallOption) (*UpdateWeightVersionResponse, error)
 	GetWeightVersion(ctx context.Context, in *GetWeightVersionRequest, opts ...grpc.CallOption) (*GetWeightVersionResponse, error)
+	ResetPrefixCache(ctx context.Context, in *ResetPrefixCacheRequest, opts ...grpc.CallOption) (*ResetPrefixCacheResponse, error)
+	// Engine profiling. Returns FAILED_PRECONDITION unless the server was started
+	// with a profiler configured.
+	//
+	// A session lasts from StartProfile to StopProfile, also when the engine
+	// stops collecting at `max_iterations`: until StopProfile, StartProfile
+	// returns FAILED_PRECONDITION.
+	StartProfile(ctx context.Context, in *StartProfileRequest, opts ...grpc.CallOption) (*StartProfileResponse, error)
+	StopProfile(ctx context.Context, in *StopProfileRequest, opts ...grpc.CallOption) (*StopProfileResponse, error)
 }
 
 type controlClient struct {
@@ -297,6 +309,36 @@ func (c *controlClient) GetWeightVersion(ctx context.Context, in *GetWeightVersi
 	return out, nil
 }
 
+func (c *controlClient) ResetPrefixCache(ctx context.Context, in *ResetPrefixCacheRequest, opts ...grpc.CallOption) (*ResetPrefixCacheResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResetPrefixCacheResponse)
+	err := c.cc.Invoke(ctx, Control_ResetPrefixCache_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) StartProfile(ctx context.Context, in *StartProfileRequest, opts ...grpc.CallOption) (*StartProfileResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartProfileResponse)
+	err := c.cc.Invoke(ctx, Control_StartProfile_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) StopProfile(ctx context.Context, in *StopProfileRequest, opts ...grpc.CallOption) (*StopProfileResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StopProfileResponse)
+	err := c.cc.Invoke(ctx, Control_StopProfile_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ControlServer is the server API for Control service.
 // All implementations must embed UnimplementedControlServer
 // for forward compatibility.
@@ -329,6 +371,15 @@ type ControlServer interface {
 	FinishWeightUpdate(context.Context, *FinishWeightUpdateRequest) (*FinishWeightUpdateResponse, error)
 	UpdateWeightVersion(context.Context, *UpdateWeightVersionRequest) (*UpdateWeightVersionResponse, error)
 	GetWeightVersion(context.Context, *GetWeightVersionRequest) (*GetWeightVersionResponse, error)
+	ResetPrefixCache(context.Context, *ResetPrefixCacheRequest) (*ResetPrefixCacheResponse, error)
+	// Engine profiling. Returns FAILED_PRECONDITION unless the server was started
+	// with a profiler configured.
+	//
+	// A session lasts from StartProfile to StopProfile, also when the engine
+	// stops collecting at `max_iterations`: until StopProfile, StartProfile
+	// returns FAILED_PRECONDITION.
+	StartProfile(context.Context, *StartProfileRequest) (*StartProfileResponse, error)
+	StopProfile(context.Context, *StopProfileRequest) (*StopProfileResponse, error)
 	mustEmbedUnimplementedControlServer()
 }
 
@@ -401,6 +452,15 @@ func (UnimplementedControlServer) UpdateWeightVersion(context.Context, *UpdateWe
 }
 func (UnimplementedControlServer) GetWeightVersion(context.Context, *GetWeightVersionRequest) (*GetWeightVersionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetWeightVersion not implemented")
+}
+func (UnimplementedControlServer) ResetPrefixCache(context.Context, *ResetPrefixCacheRequest) (*ResetPrefixCacheResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ResetPrefixCache not implemented")
+}
+func (UnimplementedControlServer) StartProfile(context.Context, *StartProfileRequest) (*StartProfileResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StartProfile not implemented")
+}
+func (UnimplementedControlServer) StopProfile(context.Context, *StopProfileRequest) (*StopProfileResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StopProfile not implemented")
 }
 func (UnimplementedControlServer) mustEmbedUnimplementedControlServer() {}
 func (UnimplementedControlServer) testEmbeddedByValue()                 {}
@@ -801,6 +861,60 @@ func _Control_GetWeightVersion_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Control_ResetPrefixCache_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResetPrefixCacheRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).ResetPrefixCache(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_ResetPrefixCache_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).ResetPrefixCache(ctx, req.(*ResetPrefixCacheRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_StartProfile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartProfileRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).StartProfile(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_StartProfile_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).StartProfile(ctx, req.(*StartProfileRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_StopProfile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopProfileRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).StopProfile(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_StopProfile_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).StopProfile(ctx, req.(*StopProfileRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Control_ServiceDesc is the grpc.ServiceDesc for Control service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -891,6 +1005,18 @@ var Control_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetWeightVersion",
 			Handler:    _Control_GetWeightVersion_Handler,
+		},
+		{
+			MethodName: "ResetPrefixCache",
+			Handler:    _Control_ResetPrefixCache_Handler,
+		},
+		{
+			MethodName: "StartProfile",
+			Handler:    _Control_StartProfile_Handler,
+		},
+		{
+			MethodName: "StopProfile",
+			Handler:    _Control_StopProfile_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

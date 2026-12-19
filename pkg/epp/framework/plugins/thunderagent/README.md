@@ -30,14 +30,15 @@ cannot drift apart:
 | Slot | Role |
 |---|---|
 | scheduling profile (`Scorer`) | pin a session to the pod that holds its KV; abstain otherwise |
-| `flowControl.saturationDetector` | refresh the per-pod ledger each dispatch cycle; always reports unsaturated, because the controller's own gate would also block admitted sessions' turns |
+| `flowControl.saturationDetector` | refresh the per-pod ledger each dispatch cycle; reports unsaturated, because the controller's own gate would also block admitted sessions' turns, except for an empty pool, which reads 1.0 so queued requests wait for a pod |
 | `defaultPriorityBand.fairnessPolicyRef` | the admission gate |
-| request lifecycle (`PreRequest`, `ResponseBody`) | token accounting, pod binding |
+| request lifecycle (`RequestHeader`, `RequestAbandoned`, `PreRequest`, `ResponseBody`) | pending-turn tracking, token accounting, pod binding |
 
 Ledger: each session's KV footprint is the larger of the
 `usage.total_tokens` of its last completed turn and the sum of the byte
 estimates of its turns in flight (each turn resends the history, so the two
-describe the same KV). Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
+describe the same KV). A turn that ends with an error status and no usage
+adds nothing: the engine rejected it before allocating KV. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
 a configured fallback.
 
 When a pod leaves the pool, the plugin drops it from the ledger; its sessions
@@ -57,6 +58,15 @@ session that fits no pod does not block the others, so smaller sessions can
 take room a larger paused one waits for. Any queue's first request waiting past
 `forceAdmitTimeout` is force-admitted. A picked session's room is
 reserved until its request reaches the pod.
+
+Headroom: an admitted session is counted at its current size and then grows
+with its history every turn. At `usableCapacityRatio` `1.0` the ceiling is
+the pod's whole KV capacity, so a pod filled by admission can later outgrow it,
+and unless enough sessions are idle past `idleGracePeriod` to be paused, its
+sessions evict each other's KV. Set the ratio below `1.0` to leave room for
+that growth; how far below depends on how much sessions grow after admission.
+A lower ratio also holds new and paused sessions sooner, so it trades
+evictions for queue wait.
 
 Idle sessions give up their room on demand, when a session is picked,
 longest idle first. A paused or new session that does not fit, and an
@@ -94,7 +104,7 @@ parameters:
 | Field | Default | Description |
 |---|---|---|
 | `fallbackCapacityTokens` | `4194304` | Per-pod KV capacity in tokens when `cache_config_info` is not scraped. Must be `> 0`. |
-| `usableCapacityRatio` | `1.0` | Share of each pod's KV capacity available to sessions, in `(0, 1]`. |
+| `usableCapacityRatio` | `1.0` | Share of each pod's KV capacity available to sessions, in `(0, 1]`. To size it below `1.0` for session growth, see Headroom in [How it works](#how-it-works). |
 | `idleGracePeriod` | `"30s"` | How long an idle session keeps its room against paused and new sessions (`"0s"` reclaims idle sessions immediately). Set it to about a typical tool-call duration: shorter pauses sessions about to return, longer holds admissions behind long tool calls. |
 | `forceAdmitTimeout` | `"5m"` | Maximum queue wait before a request is admitted even when no pod has room (`"0s"` disables forced admission). Flow control's `defaultRequestTTL` defaults to `60s`, so set `defaultRequestTTL` above `forceAdmitTimeout` or to `"0s"` to avoid shedding held requests before forced admission. |
 

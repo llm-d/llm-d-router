@@ -157,6 +157,9 @@ type ParseResult struct {
 	// and calls ParseResponse once, at the end of the response, with an empty body.
 	// A response the EPP already streams, such as text/event-stream, is handled as a stream.
 	OpaqueResponse bool
+	// ObserveBatchPrefill consumes complete SSE lines for one request until every
+	// prompt has produced output. A nil observer provides no per-prompt signal.
+	ObserveBatchPrefill func([]byte) bool
 }
 
 type ParsedResponse struct {
@@ -173,6 +176,12 @@ type ParsedResponse struct {
 	// cache-read, and cache-creation input counts separately and may spread them
 	// over several stream chunks. Nil when Usage.PromptTokens is complete on its own.
 	DisjointInputTokens *DisjointInputTokens
+	// SampleCompletionTokens is set by parsers of protocols that stream the samples
+	// of one request (sampling_params.n above 1) as separate sequences, each
+	// reporting only its own completion count on its final event. It maps the index
+	// of every sample that finished in this parse to that count, and the EPP sums the
+	// samples across chunks into Usage.CompletionTokens. Nil when no sample finished.
+	SampleCompletionTokens map[int]int
 	// Completion is the generated text of a non-streamed /v1/completions response with
 	// exactly one choice that finished with "stop" or "length". Nil otherwise, including
 	// when the response body exceeds the parser's size limit.

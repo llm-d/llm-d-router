@@ -32,9 +32,10 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
@@ -48,7 +49,7 @@ type AdmissionController interface {
 	//
 	// Args:
 	//   ctx: The request context, carrying deadlines, cancellation signals, and logger.
-	//   reqCtx: The handlers.RequestContext containing details about the incoming request.
+	//   reqCtx: The RequestContext containing details about the incoming request.
 	//   priority: The priority level of the request, as determined by the InferenceObjective.
 	//
 	// Returns:
@@ -56,7 +57,7 @@ type AdmissionController interface {
 	//   - errcommon.Error: If the request is rejected.
 	Admit(
 		ctx context.Context,
-		reqCtx *handlers.RequestContext,
+		reqCtx *RequestContext,
 		priority int,
 	) error
 }
@@ -76,12 +77,12 @@ func rejectIfSheddableAndSaturated(
 	ctx context.Context,
 	sd flowcontrol.SaturationDetector,
 	endpointCandidates contracts.EndpointCandidates,
-	reqCtx *handlers.RequestContext,
+	reqCtx *RequestContext,
 	priority int,
 	logger logr.Logger,
 ) error {
 	if requtil.IsSheddable(priority) {
-		if sd.Saturation(ctx, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) >= 1.0 {
+		if stageSaturation(ctx, sd, endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)) >= 1.0 {
 			logger.V(logutil.TRACE).Info("Request rejected: system saturated and request is sheddable",
 				"requestID", reqCtx.SchedulingRequest.RequestID)
 			return errcommon.Error{
@@ -92,6 +93,79 @@ func rejectIfSheddableAndSaturated(
 		}
 	}
 	return nil
+}
+
+// stageSaturation returns the saturation the admission decision uses. Each pipeline stage that has endpoints is
+// evaluated on its own, tagged with its stage, and the larger value wins, so an idle stage does not hide a saturated
+// one. A pool with no endpoint in either stage is evaluated whole. Stage membership and evaluation follow the
+// dispatch cycle in pkg/epp/flowcontrol/controller/internal/processor.go.
+//
+// The check runs for every sheddable request, so membership is counted before anything is allocated: a pool that is
+// a single stage is passed as is, and a pool split across stages uses one backing array.
+func stageSaturation(ctx context.Context, sd flowcontrol.SaturationDetector, pool []fwkdl.Endpoint) float64 {
+	var prefillN, decodeN int
+	for _, ep := range pool {
+		inPrefill, inDecode := endpointStages(ep)
+		if inPrefill {
+			prefillN++
+		}
+		if inDecode {
+			decodeN++
+		}
+	}
+	switch {
+	case prefillN == 0 && decodeN == 0:
+		return sd.Saturation(ctx, pool)
+	case prefillN == 0 && decodeN == len(pool):
+		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), pool)
+	case decodeN == 0 && prefillN == len(pool):
+		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), pool)
+	}
+
+	buf := make([]fwkdl.Endpoint, 0, prefillN+decodeN)
+	prefill, decode := buf[:0:prefillN], buf[prefillN:prefillN]
+	for _, ep := range pool {
+		inPrefill, inDecode := endpointStages(ep)
+		if inPrefill {
+			prefill = append(prefill, ep)
+		}
+		if inDecode {
+			decode = append(decode, ep)
+		}
+	}
+	if prefillN == 0 {
+		return sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode)
+	}
+	saturation := sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStagePrefill), prefill)
+	if decodeN == 0 {
+		return saturation
+	}
+	return max(saturation, sd.Saturation(flowcontrol.WithSaturationStage(ctx, flowcontrol.SaturationStageDecode), decode))
+}
+
+// endpointStages reports which pipeline stages an endpoint serves, from its llm-d.ai/role label. An endpoint without
+// the label serves decode, as decode-filter accepts it. An encode-only, empty or unrecognized role serves neither
+// stage: no prefill or decode request is routed to it, so counting it would dilute the stage.
+func endpointStages(ep fwkdl.Endpoint) (prefill, decode bool) {
+	if ep == nil {
+		return false, false
+	}
+	role, hasRole := "", false
+	if meta := ep.GetMetadata(); meta != nil {
+		role, hasRole = meta.Labels[bylabel.RoleLabel]
+	}
+	if !hasRole {
+		return false, true
+	}
+	switch role {
+	case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+		return true, false
+	case bylabel.RoleDecode:
+		return false, true
+	case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		return true, true
+	}
+	return false, false
 }
 
 // --- LegacyAdmissionController ---
@@ -119,7 +193,7 @@ func NewLegacyAdmissionController(
 // It checks for saturation only for requests with priority < 0.
 func (lac *LegacyAdmissionController) Admit(
 	ctx context.Context,
-	reqCtx *handlers.RequestContext,
+	reqCtx *RequestContext,
 	priority int,
 ) error {
 	logger := log.FromContext(ctx)
@@ -166,7 +240,7 @@ func NewFlowControlAdmissionController(
 // pool saturation approaches their usage limits; queued requests may be rejected on capacity or evicted on TTL expiry.
 func (fcac *FlowControlAdmissionController) Admit(
 	ctx context.Context,
-	reqCtx *handlers.RequestContext,
+	reqCtx *RequestContext,
 	priority int,
 ) error {
 	logger := log.FromContext(ctx)
@@ -234,6 +308,7 @@ type flowControlRequest struct {
 	inferencePoolName   string
 	modelName           string
 	initialEffectiveTTL time.Duration
+	resumed             bool
 }
 
 var _ flowcontrol.FlowControlRequest = &flowControlRequest{}
@@ -246,6 +321,7 @@ func (r *flowControlRequest) ID() string {
 }
 
 func (r *flowControlRequest) InitialEffectiveTTL() time.Duration { return r.initialEffectiveTTL }
+func (r *flowControlRequest) Resumed() bool                      { return r.resumed }
 func (r *flowControlRequest) ByteSize() uint64                   { return r.requestByteSize }
 
 func (r *flowControlRequest) InferenceRequest() *scheduling.InferenceRequest {

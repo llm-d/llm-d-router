@@ -18,7 +18,6 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -44,14 +43,15 @@ import (
 // an inbound unary-request gRPC Generate call.
 type grpcScanResult struct {
 	req                   pipeline.GRPCRequest
-	stream                bool // the response is streamed on the wire
-	clientStream          bool // the client asked for incremental output
+	body                  []byte // sanitized frame, or nil to keep the inbound frame
+	stream                bool   // the response is streamed on the wire
+	clientStream          bool   // the client asked for incremental output
 	model                 string
 	hasModel              bool
-	droppedTransferParams bool
+	droppedTransferFields []string
 }
 
-type grpcScanFunc func(r *http.Request, payload []byte) (grpcScanResult, error)
+type grpcScanFunc func(r *http.Request, frame []byte) (grpcScanResult, error)
 
 type grpcRouteSpec struct {
 	path   string
@@ -90,7 +90,7 @@ func lookupGRPCRoute(path string) (grpcRouteSpec, bool) {
 	return grpcRouteSpec{}, false
 }
 
-func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScanFunc) {
+func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScanFunc, recordRequestMetrics bool) {
 	receivedAt := time.Now()
 	cw := newCountingResponseWriter(w)
 	route := inferenceRoute(r.URL.Path)
@@ -102,33 +102,40 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 
 	var model string
 	inflightModel := ""
-	coordmetrics.IncRequestRunning(inflightModel)
 
 	var body []byte
 	var parseDuration time.Duration
 	var reqCtx *pipeline.RequestContext
-	defer func() {
-		rec := recover()
-		if rec != nil {
-			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+	if recordRequestMetrics {
+		coordmetrics.IncRequestRunning(inflightModel)
+		defer func() {
+			rec := recover()
+			if rec != nil {
+				coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
+			}
+			coordmetrics.IncRequestTotal(model)
+			coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
+			if firstByteAt := cw.FirstByteAt(); clientStream && !firstByteAt.IsZero() {
+				coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
+			}
+			coordmetrics.RecordRequestSize(model, len(body))
+			stepDuration := time.Duration(0)
+			if reqCtx != nil {
+				stepDuration = reqCtx.StepDuration
+			}
+			coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
+			coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
+			coordmetrics.DecRequestRunning(inflightModel)
+			if rec != nil {
+				panic(rec)
+			}
+		}()
+	}
+	recordError := func(code string) {
+		if recordRequestMetrics {
+			coordmetrics.IncRequestErrorTotal(model, code)
 		}
-		coordmetrics.IncRequestTotal(model)
-		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
-		if firstByteAt := cw.FirstByteAt(); clientStream && !firstByteAt.IsZero() {
-			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
-		}
-		coordmetrics.RecordRequestSize(model, len(body))
-		stepDuration := time.Duration(0)
-		if reqCtx != nil {
-			stepDuration = reqCtx.StepDuration
-		}
-		coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
-		coordmetrics.RecordResponseSize(stream, cw.BytesWritten())
-		coordmetrics.DecRequestRunning(inflightModel)
-		if rec != nil {
-			panic(rec)
-		}
-	}()
+	}
 
 	parseStart := time.Now()
 	parseDone := false
@@ -144,14 +151,14 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	var err error
 	body, code, err = grpcframe.ReadUnaryRequest(r, s.maxRequestBodySize*config.BytesPerMB)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordError(coordmetrics.ErrorCodeBadRequest)
 		grpcframe.WriteError(cw, code, grpcframe.ReadErrorMessage(err))
 		return
 	}
 
-	scanned, err := scan(r, body[grpcframe.HeaderLen:])
+	scanned, err := scan(r, body)
 	if err != nil {
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeBadRequest)
+		recordError(coordmetrics.ErrorCodeBadRequest)
 		msg := "invalid GenerateRequest payload"
 		if errors.Is(err, errNumSequencesUnsupported) {
 			msg = err.Error()
@@ -159,13 +166,16 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 		grpcframe.WriteError(cw, codes.InvalidArgument, msg)
 		return
 	}
+	if scanned.body != nil {
+		body = scanned.body
+	}
 	parseDuration = time.Since(parseStart)
 	parseDone = true
 
 	stream = scanned.stream
 	clientStream = scanned.clientStream
 	model = scanned.model
-	if model != inflightModel {
+	if recordRequestMetrics && model != inflightModel {
 		coordmetrics.DecRequestRunning(inflightModel)
 		coordmetrics.IncRequestRunning(model)
 		inflightModel = model
@@ -173,7 +183,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 
 	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 	clientRequestID := requestID
-	requestIDReplaced := !validRequestID.MatchString(requestID)
+	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
 	if requestIDReplaced {
 		requestID = uuid.New().String()
 	}
@@ -181,6 +191,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	headers := r.Header.Clone()
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
+	headers.Del(reqcommon.RenderFingerprintHeaderKey)
 
 	reqCtx = &pipeline.RequestContext{
 		RequestID:        requestID,
@@ -204,8 +215,8 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 	if requestIDReplaced && clientRequestID != "" {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
-	if scanned.droppedTransferParams {
-		logger.V(logutil.DEFAULT).Info("dropped client-supplied transfer params from gRPC GenerateRequest")
+	if len(scanned.droppedTransferFields) > 0 {
+		logger.V(logutil.DEFAULT).Info("dropped client-supplied transfer params from gRPC GenerateRequest", "fields", scanned.droppedTransferFields)
 	}
 
 	if scanned.hasModel {
@@ -220,7 +231,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 			return
 		}
 		logger.Error(err, "pipeline execution failed")
-		coordmetrics.IncRequestErrorTotal(model, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+		recordError(coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 		var streamed *pipeline.UpstreamStreamedError
 		var written *pipeline.ResponseWrittenError
 		if errors.As(err, &streamed) || errors.As(err, &written) {
@@ -233,7 +244,7 @@ func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request, scan grpcScan
 
 func classifyGRPCPipelineError(err error, requestID string) (codes.Code, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
-		return codes.InvalidArgument, fmt.Sprintf("bad request (request_id: %s)", requestID)
+		return codes.InvalidArgument, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
 	if errors.As(err, &upstream) && upstream.StatusCode > 0 {

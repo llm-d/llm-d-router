@@ -1,10 +1,17 @@
 extraServicePorts: []
 
+# Port used by the EPP metrics endpoint, container port, and Service.
+# An explicit router.epp.flags.metrics-port takes precedence.
+metricsPort: 9090
+
 # Kubernetes cluster DNS domain, used to build in-cluster Service FQDNs.
 clusterDomain: cluster.local
 
 # Secrets holding credentials for pulling images from private registries
 imagePullSecrets: []
+
+# Additional exact client-facing paths for built-in EPP configs and generated routes.
+clientHTTPAdditionalPaths: []
 
 epp:
   replicas: 1
@@ -12,12 +19,22 @@ epp:
   # Explicit modes: leader-elected or all-active.
   haMode: ""
 
-  # Alpha: share in-flight load between active EPP replicas using external Redis 7.4+.
-  # Enabling this selects all-active mode and allows experimental plugins.
+  # Alpha: share in-flight load and capped recent approximate prefix-cache state
+  # across EPP replicas using peer-to-peer gRPC (p2p) or external Redis 7.4+ (redis).
+  # Defaults to all-active mode when no active-passive mode is configured, and enables
+  # experimental plugins.
   crossReplica:
     enabled: false
-    syncInterval: 200ms
+    # Syncer backend: "redis" (default for backwards compatibility) or "p2p"
+    # (recommended unless you already run Redis 7.4+).
+    type: redis
+    # Sync interval. Empty defaults to 20ms for p2p and 200ms for redis.
+    syncInterval: ""
     publishTimeout: 1s
+    p2p:
+      port: 9005
+      stateTTL: 2s
+      refreshInterval: 100ms
     redis:
       address: ""
       db: 0
@@ -99,6 +116,20 @@ epp:
   # grpcHealthPort: 9003
 
   parsers: [] # e.g. ["openai-parser", "anthropic-parser"], or empty for auto-selection
+  # gRPC methods that a client may call in addition to the methods that a
+  # parser claims and the health checks. The EPP answers each other gRPC method
+  # with PERMISSION_DENIED. Each entry is a full method name. Applies to the
+  # built-in configs (default-plugins.yaml, payload-agnostic.yaml).
+  # grpcAllowedMethods:
+  #   - /vllm.Control/GetModelInfo
+  grpcAllowedMethods: []
+  # How the EPP handles client copies of router-owned body fields: strip (the
+  # EPP default), reject, or trustCaller. Use trustCaller when only the
+  # Coordinator can send requests to the gateway or standalone proxy in front
+  # of this EPP. For authenticated Coordinator calls, set
+  # requestHandler.trustedCallerAuth in pluginsConfig. Applies to the built-in
+  # configs.
+  bodyFieldsSanitizationPolicy: ""
 
   # Metrics DataSource Configuration
   # These values configure how the EPP scrapes metrics from model server pods.
@@ -131,6 +162,10 @@ epp:
   pluginsConfig: {}
   # Additional raw ConfigMap entries keyed by file name.
   pluginsCustomConfig: {}
+  # Plugins appended to pluginsConfigFile, keyed by plugin name:
+  # {<name>: {type, parameters}}. Maps merge across values files, so one values
+  # file can hold plugins shared by several releases. A null entry is skipped.
+  sharedPlugins: {}
   
   # Define additional container ports
   extraContainerPorts: []

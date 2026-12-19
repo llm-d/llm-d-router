@@ -58,6 +58,9 @@ var _ EvictorWithRegistry = (*ImmediateResponseEvictor)(nil)
 // to Envoy when it is closed, causing Envoy to reset the upstream connection to the model server.
 type ImmediateResponseEvictor struct {
 	// closeOnce tracks which channels have been closed to prevent double-close panics.
+	// sync.Map, though neither godoc case applies: Evict stores a request's entry and that request's
+	// cleanup deletes it, so contention stays per request ID. A cleanup that runs before Evict deletes
+	// nothing, and the entry Evict then stores remains.
 	closeOnce sync.Map // requestID → *sync.Once
 	registry  *EvictionRegistry
 }
@@ -77,13 +80,18 @@ func (e *ImmediateResponseEvictor) Evict(ctx context.Context, item *flowcontrol.
 		return fmt.Errorf("eviction item %s has no eviction channel", item.RequestID)
 	}
 
+	var cancel func()
 	once, _ := e.closeOnce.LoadOrStore(item.RequestID, &sync.Once{})
 	once.(*sync.Once).Do(func() {
 		if e.registry != nil {
-			e.registry.SetReason(item.RequestID, errcommon.RequestDroppedReasonEvicted)
+			cancel = e.registry.markEvicted(item.RequestID, errcommon.RequestDroppedReasonEvicted, item.EvictCh)
+		} else {
+			close(item.EvictCh)
 		}
-		close(item.EvictCh)
 	})
+	if cancel != nil {
+		cancel()
+	}
 
 	log.FromContext(ctx).Info("Eviction signal sent",
 		"requestID", item.RequestID,

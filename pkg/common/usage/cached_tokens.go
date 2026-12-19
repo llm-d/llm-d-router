@@ -540,7 +540,7 @@ func (r *cachedTokensUsageRewriter) observe(response map[string]json.RawMessage)
 		}
 	}
 	if block == nil {
-		for _, key := range []string{reqcommon.FieldResponse, reqcommon.FieldMessage} {
+		for _, key := range WrapperFields {
 			raw, ok := response[key]
 			if !ok {
 				continue
@@ -614,7 +614,7 @@ func hasEmptyChoices(response map[string]json.RawMessage) bool {
 // chat or completions stream: a data line with a top-level usage block beside
 // an empty choices list. A trailing line ending is ignored.
 func UsageOnlyFrame(line []byte) bool {
-	data, ok := bytes.CutPrefix(bytes.TrimRight(line, "\r\n"), []byte(reqcommon.SSEDataPrefix))
+	data, ok := reqcommon.SSEDataPayload(bytes.TrimRight(line, "\r\n"))
 	if !ok || !bytes.Contains(data, usageKey) {
 		return false
 	}

@@ -17,6 +17,7 @@ limitations under the License.
 package vllmwire
 
 import (
+	"errors"
 	"fmt"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -29,15 +30,13 @@ import (
 type MediaMode uint8
 
 const (
-	// MediaAll forwards every media item verbatim. Use it for the encode
-	// leg, or for prefill when no encode leg ran.
+	// MediaAll forwards every media item verbatim.
 	MediaAll MediaMode = iota
-	// MediaNone drops every media item. Use it for decode and for the
-	// conditional-decode probe.
+	// MediaNone drops every media item.
 	MediaNone
 	// MediaMetadataOnly keeps uuid, modality, mime_type, and features
 	// {identifier, offset, length, mm_hash, is_embed} and drops raw_bytes,
-	// data_uri, url, and features.kwargs. Use it for prefill after encode.
+	// data_uri, url, and features.kwargs.
 	MediaMetadataOnly
 )
 
@@ -48,9 +47,16 @@ type LegOptions struct {
 	// metadata, so a leg that must run under the sidecar's ID sets it here.
 	RequestID string
 	// CapSingleToken sets stopping.max_new_tokens to 1 and clears
-	// stopping.min_new_tokens (encode and prefill legs). When false, the
-	// client's stopping field is forwarded verbatim.
+	// stopping.min_new_tokens and client response options.
 	CapSingleToken bool
+	// RequestPromptTokenIDs and RequestPromptMedia set response.prompt_token_ids
+	// and response.prompt_media so an encode leg returns its prepared prompt.
+	RequestPromptTokenIDs bool
+	RequestPromptMedia    bool
+	// PreparedPrompt replaces the client prompt and media. It needs both parts
+	// with MediaAll. Its token IDs hold expanded placeholders that its media
+	// offsets index; raw media would make vLLM expand the placeholders again.
+	PreparedPrompt *PreparedPrompt
 	// Media selects which media bytes the frame carries.
 	Media MediaMode
 	// KVTransferParams sets kv.kv_transfer_params when non-empty.
@@ -59,19 +65,23 @@ type LegOptions struct {
 	ECTransferParams map[string]any
 }
 
-// legPlan holds the sizes FrameSegments computes before it allocates.
+// legPlan holds what FrameSegments computes before it allocates.
 type legPlan struct {
-	requestIDLen int // encoded override field, 0 when the client's field is reused
-	stopBodyLen  int
-	emitStop     bool
-	kvBodyLen    int
-	kvStructLen  int
-	ecStructLen  int
-	emitKV       bool
-	mediaCopy    bool // media bytes are written into the scratch buffer
-	mediaLen     int  // total media bytes in the payload
-	tailLen      int
-	payloadLen   int
+	base            spanList
+	packed          []byte
+	mediaBodies     [][]byte
+	requestIDLen    int // encoded override field, 0 when the client's field is reused
+	responseBodyLen int
+	stopBodyLen     int
+	emitStop        bool
+	kvBodyLen       int
+	kvStructLen     int
+	ecStructLen     int
+	emitKV          bool
+	mediaCopy       bool // media bytes are written into the scratch buffer
+	mediaLen        int  // total media bytes in the payload
+	tailLen         int
+	payloadLen      int
 }
 
 func (r *Request) plan(opts LegOptions) (legPlan, error) {
@@ -80,6 +90,16 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 
 	if opts.RequestID != "" {
 		p.requestIDLen = protowire.SizeTag(reqRequestID) + protowire.SizeBytes(len(opts.RequestID))
+	}
+
+	if opts.RequestPromptTokenIDs {
+		p.responseBodyLen += protowire.SizeTag(respOptPromptTokenIDs) + protowire.SizeVarint(1)
+	}
+	if opts.RequestPromptMedia {
+		p.responseBodyLen += protowire.SizeTag(respOptPromptMedia) + protowire.SizeVarint(1)
+	}
+	if p.responseBodyLen > 0 {
+		p.tailLen += protowire.SizeTag(reqResponse) + protowire.SizeBytes(p.responseBodyLen)
 	}
 
 	p.stopBodyLen, p.emitStop = r.stoppingBodySize(opts.CapSingleToken)
@@ -96,35 +116,108 @@ func (r *Request) plan(opts LegOptions) (legPlan, error) {
 		p.tailLen += protowire.SizeTag(reqKV) + protowire.SizeBytes(p.kvBodyLen)
 	}
 
-	switch opts.Media {
-	case MediaNone:
-	case MediaAll:
-		if r.mediaBodies == nil {
-			p.mediaLen = r.media.bytes
-		} else {
-			p.mediaCopy = true
-			for _, body := range r.mediaBodies {
-				p.mediaLen += mediaFieldSize(len(body))
-			}
+	if pp := opts.PreparedPrompt; pp != nil {
+		if len(pp.TokenIDsPacked) == 0 || len(pp.MediaBodies) == 0 || opts.Media != MediaAll {
+			return legPlan{}, errors.New("vllmwire: prepared prompt requires token IDs, media, and MediaAll")
 		}
-	case MediaMetadataOnly:
+		p.packed = pp.TokenIDsPacked
+		p.mediaBodies = pp.MediaBodies
+	}
+	// vLLM rejects media_io_kwargs alongside preprocessed features.
+	p.base, err = r.baseSpans(len(p.packed) > 0, len(p.mediaBodies) > 0)
+	if err != nil {
+		return legPlan{}, err
+	}
+	if len(p.packed) > 0 {
+		// The scratch tail holds only the token_ids header; the packed IDs
+		// follow it as their own segment.
+		p.tailLen += tokenIDsFieldSize(len(p.packed)) - len(p.packed)
+	}
+
+	if opts.Media == MediaAll && len(p.mediaBodies) == 0 {
+		p.mediaBodies = r.mediaBodies
+	}
+	switch {
+	case opts.Media == MediaNone:
+	case opts.Media != MediaAll && opts.Media != MediaMetadataOnly:
+		return legPlan{}, fmt.Errorf("vllmwire: unknown MediaMode %d", opts.Media)
+	case len(p.mediaBodies) > 0:
+		p.mediaCopy = true
+		for _, body := range p.mediaBodies {
+			n := mediaFieldSize(len(body))
+			if p.mediaLen > grpcframe.MaxPayloadLen-n {
+				return legPlan{}, fmt.Errorf("vllmwire: GenerateRequest: %w", grpcframe.ErrTooLarge)
+			}
+			p.mediaLen += n
+		}
+	case opts.Media == MediaMetadataOnly:
 		p.mediaCopy = true
 		for i := 0; i < r.media.count; i++ {
 			p.mediaLen += mediaFieldSize(mediaMetadataSize(r.mediaBody(i)))
 		}
 	default:
-		return legPlan{}, fmt.Errorf("vllmwire: unknown MediaMode %d", opts.Media)
+		p.mediaLen = r.media.bytes
 	}
 
 	ridLen := p.requestIDLen
 	if ridLen == 0 {
 		ridLen = len(r.requestIDField)
 	}
-	p.payloadLen = ridLen + r.base.bytes + p.mediaLen + p.tailLen
+	p.payloadLen = ridLen + p.base.bytes + p.mediaLen + p.tailLen + len(p.packed)
+	if !opts.CapSingleToken {
+		p.payloadLen += len(r.responseFields)
+	}
 	if p.payloadLen > grpcframe.MaxPayloadLen {
 		return legPlan{}, fmt.Errorf("vllmwire: GenerateRequest: %w", grpcframe.ErrTooLarge)
 	}
 	return p, nil
+}
+
+// baseSpans returns r.base without the dropped fields. The spans still alias
+// the scanned payload, and r.base is left unchanged for later legs.
+func (r *Request) baseSpans(dropPrompt, dropMediaIO bool) (spanList, error) {
+	if !dropPrompt && !dropMediaIO {
+		return r.base, nil
+	}
+	var base spanList
+	for i := 0; i < r.base.count; i++ {
+		span := r.base.at(i)
+		start, pos := 0, 0
+		err := protoscan.ForEachField(span, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+			if (dropPrompt && (num == reqText || num == reqTokenIDs)) || (dropMediaIO && num == reqMediaIOKwargs) {
+				base.add(span[start:pos])
+				start = pos + len(field)
+			}
+			pos += len(field)
+			return nil
+		})
+		if err != nil {
+			return spanList{}, err
+		}
+		base.add(span[start:])
+	}
+	return base, nil
+}
+
+func tokenIDsBodySize(packedLen int) int {
+	if packedLen == 0 {
+		return 0
+	}
+	return protowire.SizeTag(tokenIDsIDs) + protowire.SizeBytes(packedLen)
+}
+
+func tokenIDsFieldSize(packedLen int) int {
+	return protowire.SizeTag(reqTokenIDs) + protowire.SizeBytes(tokenIDsBodySize(packedLen))
+}
+
+func appendTokenIDsHeader(dst []byte, packedLen int) []byte {
+	dst = protowire.AppendTag(dst, reqTokenIDs, protowire.BytesType)
+	dst = protoscan.AppendLen(dst, tokenIDsBodySize(packedLen))
+	if packedLen > 0 {
+		dst = protowire.AppendTag(dst, tokenIDsIDs, protowire.BytesType)
+		dst = protoscan.AppendLen(dst, packedLen)
+	}
+	return dst
 }
 
 func mediaFieldSize(bodyLen int) int {
@@ -155,8 +248,8 @@ func (r *Request) SetMediaBodies(bodies [][]byte) error {
 }
 
 // FrameSegments builds the gRPC frame for one worker leg as a list of
-// segments. token_ids and text are sub-slices of the scanned payload, never
-// copied. With MediaAll and no SetMediaBodies override, media bytes are too.
+// segments. Client prompts and unmodified media alias the scanned payload.
+// Packed prepared IDs alias PreparedPrompt.TokenIDsPacked.
 // Callers pass the segments to a writer that accepts a vectored body, or
 // call Frame for one buffer.
 func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
@@ -174,10 +267,16 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 		return nil, err
 	}
 
-	// header, request_id, base spans, media, tail. The segments of the
-	// scratch buffer are capped at their length so a caller append cannot
-	// write into the next one.
-	segCap := 3 + r.base.count
+	// header, request_id, base spans, client response options, media, tail,
+	// prepared token IDs. The segments of the scratch buffer are capped at
+	// their length so a caller append cannot write into the next one.
+	segCap := 3 + p.base.count
+	if len(p.packed) > 0 {
+		segCap++
+	}
+	if !opts.CapSingleToken && len(r.responseFields) != 0 {
+		segCap++
+	}
 	if p.mediaCopy {
 		segCap++
 	} else {
@@ -195,8 +294,11 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 		segs = append(segs, r.requestIDField)
 	}
 
-	for i := 0; i < r.base.count; i++ {
-		segs = append(segs, r.base.at(i))
+	for i := 0; i < p.base.count; i++ {
+		segs = append(segs, p.base.at(i))
+	}
+	if !opts.CapSingleToken && len(r.responseFields) != 0 {
+		segs = append(segs, r.responseFields)
 	}
 
 	switch {
@@ -207,7 +309,7 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 		}
 	default:
 		mark := len(buf)
-		buf = r.appendMedia(buf, opts.Media)
+		buf = r.appendMedia(buf, p.mediaBodies)
 		if len(buf) > mark {
 			segs = append(segs, buf[mark:len(buf):len(buf)])
 		}
@@ -215,8 +317,14 @@ func (r *Request) FrameSegments(opts LegOptions) ([][]byte, error) {
 
 	mark := len(buf)
 	buf = r.appendTail(buf, opts, &p)
+	if len(p.packed) > 0 {
+		buf = appendTokenIDsHeader(buf, len(p.packed))
+	}
 	if len(buf) > mark {
 		segs = append(segs, buf[mark:len(buf):len(buf)])
+	}
+	if len(p.packed) > 0 {
+		segs = append(segs, p.packed[:len(p.packed):len(p.packed)])
 	}
 	return segs, nil
 }
@@ -234,21 +342,36 @@ func (r *Request) Frame(opts LegOptions) ([]byte, error) {
 	return out, nil
 }
 
-func (r *Request) appendMedia(dst []byte, mode MediaMode) []byte {
+func (r *Request) appendMedia(dst []byte, bodies [][]byte) []byte {
+	if len(bodies) > 0 {
+		for _, body := range bodies {
+			dst = protowire.AppendTag(dst, reqMedia, protowire.BytesType)
+			dst = protowire.AppendBytes(dst, body)
+		}
+		return dst
+	}
 	for i := 0; i < r.media.count; i++ {
 		body := r.mediaBody(i)
 		dst = protowire.AppendTag(dst, reqMedia, protowire.BytesType)
-		if mode == MediaMetadataOnly {
-			dst = protoscan.AppendLen(dst, mediaMetadataSize(body))
-			dst = appendMediaMetadata(dst, body)
-		} else {
-			dst = protowire.AppendBytes(dst, body)
-		}
+		dst = protoscan.AppendLen(dst, mediaMetadataSize(body))
+		dst = appendMediaMetadata(dst, body)
 	}
 	return dst
 }
 
 func (r *Request) appendTail(dst []byte, opts LegOptions, p *legPlan) []byte {
+	if p.responseBodyLen > 0 {
+		dst = protowire.AppendTag(dst, reqResponse, protowire.BytesType)
+		dst = protoscan.AppendLen(dst, p.responseBodyLen)
+		if opts.RequestPromptTokenIDs {
+			dst = protowire.AppendTag(dst, respOptPromptTokenIDs, protowire.VarintType)
+			dst = protowire.AppendVarint(dst, 1)
+		}
+		if opts.RequestPromptMedia {
+			dst = protowire.AppendTag(dst, respOptPromptMedia, protowire.VarintType)
+			dst = protowire.AppendVarint(dst, 1)
+		}
+	}
 	if p.emitStop {
 		dst = protowire.AppendTag(dst, reqStopping, protowire.BytesType)
 		dst = protoscan.AppendLen(dst, p.stopBodyLen)
@@ -338,7 +461,7 @@ type EncoderSubFrameOptions struct {
 
 // EncoderSubFrame builds a standalone unary GenerateRequest frame for one
 // media item. EC disaggregation fans out one such request per item. The
-// frame keeps every client field except request_id, prompt, media,
+// frame keeps every client field except request_id, prompt, media, response,
 // stopping, and kv. It sets stopping.max_new_tokens to 1 and keeps the
 // sanitized client kv fields (cache_salt, bypass_prefix_cache).
 func (r *Request) EncoderSubFrame(opts EncoderSubFrameOptions) ([]byte, error) {
