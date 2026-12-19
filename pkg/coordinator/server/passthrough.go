@@ -103,14 +103,23 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
-	// Clean the path as Envoy's merge_slashes and normalize_path do, before
-	// the allowlist and EPP see it, so the forwarded path does not depend on a
-	// gateway doing the same. A path with an encoded separator stays as sent,
-	// and the allowlist rejects it.
-	if !hasEncodedSeparator(r.URL.EscapedPath()) {
-		if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || r.URL.RawPath != "" {
-			r = withPath(r, c)
+	// Clean the path as Envoy's merge_slashes, normalize_path and
+	// path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT do, before the
+	// allowlist and EPP see it, so the forwarded path does not depend on a
+	// gateway doing the same. An HTTP path with an encoded separator is never
+	// forwarded: the client is redirected to the decoded path, which
+	// http.Redirect cleans and the follow-up request takes through the
+	// allowlist. gRPC clients do not follow redirects, so a gRPC path with one
+	// stays as sent.
+	if hasEncodedSeparator(r.URL.EscapedPath()) {
+		if !isGRPCRequest(r) {
+			target := url.URL{Path: strings.ReplaceAll(r.URL.Path, `\`, "/"), RawQuery: r.URL.RawQuery}
+			logger.V(logutil.DEFAULT).Info("redirected encoded path separator", "location", target.String())
+			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
+			return
 		}
+	} else if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || r.URL.RawPath != "" {
+		r = withPath(r, c)
 	}
 
 	if isGRPCRequest(r) {

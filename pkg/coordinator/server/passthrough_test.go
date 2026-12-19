@@ -578,9 +578,6 @@ func TestPassthrough_RejectsUnlistedHTTPPaths(t *testing.T) {
 		{name: "probe", path: "/health_generate"},
 		{name: "unknown_path", path: "/v1/unknown"},
 		{name: "unknown_video_action", path: "/v1/videos/example/unknown"},
-		{name: "encoded_separator", path: "/v1/videos/example%2Fcontent"},
-		{name: "encoded_separator_with_dot_segment", path: "/v1/models/..%2F..%2Fadmin"},
-		{name: "encoded_backslash", path: "/v1/videos/example%5Ccontent"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
@@ -1049,4 +1046,49 @@ func TestPassthrough_RealIPOption(t *testing.T) {
 			require.Equal(t, tt.wantXFF, headers.Get("X-Forwarded-For"))
 		})
 	}
+}
+
+// An HTTP path with an encoded separator is answered with a redirect to the
+// decoded, cleaned path and never reaches the gateway.
+func TestPassthrough_RedirectsEncodedSeparators(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		wantLocation string
+	}{
+		{name: "encoded_slash", path: "/v1/videos/example%2Fcontent", wantLocation: "/v1/videos/example/content"},
+		{name: "lowercase_encoded_slash", path: "/v1%2fmodels", wantLocation: "/v1/models"},
+		{name: "encoded_backslash", path: "/v1/videos/example%5Ccontent", wantLocation: "/v1/videos/example/content"},
+		{name: "query_kept", path: "/v1%2Fmodels?limit=1", wantLocation: "/v1/models?limit=1"},
+		{name: "dot_segments_resolved", path: "/v1/models/..%2F..%2Fadmin", wantLocation: "/admin"},
+		{name: "no_open_redirect", path: "/%2F%2Fevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "trailing_slash_kept", path: "/v1%2Fmodels/", wantLocation: "/v1/models/"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("{}"))
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+			require.Equal(t, tt.wantLocation, rec.Header().Get("Location"))
+			_, gotPath, _, _, _ := capture.get()
+			require.Empty(t, gotPath)
+		})
+	}
+}
+
+// gRPC clients do not follow redirects, so a gRPC path with an encoded
+// separator keeps the method allowlist check.
+func TestPassthrough_GRPCEncodedSeparatorIsNotRedirected(t *testing.T) {
+	srv := newTestServerWithGateway(nil, stubGatewayURL)
+	req := httptest.NewRequest(http.MethodPost, "/vllm.Control%2FShutdown", nil)
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	rec := doPassthrough(t, srv, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Empty(t, rec.Header().Get("Location"))
+	require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
 }
