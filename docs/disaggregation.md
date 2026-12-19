@@ -67,7 +67,14 @@ When the Prefill Worker serves several data-parallel ranks behind its port (see 
 the Prefill Worker. With the Mooncake connector, the sidecar resolves that rank
 to an engine_id through the prefill pod's bootstrap map and sends that engine's
 registry key as `x-data-parallel-rank`; the other connectors send the rank
-itself. When only the Decode Worker is a rank endpoint, EPP
+itself. `--mooncake-dp-rank-header-mode` selects the rank space the header
+addresses: `local` (default) sends the registry key, which the Python
+input_processor validates against `dp_size_local` under `local_engines_only`;
+`global` sends the engine's dp rank from the `_dpN` engine_id suffix, which the
+Rust engine-core client validates against the connected engines' global ranks.
+The decode leg carries the EPP's global rank in both modes; a Python decode
+frontend under `--data-parallel-start-rank-label` needs its own rank mapping.
+When only the Decode Worker is a rank endpoint, EPP
 sends `x-llm-d-prefiller-data-parallel-rank: none`, and the sidecar removes
 `x-data-parallel-rank` from the prefill request so the decode rank does not
 reach the Prefill Worker. When neither worker is a rank endpoint, EPP omits the
