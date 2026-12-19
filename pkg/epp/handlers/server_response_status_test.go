@@ -494,10 +494,8 @@ func (m *blockingReplayProcessServer) Recv() (*extProcPb.ProcessingRequest, erro
 // closedEvictLookup evicts every request as soon as it is dispatched.
 type closedEvictLookup struct{}
 
-func (closedEvictLookup) Get(string) chan struct{} {
-	ch := make(chan struct{})
-	close(ch)
-	return ch
+func (closedEvictLookup) BindCancel(_ string, cancel func()) {
+	cancel()
 }
 
 func (closedEvictLookup) GetReason(string) errcommon.RequestDroppedReason {

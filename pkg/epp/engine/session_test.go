@@ -1,0 +1,427 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"context"
+	"net/http"
+	"sync/atomic"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
+)
+
+type noopDirector struct{}
+
+func (*noopDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	return reqCtx, nil
+}
+
+func (*noopDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	return reqCtx
+}
+
+func (*noopDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) *requestcontrol.RequestContext {
+	return reqCtx
+}
+
+func (*noopDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata { return nil }
+
+type hookDirector struct {
+	noopDirector
+	onRequest      func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
+	onResponseBody func(reqCtx *requestcontrol.RequestContext, endOfStream bool)
+}
+
+func (d *hookDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	reqCtx.TargetPod = &fwkdl.EndpointMetadata{}
+	reqCtx.TargetEndpoint = "10.0.0.1:8000"
+	if d.onRequest != nil {
+		d.onRequest(ctx, reqCtx)
+	}
+	return reqCtx, nil
+}
+
+func (d *hookDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	if d.onResponseBody != nil {
+		d.onResponseBody(reqCtx, endOfStream)
+	}
+	return reqCtx
+}
+
+type countingEvictionLookup struct {
+	EvictionLookup
+	deregisterCalls atomic.Int32
+}
+
+func (c *countingEvictionLookup) Deregister(requestID string) {
+	c.deregisterCalls.Add(1)
+	c.EvictionLookup.Deregister(requestID)
+}
+
+func newTestParserRegistry() *parsing.ParserRegistry {
+	return parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+}
+
+func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		bindFirst bool
+	}{
+		{name: "bind_before_evict", bindFirst: true},
+		{name: "bind_after_evict", bindFirst: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			registry := eviction.NewEvictionRegistry()
+			evictor := eviction.NewImmediateResponseEvictor()
+			evictor.SetRegistry(registry)
+
+			var item *fwkfc.EvictionItem
+			var directorCtx context.Context
+			var gotCause fwkrh.TerminationCause
+			director := &hookDirector{
+				onRequest: func(dCtx context.Context, reqCtx *requestcontrol.RequestContext) {
+					directorCtx = dCtx
+					ch := make(chan struct{})
+					registry.Register(reqCtx.Request.ID, ch)
+					item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
+					if !tc.bindFirst {
+						_ = evictor.Evict(ctx, item)
+					}
+				},
+				onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+					gotCause = reqCtx.TerminationCause
+				},
+			}
+
+			sess := NewSession(ctx, SessionDeps{
+				Director:       director,
+				ParserRegistry: newTestParserRegistry(),
+				EvictionLookup: registry,
+			})
+
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:  http.MethodPost,
+				Path:    reqcommon.PathCompletions,
+				Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions, reqcommon.RequestIDHeaderKey: "req-1"},
+				HasBody: true,
+			})
+			require.NoError(t, err)
+			require.True(t, action.NeedBody)
+
+			decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+			require.NoError(t, err)
+			require.Equal(t, DecisionRoute, decision.Kind)
+			require.NotNil(t, item)
+
+			if tc.bindFirst {
+				assert.Nil(t, sess.EvictionReply())
+				require.NoError(t, evictor.Evict(ctx, item))
+			}
+
+			select {
+			case <-sess.Context().Done():
+			default:
+				t.Fatal("expected session context to be cancelled on eviction")
+			}
+			// Eviction must not cancel the parent-derived context passed to Director.HandleRequest.
+			assert.NoError(t, directorCtx.Err())
+
+			reply := sess.EvictionReply()
+			require.NotNil(t, reply)
+			assert.Equal(t, http.StatusTooManyRequests, reply.StatusCode)
+			assert.Equal(t, codes.ResourceExhausted, reply.GRPCCode)
+			assert.Equal(t, reqcommon.ContentTypeJSON, reply.Headers[reqcommon.HeaderContentType])
+			assert.Equal(t, string(errcommon.RequestDroppedReasonEvicted), reply.Headers[errcommon.RequestDroppedReasonHeaderKey])
+			assert.Contains(t, string(reply.Body), "request_id: req-1")
+
+			sess.Close(ctx)
+			assert.Equal(t, fwkrh.TerminationCauseEvicted, gotCause)
+		})
+	}
+}
+
+func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parent_cancel_is_not_eviction", func(t *testing.T) {
+		t.Parallel()
+		parentCtx, cancel := context.WithCancel(t.Context())
+		sess := NewSession(parentCtx, SessionDeps{Director: &noopDirector{}, ParserRegistry: newTestParserRegistry()})
+		cancel()
+		<-sess.Context().Done()
+		assert.Nil(t, sess.EvictionReply())
+		sess.Close(parentCtx)
+	})
+
+	t.Run("eviction_after_response_complete", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		registry := eviction.NewEvictionRegistry()
+		evictor := eviction.NewImmediateResponseEvictor()
+		evictor.SetRegistry(registry)
+
+		var item *fwkfc.EvictionItem
+		director := &hookDirector{
+			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+				ch := make(chan struct{})
+				registry.Register(reqCtx.Request.ID, ch)
+				item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
+			},
+		}
+		sess := NewSession(ctx, SessionDeps{
+			Director:       director,
+			ParserRegistry: newTestParserRegistry(),
+			EvictionLookup: registry,
+		})
+		_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+			Method:  http.MethodPost,
+			Path:    reqcommon.PathCompletions,
+			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+			HasBody: true,
+		})
+		require.NoError(t, err)
+		_, err = sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+		require.NoError(t, err)
+
+		sess.OnResponseHeaders(ctx, ResponseHeadersInput{StatusCode: http.StatusOK})
+		sess.OnResponseBodyChunk(ctx, []byte(`{"choices":[]}`), true)
+		require.True(t, sess.ResponseComplete())
+
+		require.NoError(t, evictor.Evict(ctx, item))
+		<-sess.Context().Done()
+		assert.Nil(t, sess.EvictionReply())
+		sess.Close(ctx)
+	})
+}
+
+func TestSessionClose_IdempotentAndCancelsContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	registry := &countingEvictionLookup{EvictionLookup: eviction.NewEvictionRegistry()}
+	var cleanupCalls atomic.Int32
+	director := &hookDirector{
+		onResponseBody: func(_ *requestcontrol.RequestContext, endOfStream bool) {
+			if endOfStream {
+				cleanupCalls.Add(1)
+			}
+		},
+	}
+
+	sess := NewSession(ctx, SessionDeps{
+		Director:       director,
+		ParserRegistry: newTestParserRegistry(),
+		EvictionLookup: registry,
+	})
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	_, err = sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+
+	sess.Close(ctx)
+	select {
+	case <-sess.Context().Done():
+	default:
+		t.Fatal("expected Close to cancel session context")
+	}
+	sess.Close(ctx)
+
+	assert.Equal(t, int32(1), cleanupCalls.Load())
+	assert.Equal(t, int32(1), registry.deregisterCalls.Load())
+}
+
+func TestSessionOnResponseHeaders_ServedEndpointAndBodyMode(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}})
+	sess.IncomingModelName = "client-model"
+	sess.TargetModelName = "backend-model"
+
+	action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+		StatusCode:     http.StatusOK,
+		Headers:        map[string]string{"content-type": reqcommon.MediaTypeEventStream},
+		ServedEndpoint: "10.0.0.2:8000",
+	})
+	assert.Equal(t, BodyModeStream, action.BodyMode)
+	assert.True(t, action.LengthChanges)
+	assert.Equal(t, "200", sess.Response.Headers[":status"])
+	lb := sess.Request.Metadata[metadata.DestinationEndpointNamespace].(map[string]any)
+	assert.Equal(t, "10.0.0.2:8000", lb[metadata.DestinationEndpointServedKey])
+
+	// Existing served endpoint metadata takes precedence over ServedEndpoint.
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+		StatusCode:     http.StatusOK,
+		ServedEndpoint: "10.0.0.9:8000",
+		Metadata: map[string]any{
+			metadata.DestinationEndpointNamespace: map[string]any{
+				metadata.DestinationEndpointServedKey: "10.0.0.3:8000",
+			},
+		},
+	})
+	lb = sess.Request.Metadata[metadata.DestinationEndpointNamespace].(map[string]any)
+	assert.Equal(t, "10.0.0.3:8000", lb[metadata.DestinationEndpointServedKey])
+}
+
+func TestSessionTerminationCause(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		evicted  bool
+		answered bool
+		skipped  bool
+		ctxErr   error
+		want     fwkrh.TerminationCause
+	}{
+		{name: "answered", answered: true, ctxErr: context.Canceled, want: fwkrh.TerminationCauseAnswered},
+		{name: "evicted_outranks_cancel", evicted: true, ctxErr: context.Canceled, want: fwkrh.TerminationCauseEvicted},
+		{name: "client_disconnect", ctxErr: context.Canceled, want: fwkrh.TerminationCauseClientDisconnect},
+		{name: "error", want: fwkrh.TerminationCauseError},
+		{name: "skipped", skipped: true, want: fwkrh.TerminationCauseNotObserved},
+		{name: "skipped_with_cancel", skipped: true, ctxErr: context.Canceled, want: fwkrh.TerminationCauseNotObserved},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &Session{evicted: tt.evicted, answered: tt.answered, responseProcessingSkipped: tt.skipped}
+			assert.Equal(t, tt.want, s.terminationCause(tt.ctxErr))
+		})
+	}
+}
+
+func TestSessionSetGRPCStatusError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		grpcStatus string
+		presetCode string
+		wantCode   string
+		wantCause  fwkrh.TerminationCause
+	}{
+		{name: "unavailable", grpcStatus: "14", wantCode: errcommon.ModelServerError, wantCause: fwkrh.TerminationCauseError},
+		{name: "invalid_argument", grpcStatus: "3", wantCode: errcommon.ModelServerClientError, wantCause: fwkrh.TerminationCauseError},
+		{name: "preset_kept", grpcStatus: "14", presetCode: errcommon.ModelServerClientError, wantCode: errcommon.ModelServerClientError, wantCause: fwkrh.TerminationCauseError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := &Session{responseStatusCode: tt.presetCode}
+			s.setGRPCStatusError(tt.grpcStatus)
+			assert.Equal(t, tt.wantCode, s.responseStatusCode)
+			assert.Equal(t, tt.wantCause, s.TerminationCause)
+		})
+	}
+}
+
+func TestSessionRequestOutcome_Evicted(t *testing.T) {
+	t.Parallel()
+	s := &Session{
+		bodyReceived:         true,
+		evicted:              true,
+		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
+	}
+	outcome, reason, ok := s.requestOutcome(nil, nil)
+	require.True(t, ok)
+	assert.Equal(t, OutcomeEvicted, outcome)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonEvictedPriority), reason)
+}
+
+func TestSessionEvictionReply_RequestIDHandling(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		eppID    string
+		clientID string
+		wantBody string
+	}{
+		{
+			name:     "no_request_id",
+			wantBody: `{"error":{"message":"request evicted by flow control","type":"rate_limit_error","code":429}}`,
+		},
+		{
+			name:     "valid_client_id",
+			clientID: "req-1",
+			wantBody: `{"error":{"message":"request evicted by flow control (request_id: req-1)","type":"rate_limit_error","code":429}}`,
+		},
+		{
+			name:     "invalid_client_id_uses_epp_id",
+			eppID:    "epp-1",
+			clientID: "bad id <script>",
+			wantBody: `{"error":{"message":"request evicted by flow control (request_id: epp-1)","type":"rate_limit_error","code":429}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := NewSession(t.Context(), SessionDeps{})
+			s.Request.ID = tt.eppID
+			s.xRequestID = tt.clientID
+			s.evicted = true
+			reply := s.EvictionReply()
+			require.NotNil(t, reply)
+			assert.Equal(t, http.StatusTooManyRequests, reply.StatusCode)
+			assert.Equal(t, tt.wantBody, string(reply.Body))
+			assert.Equal(t, map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}, reply.Headers)
+		})
+	}
+}
+
+func TestSession_SingleChunkLeavesITLObserverNil(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &noopDirector{},
+		ParserRegistry: newTestParserRegistry(),
+	})
+	sess.ModelServerStreaming = true
+	sess.Request.Headers = map[string]string{":path": reqcommon.PathChatCompletions}
+	sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+	sess.HandleResponseBody(ctx, []byte("data: [DONE]\n\n"), true)
+	assert.Nil(t, sess.itlObserver)
+}

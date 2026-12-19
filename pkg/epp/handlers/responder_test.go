@@ -31,6 +31,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -137,7 +138,7 @@ func TestHandleRequestHeadersResponderWithNilDatastore(t *testing.T) {
 func TestImmediateResponseRendersStatusHeadersAndBody(t *testing.T) {
 	t.Parallel()
 
-	response := immediateResponse(&fwkrh.LocalResponse{
+	response := localReplyToImmediateResponse(&engine.LocalReply{
 		StatusCode: http.StatusCreated,
 		Headers: map[string]string{
 			"content-type": "application/json",
@@ -160,7 +161,7 @@ func TestImmediateResponseRendersStatusHeadersAndBody(t *testing.T) {
 func TestImmediateResponseDefaultsZeroStatusToOK(t *testing.T) {
 	t.Parallel()
 
-	response := immediateResponse(&fwkrh.LocalResponse{})
+	response := localReplyToImmediateResponse(&engine.LocalReply{})
 
 	immediate := response.GetImmediateResponse()
 	require.NotNil(t, immediate)
@@ -173,7 +174,7 @@ func TestRequestAnsweredLocalSendsImmediateResponse(t *testing.T) {
 	server := &mockProcessServer{}
 	reqCtx := &RequestContext{
 		requestState: requestAnsweredLocal,
-		localResp: immediateResponse(&fwkrh.LocalResponse{
+		localResp: localReplyToImmediateResponse(&engine.LocalReply{
 			StatusCode: http.StatusOK,
 			Body:       []byte("local"),
 		}),
