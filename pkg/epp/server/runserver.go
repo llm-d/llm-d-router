@@ -64,7 +64,7 @@ type ExtProcServerRunner struct {
 	// port that was selected but not yet bound.
 	GrpcListener                     net.Listener
 	GKNN                             common.GKNN
-	ControllerCfg                    ControllerConfig
+	ControllerCfg                    controller.ControllerConfig
 	Datastore                        datastore.Datastore
 	SecureServing                    bool
 	HealthChecking                   bool
@@ -119,7 +119,7 @@ type ExtProcServerRunner struct {
 func NewExtProcServerRunner(
 	opts *Options,
 	gknn common.GKNN,
-	controllerCfg ControllerConfig,
+	controllerCfg controller.ControllerConfig,
 	ds datastore.Datastore,
 	director *requestcontrol.Director,
 	parserRegistry *parsing.ParserRegistry,
@@ -174,48 +174,14 @@ func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 			Kind:  "InferencePool",
 		},
 	}
-	return NewExtProcServerRunner(opts, gknn, ControllerConfig{
-		startCrdReconcilers:       true,
-		hasInferenceObjective:     true,
-		hasInferenceModelRewrites: true,
-		InferenceObjectiveGV:      inferenceAPIGV,
-		InferenceModelRewriteGV:   inferenceAPIGV,
-	}, nil, nil, nil, nil, nil)
+	return NewExtProcServerRunner(opts, gknn, controller.NewDefaultControllerConfig(), nil, nil, nil, nil, nil)
 }
 
 // SetupWithManager registers the InferenceObjective and InferenceModelRewrite
 // reconcilers when the EPP serves an InferencePool. The endpoint discovery
 // plugin watches the pool and its Pods.
 func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
-	// When PopulateNonLeaderDatastore is set the reconcilers run on every
-	// replica (not just the leader) so non-leaders keep a populated datastore.
-	runOnNonLeaders := r.ControllerCfg.PopulateNonLeaderDatastore
-	if r.ControllerCfg.startCrdReconcilers {
-		if r.ControllerCfg.hasInferenceObjective {
-			if err := (&controller.InferenceObjectiveReconciler{
-				Datastore:                r.Datastore,
-				Reader:                   mgr.GetClient(),
-				PoolGKNN:                 r.GKNN,
-				PriorityBandControlPlane: r.PriorityBandControlPlane,
-				RunOnNonLeaders:          runOnNonLeaders,
-				PrimaryV1:                r.ControllerCfg.hasV1InferenceObjective,
-				WatchV1Alpha2:            r.ControllerCfg.SecondaryObjectiveGV == inferenceAPIGV,
-			}).SetupWithManager(mgr); err != nil {
-				return fmt.Errorf("failed setting up InferenceObjectiveReconciler - %w", err)
-			}
-		}
-		if r.ControllerCfg.hasInferenceModelRewrites {
-			if err := (&controller.InferenceModelRewriteReconciler{
-				Datastore:       r.Datastore,
-				Reader:          mgr.GetClient(),
-				PoolGKNN:        r.GKNN,
-				RunOnNonLeaders: runOnNonLeaders,
-			}).SetupWithManager(mgr); err != nil {
-				return fmt.Errorf("failed setting up InferenceModelRewriteReconciler - %w", err)
-			}
-		}
-	}
-	return nil
+	return r.ControllerCfg.SetupWithManager(mgr, r.GKNN, r.Datastore, r.PriorityBandControlPlane)
 }
 
 // Keepalive closes dead ext_proc connections so their streams end and release in-flight load.

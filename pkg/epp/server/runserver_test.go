@@ -39,6 +39,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
@@ -57,6 +58,11 @@ func TestRunnable(t *testing.T) {
 	if r.NeedLeaderElection() {
 		t.Error("runner returned NeedLeaderElection = true, expected false")
 	}
+}
+
+func TestNewDefaultRunnerStaysV1Alpha2Staged(t *testing.T) {
+	r := server.NewDefaultExtProcServerRunner()
+	require.Equal(t, controller.NewDefaultControllerConfig(), r.ControllerCfg)
 }
 
 // writeCAFile writes a self-signed CA certificate to a temp file and returns its path.
@@ -111,7 +117,7 @@ func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 	director, registry, bands := &requestcontrol.Director{}, &parsing.ParserRegistry{}, &stubBands{}
 	r := server.NewExtProcServerRunner(opts,
 		common.GKNN{NamespacedName: types.NamespacedName{Name: "pool", Namespace: "ns"}},
-		server.NewControllerConfig(true), ds, director, registry, sd, bands)
+		controller.NewControllerConfig(true), ds, director, registry, sd, bands)
 
 	v := reflect.ValueOf(r).Elem() // not a copy: the runner holds an atomic.Bool
 	fields := reflect.VisibleFields(v.Type())
@@ -183,7 +189,7 @@ func TestNewExtProcServerRunnerMapsEachBoolOption(t *testing.T) {
 			tc.set(opts, true)
 
 			r := server.NewExtProcServerRunner(opts, common.GKNN{},
-				server.NewControllerConfig(true), nil, nil, nil, nil, nil)
+				controller.NewControllerConfig(true), nil, nil, nil, nil, nil)
 
 			for _, o := range boolOptions {
 				require.Equal(t, o.name == tc.name, o.get(r), "runner field %s", o.name)
