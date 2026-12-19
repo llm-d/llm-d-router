@@ -27,6 +27,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 )
 
+func newHandleWithPlugin(t *testing.T, name string, p fwkplugin.Plugin) fwkplugin.Handle {
+	t.Helper()
+	h := fwkplugin.NewEppHandle(t.Context(), nil)
+	h.AddPlugin(name, p)
+	return h
+}
+
 func newK8sPeerPlugin(t *testing.T, namespace string) fwkplugin.Plugin {
 	t.Helper()
 	t.Setenv("NAMESPACE", namespace)

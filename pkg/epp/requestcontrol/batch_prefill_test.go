@@ -30,6 +30,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -109,7 +110,10 @@ func TestBatchPrefillThroughStreamingServer(t *testing.T) {
 			})
 			director, ctx := requestcontrol.NewSinglePodDirectorWith(t, scheduler, cfg)
 			parsers := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			server := handlers.NewStreamingServer(nil, director, parsers, 0)
+			server := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+				Director:       director,
+				ParserRegistry: parsers,
+			}), 0, 0)
 			reqs := latencyRequest(reqcommon.PathCompletions, `{"model":"model","prompt":[[1,2],[3,4,5]],"stream":true,"n":2}`)
 			reqs = append(reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
 				ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{

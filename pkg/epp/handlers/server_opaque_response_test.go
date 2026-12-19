@@ -45,6 +45,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -335,7 +336,9 @@ func startRouted(ctx context.Context, t *testing.T, director Director, registry 
 	t.Helper()
 	srv := newPacedProcessServer(ctx)
 	done := make(chan error, 1)
-	go func() { done <- NewStreamingServer(nil, director, registry, 0).Process(srv) }()
+	go func() {
+		done <- newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv)
+	}()
 	srv.feed(t, newRequestHeaders(reqHeaders))
 	srv.feed(t, requestBodyMsg(reqBody))
 	require.NotNil(t, srv.next(t, "the request header response").GetRequestHeaders())
@@ -501,9 +504,9 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 		wantOutcome      [2]string
 	}{
 		// grpc-status 5 (NOT_FOUND) maps to HTTP 404 and 13 (INTERNAL) to HTTP 500.
-		{name: "not_found_status", grpcStatus: "5", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerClientError}},
-		{name: "internal_status", grpcStatus: "13", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerError}},
-		{name: "ok_status", grpcStatus: "0", wantOutcome: [2]string{outcomeCompleted, ""}},
+		{name: "not_found_status", grpcStatus: "5", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{engine.OutcomeFailed, errcommon.ModelServerClientError}},
+		{name: "internal_status", grpcStatus: "13", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{engine.OutcomeFailed, errcommon.ModelServerError}},
+		{name: "ok_status", grpcStatus: "0", wantOutcome: [2]string{engine.OutcomeCompleted, ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The fake clock of the bubble pins the completion timestamp to the headers.
@@ -519,7 +522,7 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 				srv := newPacedProcessServer(ctx)
 				done := make(chan error, 1)
 				go func() {
-					done <- NewStreamingServer(nil, director, passthroughRegistryFor(parser), 0).Process(srv)
+					done <- newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: passthroughRegistryFor(parser)}).Process(srv)
 				}()
 				srv.feed(t, newRequestHeaders(map[string]string{":path": grpcMethodPath, "content-type": "application/grpc"}))
 				srv.feed(t, requestBodyMsg(grpcFrame(t, []byte("request"))))
@@ -578,7 +581,7 @@ func TestProcessPassthroughKeepsResponseMetadata(t *testing.T) {
 			srv := newPacedProcessServer(ctx)
 			done := make(chan error, 1)
 			go func() {
-				done <- NewStreamingServer(nil, &lifecycleDirector{incomingModel: "m", targetModel: "m"}, passthroughRegistry(), 0).Process(srv)
+				done <- newTestStreamingServer(engine.Dependencies{Director: &lifecycleDirector{incomingModel: "m", targetModel: "m"}, ParserRegistry: passthroughRegistry()}).Process(srv)
 			}()
 			srv.feed(t, newRequestHeaders(tc.reqHeaders))
 			srv.feed(t, requestBodyMsg([]byte("request")))
@@ -795,8 +798,11 @@ func TestProcessPassthroughToolCallingResponse(t *testing.T) {
 					ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{}},
 				}})
 			}
-			server := NewStreamingServer(nil, &lifecycleDirector{incomingModel: "m", targetModel: "m"}, passthroughRegistry(), 0)
-			server.SetToolCallingTelemetryEnabled(true)
+			server := newTestStreamingServer(engine.Dependencies{
+				Config:         engine.Config{EnableToolCallingTelemetry: true},
+				Director:       &lifecycleDirector{incomingModel: "m", targetModel: "m"},
+				ParserRegistry: passthroughRegistry(),
+			})
 			if tc.failHeaderSend {
 				err := server.Process(&responseHeaderSendFailServer{replayProcessServer: srv})
 				require.Equal(t, codes.Unknown, status.Code(err), "Process reports the failed send: %v", err)
@@ -935,7 +941,7 @@ func TestProcessPassthroughSlowReaderBoundsReadAhead(t *testing.T) {
 			}
 		}
 	}()
-	err := NewStreamingServer(nil, &lifecycleDirector{incomingModel: "m", targetModel: "m"}, passthroughRegistry(), 0).Process(srv)
+	err := newTestStreamingServer(engine.Dependencies{Director: &lifecycleDirector{incomingModel: "m", targetModel: "m"}, ParserRegistry: passthroughRegistry()}).Process(srv)
 	if t.Failed() {
 		return
 	}
@@ -968,7 +974,7 @@ func TestProcessPassthroughLongStreamKeepsMemoryFlat(t *testing.T) {
 			peak = max(peak, stats.HeapAlloc-baseline)
 		}
 	}
-	require.NoError(t, NewStreamingServer(nil, &lifecycleDirector{incomingModel: "m", targetModel: "m"}, passthroughRegistry(), 0).Process(srv))
+	require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &lifecycleDirector{incomingModel: "m", targetModel: "m"}, ParserRegistry: passthroughRegistry()}).Process(srv))
 	require.Equal(t, int64(chunks*len(srv.chunk)), srv.bytesOut.Load())
 	require.Less(t, peak, uint64(maxGrowth), "live heap grew by %d bytes over a %d-byte stream", peak, chunks*len(srv.chunk))
 }
@@ -1041,7 +1047,7 @@ func TestProcessNonOpaqueResponseEndingWithHeaders(t *testing.T) {
 	srv := newPacedProcessServer(ctx)
 	done := make(chan error, 1)
 	go func() {
-		done <- NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
+		done <- newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())}).Process(srv)
 	}()
 	srv.feed(t, newRequestHeaders(map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"}))
 	srv.feed(t, requestBodyMsg([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)))

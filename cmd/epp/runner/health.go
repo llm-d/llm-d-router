@@ -30,13 +30,11 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
-type appProtocolSupporter interface {
-	Claims() fwkrh.Claims
-}
+type appProtocolSupporter = engine.AppProtocolSupporter
 
 type healthServer struct {
 	logger                logr.Logger
@@ -123,51 +121,14 @@ func (s *healthServer) checkPluginReadiness(service string) error {
 	if service != "" && service != ReadinessCheckService && service != extProcPb.ExternalProcessor_ServiceDesc.ServiceName {
 		return nil
 	}
-	for _, checker := range s.readinessCheckers {
-		if err := checker.CheckReady(); err != nil {
-			return fmt.Errorf("plugin %s is not ready: %w", checker.TypedName(), err)
-		}
-	}
-	return nil
+	return engine.CheckPluginReadiness(s.readinessCheckers)
 }
 
 func (s *healthServer) checkProtocolSupport(isLive bool) bool {
 	if !isLive {
 		return true
 	}
-	pool, err := s.datastore.PoolGet()
-	if err != nil {
-		return true
-	}
-	// An unset AppProtocol means the operator did not declare a protocol on the
-	// pool. Treat that as "no protocol constraint" rather than silently
-	// defaulting to HTTP, which would lock out file-discovery deployments and
-	// any K8s pool that uses a non-HTTP parser without setting AppProtocol.
-	if pool.AppProtocol == "" {
-		return true
-	}
-	for _, supporter := range s.supporters {
-		if supporter == nil {
-			continue
-		}
-		supported := supporter.Claims().Protocols
-		if len(supported) == 0 {
-			continue
-		}
-		match := false
-		for _, p := range supported {
-			if p == pool.AppProtocol {
-				match = true
-				break
-			}
-		}
-		if !match {
-			s.logger.Error(nil, "parser does not support pool protocol",
-				"supported", supported, "poolProtocol", pool.AppProtocol)
-			return false
-		}
-	}
-	return true
+	return engine.CheckProtocolSupport(s.logger, s.datastore, s.supporters)
 }
 
 func (s *healthServer) List(ctx context.Context, _ *healthPb.HealthListRequest) (*healthPb.HealthListResponse, error) {

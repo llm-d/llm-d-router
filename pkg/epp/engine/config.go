@@ -15,7 +15,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package engine holds transport-neutral configuration for the Endpoint Picker.
+// Package engine holds the transport-neutral Endpoint Picker engine, session
+// lifecycle, and configuration.
 package engine
 
 import (
@@ -23,6 +24,9 @@ import (
 
 	"k8s.io/apimachinery/pkg/labels"
 )
+
+// DefaultPoolNamespace is used when PoolNamespace and the NAMESPACE env var are empty.
+const DefaultPoolNamespace = "default"
 
 // Config holds the Endpoint Picker configuration fields that do not depend on a
 // transport, listener, or CLI flag parser.

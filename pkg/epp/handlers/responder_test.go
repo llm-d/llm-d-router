@@ -31,6 +31,8 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -38,6 +40,7 @@ import (
 )
 
 type responderTestDatastore struct {
+	datastore.Datastore
 	endpoints []fwkdl.Endpoint
 }
 
@@ -107,8 +110,11 @@ func TestHandleRequestHeadersResponderAnswersGet(t *testing.T) {
 		Headers:    map[string]string{"content-type": "application/json"},
 		Body:       []byte(`{"object":"list"}`),
 	}}
-	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, nil, 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Datastore:  &responderTestDatastore{},
+		Director:   &mockDirector{},
+		Responders: []fwkrh.Responder{responder},
+	})
 	reqCtx := newResponderRequestContext()
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, requestHeaders(http.MethodGet))
@@ -125,8 +131,10 @@ func TestHandleRequestHeadersResponderWithNilDatastore(t *testing.T) {
 	t.Parallel()
 
 	responder := &testResponder{response: &fwkrh.LocalResponse{StatusCode: http.StatusOK}}
-	server := NewStreamingServer(nil, &mockDirector{}, nil, 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:   &mockDirector{},
+		Responders: []fwkrh.Responder{responder},
+	})
 	reqCtx := newResponderRequestContext()
 
 	require.NoError(t, server.HandleRequestHeaders(context.Background(), reqCtx, requestHeaders(http.MethodGet)))
@@ -137,7 +145,7 @@ func TestHandleRequestHeadersResponderWithNilDatastore(t *testing.T) {
 func TestImmediateResponseRendersStatusHeadersAndBody(t *testing.T) {
 	t.Parallel()
 
-	response := immediateResponse(&fwkrh.LocalResponse{
+	response := localReplyToImmediateResponse(&engine.LocalReply{
 		StatusCode: http.StatusCreated,
 		Headers: map[string]string{
 			"content-type": "application/json",
@@ -160,7 +168,7 @@ func TestImmediateResponseRendersStatusHeadersAndBody(t *testing.T) {
 func TestImmediateResponseDefaultsZeroStatusToOK(t *testing.T) {
 	t.Parallel()
 
-	response := immediateResponse(&fwkrh.LocalResponse{})
+	response := localReplyToImmediateResponse(&engine.LocalReply{})
 
 	immediate := response.GetImmediateResponse()
 	require.NotNil(t, immediate)
@@ -173,7 +181,7 @@ func TestRequestAnsweredLocalSendsImmediateResponse(t *testing.T) {
 	server := &mockProcessServer{}
 	reqCtx := &RequestContext{
 		requestState: requestAnsweredLocal,
-		localResp: immediateResponse(&fwkrh.LocalResponse{
+		localResp: localReplyToImmediateResponse(&engine.LocalReply{
 			StatusCode: http.StatusOK,
 			Body:       []byte("local"),
 		}),
@@ -191,8 +199,11 @@ func TestHandleRequestHeadersResponderError(t *testing.T) {
 		Code: errcommon.ServiceUnavailable,
 		Msg:  "model data unavailable",
 	}}
-	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, nil, 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Datastore:  &responderTestDatastore{},
+		Director:   &mockDirector{},
+		Responders: []fwkrh.Responder{responder},
+	})
 
 	err := server.HandleRequestHeaders(context.Background(), newResponderRequestContext(), requestHeaders(http.MethodGet))
 
@@ -208,8 +219,11 @@ func TestProcessResponderErrorReturns503(t *testing.T) {
 		Code: errcommon.ServiceUnavailable,
 		Msg:  "model data unavailable",
 	}}
-	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, nil, 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Datastore:  &responderTestDatastore{},
+		Director:   &mockDirector{},
+		Responders: []fwkrh.Responder{responder},
+	})
 	process := &responderProcessServer{
 		request: &extProcPb.ProcessingRequest{
 			Request: &extProcPb.ProcessingRequest_RequestHeaders{
@@ -231,8 +245,11 @@ func TestHandleRequestHeadersDecliningResponderFallsBack(t *testing.T) {
 	t.Parallel()
 
 	responder := &testResponder{}
-	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, nil, 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Datastore:  &responderTestDatastore{},
+		Director:   &mockDirector{},
+		Responders: []fwkrh.Responder{responder},
+	})
 	reqCtx := newResponderRequestContext()
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, requestHeaders(http.MethodGet))
@@ -247,8 +264,11 @@ func TestHandleRequestHeadersDoesNotOfferPostToResponder(t *testing.T) {
 	t.Parallel()
 
 	responder := &testResponder{response: &fwkrh.LocalResponse{StatusCode: http.StatusOK}}
-	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, nil, 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Datastore:  &responderTestDatastore{},
+		Director:   &mockDirector{},
+		Responders: []fwkrh.Responder{responder},
+	})
 	reqCtx := newResponderRequestContext()
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, requestHeaders(http.MethodPost))

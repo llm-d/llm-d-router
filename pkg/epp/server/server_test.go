@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -128,7 +129,11 @@ func TestServer_TextToSpeechRawAudioStream(t *testing.T) {
 	director := &testDirector{}
 	ctx, cancel, ds := testutils.PrepareForTestStreamingServer(t, []*apixv1.InferenceObjective{model},
 		[]*v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: podName}}}, "test-pool1", namespace, poolPort)
-	streamingServer := handlers.NewStreamingServer(ds, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	streamingServer := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Datastore:      ds,
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	}), 0, 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
 	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
@@ -230,7 +235,11 @@ func runStreamingTest(t *testing.T, streamInRequest bool, streamingResponse bool
 	director := &testDirector{}
 	ctx, cancel, ds := testutils.PrepareForTestStreamingServer(t, []*apixv1.InferenceObjective{model},
 		[]*v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: podName}}}, "test-pool1", namespace, poolPort)
-	streamingServer := handlers.NewStreamingServer(ds, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	streamingServer := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Datastore:      ds,
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	}), 0, 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
 	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
@@ -545,7 +554,11 @@ func TestServer_Skip(t *testing.T) {
 
 	ctx, cancel, ds := testutils.PrepareForTestStreamingServer(t, []*apixv1.InferenceObjective{model},
 		[]*v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: podName}}}, "test-pool1", namespace, poolPort)
-	streamingServer := handlers.NewStreamingServer(ds, director, parsing.NewParserRegistry([]fwkrh.Parser{mockPar}, logr.Discard()), 0)
+	streamingServer := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Datastore:      ds,
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{mockPar}, logr.Discard()),
+	}), 0, 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
 	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)
@@ -622,7 +635,11 @@ func TestServer_GRPCReceiveLimit(t *testing.T) {
 	ctx, cancel, ds := testutils.PrepareForTestStreamingServer(t, []*apixv1.InferenceObjective{model},
 		[]*v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: podName}}}, "test-pool1", namespace, poolPort)
 
-	streamingServer := handlers.NewStreamingServer(ds, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	streamingServer := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Datastore:      ds,
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	}), 0, 0)
 
 	testListener, errChan := testutils.SetupTestStreamingServer(ctx, t, streamingServer)
 	process, conn := testutils.GetStreamingServerClient(ctx, t, testListener)

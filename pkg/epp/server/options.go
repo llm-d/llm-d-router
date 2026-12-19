@@ -53,7 +53,6 @@ const (
 	DefaultMaxRequestBodySize     = 32 << 20         // 32 MiB per-request body cap
 	defaultRequestBodyMemoryLimit = 256 << 20        // 256 MiB fallback when GOMEMLIMIT is unset
 	DefaultRequestBodyTimeout     = 60 * time.Second // total time allowed to receive a request body
-	DefaultPoolNamespace          = "default"        // default when pool namespace is empty (CLI flag default is empty)
 	DefaultDrainTimeout           = 30 * time.Second // graceful shutdown drain window
 	// Leader election timings; these are the controller-runtime defaults.
 	DefaultLeaseDuration      = 15 * time.Second
@@ -299,7 +298,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&opts.EnablePprof, "enable-pprof", opts.EnablePprof,
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
-		"Serves a read-only list of the pool's endpoints and their labels at "+EndpointsAPIPath+" on the metrics server. Defaults to false.")
+		"Serves a read-only list of the pool's endpoints and their labels at "+engine.EndpointsAPIPath+" on the metrics server. Defaults to false.")
 	fs.IntVar(&opts.SchedulingDecisionsHistory, "scheduling-decisions-history", opts.SchedulingDecisionsHistory,
 		"Number of recent scheduling decisions retained for the /debug/scheduling/recent endpoint. "+
 			"0 disables the endpoint and decision collection. Defaults to 0.")

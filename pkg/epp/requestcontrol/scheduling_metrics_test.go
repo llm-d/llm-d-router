@@ -31,6 +31,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
@@ -96,7 +97,10 @@ func TestRequestMetricsRetainIncomingAPISurface(t *testing.T) {
 					{Request: &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{{Key: ":path", RawValue: []byte(apiType.Path())}}}}}},
 					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`), EndOfStream: true}}},
 				}}
-				server := handlers.NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard()), 0)
+				server := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+					Director:       director,
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard()),
+				}), 0, 0)
 				require.NoError(t, server.Process(stream))
 				require.Equal(t, reqcommon.PathChatCompletions, profile.path, "the header plugin must run before scheduling")
 				counts := map[string]float64{
