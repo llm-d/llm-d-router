@@ -26,26 +26,34 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 )
 
+type resolvedOverflowGuard struct {
+	role   string
+	filter fwksched.Filter
+}
+
 func (c *Screener) resolveOverflowGuard() error {
 	if c.config.RevisionGating == nil || c.config.RevisionGating.Overflow == nil {
 		return nil
 	}
-	guard, err := rendezvous.ResolveGuard(c.handle, c.config.RevisionGating.Overflow.GuardPluginName,
-		"revisionGating.overflow.guardPluginName")
-	if err != nil {
-		return err
+	var guards []resolvedOverflowGuard
+	for _, configured := range c.config.RevisionGating.Overflow.guards() {
+		guard, err := rendezvous.ResolveGuard(c.handle, configured.GuardPluginName,
+			"revisionGating.overflow.guardPluginName")
+		if err != nil {
+			return err
+		}
+		guards = append(guards, resolvedOverflowGuard{role: configured.Role, filter: guard})
 	}
-	c.overflowGuard = guard
+	c.overflowGuards = guards
 	return nil
 }
 
-// overflowRevision returns chosen, or, when overflow is configured and the
-// guard admits no endpoint of the overflow role in chosen, the revision pick
-// selects among those where it admits one. When no revision has room, chosen
-// is kept: moving would not help.
+// overflowRevision keeps chosen when every guard admits an endpoint of its
+// role, or selects among revisions satisfying every guard. It keeps chosen
+// when no revision has room.
 func (c *Screener) overflowRevision(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 	shares map[string]float64, chosen string, pick func(withRoom map[string]float64) string) string {
-	if c.overflowGuard == nil || chosen == "" {
+	if len(c.overflowGuards) == 0 || chosen == "" {
 		return chosen
 	}
 	// A revision with no endpoint of the role in the pool has no room, for
@@ -70,7 +78,7 @@ func (c *Screener) overflowRevisionOf(endpoint fwksched.Endpoint) string {
 		return ""
 	}
 	metadata := endpoint.GetMetadata()
-	if metadata == nil || metadata.Labels[c.roleLabelKey] != c.config.RevisionGating.Overflow.Role {
+	if metadata == nil {
 		return ""
 	}
 	if c.scope != nil && !c.scope.Matches(labels.Set(metadata.Labels)) {
@@ -80,7 +88,18 @@ func (c *Screener) overflowRevisionOf(endpoint fwksched.Endpoint) string {
 }
 
 func (c *Screener) hasRoom(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) bool {
-	return len(c.overflowGuard.Filter(ctx, request, endpoints)) > 0
+	for _, guard := range c.overflowGuards {
+		var candidates []fwksched.Endpoint
+		for _, endpoint := range endpoints {
+			if endpoint.GetMetadata().Labels[c.roleLabelKey] == guard.role {
+				candidates = append(candidates, endpoint)
+			}
+		}
+		if len(candidates) == 0 || len(guard.filter.Filter(ctx, request, candidates)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // drawWithin rescales draw from revision's slice of the pickWeightedRevision
