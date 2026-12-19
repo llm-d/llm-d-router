@@ -31,7 +31,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -289,11 +288,7 @@ func (s *Plugin) ResponseHeader(_ context.Context, req *fwksched.InferenceReques
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r, ok := s.requests[req.RequestID]; ok {
-		status := resp.Headers[":status"]
-		if status == "" {
-			status = resp.Headers["status"]
-		}
-		r.errorStatus = status != "" && !strings.HasPrefix(status, "2")
+		r.errorStatus = resp.HasNonSuccessStatus()
 	}
 }
 
@@ -318,7 +313,7 @@ func (s *Plugin) ResponseBody(ctx context.Context, req *fwksched.InferenceReques
 	now := s.now()
 	firstChunk := resp.StartOfStream &&
 		(!resp.EndOfStream || resp.TerminationCause == fwkrh.TerminationCauseNatural)
-	if firstChunk && !r.started && !r.errorStatus {
+	if firstChunk && !r.started && !r.errorStatus && !resp.HasNonSuccessStatus() {
 		r.started = true
 		s.pod(r.pod).Started(r.adapter, now)
 		logger.Info("Started", "requestId", req.RequestID, "endpoint", r.pod, "adapter", r.adapter)

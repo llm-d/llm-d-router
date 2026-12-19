@@ -783,6 +783,8 @@ func TestSettlementByTerminationCause(t *testing.T) {
 		{name: "natural without usage or events", status: "200", cause: fwkrh.TerminationCauseNatural, want: 300, wantNote: "the reservation"},
 		{name: "natural with prompt-only usage", status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 80, events: 20, want: 120, wantNote: "the reported prompt plus the streamed events"},
 		{name: "upstream error status", status: "503", cause: fwkrh.TerminationCauseNatural, want: 0, wantNote: "nothing for an error that reports no usage"},
+		{name: "redirect_without_usage", status: "302", cause: fwkrh.TerminationCauseNatural, want: 0, wantNote: "nothing for a redirect"},
+		{name: "initial_error_with_events", status: "503", cause: fwkrh.TerminationCauseNatural, events: 5, want: 0, wantNote: "nothing for an error body"},
 		{name: "upstream error status with usage", status: "400", cause: fwkrh.TerminationCauseNatural, prompt: 100, want: 100, wantNote: "the reported usage"},
 		{name: "client disconnect mid-stream", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, events: 10, want: 120, wantNote: "the prompt plus the streamed events"},
 		{name: "client disconnect before output", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, want: 0, wantNote: "nothing when nothing was streamed"},
@@ -818,11 +820,40 @@ func TestSettlementByTerminationCause(t *testing.T) {
 	}
 }
 
-func TestIsErrorStatus(t *testing.T) {
-	for status, want := range map[string]bool{"200": false, "204": false, "400": true, "429": true, "503": true, "": false, "abc": false} {
-		assert.Equal(t, want, isErrorStatus(map[string]string{":status": status}), status)
+func TestSettlementErrorStatusHeaders(t *testing.T) {
+	cases := []struct {
+		name        string
+		respHeaders map[string]string
+		endHeaders  map[string]string
+		cause       fwkrh.TerminationCause
+		events      int
+		want        float64
+	}{
+		{name: "bare_status_header_error", respHeaders: map[string]string{"status": "500"}, cause: fwkrh.TerminationCauseNatural, want: 0},
+		{name: "unparsable_status_header", respHeaders: map[string]string{":status": "abc"}, cause: fwkrh.TerminationCauseNatural, want: 0},
+		{name: "grpc_error_trailer_on_http_200", respHeaders: map[string]string{":status": "200"}, endHeaders: map[string]string{":status": "200", "grpc-status": "14"}, cause: fwkrh.TerminationCauseError, want: 0},
+		{name: "grpc_ok_trailer_on_http_200", respHeaders: map[string]string{":status": "200"}, endHeaders: map[string]string{":status": "200", "grpc-status": "0"}, cause: fwkrh.TerminationCauseNatural, want: 300},
+		{name: "stream_error_before_output", respHeaders: map[string]string{":status": "200"}, endHeaders: map[string]string{":status": "500"}, cause: fwkrh.TerminationCauseNatural, want: 0},
+		{name: "stream_error_after_output", respHeaders: map[string]string{":status": "200"}, endHeaders: map[string]string{":status": "500"}, cause: fwkrh.TerminationCauseNatural, events: 5, want: 110},
 	}
-	assert.True(t, isErrorStatus(map[string]string{"status": "500"}), "the status header is read when :status is absent")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newTestPlugin(t, nil)
+			req := newRequest("team-d", 100, 100)
+			require.NoError(t, p.RequestHeader(t.Context(), req))
+			p.ResponseHeader(t.Context(), req, &fwkrh.Response{Headers: tc.respHeaders}, nil)
+			p.ResponseBody(t.Context(), req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: tc.cause,
+				StreamedEvents:   tc.events,
+				Headers:          tc.endHeaders,
+			}, nil)
+
+			inflight, daily := usage(p, "team-d")
+			assert.Equal(t, 0, inflight)
+			assert.InDelta(t, tc.want, daily, 1e-9)
+		})
+	}
 }
 
 func TestRequestAbandonedRefundsInFull(t *testing.T) {

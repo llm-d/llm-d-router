@@ -124,3 +124,8 @@ func TestResponseChargedTokens_NilResponse(t *testing.T) {
 	assert.Zero(t, prompt)
 	assert.Zero(t, completion)
 }
+
+func TestResponseHasNonSuccessStatus_NilResponse(t *testing.T) {
+	var r *Response
+	assert.False(t, r.HasNonSuccessStatus())
+}

@@ -259,15 +259,19 @@ func TestErrorStatusWithoutUsageCommitsNothing(t *testing.T) {
 	tests := []struct {
 		name          string
 		headers       map[string]string
+		cause         fwkrh.TerminationCause
 		usage         int
 		wantCommitted int64
 	}{
-		{"400 without usage", map[string]string{":status": "400"}, 0, 120},
-		{"503 without usage", map[string]string{":status": "503"}, 0, 120},
-		{"bare status header", map[string]string{"status": "429"}, 0, 120},
-		{"400 with usage", map[string]string{":status": "400"}, 80, 80},
-		{"200 without usage", map[string]string{":status": "200"}, 0, 500},
-		{"no status header", nil, 0, 500},
+		{"400 without usage", map[string]string{":status": "400"}, fwkrh.TerminationCauseNatural, 0, 120},
+		{"503 without usage", map[string]string{":status": "503"}, fwkrh.TerminationCauseNatural, 0, 120},
+		{"bare status header", map[string]string{"status": "429"}, fwkrh.TerminationCauseNatural, 0, 120},
+		{"grpc_error_without_usage", map[string]string{":status": "200", "grpc-status": "13"}, fwkrh.TerminationCauseError, 0, 120},
+		{"grpc_error_with_usage", map[string]string{":status": "200", "grpc-status": "13"}, fwkrh.TerminationCauseError, 80, 80},
+		{"grpc_ok_without_usage", map[string]string{":status": "200", "grpc-status": "0"}, fwkrh.TerminationCauseNatural, 0, 500},
+		{"400 with usage", map[string]string{":status": "400"}, fwkrh.TerminationCauseNatural, 80, 80},
+		{"200 without usage", map[string]string{":status": "200"}, fwkrh.TerminationCauseNatural, 0, 500},
+		{"no status header", nil, fwkrh.TerminationCauseNatural, 0, 500},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -277,9 +281,11 @@ func TestErrorStatusWithoutUsageCommitsNothing(t *testing.T) {
 
 			req := startTurn(t, a, "s1", ep, 2000) // estimate 500
 			a.ResponseBody(context.Background(), req, &fwkrh.Response{
-				EndOfStream: true,
-				Headers:     tt.headers,
-				Usage:       fwkrequest.Usage{TotalTokens: tt.usage, PromptTokens: tt.usage},
+				StartOfStream:    true,
+				EndOfStream:      true,
+				TerminationCause: tt.cause,
+				Headers:          tt.headers,
+				Usage:            fwkrequest.Usage{TotalTokens: tt.usage, PromptTokens: tt.usage},
 			}, nil)
 
 			s, ok := sessionOf(a, "s1")

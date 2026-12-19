@@ -18,13 +18,12 @@ limitations under the License.
 package requesthandling
 
 import (
-	"strconv"
+	"net/http"
 	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
@@ -146,7 +145,7 @@ func (r *Response) ChargedTokens(body *fwkrequest.InferenceRequestBody, requestS
 		if promptTokens == 0 && body != nil {
 			promptTokens = body.TokenizedRequest.TokenCount()
 		}
-	} else if promptTokens == 0 && completionTokens == 0 && r.ResponseSizeBytes > 0 && !r.isErrorResponse() {
+	} else if promptTokens == 0 && completionTokens == 0 && r.ResponseSizeBytes > 0 && !r.HasNonSuccessStatus() {
 		completionTokens = max(r.ResponseSizeBytes/fwkrequest.BytesPerToken, 1)
 		if body != nil {
 			promptTokens = body.TokenizedRequest.TokenCount()
@@ -158,18 +157,15 @@ func (r *Response) ChargedTokens(body *fwkrequest.InferenceRequestBody, requestS
 	return promptTokens, completionTokens
 }
 
-// isErrorResponse reports whether the response headers carry a status other than a 2xx HTTP
-// status or an OK gRPC status. A status that is not a number counts as an error.
-func (r *Response) isErrorResponse() bool {
-	status := r.Headers[reqcommon.PseudoHeaderStatus]
-	if status == "" {
-		status = r.Headers[reqcommon.HeaderStatus]
+// HasNonSuccessStatus reports a non-2xx HTTP status, a malformed status or a
+// non-OK gRPC status. Missing status headers return false.
+func (r *Response) HasNonSuccessStatus() bool {
+	if r == nil {
+		return false
 	}
-	if status != "" {
-		if code, err := strconv.Atoi(status); err != nil || code < 200 || code >= 300 {
-			return true
-		}
+	if errcommon.IsResponseError(r.Headers) {
+		return true
 	}
-	grpcStatus := r.Headers[grpcframe.HeaderStatus]
-	return grpcStatus != "" && grpcStatus != grpcframe.StatusOK
+	code, ok := errcommon.ResponseHTTPStatus(r.Headers)
+	return ok && (code < http.StatusOK || code >= http.StatusMultipleChoices)
 }

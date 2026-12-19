@@ -1102,27 +1102,11 @@ func TestRecreatedEndpointStartsHealthy(t *testing.T) {
 		"failed responses of the previous instance do not count toward the new one")
 }
 
-func TestResponseStatusHeader(t *testing.T) {
-	tests := []struct {
-		name    string
-		headers map[string]string
-		code    int
-		ok      bool
-	}{
-		{name: "pseudo-header", headers: map[string]string{":status": "502"}, code: 502, ok: true},
-		{name: "bare name", headers: map[string]string{"status": "503"}, code: 503, ok: true},
-		{name: "pseudo-header wins", headers: map[string]string{":status": "200", "status": "502"}, code: 200, ok: true},
-		{name: "missing", headers: map[string]string{"content-type": "application/json"}},
-		{name: "not a number", headers: map[string]string{":status": "bad"}},
-		{name: "nil", headers: nil},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			code, ok := responseStatus(tt.headers)
-			assert.Equal(t, tt.ok, ok)
-			assert.Equal(t, tt.code, code)
-		})
-	}
+func TestResponseBareStatusHeader(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(1)})
+	f.ResponseHeader(context.Background(), nil, &fwkrh.Response{Headers: map[string]string{"status": "503"}}, &fwkdl.EndpointMetadata{ID: id("b")})
+	assert.Equal(t, []string{"a"},
+		names(f.Filter(context.Background(), nil, []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)})))
 }
 
 func TestResponseHealthDisabled(t *testing.T) {
