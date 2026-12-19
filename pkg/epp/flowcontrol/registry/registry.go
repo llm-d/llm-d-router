@@ -147,9 +147,8 @@ var (
 // RegistryOption allows configuring the `FlowRegistry` during initialization.
 type RegistryOption func(*FlowRegistry)
 
-// withClock sets the clock abstraction for deterministic testing.
-// test-only
-func withClock(clk clock.WithTickerAndDelayedExecution) RegistryOption {
+// WithClock sets the clock of the registry. A nil clock keeps the default, the wall clock.
+func WithClock(clk clock.WithTicker) RegistryOption {
 	return func(fr *FlowRegistry) {
 		if clk != nil {
 			fr.clock = clk
