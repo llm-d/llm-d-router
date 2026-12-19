@@ -417,26 +417,52 @@ func TestLoadInferenceListenerTLS(t *testing.T) {
 // A section header with no children must not hide the section's env overrides.
 func TestLoadEnvOverrideEmptySection(t *testing.T) {
 	t.Setenv("COORDINATOR_SERVER_LISTEN_ADDR", ":9999")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_ENGINE", LoopbackEngineVLLM)
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR", "127.0.0.1:8001")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "127.0.0.1:8002")
 	t.Setenv("COORDINATOR_GATEWAY_ADDRESS", "http://gateway.test")
 	t.Setenv("COORDINATOR_GATEWAY_AUTH_SECRET_ENV", "CALLER_AUTH_SECRET")
 	t.Setenv("COORDINATOR_PIPELINE_KV_CONNECTOR", "kv-nixl")
-	path := writeConfig(t, "server:\ngateway:\npipeline:\n")
 
-	// Unmarshal walks viper's keys in map order, so one load can pass by chance.
-	for range 50 {
-		cfg, err := Load(path)
-		if err != nil {
-			t.Fatalf("Load() error = %v", err)
-		}
-		got := []string{cfg.Server.ListenAddr, cfg.Gateway.Address, cfg.Gateway.AuthSecretEnv, cfg.Pipeline.KVConnector}
-		want := []string{":9999", "http://gateway.test", "CALLER_AUTH_SECRET", "kv-nixl"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("Load() = %q, want %q", got, want)
-		}
-		if cfg.Server.MetricsPort != 9090 || cfg.Gateway.MaxIdleConnsPerHost != 100 {
-			t.Fatalf("defaults lost: metrics_port %d, max_idle_conns_per_host %d",
-				cfg.Server.MetricsPort, cfg.Gateway.MaxIdleConnsPerHost)
-		}
+	for name, body := range map[string]string{
+		"bare sections":   "server:\ngateway:\npipeline:\n",
+		"bare subsection": "server:\n  loopback:\ngateway:\npipeline:\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, body)
+
+			// Unmarshal walks viper's keys in map order, so one load can pass by chance.
+			for range 50 {
+				cfg, err := Load(path)
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				got := []string{cfg.Server.ListenAddr, cfg.Gateway.Address, cfg.Gateway.AuthSecretEnv, cfg.Pipeline.KVConnector}
+				want := []string{":9999", "http://gateway.test", "CALLER_AUTH_SECRET", "kv-nixl"}
+				if !slices.Equal(got, want) {
+					t.Fatalf("Load() = %q, want %q", got, want)
+				}
+				wantLoopback := FrontendLoopbackConfig{Engine: LoopbackEngineVLLM, FrontendAddr: "127.0.0.1:8001", CallbackAddr: "127.0.0.1:8002"}
+				if cfg.Server.Loopback != wantLoopback {
+					t.Fatalf("server.loopback = %+v, want %+v", cfg.Server.Loopback, wantLoopback)
+				}
+				if cfg.Server.MetricsPort != 9090 || cfg.Gateway.MaxIdleConnsPerHost != 100 {
+					t.Fatalf("defaults lost: metrics_port %d, max_idle_conns_per_host %d",
+						cfg.Server.MetricsPort, cfg.Gateway.MaxIdleConnsPerHost)
+				}
+			}
+		})
+	}
+}
+
+// The empty-section fill must not turn a malformed section into a valid one.
+func TestLoadScalarSectionFails(t *testing.T) {
+	for _, body := range []string{"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n"} {
+		t.Run(strings.TrimSpace(body), func(t *testing.T) {
+			if _, err := Load(writeConfig(t, body)); err == nil {
+				t.Fatalf("Load(%q) succeeded, want an error", body)
+			}
+		})
 	}
 }
 

@@ -294,6 +294,12 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("reading config: %w", err)
 		}
 	}
+	// Same for the nested section. The map check leaves a scalar "server" to fail in Unmarshal.
+	if _, ok := v.Get("server").(map[string]any); ok && !v.InConfig("server.loopback") {
+		if err := v.MergeConfigMap(map[string]any{"server": map[string]any{"loopback": map[string]any{}}}); err != nil {
+			return nil, fmt.Errorf("reading config: %w", err)
+		}
+	}
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
