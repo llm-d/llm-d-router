@@ -5,7 +5,7 @@ When adding, renaming, or removing CLI flags, config API versions, fields, plugi
 - Accept: Failing closed behind an opt-in flag for a shipped security exposure.
 
 ## Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
-When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
+When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/`: start plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures. Require [graduation artifacts](../decisions/plugin_graduation_tiers.md) in `test/testdata/plugins/beta_maturity.yaml` for non-grandfathered `Alpha`-to-`Beta` promotions and regression-free micro-benchmarks on plugin edits.
 - Accept: Registering parameterless or sibling model-server parsers at `Beta` when they parallel `Beta` parsers or default charts wire them.
 
 ## Unmerged upstream engine contracts and versioned GIE CRDs

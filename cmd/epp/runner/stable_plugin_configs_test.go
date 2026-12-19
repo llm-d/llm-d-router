@@ -31,8 +31,11 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// stableConfigsRelGlob matches every frozen plugin config relative to the repo root.
+const stableConfigsRelGlob = "test/testdata/plugins/stable/v*/*.yaml"
+
 // stableConfigsGlob matches every frozen plugin config, across major versions.
-const stableConfigsGlob = "../../../test/testdata/plugins/stable/v*/*.yaml"
+const stableConfigsGlob = repoRootFromRunner + "/" + stableConfigsRelGlob
 
 // TestStablePluginConfigs loads every frozen config under test/testdata/plugins/stable/
 // and fails if one no longer parses, no longer instantiates its plugins, references a

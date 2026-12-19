@@ -388,6 +388,10 @@ verify-boilerplate: ## Check that .go and .sh files carry a copyright notice.
 verify-review-playbook: image-build-builder ## Check that docs/review/ is valid and docs/review_playbook.md is in sync.
 	$(BUILDER_RUN) 'python3 hack/render_playbook.py --check'
 
+.PHONY: verify-plugin-maturity
+verify-plugin-maturity: image-build-builder ## Check plugin maturity tiers, grandfather lists, and promotion artifacts.
+	$(BUILDER_RUN) 'go test -v -count=1 -run "^(TestStablePluginConfigs|TestPluginMaturity|TestValidatePluginMaturity)$$" ./cmd/epp/runner/...'
+
 ##@ Helm
 
 .PHONY: verify-helm-charts
