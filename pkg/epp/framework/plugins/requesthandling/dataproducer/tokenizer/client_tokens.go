@@ -90,7 +90,7 @@ func kvPromptTokenIDs(payload fwkrequest.PayloadMap) (any, bool) {
 		return ids, ok
 	case json.RawMessage:
 		// Decode to raw values so the id array stays as bytes for
-		// ParseCanonicalTokenIDs.
+		// ParseWholeDecimalTokenIDs.
 		var params map[string]json.RawMessage
 		if err := parserutil.Unmarshal(v, &params); err != nil {
 			return nil, false
@@ -181,7 +181,9 @@ func parseTokenIDList(value any) []uint32 {
 			return v
 		}
 	case json.RawMessage:
-		if ids, ok := fwkrequest.ParseCanonicalTokenIDs(v); ok {
+		// The []any fallback below reads a whole decimal as that integer, so
+		// the fast path reads it too.
+		if ids, ok := fwkrequest.ParseWholeDecimalTokenIDs(v); ok {
 			return ids
 		}
 		var decoded []any
