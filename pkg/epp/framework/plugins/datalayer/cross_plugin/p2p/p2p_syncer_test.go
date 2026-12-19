@@ -314,6 +314,93 @@ func TestKeyTakesItsTypeFromTheFirstEndpointWithAValue(t *testing.T) {
 	assert.Equal(t, int64(4), a.requests(testEndpointID), "a peer value decodes into the registered type")
 }
 
+type checkedValue struct {
+	check func()
+}
+
+func (v *checkedValue) Clone() fwkdl.Cloneable { return &checkedValue{check: v.check} }
+
+func (v *checkedValue) GobEncode() ([]byte, error) {
+	v.check()
+	return []byte{1}, nil
+}
+
+func TestSetBatchReleasesLocksBeforeReadAndEncode(t *testing.T) {
+	// No listener or maintenance loop competes for the locks.
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	check := func() {
+		if s.sendMu.TryLock() {
+			s.sendMu.Unlock()
+		} else {
+			t.Error("publisher holds sendMu during a contributor callback")
+		}
+		if s.recvMu.TryLock() {
+			s.recvMu.Unlock()
+		} else {
+			t.Error("publisher holds recvMu during a contributor callback")
+		}
+	}
+	spec := newLoads().spec()
+	reads, encodes := 0, 0
+	spec.Read = func(string) fwkdl.Cloneable {
+		reads++
+		check()
+		return &checkedValue{check: func() {
+			encodes++
+			check()
+		}}
+	}
+	for range 2 {
+		require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	}
+	assert.Equal(t, 2, reads, "the first publish also supplies the prototype")
+	assert.Equal(t, 2, encodes)
+}
+
+func TestApplyDoesNotWaitForSendLock(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().spec()
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 7})
+	require.NoError(t, err)
+	env := envelope{Replica: "b", Values: map[string][]byte{testEndpointID: raw}}
+	done := make(chan struct{})
+	s.sendMu.Lock()
+	go func() {
+		s.apply(spec.StateKey, env, time.Now())
+		close(done)
+	}()
+	select {
+	case <-done:
+		s.sendMu.Unlock()
+	case <-time.After(eventually):
+		s.sendMu.Unlock()
+		<-done
+		t.Fatal("apply waited for sendMu")
+	}
+	peer, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, int64(7), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	require.NoError(t, s.Delete(t.Context(), spec.StateKey, testEndpointID))
+	s.apply(spec.StateKey, env, time.Now())
+	_, _, ok = s.PeerSnapshot(spec, testEndpointID)
+	assert.False(t, ok, "a late update must not recreate a deleted endpoint")
+}
+
+func TestApplyChecksTheFullEndpointKey(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	first, second := newLoads().spec(), newLoads().spec()
+	first.StateKey, second.StateKey = "load:pool", "load"
+	require.NoError(t, s.Set(t.Context(), first, "backend"))
+	require.NoError(t, s.Set(t.Context(), second, "other"))
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 5})
+	require.NoError(t, err)
+	s.apply(second.StateKey, envelope{Replica: "b", Values: map[string][]byte{"pool:backend": raw}}, time.Now())
+	_, _, ok := s.PeerSnapshot(second, "pool:backend")
+	assert.False(t, ok, "only (load:pool, backend) and (load, other) are registered")
+}
+
 func TestChangedValueReachesPeerBeforeRefresh(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
