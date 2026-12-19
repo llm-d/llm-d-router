@@ -1,38 +1,38 @@
 {
   "corpus": {
     "window_start": "2026-04-26",
-    "window_end": "2026-12-07",
-    "pull_requests": 2785,
-    "maintainer_pr_items": 9495,
-    "issues": 1357,
-    "maintainer_issue_items": 2207,
+    "window_end": "2026-12-14",
+    "pull_requests": 2970,
+    "maintainer_pr_items": 10238,
+    "issues": 1433,
+    "maintainer_issue_items": 2357,
     "mined_through_pr": 3587,
-    "mined_through_issue": 5035,
-    "mined_through_date": "2026-12-07"
+    "mined_through_issue": 5281,
+    "mined_through_date": "2026-12-14"
   },
   "sections": {
     "external_wire_and_engine_contracts": {
       "title": "External wire and engine contracts",
       "kind": "failure-class",
-      "stale_after": "2027-06-07T00:00:00Z",
+      "stale_after": "2027-06-14T00:00:00Z",
       "description": "External API token semantics, engine streaming and render wire contracts, HTTP header invariants, router-built P/D transfer params, ZMQ KV-event sequence recovery, and prefix-cache hit caps and hybrid residency not visible in router Go structs."
     },
     "unencoded_runtime_hazards": {
       "title": "Unencoded runtime hazards",
       "kind": "failure-class",
-      "stale_after": "2027-06-07T00:00:00Z",
+      "stale_after": "2027-06-14T00:00:00Z",
       "description": "Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation, ResponseWriter wrapper, multi-worker DP endpoint-key, metric cardinality, and lock-across-network hazards not visible in local function signatures."
     },
     "governance_and_compatibility_policy": {
       "title": "Governance and compatibility policy",
       "kind": "process",
-      "stale_after": "2027-06-07T00:00:00Z",
+      "stale_after": "2027-06-14T00:00:00Z",
       "description": "Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixtures, upstream engine and GIE CRD coupling rules, and shipped Helm vs local Kustomize boundaries."
     },
     "settled_architectural_boundaries": {
       "title": "Settled architectural boundaries",
       "kind": "direction",
-      "stale_after": "2027-06-07T00:00:00Z",
+      "stale_after": "2027-06-14T00:00:00Z",
       "description": "Maintainer-settled subsystem boundaries across overload shedding, pool homogeneity, session state, coordinator vs sidecar responsibilities, and ingress trust boundaries."
     }
   },
@@ -368,29 +368,31 @@
     },
     "governance_and_compatibility_policy#plugin-alpha-beta-and-stable-graduation-and-frozen-v1-fixtures": {
       "applies_to": [
+        "apix/config/**",
+        "pkg/epp/framework/interface/**",
         "pkg/epp/framework/plugins/**",
         "test/testdata/plugins/stable/**"
       ],
-      "consequence": "Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.",
-      "observed_prs": 18,
+      "consequence": "Putting Alpha fields in apix/config/v1/, expanding deprecated v1alpha1/ with feature fields, shipping no-op params on Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.",
+      "observed_prs": 20,
       "examples": [
+        {
+          "id": "pr-5155-r4890241412",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5155#discussion_r4890241412",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-11T15:58:56Z"
+        },
+        {
+          "id": "pr-5055-r4842737438",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5055#discussion_r4842737438",
+          "author": "human:elevran",
+          "last_modified": "2026-12-10T18:43:59Z"
+        },
         {
           "id": "pr-4298-r4785852877",
           "url": "https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877",
           "author": "human:ahg-g",
           "last_modified": "2026-12-03T14:04:40Z"
-        },
-        {
-          "id": "issue-2059-ic-7336991308",
-          "url": "https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308",
-          "author": "human:MicheleCampi",
-          "last_modified": "2026-12-02T06:25:06Z"
-        },
-        {
-          "id": "pr-905-ic-4351689606",
-          "url": "https://github.com/llm-d/llm-d-router/pull/905#issuecomment-4351689606",
-          "author": "human:elevran",
-          "last_modified": "2026-04-30T10:29:29Z"
         }
       ],
       "decisions": [
@@ -420,9 +422,15 @@
         "pkg/coordinator/**",
         "pkg/sidecar/**"
       ],
-      "consequence": "Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge.",
-      "observed_prs": 26,
+      "consequence": "Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge, and temporary config-parameter workarounds add N+2 deprecation debt.",
+      "observed_prs": 27,
       "examples": [
+        {
+          "id": "issue-4831-ic-7657913608",
+          "url": "https://github.com/llm-d/llm-d-router/issues/4831#issuecomment-7657913608",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-12T19:00:21Z"
+        },
         {
           "id": "issue-4828-ic-7488601113",
           "url": "https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113",
@@ -434,12 +442,6 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567",
           "author": "human:vMaroon",
           "last_modified": "2026-11-26T07:25:18Z"
-        },
-        {
-          "id": "pr-1035-r3244818645",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1035#discussion_r3244818645",
-          "author": "human:zetxqx",
-          "last_modified": "2026-05-14T23:08:33Z"
         }
       ],
       "open_question": {
@@ -682,14 +684,14 @@
         "pkg/coordinator/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external HTTP/gRPC entries enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
+      "consequence": "Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external text or non-text HTTP/gRPC entries or decoder-only sidecars under trustCaller enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
       "observed_prs": 48,
       "examples": [
         {
-          "id": "pr-4843-rev-6197035412",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4843#pullrequestreview-6197035412",
+          "id": "pr-4843-r4806133561",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4843#discussion_r4806133561",
           "author": "human:roytman",
-          "last_modified": "2026-12-04T21:34:44Z"
+          "last_modified": "2026-12-08T06:45:44Z"
         },
         {
           "id": "pr-4347-r4767381289",
@@ -799,12 +801,19 @@
       "applies_to": [
         "pkg/epp/datalayer/**",
         "pkg/epp/framework/plugins/datalayer/**",
+        "pkg/epp/framework/plugins/requesthandling/dataproducer/**",
         "pkg/epp/statesync/**",
         "pkg/kvcache/**"
       ],
-      "consequence": "Holding a shared scheduling mutex in TTL-expiry callbacks or across polymorphic kvblock.Index calls stalls request readers behind Redis network round trips.",
-      "observed_prs": 2,
+      "consequence": "Holding a shared scheduling mutex in TTL-expiry callbacks, inside EndpointExtractor.Extract under the datastore lock, or across polymorphic kvblock.Index calls stalls request readers behind Redis or network round trips.",
+      "observed_prs": 3,
       "examples": [
+        {
+          "id": "pr-4392-r4856735450",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4392#discussion_r4856735450",
+          "author": "human:roytman",
+          "last_modified": "2026-12-09T12:52:03Z"
+        },
         {
           "id": "pr-3701-r4453079679",
           "url": "https://github.com/llm-d/llm-d-router/pull/3701#discussion_r4453079679",
@@ -816,12 +825,6 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/3701#discussion_r4414852205",
           "author": "human:bongwoobak",
           "last_modified": "2026-11-03T09:35:01Z"
-        },
-        {
-          "id": "pr-2837-r4225473471",
-          "url": "https://github.com/llm-d/llm-d-router/pull/2837#discussion_r4225473471",
-          "author": "human:kaushikmitr",
-          "last_modified": "2026-10-09T00:24:56Z"
         }
       ]
     },

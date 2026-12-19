@@ -5,11 +5,11 @@ When adding, renaming, or removing CLI flags, config API versions, fields, plugi
 - Accept: Failing closed behind an opt-in flag for a shipped security exposure.
 
 ## Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
-When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
+When registering plugins, changing params/interfaces, or editing `apix/config/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/` and feature fields out of `v1alpha1/`, keep two minor versions at `Beta` (defer no-op params; extend Beta/Stable interfaces via optional interfaces), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
 - Accept: Registering parameterless or sibling model-server parsers at `Beta` when they parallel `Beta` parsers or default charts wire them.
 
 ## Unmerged upstream engine contracts and versioned GIE CRDs
-When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts, and consume versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
+When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts (no temporary config workarounds), and consume versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
 - Open: Whether unmodified upstream test CRDs should be fetched remotely on each run or cached in-repo.
 
 ## Helm charts in config/charts/ and local Kustomize in test/e2e/artifacts/

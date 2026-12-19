@@ -15,6 +15,6 @@ When placing disaggregated multi-stage logic across `pkg/coordinator` and `pkg/s
 - Open: Whether decode-pod sidecars should watch `InferencePool` and `Pod` objects for SSRF allowlists or avoid workload-pod API watches.
 
 ## Ingress-only header stripping
-When adding internal headers or sanitizing P/D fields: prefix EPP-to-sidecar headers `x-llm-d-` in `InternalRoutingHeaders`; strip spoofing headers, `kv_transfer_params`/`ec_transfer_params`, SGLang `bootstrap_*`, and `prompt_token_ids` at every external HTTP/gRPC entry (mark `trustCaller` passthrough `x-llm-d-unsanitized-body`). Trust internal hops; scope sidecar strips to `do_remote_*`.
+When adding internal headers or sanitizing P/D fields: prefix EPP-to-sidecar headers `x-llm-d-` in `InternalRoutingHeaders`; strip spoofing headers, `kv_transfer_params`/`ec_transfer_params`, SGLang `bootstrap_*`, and `prompt_token_ids` at external text entries (and transfer/`bootstrap_*` via `StripTransferParams` on non-text routes; mark `trustCaller` passthrough `x-llm-d-unsanitized-body`). Trust internal hops; scope sidecar strips to `do_remote_*` and decoder-only HTTP SGLang `bootstrap_*` under every policy, including `trustCaller`.
 - Accept: Preserving `x-data-parallel-rank` at Coordinator ingress and forwarding caller lineage headers.
 - Open: Whether session affinity uses `Set-Cookie` or `x-session-token`.
