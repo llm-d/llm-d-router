@@ -100,6 +100,14 @@ type Config struct {
 	// EngineLoadMaxAge is the maximum sample age for EngineLoadAttributeKey
 	// (e.g. "2s"). Defaults to 2s when EngineLoadAttributeKey is set.
 	EngineLoadMaxAge *metav1.Duration `json:"engineLoadMaxAge,omitempty"`
+	// TTFTPredictionMetrics, when set, records how the observed time to first
+	// token of each streamed request compares with the TTFT predicted at
+	// dispatch, and compares predicted vs engine-reported cached prefix tokens.
+	// Unset (the default) records nothing and changes nothing.
+	TTFTPredictionMetrics *TTFTPredictionMetricsConfig `json:"ttftPredictionMetrics,omitempty"`
+	// TTFTEstimator, when set, maintains a progress-aware per-endpoint prefill
+	// TTFT ledger backed by a piecewise-linear prefill cost curve tau(u, c).
+	TTFTEstimator *TTFTEstimatorConfig `json:"ttftEstimator,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -147,6 +155,31 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 
 	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
 		return nil, fmt.Errorf("maxEstimatedOutputTokens must be non-negative, got %v", *cfg.MaxEstimatedOutputTokens)
+	}
+	if err := cfg.TTFTEstimator.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.TTFTPredictionMetrics.validate(cfg.TTFTEstimator != nil); err != nil {
+		return nil, err
+	}
+
+	var (
+		engineQueue  bool
+		maxScrapeAge = defaultMaxScrapeAge
+		transitDelay time.Duration
+		step         time.Duration
+	)
+	if cfg.TTFTEstimator != nil {
+		stepTokens := cfg.TTFTEstimator.EngineStepTokens
+		if stepTokens == 0 {
+			stepTokens = defaultEngineStepTokens
+		}
+		if cfg.TTFTEstimator.MaxScrapeAgeMs > 0 {
+			maxScrapeAge = time.Duration(cfg.TTFTEstimator.MaxScrapeAgeMs) * time.Millisecond
+		}
+		transitDelay = time.Duration(cfg.TTFTEstimator.TransitDelayMs) * time.Millisecond
+		engineQueue = cfg.TTFTEstimator.StartTime == StartTimeEngineQueue
+		step = time.Duration(cfg.TTFTEstimator.PrefillCostCurve.Seconds(stepTokens, 0) * float64(time.Second))
 	}
 
 	if cfg.EngineLoadAttributeKey != "" {
@@ -206,6 +239,13 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
+		ttftPrediction:            cfg.TTFTPredictionMetrics,
+		ttftEstimator:             cfg.TTFTEstimator,
+		engineQueue:               engineQueue,
+		maxScrapeAge:              maxScrapeAge,
+		transitDelay:              transitDelay,
+		ledgers:                   &ttftLedgers{step: step},
+		now:                       time.Now,
 		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
 		kvEventsEngineType:        kvEventsEngineType,
@@ -257,7 +297,19 @@ type InFlightLoadProducer struct {
 	// scorer tries to read it.
 	uncachedRequestTokensSlot *datalayer.Slot[*attrconcurrency.UncachedRequestTokens]
 	syncCrossReplicaState     bool
-	registeredEndpoints       sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
+	// ttftPrediction is nil unless TTFT prediction metrics are configured.
+	ttftPrediction *TTFTPredictionMetricsConfig
+	// ttftEstimator is nil unless the progress-aware TTFT estimator is configured.
+	ttftEstimator *TTFTEstimatorConfig
+	// engineQueue reconciles per-endpoint ledgers against scraped engine queue counts.
+	engineQueue  bool
+	maxScrapeAge time.Duration
+	transitDelay time.Duration
+	// ledgers holds per-endpoint ttftLedger state when ttftEstimator is configured.
+	ledgers *ttftLedgers
+	// now is the clock for TTFT measurements; tests replace it.
+	now                 func() time.Time
+	registeredEndpoints sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
 	// outlenBucketMissingWarn gates a single warning when AddEstimatedOutputTokens is
 	// enabled but no outlen-bucket attribute is present on requests (the outlen-bucket
 	// plugin is not configured or is ordered after this producer).
@@ -510,6 +562,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 		}
 		inflightTokens.DeletePartialMatch(labels)
 		inflightRequests.DeletePartialMatch(labels)
+		engineQueueExternalWaiting.DeletePartialMatch(labels)
 		p.DeleteEndpoint(id)
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Cleaned up in-flight load for deleted endpoint", "endpoint", id)
 	case datalayer.EventAddOrUpdate:
@@ -580,13 +633,16 @@ func peekAttribute(attrs datalayer.AttributeMap, key fwkplugin.DataKey) (datalay
 	return attrs.Get(key)
 }
 
-func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+func (p *InFlightLoadProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	var inputTokens int64
 	if request != nil {
 		inputTokens = p.tokenEstimator.EstimateInput(request)
 	}
 
 	for _, e := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if e == nil || e.GetMetadata() == nil {
 			continue
 		}
@@ -595,6 +651,9 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
 			})
+			if p.engineQueue {
+				p.reconcileEngineQueue(e)
+			}
 		}
 	}
 	return nil
@@ -658,6 +717,16 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 
+	// Record TTFT prediction on the endpoint that actually executes prefill:
+	// the prefill profile target in disaggregated P/D, otherwise the primary
+	// (monolithic) profile target.
+	ttftProfileName := result.PrimaryProfileName
+	if result.PrefillProfileName != "" {
+		if pr := result.ProfileResults[result.PrefillProfileName]; pr != nil && len(pr.TargetEndpoints) > 0 {
+			ttftProfileName = result.PrefillProfileName
+		}
+	}
+
 	tracked := false
 	for profileName, profileResult := range result.ProfileResults {
 		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
@@ -679,7 +748,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// the (estimated) input tokens otherwise.
 		tokens := p.estimateRequestTokens(endpoint, request, inputTokens)
 
-		tokenCounter := p.tokenTracker.add(eid, tokens)
+		tokenCounter, localPreAdd := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
 
 		requestGauge := inflightRequests.WithLabelValues(name, namespace, p.typedName.Name, fairnessID, priority)
@@ -687,9 +756,30 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		requestGauge.Inc()
 		tokenGauge.Add(float64(tokens))
 
+		trackTTFT := p.ttftTrackingEnabled() && profileName == ttftProfileName
 		var postScrape *dispatchNode
-		if p.engineLedger != nil && tokens > 0 && p.engineLoadEligible(endpoint) {
-			postScrape = p.engineLedger.getOrCreate(eid).add(tokens, p.engineLoadMaxAge)
+		var enginePreAdd int64
+		var engineAnchored bool
+		if p.engineLedger != nil && p.engineLoadEligible(endpoint) {
+			if trackTTFT {
+				var sample datalayer.ScalarSample
+				var hasSample bool
+				if m := endpoint.GetMetrics(); m != nil {
+					sample, hasSample = m.CustomScalarSample(p.engineLoadAttributeKey)
+				}
+				postScrape, enginePreAdd, engineAnchored = p.engineLedger.getOrCreate(eid).reconcileAndAdd(
+					sample, hasSample, tokens, p.engineLoadMaxAge,
+				)
+			} else if tokens > 0 {
+				postScrape = p.engineLedger.getOrCreate(eid).add(tokens, p.engineLoadMaxAge)
+			}
+		}
+		if trackTTFT {
+			preAddTokens := enginePreAdd
+			if !engineAnchored {
+				preAddTokens = p.preAddNonEngineTokens(endpoint, eid, localPreAdd)
+			}
+			p.recordTTFTDispatch(request, endpoint, preAddTokens, inputTokens)
 		}
 
 		entry := &addedTokensEntry{
@@ -845,12 +935,16 @@ func (p *InFlightLoadProducer) ResponseBody(
 		return
 	}
 
+	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
+	if observed && p.ttftTrackingEnabled() && resp.StartOfStream {
+		p.observeTTFT(ctx, request.RequestID, resp.EndOfStream, resp.Streaming)
+	}
+
 	result := request.SchedulingResult
 	if result == nil {
 		return
 	}
 
-	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
 	if prefillComplete(request.Body, resp) {
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
 			p.completionTracker.record(eid, time.Now())
@@ -865,6 +959,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 	if resp.EndOfStream {
 		if observed {
 			p.recordEndOfStreamCompletions(result)
+			if p.ttftPrediction != nil {
+				p.observeCachedTokens(ctx, request.RequestID, resp.Usage)
+			}
 		}
 		// TTS, transcription, and image completion counts are not text
 		// output-length samples; they must not train the text UNKNOWN average.
@@ -1131,6 +1228,9 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	if p.engineLedger != nil {
 		p.engineLedger.delete(endpointID)
 	}
+	if p.ledgers != nil {
+		p.ledgers.delete(endpointID)
+	}
 }
 
 func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
@@ -1181,35 +1281,35 @@ func (t *concurrencyTracker) snapshot() map[string]int64 {
 }
 
 func (t *concurrencyTracker) inc(endpointID string) *atomic.Int64 {
-	return t.add(endpointID, 1)
+	counter, _ := t.add(endpointID, 1)
+	return counter
 }
 
 // add applies delta to the endpoint's counter, creating it if absent, and returns the exact
-// *atomic.Int64 instance that was mutated. Callers retain the returned pointer so the matching
-// decrement always lands on this same instance, even if the endpoint is later deleted (flap) and a
-// new counter is created under the same ID. See addedTokensEntry.
-func (t *concurrencyTracker) add(endpointID string, delta int64) *atomic.Int64 {
+// *atomic.Int64 instance that was mutated along with the counter's value immediately before
+// delta was applied. Callers retain the returned pointer so the matching decrement always
+// lands on this same instance, even if the endpoint is later deleted (flap) and a new
+// counter is created under the same ID. See addedTokensEntry.
+func (t *concurrencyTracker) add(endpointID string, delta int64) (*atomic.Int64, int64) {
 	t.mu.RLock()
 	counter, exists := t.counts[endpointID]
 	t.mu.RUnlock()
 
 	if exists {
-		counter.Add(delta)
-		return counter
+		return counter, counter.Add(delta) - delta
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if counter, exists = t.counts[endpointID]; exists {
-		counter.Add(delta)
-		return counter
+		return counter, counter.Add(delta) - delta
 	}
 
 	counter = &atomic.Int64{}
 	counter.Store(delta)
 	t.counts[endpointID] = counter
-	return counter
+	return counter, 0
 }
 
 // decrementClamped subtracts delta from counter with a hard floor at zero, following the canonical
