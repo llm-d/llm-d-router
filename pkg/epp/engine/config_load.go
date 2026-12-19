@@ -18,6 +18,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -52,10 +53,10 @@ type RawConfigResult struct {
 // settings on cfg.
 func ValidateConfigSource(cfg *Config) error {
 	if cfg.ConfigText != "" && cfg.ConfigFile != "" {
-		return fmt.Errorf("both the %q and %q flags cannot be set at the same time", "config-file", "config-text")
+		return errors.New("config-file and config-text cannot both be set")
 	}
 	if cfg.WatchConfigFile && cfg.ConfigFile == "" {
-		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
+		return errors.New("watch-config-file requires config-file")
 	}
 	return nil
 }

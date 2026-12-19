@@ -172,8 +172,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 
-	// Apply the process-wide plugin-state staleness threshold before any plugin is instantiated.
-	fwkplugin.SetDefaultStalenessThreshold(opts.PluginStateStalenessThreshold)
+	// Apply process-wide settings before any plugin is instantiated.
+	opts.ApplyProcessSettings()
+	resolveEnvDefaults(opts)
 
 	// Print flag values, skipping deprecated metric flags configured via engineConfigs
 	flags := make(map[string]any)
@@ -368,6 +369,7 @@ func serveWithDrain(ctx context.Context, startManager func(context.Context) erro
 // servingCtx controls the lifetime of endpoint metrics, plugins, and flow control.
 
 func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *runserver.Options, managerOverrides []func(*ctrl.Options)) (ctrl.Manager, datastore.Datastore, error) {
+	resolveEnvDefaults(opts)
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	if err != nil {
 		setupLog.Error(err, "Failed to parse configuration")
@@ -793,6 +795,17 @@ func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
 		"syncer", syncer.TypedName().String())
 }
 
+// resolveEnvDefaults populates PoolNamespace and PodName from the NAMESPACE
+// and POD_NAME environment variables when not explicitly set on opts.
+func resolveEnvDefaults(opts *runserver.Options) {
+	if opts.PoolNamespace == "" {
+		opts.PoolNamespace = os.Getenv("NAMESPACE")
+	}
+	if opts.PodName == "" {
+		opts.PodName = os.Getenv("POD_NAME")
+	}
+}
+
 // validateConfig runs the configuration checks of a real start against an
 // empty datastore: the discovery flags of Kubernetes mode, the objectives
 // file of file-discovery mode, plugin instantiation and the config checks of
@@ -803,6 +816,7 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	resolveEnvDefaults(opts)
 	source, mode, err := engine.SelectDiscovery(&opts.Config, rawConfig)
 	if err != nil {
 		return err
@@ -889,6 +903,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 			"metrics and logs for your environment",
 			"namespace", engine.DefaultPoolNamespace)
 	}
+	resolveEnvDefaults(opts)
 
 	// File mode runs without a controller manager, so several Kubernetes-only
 	// features are inactive: the InferenceModelRewrite and InferenceObjective

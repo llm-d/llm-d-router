@@ -304,13 +304,14 @@ func TestEppWorkloadGKNN(t *testing.T) {
 		{name: "statefulset", podName: "igw-epp-0", wantName: "igw-epp", wantKind: statefulSet},
 		{name: "statefulset_ordinal_12", podName: "igw-epp-12", wantName: "igw-epp", wantKind: statefulSet},
 		{name: "unparsable", podName: "epp", wantErr: "failed to parse"},
-		{name: "no_pod_name", podName: "", wantErr: "POD_NAME"},
+		{name: "no_pod_name", podName: "", wantErr: "pod name is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("NAMESPACE", "")
-			t.Setenv("POD_NAME", tt.podName)
-			gknn, err := eppWorkloadGKNN("models")
+			// Verify engine discovery does not read POD_NAME or NAMESPACE from the environment.
+			t.Setenv("NAMESPACE", "env-ns")
+			t.Setenv("POD_NAME", "env-pod-7d9f8b6c5-x2k4p")
+			gknn, err := eppWorkloadGKNN(tt.podName, "models")
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -323,32 +324,38 @@ func TestEppWorkloadGKNN(t *testing.T) {
 	}
 }
 
+func TestResolvePoolNamespace_IgnoresEnv(t *testing.T) {
+	t.Setenv("NAMESPACE", "env-ns")
+	require.Equal(t, DefaultPoolNamespace, ResolvePoolNamespace(""))
+	require.Equal(t, "explicit-ns", ResolvePoolNamespace("explicit-ns"))
+}
+
 // PoolName names the EPP when a discovery plugin supplies the endpoints, so
 // replicas of different workloads can share one name; otherwise the name of the
 // EPP workload is used.
 func TestPluginDiscoveryGKNN(t *testing.T) {
-	t.Setenv("NAMESPACE", "")
-	t.Setenv("POD_NAME", "igw-epp-blue-7d9f8b6c5-x2k4p")
+	const podName = "igw-epp-blue-7d9f8b6c5-x2k4p"
+	t.Setenv("NAMESPACE", "env-ns")
+	t.Setenv("POD_NAME", "env-pod-7d9f8b6c5-x2k4p")
 
-	gknn, err := PluginDiscoveryGKNN("igw-epp", "models")
+	gknn, err := PluginDiscoveryGKNN("igw-epp", "models", podName)
 	require.NoError(t, err)
 	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp"}, gknn.NamespacedName)
 
-	gknn, err = PluginDiscoveryGKNN("", "models")
+	gknn, err = PluginDiscoveryGKNN("", "models", podName)
 	require.NoError(t, err)
 	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp-blue"}, gknn.NamespacedName)
 
-	t.Setenv("POD_NAME", "")
-	gknn, err = PluginDiscoveryGKNN("igw-epp", "models")
-	require.NoError(t, err, "--pool-name needs no POD_NAME, as when running with --kubeconfig")
+	gknn, err = PluginDiscoveryGKNN("igw-epp", "models", "")
+	require.NoError(t, err, "explicit pool-name needs no pod name")
 	require.Equal(t, "igw-epp", gknn.Name)
 
-	_, err = PluginDiscoveryGKNN("", "models")
-	require.ErrorContains(t, err, "POD_NAME")
-	require.ErrorContains(t, err, "set --pool-name", "a discovery plugin accepts --pool-name as the EPP name")
+	_, err = PluginDiscoveryGKNN("", "models", "")
+	require.ErrorContains(t, err, "pod name is required")
+	require.ErrorContains(t, err, "set pool-name", "a discovery plugin accepts pool-name as the EPP name")
 }
 
-// With --endpoint-selector, --pool-name is rejected, so a POD_NAME error must not
+// With endpoint-selector, pool-name is rejected, so a pod-name error must not
 // suggest it.
 func TestEndpointSelectorGKNNErrorHint(t *testing.T) {
 	selector := labels.SelectorFromSet(labels.Set{"app": "vllm"})
@@ -360,11 +367,9 @@ func TestEndpointSelectorGKNNErrorHint(t *testing.T) {
 		{name: "unparsable_pod_name", podName: "epp"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("NAMESPACE", "")
-			t.Setenv("POD_NAME", tc.podName)
-			_, err := extractGKNN("", "", "models", selector)
+			_, err := extractGKNN("", "", "models", tc.podName, selector)
 			require.ErrorContains(t, err, "Downward API")
-			require.NotContains(t, err.Error(), "--pool-name")
+			require.NotContains(t, err.Error(), "pool-name")
 		})
 	}
 }
