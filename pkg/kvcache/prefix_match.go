@@ -142,6 +142,7 @@ func matchWalk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.Blo
 ) (map[string]PodMatch, error) {
 	acc := acquireAccumulator(ts, filter, hints)
 	defer releaseAccumulator(acc)
+	acc.ordinalResolver = walker
 
 	err := walker.WalkKeys(ctx, keys, func(pos int, found bool, entries []kvblock.EntryRef) bool {
 		return ((found && len(entries) > 0) || acc.hinted(pos)) && acc.key(entries)
@@ -204,8 +205,8 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 		same := !acc.first && len(entries) == len(refs)
 		j := 0
 		for ; j < len(entries) && j < len(refs); j++ {
-			e, r := &entries[j], &refs[j].PodEntry
-			if e.PodIdentifier != r.PodIdentifier || e.DeviceTier != r.DeviceTier || e.Speculative != r.Speculative {
+			e, r := &entries[j], &refs[j]
+			if e.PodIdentifier != acc.podName(r) || e.DeviceTier != acc.tierName(r) || e.Speculative != r.Speculative {
 				same = false
 				break
 			}
@@ -218,7 +219,7 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 		for ; j < len(entries); j++ {
 			e := entries[j]
 			refs = append(refs, kvblock.EntryRef{
-				PodEntry:    e,
+				EntryAttrs:  e.EntryAttrs,
 				PodOrdinal:  acc.podOrdinal(e.PodIdentifier),
 				TierOrdinal: acc.tierOrdinal(e.DeviceTier),
 			})
@@ -332,10 +333,16 @@ type tierChain struct {
 	alive bool
 }
 
-// tierWeight is one tier's resolved weight, keyed by tier ordinal.
-type tierWeight struct {
+// tierInfo is one tier's request-local record: the name its ordinal resolves
+// to, whether that name is the speculative tier, and the weight and primacy
+// the tier scores with. It is keyed by the ordinal entries carry, so a tier
+// resolves its name once per accumulation.
+type tierInfo struct {
 	ordinal uint32
-	weight  float64
+	name    string
+	// speculative marks the tier whose name is SpeculativeTier, so entries need not compare tier names.
+	speculative bool
+	weight      float64
 	// primary marks configured tiers without tailOnly and the speculative
 	// tier: the tiers whose chains bound where tail-only tiers start to score.
 	primary bool
@@ -410,13 +417,25 @@ type prefixAccumulator struct {
 	unbound   int
 	pos       int
 
-	// weightCache holds the weight of every tier seen in this accumulation,
+	// tierCache holds a record for every tier seen in this accumulation,
 	// scanned linearly: requests see a handful of tiers.
-	weightCache []tierWeight
+	tierCache []tierInfo
+	// specWeight and specPrimary score speculative entries, resolved on first use;
+	// the configured maps are fixed for the accumulation.
+	specWeight   float64
+	specPrimary  bool
+	specResolved bool
+
+	// ordinalResolver resolves the ordinals of walked entries; nil when
+	// matchMaterialized assigns them.
+	ordinalResolver kvblock.OrdinalResolver
 
 	// Materialized-lookup scratch state, allocated lazily when matchMaterialized
-	// runs so walked calls allocate no extra state.
+	// runs so walked calls allocate no extra state. podNames is indexed by the
+	// ordinals pods assigns; tierOrdinals pairs each tier name with the ordinal
+	// it assigns.
 	pods         ordinalTable
+	podNames     []string
 	tierOrdinals []tierNameOrdinal
 	refs         []kvblock.EntryRef
 }
@@ -434,6 +453,7 @@ var accumulatorPool = sync.Pool{New: func() any { return &prefixAccumulator{} }}
 func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[string]int) *prefixAccumulator {
 	a, _ := accumulatorPool.Get().(*prefixAccumulator)
 	a.weights, a.tailOnly, a.filter = ts.weights, ts.tailOnly, filter
+	a.specResolved = false
 	a.hints, a.hintReach, a.hintLive, a.unbound, a.pos = hints, 0, 0, 0, 0
 	for _, length := range hints {
 		a.hintReach = max(a.hintReach, length)
@@ -443,18 +463,19 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 	a.active = a.active[:0]
 	a.keyStamp = 0
 	a.first = true
-	a.weightCache = a.weightCache[:0]
+	a.tierCache = a.tierCache[:0]
 	a.prev = a.prev[:0]
 	a.pendingRun = 0
 	if a.pods != nil {
 		clear(a.pods)
 	}
+	a.podNames = a.podNames[:0]
 	a.tierOrdinals = a.tierOrdinals[:0]
 	return a
 }
 
 func releaseAccumulator(a *prefixAccumulator) {
-	a.weights, a.tailOnly, a.filter, a.hints = nil, nil, nil, nil
+	a.weights, a.tailOnly, a.filter, a.hints, a.ordinalResolver = nil, nil, nil, nil, nil
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
@@ -462,8 +483,12 @@ func releaseAccumulator(a *prefixAccumulator) {
 	if a.pods != nil {
 		clear(a.pods)
 	}
+	clear(a.podNames)
+	a.podNames = a.podNames[:0]
 	clear(a.tierOrdinals)
 	a.tierOrdinals = a.tierOrdinals[:0]
+	clear(a.tierCache)
+	a.tierCache = a.tierCache[:0]
 	accumulatorPool.Put(a)
 }
 
@@ -471,7 +496,29 @@ func (a *prefixAccumulator) podOrdinal(name string) uint32 {
 	if a.pods == nil {
 		a.pods = make(ordinalTable, 64)
 	}
-	return a.pods.of(name)
+	n := len(a.pods)
+	id := a.pods.of(name)
+	if len(a.pods) > n {
+		a.podNames = append(a.podNames, name)
+	}
+	return id
+}
+
+// podName returns the pod identifier of ref's pod ordinal.
+func (a *prefixAccumulator) podName(ref *kvblock.EntryRef) string {
+	if a.ordinalResolver != nil {
+		return a.ordinalResolver.PodName(ref.PodOrdinal)
+	}
+	return a.podNames[ref.PodOrdinal]
+}
+
+// tierName returns the device tier of ref's tier ordinal.
+func (a *prefixAccumulator) tierName(ref *kvblock.EntryRef) string {
+	if a.ordinalResolver != nil {
+		return a.ordinalResolver.TierName(ref.TierOrdinal)
+	}
+	// tierOrdinal assigns each local ordinal its position in tierOrdinals.
+	return a.tierOrdinals[ref.TierOrdinal].name
 }
 
 func (a *prefixAccumulator) tierOrdinal(name string) uint32 {
@@ -550,10 +597,10 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 				if s, ok = a.bindHint(ref); !ok {
 					continue
 				}
-			case hasFilter && !a.filter.Has(ref.PodIdentifier):
+			case hasFilter && !a.filter.Has(a.podName(ref)):
 				continue
 			default:
-				s = a.newSlot(ref.PodIdentifier)
+				s = a.newSlot(a.podName(ref))
 				a.table.insert(ref.PodOrdinal, s)
 			}
 		}
@@ -562,13 +609,17 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 			continue
 		}
 
-		tier, tierOrdinal := ref.DeviceTier, ref.TierOrdinal
-		if ref.Speculative || ref.DeviceTier == SpeculativeTier {
-			tier, tierOrdinal = SpeculativeTier, speculativeTierOrdinal
-		} else {
-			slot.confirmedSeen = a.keyStamp
+		if ref.Speculative {
+			a.foldSpeculative(slot)
+			continue
 		}
-		a.fold(slot, tier, tierOrdinal)
+		ti := a.tierOf(ref)
+		if ti.speculative {
+			a.foldSpeculative(slot)
+			continue
+		}
+		slot.confirmedSeen = a.keyStamp
+		a.fold(slot, ti.name, ti.ordinal, ti.weight, ti.primary)
 	}
 	if len(a.hints) > 0 {
 		a.foldHints()
@@ -578,8 +629,7 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 }
 
 // fold records one entry of tier for slot at the current key.
-func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32) {
-	w, primary := a.weightOf(tier, tierOrdinal)
+func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32, w float64, primary bool) {
 	if slot.seen != a.keyStamp {
 		slot.seen = a.keyStamp
 		slot.primaryWeight, slot.otherWeight = 0, 0
@@ -597,6 +647,12 @@ func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint3
 	if !a.stampTier(slot, tierOrdinal) && a.first {
 		slot.tiers = append(slot.tiers, tierChain{ordinal: tierOrdinal, name: tier, seen: a.keyStamp, alive: true})
 	}
+}
+
+// foldSpeculative records one speculative entry for slot at the current key.
+func (a *prefixAccumulator) foldSpeculative(slot *matchSlot) {
+	w, primary := a.speculativeWeight()
+	a.fold(slot, SpeculativeTier, speculativeTierOrdinal, w, primary)
 }
 
 // foldHints folds a speculative entry into every hinted pod's slot whose hint
@@ -627,7 +683,7 @@ func (a *prefixAccumulator) foldHints() {
 		a.hintLive++
 	}
 	for i := a.hintLive; i < len(a.hintSlots); i++ {
-		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal)
+		a.foldSpeculative(&a.slots[a.hintSlots[i].slot])
 	}
 }
 
@@ -637,9 +693,10 @@ func (a *prefixAccumulator) bindHint(ref *kvblock.EntryRef) (int32, bool) {
 	if a.unbound == 0 {
 		return 0, false
 	}
+	pod := a.podName(ref)
 	for i := range a.hintSlots {
 		h := &a.hintSlots[i]
-		if !h.bound && a.slots[h.slot].pod == ref.PodIdentifier {
+		if !h.bound && a.slots[h.slot].pod == pod {
 			h.bound = true
 			a.unbound--
 			a.table.insert(ref.PodOrdinal, h.slot)
@@ -840,22 +897,45 @@ func (a *prefixAccumulator) newSlot(pod string) int32 {
 	return int32(slot)
 }
 
-// weightOf resolves a tier's weight and whether it is primary, caching by
-// ordinal so the configured maps are consulted once per tier per
-// accumulation.
-func (a *prefixAccumulator) weightOf(tier string, ordinal uint32) (float64, bool) {
-	for i := range a.weightCache {
-		if a.weightCache[i].ordinal == ordinal {
-			return a.weightCache[i].weight, a.weightCache[i].primary
+// tierOf returns the record for ref's tier ordinal, resolving the tier's name
+// and weight on first sight in this accumulation. The record is valid until
+// the next tierOf call.
+func (a *prefixAccumulator) tierOf(ref *kvblock.EntryRef) *tierInfo {
+	for i := range a.tierCache {
+		if a.tierCache[i].ordinal == ref.TierOrdinal {
+			return &a.tierCache[i]
 		}
 	}
+	name := a.tierName(ref)
+	w, primary := a.tierWeightOf(name)
+	a.tierCache = append(a.tierCache, tierInfo{
+		ordinal:     ref.TierOrdinal,
+		name:        name,
+		speculative: name == SpeculativeTier,
+		weight:      w,
+		primary:     primary,
+	})
+	return &a.tierCache[len(a.tierCache)-1]
+}
+
+// tierWeightOf resolves a tier name's weight and whether it is primary.
+func (a *prefixAccumulator) tierWeightOf(name string) (float64, bool) {
 	w, primary := unknownTierWeight, false
-	if tier == SpeculativeTier {
+	if name == SpeculativeTier {
 		w, primary = speculativeTierWeight, true
 	}
-	if configured, ok := a.weights[tier]; ok {
-		w, primary = configured, !a.tailOnly[tier]
+	if configured, ok := a.weights[name]; ok {
+		w, primary = configured, !a.tailOnly[name]
 	}
-	a.weightCache = append(a.weightCache, tierWeight{ordinal: ordinal, weight: w, primary: primary})
 	return w, primary
+}
+
+// speculativeWeight resolves the weight and primacy of speculative entries on
+// first use, so requests without them consult no configured map.
+func (a *prefixAccumulator) speculativeWeight() (float64, bool) {
+	if !a.specResolved {
+		a.specWeight, a.specPrimary = a.tierWeightOf(SpeculativeTier)
+		a.specResolved = true
+	}
+	return a.specWeight, a.specPrimary
 }

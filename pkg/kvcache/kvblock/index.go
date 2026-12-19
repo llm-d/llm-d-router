@@ -187,18 +187,23 @@ func (c BlockHash) String() string {
 	return strconv.FormatUint(uint64(c), 10)
 }
 
-// PodEntry struct represents a pod entry in the KV-block index.
-type PodEntry struct {
-	// PodIdentifier is the unique identifier for the pod.
-	PodIdentifier string
-	// DeviceTier is the tier of the device where the KV-block is stored.
-	DeviceTier string
+// EntryAttrs holds the attributes of an indexed entry beyond its pod and tier.
+type EntryAttrs struct {
 	// Speculative indicates the entry was added predictively before a KV event confirmed it.
 	Speculative bool
 	// HasGroup indicates GroupIdx identifies a vLLM KV cache group.
 	HasGroup bool
 	// GroupIdx identifies the vLLM KV cache group for HMA events.
 	GroupIdx GroupID
+}
+
+// PodEntry struct represents a pod entry in the KV-block index.
+type PodEntry struct {
+	// PodIdentifier is the unique identifier for the pod.
+	PodIdentifier string
+	// DeviceTier is the tier of the device where the KV-block is stored.
+	DeviceTier string
+	EntryAttrs
 }
 
 // String returns a string representation of the PodEntry.

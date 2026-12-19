@@ -146,7 +146,9 @@ func TestInMemoryIndexDefaultPodCacheSize(t *testing.T) {
 // first.
 func TestInMemoryIndexPodCacheOverflow(t *testing.T) {
 	confirmed := func(pod string) PodEntry { return PodEntry{PodIdentifier: pod, DeviceTier: "gpu"} }
-	speculative := func(pod string) PodEntry { return PodEntry{PodIdentifier: pod, Speculative: true} }
+	speculative := func(pod string) PodEntry {
+		return PodEntry{PodIdentifier: pod, EntryAttrs: EntryAttrs{Speculative: true}}
+	}
 
 	tests := []struct {
 		name    string
@@ -209,7 +211,7 @@ func TestInMemoryIndexSpeculativeLeasesKeepConfirmedEntries(t *testing.T) {
 	for i := range confirmed {
 		pod := fmt.Sprintf("10.0.0.%d:8000", i)
 		confirmed[i] = PodEntry{PodIdentifier: pod, DeviceTier: "gpu"}
-		speculative[i] = PodEntry{PodIdentifier: pod, Speculative: true}
+		speculative[i] = PodEntry{PodIdentifier: pod, EntryAttrs: EntryAttrs{Speculative: true}}
 	}
 	keys := []BlockHash{1}
 	require.NoError(t, index.Add(ctx, nil, keys, confirmed))
@@ -312,7 +314,7 @@ func TestSpeculativeAnnotation(t *testing.T) {
 
 	t.Run("SpeculativeAddWithNilEngineKeys", func(t *testing.T) {
 		// Add a speculative entry with nil engineKeys (no engineKey mapping)
-		speculativePod := PodEntry{PodIdentifier: "10.0.0.1:8080", Speculative: true}
+		speculativePod := PodEntry{PodIdentifier: "10.0.0.1:8080", EntryAttrs: EntryAttrs{Speculative: true}}
 		err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{speculativePod})
 		require.NoError(t, err)
 
@@ -335,13 +337,13 @@ func TestSpeculativeAnnotation(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, podsPerKey[requestKey], 2)
 		assert.Contains(t, podsPerKey[requestKey],
-			PodEntry{PodIdentifier: "10.0.0.1:8080", Speculative: true})
+			PodEntry{PodIdentifier: "10.0.0.1:8080", EntryAttrs: EntryAttrs{Speculative: true}})
 		assert.Contains(t, podsPerKey[requestKey], PodEntry{PodIdentifier: "10.0.0.1:8080"})
 	})
 
 	t.Run("SpeculativeEvictPreservesConfirmed", func(t *testing.T) {
 		// Evict the speculative entry using requestKey directly (no engineKey mapping exists).
-		speculativePod := PodEntry{PodIdentifier: "10.0.0.1:8080", Speculative: true}
+		speculativePod := PodEntry{PodIdentifier: "10.0.0.1:8080", EntryAttrs: EntryAttrs{Speculative: true}}
 		err := index.Evict(ctx, RequestKey, []BlockHash{requestKey}, []PodEntry{speculativePod})
 		require.NoError(t, err)
 
@@ -352,7 +354,7 @@ func TestSpeculativeAnnotation(t *testing.T) {
 		assert.Contains(t, podsPerKey[requestKey], PodEntry{PodIdentifier: "10.0.0.1:8080"})
 		// Speculative should be gone
 		assert.NotContains(t, podsPerKey[requestKey],
-			PodEntry{PodIdentifier: "10.0.0.1:8080", Speculative: true})
+			PodEntry{PodIdentifier: "10.0.0.1:8080", EntryAttrs: EntryAttrs{Speculative: true}})
 	})
 }
 
@@ -363,7 +365,7 @@ func TestSpeculativeEvictThenEmpty(t *testing.T) {
 	index := createInMemoryIndexForTesting(t)
 
 	requestKey := BlockHash(44444444)
-	speculativePod := PodEntry{PodIdentifier: "10.0.0.2:8080", Speculative: true}
+	speculativePod := PodEntry{PodIdentifier: "10.0.0.2:8080", EntryAttrs: EntryAttrs{Speculative: true}}
 
 	// Add speculative entry with nil engineKeys (no engineKey mapping)
 	err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{speculativePod})
@@ -391,7 +393,7 @@ func TestAddWithNilEngineKeys(t *testing.T) {
 	index := createInMemoryIndexForTesting(t)
 
 	requestKey := BlockHash(55555555)
-	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", Speculative: true}
+	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", EntryAttrs: EntryAttrs{Speculative: true}}
 
 	// Add with nil engineKeys
 	err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{pod})
