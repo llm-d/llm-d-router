@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -722,6 +723,65 @@ func TestPrefixPluginAutoTune(t *testing.T) {
 
 	// Check indexer state - should be in tracked pods
 	assert.Contains(t, p.indexer().Pods(), ServerID(endpoint.GetMetadata().ID))
+}
+
+// TestProduceAutoTuneBlockSizeIgnoresCandidateOrder verifies that an endpoint
+// whose metrics have not been scraped yet does not change the block size used
+// to hash the prompt when it happens to be the first candidate. See #5491.
+func TestProduceAutoTuneBlockSizeIgnoresCandidateOrder(t *testing.T) {
+	// 2048 tokens at the engine block size of 256 -> 8 blocks.
+	tokenIDs := make([]uint32, 2048)
+	for i := range tokenIDs {
+		tokenIDs[i] = uint32(i + 1)
+	}
+
+	tests := []struct {
+		name         string
+		unscrapedIdx int
+	}{
+		{name: "warm_endpoint_first", unscrapedIdx: 1},
+		{name: "unscraped_endpoint_first", unscrapedIdx: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config{
+				AutoTune:               true,
+				BlockSizeTokens:        defaultBlockSizeTokens,
+				MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+				LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+			}
+			p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
+			require.NoError(t, err)
+
+			warm := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "warm"}},
+				&fwkdl.Metrics{CacheBlockSize: 256, CacheNumBlocks: 1000}, fwkdl.NewAttributes())
+			unscraped := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "unscraped"}},
+				fwkdl.NewMetrics(), fwkdl.NewAttributes())
+
+			// Seed the index: the prompt is served by the warm endpoint.
+			seed := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
+			require.NoError(t, p.Produce(t.Context(), seed, []fwksched.Endpoint{warm}))
+			require.NoError(t, p.PreRequest(t.Context(), seed, &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{warm}},
+				},
+			}))
+			p.wg.Wait()
+
+			candidates := []fwksched.Endpoint{warm}
+			candidates = slices.Insert(candidates, tc.unscrapedIdx, unscraped)
+			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
+			require.NoError(t, p.Produce(t.Context(), req, candidates))
+
+			key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(ApproxPrefixCachePluginType)
+			info, ok := warm.Get(key)
+			require.True(t, ok)
+			matchInfo := info.(*attrprefix.PrefixCacheMatchInfo)
+			assert.Equal(t, 8, matchInfo.MatchBlocks(), "warm endpoint should match the whole prompt")
+			assert.Equal(t, 8, matchInfo.TotalBlocks(), "prompt should be hashed at the warm endpoint's block size")
+		})
+	}
 }
 
 // TestMakeserver_AutotuneCapacityInRouterBlocks verifies that the autotuned LRU
