@@ -624,6 +624,32 @@ func TestDecodeStep_NIXL_NoRemoteBlockIDs(t *testing.T) {
 	}
 }
 
+// TestDecodeStep_KVNoneForwardsPromptTokenIDs covers the tokenize-once body:
+// kv-none's false remote flags plus the rendered prompt token IDs.
+func TestDecodeStep_KVNoneForwardsPromptTokenIDs(t *testing.T) {
+	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}),
+		map[string]any{ParamKVConnector: kv.None, ParamForwardPromptTokenIDs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		TokenIDs:     []uint32{1, 2, 3},
+		Body:         map[string]any{"model": "m"},
+	}
+	if err := step.(*DecodeStep).prepareDecodeBody(context.Background(), reqCtx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldDoRemotePrefill: false,
+		reqcommon.FieldPromptTokenIDs:  []uint32{1, 2, 3},
+	}
+	if got := reqCtx.Body[reqcommon.FieldKVTransferParams]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("kv_transfer_params = %v, want %v", got, want)
+	}
+}
+
 func TestDecodeStep_ForwardPromptTokenIDs_RejectsNonBool(t *testing.T) {
 	if _, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{ParamForwardPromptTokenIDs: "yes"}); err == nil {
 		t.Fatal("expected an error for a non-bool forward_prompt_token_ids")
