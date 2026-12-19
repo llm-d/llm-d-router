@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime/pprof"
 	"strings"
 	"sync"
@@ -34,6 +35,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -159,6 +162,15 @@ func newReplicaAt(t testing.TB, name, listenAddress string, stateTTL, refreshInt
 	return r
 }
 
+// allowLoopbackClient adds a peer at 127.0.0.1, the address a test's own
+// client dials from, and waits until r's listener accepts it. The peer's port
+// has no listener.
+func allowLoopbackClient(t *testing.T, r *replica) {
+	t.Helper()
+	r.peers.set(peerOf("client", "127.0.0.1:1"))
+	require.Eventually(t, func() bool { return r.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.1")) }, eventually, tick)
+}
+
 // mesh points every replica at every other one.
 func mesh(replicas ...*replica) {
 	for _, r := range replicas {
@@ -191,9 +203,10 @@ func TestFactoryConfiguration(t *testing.T) {
 	require.NoError(t, listener.Close())
 
 	tests := []struct {
-		name    string
-		params  string
-		wantErr string
+		name                 string
+		params               string
+		wantErr              string
+		wantAcceptAnyAddress bool
 	}{
 		{name: "port required", params: `{}`, wantErr: "'port' parameter is required"},
 		{name: "port out of range", params: `{"port": "70000"}`, wantErr: "port must be in the range"},
@@ -201,6 +214,7 @@ func TestFactoryConfiguration(t *testing.T) {
 		{name: "invalid stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "soon"}`, wantErr: "invalid stateTTL"},
 		{name: "refresh not shorter than stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "1s", "refreshInterval": "1s"}`, wantErr: "must be shorter than stateTTL"},
 		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`},
+		{name: "accept any address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -216,6 +230,7 @@ func TestFactoryConfiguration(t *testing.T) {
 			assert.Equal(t, 3*time.Second, syncer.stateTTL)
 			assert.Equal(t, 50*time.Millisecond, syncer.refreshInterval)
 			assert.Equal(t, P2PSyncerType, syncer.TypedName().Type)
+			assert.Equal(t, tt.wantAcceptAnyAddress, syncer.acceptAnyAddress)
 		})
 	}
 }
@@ -644,6 +659,8 @@ func TestStalledPeerDoesNotDelayOtherPeers(t *testing.T) {
 	stalled := newReplica(t, "stalled", 30*time.Second, 10*time.Second)
 	toStalled := newProxy(t, stalled.address())
 	a.peers.set(peerOf("b", b.address()), peerOf("stalled", toStalled.address()))
+	b.peers.set(peerOf("a", a.address()))
+	stalled.peers.set(peerOf("a", a.address()))
 	b.publish(t)
 	stalled.publish(t)
 
@@ -827,6 +844,7 @@ func TestReconcileAfterCloseOpensNoLinks(t *testing.T) {
 
 func TestUndecodableMessageKeepsItsStreamOpen(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 	a.publish(t)
 
 	conn, err := grpc.NewClient(a.address(), grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -844,6 +862,170 @@ func TestUndecodableMessageKeepsItsStreamOpen(t *testing.T) {
 		Key: string(testStateKey), Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value},
 	}))
 	require.NoError(t, stream.SendMsg(msg.Bytes()))
+	require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
+}
+
+// requireLoopbackAliases skips the test where only 127.0.0.1 is on loopback,
+// as on macOS; Linux routes all of 127.0.0.0/8 to it.
+func requireLoopbackAliases(t *testing.T) {
+	t.Helper()
+	for _, ip := range []string{"127.0.0.2", "127.0.0.3"} {
+		l, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+		if err != nil {
+			t.Skipf("needs %s on loopback: %v", ip, err)
+		}
+		_ = l.Close()
+	}
+}
+
+// dialFrom returns a client of address whose connections leave from the
+// loopback address from.
+func dialFrom(t *testing.T, from, address string) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(frameCodec{})),
+		// The plugin's own redial backoff, not grpc-go's 1 s to 120 s default.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: redialMaxDelay},
+			MinConnectTimeout: dialTimeout,
+		}),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
+			return d.DialContext(ctx, "tcp", addr)
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// peerMessage is a message from replica peer-1 carrying requests for
+// testEndpointID.
+func peerMessage(t *testing.T, requests int64) []byte {
+	t.Helper()
+	value, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: requests})
+	require.NoError(t, err)
+	var msg bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&msg).Encode(envelope{
+		Key: string(testStateKey), Replica: "peer-1", Pod: "peer", Values: map[string][]byte{testEndpointID: value},
+	}))
+	return msg.Bytes()
+}
+
+func TestListenerAcceptsOnlyDiscoveredPeerAddresses(t *testing.T) {
+	requireLoopbackAliases(t)
+	tests := []struct {
+		name             string
+		acceptAnyAddress bool
+		listen           string // default 127.0.0.1:0
+		noPeerSource     bool
+		peerIPs          []string
+		from             string
+		wantAccepted     bool
+	}{
+		{name: "peer_address_accepted", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2", wantAccepted: true},
+		// A dual-stack listener reports an IPv4 peer as ::ffff:a.b.c.d.
+		{name: "dual_stack_listener_accepts_ipv4_peer", listen: ":0", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2", wantAccepted: true},
+		{name: "refused_before_first_reconcile", noPeerSource: true, peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2"},
+		{name: "address_outside_set_refused", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.3"},
+		{name: "empty_set_refuses_all", from: "127.0.0.2"},
+		{name: "check_off_accepts_any", acceptAnyAddress: true, from: "127.0.0.3", wantAccepted: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			listen := tt.listen
+			if listen == "" {
+				listen = "127.0.0.1:0"
+			}
+			syncer := newP2PSyncer(ctx, "p2p", "a", listen, "", 30*time.Second, 10*time.Second)
+			syncer.acceptAnyAddress = tt.acceptAnyAddress
+			require.NoError(t, syncer.Start(ctx))
+			a := &replica{name: "a", syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
+			var peers []fwkdl.PeerMetadata
+			for i, ip := range tt.peerIPs {
+				peers = append(peers, peerOf(fmt.Sprintf("peer-%d", i), net.JoinHostPort(ip, "1")))
+			}
+			// Set the peers first, so the first published set is the full one.
+			a.peers.set(peers...)
+			a.publish(t)
+			if !tt.noPeerSource {
+				syncer.SetPeerSource(a.peers)
+				require.Eventually(t, func() bool { return syncer.peerAddrs.Load() != nil }, eventually, tick)
+			}
+			_, port, err := net.SplitHostPort(a.address())
+			require.NoError(t, err)
+
+			// A refused connection fails and gRPC redials it until the deadline.
+			timeout := time.Second
+			if tt.wantAccepted {
+				timeout = eventually
+			}
+			streamCtx, streamCancel := context.WithTimeout(context.Background(), timeout)
+			t.Cleanup(streamCancel)
+			stream, err := dialFrom(t, tt.from, net.JoinHostPort("127.0.0.1", port)).NewStream(streamCtx, &publishStream, publishMethod, grpc.WaitForReady(true))
+			if !tt.wantAccepted {
+				require.Error(t, err, "a refused connection opens no stream")
+				assert.Zero(t, a.requests(testEndpointID))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, stream.SendMsg(peerMessage(t, 9)))
+			require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
+		})
+	}
+}
+
+// TestRefusedPeerConnectsOnceDiscovered checks that a replica refused before
+// discovery reports it gets through on gRPC's redial once it is in the set,
+// and that new connections from it are refused again once it leaves.
+func TestRefusedPeerConnectsOnceDiscovered(t *testing.T) {
+	requireLoopbackAliases(t)
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.peers.set(peerOf("other", "127.0.0.2:1"))
+	a.publish(t)
+	require.Eventually(t, func() bool { return a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.2")) }, eventually, tick)
+
+	conn := dialFrom(t, "127.0.0.3", a.address())
+	conn.Connect()
+	require.Eventually(t, func() bool { return conn.GetState() == connectivity.TransientFailure }, eventually, tick,
+		"the first attempt is refused")
+	a.peers.set(peerOf("late", "127.0.0.3:1"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), eventually)
+	defer cancel()
+	stream, err := conn.NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg(peerMessage(t, 9)))
+	require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
+
+	a.peers.set(peerOf("other", "127.0.0.2:1"))
+	require.Eventually(t, func() bool { return !a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.3")) }, eventually, tick)
+	refusedCtx, refusedCancel := context.WithTimeout(context.Background(), time.Second)
+	defer refusedCancel()
+	_, err = dialFrom(t, "127.0.0.3", a.address()).NewStream(refusedCtx, &publishStream, publishMethod, grpc.WaitForReady(true))
+	require.Error(t, err, "a former peer opens no new connection")
+}
+
+func TestConnectionsFromOutsideThePeerSetHoldNoSlots(t *testing.T) {
+	requireLoopbackAliases(t)
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	a.peers.set(peerOf("client", "127.0.0.2:1"))
+	a.publish(t)
+	require.Eventually(t, func() bool { return a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.2")) }, eventually, tick)
+	for range maxPeers {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.3")}}
+		idle, err := d.DialContext(t.Context(), "tcp", a.address())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = idle.Close() })
+	}
+
+	// Under handshakeTimeout, so idle connections holding every slot fail it.
+	ctx, cancel := context.WithTimeout(context.Background(), eventually)
+	defer cancel()
+	stream, err := dialFrom(t, "127.0.0.2", a.address()).NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg(peerMessage(t, 9)))
 	require.Eventually(t, func() bool { return a.requests(testEndpointID) == 9 }, eventually, tick)
 }
 
@@ -874,6 +1056,7 @@ func TestValuesFromReplicasBeyondMaxPeersAreDropped(t *testing.T) {
 
 func TestConnectionHoldsAtMostMaxStreams(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 	conn, err := grpc.NewClient(a.address(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.ForceCodec(frameCodec{})))
 	require.NoError(t, err)
@@ -892,6 +1075,7 @@ func TestConnectionHoldsAtMostMaxStreams(t *testing.T) {
 func TestOversizedMessageOrNonGRPCBytesEndOnlyTheirConnection(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 
 	// A ZMTP greeting and a frame header that claims 2^62 bytes.
 	raw, err := net.Dial("tcp", a.address())
@@ -916,6 +1100,7 @@ func TestOversizedMessageOrNonGRPCBytesEndOnlyTheirConnection(t *testing.T) {
 func TestIdleConnectionDoesNotBlockPeers(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	allowLoopbackClient(t, a)
 	idle, err := net.Dial("tcp", a.address())
 	require.NoError(t, err)
 	defer func() { _ = idle.Close() }()

@@ -411,6 +411,8 @@ spec:
 
 Adjust the selectors for Gateway data-plane pods, external load-balancer health-check CIDR blocks, or sidecar proxy ports if your topology differs. A `NetworkPolicy` takes effect only when the cluster network plugin enforces it.
 
+The listener also closes any connection whose source IP is not a discovered peer's address. This check does not authenticate the sender. If the listener sees a different source address, for example behind an Istio sidecar in REDIRECT mode or on a network that masquerades pod traffic, set `acceptAnyAddress: true` on every replica; the `NetworkPolicy` is then the only access control.
+
 See [Scaling Modes (Active-Active vs. Active-Passive)](#scaling-modes-active-active-vs-active-passive) for throughput scaling factors, flow control scope, and plugin compatibility requirements.
 
 ### Priority Routing (Standalone Service Mode)
