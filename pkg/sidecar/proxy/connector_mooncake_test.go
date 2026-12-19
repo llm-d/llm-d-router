@@ -816,3 +816,18 @@ func TestMooncakeBootstrapQueryFailureMarksPrefill(t *testing.T) {
 		}
 	}
 }
+
+func TestMooncakeBootstrapRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer source.Close()
+
+	fx := newMooncakeEngineMapTest(t)
+	_, err := fx.proxy.fetchMooncakeEngineMap(t.Context(), fx.prefillHost, source.URL)
+	require.ErrorContains(t, err, "status 302")
+	_, cached := fx.proxy.mooncakeEngineIDs.Get(fx.prefillHost)
+	require.False(t, cached)
+}

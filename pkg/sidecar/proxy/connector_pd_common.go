@@ -209,7 +209,10 @@ func (s *Server) runConcurrentPD(
 				}
 			}
 		}()
-		pw := &bufferedResponseWriter{}
+		// HTTP success needs only its status unless cached_tokens must be read
+		// from the prefill usage block. The gRPC path also inspects the finish
+		// frame and trailers.
+		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens}
 		// A prefill timeout also fails decode, which otherwise waits for this
 		// prefill's KV until the engine's own KV-wait timeout.
 		prefillTimedOut, prefillErr := s.servePrefillAttempt(prefillHandler, pw, prefillReq, func(*http.Request) {})
@@ -428,6 +431,12 @@ type prefillFailedError struct {
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {
+	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+		log.FromContext(prefillReq.Context()).Error(prefillErr, "concurrent-dispatch prefill response rejected")
+		synth := &bufferedResponseWriter{}
+		_ = errorBadGateway(synth, prefillReq)
+		return true, synth
+	}
 	if isHTTPError(pw.statusCode) || grpcframe.HasErrorStatus(pw.headers) {
 		return true, pw
 	}

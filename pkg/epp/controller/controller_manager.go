@@ -15,7 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package controller
 
 import (
 	"fmt"
@@ -37,6 +37,8 @@ import (
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 )
 
 // objectiveType returns the Go type for a served llm-d.ai
@@ -159,4 +161,38 @@ func NewDefaultManager(controllerCfg ControllerConfig, gknn common.GKNN, restCon
 		return nil, fmt.Errorf("failed to create controller manager: %v", err)
 	}
 	return manager, nil
+}
+
+// SetupWithManager registers the enabled InferenceObjective and
+// InferenceModelRewrite reconcilers with mgr.
+func (cc ControllerConfig) SetupWithManager(mgr ctrl.Manager, gknn common.GKNN, ds datastore.Datastore, priorityBandControlPlane contracts.PriorityBandControlPlane) error {
+	// When PopulateNonLeaderDatastore is set the reconcilers run on every
+	// replica (not just the leader) so non-leaders keep a populated datastore.
+	runOnNonLeaders := cc.PopulateNonLeaderDatastore
+	if cc.startCrdReconcilers {
+		if cc.hasInferenceObjective {
+			if err := (&InferenceObjectiveReconciler{
+				Datastore:                ds,
+				Reader:                   mgr.GetClient(),
+				PoolGKNN:                 gknn,
+				PriorityBandControlPlane: priorityBandControlPlane,
+				RunOnNonLeaders:          runOnNonLeaders,
+				PrimaryV1:                cc.hasV1InferenceObjective,
+				WatchV1Alpha2:            cc.SecondaryObjectiveGV == inferenceAPIGV,
+			}).SetupWithManager(mgr); err != nil {
+				return fmt.Errorf("failed setting up InferenceObjectiveReconciler - %w", err)
+			}
+		}
+		if cc.hasInferenceModelRewrites {
+			if err := (&InferenceModelRewriteReconciler{
+				Datastore:       ds,
+				Reader:          mgr.GetClient(),
+				PoolGKNN:        gknn,
+				RunOnNonLeaders: runOnNonLeaders,
+			}).SetupWithManager(mgr); err != nil {
+				return fmt.Errorf("failed setting up InferenceModelRewriteReconciler - %w", err)
+			}
+		}
+	}
+	return nil
 }

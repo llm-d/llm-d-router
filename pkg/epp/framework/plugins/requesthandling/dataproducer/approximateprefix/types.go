@@ -129,17 +129,15 @@ func (s *SchedulingContextState) Clone() plugin.StateData {
 	}
 }
 
-// updateCell coordinates the asynchronous indexer Add queued in PreRequest
-// with a rollback in ResponseBody that can run before the queued Add does.
+// updateCell orders the asynchronous indexer Add queued in PreRequest
+// against rollback by RequestAbandoned or ResponseBody.
 type updateCell struct {
 	mu         sync.Mutex
 	rolledBack bool
 }
 
-// indexUpdateRecord is the set of indexer entries PreRequest added for one
-// request: the prompt hashes and the servers they were recorded for. It
-// survives until the response reports whether the request ran, so a failed
-// response can remove entries no pod computed.
+// indexUpdateRecord tracks the prompt hashes and servers for one request
+// so the producer can undo its optimistic index update.
 type indexUpdateRecord struct {
 	servers         []server
 	perPromptHashes [][]blockHash

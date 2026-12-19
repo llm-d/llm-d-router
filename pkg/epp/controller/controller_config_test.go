@@ -15,7 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package controller
 
 import (
 	"testing"
@@ -175,16 +175,16 @@ func TestPopulateWithDiscovery(t *testing.T) {
 	}
 }
 
-func TestNewDefaultRunnerStaysV1Alpha2Staged(t *testing.T) {
-	r := NewDefaultExtProcServerRunner()
-	if r.ControllerCfg.InferenceObjectiveGV != inferenceAPIGV {
-		t.Errorf("default InferenceObjectiveGV = %v, want staged %v", r.ControllerCfg.InferenceObjectiveGV, inferenceAPIGV)
+func TestNewDefaultControllerConfigStaysV1Alpha2Staged(t *testing.T) {
+	cfg := NewDefaultControllerConfig()
+	if cfg.InferenceObjectiveGV != inferenceAPIGV {
+		t.Errorf("default InferenceObjectiveGV = %v, want staged %v", cfg.InferenceObjectiveGV, inferenceAPIGV)
 	}
-	if r.ControllerCfg.hasV1InferenceObjective {
+	if cfg.hasV1InferenceObjective {
 		t.Error("default hasV1InferenceObjective = true, want false until serving PR")
 	}
-	if r.ControllerCfg.SecondaryObjectiveGV != (schema.GroupVersion{}) {
-		t.Errorf("default SecondaryObjectiveGV = %v, want empty", r.ControllerCfg.SecondaryObjectiveGV)
+	if cfg.SecondaryObjectiveGV != (schema.GroupVersion{}) {
+		t.Errorf("default SecondaryObjectiveGV = %v, want empty", cfg.SecondaryObjectiveGV)
 	}
 }
 

@@ -9,6 +9,12 @@ requestHandler fields that chart values add to the built-in EPP configs.
 {{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
 bodyFieldsSanitizationPolicy: {{ . | quote }}
 {{- end }}
+{{- with .Values.router.clientHTTPAdditionalPaths }}
+httpAllowedPaths:
+{{- range . }}
+- {{ . | quote }}
+{{- end }}
+{{- end }}
 {{- with .Values.router.epp.grpcAllowedMethods }}
 grpcAllowedMethods:
 {{- range . }}
@@ -50,8 +56,24 @@ grpcAllowedMethods:
     apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
-    - type: queue-scorer
-    - type: kv-cache-utilization-scorer
+    - name: queue-scorer
+      type: endpoint-attribute-scorer
+      parameters:
+        attributeKey: WaitingQueueSize
+        algorithm:
+          type: linear_lower_is_better
+          normalization:
+            adaptiveRange: {}
+    - name: kv-cache-utilization-scorer
+      type: endpoint-attribute-scorer
+      parameters:
+        attributeKey: KVCacheUsagePercent
+        algorithm:
+          type: linear_lower_is_better
+          normalization:
+            fixedRange:
+              min: 0
+              max: 1
     - type: prefix-cache-scorer
     - type: metrics-data-source
       parameters:

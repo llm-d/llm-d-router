@@ -280,6 +280,23 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 			"a stream torn down before its first chunk leaves no cached prefix")
 	})
 
+	t.Run("answered_request_removes_the_entries", func(t *testing.T) {
+		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		// The EPP answered the request itself, so no endpoint received the prompt.
+		p.ResponseBody(context.Background(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			StartOfStream:    true,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseAnswered,
+		}, nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"a request the EPP answered leaves no cached prefix on either endpoint")
+	})
+
 	t.Run("stream terminated after its first chunk keeps the entries", func(t *testing.T) {
 		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
 		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
@@ -365,6 +382,93 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 
 		assert.Empty(t, p.recent.snapshot(decodeID.String()), "a failed request stops being published to peers")
 		assert.Empty(t, p.recent.snapshot(prefillID.String()))
+	})
+}
+
+// TestRequestAbandonedRollback checks that abandonment before PreRequest
+// leaves the index intact and abandonment afterward undoes the optimistic update.
+func TestRequestAbandonedRollback(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+	cfg := config{
+		BlockSizeTokens:        1,
+		MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+		LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+	}
+	decode, prefill := namedEndpoint("decode"), namedEndpoint("prefill")
+	decodeID := ServerID(decode.GetMetadata().ID)
+	prefillID := ServerID(prefill.GetMetadata().ID)
+	candidates := []ServerID{decodeID, prefillID}
+
+	newProducer := func(t *testing.T, handle plugin.Handle) *dataProducer {
+		t.Helper()
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, handle)
+		require.NoError(t, err)
+		return p
+	}
+
+	t.Run("abandon_after_async_add_removes_the_entries", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		require.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"both endpoints hold the prompt after PreRequest")
+
+		p.RequestAbandoned(t.Context(), req)
+		// The handler still forces an end of stream because the target pod is set.
+		p.ResponseBody(t.Context(), req, failedResponse(req.RequestID), nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"a request rejected after PreRequest leaves no cached prefix on either endpoint")
+		_, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.PluginState(), req.RequestID, indexUpdateStateKey)
+		assert.Error(t, err, "the index-update record is released")
+	})
+
+	t.Run("abandonment_races_the_queued_add", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{7, 8})
+		p.RequestAbandoned(t.Context(), req)
+		p.wg.Wait()
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
+	})
+
+	t.Run("abandon_keeps_blocks_an_earlier_request_contributed", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		_, hashesA := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		reqB, hashesB := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 9})
+		p.wg.Wait()
+
+		p.RequestAbandoned(t.Context(), reqB)
+
+		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashesA[0], candidates),
+			"the earlier request's full prefix stays indexed")
+		assert.Equal(t, []int{2, 2}, p.indexerInst.MatchLongestPrefix(hashesB[0], candidates),
+			"only the abandoned request's own block is removed")
+	})
+
+	t.Run("abandon_drops_the_prompt_from_the_synced_recent_window", func(t *testing.T) {
+		p := newProducer(t, testHandleWithSyncer())
+		req, _ := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		require.NotEmpty(t, p.recent.snapshot(decodeID.String()))
+
+		p.RequestAbandoned(t.Context(), req)
+
+		assert.Empty(t, p.recent.snapshot(decodeID.String()), "an abandoned request stops being published to peers")
+		assert.Empty(t, p.recent.snapshot(prefillID.String()))
+	})
+
+	t.Run("abandon_before_pre_request_keeps_the_index", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		_, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		abandoned := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model1", Body: tokenizedBody([]uint32{1, 2, 3})}
+		require.NoError(t, p.Produce(t.Context(), abandoned, []fwksched.Endpoint{decode, prefill}))
+		p.RequestAbandoned(t.Context(), abandoned)
+
+		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
 	})
 }
 

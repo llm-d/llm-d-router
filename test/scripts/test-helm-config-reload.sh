@@ -92,6 +92,9 @@ router:
     pluginsConfig:
       apiVersion: llm-d.ai/v1
       kind: EndpointPickerConfig
+      requestHandler:
+        httpAllowedPaths:
+          - /hostname
       plugins:
         - type: passthrough-parser
         - type: single-profile-handler

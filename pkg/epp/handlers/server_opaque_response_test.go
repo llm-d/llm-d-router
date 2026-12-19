@@ -52,6 +52,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -82,6 +83,7 @@ type lifecycleDirector struct {
 	terminalCalls int
 	causes        []fwkrh.TerminationCause
 	usage         fwkrequest.Usage
+	responseSize  int
 	firstByte     time.Time
 	completed     time.Time
 }
@@ -104,8 +106,9 @@ func (d *lifecycleDirector) HandleResponseBody(_ context.Context, reqCtx *Reques
 	d.terminalCalls++
 	d.causes = append(d.causes, reqCtx.TerminationCause)
 	d.usage = reqCtx.Usage
-	d.firstByte = reqCtx.FirstTokenTimestamp()
-	d.completed = reqCtx.ResponseCompleteTimestamp()
+	d.responseSize = reqCtx.ResponseSize
+	d.firstByte = reqCtx.FirstTokenTimestamp
+	d.completed = reqCtx.ResponseCompleteTimestamp
 	reqCtx.Response.DynamicMetadata = &structpb.Struct{Fields: map[string]*structpb.Value{
 		finalMetadataKey: structpb.NewNumberValue(float64(d.terminalCalls)),
 	}}
@@ -117,6 +120,13 @@ func (d *lifecycleDirector) terminal() (int, []fwkrh.TerminationCause, fwkreques
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.terminalCalls, append([]fwkrh.TerminationCause(nil), d.causes...), d.usage
+}
+
+// size returns the response size the terminal response call saw.
+func (d *lifecycleDirector) size() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.responseSize
 }
 
 // timestamps returns the first-byte and completion timestamps the terminal response call saw.
@@ -266,17 +276,22 @@ func responseTrailersMsg(grpcStatus string) *extProcPb.ProcessingRequest {
 	}}
 }
 
-func passthroughRegistryFor(parser fwkrh.Parser) *ParserRegistry {
-	registry := NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())
+func passthroughRegistryFor(parser fwkrh.Parser) *parsing.ParserRegistry {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())
 	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{grpcMethodPath})
 	if err != nil {
 		panic(err)
 	}
 	registry.SetGRPCMethodAllowlist(methods)
+	paths, err := reqcommon.NewHTTPPathAllowlist([]string{"/v1/raw"})
+	if err != nil {
+		panic(err)
+	}
+	registry.SetHTTPPathAllowlist(paths)
 	return registry
 }
 
-func passthroughRegistry() *ParserRegistry {
+func passthroughRegistry() *parsing.ParserRegistry {
 	return passthroughRegistryFor(passthrough.NewPassthroughParser())
 }
 
@@ -315,7 +330,7 @@ func histogramSampleSum(t *testing.T, name string) float64 {
 }
 
 // startRouted runs Process and walks a gRPC request through routing and the response headers.
-func startRouted(ctx context.Context, t *testing.T, director Director, registry *ParserRegistry, reqHeaders map[string]string, reqBody []byte, respHeaders *extProcPb.ProcessingRequest) (*pacedProcessServer, chan error) {
+func startRouted(ctx context.Context, t *testing.T, director Director, registry *parsing.ParserRegistry, reqHeaders map[string]string, reqBody []byte, respHeaders *extProcPb.ProcessingRequest) (*pacedProcessServer, chan error) {
 	t.Helper()
 	srv := newPacedProcessServer(ctx)
 	done := make(chan error, 1)
@@ -463,6 +478,7 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
 			require.Equal(t, fwkrequest.Usage{}, usage, "an unparsed response reports no usage")
 			require.Equal(t, float64(len(forwarded)), histogramSampleSum(t, "llm_d_epp_response_size_bytes"), "response size")
+			require.Equal(t, len(forwarded), director.size(), "response size seen by the terminal call")
 			if tc.contentType == "text/event-stream" {
 				// An event stream stays on the streaming path, which records inter-token latency per chunk.
 				require.Equal(t, uint64(len(tc.chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
@@ -525,6 +541,7 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 				require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
 				require.Equal(t, map[[2]string]float64{tc.wantOutcome: 1}, requestOutcomes(t))
 				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_response_size_bytes", nil))
+				require.Zero(t, director.size(), "a trailers-only response has no body")
 				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", nil))
 				firstByte, completed := director.timestamps()
 				require.True(t, firstByte.IsZero(), "no response byte arrived")
@@ -623,6 +640,7 @@ func TestProcessPassthroughDisconnectAfterFirstMessage(t *testing.T) {
 	calls, causes, _ := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, []fwkrh.TerminationCause{fwkrh.TerminationCauseClientDisconnect}, causes)
+	require.Equal(t, len(message1), director.size(), "the bytes received before the disconnect")
 	require.Zero(t, runningRequests(t))
 }
 
@@ -981,7 +999,7 @@ func TestProcessNonStreamingJSONParserReceivesCompleteBody(t *testing.T) {
 
 	parser := &recordingParser{OpenAIParser: openai.NewOpenAIParser()}
 	director := &lifecycleDirector{incomingModel: "client-model", targetModel: "backend-model"}
-	srv, done := startRouted(ctx, t, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
+	srv, done := startRouted(ctx, t, director, parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
 		map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"},
 		[]byte(`{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`),
 		responseHeadersMsg("application/json", false))
@@ -1004,6 +1022,7 @@ func TestProcessNonStreamingJSONParserReceivesCompleteBody(t *testing.T) {
 	calls, _, usage := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 3, CompletionTokens: 5, TotalTokens: 8}, usage)
+	require.Equal(t, len(body), director.size(), "the size counts the bytes received, not the rewritten body")
 	require.Zero(t, runningRequests(t))
 }
 
@@ -1021,7 +1040,7 @@ func TestProcessNonOpaqueResponseEndingWithHeaders(t *testing.T) {
 	srv := newPacedProcessServer(ctx)
 	done := make(chan error, 1)
 	go func() {
-		done <- NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
+		done <- NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()), 0).Process(srv)
 	}()
 	srv.feed(t, newRequestHeaders(map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"}))
 	srv.feed(t, requestBodyMsg([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)))
@@ -1050,7 +1069,7 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 	defer cancel()
 
 	director := &lifecycleDirector{incomingModel: "m", targetModel: "m"}
-	srv, done := startRouted(ctx, t, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	srv, done := startRouted(ctx, t, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
 		map[string]string{":path": "/v1/chat/completions", "content-type": "application/json"},
 		[]byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`),
 		responseHeadersMsg("text/event-stream", false))
@@ -1062,7 +1081,9 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 		usageEvent[40:],
 		"data: [DONE]\n\n",
 	}
+	total := 0
 	for i, chunk := range chunks {
+		total += len(chunk)
 		eos := i == len(chunks)-1
 		srv.feed(t, responseBodyMsg([]byte(chunk), eos))
 		got := srv.next(t, "SSE chunk")
@@ -1074,5 +1095,6 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 	calls, _, usage := director.terminal()
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 10, TotalTokens: 17}, usage)
+	require.Equal(t, total, director.size())
 	require.Equal(t, uint64(len(chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
 }

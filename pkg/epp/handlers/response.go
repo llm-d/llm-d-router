@@ -66,8 +66,8 @@ func recordUsageOnSpan(span trace.Span, reqCtx *RequestContext, ttftRecorded boo
 	if reqCtx.Usage.PromptTokenDetails != nil {
 		attrs = append(attrs, semconv.GenAIUsageCacheReadInputTokens(reqCtx.Usage.PromptTokenDetails.CachedTokens))
 	}
-	if ttftRecorded && reqCtx.modelServerStreaming {
-		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.firstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
+	if ttftRecorded && reqCtx.ModelServerStreaming {
+		attrs = append(attrs, semconv.LLMDEPPTTFTMs(float64(reqCtx.FirstTokenTimestamp.Sub(reqCtx.RequestReceivedTimestamp))/float64(time.Millisecond)))
 	}
 	span.SetAttributes(attrs...)
 }
@@ -92,13 +92,13 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
-	reqCtx.responseSize += len(responseBytes)
+	reqCtx.ResponseSize += len(responseBytes)
 
-	if reqCtx.firstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		reqCtx.firstTokenTimestamp = time.Now()
+	if reqCtx.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+		reqCtx.FirstTokenTimestamp = time.Now()
 	}
 
-	if reqCtx.modelServerStreaming && len(responseBytes) > 0 {
+	if reqCtx.ModelServerStreaming && len(responseBytes) > 0 {
 		now := time.Now()
 		if !reqCtx.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(reqCtx.lastChunkReceivedTimestamp).Seconds()
@@ -118,6 +118,10 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	contentType := reqCtx.Response.Headers[reqcommon.HeaderContentType]
 	if reqcommon.IsEventStream(contentType) {
 		parseBytes = completeSSELines(ctx, reqCtx, responseBytes, endOfStream)
+		if reqCtx.observeBatchPrefill != nil && len(parseBytes) > 0 && !endOfStream && reqCtx.observeBatchPrefill(parseBytes) {
+			reqCtx.observeBatchPrefill = nil
+			reqCtx.batchPrefill = fwkrh.BatchPrefillDone
+		}
 		// A model server that fails after it sent the headers of a streamed response
 		// reports the failure in an error event, so the request is counted like a
 		// response that carried the event's status.
@@ -188,11 +192,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		if reqCtx.Usage.PromptTokenDetails != nil {
 			metrics.RecordPromptCachedTokens(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.Usage.PromptTokenDetails.CachedTokens)
 		}
-		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
-		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.responseCompleteTimestamp)
-		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.responseSize)
-		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp)
-		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.modelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.firstTokenTimestamp, reqCtx.responseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		metrics.RecordNormalizedTimePerOutputToken(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.ResponseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
+		metrics.RecordRequestLatencies(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.RequestReceivedTimestamp, reqCtx.ResponseCompleteTimestamp)
+		metrics.RecordResponseSizes(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.ResponseSize)
+		ttftRecorded := metrics.RecordRequestTTFT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.ModelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.FirstTokenTimestamp)
+		metrics.RecordRequestTPOT(ctx, reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, priority, reqCtx.ModelServerStreaming, reqCtx.RequestReceivedTimestamp, reqCtx.FirstTokenTimestamp, reqCtx.ResponseCompleteTimestamp, reqCtx.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), reqCtx, ttftRecorded)
 	}
 	// Plugins treat their first body call as the first response byte, so a
@@ -201,6 +205,23 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 		return reqCtx
 	}
 	return s.director.HandleResponseBody(ctx, reqCtx, endOfStream)
+}
+
+// TakeBatchPrefillProgress snapshots progress before asynchronous dispatch.
+// A disconnect can reach the director without a final parsed body.
+func (r *RequestContext) TakeBatchPrefillProgress(endOfStream bool) fwkrh.BatchPrefillProgress {
+	if r.observeBatchPrefill != nil {
+		if !endOfStream {
+			return fwkrh.BatchPrefillPending
+		}
+		r.observeBatchPrefill = nil
+		r.batchPrefill = fwkrh.BatchPrefillDone
+	}
+	progress := r.batchPrefill
+	if progress == fwkrh.BatchPrefillDone {
+		r.batchPrefill = fwkrh.BatchPrefillReported
+	}
+	return progress
 }
 
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
@@ -587,12 +608,12 @@ type responseHeaderMeta struct {
 	grpcStatus    string
 }
 
-func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
+func (in *inboundResponse) populate(r *Response, resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
 	var meta responseHeaderMeta
-	if r.inboundPopulated {
+	if in.populated {
 		return meta
 	}
-	r.inboundPopulated = true
+	in.populated = true
 	var rawHeaders []*configPb.HeaderValue
 	if resp != nil {
 		rawHeaders = resp.ResponseHeaders.GetHeaders().GetHeaders()
@@ -602,23 +623,26 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 	} else {
 		clear(r.Headers)
 	}
-	r.inboundHeaders = make(map[string]string, len(rawHeaders))
-	r.duplicateInbound = nil
+	in.headers = make(map[string]string, len(rawHeaders))
+	in.duplicates = nil
 	traceEnabled := traceLogger.Enabled()
 	var seenGRPCStatus bool
 	for _, header := range rawHeaders {
+		if header == nil {
+			continue
+		}
 		val := envoy.GetHeaderValue(header)
 		if traceEnabled {
 			traceLogger.Info("header", "key", header.Key, "value", val)
 		}
-		prevLen := len(r.inboundHeaders)
+		prevLen := len(in.headers)
 		r.Headers[header.Key] = val
-		r.inboundHeaders[header.Key] = val
-		if len(r.inboundHeaders) == prevLen {
-			if r.duplicateInbound == nil {
-				r.duplicateInbound = sets.New[string]()
+		in.headers[header.Key] = val
+		if len(in.headers) == prevLen {
+			if in.duplicates == nil {
+				in.duplicates = sets.New[string]()
 			}
-			r.duplicateInbound.Insert(header.Key)
+			in.duplicates.Insert(header.Key)
 		}
 		switch header.Key {
 		case reqcommon.PseudoHeaderStatus, reqcommon.HeaderStatus:
@@ -640,8 +664,8 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 }
 
 func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
-	if !reqCtx.Response.inboundPopulated {
-		reqCtx.Response.populateFromEnvoyHeaders(resp, logr.Discard())
+	if !reqCtx.respInbound.populated {
+		reqCtx.respInbound.populate(reqCtx.Response, resp, logr.Discard())
 	}
 	return s.director.HandleResponseHeader(ctx, reqCtx)
 }
@@ -713,9 +737,9 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 	// Emit only non-system-owned headers added or changed relative to what Envoy
 	// already carries on the response. The failed-stage marker is internal;
 	// generateResponseHeaderResponse removes it.
-	inbound := reqCtx.Response.inboundHeaders
+	inbound := reqCtx.respInbound.headers
 	for key, value := range reqCtx.Response.Headers {
-		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.Response.duplicateInbound.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.respInbound.duplicates.Has(key) {
 			continue
 		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {

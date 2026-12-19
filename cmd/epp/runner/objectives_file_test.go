@@ -28,6 +28,7 @@ import (
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -111,7 +112,7 @@ func TestObjectivesFileWiring(t *testing.T) {
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			_, _, controlPlane, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig,
-				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "")
+				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "", "")
 			provisionObjectiveBands(controlPlane, priorities)
 
 			if gate == "flowControl=false" {
@@ -154,7 +155,7 @@ func TestNewServerRunnerObjectiveBands(t *testing.T) {
 
 	gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
 	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		runserver.NewControllerConfig(false), priorities)
+		controller.NewControllerConfig(false), priorities)
 
 	registry, ok := serverRunner.PriorityBandControlPlane.(*fcregistry.FlowRegistry)
 	require.True(t, ok, "control plane is %T, want the flow registry", serverRunner.PriorityBandControlPlane)

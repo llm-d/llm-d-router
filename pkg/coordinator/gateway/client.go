@@ -101,7 +101,7 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		rt = otelhttp.NewTransport(baseRT)
 	}
 	c := &Client{
-		httpClient: &http.Client{Transport: rt},
+		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
 	}
 	for _, opt := range opts {
@@ -112,16 +112,27 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 	return c
 }
 
-// SignRequest sets x-llm-d-trusted-caller-auth on req when trusted caller
-// authentication is configured, binding req's x-llm-d-epp-profile header and
-// wire body bytes. When unconfigured, it removes any pre-existing auth header.
+// SignRequest authenticates the profile and wire body, and signs captured
+// routing metadata when present. Without a signer it removes both auth headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
+	c.signRoutingHeaders(req, bodySegments...)
 	if c.trustedCallerAuth == nil {
 		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
 		return
 	}
 	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
+}
+
+func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
+	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
+	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
+	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
+	// rather than routing metadata from PhaseRequestHeaders.
+	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
+		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
+		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeaders(profile, routing, bodySegments...))
+	}
 }
 
 // Request sends an HTTP request to the gateway at the given path. The returned
@@ -167,6 +178,11 @@ func (c *Client) RequestSegments(ctx context.Context, method, path string, segme
 	resp, err := c.httpClient.Do(req) //#nosec -- baseURL is operator-configured (cfg.Address); path is a fixed APIType constant, never request-derived
 	if err != nil {
 		return nil, fmt.Errorf("sending request to gateway: %w", err)
+	}
+
+	switch req.Header.Get(reqcommon.EPPProfileHeaderKey) {
+	case PhasePrefill, PhaseEncode:
+		resp.Body = http.MaxBytesReader(nil, resp.Body, reqcommon.MaxPrefillResponseBytes)
 	}
 
 	// Buffer the body only to log it at TRACE; otherwise hand the caller the
@@ -220,10 +236,8 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 	return c.streamGRPC(ctx, path, headers, true, segments...)
 }
 
-// StreamGRPCUnsigned sends a gRPC POST request without computing a trusted
-// caller signature, stripping any pre-existing auth header. Use this for legs
-// that carry no router-owned transfer fields (such as encode with raw media or
-// conditional-decode probes) to avoid hashing large media payloads.
+// StreamGRPCUnsigned skips the body-fields signature for legs without
+// router-owned transfer fields. It still signs any captured routing metadata.
 func (c *Client) StreamGRPCUnsigned(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, false, segments...)
 }
@@ -244,6 +258,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 		c.SignRequest(req, segments...)
 	} else {
 		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		c.signRoutingHeaders(req, segments...)
 	}
 
 	req.Header.Set("TE", "trailers")
