@@ -46,6 +46,30 @@ func TestSGLangShardingKey(t *testing.T) {
 	assert.Equal(t, "fallback", adapter.ShardingKey(&kvevents.RawMessage{Topic: "fallback"}))
 }
 
+func TestSGLangParseMessageStripsOwnerTopicSuffix(t *testing.T) {
+	payload, err := msgpack.Marshal([]any{0.0, []any{[]any{
+		eventTagBlockStored, []uint64{100}, nil, []uint32{11, 22}, 2, nil, "GPU",
+	}}, nil})
+	require.NoError(t, err)
+	suffix := "/owner/" + strings.Repeat("0123456789abcdef", 4)
+	for _, tc := range []struct {
+		name, topic, source, wantPod string
+	}{
+		{"pod_and_model", "kv@pod-1@Qwen/Qwen3-8B" + suffix, "", "pod-1"},
+		{"model_only", "kv@Qwen/Qwen3-8B" + suffix, "10.0.0.5:5557", "10.0.0.5:5557"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			podID, modelName, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+				Topic: tc.topic, SourceEndpoint: tc.source, Payload: payload,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPod, podID)
+			assert.Equal(t, "Qwen/Qwen3-8B", modelName)
+			require.Len(t, batch.Events, 1)
+		})
+	}
+}
+
 func TestSGLangParseMessage_TokenIDs(t *testing.T) {
 	for name, tc := range map[string]struct {
 		tokens        any

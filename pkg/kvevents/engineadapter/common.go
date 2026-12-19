@@ -17,6 +17,7 @@ limitations under the License.
 package engineadapter
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 
@@ -38,7 +39,7 @@ const (
 func parseTopic(topic string) (string, string) {
 	topicParts := strings.Split(topic, "@")
 	if len(topicParts) == 3 {
-		return topicParts[1], topicParts[2]
+		return topicParts[1], stripOwnerTopicSuffix(topicParts[2])
 	}
 	return topic, ""
 }
@@ -50,10 +51,30 @@ func parseTopic(topic string) (string, string) {
 func topicIdentity(msg *kvevents.RawMessage) (string, string) {
 	if msg.SourceEndpoint != "" {
 		if _, model, ok := strings.Cut(msg.Topic, "@"); ok && model != "" && !strings.Contains(model, "@") {
-			return msg.SourceEndpoint, model
+			return msg.SourceEndpoint, stripOwnerTopicSuffix(model)
 		}
 	}
 	return parseTopic(msg.Topic)
+}
+
+// stripOwnerTopicSuffix removes SGLang's worker identity suffix from a model name.
+func stripOwnerTopicSuffix(model string) string {
+	const marker = "/owner/"
+	const suffixLen = len(marker) + sha256.Size*2
+	if len(model) <= suffixLen {
+		return model
+	}
+	start := len(model) - suffixLen
+	if !strings.HasPrefix(model[start:], marker) {
+		return model
+	}
+	for i := start + len(marker); i < len(model); i++ {
+		c := model[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return model
+		}
+	}
+	return model[:start]
 }
 
 func decodeTokenID(dec *msgpack.Decoder) (uint32, error) {
