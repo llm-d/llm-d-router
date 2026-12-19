@@ -49,6 +49,7 @@ endpoints:
     port: <string>              # required -- integer 1-65535 as a string
     rankIndex: <int>            # optional -- defaults to 0, must be >= 0
     rankByHeader: <bool>        # optional -- defaults to false
+    zmqPort: <int>              # optional -- KV-events socket port, 1-65535; replaces the producer's socketPort + rankIndex
     labels:                     # optional -- arbitrary key/value labels
       <key>: <value>
 ```
