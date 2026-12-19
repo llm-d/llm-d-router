@@ -92,13 +92,7 @@ func TestValidateConfig(t *testing.T) {
 		"- name: p2p\n  type: p2p-syncer\n  parameters:\n    port: \"9003\"\n- type: approx-prefix-cache-producer", 1) +
 		"flowControl:\n  crossReplica:\n    syncerPluginRef: p2p\n"
 
-	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
-		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
-			"\n- type: approx-prefix-cache-producer") + `dataLayer:
-  discovery:
-    endpoints:
-      pluginRef: slices
-`
+	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
 
 	tests := []struct {
 		name                string
@@ -205,7 +199,7 @@ func TestValidateConfig(t *testing.T) {
 			// A Kubernetes-backed discovery plugin runs under the controller
 			// manager, so validation accepts it without pool-name.
 			name:       "kubernetes_backed_discovery_plugin",
-			configText: kubernetesDiscoveryConfig,
+			configText: k8sDiscoveryConfig,
 			allowAlpha: true,
 		},
 	}
@@ -268,6 +262,11 @@ func TestRunValidateConfig(t *testing.T) {
 			configText: validateConfigBase,
 			wantErr:    "either pool-name or endpoint-selector must be set",
 		},
+		{
+			name:       "endpointslice_discovery_with_leader_election_without_pool_name",
+			configText: kubernetesDiscoveryConfig(t),
+			args:       []string{"--allow-experimental-plugins", "--ha-enable-leader-election"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -310,6 +309,18 @@ func TestRunValidateConfigP2PSyncerPortInUse(t *testing.T) {
 	pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
 
 	require.NoError(t, NewRunner().Run(context.Background()))
+}
+
+// kubernetesDiscoveryConfig returns a valid config using endpointslice-discovery.
+func kubernetesDiscoveryConfig(t *testing.T) string {
+	t.Helper()
+	return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
+			"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: slices
+`
 }
 
 // editBase replaces old in validateConfigBase, which must contain it exactly once.

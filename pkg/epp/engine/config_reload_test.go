@@ -26,24 +26,43 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
+func gatherGauge(t *testing.T, name string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == name {
+			require.Len(t, family.GetMetric(), 1)
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatalf("metric %q not found", name)
+	return 0
+}
+
 func TestNewRuntimeScheduler(t *testing.T) {
-	t.Parallel()
+	metrics.Register()
+	metrics.RecordConfigGeneration(0)
 
 	initial := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(nil, nil))
 	sched, reloadable := NewRuntimeScheduler(false, initial)
 	assert.Same(t, initial, sched)
 	assert.Nil(t, reloadable)
+	assert.Zero(t, gatherGauge(t, "llm_d_epp_config_active_generation"))
 
 	sched, reloadable = NewRuntimeScheduler(true, initial)
 	require.NotNil(t, reloadable)
 	assert.Same(t, reloadable, sched)
 	assert.Equal(t, uint64(1), reloadable.Generation())
+	assert.Equal(t, float64(1), gatherGauge(t, "llm_d_epp_config_active_generation"))
 }
 
 func TestRunConfigWatcher(t *testing.T) {
@@ -69,7 +88,7 @@ schedulingProfiles:
 	require.NoError(t, err)
 	dlRuntime := datalayer.NewRuntime(50 * time.Millisecond)
 	ds := datastore.NewDatastore(ctx, dlRuntime)
-	eppCfg, handle, _, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, 50*time.Millisecond, nil)
+	eppCfg, handle, _, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, 50*time.Millisecond, nil, nil)
 	require.NoError(t, err)
 
 	_, reloadable := NewRuntimeScheduler(true, scheduling.NewSchedulerWithConfig(eppCfg.SchedulerConfig))
@@ -82,9 +101,42 @@ schedulingProfiles:
 		Scheduler:           reloadable,
 	}
 
-	// Already-canceled context returns immediately.
+	// Already-canceled context returns immediately for a valid config, and
+	// still surfaces missing dependencies without starting a watcher.
 	canceledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ConfigReloaderConfig)
+		want   string
+	}{
+		{
+			name:   "missing_config_file",
+			mutate: func(c *ConfigReloaderConfig) { c.ConfigFile = "" },
+			want:   "ConfigFile",
+		},
+		{
+			name:   "missing_scheduler",
+			mutate: func(c *ConfigReloaderConfig) { c.Scheduler = nil },
+			want:   "Scheduler",
+		},
+		{
+			name:   "missing_startup_source_config",
+			mutate: func(c *ConfigReloaderConfig) { c.StartupSourceConfig = nil },
+			want:   "StartupSourceConfig",
+		},
+		{
+			name:   "missing_plugin_handle",
+			mutate: func(c *ConfigReloaderConfig) { c.PluginHandle = nil },
+			want:   "PluginHandle",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := reloaderCfg
+			tc.mutate(&invalid)
+			require.ErrorContains(t, RunConfigWatcher(canceledCtx, invalid), tc.want)
+		})
+	}
 	require.NoError(t, RunConfigWatcher(canceledCtx, reloaderCfg))
 
 	watchCtx, cancel := context.WithCancel(ctx)
