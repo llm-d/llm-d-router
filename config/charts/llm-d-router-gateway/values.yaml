@@ -5,7 +5,7 @@ router:
 
 # Gateway provider selection.
 # This section configures the gateway implementation only; it is not a generic infrastructure provider setting.
-# Options: ["gke", "istio", "none"]
+# Options: ["agentgateway", "gke", "istio", "none"]
 provider:
   name: none
 
@@ -20,6 +20,12 @@ provider:
         # connectionPool:
         #   http:
         #     maxRequestsPerConnection: 256000
+
+  # agentgateway-specific configuration.
+  # This block is only used if name is "agentgateway".
+  agentgateway:
+    # requestTimeout of the AgentgatewayPolicy on the EPP Service.
+    endpointPickerTimeout: 300s
 
   # GKE-specific configuration.
   # This block is only used if name is "gke".
