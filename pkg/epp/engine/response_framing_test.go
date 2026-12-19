@@ -1076,7 +1076,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 				ModelServerStreaming: true,
 			},
 		}
-		oversizedLen := uint32(MaxGRPCFrameBytes + 32)
+		oversizedLen := uint32(maxGRPCFrameBytes + 32)
 		headerAndHead := make([]byte, grpcframe.HeaderLen+16)
 		binary.BigEndian.PutUint32(headerAndHead[1:grpcframe.HeaderLen], oversizedLen)
 

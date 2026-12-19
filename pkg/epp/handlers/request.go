@@ -26,17 +26,13 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
-	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
@@ -193,7 +189,6 @@ func applyHeaderDecision(st *streamState, decision *engine.RoutingDecision) {
 
 func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
 	sess := reqCtx.ensureSession(ctx, s)
-	sess.SyncInboundRequestHeaders(reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates)
 	decision, err := sess.FallbackToRandomEndpoint(ctx, requestSize)
 	reqCtx.RequestContext = sess.RequestContext
 	if err != nil {
@@ -227,8 +222,7 @@ func decisionToRequestHeaderResponse(decision *engine.RoutingDecision) *extProcP
 
 func (s *StreamingServer) generateRequestHeaderResponse(ctx context.Context, reqCtx *RequestContext) *extProcPb.ProcessingResponse {
 	sess := reqCtx.ensureSession(ctx, s)
-	sess.SyncInboundRequestHeaders(reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates)
-	mutations := sess.BuildRequestHeaderMutations(ctx)
+	mutations := sess.BuildRequestHeaderMutations(ctx, reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates)
 	return &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
@@ -247,18 +241,5 @@ func (s *StreamingServer) generateRequestHeaderResponse(ctx context.Context, req
 
 func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestContext) []*configPb.HeaderValueOption {
 	sess := reqCtx.ensureSession(ctx, s)
-	sess.SyncInboundRequestHeaders(reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates)
-	return envoy.GenerateHeadersMutation(sess.BuildRequestHeaderMutations(ctx).Set)
-}
-
-func extractTraceContextFromRequest(ctx context.Context, r *requestcontrol.Request, traceHeaders http.Header) context.Context {
-	ctx = tracing.ExtractGRPCMetadata(ctx)
-	if r == nil {
-		return tracing.BeginRequestAttribution(ctx, "")
-	}
-	if len(traceHeaders) > 0 {
-		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(traceHeaders))
-	}
-	id, _ := metadata.GetLowerCaseHeaderValue(r.Headers, metadata.FlowFairnessIDKey)
-	return tracing.BeginRequestAttribution(ctx, id)
+	return envoy.GenerateHeadersMutation(sess.BuildRequestHeaderMutations(ctx, reqCtx.reqInbound.headers, reqCtx.reqInbound.duplicates).Set)
 }

@@ -219,11 +219,11 @@ func (f *usageFrameFilter) drop(line []byte) bool {
 	return false
 }
 
-// MaxGRPCFrameBytes caps one buffered gRPC message payload during response parsing.
-const MaxGRPCFrameBytes = 4 << 20
+// maxGRPCFrameBytes caps one buffered gRPC message payload during response parsing.
+const maxGRPCFrameBytes = 4 << 20
 
 // completeGRPCFrames returns contiguous complete gRPC frames from chunk, carrying any
-// trailing partial frame to the next chunk. Frames whose payload exceeds MaxGRPCFrameBytes
+// trailing partial frame to the next chunk. Frames whose payload exceeds maxGRPCFrameBytes
 // are skipped by exact byte length without buffering so later frames stay aligned.
 func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStream bool) []byte {
 	if s.grpcStreamCorrupted {
@@ -269,8 +269,8 @@ func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStre
 		}
 		msgLen := binary.BigEndian.Uint32(rem[1:grpcframe.HeaderLen])
 		frameLen := uint64(grpcframe.HeaderLen) + uint64(msgLen)
-		if msgLen > MaxGRPCFrameBytes {
-			log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized gRPC frame from response parsing", "limit", MaxGRPCFrameBytes)
+		if msgLen > maxGRPCFrameBytes {
+			log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized gRPC frame from response parsing", "limit", maxGRPCFrameBytes)
 			if !copied {
 				kept = append(kept, data[:offset]...)
 				copied = true

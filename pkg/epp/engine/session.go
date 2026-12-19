@@ -134,16 +134,15 @@ type SessionDeps struct {
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
 type RequestHeadersInput struct {
-	Method        string
-	Path          string            // raw path including query string
-	Headers       map[string]string // lowercase keys, one value for each key
-	TraceHeaders  http.Header       // optional multi-value traceparent/tracestate/baggage headers
-	Duplicates    sets.Set[string]  // optional lowercased keys that appeared more than once
-	Metadata      map[string]any    // optional subset filter metadata (e.g. from Envoy)
-	HasBody       bool
-	IsWebSocket   bool // takes precedence over HasBody == false
-	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
-	TrustedCaller bool // the adapter vouches for router-owned body fields
+	Method       string
+	Path         string            // raw path including query string
+	Headers      map[string]string // lowercase keys, one value for each key
+	TraceHeaders http.Header       // optional multi-value traceparent/tracestate/baggage headers
+	Duplicates   sets.Set[string]  // optional lowercased keys that appeared more than once
+	Metadata     map[string]any    // optional subset filter metadata (e.g. from Envoy)
+	HasBody      bool
+	IsWebSocket  bool // takes precedence over HasBody == false
+	IsGRPC       bool // true when the transport detected a gRPC request across all header lines
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -296,10 +295,16 @@ type Session struct {
 	opaqueResponse                 bool
 }
 
-// NewSession creates a Session whose Context derives from ctx and is cancelled
-// on eviction or when Close runs.
+// NewSession creates a Session whose Context derives from ctx. When
+// deps.EvictionLookup is non-nil, Context is cancelled on eviction or when
+// Close runs; otherwise Context returns ctx directly to avoid per-stream
+// cancelCtx overhead.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
-	sessCtx, cancelCause := context.WithCancelCause(ctx)
+	sessCtx := ctx
+	var cancelCause context.CancelCauseFunc
+	if deps.EvictionLookup != nil {
+		sessCtx, cancelCause = context.WithCancelCause(ctx)
+	}
 	return &Session{
 		RequestContext: requestcontrol.RequestContext{
 			EmitEndpointScores: deps.EmitEndpointScores,
@@ -377,7 +382,7 @@ func (s *Session) MarkRequestSent() {
 }
 
 // HasInboundToolSnapshot reports whether the request phase captured a tool-calling
-// snapshot over the inbound request body.
+// snapshot over the inbound request body baseline.
 func (s *Session) HasInboundToolSnapshot() bool {
 	return s.hasInboundToolSnapshot
 }
@@ -393,22 +398,10 @@ func (s *Session) MarkForwardedResponseComplete() {
 	s.toolCallingForwardedComplete = true
 }
 
-// SyncInboundRequestHeaders sets the inbound request header snapshot used when
-// computing header diffs outside OnRequestHeaders.
-func (s *Session) SyncInboundRequestHeaders(headers map[string]string, duplicates sets.Set[string]) {
-	s.inboundReqHeaders = headers
-	s.inboundReqDuplicates = duplicates
-}
-
-// SyncInboundResponseHeaders sets the inbound response header snapshot used when
-// computing header diffs outside OnResponseHeaders.
-func (s *Session) SyncInboundResponseHeaders(headers map[string]string, duplicates sets.Set[string]) {
-	s.inboundRespHeaders = headers
-	s.inboundRespDuplicates = duplicates
-}
-
 func (s *Session) cancelOnEviction() {
-	s.cancelCause(errEvicted)
+	if s.cancelCause != nil {
+		s.cancelCause(errEvicted)
+	}
 }
 
 func (s *Session) apply(updated *requestcontrol.RequestContext) {
@@ -737,6 +730,17 @@ func (s *Session) FallbackToRandomEndpoint(ctx context.Context, requestSize int)
 // OnRequestBody parses the complete request body, invokes the Director, binds
 // eviction cancellation, and returns the RoutingDecision.
 func (s *Session) OnRequestBody(ctx context.Context, body []byte, reqMetadata map[string]any) (RoutingDecision, error) {
+	return s.onRequestBody(ctx, body, body, reqMetadata)
+}
+
+// OnRequestBodyWithBaseline behaves like OnRequestBody while preserving baseline
+// as the unmodified comparison slice for tool-calling integrity telemetry when
+// the caller already holds a separate copy.
+func (s *Session) OnRequestBodyWithBaseline(ctx context.Context, body, baseline []byte, reqMetadata map[string]any) (RoutingDecision, error) {
+	return s.onRequestBody(ctx, body, baseline, reqMetadata)
+}
+
+func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, reqMetadata map[string]any) (RoutingDecision, error) {
 	ctx = s.activeContext(ctx)
 	logger := s.sessionLogger(ctx)
 
@@ -748,7 +752,6 @@ func (s *Session) OnRequestBody(ctx context.Context, body []byte, reqMetadata ma
 	}
 	s.Request.Metadata = reqMetadata
 	s.Request.RawBody = body
-	inboundBody := body
 	s.RequestSize = len(inboundBody)
 	s.bodyReceived = true
 
@@ -762,11 +765,9 @@ func (s *Session) OnRequestBody(ctx context.Context, body []byte, reqMetadata ma
 	var apiType reqcommon.APIType
 	hasToolCallingAPI := false
 	if s.deps.ToolCallingTelemetryEnabled {
+		// Parsers and the Director replace s.Request.RawBody on rewrite instead of
+		// mutating it in place, so inboundBody safely aliases body without copying.
 		apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(s.Request.Headers))
-		if hasToolCallingAPI {
-			// Copy before parsing or Director hooks can mutate s.Request.RawBody in place.
-			inboundBody = bytes.Clone(body)
-		}
 	}
 	before := time.Now()
 	parseResult, parseErr := parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
@@ -898,7 +899,7 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 		Kind:                   DecisionRoute,
 		Targets:                targets,
 		EndpointScores:         endpointScores,
-		HeaderMutations:        s.BuildRequestHeaderMutations(ctx),
+		HeaderMutations:        s.BuildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
 		SkipResponseProcessing: skipResponse,
 		DynamicMetadata:        s.BuildRequestDynamicMetadata(),
@@ -906,8 +907,8 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 }
 
 // BuildRequestHeaderMutations computes the request header additions and removals
-// relative to the inbound request header snapshot without clearing the snapshot.
-func (s *Session) BuildRequestHeaderMutations(ctx context.Context) HeaderMutations {
+// relative to the given inbound request header snapshot.
+func (s *Session) BuildRequestHeaderMutations(ctx context.Context, inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
 	set := make(map[string]string, 4)
 	set[metadata.DestinationEndpointKey] = s.TargetEndpoint
 	if s.RequestSize > 0 {
@@ -927,9 +928,8 @@ func (s *Session) BuildRequestHeaderMutations(ctx context.Context) HeaderMutatio
 	if s.Request != nil {
 		reqHeaders = s.Request.Headers
 	}
-	inbound := s.inboundReqHeaders
 	for key, value := range reqHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !s.inboundReqDuplicates.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
 			continue
 		}
 		forwarded := s.deps.ForwardInputControlHeaders && request.InputControlHeaders.Has(key)
@@ -1033,16 +1033,19 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	// the proxy reports for the response phase.
 	s.Request.Metadata = in.Metadata
 	if in.ServedEndpoint != "" {
-		if s.Request.Metadata == nil {
-			s.Request.Metadata = make(map[string]any)
+		metaCopy := maps.Clone(in.Metadata)
+		if metaCopy == nil {
+			metaCopy = make(map[string]any, 1)
 		}
-		lb, _ := s.Request.Metadata[metadata.DestinationEndpointNamespace].(map[string]any)
-		if lb == nil {
-			lb = make(map[string]any)
-			s.Request.Metadata[metadata.DestinationEndpointNamespace] = lb
-		}
-		if _, exists := lb[metadata.DestinationEndpointServedKey]; !exists {
-			lb[metadata.DestinationEndpointServedKey] = in.ServedEndpoint
+		origLB, _ := metaCopy[metadata.DestinationEndpointNamespace].(map[string]any)
+		if _, exists := origLB[metadata.DestinationEndpointServedKey]; !exists {
+			lbCopy := maps.Clone(origLB)
+			if lbCopy == nil {
+				lbCopy = make(map[string]any, 1)
+			}
+			lbCopy[metadata.DestinationEndpointServedKey] = in.ServedEndpoint
+			metaCopy[metadata.DestinationEndpointNamespace] = lbCopy
+			s.Request.Metadata = metaCopy
 		}
 	}
 
@@ -1061,11 +1064,6 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	s.inboundRespHeaders = in.Headers
 	s.inboundRespDuplicates = in.Duplicates
 
-	if in.StatusCode != 0 {
-		if code := errcommon.ModelServerStatusCode(strconv.Itoa(in.StatusCode)); code != "" {
-			s.responseStatusCode = code
-		}
-	}
 	if val, ok := s.Response.Headers[reqcommon.PseudoHeaderStatus]; ok {
 		if code := errcommon.ModelServerStatusCode(val); code != "" {
 			s.responseStatusCode = code
@@ -1100,7 +1098,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	}
 
 	s.apply(s.deps.Director.HandleResponseHeader(ctx, &s.RequestContext))
-	mutations := s.BuildResponseHeaderMutations()
+	mutations := s.BuildResponseHeaderMutations(s.inboundRespHeaders, s.inboundRespDuplicates)
 	s.inboundRespHeaders = nil
 	s.inboundRespDuplicates = nil
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
@@ -1130,8 +1128,8 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 }
 
 // BuildResponseHeaderMutations computes response header additions and removals
-// relative to the inbound response header snapshot without clearing the snapshot.
-func (s *Session) BuildResponseHeaderMutations() HeaderMutations {
+// relative to the given inbound response header snapshot.
+func (s *Session) BuildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
 	set := make(map[string]string, 2)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
@@ -1141,9 +1139,8 @@ func (s *Session) BuildResponseHeaderMutations() HeaderMutations {
 	if s.Response != nil {
 		respHeaders = s.Response.Headers
 	}
-	inbound := s.inboundRespHeaders
 	for key, value := range respHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !s.inboundRespDuplicates.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
 			continue
 		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
@@ -1201,7 +1198,8 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		}
 		body := chunk
 		if len(s.respBody) > 0 {
-			body = append(s.respBody, chunk...)
+			s.respBody = append(s.respBody, chunk...)
+			body = s.respBody
 			s.respBody = nil
 		}
 		start := time.Now()
@@ -1372,7 +1370,7 @@ func (s *Session) EvictionReply() *LocalReply {
 		if !s.evictionIgnoredLogged {
 			s.evictionIgnoredLogged = true
 			s.sessionLogger(s.callCtx).V(logutil.DEBUG).Info("Eviction signal received but response already complete, ignoring",
-				"requestID", s.Request.ID)
+				"requestID", s.RequestID())
 		}
 		return nil
 	}
@@ -1398,7 +1396,17 @@ func (s *Session) formatEvictionReply() *LocalReply {
 	}
 	formatted, err := errcommon.FormatError(evicted, s.APIType(), s.RequestID())
 	if err != nil {
-		return nil
+		headers := maps.Clone(evicted.Headers)
+		if headers == nil {
+			headers = make(map[string]string, 1)
+		}
+		headers[reqcommon.HeaderContentType] = "text/plain; charset=utf-8"
+		return &LocalReply{
+			StatusCode: http.StatusTooManyRequests,
+			GRPCCode:   codes.ResourceExhausted,
+			Headers:    headers,
+			Body:       []byte(evicted.Msg),
+		}
 	}
 	headers := formatted.Headers
 	if headers == nil {
@@ -1436,7 +1444,9 @@ func (s *Session) Close(ctx context.Context) {
 	if s.deps.EvictionLookup != nil && s.evictionBound && reqID != "" {
 		s.deps.EvictionLookup.Deregister(reqID)
 	}
-	s.cancelCause(nil)
+	if s.cancelCause != nil {
+		s.cancelCause(nil)
+	}
 
 	var ctxErr error
 	if ctx != nil {

@@ -476,14 +476,17 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, reservation.retain)
 				}
 				var decision engine.RoutingDecision
-				decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				if buf != nil {
+					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
+					// Keep buf out of the pool while the tool-calling snapshot references inboundBody.
 					if sess.HasInboundToolSnapshot() {
 						buf.Reset()
 					} else {
 						s.putBuffer(buf)
 						buf = nil
 					}
+				} else {
+					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}
 				if err != nil {
 					break

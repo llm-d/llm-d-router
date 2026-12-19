@@ -112,11 +112,11 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 			evictor.SetRegistry(registry)
 
 			var item *fwkfc.EvictionItem
-			var directorCtx context.Context
+			var directorDone <-chan struct{}
 			var gotCause fwkrh.TerminationCause
 			director := &hookDirector{
 				onRequest: func(dCtx context.Context, reqCtx *requestcontrol.RequestContext) {
-					directorCtx = dCtx
+					directorDone = dCtx.Done()
 					ch := make(chan struct{})
 					registry.Register(reqCtx.Request.ID, ch)
 					item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
@@ -160,7 +160,11 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 				t.Fatal("expected session context to be cancelled on eviction")
 			}
 			// Eviction must not cancel the parent-derived context passed to Director.HandleRequest.
-			assert.NoError(t, directorCtx.Err())
+			select {
+			case <-directorDone:
+				t.Fatal("expected director context to remain open on eviction")
+			default:
+			}
 
 			reply := sess.EvictionReply()
 			require.NotNil(t, reply)
@@ -288,6 +292,19 @@ func TestSessionOnResponseHeaders_ServedEndpointAndBodyMode(t *testing.T) {
 	assert.Equal(t, "200", sess.Response.Headers[":status"])
 	lb := sess.Request.Metadata[metadata.DestinationEndpointNamespace].(map[string]any)
 	assert.Equal(t, "10.0.0.2:8000", lb[metadata.DestinationEndpointServedKey])
+
+	// Writing ServedEndpoint must not mutate the caller's metadata maps.
+	callerLB := map[string]any{"existing": "keep"}
+	callerMeta := map[string]any{metadata.DestinationEndpointNamespace: callerLB}
+	sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+		StatusCode:     http.StatusOK,
+		ServedEndpoint: "10.0.0.4:8000",
+		Metadata:       callerMeta,
+	})
+	assert.Equal(t, map[string]any{"existing": "keep"}, callerLB)
+	lb = sess.Request.Metadata[metadata.DestinationEndpointNamespace].(map[string]any)
+	assert.Equal(t, "10.0.0.4:8000", lb[metadata.DestinationEndpointServedKey])
+	assert.Equal(t, "keep", lb["existing"])
 
 	// Existing served endpoint metadata takes precedence over ServedEndpoint.
 	sess.OnResponseHeaders(ctx, ResponseHeadersInput{
@@ -424,4 +441,22 @@ func TestSession_SingleChunkLeavesITLObserverNil(t *testing.T) {
 	sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
 	sess.HandleResponseBody(ctx, []byte("data: [DONE]\n\n"), true)
 	assert.Nil(t, sess.itlObserver)
+}
+
+func TestSession_WithoutEvictionReusesParentContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{})
+	assert.Equal(t, ctx, sess.Context())
+	assert.Nil(t, sess.cancelCause)
+	sess.Close(ctx)
+}
+
+func TestSessionEvictionReply_CompleteWithNilRequest(t *testing.T) {
+	t.Parallel()
+	sess := NewSession(t.Context(), SessionDeps{})
+	sess.Request = nil
+	sess.evicted = true
+	sess.responseComplete = true
+	assert.Nil(t, sess.EvictionReply())
 }

@@ -72,6 +72,18 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
+func extractTraceContextFromRequest(ctx context.Context, r *requestcontrol.Request, traceHeaders http.Header) context.Context {
+	ctx = tracing.ExtractGRPCMetadata(ctx)
+	if r == nil {
+		return tracing.BeginRequestAttribution(ctx, "")
+	}
+	if len(traceHeaders) > 0 {
+		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(traceHeaders))
+	}
+	id, _ := metadata.GetLowerCaseHeaderValue(r.Headers, metadata.FlowFairnessIDKey)
+	return tracing.BeginRequestAttribution(ctx, id)
+}
+
 func TestExtractTraceContext(t *testing.T) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
@@ -1036,7 +1048,7 @@ func TestGenerateRequestHeaderResponse_RemovesDeletedClientHeaders(t *testing.T)
 	t.Parallel()
 
 	// The context is unsampled and no plugin set a routing header.
-	baseRemoved := (&engine.Session{}).BuildRequestHeaderMutations(context.Background()).Remove
+	baseRemoved := (&engine.Session{}).BuildRequestHeaderMutations(context.Background(), nil, nil).Remove
 
 	tests := []struct {
 		name        string
