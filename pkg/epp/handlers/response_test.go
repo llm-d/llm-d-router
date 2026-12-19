@@ -449,7 +449,7 @@ func TestProcessRetainsToolCallingTelemetryOnResponseTermination(t *testing.T) {
 					}})
 				}
 				registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
-				var evictionLookup EvictChannelLookup
+				var evictionLookup engine.EvictionLookup
 				if tt.evicted {
 					evictionLookup = responseEvictLookup{srv.evictCh}
 				}

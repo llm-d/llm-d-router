@@ -138,7 +138,7 @@ type InferenceRequestBody struct {
 	// If the payload is unmarshaled, we can perform advanced processing (like prefix cache aware routing).
 	// If it remains as raw bytes, such processing may not be supported.
 	Payload RequestPayload `json:"-"`
-	// RawBody retains the parser's JSON input for rendering: handlers.Request.RawBody
+	// RawBody retains the parser's JSON input for rendering: requestcontrol.Request.RawBody
 	// for HTTP, or embedded HttpBody.Data for Vertex AI. Repackaging updates the
 	// handler body while this snapshot remains unchanged.
 	RawBody []byte `json:"-"`

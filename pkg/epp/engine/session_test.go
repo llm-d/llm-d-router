@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -527,26 +526,8 @@ func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
 
 func gatherCounter(t *testing.T, name string, labels map[string]string) float64 {
 	t.Helper()
-	families, err := ctrlmetrics.Registry.Gather()
-	require.NoError(t, err)
-	var total float64
-	for _, family := range families {
-		if family.GetName() != name {
-			continue
-		}
-		for _, m := range family.GetMetric() {
-			matched := 0
-			for _, lp := range m.GetLabel() {
-				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
-					matched++
-				}
-			}
-			if matched == len(labels) {
-				total += m.GetCounter().GetValue()
-			}
-		}
-	}
-	return total
+	val, _ := gatherMetric(t, name, labels)
+	return val
 }
 
 func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {
@@ -665,4 +646,69 @@ func TestBuildRequestHeaderMutations_MixedCaseSetHeaderNotRemoved(t *testing.T) 
 	assert.Equal(t, "v2", mut.Set["X-Custom"])
 	assert.NotContains(t, mut.Remove, "x-prefiller-host-port")
 	assert.NotContains(t, mut.Remove, "x-custom")
+}
+
+type cloningDirector struct{}
+
+func (*cloningDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	cloned := *reqCtx
+	cloned.TargetEndpoint = "10.0.0.42:8000"
+	cloned.TargetModelName = "cloned-model"
+	return &cloned, nil
+}
+
+func (*cloningDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	cloned := *reqCtx
+	headers := make(map[string]string, len(reqCtx.Response.Headers)+1)
+	for k, v := range reqCtx.Response.Headers {
+		headers[k] = v
+	}
+	headers["x-cloned-response"] = "yes"
+	respCopy := *reqCtx.Response
+	respCopy.Headers = headers
+	cloned.Response = &respCopy
+	return &cloned
+}
+
+func (*cloningDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	cloned := *reqCtx
+	if endOfStream {
+		cloned.TargetModelName = "cloned-final-model"
+	}
+	return &cloned
+}
+
+func (*cloningDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata { return nil }
+
+func TestSession_DirectorReturningNewRequestContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &cloningDirector{},
+		ParserRegistry: newTestParserRegistry(),
+	})
+	action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	require.True(t, action.NeedBody)
+
+	decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"orig","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+	require.Len(t, decision.Targets, 1)
+	assert.Equal(t, "10.0.0.42:8000", decision.Targets[0].HostPort)
+	assert.Equal(t, "cloned-model", sess.TargetModelName)
+
+	respAction := sess.OnResponseHeaders(sess.CallContext(), ResponseHeadersInput{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{":status": "200", "content-type": "application/json"},
+	})
+	assert.Equal(t, "yes", respAction.Mutations.Set["x-cloned-response"])
+
+	sess.OnResponseBodyChunk(sess.CallContext(), []byte(`{"id":"1"}`), true)
+	assert.Equal(t, "cloned-final-model", sess.TargetModelName)
 }

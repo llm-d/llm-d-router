@@ -780,6 +780,31 @@ func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
 	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
 }
 
+func TestNewStreamingServerWithEngineEnforcesRequestBodyTimeout(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			MaxRequestBodySize:     32,
+			RequestBodyMemoryLimit: 64,
+		},
+		Director:       &budgetRetainingDirector{},
+		ParserRegistry: registry,
+	})
+	timedServer := NewStreamingServerWithEngine(eng, 64<<10, 30*time.Millisecond)
+	body := []byte(`{"model":"m","prompt":"hi"}`)
+	timeoutCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	stalled := &stallingProcessServer{
+		replayProcessServer: replayProcessServer{
+			ctx:  timeoutCtx,
+			reqs: requestMessages(reqcommon.PathCompletions, body, 8)[:2],
+		},
+	}
+	require.NoError(t, timedServer.Process(stalled))
+	require.Equal(t, envoyTypePb.StatusCode_RequestTimeout, immediateStatus(stalled.sentResponses))
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+}
+
 func BenchmarkProcessMultiChunkBody(b *testing.B) {
 	body := chatCompletionsBody(64 << 10)
 	reqs := requestMessages(reqcommon.PathChatCompletions, body, 8<<10)
