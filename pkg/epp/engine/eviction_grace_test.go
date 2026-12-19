@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package runner
+package engine
 
 import (
 	"context"
@@ -29,7 +29,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
-	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
 // fakeSaturationDetector is a saturation detector of any plugin type that reports no load.
@@ -80,10 +79,7 @@ func TestDeriveEvictionConfirmationGrace(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := runserver.NewOptions()
-			opts.RefreshMetricsInterval = 50 * time.Millisecond
-			opts.MetricsStalenessThreshold = 2 * time.Second
-			require.Equal(t, tc.want, deriveEvictionConfirmationGrace(tc.detector, opts))
+			require.Equal(t, tc.want, deriveEvictionConfirmationGrace(tc.detector, 50*time.Millisecond, 2*time.Second))
 		})
 	}
 }
