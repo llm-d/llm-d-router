@@ -1078,6 +1078,11 @@ pipeline:             # connector defaults, force-stream settings + ordered step
 `pipeline.steps` is an ordered list. Steps run top to bottom, exactly as written. The
 order in the file is the execution order; there is no implicit reordering.
 
+With `steps: []` and no `server.loopback`, the coordinator registers no inference or
+gRPC route. Every request except `/healthz` and `/readyz` goes to the
+[passthrough](api-routing.md#client-http-paths), which applies the client path allowlist and
+the gRPC method allowlist (`server.grpc_allowed_methods`).
+
 ### Environment overrides
 
 Any key can be overridden by an environment variable prefixed `COORDINATOR_`, with `.`

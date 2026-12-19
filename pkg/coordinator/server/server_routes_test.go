@@ -19,6 +19,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -159,6 +160,10 @@ func TestServerRouteDispatch(t *testing.T) {
 		{http.MethodGet, "/v1/requests/req_1", passthrough, "/v1/requests/req_1"},
 
 		{http.MethodGet, "/v1/chat/completions/", passthrough, "/v1/chat/completions/"},
+		{http.MethodGet, "//v1/models", passthrough, "/v1/models"},
+		{http.MethodGet, "/v1/./models", passthrough, "/v1/models"},
+		{http.MethodGet, "/v1/files/../models", passthrough, "/v1/models"},
+		{http.MethodGet, "/v1/files//file_1", passthrough, "/v1/files/file_1"},
 
 		{http.MethodGet, "/healthz", local, ""},
 		{http.MethodGet, "/readyz", local, ""},
@@ -517,6 +522,81 @@ func TestServerDrain_HTTP2InformationalResponse(t *testing.T) {
 			}
 			if gotStatus != tt.status || gotConnection != "" {
 				t.Fatalf("informational response = %d with Connection %q, want %d without Connection", gotStatus, gotConnection, tt.status)
+			}
+		})
+	}
+}
+
+// With no steps, the inference and gRPC paths reach the passthrough as sent,
+// after path cleaning, and the probes stay local.
+func TestServerNoStepsPassesInferenceThrough(t *testing.T) {
+	tests := []struct {
+		method   string
+		path     string
+		wantPath string
+	}{
+		{http.MethodPost, "/v1/chat/completions", "/v1/chat/completions"},
+		{http.MethodPost, "/v1/completions", "/v1/completions"},
+		{http.MethodPost, "/v1/responses", "/v1/responses"},
+		{http.MethodPost, "/v1/messages", "/v1/messages"},
+		{http.MethodPost, "/inference/v1/generate", "/inference/v1/generate"},
+		{http.MethodPost, "/v1/chat/completions/", "/v1/chat/completions/"},
+		{http.MethodPost, "//v1/chat/completions", "/v1/chat/completions"},
+		{http.MethodGet, "/v1/models", "/v1/models"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			rec := doPassthrough(t, srv, httptest.NewRequest(tt.method, tt.path, strings.NewReader(`{"model":"m"}`)))
+
+			if _, got, _, _, _ := cap.get(); rec.Code != http.StatusOK || got != tt.wantPath {
+				t.Fatalf("got %d, gateway path %q; want 200 and gateway path %q", rec.Code, got, tt.wantPath)
+			}
+		})
+	}
+
+	for _, probe := range []string{pathHealthz, pathReadyz} {
+		upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+		srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, probe, nil))
+		if _, got, _, _, _ := cap.get(); rec.Code != http.StatusOK || got != "" {
+			t.Fatalf("%s: got %d, gateway path %q; want 200 served locally", probe, rec.Code, got)
+		}
+	}
+}
+
+func TestServerReadinessChecks(t *testing.T) {
+	errNotReady := errors.New("engine not ready")
+	tests := []struct {
+		name   string
+		checks []func() error
+		want   int
+	}{
+		{name: "no_checks", want: http.StatusOK},
+		{name: "passing_check", checks: []func() error{func() error { return nil }}, want: http.StatusOK},
+		{name: "failing_check", checks: []func() error{func() error { return errNotReady }}, want: http.StatusServiceUnavailable},
+		{name: "second_check_fails", checks: []func() error{func() error { return nil }, func() error { return errNotReady }}, want: http.StatusServiceUnavailable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts []Option
+			for _, check := range tt.checks {
+				opts = append(opts, WithReadinessCheck(check))
+			}
+			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(nil, stubGatewayURL), opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, pathReadyz, nil))
+			if rec.Code != tt.want {
+				t.Fatalf("/readyz = %d, want %d", rec.Code, tt.want)
 			}
 		})
 	}

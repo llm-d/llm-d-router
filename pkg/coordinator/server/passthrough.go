@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 
@@ -102,6 +103,15 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
+	// Clean the path as Envoy's merge_slashes and normalize_path do, before
+	// the allowlist and EPP see it, so the forwarded path does not depend on a
+	// gateway doing the same. A path with an encoded separator stays as sent,
+	// and the allowlist rejects it.
+	if !hasEncodedSeparator(r.URL.EscapedPath()) {
+		if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || r.URL.RawPath != "" {
+			r = withPath(r, c)
+		}
+	}
 
 	if isGRPCRequest(r) {
 		if !h.grpcMethods.Allows(r.URL.Path) {
@@ -118,6 +128,24 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.URL.Path, h.markUnsanitizedBody)
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
+}
+
+// cleanPassthroughPath merges repeated slashes and resolves dot segments, and
+// keeps a trailing slash, which the gateway normalization also keeps.
+func cleanPassthroughPath(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		return p
+	}
+	c := path.Clean(p)
+	if c != "/" && strings.HasSuffix(p, "/") {
+		c += "/"
+	}
+	return c
+}
+
+func hasEncodedSeparator(escapedPath string) bool {
+	p := strings.ToUpper(escapedPath)
+	return strings.Contains(p, "%2F") || strings.Contains(p, "%5C")
 }
 
 var forwardedHeaderKeys = []struct {

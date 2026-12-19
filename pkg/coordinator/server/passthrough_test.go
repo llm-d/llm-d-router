@@ -579,6 +579,8 @@ func TestPassthrough_RejectsUnlistedHTTPPaths(t *testing.T) {
 		{name: "unknown_path", path: "/v1/unknown"},
 		{name: "unknown_video_action", path: "/v1/videos/example/unknown"},
 		{name: "encoded_separator", path: "/v1/videos/example%2Fcontent"},
+		{name: "encoded_separator_with_dot_segment", path: "/v1/models/..%2F..%2Fadmin"},
+		{name: "encoded_backslash", path: "/v1/videos/example%5Ccontent"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
@@ -1015,6 +1017,36 @@ func TestPassthrough_DataParallelRank(t *testing.T) {
 			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.URL.Path, tc.markUnsanitizedBody)
 			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
 			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
+		})
+	}
+}
+
+// With RealIP, the client's X-Forwarded-For replaces the peer address, so the
+// passthrough adds no hop. Without it, the passthrough appends the TCP peer.
+func TestPassthrough_RealIPOption(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantXFF string
+	}{
+		{name: "default_trusts_forwarded_headers", wantXFF: "10.0.0.1"},
+		{name: "enabled", opts: []Option{WithRealIP(true)}, wantXFF: "10.0.0.1"},
+		{name: "disabled_appends_peer", opts: []Option{WithRealIP(false)}, wantXFF: "10.0.0.1, 192.0.2.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"data":[]}`)
+			p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
+			srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, upstream.URL), tt.opts...)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			req.Header.Set("X-Forwarded-For", "10.0.0.1")
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			_, _, _, headers, _ := cap.get()
+			require.Equal(t, tt.wantXFF, headers.Get("X-Forwarded-For"))
 		})
 	}
 }
