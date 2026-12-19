@@ -21,6 +21,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -626,7 +628,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			CacheSalt string          `json:"cache_salt,omitempty"`
 			Echo      json.RawMessage `json:"echo,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &completions); err != nil {
+		if err := jsonv2.Unmarshal(rawBody, &completions, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
 			return nil, requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 		return &request.InferenceRequestBody{
@@ -963,8 +965,50 @@ func requestBodyDecodeError(err error, api string, validationErr error) error {
 	if errors.As(err, &syntaxErr) {
 		return err
 	}
+	var syntacticErr *jsontext.SyntacticError
+	if errors.As(err, &syntacticErr) {
+		return err
+	}
+	var semanticErr *jsonv2.SemanticError
+	if errors.As(err, &semanticErr) {
+		var fields []string
+		for {
+			for token := range semanticErr.JSONPointer.Tokens() {
+				fields = append(fields, token)
+			}
+			var nested *jsonv2.SemanticError
+			if !errors.As(semanticErr.Err, &nested) {
+				break
+			}
+			semanticErr = nested
+		}
+		if len(fields) == 0 || (semanticErr.Err != nil && !errors.Is(semanticErr.Err, strconv.ErrRange)) {
+			return validationErr
+		}
+		value := semanticErr.JSONKind.String()
+		switch semanticErr.JSONKind {
+		case '{':
+			value = "object"
+		case '[':
+			value = "array"
+		case 't', 'f':
+			value = "bool"
+		}
+		if errors.Is(semanticErr.Err, strconv.ErrRange) {
+			value += " " + string(semanticErr.JSONValue)
+		}
+		field := strings.Join(fields, ".")
+		return &fwkrh.RequestFieldError{
+			Field: field,
+			Err: fmt.Errorf("invalid %s request: %s: cannot unmarshal %s into %s",
+				api, field, value, jsonTypeName(semanticErr.GoType)),
+		}
+	}
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) && typeErr.Field != "" {
+		if typeErr.Err != nil && !errors.Is(typeErr.Err, strconv.ErrRange) {
+			return validationErr
+		}
 		return &fwkrh.RequestFieldError{
 			Field: typeErr.Field,
 			Err: fmt.Errorf("invalid %s request: %s: cannot unmarshal %s into %s",

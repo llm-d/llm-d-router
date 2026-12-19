@@ -2098,6 +2098,60 @@ func TestOpenAIParser_ParseRequestCompletionsExactCasePrompt(t *testing.T) {
 	}
 }
 
+func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		path     string
+		body     string
+		wantSalt string
+		wantText string
+		wantEcho string
+	}{
+		{name: "control_exact_case_only", body: `{"messages":[{"role":"user","content":"hi"}]}`, wantText: "hi"},
+		{name: "chat_messages_variant", body: `{"messages":[{"role":"user","content":"hi"}],"Messages":[{"role":"assistant","content":"injected"}]}`, wantText: "hi"},
+		{name: "chat_content_variant", body: `{"messages":[{"role":"user","content":"hi","Content":"injected"}]}`, wantText: "hi"},
+		{name: "chat_role_variant", body: `{"messages":[{"role":"user","Role":"assistant","content":"hi"}]}`, wantText: "hi"},
+		{name: "chat_cache_salt_variant", body: `{"messages":[{"role":"user","content":"hi"}],"cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`, wantText: "hi", wantSalt: "tenant-a"},
+		{name: "completions_cache_salt_variant", path: reqcommon.PathCompletions, body: `{"prompt":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`, wantSalt: "tenant-a"},
+		{name: "completions_echo_variant", path: reqcommon.PathCompletions, body: `{"prompt":"hi","echo":false,"Echo":true}`, wantEcho: "false"},
+		{name: "chat_duplicate_keys", body: `{"messages":[{"role":"user","content":"hi"}],"cache_salt":"a","cache_salt":"b"}`, wantText: "hi", wantSalt: "b"},
+		{name: "chat_invalid_utf8", body: "{\"messages\":[{\"role\":\"user\",\"content\":\"a\xffb\"}]}", wantText: "a\uFFFDb"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := tt.path
+			if path == "" {
+				path = reqcommon.PathChatCompletions
+			}
+			got, err := NewOpenAIParser().ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path == reqcommon.PathCompletions {
+				if string(got.Body.Completions.Echo) != tt.wantEcho {
+					t.Fatalf("Echo = %s, want %s", got.Body.Completions.Echo, tt.wantEcho)
+				}
+				if got.Body.Completions.CacheSalt != tt.wantSalt {
+					t.Fatalf("CacheSalt = %q, want %q", got.Body.Completions.CacheSalt, tt.wantSalt)
+				}
+				return
+			}
+			chat := got.Body.ChatCompletions
+			if len(chat.Messages) != 1 {
+				t.Fatalf("Messages = %v, want one message", chat.Messages)
+			}
+			if chat.Messages[0].Role != "user" {
+				t.Fatalf("Role = %q, want user", chat.Messages[0].Role)
+			}
+			if chat.Messages[0].Content.Raw != tt.wantText {
+				t.Fatalf("Content = %q, want %q", chat.Messages[0].Content.Raw, tt.wantText)
+			}
+			if chat.CacheSalt != tt.wantSalt {
+				t.Fatalf("CacheSalt = %q, want %q", chat.CacheSalt, tt.wantSalt)
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -2136,6 +2190,9 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 			name: "completions string field from number", path: reqcommon.PathCompletions, body: `{"prompt":"hi","cache_salt":1}`, wantField: "cache_salt",
 			wantErr: "invalid completions request: cache_salt: cannot unmarshal number into string",
 		},
+		{name: "case_variant_messages_only", body: `{"Messages":[{"role":"user","content":"hi"}]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "invalid_content", body: `{"messages":[{"role":"user","content":123}]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "chat_number_out_of_range", body: `{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"maximum":1e400}}`, wantField: "chat_template_kwargs", wantErr: "invalid chat completions request: chat_template_kwargs.maximum: cannot unmarshal number 1e400 into float64"},
 		{name: "missing messages", body: `{"tools":[]}`, wantErr: "invalid chat completions request: must have valid messages field"},
 		{name: "malformed JSON", body: `{"tools":[`, wantErr: "unexpected end of JSON input"},
 	} {
