@@ -87,8 +87,16 @@ paths `/sglang.api.v1.SglangService/Generate` (on the sidecar, when
 The coordinator cleans the path of a POST request with Go's `path.Clean`. When
 the result is an inference API path it serves, the request is routed, checked
 and sent upstream under that path, so a trailing slash, repeated slashes, dot
-segments or an encoded slash do not change the outcome. Every other request
-keeps its path, so the 405 in the table applies to the exact path only.
+segments or an encoded slash do not change the outcome. The 405 in the table
+applies to the exact path only. The passthrough merges repeated slashes and
+resolves dot segments in every other request path and keeps a trailing slash,
+as Envoy's `merge_slashes` and `normalize_path` do. It answers an HTTP request
+whose path has an encoded slash, an encoded backslash or a literal backslash
+with a 307 redirect to the decoded, cleaned path, as Envoy's
+`UNESCAPE_AND_REDIRECT` does, so the follow-up request passes the client path
+allowlist like any other. gRPC clients do not follow redirects, so a gRPC
+request with such a path is not redirected, and the gRPC method allowlist
+rejects it with `PERMISSION_DENIED`.
 
 EPP picks its request parser by matching the end of the raw path and ignores a
 trailing slash. The sidecar therefore serves a POST to its served paths with or

@@ -1744,6 +1744,85 @@ func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.
 	}
 }
 
+func TestNewFlowController_DeferCrossReplicaStart(t *testing.T) {
+	t.Parallel()
+
+	newDeps := func(clk clock.WithTicker, syncer datalayer.CrossReplicaSyncer) Deps {
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+			AllOrderedPriorityLevelsFunc: func() []int { return []int{5} },
+		}}
+		deps := Deps{
+			Registry:               registry,
+			SaturationDetector:     &mockSaturationDetector{},
+			EndpointCandidates:     &mocks.MockEndpointCandidates{},
+			UsageLimitPolicy:       usagelimits.DefaultPolicy(),
+			BandSelectionPolicy:    bandselection.DefaultPolicy(),
+			Clock:                  clk,
+			ProcessorFactory:       (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+			DeferCrossReplicaStart: true,
+		}
+		if syncer != nil {
+			deps.CrossReplica = CrossReplicaConfig{
+				Syncer:       syncer,
+				SyncInterval: 10 * time.Millisecond,
+				Scope:        "test-ns/test-pool",
+			}
+		}
+		return deps
+	}
+
+	t.Run("starts_only_after_call", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		clk := testclock.NewFakeClock(time.Now())
+		syncer := &setRecordingSyncer{sets: make(chan string, 2)}
+		fc := NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, newDeps(clk, syncer))
+
+		require.Never(t, clk.HasWaiters, 50*time.Millisecond, time.Millisecond,
+			"publisher must not register a ticker before StartCrossReplicaPublisher")
+		clk.Step(20 * time.Millisecond)
+		select {
+		case key := <-syncer.sets:
+			t.Fatalf("unexpected publish before StartCrossReplicaPublisher: %s", key)
+		default:
+		}
+
+		fc.StartCrossReplicaPublisher()
+		require.Eventually(t, clk.HasWaiters, time.Second, time.Millisecond)
+		fc.StartCrossReplicaPublisher()
+
+		clk.Step(10 * time.Millisecond)
+		select {
+		case key := <-syncer.sets:
+			assert.Equal(t, "flowcontrol-priorityband-demand:test-ns/test-pool:5", key)
+		case <-time.After(time.Second):
+			t.Fatal("band demand was not published after StartCrossReplicaPublisher")
+		}
+	})
+
+	t.Run("canceled_context_skips_start", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		clk := testclock.NewFakeClock(time.Now())
+		syncer := &setRecordingSyncer{sets: make(chan string, 1)}
+		fc := NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, newDeps(clk, syncer))
+		fc.StartCrossReplicaPublisher()
+		require.Never(t, clk.HasWaiters, 20*time.Millisecond, time.Millisecond)
+	})
+
+	t.Run("disabled_is_noop", func(t *testing.T) {
+		t.Parallel()
+		clk := testclock.NewFakeClock(time.Now())
+		fc := NewFlowController(t.Context(), "test-pool", &Config{DefaultRequestTTL: time.Minute}, newDeps(clk, nil))
+		fc.StartCrossReplicaPublisher()
+		require.Never(t, clk.HasWaiters, 20*time.Millisecond, time.Millisecond)
+	})
+}
+
 // peerDemandRecordingPolicy is a usage limit policy that reads peer demand.
 type peerDemandRecordingPolicy struct {
 	flowcontrol.UsageLimitPolicy

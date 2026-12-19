@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -93,6 +94,9 @@ type FlowController struct {
 	// until ReleaseDispatchReservation.
 	dispatching *crossreplica.Dispatching
 
+	publisherOnce  sync.Once
+	startPublisher func()
+
 	// --- Lifecycle state ---
 
 	// parentCtx is the root context for the controller's lifecycle, established when NewFlowController is called.
@@ -117,6 +121,10 @@ type Deps struct {
 
 	// CrossReplica enables publishing this replica's queued work per priority band when its Syncer is set.
 	CrossReplica CrossReplicaConfig
+
+	// DeferCrossReplicaStart keeps the band demand publisher from running until StartCrossReplicaPublisher is
+	// called, so a caller can start a shared CrossReplicaStarter after NewFlowController returns.
+	DeferCrossReplicaStart bool
 }
 
 // NewFlowController creates and starts a new FlowController instance.
@@ -237,10 +245,18 @@ func NewFlowController(
 		if detectorReadsPeers {
 			detector.SetPeerDemand(publisher.PeerDemand())
 		}
-		fc.logger.V(logutil.DEFAULT).Info("Starting the cross-replica band demand publisher.",
-			"syncer", cr.Syncer.TypedName(), "scope", cr.Scope, "peerDemandConsumer", readsPeers,
-			"saturationDetectorPeerDemandConsumer", detectorReadsPeers)
-		go publisher.Run(fc.parentCtx)
+		fc.startPublisher = func() {
+			if fc.parentCtx.Err() != nil {
+				return
+			}
+			fc.logger.V(logutil.DEFAULT).Info("Starting the cross-replica band demand publisher.",
+				"syncer", cr.Syncer.TypedName(), "scope", cr.Scope, "peerDemandConsumer", readsPeers,
+				"saturationDetectorPeerDemandConsumer", detectorReadsPeers)
+			go publisher.Run(fc.parentCtx)
+		}
+		if !deps.DeferCrossReplicaStart {
+			fc.StartCrossReplicaPublisher()
+		}
 	} else {
 		if _, ok := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer); ok {
 			fc.logger.Info("The usage limit policy reads peer demand, but flowControl.crossReplica is not set; "+
@@ -257,6 +273,16 @@ func NewFlowController(
 	go fc.processor.Run(fc.parentCtx)
 
 	return fc
+}
+
+// StartCrossReplicaPublisher starts the cross-replica band demand publisher on the controller's lifecycle context
+// when cross-replica syncing is configured. Calling it more than once or when cross-replica syncing is disabled
+// is a no-op.
+func (fc *FlowController) StartCrossReplicaPublisher() {
+	if fc.startPublisher == nil {
+		return
+	}
+	fc.publisherOnce.Do(fc.startPublisher)
 }
 
 // EnqueueAndWait is the primary, synchronous entry point to the Flow Control system. It submits a request and blocks

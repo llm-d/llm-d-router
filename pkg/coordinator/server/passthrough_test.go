@@ -531,12 +531,15 @@ func newH2CPathRecorder(t *testing.T) (*httptest.Server, func() string) {
 
 func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 	tests := []struct {
-		name string
-		path string
+		name     string
+		path     string
+		wantPath string
 	}{
-		{name: "health_check", path: "/grpc.health.v1.Health/Check"},
-		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck"},
-		{name: "configured_method", path: "/vllm.Control/GetModelInfo"},
+		{name: "health_check", path: "/grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
+		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck", wantPath: "/sglang.api.v1.SglangService/HealthCheck"},
+		{name: "configured_method", path: "/vllm.Control/GetModelInfo", wantPath: "/vllm.Control/GetModelInfo"},
+		{name: "repeated_slash_merged", path: "//grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
+		{name: "dot_segment_resolved", path: "/x/../grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -549,7 +552,7 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 			doPassthrough(t, srv, req)
 
-			require.Equal(t, tt.path, receivedPath())
+			require.Equal(t, tt.wantPath, receivedPath())
 		})
 	}
 }
@@ -578,7 +581,6 @@ func TestPassthrough_RejectsUnlistedHTTPPaths(t *testing.T) {
 		{name: "probe", path: "/health_generate"},
 		{name: "unknown_path", path: "/v1/unknown"},
 		{name: "unknown_video_action", path: "/v1/videos/example/unknown"},
-		{name: "encoded_separator", path: "/v1/videos/example%2Fcontent"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
@@ -1015,6 +1017,101 @@ func TestPassthrough_DataParallelRank(t *testing.T) {
 			proxy := newPassthroughProxy(logr.Discard(), gwURL, http.DefaultTransport, "req-1", req.URL.Path, tc.markUnsanitizedBody)
 			proxy.Rewrite(&httputil.ProxyRequest{In: req, Out: out})
 			require.Equal(t, tc.want, out.Header.Get(routing.DataParallelRankHeader))
+		})
+	}
+}
+
+// With RealIP, the client's X-Forwarded-For replaces the peer address, so the
+// passthrough adds no hop. Without it, the passthrough appends the TCP peer.
+func TestPassthrough_RealIPOption(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantXFF string
+	}{
+		{name: "default_trusts_forwarded_headers", wantXFF: "10.0.0.1"},
+		{name: "enabled", opts: []Option{WithRealIP(true)}, wantXFF: "10.0.0.1"},
+		{name: "disabled_appends_peer", opts: []Option{WithRealIP(false)}, wantXFF: "10.0.0.1, 192.0.2.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, `{"data":[]}`)
+			p := pipeline.New([]pipeline.Step{stubStep{name: "stub"}})
+			srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, upstream.URL), tt.opts...)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			req.Header.Set("X-Forwarded-For", "10.0.0.1")
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			_, _, _, headers, _ := cap.get()
+			require.Equal(t, tt.wantXFF, headers.Get("X-Forwarded-For"))
+		})
+	}
+}
+
+// An HTTP path with an encoded separator is answered with a redirect to the
+// decoded, cleaned path and never reaches the gateway.
+func TestPassthrough_RedirectsEncodedSeparators(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		wantLocation string
+	}{
+		{name: "encoded_slash", path: "/v1/videos/example%2Fcontent", wantLocation: "/v1/videos/example/content"},
+		{name: "lowercase_encoded_slash", path: "/v1%2fmodels", wantLocation: "/v1/models"},
+		{name: "encoded_backslash", path: "/v1/videos/example%5Ccontent", wantLocation: "/v1/videos/example/content"},
+		{name: "query_kept", path: "/v1%2Fmodels?limit=1", wantLocation: "/v1/models?limit=1"},
+		{name: "dot_segments_resolved", path: "/v1/models/..%2F..%2Fadmin", wantLocation: "/admin"},
+		{name: "no_open_redirect_single_encoded_slash", path: "/%2Fevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "no_open_redirect", path: "/%2F%2Fevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "trailing_slash_kept", path: "/v1%2Fmodels/", wantLocation: "/v1/models/"},
+		{name: "literal_backslash", path: `/v1\models`, wantLocation: "/v1/models"},
+		{name: "no_open_redirect_single_encoded_backslash", path: "/%5Cevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "no_open_redirect_single_literal_backslash", path: `/\evil.example/x`, wantLocation: "/evil.example/x"},
+		{name: "encoded_backslash_no_open_redirect", path: "/%5C%5Cevil.example/x", wantLocation: "/evil.example/x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("{}"))
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+			require.Equal(t, tt.wantLocation, rec.Header().Get("Location"))
+			_, gotPath, _, _, _ := capture.get()
+			require.Empty(t, gotPath)
+		})
+	}
+}
+
+// gRPC clients do not follow redirects, so a gRPC path with an encoded
+// separator is not redirected, and the method allowlist rejects it even when
+// the decoded path is a listed method.
+func TestPassthrough_GRPCEncodedSeparatorIsDenied(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "unlisted_method", path: "/vllm.Control%2FShutdown"},
+		{name: "listed_method", path: "/grpc.health.v1.Health%2FCheck"},
+		{name: "listed_method_literal_backslash", path: `/grpc.health.v1.Health\Check`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			rec := doPassthrough(t, srv, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Empty(t, rec.Header().Get("Location"))
+			require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+			method, _, _, _, _ := capture.get()
+			require.Empty(t, method, "the gateway must not see the request")
 		})
 	}
 }

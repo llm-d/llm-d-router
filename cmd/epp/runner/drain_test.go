@@ -33,6 +33,7 @@ import (
 
 	corePb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -47,6 +48,8 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	fccontroller "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
+	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -285,7 +288,15 @@ featureGates:
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			candidates := &drainEndpointCandidates{}
-			admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates, "", "")
+			registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logr.Discard())
+			fc := fccontroller.NewFlowController(r.servingCtx, "", eppConfig.FlowControlConfig.Controller, fccontroller.Deps{
+				Registry:            registry,
+				SaturationDetector:  eppConfig.SaturationDetector,
+				EndpointCandidates:  candidates,
+				UsageLimitPolicy:    eppConfig.FlowControlConfig.UsageLimitPolicy,
+				BandSelectionPolicy: eppConfig.FlowControlConfig.BandSelectionPolicy,
+			})
+			admission := requestcontrol.NewFlowControlAdmissionController(fc, "", candidates)
 
 			admit := func(id string) error {
 				reqCtx := &requestcontrol.RequestContext{

@@ -85,10 +85,12 @@ func (p *recordingBandPlane) SubmitDesiredPriorities(priorities map[int]struct{}
 type recordingBackgroundBandPlane struct {
 	contracts.FlowRegistryBackground
 	recordingBandPlane
+	called  bool
 	applied map[int]struct{}
 }
 
 func (p *recordingBackgroundBandPlane) ApplyDesiredPriorities(priorities map[int]struct{}) {
+	p.called = true
 	p.applied = priorities
 }
 
@@ -99,10 +101,13 @@ func TestProvisionObjectiveBands(t *testing.T) {
 	ProvisionObjectiveBands(nil, priorities)
 	bg := &recordingBackgroundBandPlane{}
 	ProvisionObjectiveBands(bg, nil)
+	ProvisionObjectiveBands(bg, map[int]struct{}{})
+	require.False(t, bg.called)
 	require.Nil(t, bg.applied)
 
 	// FlowRegistryBackground applies synchronously.
 	ProvisionObjectiveBands(bg, priorities)
+	require.True(t, bg.called)
 	require.Equal(t, priorities, bg.applied)
 	require.Nil(t, bg.submitted)
 
