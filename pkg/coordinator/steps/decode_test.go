@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -559,7 +560,9 @@ func TestDecodeStep_CompletionsPrompt_PreservesOrForwardsWireJSON(t *testing.T) 
 			defer server.Close()
 
 			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{})
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			body := map[string]any{"model": "test-model", reqcommon.FieldPrompt: tc.prompt}
 			maps.Copy(body, tc.extra)
@@ -573,16 +576,22 @@ func TestDecodeStep_CompletionsPrompt_PreservesOrForwardsWireJSON(t *testing.T) 
 				ResponseWriter:   httptest.NewRecorder(),
 			}
 
-			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if tc.wantForward {
 				want := make([]any, len(tc.tokens))
 				for i, tok := range tc.tokens {
 					want[i] = float64(tok)
 				}
-				require.Equal(t, want, parsed[reqcommon.FieldPrompt])
+				if !reflect.DeepEqual(want, parsed[reqcommon.FieldPrompt]) {
+					t.Fatalf("prompt = %#v, want %#v", parsed[reqcommon.FieldPrompt], want)
+				}
 				return
 			}
-			require.Equal(t, tc.prompt, parsed[reqcommon.FieldPrompt])
+			if !reflect.DeepEqual(tc.prompt, parsed[reqcommon.FieldPrompt]) {
+				t.Fatalf("prompt = %#v, want %#v", parsed[reqcommon.FieldPrompt], tc.prompt)
+			}
 		})
 	}
 }
@@ -594,7 +603,9 @@ func TestDecodeStep_CompletionsPrompt_MalformedRawFieldPreservesPrompt(t *testin
 		}
 		t.Run(tc.name, func(t *testing.T) {
 			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{})
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			body := map[string]any{"model": "test-model", reqcommon.FieldPrompt: tc.prompt}
 			maps.Copy(body, tc.extra)
@@ -607,8 +618,12 @@ func TestDecodeStep_CompletionsPrompt_MalformedRawFieldPreservesPrompt(t *testin
 				Body:             body,
 			}
 
-			require.NoError(t, step.(*DecodeStep).prepareDecodeBody(t.Context(), reqCtx))
-			require.Equal(t, tc.prompt, reqCtx.Body[reqcommon.FieldPrompt])
+			if err := step.(*DecodeStep).prepareDecodeBody(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(tc.prompt, reqCtx.Body[reqcommon.FieldPrompt]) {
+				t.Fatalf("prompt = %#v, want %#v", reqCtx.Body[reqcommon.FieldPrompt], tc.prompt)
+			}
 		})
 	}
 }
@@ -653,13 +668,21 @@ func TestCompletionsEcho_RenderConditionalPrefillDecode(t *testing.T) {
 
 	gwClient := gateway.New(config.GatewayConfig{Address: gwSrv.URL})
 	renderStep, err := NewRenderStep(nil, map[string]any{"address": renderSrv.URL})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 	condStep, err := NewConditionalDecodeStep(gwClient, nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 	prefillStep, err := NewPrefillStep(gwClient, nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 	decodeStep, err := NewDecodeStep(gwClient, nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	reqCtx := &pipeline.RequestContext{
 		RequestID:      "req-compl-chain",
@@ -669,18 +692,36 @@ func TestCompletionsEcho_RenderConditionalPrefillDecode(t *testing.T) {
 		ResponseWriter: httptest.NewRecorder(),
 	}
 
-	require.NoError(t, renderStep.Execute(t.Context(), reqCtx))
-	require.Equal(t, wantTokens, reqCtx.TokenIDs)
-	require.Equal(t, "Hello", reqCtx.Body[reqcommon.FieldPrompt])
+	if err := renderStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("render error: %v", err)
+	}
+	if !slices.Equal(reqCtx.TokenIDs, wantTokens) {
+		t.Fatalf("TokenIDs = %v, want %v", reqCtx.TokenIDs, wantTokens)
+	}
+	if reqCtx.Body[reqcommon.FieldPrompt] != "Hello" {
+		t.Fatalf("render prompt = %#v, want %q", reqCtx.Body[reqcommon.FieldPrompt], "Hello")
+	}
 
-	require.NoError(t, condStep.Execute(t.Context(), reqCtx))
-	require.Equal(t, "Hello", condBody[reqcommon.FieldPrompt])
+	if err := condStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("conditional-decode error: %v", err)
+	}
+	if condBody[reqcommon.FieldPrompt] != "Hello" {
+		t.Fatalf("conditional-decode prompt = %#v, want %q", condBody[reqcommon.FieldPrompt], "Hello")
+	}
 
-	require.NoError(t, prefillStep.Execute(t.Context(), reqCtx))
-	require.Equal(t, wantTokensWire, prefillBody[reqcommon.FieldPrompt])
+	if err := prefillStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("prefill error: %v", err)
+	}
+	if !reflect.DeepEqual(prefillBody[reqcommon.FieldPrompt], wantTokensWire) {
+		t.Fatalf("prefill prompt = %#v, want %#v", prefillBody[reqcommon.FieldPrompt], wantTokensWire)
+	}
 
-	require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
-	require.Equal(t, "Hello", decodeBody[reqcommon.FieldPrompt])
+	if err := decodeStep.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if decodeBody[reqcommon.FieldPrompt] != "Hello" {
+		t.Fatalf("decode prompt = %#v, want %q", decodeBody[reqcommon.FieldPrompt], "Hello")
+	}
 }
 
 // TestDecodeStep_PromptTokenIDsInKVParams verifies that with

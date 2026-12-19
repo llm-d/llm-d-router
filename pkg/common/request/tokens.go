@@ -248,7 +248,7 @@ func RejectStatefulResponsesFields(body map[string]any) error {
 			return fmt.Errorf("field %q is not supported by the router", field)
 		}
 	}
-	if backgroundRequested(body) {
+	if BoolFieldEnabled(body, FieldBackground) {
 		return fmt.Errorf("field %q is not supported by the router", FieldBackground)
 	}
 	items, readable := arrayFromAny(body[FieldInput])
@@ -285,18 +285,18 @@ func FieldValue(body map[string]any, field string) (any, bool) {
 	return v, v != nil
 }
 
-// backgroundRequested reports whether body asks for a background response. An
-// absent field, an explicit null and a JSON bool false do not ask; any other
-// value does. vLLM coerces background through pydantic, so a value this package
-// cannot read as false could arrive there as true, and refusing all of them
-// avoids reimplementing that coercion.
-func backgroundRequested(body map[string]any) bool {
-	v, set := FieldValue(body, FieldBackground)
+// BoolFieldEnabled reports whether body[field] enables a boolean option. An
+// absent field, an explicit null, and a JSON bool false are off; any other
+// value (including non-boolean values and undecodable raw bytes) is treated
+// as enabled because downstream engines such as vLLM coerce fields through
+// pydantic and may interpret values this package cannot read as false as true.
+func BoolFieldEnabled(body map[string]any, field string) bool {
+	v, set := FieldValue(body, field)
 	if !set {
 		return false
 	}
-	background, isBool := v.(bool)
-	return !isBool || background
+	enabled, isBool := v.(bool)
+	return !isBool || enabled
 }
 
 // arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller

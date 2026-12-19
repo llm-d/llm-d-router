@@ -1021,3 +1021,31 @@ func TestRejectStatefulResponsesFields(t *testing.T) {
 		})
 	}
 }
+
+func TestBoolFieldEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		body map[string]any
+		want bool
+	}{
+		{name: "absent", body: map[string]any{}, want: false},
+		{name: "decoded null", body: map[string]any{FieldEcho: nil}, want: false},
+		{name: "raw null", body: map[string]any{FieldEcho: json.RawMessage(`null`)}, want: false},
+		{name: "decoded false", body: map[string]any{FieldEcho: false}, want: false},
+		{name: "raw false", body: map[string]any{FieldEcho: json.RawMessage(`false`)}, want: false},
+		{name: "decoded true", body: map[string]any{FieldEcho: true}, want: true},
+		{name: "raw true", body: map[string]any{FieldEcho: json.RawMessage(`true`)}, want: true},
+		{name: "string true", body: map[string]any{FieldEcho: "true"}, want: true},
+		{name: "decoded number", body: map[string]any{FieldEcho: float64(1)}, want: true},
+		{name: "raw number", body: map[string]any{FieldEcho: json.RawMessage(`1`)}, want: true},
+		{name: "undecodable raw json", body: map[string]any{FieldEcho: json.RawMessage(`{`)}, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BoolFieldEnabled(tt.body, FieldEcho); got != tt.want {
+				t.Fatalf("BoolFieldEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
