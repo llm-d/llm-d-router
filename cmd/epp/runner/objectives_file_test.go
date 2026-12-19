@@ -154,10 +154,10 @@ func TestNewServerRunnerObjectiveBands(t *testing.T) {
 	require.NoError(t, err)
 
 	gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+	_, controlPlane := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
 		controller.NewControllerConfig(false), priorities, nil, nil)
 
-	registry, ok := serverRunner.PriorityBandControlPlane.(*fcregistry.FlowRegistry)
-	require.True(t, ok, "control plane is %T, want the flow registry", serverRunner.PriorityBandControlPlane)
+	registry, ok := controlPlane.(*fcregistry.FlowRegistry)
+	require.True(t, ok, "control plane is %T, want the flow registry", controlPlane)
 	require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
 }

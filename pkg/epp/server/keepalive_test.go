@@ -35,7 +35,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 )
 
 // keepaliveTestWait bounds waits for events. Passing tests return as soon as the event happens,
@@ -184,7 +183,6 @@ func TestExtProcServerRunnerClosesDeadConnections(t *testing.T) {
 	r := NewDefaultExtProcServerRunner()
 	r.SecureServing = false
 	r.GrpcListener = lis
-	r.Datastore = datastore.NewDatastore(t.Context(), nil)
 	r.keepaliveTime, r.keepaliveTimeout = time.Second, 500*time.Millisecond
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -221,7 +219,6 @@ func TestExtProcServerRunnerServing(t *testing.T) {
 	r := NewDefaultExtProcServerRunner()
 	r.SecureServing = false
 	r.GrpcListener = lis
-	r.Datastore = datastore.NewDatastore(t.Context(), nil)
 	if r.Serving() {
 		t.Fatal("Serving() = true before Start")
 	}
@@ -256,7 +253,6 @@ func TestExtProcServerRunnerServing_OwnListener(t *testing.T) {
 		r.SecureServing = false
 		r.GrpcListener = nil
 		r.GrpcPort = port
-		r.Datastore = datastore.NewDatastore(t.Context(), nil)
 		return r
 	}
 

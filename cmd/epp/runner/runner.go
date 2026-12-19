@@ -668,7 +668,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		engineCheckers = append(engineCheckers, engine.DiscoveryReadiness{EndpointDiscovery: disc})
 	}
 	endpointsReady := engine.EndpointsAPIReady(ds, disc, configuredDiscovery)
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil, engineCheckers, endpointsReady)
+	serverRunner, _ := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil, engineCheckers, endpointsReady)
 
 	if r.PluginHandle == nil {
 		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
@@ -774,7 +774,7 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 // returned.
 func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
 	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg controller.ControllerConfig,
-	objectivePriorities map[int]struct{}, readinessCheckers []fwkplugin.ReadinessChecker, endpointsReady func() bool) *runserver.ExtProcServerRunner {
+	objectivePriorities map[int]struct{}, readinessCheckers []fwkplugin.ReadinessChecker, endpointsReady func() bool) (*runserver.ExtProcServerRunner, contracts.PriorityBandControlPlane) {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
@@ -808,13 +808,7 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
 	})
 
-	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
-		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
-	serverRunner.Engine = eng
-	serverRunner.Responders = responders
-	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
-	serverRunner.EvictChannelLookup = evictionLookup
-	return serverRunner
+	return runserver.NewExtProcServerRunner(opts, controllerCfg, eng), bandControlPlane
 }
 
 // appProtocolSupporters returns the configured parsers as the app protocol
@@ -1782,7 +1776,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// InferenceObjective reconciler, so nothing updates the bands at runtime.
 	pluginCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
 	engineCheckers := append(slices.Clone(pluginCheckers), engine.DiscoveryReadiness{EndpointDiscovery: disc})
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+	serverRunner, _ := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
 		controller.NewControllerConfig(false), objectivePriorities, engineCheckers, engine.EndpointsAPIReady(ds, disc, true))
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
