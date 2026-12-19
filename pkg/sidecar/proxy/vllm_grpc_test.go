@@ -2423,3 +2423,89 @@ func TestVLLMGRPCEncodedPathRedirectOverH2C(t *testing.T) {
 	}
 	assert.Empty(t, decodeSrv.Calls())
 }
+
+func testVLLMGRPCNIXLPushPrefillKV() map[string]any {
+	return map[string]any{
+		reqcommon.FieldDoRemotePrefill: true,
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldRemoteEngineID:  "prefill-engine",
+		reqcommon.FieldRemoteBlockIDs:  []any{7, 8},
+		reqcommon.FieldRemoteHost:      testPrefillHostIP1,
+		reqcommon.FieldRemotePort:      5600,
+		requestFieldTPSize:             2,
+		requestFieldTransferMode:       nixlTransferModePush,
+	}
+}
+
+// Prefill returns Unavailable on the first attempt and succeeds on retry.
+func sendVLLMGRPCNIXLPushRequest(t *testing.T, customize func(s *Server, prefillHostPort string)) ([]grpctest.VLLMCall, grpctest.VLLMCall) {
+	t.Helper()
+	answer := makePrefillFinishResponse(t, testVLLMGRPCNIXLPushPrefillKV(), nil, 0)
+	var attempts atomic.Int32
+	prefillSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			if attempts.Add(1) == 1 {
+				return nil, status.Error(codes.Unavailable, "accept queue full")
+			}
+			return []*vllmpb.GenerateResponse{answer}, nil
+		},
+	})
+	decodeSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	decodeURL, err := url.Parse(decodeSrv.URL())
+	require.NoError(t, err)
+
+	sidecarAddr := startCustomSidecar(t, Config{
+		Port:                "0",
+		DecoderURL:          decodeURL,
+		KVConnector:         constants.KVConnectorNIXLV2,
+		NIXLPushMode:        true,
+		PrefillMaxRetries:   1,
+		PrefillRetryBackoff: time.Millisecond,
+	}, func(s *Server) { customize(s, prefillSrv.Addr()) })
+	client := newVLLMGRPCClient(t, sidecarAddr)
+	callCtx := metadata.AppendToOutgoingContext(t.Context(), routing.PrefillEndpointHeader, prefillSrv.Addr())
+	_, err = client.Generate(callCtx, &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+	})
+	require.NoError(t, err)
+
+	pCalls, dCalls := prefillSrv.Calls(), decodeSrv.Calls()
+	require.Len(t, pCalls, 2)
+	require.Len(t, dCalls, 1)
+	return pCalls, dCalls[0]
+}
+
+func TestVLLMGRPCNIXLV2PushModeTransferIDAndIdentity(t *testing.T) {
+	var sidecar *Server
+	var prefillHostPort string
+	prefillCalls, decodeCall := sendVLLMGRPCNIXLPushRequest(t, func(s *Server, hostPort string) {
+		sidecar, prefillHostPort = s, hostPort
+	})
+
+	failed := prefillCalls[0].Request.GetKv().GetKvTransferParams().AsMap()[requestFieldTransferID]
+	assert.Regexp(t, `^xfer-[0-9a-f-]{36}$`, failed)
+	succeeded := prefillCalls[1].Request.GetKv().GetKvTransferParams().AsMap()[requestFieldTransferID]
+	assert.Regexp(t, `^xfer-[0-9a-f-]{36}$`, succeeded)
+	assert.NotEqual(t, failed, succeeded)
+	decodeKV := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
+	assert.Equal(t, succeeded, decodeKV[requestFieldTransferID])
+	assert.Equal(t, "prefill-engine", decodeKV[reqcommon.FieldRemoteEngineID])
+
+	identity, ok, _ := sidecar.nixlPushIdentities.get(prefillHostPort)
+	require.True(t, ok)
+	assert.Equal(t, testNIXLPushIdentity("prefill-engine"), identity)
+}
+
+// Only HTTP requests use the identity cache for parallel dispatch.
+func TestVLLMGRPCNIXLV2PushModeCacheHitRunsSerially(t *testing.T) {
+	before := snapshotNIXLPushMetrics(t)
+
+	_, decodeCall := sendVLLMGRPCNIXLPushRequest(t, func(s *Server, prefillHostPort string) {
+		s.nixlPushIdentities.put(prefillHostPort, testNIXLPushIdentity("prefill-engine"))
+	})
+
+	decodeKV := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
+	assert.Equal(t, []any{float64(7), float64(8)}, decodeKV[reqcommon.FieldRemoteBlockIDs])
+	assert.Equal(t, nixlPushMetrics{}, snapshotNIXLPushMetrics(t).delta(before))
+}

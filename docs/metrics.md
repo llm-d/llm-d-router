@@ -15,7 +15,7 @@ The router deployment has three metric sources:
 |---|---|---|
 | EPP / router pod | EPP metrics, plugin metrics, and KV-cache metrics | EPP `/metrics`, default port `9090` |
 | Model server / engine pods | vLLM or other engine metrics | Each model server's `/metrics` |
-| P/D sidecar | Disaggregation request, stage latency/error, tool-field outcome, and MoRI-IO DNS metrics | Sidecar `/metrics` on `--metrics-port`, disabled by default |
+| P/D sidecar | Disaggregation request, stage latency/error, tool-field outcome, NIXL push and MoRI-IO DNS metrics | Sidecar `/metrics` on `--metrics-port`, disabled by default |
 
 The EPP sends HTTP or HTTPS requests directly to each model server endpoint, per the
 `metrics-data-source` plugin's `scheme` parameter (default `http`).
@@ -28,7 +28,7 @@ The tables in this document show complete metric names.
 |---|---|---|
 | EPP / router pod | `llm_d_epp_` | EPP request and latency, in-flight load, pool, scheduler, plugin, data layer, flow control, disaggregation, ext_proc, prefix indexer, multimodal, fairness, predicted latency, model rewrite, and KV-cache metrics. |
 | Model server / engine | Engine-specific | Metrics exposed by the model server implementation. |
-| P/D sidecar | `llm_d_disagg_sidecar_`, `moriio_dns_` | Disaggregation request, stage latency/error, tool-calling request-field outcome, and MoRI-IO peer DNS re-resolution metrics. |
+| P/D sidecar | `llm_d_disagg_sidecar_`, `moriio_dns_` | Disaggregation request, stage latency/error, tool-calling request-field outcome, NIXL push and MoRI-IO peer DNS re-resolution metrics. |
 
 The model server and sidecar metrics use separate registries and prefixes. See [Deprecated series](#deprecated-series)
 for the legacy EPP names that remain available.
@@ -78,8 +78,9 @@ The sidecar serves its controller-runtime registry at `/metrics` on a dedicated 
 the data-plane proxy port, so the model server's own `/metrics` stays reachable through the proxy.
 This registry is separate from the router pod's EPP registry and contains the
 [P/D sidecar request and stage](#pd-sidecar-request-and-stage-metrics),
-[tool-calling request-field](#sidecar-tool-calling-request-fields), and
-[MoRI-IO DNS re-resolution](#mori-io-dns-re-resolution) metrics.
+[tool-calling request-field](#sidecar-tool-calling-request-fields),
+[MoRI-IO DNS re-resolution](#mori-io-dns-re-resolution) and
+[NIXL push](#nixl-push) metrics.
 
 The endpoint is disabled by default. Pass `--metrics-port` (e.g. `--metrics-port=9090`) to the
 sidecar to enable it; `0` (the default) disables it. The `MORIIO_METRICS_ADDR` env var
@@ -1623,6 +1624,19 @@ served on the sidecar `/metrics` endpoint; see [P/D sidecar](#pd-sidecar) for en
 | `moriio_dns_reresolve_total` | Counter | - | Successful request-path re-resolutions of a peer DNS name (counted per actual lookup; concurrent lookups coalesced by singleflight count once). |
 | `moriio_dns_ip_changed_total` | Counter | - | Re-resolutions where the peer resolved to a different IP than the cached value (peer pod likely restarted at a new IP). |
 | `moriio_dns_lookup_failures_total` | Counter | - | Failed peer DNS lookups on the request path; the resolver then serves the last-known-good IP (or, on cold start, the raw spec). |
+
+### NIXL push
+
+The [P/D sidecar](#pd-sidecar) exposes these counters with
+[`--nixl-push-mode`](disaggregation.md#nixl-push-mode).
+A request that starts in parallel and retries serially counts once in each mode.
+The dispatch counter excludes gRPC and decode-only requests.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_disagg_sidecar_nixl_push_dispatches_total` | Counter | `mode`, `reason` | Parallel requests use `cache_hit`. Serial requests use `cache_miss`, `multiple_engines` or `prefill_retry`. |
+| `llm_d_disagg_sidecar_nixl_push_identity_mismatches_total` | Counter | - | Times the sidecar resent decode because the prefill identity changed or was missing. |
+| `llm_d_disagg_sidecar_nixl_push_identity_drops_total` | Counter | - | Cached identities removed after a failed parallel request. |
 
 ## OpenTelemetry GenAI metrics
 

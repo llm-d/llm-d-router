@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/metrics"
 )
 
 // MoRI-IO WRITE-mode kv_transfer_params fields, populated by the sidecar
@@ -94,7 +95,6 @@ func moriioTransferID(transferKey string) string {
 
 // nixlSerialLeg adapts one wire format (JSON or vLLM gRPC) to the serial NIXLv2 flow.
 type nixlSerialLeg interface {
-	report(ctx context.Context)
 	preparePrefill(w http.ResponseWriter, r *http.Request, uuidStr string, prefillKV map[string]any) (setReq func(*http.Request), bodyLen int, observeSpan func(trace.Span), ok bool)
 	shouldRetryPrefill(pw *bufferedResponseWriter) bool
 	extractPrefill(w http.ResponseWriter, r *http.Request, uuidStr string, pw *bufferedResponseWriter, prefillErr error, prefillSpan trace.Span) (pKVTransferParams any, cachedTokens, createdCacheTokens *int, ok bool)
@@ -118,10 +118,6 @@ type httpNIXLSerialLeg struct {
 	body       map[string]any
 	apiType    reqcommon.APIType
 	toolFields *toolCallingRequest
-}
-
-func (l *httpNIXLSerialLeg) report(ctx context.Context) {
-	l.toolFields.report(ctx)
 }
 
 func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Request, _ string, prefillKV map[string]any) (func(*http.Request), int, func(trace.Span), bool) {
@@ -198,15 +194,9 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 	if pKVTransferParams == nil {
 		logger.Info("warning: missing 'kv_transfer_params' field in prefiller response")
 	}
-	// The prefill counts correct the ones decode reports only when prefill
-	// measured the prompt cache and decode reuses the blocks it transferred.
-	// Without transfer params nothing moved, so decode recomputes the prompt and
-	// the counts it reports are its own measurements. A usage block whose
-	// details carry no number measured nothing: vLLM without
-	// --enable-prompt-tokens-details sends no details however many tokens were
-	// cached, so the decode response keeps the usage its worker sent.
+	// Keep decode's counts if it recomputed the prompt or prefill did not
+	// report cache usage. vLLM needs --enable-prompt-tokens-details for this.
 	pUsage := prefillerResponse.Usage
-	pKVParams, _ := pKVTransferParams.(map[string]any)
 
 	if trace := logger.V(logging.TRACE); trace.Enabled() {
 		// A count is logged only when it was measured, so a logged zero is a
@@ -225,7 +215,7 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		}
 		trace.Info("received prefiller response", fields...)
 	}
-	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	cachedTokens, createdCacheTokens := prefillerResponse.cacheCounts()
 	return pKVTransferParams, cachedTokens, createdCacheTokens, true
 }
 
@@ -311,12 +301,27 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &httpNIXLSerialLeg{
+	defer toolFields.report(r.Context())
+	leg := &httpNIXLSerialLeg{
 		s:          s,
 		body:       body,
 		apiType:    apiType,
 		toolFields: toolFields,
-	})
+	}
+	// With a cached NIXL push identity, prefill and decode go out at once.
+	cacheKey := nixlPushCacheKey(prefillPodHostPort, r)
+	if identity, parallel := s.nixlPushParallelIdentity(r.Context(), cacheKey); parallel {
+		prefillStart := time.Now()
+		if s.runNIXLV2PushParallel(w, r, uuidStr, prefillPodHostPort, cacheKey, source, identity, leg) {
+			return
+		}
+		recordNIXLPushDispatch(r.Context(), metrics.NIXLPushReasonPrefillRetry)
+		// The parallel attempt counts toward the retry limit.
+		s.runNIXLV2SerialFrom(w, r, uuidStr, transferKey, prefillPodHostPort, source, leg, 1, prefillStart)
+		return
+	}
+
+	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, leg)
 }
 
 func (s *Server) runNIXLV2Serial(
@@ -326,7 +331,18 @@ func (s *Server) runNIXLV2Serial(
 	source *kvSource,
 	leg nixlSerialLeg,
 ) {
-	defer leg.report(r.Context())
+	s.runNIXLV2SerialFrom(w, r, uuidStr, transferKey, prefillPodHostPort, source, leg, 0, time.Now())
+}
+
+// Serial retries include the time and retry budget used by the parallel attempt.
+func (s *Server) runNIXLV2SerialFrom(
+	w http.ResponseWriter,
+	r *http.Request,
+	uuidStr, transferKey, prefillPodHostPort string,
+	source *kvSource,
+	leg nixlSerialLeg,
+	firstAttempt int, prefillStart time.Time,
+) {
 	logger := log.FromContext(r.Context())
 	tracer := tracing.Tracer(tracerScope)
 	ctx := r.Context()
@@ -341,7 +357,6 @@ func (s *Server) runNIXLV2Serial(
 		semconv.LLMDPDProxyPrefillTarget(prefillPodHostPort),
 		semconv.LLMDPDProxyConnector(constants.KVConnectorNIXLV2),
 	)
-	prefillStart := time.Now()
 
 	preq := r.Clone(pCtx)
 	setPrefillDPRank(preq)
@@ -362,6 +377,12 @@ func (s *Server) runNIXLV2Serial(
 	}
 
 	prefillKV := s.buildNIXLV2SerialPrefillKVParams(ctx, transferKey, globalDPRank, source)
+	// transfer_id of the current prefill attempt in NIXL push mode, else empty.
+	var pushTransferID string
+	if s.config.NIXLPushMode {
+		pushTransferID = newTransferID()
+		prefillKV[requestFieldTransferID] = pushTransferID
+	}
 	setPrefillReq, pbodyLen, observePrefillSpan, ok := leg.preparePrefill(w, r, uuidStr, prefillKV)
 	if !ok {
 		prefillSpan.End()
@@ -397,7 +418,7 @@ func (s *Server) runNIXLV2Serial(
 	var prefillErr error
 	var prefillTimedOut, clientGone bool
 retryLoop:
-	for attempt := 0; ; attempt++ {
+	for attempt := firstAttempt; ; attempt++ {
 		pw = &bufferedResponseWriter{}
 		// A timed-out attempt that got no response carries the prefill proxy's
 		// 502, or gRPC Unavailable, so it is retried like one.
@@ -417,6 +438,17 @@ retryLoop:
 		case <-time.After(s.config.PrefillRetryBackoff):
 		case <-preq.Context().Done():
 			break retryLoop
+		}
+
+		// A failed attempt may still finish on P, so each attempt gets its own
+		// transfer_id and D pairs only with the attempt that succeeded.
+		if pushTransferID != "" {
+			pushTransferID = newTransferID()
+			prefillKV[requestFieldTransferID] = pushTransferID
+			if setPrefillReq, _, _, ok = leg.preparePrefill(w, r, uuidStr, prefillKV); !ok {
+				prefillSpan.End()
+				return
+			}
 		}
 	}
 
@@ -454,7 +486,27 @@ retryLoop:
 		return
 	}
 
-	dCtx, decodeSpan := tracer.Start(ctx, "decode",
+	if s.config.NIXLPushMode {
+		s.storeNIXLPushIdentity(ctx, nixlPushCacheKey(prefillPodHostPort, r), pKVTransferParams)
+	}
+
+	s.runNIXLV2SerialDecode(w, r, uuidStr, transferKey, prefillPodHostPort, globalDPRank, localDPRank,
+		pKVTransferParams, pCachedTokens, pCreatedCacheTokens, pushTransferID, prefillStart, prefillDuration, leg)
+}
+
+// runNIXLV2SerialDecode sends decode the prefill response's pKVTransferParams,
+// with pushTransferID when set. transferKey, prefillPodHostPort and the DP
+// ranks are MoRI-IO WRITE only.
+func (s *Server) runNIXLV2SerialDecode(
+	w http.ResponseWriter, r *http.Request,
+	uuidStr, transferKey, prefillPodHostPort string, globalDPRank, localDPRank int,
+	pKVTransferParams any, pCachedTokens, pCreatedCacheTokens *int,
+	pushTransferID string, prefillStart time.Time, prefillDuration time.Duration,
+	leg nixlSerialLeg,
+) {
+	logger := log.FromContext(r.Context())
+	ctx := r.Context()
+	dCtx, decodeSpan := tracing.Tracer(tracerScope).Start(ctx, "decode",
 		trace.WithSpanKind(trace.SpanKindInternal),
 	)
 	defer decodeSpan.End()
@@ -480,6 +532,10 @@ retryLoop:
 	}
 	if decodeLocalRank != "" {
 		dreq.Header.Set(routing.DataParallelRankHeader, decodeLocalRank)
+	}
+	// P's response carries no transfer_id.
+	if dKVParams, ok := pKVTransferParams.(map[string]any); ok && pushTransferID != "" {
+		dKVParams[requestFieldTransferID] = pushTransferID
 	}
 
 	wrapDecodeWriter, observeDecodeSpan, dispatchDecode, dbodyLen, ok := leg.prepareDecode(w, r, dreq, uuidStr, pKVTransferParams)
@@ -579,15 +635,13 @@ func prefillAttemptFailed(pw *bufferedResponseWriter) bool {
 	return isHTTPError(pw.statusCode) || grpcframe.HasErrorStatus(pw.headers)
 }
 
-// prefillCounts returns the counts the prefill leg measured for a handoff
-// that moved blocks: nil when the leg measured none or the handoff moved
-// nothing, in which case decode recomputes the prompt and the counts it
-// reports are its own measurements.
-func prefillCounts(pUsage any, pKVParams map[string]any) (cachedTokens, createdCacheTokens *int) {
-	if len(pKVParams) == 0 {
+// Use prefill's cache counts only when decode received KV from prefill.
+func (p *prefillResponse) cacheCounts() (cachedTokens, createdCacheTokens *int) {
+	kv, _ := p.KVTransferParams.(map[string]any)
+	if len(kv) == 0 {
 		return nil, nil
 	}
-	return usage.CacheCounts(pUsage)
+	return usage.CacheCounts(p.Usage)
 }
 
 // decodeResponseWriter returns the writer the decode response is streamed
@@ -603,7 +657,7 @@ func decodeResponseWriter(w http.ResponseWriter, cachedTokens, createdCacheToken
 	}, streaming)
 }
 
-// nixlParallelLeg adapts one wire format (JSON or vLLM gRPC) to MoRI-IO parallel dispatch.
+// nixlParallelLeg adapts one wire format (JSON or vLLM gRPC) to parallel dispatch.
 type nixlParallelLeg interface {
 	preparePrefill(preq *http.Request, span trace.Span) int
 	prepareDecode(dreq *http.Request) int
@@ -614,10 +668,12 @@ type nixlParallelLeg interface {
 }
 
 type httpNIXLParallelLeg struct {
-	pbody      []byte
-	dbody      []byte
-	streaming  bool
-	toolFields *toolCallingRequest
+	// Push needs a valid prefill response before it can accept decode output.
+	pushPrefill *prefillResponse
+	pbody       []byte
+	dbody       []byte
+	streaming   bool
+	toolFields  *toolCallingRequest
 }
 
 func (l *httpNIXLParallelLeg) preparePrefill(preq *http.Request, span trace.Span) int {
@@ -636,24 +692,33 @@ func (l *httpNIXLParallelLeg) observeDecodeSpan(span trace.Span) {
 }
 
 func (l *httpNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, error) {
-	return isHTTPError(pw.statusCode), nil
+	if isHTTPError(pw.statusCode) {
+		return true, nil
+	}
+	if l.pushPrefill != nil {
+		if err := json.Unmarshal(pw.bodyBytes(), l.pushPrefill); err != nil {
+			return true, jsonErrorForLog(err)
+		}
+	}
+	return false, nil
 }
 
-func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, uuidStr string, prefillResp *bufferedResponseWriter) (http.ResponseWriter, func() error) {
-	// Rewrite decode's usage with the prefill cache counts, as in serial dispatch.
-	var prefillerResponse prefillResponse
-	if err := json.Unmarshal(prefillResp.bodyBytes(), &prefillerResponse); err != nil {
-		log.FromContext(dreq.Context()).Error(jsonErrorForLog(err), "concurrent-dispatch: failed to parse prefill response", "request_id", uuidStr)
+func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, uuidStr string, pw *bufferedResponseWriter) (http.ResponseWriter, func() error) {
+	response := l.pushPrefill
+	if response == nil {
+		// MoRI-IO only needs the response to correct the cache counts.
+		response = &prefillResponse{}
+		if err := json.Unmarshal(pw.bodyBytes(), response); err != nil {
+			log.FromContext(dreq.Context()).Error(jsonErrorForLog(err), "concurrent-dispatch: failed to parse prefill response", "request_id", uuidStr)
+		}
 	}
-	pUsage := prefillerResponse.Usage
-	pKVParams, _ := prefillerResponse.KVTransferParams.(map[string]any)
-	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	cachedTokens, createdCacheTokens := response.cacheCounts()
 	return decodeResponseWriter(w, cachedTokens, createdCacheTokens, l.streaming)
 }
 
 func (l *httpNIXLParallelLeg) relayPrefillFailure(w http.ResponseWriter, r *http.Request, uuidStr string, prefillResp *bufferedResponseWriter, prefillErr error) {
 	logger := log.FromContext(r.Context())
-	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
+	if prefillErr != nil {
 		if err := errorBadGateway(w, r); err != nil {
 			logger.Error(err, "failed to send prefill error to client (concurrent-dispatch)")
 		}
@@ -699,8 +764,22 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 		"url", prefillPodHostPort, "request_id", uuidStr)
 
 	dpRank, prefillKV, decodeKV := s.buildNIXLV2ParallelKVParams(r, uuidStr, transferKey, prefillPodHostPort, source)
+	leg, ok := s.newHTTPNIXLParallelLeg(w, r, body, apiType, prefillKV, decodeKV, toolFields)
+	if !ok {
+		return
+	}
+	s.executeNIXLV2WriteParallel(w, r, uuidStr, prefillPodHostPort, dpRank, leg, nil)
+}
 
-	// Keeps the client's body intact for the decode request built below.
+// newHTTPNIXLParallelLeg encodes the prefill and decode requests of a parallel
+// dispatch from the client's body, which it leaves unchanged. On failure it
+// answers the client and reports false.
+func (s *Server) newHTTPNIXLParallelLeg(
+	w http.ResponseWriter, r *http.Request, body map[string]any, apiType reqcommon.APIType,
+	prefillKV, decodeKV map[string]any, toolFields *toolCallingRequest,
+) (*httpNIXLParallelLeg, bool) {
+	logger := log.FromContext(r.Context())
+
 	prefillRequest := maps.Clone(body)
 	// The EPP may forward the rendered prompt as kv_transfer_params.prompt_token_ids;
 	// both hops replace kv_transfer_params, so carry the IDs or both pods re-tokenize.
@@ -714,36 +793,39 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 		if err := errorJSONInvalid(w, r, err); err != nil {
 			logger.Error(err, "failed to send error response to client (concurrent-dispatch marshal P)")
 		}
-		return
+		return nil, false
 	}
 
+	decodeRequest := maps.Clone(body)
 	// Decode behind a prefiller has no ECConnector; the prefill stage consumed the encoder cache.
-	delete(body, reqcommon.FieldECTransferParams)
-	body[reqcommon.FieldKVTransferParams] = decodeKV
+	delete(decodeRequest, reqcommon.FieldECTransferParams)
+	decodeRequest[reqcommon.FieldKVTransferParams] = decodeKV
 	setPromptTokenIDs(decodeKV, promptTokenIDs)
 
-	dbody, err := json.Marshal(body)
+	dbody, err := json.Marshal(decodeRequest)
 	if err != nil {
 		if err := errorJSONInvalid(w, r, err); err != nil {
 			logger.Error(err, "failed to send error response to client (concurrent-dispatch marshal D)")
 		}
-		return
+		return nil, false
 	}
 
 	streamingEnabled, _ := body[reqcommon.FieldStream].(bool)
-	s.executeNIXLV2WriteParallel(w, r, uuidStr, prefillPodHostPort, dpRank, &httpNIXLParallelLeg{
+	return &httpNIXLParallelLeg{
 		pbody:      pbody,
 		dbody:      dbody,
 		streaming:  streamingEnabled,
 		toolFields: toolFields,
-	})
+	}, true
 }
 
+// executeNIXLV2WriteParallel starts both requests together. It returns false
+// if NIXL push needs a serial retry. MoRI-IO passes nil for push.
 func (s *Server) executeNIXLV2WriteParallel(
 	w http.ResponseWriter, r *http.Request,
 	uuidStr, prefillPodHostPort string, dpRank int,
-	leg nixlParallelLeg,
-) {
+	leg nixlParallelLeg, push *nixlPushParallel,
+) bool {
 	logger := log.FromContext(r.Context())
 	tracer := tracing.Tracer()
 	parentCtx := r.Context()
@@ -756,7 +838,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 		if err := errorBadGateway(w, r); err != nil {
 			logger.Error(err, "failed to send error response to client (concurrent-dispatch P handler init)")
 		}
-		return
+		return true
 	}
 
 	// Fire prefill and decode concurrently, but DEFER committing decode's
@@ -819,14 +901,32 @@ func (s *Server) executeNIXLV2WriteParallel(
 	var prefillResp *bufferedResponseWriter
 	var prefillFailed bool
 	var prefillErr error
+	// Written by the prefill goroutine, read after prefillDone is closed.
+	var prefillDuration time.Duration
+	var prefillStatus int
+	var prefillTimedOut bool
+	var clientGoneDuringPrefill bool
+	// A failed push attempt can retry prefill on the serial path.
+	var prefillRetry bool
+	// Set before decode is cancelled for that retry, so its abort is no error.
+	var decodeCancelledForRetry atomic.Bool
+	serve := func(h http.Handler, pw *bufferedResponseWriter, preq *http.Request) (bool, error) {
+		return false, servePrefill(h, pw, preq)
+	}
+	if push != nil {
+		serve = push.servePrefill
+	}
 	prefillDone := make(chan struct{})
 	prefillStartedAt := time.Now()
 	go func() {
 		defer close(prefillDone)
 		defer prefillSpan.End()
 		pw := &bufferedResponseWriter{}
-		prefillErr = servePrefill(prefillHandler, pw, preq)
-		if errors.Is(prefillErr, errPrefillAborted) {
+		prefillTimedOut, prefillErr = serve(prefillHandler, pw, preq)
+		// A disconnect during retry backoff must still count the earlier failure.
+		clientGoneDuringPrefill = parentCtx.Err() != nil
+		prefillStatus = pw.statusCode
+		if push == nil && errors.Is(prefillErr, errPrefillAborted) && !prefillTimedOut {
 			if pCtx.Err() == nil {
 				prefillSpan.SetStatus(codes.Error, "prefill handler aborted")
 				cancel()
@@ -839,21 +939,37 @@ func (s *Server) executeNIXLV2WriteParallel(
 			prefillResp = pw
 			prefillFailed, prefillErr = leg.checkPrefill(pw)
 		}
-		prefillDuration := time.Since(prefillStartedAt)
-		observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
+		prefillDuration = time.Since(prefillStartedAt)
+		// A truncated 503 still has a retryable status. Never relay its partial body.
+		prefillRetry = prefillFailed && pCtx.Err() == nil && push != nil &&
+			!errors.Is(prefillErr, errPrefillResponseTooLarge) && push.retryPrefill(pw)
+		if !prefillRetry {
+			observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
+		}
 		prefillSpan.SetAttributes(
 			semconv.LLMDPDProxyPrefillStatusCode(pw.statusCode),
 			semconv.LLMDPDProxyPrefillDurationMs(float64(prefillDuration.Milliseconds())),
 		)
 		if prefillFailed && pCtx.Err() == nil {
 			prefillSpan.SetStatus(codes.Error, "prefill request failed")
+			if prefillRetry {
+				// The request goroutine logs the retry.
+				decodeCancelledForRetry.Store(true)
+				cancel()
+				return
+			}
 			cancel() // KV will never arrive -> abort decode instead of hanging
+			if prefillTimedOut {
+				log.FromContext(pCtx).Error(context.DeadlineExceeded, "concurrent-dispatch prefill request timed out",
+					"request_id", uuidStr, "timeout", s.config.PrefillTimeout.String())
+				return
+			}
 			if errors.Is(prefillErr, errPrefillResponseTooLarge) {
 				log.FromContext(pCtx).Error(prefillErr, "concurrent-dispatch prefill response rejected",
 					"request_id", uuidStr)
 				return
 			}
-			log.FromContext(pCtx).Error(prefillErr, "concurrent-dispatch prefill returned error status",
+			log.FromContext(pCtx).Error(prefillErr, "concurrent-dispatch prefill failed",
 				"status", pw.statusCode, "request_id", uuidStr, logBodyBytesKey, pw.buffer.Len())
 		}
 	}()
@@ -866,6 +982,8 @@ func (s *Server) executeNIXLV2WriteParallel(
 	// Swallowing the abort here keeps the process alive but hides the failure
 	// from the client, so record it and replay it on the request goroutine.
 	var decodeAborted atomic.Bool
+	// Set when decode is cancelled to be sent again.
+	var decodeResent atomic.Bool
 	// Written by the decode goroutine, read after decodeDone is closed.
 	var decodeDuration time.Duration
 	go func() {
@@ -877,9 +995,14 @@ func (s *Server) executeNIXLV2WriteParallel(
 				if rec != http.ErrAbortHandler {
 					panic(rec)
 				}
-				decodeSpan.SetStatus(codes.Error, "decode handler aborted")
 				decodeAborted.Store(true)
 				dcw.abort()
+				if decodeResent.Load() || decodeCancelledForRetry.Load() {
+					log.FromContext(dCtx).V(logging.DEBUG).Info("concurrent-dispatch decode handler aborted after it was cancelled to be sent again",
+						"request_id", uuidStr)
+					return
+				}
+				decodeSpan.SetStatus(codes.Error, "decode handler aborted")
 				log.FromContext(dCtx).Error(nil, "concurrent-dispatch decode handler aborted",
 					"request_id", uuidStr)
 			}
@@ -903,14 +1026,22 @@ func (s *Server) executeNIXLV2WriteParallel(
 	if waitTimeout <= 0 {
 		waitTimeout = defaultMoRIIOParallelDecodeWaitTimeout
 	}
+	timeoutMessage := "decode aborted: prefill did not complete within the MoRI-IO parallel-dispatch KV-wait timeout"
+	if push != nil {
+		waitTimeout, timeoutMessage = push.waitTimeout()
+	}
 	timer := time.NewTimer(waitTimeout)
 	defer timer.Stop()
 
-	// Set once this goroutine has written a terminal response of its own, so an
-	// aborted decode cannot write a second status over it.
+	// Suppress decode errors and writes when the response is handled here
+	// or the client has disconnected.
 	clientResponded := false
-	// Set when the KV-wait timer fired; decode then ran for the full timeout.
+	// If the timer fires, decode waited for the full timeout.
 	decodeTimedOut := false
+	// Set when prefill failed or timed out or when decode failed.
+	dispatchFailed := false
+	dispatchRejected := false // 4xx responses keep the cached identity.
+	retrySerially := false
 
 	for decodeFinished := decodeDone; ; {
 		select {
@@ -928,6 +1059,13 @@ func (s *Server) executeNIXLV2WriteParallel(
 			<-prefillDone
 		case <-prefillDone:
 			if prefillResp != nil && !prefillFailed {
+				if push != nil && push.mustResendDecode(parentCtx) {
+					decodeResent.Store(true)
+					cancel()
+					dcw.abort()
+					clientResponded = true
+					break
+				}
 				decodeWriter, finalize := leg.decodeWriter(w, dreq, uuidStr, prefillResp)
 				finalizeDecodeWriter = finalize
 				if !dcw.commit(decodeWriter) {
@@ -936,11 +1074,41 @@ func (s *Server) executeNIXLV2WriteParallel(
 				}
 				break
 			}
-			// Prefill failed: abort decode and return the prefill error verbatim.
+			// Prefill failed: abort decode, then retry on the serial path or
+			// return the prefill error verbatim.
 			cancel()
 			dcw.abort()
+			if clientGoneDuringPrefill {
+				// The proxy can synthesize a 502 when the client cancels prefill.
+				clientResponded = true
+				break
+			}
+			if prefillRetry {
+				logger.Info("retrying prefill request",
+					"attempt", 1,
+					"target", prefillPodHostPort,
+					"request_id", uuidStr,
+					"previous_code", prefillStatus,
+					"timed_out", prefillTimedOut)
+				select {
+				case <-time.After(s.config.PrefillRetryBackoff):
+					retrySerially = true
+				case <-parentCtx.Done():
+				}
+				if retrySerially {
+					break
+				}
+			}
 			observeStageError(r.Context(), routing.StagePrefill)
+			dispatchFailed = true
+			dispatchRejected = prefillResp != nil && isClientErrorStatus(prefillResp.statusCode)
 			clientResponded = true
+			if prefillTimedOut {
+				if err := s.sendPrefillTimeout(w, r); err != nil {
+					logger.Error(err, "failed to send prefill timeout to client (concurrent-dispatch)")
+				}
+				break
+			}
 			leg.relayPrefillFailure(w, r, uuidStr, prefillResp, prefillErr)
 		case <-timer.C:
 			// Prefill did not resolve within the backstop window: cancel both requests
@@ -951,24 +1119,37 @@ func (s *Server) executeNIXLV2WriteParallel(
 			// prefill may still come back 2xx if it completed as the timer fired.
 			observeStageError(r.Context(), routing.StagePrefill)
 			decodeTimedOut = true
+			dispatchFailed = true
 			logger.Error(nil, "concurrent-dispatch: prefill did not complete within KV-wait timeout; aborting",
 				"request_id", uuidStr, "timeout", waitTimeout.String())
 			clientResponded = true
-			if writeErr := sendError(w, r, http.StatusGatewayTimeout, "decode aborted: prefill did not complete within the MoRI-IO parallel-dispatch KV-wait timeout"); writeErr != nil {
+			if writeErr := sendError(w, r, http.StatusGatewayTimeout, timeoutMessage); writeErr != nil {
 				logger.Error(writeErr, "failed to send timeout error to client (concurrent-dispatch)")
 			}
 			<-prefillDone // let the cancelled prefill goroutine finish to avoid a leak
 		}
 		break
 	}
+	// Count the first attempt if the client left during retry backoff.
+	if prefillRetry && !retrySerially {
+		observeStageDuration(r.Context(), routing.StagePrefill, prefillDuration)
+	}
 
 	// Wait for decode to finish (streamed on success, or promptly aborted) so
 	// we never leak the decode goroutine or its response body.
 	<-decodeDone
+	if retrySerially {
+		return false
+	}
 	// Flush buffered trailers before finalizeDecodeWriter so the gRPC cached-token
 	// finish path sees any decode error trailer instead of writing Unavailable
 	// alongside it.
 	dcw.flushTrailers()
+	if decodeResent.Load() {
+		// The resent decode request gets its own span.
+		decodeSpan.End()
+		push.resendDecode(w, prefillStartedAt, prefillDuration)
+	}
 	var finalizeErr error
 	if finalizeDecodeWriter != nil && !decodeAborted.Load() {
 		if finalizeErr = finalizeDecodeWriter(); finalizeErr != nil {
@@ -986,9 +1167,14 @@ func (s *Server) executeNIXLV2WriteParallel(
 		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
 		if decodeAborted.Load() || dcw.failed() || finalizeErr != nil {
 			observeStageError(r.Context(), routing.StageDecode)
+			dispatchFailed = true
+			dispatchRejected = !decodeAborted.Load() && dcw.rejected()
 		}
 	} else if decodeTimedOut {
 		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
+	}
+	if push != nil {
+		push.finish(parentCtx, dispatchFailed && !dispatchRejected, decodeResent.Load())
 	}
 
 	if currentSpan := trace.SpanFromContext(parentCtx); currentSpan.SpanContext().IsValid() {
@@ -1021,6 +1207,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 			logger.Error(err, "failed to send decode abort error to client (concurrent-dispatch)")
 		}
 	}
+	return true
 }
 
 func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, transferKey string, globalDPRank int, source *kvSource) map[string]any {
@@ -1039,7 +1226,7 @@ func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, transferK
 			requestFieldRemoteDPRankOverride: true,
 			requestFieldRemoteHandshakePort:  s.config.MoRIIODecodeHandshakePort,
 			requestFieldTransferID:           transferID,
-			"tp_size":                        s.config.MoRIIOTPSize,
+			requestFieldTPSize:               s.config.MoRIIOTPSize,
 			"remote_dp_size":                 s.config.MoRIIODPSize,
 		}
 		if decodeHosts := s.currentDecodeHosts(ctx); len(decodeHosts) > 0 {
@@ -1175,7 +1362,7 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		requestFieldRemoteDPRankOverride: true,
 		requestFieldRemoteHandshakePort:  s.config.MoRIIODecodeHandshakePort,
 		requestFieldTransferID:           transferID,
-		"tp_size":                        s.config.MoRIIOTPSize,
+		requestFieldTPSize:               s.config.MoRIIOTPSize,
 		"remote_dp_size":                 s.config.MoRIIODPSize,
 	}
 	if len(decodeHosts) > 0 {
@@ -1205,10 +1392,10 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		requestFieldRemoteDPRankOverride: true,
 		requestFieldRemoteHandshakePort:  s.config.MoRIIOPrefillHandshakePort,
 		requestFieldTransferID:           transferID,
-		"tp_size":                        s.config.MoRIIOTPSize,
+		requestFieldTPSize:               s.config.MoRIIOTPSize,
 		"remote_dp_size":                 dpLocal,
 		"is_request_leader":              true,
-		"remote_request_id":              uuidStr,
+		reqcommon.FieldRemoteRequestID:   uuidStr,
 	}
 	if len(remoteHosts) > 0 {
 		decodeKV["remote_hosts"] = []any{prefillHost}

@@ -146,6 +146,12 @@ type Config struct {
 	// no effect with --kv-connector=offloading, where the tier is always present.
 	EnableP2PPull bool
 
+	// NIXLPushMode declares that the engines run vLLM's NixlPushConnector.
+	NIXLPushMode bool
+	// NIXLPushPrefillTimeout limits how long parallel push waits for prefill.
+	// Zero uses the default.
+	NIXLPushPrefillTimeout time.Duration
+
 	// EnableSSRFProtection enables SSRF protection using InferencePool allowlisting.
 	EnableSSRFProtection bool
 
@@ -290,6 +296,7 @@ type Server struct {
 	mooncakeRefreshGroup    *singleflight.Group                   // coalesces concurrent mooncake bootstrap queries per prefill host:port
 	mooncakeRefreshAt       *lru.Cache[string, time.Time]         // last miss-triggered mooncake bootstrap refresh time per prefill host:port
 	mooncakeRefreshCooldown time.Duration                         // minimum interval between miss-triggered mooncake bootstrap refreshes
+	nixlPushIdentities      *nixlPushIdentityCache                // cached NIXL push identities by prefill endpoint and rank
 	dataParallelProxies     map[string]http.Handler               // Proxies to other vLLM servers
 	forwardDataParallel     bool                                  // Use special Data Parallel work around
 
@@ -390,6 +397,7 @@ func NewProxy(config Config) *Server {
 	encoderCache, _ := lru.New[string, http.Handler](1024)
 	mooncakeEngineIDs, _ := lru.New[string, map[string]string](1024)
 	mooncakeRefreshAt, _ := lru.New[string, time.Time](1024)
+	nixlPushIdentities, _ := newNIXLPushIdentityCache(1024)
 
 	server := &Server{
 		readyCh:                 make(chan struct{}),
@@ -399,6 +407,7 @@ func NewProxy(config Config) *Server {
 		mooncakeRefreshGroup:    &singleflight.Group{},
 		mooncakeRefreshAt:       mooncakeRefreshAt,
 		mooncakeRefreshCooldown: mooncakeBootstrapRefreshCooldown,
+		nixlPushIdentities:      nixlPushIdentities,
 		prefillerURLPrefix:      "http://",
 		encoderURLPrefix:        "http://",
 		config:                  config,
@@ -488,6 +497,7 @@ func (s *Server) Clone() *Server {
 		mooncakeRefreshGroup:    s.mooncakeRefreshGroup,
 		mooncakeRefreshAt:       s.mooncakeRefreshAt,
 		mooncakeRefreshCooldown: s.mooncakeRefreshCooldown,
+		nixlPushIdentities:      s.nixlPushIdentities,
 		dataParallelProxies:     s.dataParallelProxies,
 		forwardDataParallel:     s.forwardDataParallel,
 		prefillSamplerFn:        s.prefillSamplerFn,

@@ -19,6 +19,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -3474,7 +3476,7 @@ func TestHandleNIXLV2ParallelWriteDecodeFailureCancelsPrefill(t *testing.T) {
 			})
 			var prefillErrorLogged atomic.Bool
 			s.logger = funcr.New(func(_, args string) {
-				if strings.Contains(args, "concurrent-dispatch prefill returned error status") {
+				if strings.Contains(args, "concurrent-dispatch prefill failed") {
 					prefillErrorLogged.Store(true)
 				}
 			}, funcr.Options{})
@@ -3656,7 +3658,7 @@ func TestHandleNIXLV2ParallelWritePrefillFailureCancelsDecode(t *testing.T) {
 	})
 	var held atomic.Bool
 	s.logger = funcr.New(func(_, args string) {
-		if strings.Contains(args, "concurrent-dispatch prefill returned error status") {
+		if strings.Contains(args, "concurrent-dispatch prefill failed") {
 			held.Store(true)
 			// Keep prefillDone open while the cancelled decode finishes.
 			time.Sleep(100 * time.Millisecond)
@@ -4240,5 +4242,261 @@ func assertToolCallingStatuses(t *testing.T, statuses []toolcalling.FieldStatus,
 		seen[result.Field] = true
 		require.Contains(t, want, result.Field)
 		require.Equal(t, want[result.Field], result.Status)
+	}
+}
+
+// nixlPushMetrics is a point-in-time copy of the NIXL push metrics, compared
+// before and after a request because the collectors are process-global.
+type nixlPushMetrics struct {
+	cacheHit, cacheMiss, prefillRetry, multipleEngines float64
+	mismatches, drops                                  float64
+}
+
+func snapshotNIXLPushMetrics(t *testing.T) nixlPushMetrics {
+	t.Helper()
+	dispatches := func(reason string) float64 {
+		return counterValue(t, metricNIXLPushDispatches, "reason", reason)
+	}
+	return nixlPushMetrics{
+		cacheHit:        dispatches(metrics.NIXLPushReasonCacheHit),
+		cacheMiss:       dispatches(metrics.NIXLPushReasonCacheMiss),
+		prefillRetry:    dispatches(metrics.NIXLPushReasonPrefillRetry),
+		multipleEngines: dispatches(metrics.NIXLPushReasonMultipleEngines),
+		mismatches:      unlabeledCounterValue(t, metricNIXLPushIdentityMismatches),
+		drops:           unlabeledCounterValue(t, metricNIXLPushIdentityDrops),
+	}
+}
+
+// delta returns after minus before for each field.
+func (after nixlPushMetrics) delta(before nixlPushMetrics) nixlPushMetrics {
+	return nixlPushMetrics{
+		cacheHit:        after.cacheHit - before.cacheHit,
+		cacheMiss:       after.cacheMiss - before.cacheMiss,
+		prefillRetry:    after.prefillRetry - before.prefillRetry,
+		multipleEngines: after.multipleEngines - before.multipleEngines,
+		mismatches:      after.mismatches - before.mismatches,
+		drops:           after.drops - before.drops,
+	}
+}
+
+// Every NIXL push dispatch decision is counted and set on the request span.
+func TestHandleNIXLV2PushMetrics(t *testing.T) {
+	tracerProvider := sdktrace.NewTracerProvider()
+	pushed := nixlPushPrefillAnswer(t, "prefill-engine")
+	// stalledAfterHeaders sends the response headers and then nothing.
+	stalledAfterHeaders := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	})
+	// A retry must report the tools field only once for the entire request.
+	body := textChatBody()
+	body[string(toolcalling.FieldTools)] = []any{}
+
+	tests := []struct {
+		name string
+		// Seed the cache with these identities in order.
+		cached []string
+		// Use one handler per attempt and repeat the last one if needed.
+		prefill []http.Handler
+		// Decode returns 200 by default.
+		decode         http.Handler
+		retries        int
+		prefillTimeout time.Duration
+		wantCode       int
+		wantStage      stageMetrics
+		wantMinPrefill time.Duration
+		wantPush       nixlPushMetrics
+		wantReason     string
+		wantMismatch   attribute.Value // The zero value means the attribute is absent.
+	}{
+		{
+			name:       "cache_miss_dispatches_serially",
+			prefill:    []http.Handler{statusHandler(http.StatusOK, pushed)},
+			wantCode:   http.StatusOK,
+			wantStage:  stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantPush:   nixlPushMetrics{cacheMiss: 1},
+			wantReason: metrics.NIXLPushReasonCacheMiss,
+		},
+		{
+			name:         "cached_identity_dispatches_in_parallel",
+			cached:       []string{"prefill-engine"},
+			prefill:      []http.Handler{statusHandler(http.StatusOK, pushed)},
+			wantCode:     http.StatusOK,
+			wantStage:    stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantPush:     nixlPushMetrics{cacheHit: 1},
+			wantReason:   metrics.NIXLPushReasonCacheHit,
+			wantMismatch: attribute.BoolValue(false),
+		},
+		{
+			name:   "retryable_prefill_status_falls_back_to_the_serial_path_with_one_prefill_sample",
+			cached: []string{"prefill-engine"},
+			prefill: []http.Handler{
+				statusHandler(http.StatusServiceUnavailable, `{"error":"overloaded"}`),
+				statusHandler(http.StatusOK, pushed),
+			},
+			retries:    1,
+			wantCode:   http.StatusOK,
+			wantStage:  stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantPush:   nixlPushMetrics{cacheHit: 1, prefillRetry: 1},
+			wantReason: metrics.NIXLPushReasonPrefillRetry,
+		},
+		{
+			name:   "retry_503_with_incomplete_body",
+			cached: []string{"prefill-engine"},
+			prefill: []http.Handler{
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Length", "100")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":`)
+				}),
+				statusHandler(http.StatusOK, pushed),
+			},
+			retries:    1,
+			wantCode:   http.StatusOK,
+			wantStage:  stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantPush:   nixlPushMetrics{cacheHit: 1, prefillRetry: 1},
+			wantReason: metrics.NIXLPushReasonPrefillRetry,
+		},
+		{
+			name:         "prefill_response_with_another_identity_sends_decode_again",
+			cached:       []string{"restarted-engine"},
+			prefill:      []http.Handler{statusHandler(http.StatusOK, pushed)},
+			wantCode:     http.StatusOK,
+			wantStage:    stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantPush:     nixlPushMetrics{cacheHit: 1, mismatches: 1},
+			wantReason:   metrics.NIXLPushReasonCacheHit,
+			wantMismatch: attribute.BoolValue(true),
+		},
+		{
+			name:         "failed_parallel_dispatch_drops_the_cached_identity",
+			cached:       []string{"prefill-engine"},
+			prefill:      []http.Handler{statusHandler(http.StatusInternalServerError, `{"error":"boom"}`)},
+			wantCode:     http.StatusInternalServerError,
+			wantStage:    stageMetrics{prefillCount: 1, prefillErrors: 1},
+			wantPush:     nixlPushMetrics{cacheHit: 1, drops: 1},
+			wantReason:   metrics.NIXLPushReasonCacheHit,
+			wantMismatch: attribute.BoolValue(false),
+		},
+		{
+			name:         "prefill_rejection_keeps_the_cached_identity",
+			cached:       []string{"prefill-engine"},
+			prefill:      []http.Handler{statusHandler(http.StatusBadRequest, `{"error":"prompt too long"}`)},
+			wantCode:     http.StatusBadRequest,
+			wantStage:    stageMetrics{prefillCount: 1, prefillErrors: 1},
+			wantPush:     nixlPushMetrics{cacheHit: 1},
+			wantReason:   metrics.NIXLPushReasonCacheHit,
+			wantMismatch: attribute.BoolValue(false),
+		},
+		{
+			// Only decode returns a 4xx. Prefill is still waiting when decode fails.
+			name:         "decode_rejection_keeps_the_cached_identity",
+			cached:       []string{"prefill-engine"},
+			prefill:      []http.Handler{blockUntilCancelled(make(chan struct{}), make(chan struct{}), make(chan struct{}))},
+			decode:       statusHandler(http.StatusBadRequest, `{"error":"prompt too long"}`),
+			wantCode:     http.StatusBadRequest,
+			wantStage:    stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1},
+			wantPush:     nixlPushMetrics{cacheHit: 1},
+			wantReason:   metrics.NIXLPushReasonCacheHit,
+			wantMismatch: attribute.BoolValue(false),
+		},
+		{
+			name:   "timed_out_parallel_prefill_falls_back_to_the_serial_path_with_one_prefill_sample",
+			cached: []string{"prefill-engine"},
+			prefill: []http.Handler{
+				blockUntilCancelled(make(chan struct{}), make(chan struct{}), make(chan struct{})),
+				statusHandler(http.StatusOK, pushed),
+			},
+			retries:        1,
+			prefillTimeout: 100 * time.Millisecond,
+			wantCode:       http.StatusOK,
+			wantStage:      stageMetrics{prefillCount: 1, decodeCount: 1},
+			// The prefill stage starts with the parallel attempt.
+			wantMinPrefill: 100 * time.Millisecond,
+			wantPush:       nixlPushMetrics{cacheHit: 1, prefillRetry: 1},
+			wantReason:     metrics.NIXLPushReasonPrefillRetry,
+		},
+		{
+			name:           "timed_out_parallel_prefill_without_retries_drops_the_cached_identity",
+			cached:         []string{"prefill-engine"},
+			prefill:        []http.Handler{blockUntilCancelled(make(chan struct{}), make(chan struct{}), make(chan struct{}))},
+			prefillTimeout: 100 * time.Millisecond,
+			wantCode:       http.StatusGatewayTimeout,
+			wantStage:      stageMetrics{prefillCount: 1, prefillErrors: 1},
+			wantPush:       nixlPushMetrics{cacheHit: 1, drops: 1},
+			wantReason:     metrics.NIXLPushReasonCacheHit,
+			wantMismatch:   attribute.BoolValue(false),
+		},
+		{
+			name:           "parallel_prefill_timed_out_after_its_headers_drops_the_cached_identity",
+			cached:         []string{"prefill-engine"},
+			prefill:        []http.Handler{stalledAfterHeaders},
+			prefillTimeout: 100 * time.Millisecond,
+			wantCode:       http.StatusGatewayTimeout,
+			wantStage:      stageMetrics{prefillCount: 1, prefillErrors: 1},
+			wantPush:       nixlPushMetrics{cacheHit: 1, drops: 1},
+			wantReason:     metrics.NIXLPushReasonCacheHit,
+			wantMismatch:   attribute.BoolValue(false),
+		},
+		{
+			// An identity that comes back after another one replaced it.
+			name:       "several_engines_behind_the_endpoint_dispatch_serially",
+			cached:     []string{"prefill-engine_dp0", "prefill-engine_dp1", "prefill-engine_dp0"},
+			prefill:    []http.Handler{statusHandler(http.StatusOK, pushed)},
+			wantCode:   http.StatusOK,
+			wantStage:  stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantPush:   nixlPushMetrics{multipleEngines: 1},
+			wantReason: metrics.NIXLPushReasonMultipleEngines,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt := min(int(attempts.Add(1)), len(tt.prefill))
+				tt.prefill[attempt-1].ServeHTTP(w, r)
+			}))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{
+				Port:                "0",
+				DecoderURL:          prefillURL,
+				NIXLPushMode:        true,
+				PrefillMaxRetries:   tt.retries,
+				PrefillRetryBackoff: time.Millisecond,
+				PrefillTimeout:      tt.prefillTimeout,
+			})
+			s.logger = log.Log
+			s.decoderProxy = cmp.Or(tt.decode, statusHandler(http.StatusOK, `{"choices":[]}`))
+			for _, engineID := range tt.cached {
+				s.nixlPushIdentities.put(prefillURL.Host, testNIXLPushIdentity(engineID))
+			}
+
+			// Set the server context so the proxy aborts on a response copy error.
+			serverCtx := context.WithValue(context.Background(), http.ServerContextKey, &http.Server{})
+			ctx, requestSpan := tracerProvider.Tracer("test").Start(serverCtx, "forward_request")
+			beforeStage, beforePush := snapshotStageMetrics(t), snapshotNIXLPushMetrics(t)
+			beforePrefill, beforeTools := histogramSum(t, metricPrefillDuration), toolFieldCounters(t)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, withToolCallingTelemetry(chatRequest(t, body).WithContext(ctx)), prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+			requestSpan.End()
+
+			assert.Equal(t, tt.wantCode, rw.Code)
+			assert.Equal(t, tt.wantStage, snapshotStageMetrics(t).delta(beforeStage))
+			assert.GreaterOrEqual(t, histogramSum(t, metricPrefillDuration)-beforePrefill, tt.wantMinPrefill.Seconds())
+			assert.Equal(t, tt.wantPush, snapshotNIXLPushMetrics(t).delta(beforePush))
+			assert.Equal(t, map[[2]string]float64{{string(toolcalling.FieldTools), string(toolcalling.FieldStatusPreserved)}: 1},
+				toolFieldDelta(beforeTools, toolFieldCounters(t)))
+
+			attrs := attribute.NewSet(requestSpan.(sdktrace.ReadOnlySpan).Attributes()...)
+			reason, _ := attrs.Value(semconv.LLMDPDProxyNIXLPushDispatchReasonKey)
+			mismatch, _ := attrs.Value(semconv.LLMDPDProxyNIXLPushIdentityMismatchKey)
+			assert.Equal(t, attribute.StringValue(tt.wantReason), reason)
+			assert.Equal(t, tt.wantMismatch, mismatch)
+		})
 	}
 }
