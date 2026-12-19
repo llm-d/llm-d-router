@@ -632,6 +632,13 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 
 	_ = p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1]))
 
+	outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+	require.True(t, ok)
+	assert.Equal(t, 6*testBlockSize, outcome.Selected)
+	assert.Equal(t, 7*testBlockSize, outcome.BestAvailable)
+	assert.Equal(t, testBlockSize, outcome.BlockSize)
+	assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
+
 	for reason, blocks := range map[string]int{
 		prefixmetrics.GPUMissFiltered:      1,
 		prefixmetrics.GPUMissNotPicked:     1,

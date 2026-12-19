@@ -67,6 +67,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
@@ -1537,6 +1538,7 @@ func (d *Director) runPreRequestPlugins(ctx context.Context, request *fwksched.I
 			loggerDebug.Info("Completed running PreRequest plugin successfully", "plugin", name)
 		}
 	}
+	prefixmetrics.RecordOutcomes(request, schedulingResult, d.requestControlPlugins.preRequestPlugins)
 	return errors.Join(errs...)
 }
 
