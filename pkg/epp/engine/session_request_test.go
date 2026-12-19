@@ -230,6 +230,20 @@ func TestSessionOnRequestHeaders_NormalizationAndControlAliases(t *testing.T) {
 				routing.LegacyKVCacheSourceHeaders[1],
 			},
 		},
+		{
+			name: "drops_client_sglang_override_headers",
+			headers: map[string]string{
+				reqcommon.SGLangOverrideBootstrapHostHeaderKey:       "10.0.0.9",
+				reqcommon.SGLangOverrideBootstrapPortHeaderKey:       "8998",
+				reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       "42",
+				reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        "2",
+				reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: "3",
+				"x-test":                     "val",
+				reqcommon.RequestIDHeaderKey: "req-1",
+			},
+			wantHeaders: map[string]string{"x-test": "val", reqcommon.RequestIDHeaderKey: "req-1"},
+			wantAbsent:  reqcommon.SGLangOverrideHeaderKeys,
+		},
 	}
 
 	for _, tc := range tests {
@@ -828,8 +842,99 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 			wantRemoved := slices.Concat(tc.wantRemoved, clientControlHeaders,
 				[]string{tracing.FairnessIDHandoffHeader, tracing.FairnessSourceHandoffHeader},
 				sets.List(request.CallerAuthHeaders),
-				sets.List(request.TracePropagationHeaders))
+				sets.List(request.TracePropagationHeaders),
+				reqcommon.SGLangOverrideHeaderKeys)
 			assert.ElementsMatch(t, wantRemoved, mut.Remove)
+		})
+	}
+}
+
+func TestSessionBuildRequestHeaderMutations_RemovesClientSGLangOverrideHeaders(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		hasBody     bool
+		isWebSocket bool
+		hubMode     bool
+	}{
+		{
+			name:    "scheduled_default",
+			method:  http.MethodPost,
+			path:    reqcommon.PathChatCompletions,
+			hasBody: true,
+		},
+		{
+			name:    "scheduled_hub_mode",
+			method:  http.MethodPost,
+			path:    reqcommon.PathChatCompletions,
+			hasBody: true,
+			hubMode: true,
+		},
+		{
+			name:   "bodyless",
+			method: http.MethodGet,
+			path:   reqcommon.PathModels,
+		},
+		{
+			name:        "websocket_upgrade",
+			method:      http.MethodGet,
+			path:        "/v1/realtime?model=m",
+			isWebSocket: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:                   &mockRequestDirector{},
+				ForwardInputControlHeaders: tc.hubMode,
+			})
+			defer sess.Close(ctx)
+
+			headers := map[string]string{
+				":method": tc.method,
+				":path":   tc.path,
+				"x-test":  "val",
+			}
+			for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+				headers[name] = "2"
+			}
+			if tc.isWebSocket {
+				headers["connection"] = "Upgrade"
+				headers["upgrade"] = "websocket"
+			}
+
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:      tc.method,
+				Path:        tc.path,
+				Headers:     headers,
+				HasBody:     tc.hasBody,
+				IsWebSocket: tc.isWebSocket,
+			})
+			require.NoError(t, err)
+
+			var mut HeaderMutations
+			if tc.hasBody {
+				require.True(t, action.NeedBody)
+				sess.TargetEndpoint = "10.0.0.1:8000"
+				sess.RequestSize = 128
+				mut = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+			} else {
+				require.NotNil(t, action.Decision)
+				mut = action.Decision.HeaderMutations
+			}
+
+			for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+				assert.Contains(t, mut.Remove, name)
+				assert.NotContains(t, mut.Set, name)
+			}
+			assert.NotContains(t, mut.Remove, "x-test")
+			assert.NotContains(t, mut.Set, "x-test")
 		})
 	}
 }
