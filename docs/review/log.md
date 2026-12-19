@@ -2,6 +2,7 @@
 
 ## 2026-12-19
 
+* **Update**: Updated `objectives_file.go` references in [non_kubernetes_objectives_schema.md](decisions/non_kubernetes_objectives_schema.md) to `pkg/epp/engine/objectives.go` when moving objectives file loading into `pkg/epp/engine` (`#5196`).
 * **Update**: Updated `usage_salvage.go` references in [parser_owned_wire_schemas_and_salvage_boundary.md](decisions/parser_owned_wire_schemas_and_salvage_boundary.md) from `pkg/epp/handlers/` to `pkg/epp/engine/` when introducing `engine.Session` (`#5196`).
 * **Update**: Routed `pkg/epp/engine/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/server/**` and `pkg/epp/controller/**` when splitting transport-neutral EPP options out of `pkg/epp/server` (`#5196`).
 

@@ -259,7 +259,7 @@ dataLayer:
 	}
 
 	// Confirm the resolved discovery plugin matches the one the loader registered.
-	disc, err := r.resolveDiscovery(rawConfig)
+	disc, err := engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig)
 	require.NoError(t, err)
 	assert.Equal(t, "file-discovery", disc.TypedName().Type)
 	assert.Equal(t, "file-discovery", disc.TypedName().Name)

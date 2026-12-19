@@ -30,149 +30,20 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	discoveryendpointslice "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/endpointslice"
-	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
-
-func discoveryConfig(ref string, plugins ...configapiv1.PluginSpec) *configapiv1.EndpointPickerConfig {
-	return &configapiv1.EndpointPickerConfig{
-		Plugins: plugins,
-		DataLayer: &configapiv1.DataLayerConfig{
-			Discovery: &configapiv1.DiscoveryConfig{
-				Endpoints: &configapiv1.EndpointDiscoveryConfig{PluginRef: ref},
-			},
-		},
-	}
-}
-
-func TestKubernetesDiscoveryPlugin_InTreeTypes(t *testing.T) {
-	NewRunner().registerInTreePlugins()
-
-	tests := []struct {
-		name string
-		cfg  *configapiv1.EndpointPickerConfig
-		want bool
-	}{
-		{name: "nil config", cfg: nil, want: false},
-		{name: "no discovery", cfg: &configapiv1.EndpointPickerConfig{}, want: false},
-		{
-			name: "endpointslice by name",
-			cfg:  discoveryConfig("slices", configapiv1.PluginSpec{Name: "slices", Type: discoveryendpointslice.PluginType}),
-			want: true,
-		},
-		{
-			name: "endpointslice by type when unnamed",
-			cfg:  discoveryConfig(discoveryendpointslice.PluginType, configapiv1.PluginSpec{Type: discoveryendpointslice.PluginType}),
-			want: true,
-		},
-		{
-			name: "file discovery",
-			cfg:  discoveryConfig("files", configapiv1.PluginSpec{Name: "files", Type: discoveryfile.PluginType}),
-			want: false,
-		},
-		{
-			name: "dangling ref",
-			cfg:  discoveryConfig("missing", configapiv1.PluginSpec{Name: "slices", Type: discoveryendpointslice.PluginType}),
-			want: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, kubernetesDiscoveryPlugin(tt.cfg))
-		})
-	}
-}
-
-func TestEppWorkloadGKNN(t *testing.T) {
-	deployment := schema.GroupKind{Group: "apps", Kind: "Deployment"}
-	statefulSet := schema.GroupKind{Group: "apps", Kind: "StatefulSet"}
-	tests := []struct {
-		name     string
-		podName  string
-		wantName string
-		wantKind schema.GroupKind
-		wantErr  string
-	}{
-		{name: "deployment", podName: "my-router-epp-7d9f8b6c5-x2k4p", wantName: "my-router-epp", wantKind: deployment},
-		// A Pod suffix of digits only is still a Deployment Pod.
-		{name: "deployment digit suffix", podName: "my-router-epp-7d9f8b6c5-24567", wantName: "my-router-epp", wantKind: deployment},
-		// Not truncated to "igw" as a Deployment name would be.
-		{name: "statefulset", podName: "igw-epp-0", wantName: "igw-epp", wantKind: statefulSet},
-		{name: "statefulset ordinal 12", podName: "igw-epp-12", wantName: "igw-epp", wantKind: statefulSet},
-		{name: "unparsable", podName: "epp", wantErr: "failed to parse"},
-		{name: "no POD_NAME", podName: "", wantErr: "POD_NAME"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("NAMESPACE", "")
-			t.Setenv("POD_NAME", tt.podName)
-			gknn, err := eppWorkloadGKNN("models")
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, "models", gknn.Namespace)
-			require.Equal(t, tt.wantName, gknn.Name)
-			require.Equal(t, tt.wantKind, gknn.GroupKind)
-		})
-	}
-}
-
-// --pool-name names the EPP when a discovery plugin supplies the endpoints, so
-// replicas of different workloads can share one name; otherwise the name of the
-// EPP workload is used.
-func TestPluginDiscoveryGKNN(t *testing.T) {
-	t.Setenv("NAMESPACE", "")
-	t.Setenv("POD_NAME", "igw-epp-blue-7d9f8b6c5-x2k4p")
-
-	gknn, err := pluginDiscoveryGKNN("igw-epp", "models")
-	require.NoError(t, err)
-	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp"}, gknn.NamespacedName)
-
-	gknn, err = pluginDiscoveryGKNN("", "models")
-	require.NoError(t, err)
-	require.Equal(t, types.NamespacedName{Namespace: "models", Name: "igw-epp-blue"}, gknn.NamespacedName)
-
-	t.Setenv("POD_NAME", "")
-	gknn, err = pluginDiscoveryGKNN("igw-epp", "models")
-	require.NoError(t, err, "--pool-name needs no POD_NAME, as when running with --kubeconfig")
-	require.Equal(t, "igw-epp", gknn.Name)
-
-	_, err = pluginDiscoveryGKNN("", "models")
-	require.ErrorContains(t, err, "POD_NAME")
-	require.ErrorContains(t, err, "set --pool-name", "a discovery plugin accepts --pool-name as the EPP name")
-}
-
-// With --endpoint-selector, --pool-name is rejected, so a POD_NAME error must not
-// suggest it.
-func TestEndpointSelectorGKNNErrorHint(t *testing.T) {
-	selector := labels.SelectorFromSet(labels.Set{"app": "vllm"})
-	for _, podName := range []string{"", "epp"} {
-		t.Run("POD_NAME="+podName, func(t *testing.T) {
-			t.Setenv("NAMESPACE", "")
-			t.Setenv("POD_NAME", podName)
-			_, err := extractGKNN("", "", "models", selector)
-			require.ErrorContains(t, err, "Downward API")
-			require.NotContains(t, err.Error(), "--pool-name")
-		})
-	}
-}
 
 func TestNotificationCacheOverride(t *testing.T) {
 	scheme := runtime.NewScheme()

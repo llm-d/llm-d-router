@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package runner
+package engine
 
 import (
 	"fmt"
@@ -44,15 +44,16 @@ type objectiveEntry struct {
 	Priority int32 `json:"priority,omitempty"`
 }
 
-type objectiveSetter interface {
+// ObjectiveSetter stores InferenceObjectives loaded from an objectives file.
+type ObjectiveSetter interface {
 	ObjectiveSet(*apixv1.InferenceObjective)
 }
 
-// loadObjectivesFile stores the objectives in path in ds as InferenceObjectives
+// LoadObjectivesFile stores the objectives in path in ds as InferenceObjectives
 // and returns their priorities. File-discovery mode has no reconciler to do this.
 // Every objective applies to this EPP; there is no pool targeting. An empty path
 // is a no-op.
-func loadObjectivesFile(path string, ds objectiveSetter) (map[int]struct{}, error) {
+func LoadObjectivesFile(path string, ds ObjectiveSetter) (map[int]struct{}, error) {
 	priorities := map[int]struct{}{}
 	if path == "" {
 		return priorities, nil
@@ -91,12 +92,12 @@ func loadObjectivesFile(path string, ds objectiveSetter) (map[int]struct{}, erro
 	return priorities, nil
 }
 
-// provisionObjectiveBands provisions a flow control band for each objective
+// ProvisionObjectiveBands provisions a flow control band for each objective
 // priority before the server starts serving. SubmitDesiredPriorities is applied
 // asynchronously by the processor loop, so a request arriving in that window
 // would find no band and fall back to priority 0. plane is nil when the
 // flowControl feature gate is off.
-func provisionObjectiveBands(plane contracts.PriorityBandControlPlane, priorities map[int]struct{}) {
+func ProvisionObjectiveBands(plane contracts.PriorityBandControlPlane, priorities map[int]struct{}) {
 	if plane == nil || len(priorities) == 0 {
 		return
 	}

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package runner
+package engine
 
 import (
 	"context"
@@ -27,30 +27,48 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
-	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
-func (r *Runner) newRuntimeScheduler(opts *runserver.Options, initial *scheduling.Scheduler) requestcontrol.Scheduler {
-	if !opts.WatchConfigFile {
-		return initial
+// NewRuntimeScheduler wraps initial in a ReloadableScheduler and records its
+// initial generation when watchConfigFile is true. Otherwise it returns
+// initial directly and a nil ReloadableScheduler.
+func NewRuntimeScheduler(watchConfigFile bool, initial *scheduling.Scheduler) (requestcontrol.Scheduler, *scheduling.ReloadableScheduler) {
+	if !watchConfigFile {
+		return initial, nil
 	}
 
 	reloadable := scheduling.NewReloadableScheduler(initial)
-	r.reloadableScheduler = reloadable
 	metrics.RecordConfigGeneration(reloadable.Generation())
-	return reloadable
+	return reloadable, reloadable
 }
 
-func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) error {
+// ConfigReloaderConfig holds the startup configuration snapshot and hooks used
+// to watch a configuration file and hot-reload scheduling profiles.
+type ConfigReloaderConfig struct {
+	ConfigFile          string
+	FeatureGates        []string
+	StartupSourceConfig *configapiv1.EndpointPickerConfig
+	StartupConfigBytes  []byte
+	Profiles            []configapiv1.SchedulingProfile
+	PluginHandle        fwkplugin.Handle
+	Scheduler           *scheduling.ReloadableScheduler
+	DecisionRecorder    *decisionhistory.Recorder
+}
+
+// RunConfigWatcher watches cfg.ConfigFile and replaces cfg.Scheduler when
+// supported scheduling-profile changes are written, until ctx is canceled.
+func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	reloadable := r.reloadableScheduler
-	profiles := append([]configapiv1.SchedulingProfile(nil), r.rawConfig.SchedulingProfiles...)
-	logger := log.FromContext(ctx).WithName("config-reloader").WithValues("path", opts.ConfigFile)
+	reloadable := cfg.Scheduler
+	profiles := append([]configapiv1.SchedulingProfile(nil), cfg.Profiles...)
+	logger := log.FromContext(ctx).WithName("config-reloader").WithValues("path", cfg.ConfigFile)
 	handleAttempt := func(attempt config.FileAttempt) {
 		started := time.Now()
 		if attempt.Err != nil {
@@ -64,7 +82,7 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, r.startupSourceConfig, profiles, r.PluginHandle, opts.FeatureGates...)
+		candidate, schedulerConfig, buildErr := loader.BuildSchedulerForReload(attempt.Content, cfg.StartupSourceConfig, profiles, cfg.PluginHandle, cfg.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {
@@ -78,17 +96,17 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 			return
 		}
 
-		generation := reloadable.Replace(candidate.WithDecisionRecorder(r.decisionRecorder))
+		generation := reloadable.Replace(candidate.WithDecisionRecorder(cfg.DecisionRecorder))
 		metrics.RecordConfigReload("success")
 		metrics.RecordConfigReloadSuccess(generation)
 		logger.Info("config reload completed", "result", "success", "generation", generation,
 			"duration", time.Since(started), "contentHash", hash, "scheduler-config", schedulerConfig)
 	}
-	watcher, err := config.NewFileWatcher(opts.ConfigFile, r.startupConfigBytes, handleAttempt)
+	watcher, err := config.NewFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
 	if err != nil {
 		metrics.RecordConfigReload("watch_error")
 		logger.Error(err, "config file watch setup failed, falling back to polling")
-		watcher = config.NewPollingFileWatcher(opts.ConfigFile, r.startupConfigBytes, handleAttempt)
+		watcher = config.NewPollingFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
 	} else {
 		logger.Info("watching config file for scheduling profile changes")
 	}

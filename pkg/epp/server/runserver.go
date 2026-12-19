@@ -117,7 +117,7 @@ func NewExtProcServerRunner(
 func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	opts := NewOptions()
 	if opts.PoolNamespace == "" {
-		opts.PoolNamespace = DefaultPoolNamespace
+		opts.PoolNamespace = engine.DefaultPoolNamespace
 	}
 	eng := engine.NewWithDependencies(engine.Dependencies{Config: opts.Config})
 	return NewExtProcServerRunner(opts, controller.NewDefaultControllerConfig(), eng)
