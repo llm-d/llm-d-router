@@ -3479,3 +3479,62 @@ func TestProcessor_PoolCapacityMetrics(t *testing.T) {
 			"a detector that does not report capacity records no series")
 	})
 }
+
+// globalUtilizationTestPoolName is the inference pool the global utilization test records
+// under. A unique name isolates the test's series from other tests in the package.
+const globalUtilizationTestPoolName = "global-utilization-gone-pool"
+
+// globalUtilizationValue reads the all-bands capacity utilization gauge for the given metric and
+// globalUtilizationTestPoolName. It returns -1 when the series is absent.
+func globalUtilizationValue(t *testing.T, metric string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "inference_pool" && l.GetValue() == globalUtilizationTestPoolName {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_GlobalCapacityUtilizationGone covers the all-bands utilization gauges when the
+// global capacity goes away, for example the live intake capacity when the pool scales to zero:
+// the series is deleted instead of keeping its last sample.
+func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	h.processor.poolName = globalUtilizationTestPoolName
+	h.addQueue(testFlow)
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100},
+			Band:   contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100},
+		}, nil
+	}
+
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, 0.75, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
+	require.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
+
+	// The global capacity goes away: the gauges must be deleted rather than keep the last sample.
+	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+		return contracts.CapacitySnapshot{
+			Global: contracts.CapacityDimension{Len: 3, ByteSize: 50},
+			Band:   contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 5000},
+		}, nil
+	}
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"),
+		"the request utilization series is deleted when the global request capacity goes away")
+	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"),
+		"the byte utilization series is deleted when the global byte capacity goes away")
+}

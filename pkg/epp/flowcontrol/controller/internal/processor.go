@@ -541,14 +541,20 @@ func (p *Processor) recordCapacityUtilization() {
 		}
 	}
 
-	// All-bands rollup, only when a global capacity is configured.
+	// All-bands rollup, only when a global capacity applies. A limit that goes away (for
+	// example the live intake capacity when the pool scales to zero) must drop its series,
+	// or Prometheus keeps the previous sample indefinitely.
 	if global.CapacityRequests > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationRequests(p.poolName,
 			float64(global.Len)/float64(global.CapacityRequests))
+	} else {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(p.poolName)
 	}
 	if global.CapacityBytes > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationBytes(p.poolName,
 			float64(global.ByteSize)/float64(global.CapacityBytes))
+	} else {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(p.poolName)
 	}
 }
 

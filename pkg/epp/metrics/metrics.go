@@ -959,11 +959,23 @@ func RecordFlowControlGlobalCapacityUtilizationRequests(inferencePool string, ra
 	llmdFlowControlGlobalCapacityUtilizationRequests.WithLabelValues(inferencePool).Set(ratio)
 }
 
+// DeleteFlowControlGlobalCapacityUtilizationRequests removes the all-bands request-count
+// capacity utilization series of a pool, for when no global request capacity applies.
+func DeleteFlowControlGlobalCapacityUtilizationRequests(inferencePool string) {
+	llmdFlowControlGlobalCapacityUtilizationRequests.DeleteLabelValues(inferencePool)
+}
+
 // RecordFlowControlGlobalCapacityUtilizationBytes sets the all-bands byte-size capacity utilization ratio
 // (occupancy/global capacity, 0.0-1.0). Global capacity is optional, so callers only invoke this when one is
 // configured; otherwise no series is emitted rather than a misleading 0.
 func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio float64) {
 	llmdFlowControlGlobalCapacityUtilizationBytes.WithLabelValues(inferencePool).Set(ratio)
+}
+
+// DeleteFlowControlGlobalCapacityUtilizationBytes removes the all-bands byte-size capacity
+// utilization series of a pool, for when no global byte capacity applies.
+func DeleteFlowControlGlobalCapacityUtilizationBytes(inferencePool string) {
+	llmdFlowControlGlobalCapacityUtilizationBytes.DeleteLabelValues(inferencePool)
 }
 
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.

@@ -1376,8 +1376,10 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`
 *   **Description:** Fraction of the global request-count capacity currently occupied across all
-    priority bands (0.0-1.0). Global capacity is optional and unset by default, so this series is
-    emitted only when it is configured — absent, not 0.
+    priority bands (0.0-1.0). A global request capacity applies when `flowControl.maxRequests` is
+    configured or when the live intake capacity is reported (an unset `maxRequests` follows it);
+    without either, the series is absent, not 0, and it is deleted when a previously applied
+    capacity goes away.
 *   **Usage:** The rollup companion to the per-band ratio. It lives in its own metric family so that
     aggregations over the per-band family (`sum`, `max`, `topk`) do not double count or rank against
     the rollup.
@@ -1387,7 +1389,7 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`
 *   **Description:** Byte-size counterpart of `llm_d_epp_flow_control_global_capacity_utilization_requests`,
-    with the same optional-and-omitted-when-unset behaviour.
+    emitted while a global byte capacity is configured and deleted when it goes away.
 *   **Usage:** Shows whether the global byte ceiling, rather than any single band, is what is
     bounding admission.
 
