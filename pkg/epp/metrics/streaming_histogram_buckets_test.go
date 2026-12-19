@@ -24,8 +24,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
-
-	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // Interactive decoding sits in this range, so the defaults are held to a
@@ -231,30 +229,36 @@ func TestIsConfigurableHistogram(t *testing.T) {
 	}
 }
 
-// TestSchedulerE2ESpecMatchesGeneratedDescriptor guards llmdSchedulerE2ELatencySpec
+// TestSchedulerE2ESpecMatchesGeneratedDescriptor guards schedulerE2ELatencyOpts
 // against drifting from zz_generated.scheduler_metrics.go.
 func TestSchedulerE2ESpecMatchesGeneratedDescriptor(t *testing.T) {
-	require.Equal(t, collectorDescString(llmdSchedulerE2ELatency), collectorDescString(llmdSchedulerE2ELatencySpec.new(nil)))
+	require.Equal(t, collectorDescString(llmdSchedulerE2ELatency), collectorDescString(prometheus.NewHistogramVec(schedulerE2ELatencyOpts, nil)))
 }
 
-func TestHistogramSpecsCopyEdges(t *testing.T) {
-	vecEdges := []float64{0.1, 0.2, 0.3}
-	vec := llmdRequestLatenciesSpec.new(vecEdges)
-	vecEdges[1] = 99
-	gotVec := gatherSingle(t, vec, 0.15)
-	require.Equal(t, []float64{0.1, 0.2, 0.3}, bucketEdges(gotVec))
+func TestRegisterHistogramCopiesEdges(t *testing.T) {
+	const testVecName = "llm_d_epp_test_copy_vec"
+	const testHistName = "llm_d_epp_test_copy_hist"
+	t.Cleanup(func() {
+		delete(histogramRebuilders, testVecName)
+		delete(histogramRebuilders, testHistName)
+	})
 
+	var vec *prometheus.HistogramVec
+	registerHistogramVec(&vec, prometheus.HistogramOpts{Subsystem: LLMDRouterEndpointPickerSubsystem, Name: "test_copy_vec"}, requestLabelsWithAPISurface)
+	vecEdges := []float64{0.1, 0.2, 0.3}
+	histogramRebuilders[testVecName](vecEdges)
+	vecEdges[1] = 99
+	require.Equal(t, []float64{0.1, 0.2, 0.3}, bucketEdges(gatherSingle(t, vec, 0.15)))
+
+	var hist prometheus.Histogram
+	registerHistogram(&hist, prometheus.HistogramOpts{Subsystem: LLMDRouterEndpointPickerSubsystem, Name: "test_copy_hist"})
 	histEdges := []float64{0.5, 1.0}
-	hist := extProcStreamDurationSpec.new(histEdges)
+	histogramRebuilders[testHistName](histEdges)
 	histEdges[0] = 99
 	reg := prometheus.NewRegistry()
 	require.NoError(t, reg.Register(hist))
 	hist.Observe(0.75)
-	gotHist := gatherFrom(t, reg)
-	require.Equal(t, []float64{0.5, 1.0}, bucketEdges(gotHist))
-
-	// Ensure kvcache metrics package is also reachable through IsConfigurableHistogram.
-	require.True(t, kvcachemetrics.IsConfigurableHistogram("llm_d_epp_kv_cache_index_lookup_latency_seconds"))
+	require.Equal(t, []float64{0.5, 1.0}, bucketEdges(gatherFrom(t, reg)))
 }
 
 func collectorDescString(c prometheus.Collector) string {

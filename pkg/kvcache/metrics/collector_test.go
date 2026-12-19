@@ -372,9 +372,14 @@ func TestIsConfigurableHistogram(t *testing.T) {
 	}
 }
 
-func TestHistogramSpecCopiesEdges(t *testing.T) {
+func TestRegisterHistogramCopiesEdges(t *testing.T) {
+	const testName = "llm_d_epp_test_copy_hist"
+	t.Cleanup(func() { delete(histogramRebuilders, testName) })
+
+	var h prometheus.Histogram
+	registerHistogram(&h, prometheus.HistogramOpts{Subsystem: routerSubsystem, Name: "test_copy_hist"})
 	edges := []float64{0.001, 0.01, 0.1}
-	h := lookupLatencySpec.new(edges)
+	histogramRebuilders[testName](edges)
 	edges[1] = 99
 
 	reg := prometheus.NewRegistry()

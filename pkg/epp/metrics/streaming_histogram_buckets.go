@@ -118,101 +118,53 @@ func newInterTokenLatencyHistogram(edges []float64) *prometheus.HistogramVec {
 	)
 }
 
-type histogramVecSpec struct {
-	opts   prometheus.HistogramOpts
-	labels []string
-}
+var histogramRebuilders map[string]func([]float64)
 
-func (s histogramVecSpec) fullName() string {
-	return s.opts.Subsystem + "_" + s.opts.Name
-}
-
-func (s histogramVecSpec) new(edges []float64) *prometheus.HistogramVec {
-	opts := s.opts
-	if len(edges) > 0 {
-		opts.Buckets = append([]float64(nil), edges...)
-	}
-	return prometheus.NewHistogramVec(opts, s.labels)
-}
-
-type histogramSpec struct {
-	opts prometheus.HistogramOpts
-}
-
-func (s histogramSpec) fullName() string {
-	return s.opts.Subsystem + "_" + s.opts.Name
-}
-
-func (s histogramSpec) new(edges []float64) prometheus.Histogram {
-	opts := s.opts
-	if len(edges) > 0 {
-		opts.Buckets = append([]float64(nil), edges...)
-	}
-	return prometheus.NewHistogram(opts)
-}
-
-// llmdSchedulerE2ELatencySpec mirrors the generated llmdSchedulerE2ELatency
+// schedulerE2ELatencyOpts mirrors the generated llmdSchedulerE2ELatency
 // definition in zz_generated.scheduler_metrics.go so its buckets can be rebuilt
 // without editing generated code.
-var llmdSchedulerE2ELatencySpec = histogramVecSpec{
-	opts: prometheus.HistogramOpts{
-		Subsystem: LLMDRouterEndpointPickerSubsystem,
-		Name:      "scheduler_e2e_duration_seconds",
-		Help:      metricsutil.HelpMsgWithStability("End-to-end scheduling latency distribution in seconds.", compbasemetrics.ALPHA),
-		Buckets:   []float64{0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1},
-	},
-	labels: []string{},
+var schedulerE2ELatencyOpts = prometheus.HistogramOpts{
+	Subsystem: LLMDRouterEndpointPickerSubsystem,
+	Name:      "scheduler_e2e_duration_seconds",
+	Help:      metricsutil.HelpMsgWithStability("End-to-end scheduling latency distribution in seconds.", compbasemetrics.ALPHA),
+	Buckets:   []float64{0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1},
 }
 
-var histogramRebuilders = map[string]func([]float64){
-	llmdRequestLatenciesSpec.fullName(): func(e []float64) { llmdRequestLatencies = llmdRequestLatenciesSpec.new(e) },
-	llmdRequestSizesSpec.fullName():     func(e []float64) { llmdRequestSizes = llmdRequestSizesSpec.new(e) },
-	llmdResponseSizesSpec.fullName():    func(e []float64) { llmdResponseSizes = llmdResponseSizesSpec.new(e) },
-	llmdInputTokensSpec.fullName():      func(e []float64) { llmdInputTokens = llmdInputTokensSpec.new(e) },
-	llmdOutputTokensSpec.fullName():     func(e []float64) { llmdOutputTokens = llmdOutputTokensSpec.new(e) },
-	llmdPromptCachedTokensSpec.fullName(): func(e []float64) {
-		llmdPromptCachedTokens = llmdPromptCachedTokensSpec.new(e)
-	},
-	llmdNormalizedTimePerOutputTokenSpec.fullName(): func(e []float64) {
-		llmdNormalizedTimePerOutputToken = llmdNormalizedTimePerOutputTokenSpec.new(e)
-	},
-	llmdRequestTTFTSpec.fullName(): func(e []float64) { llmdRequestTTFT = llmdRequestTTFTSpec.new(e) },
-	RequestTPOTMetricName:          func(e []float64) { llmdRequestTPOT = newRequestTPOTHistogram(e) },
-	RequestITLMetricName:           func(e []float64) { llmdInterTokenLatency = newInterTokenLatencyHistogram(e) },
-	llmdSchedulerE2ELatencySpec.fullName(): func(e []float64) {
-		llmdSchedulerE2ELatency = llmdSchedulerE2ELatencySpec.new(e)
-	},
-	llmdPluginProcessingLatenciesSpec.fullName(): func(e []float64) {
-		llmdPluginProcessingLatencies = llmdPluginProcessingLatenciesSpec.new(e)
-	},
-	llmdRequestProcessingLatencySpec.fullName(): func(e []float64) {
-		llmdRequestProcessingLatency = llmdRequestProcessingLatencySpec.new(e)
-	},
-	llmdResponseProcessingLatencySpec.fullName(): func(e []float64) {
-		llmdResponseProcessingLatency = llmdResponseProcessingLatencySpec.new(e)
-	},
-	extProcStreamDurationSpec.fullName(): func(e []float64) { extProcStreamDuration = extProcStreamDurationSpec.new(e) },
-	llmdFlowControlRequestQueueDurationSpec.fullName(): func(e []float64) {
-		llmdFlowControlRequestQueueDuration = llmdFlowControlRequestQueueDurationSpec.new(e)
-	},
-	llmdFlowControlDispatchCycleDurationSpec.fullName(): func(e []float64) {
-		llmdFlowControlDispatchCycleDuration = llmdFlowControlDispatchCycleDurationSpec.new(e)
-	},
-	llmdFlowControlRequestEnqueueDurationSpec.fullName(): func(e []float64) {
-		llmdFlowControlRequestEnqueueDuration = llmdFlowControlRequestEnqueueDurationSpec.new(e)
-	},
-	llmdFlowControlResumedRequestQueueDurationSpec.fullName(): func(e []float64) {
-		llmdFlowControlResumedRequestQueueDuration = llmdFlowControlResumedRequestQueueDurationSpec.new(e)
-	},
-	llmdFlowControlRevocationConfirmationDurationSpec.fullName(): func(e []float64) {
-		llmdFlowControlRevocationConfirmationDuration = llmdFlowControlRevocationConfirmationDurationSpec.new(e)
-	},
-	llmdDataLayerPollDurationSpec.fullName(): func(e []float64) {
-		LlmdDataLayerPollDuration = llmdDataLayerPollDurationSpec.new(e)
-	},
-	llmdCrossReplicaPublishCycleDurationSpec.fullName(): func(e []float64) {
-		LlmdCrossReplicaPublishCycleDuration = llmdCrossReplicaPublishCycleDurationSpec.new(e)
-	},
+func init() {
+	if histogramRebuilders == nil {
+		histogramRebuilders = map[string]func([]float64){}
+	}
+	histogramRebuilders[RequestTPOTMetricName] = func(e []float64) { llmdRequestTPOT = newRequestTPOTHistogram(e) }
+	histogramRebuilders[RequestITLMetricName] = func(e []float64) { llmdInterTokenLatency = newInterTokenLatencyHistogram(e) }
+	histogramRebuilders[schedulerE2ELatencyOpts.Subsystem+"_"+schedulerE2ELatencyOpts.Name] = func(e []float64) {
+		opts := schedulerE2ELatencyOpts
+		opts.Buckets = append([]float64(nil), e...)
+		llmdSchedulerE2ELatency = prometheus.NewHistogramVec(opts, []string{})
+	}
+}
+
+func registerHistogramVec(target **prometheus.HistogramVec, opts prometheus.HistogramOpts, labels []string) {
+	if histogramRebuilders == nil {
+		histogramRebuilders = map[string]func([]float64){}
+	}
+	*target = prometheus.NewHistogramVec(opts, labels)
+	histogramRebuilders[opts.Subsystem+"_"+opts.Name] = func(edges []float64) {
+		o := opts
+		o.Buckets = append([]float64(nil), edges...)
+		*target = prometheus.NewHistogramVec(o, labels)
+	}
+}
+
+func registerHistogram(target *prometheus.Histogram, opts prometheus.HistogramOpts) {
+	if histogramRebuilders == nil {
+		histogramRebuilders = map[string]func([]float64){}
+	}
+	*target = prometheus.NewHistogram(opts)
+	histogramRebuilders[opts.Subsystem+"_"+opts.Name] = func(edges []float64) {
+		o := opts
+		o.Buckets = append([]float64(nil), edges...)
+		*target = prometheus.NewHistogram(o)
+	}
 }
 
 // IsConfigurableHistogram reports whether name is an EPP histogram whose bucket

@@ -169,7 +169,7 @@ func TestValidateMetrics(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateMetrics(tc.cfg)
+			err := ValidateMetrics(tc.cfg)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.EqualError(t, err, tc.wantErr)
@@ -187,7 +187,7 @@ func TestValidateMetrics(t *testing.T) {
 func TestValidateMetricsReportsLaddersInAFixedOrder(t *testing.T) {
 	cfg := metricsConfig([]float64{}, []float64{})
 	for range 32 {
-		err := validateMetrics(cfg)
+		err := ValidateMetrics(cfg)
 		require.Error(t, err)
 		assert.EqualError(t, err, "metrics.requestTPOTBuckets: at least one bucket boundary is required")
 	}
@@ -201,7 +201,7 @@ func TestValidateMetricsHistogramBucketsDeterministicOrder(t *testing.T) {
 		},
 	}}
 	for range 32 {
-		err := validateMetrics(cfg)
+		err := ValidateMetrics(cfg)
 		require.Error(t, err)
 		assert.EqualError(t, err, "metrics.histogramBuckets.llm_d_epp_request_duration_seconds: at least one bucket boundary is required")
 	}

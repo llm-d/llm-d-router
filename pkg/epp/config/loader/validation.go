@@ -71,7 +71,7 @@ func validateConfig(cfg *configapiv1.EndpointPickerConfig) error {
 	if err := validateDataProducers(cfg); err != nil {
 		return fmt.Errorf("data producer validation failed: %w", err)
 	}
-	if err := validateMetrics(cfg); err != nil {
+	if err := ValidateMetrics(cfg); err != nil {
 		return fmt.Errorf("metrics validation failed: %w", err)
 	}
 	if err := validateTrustedCallerAuth(cfg); err != nil {
@@ -101,17 +101,12 @@ func validateTrustedCallerAuth(cfg *configapiv1.EndpointPickerConfig) error {
 	return nil
 }
 
-// ValidateMetrics validates the metrics section of the configuration file.
-func ValidateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
-	return validateMetrics(cfg)
-}
-
-// validateMetrics validates the metrics section of the configuration file. A
+// ValidateMetrics validates the metrics section of the configuration file. A
 // nil ladder on requestTPOTBuckets/requestITLBuckets was left out of the file
 // and keeps its built-in edges; a present one is checked. The ladders and
 // histogramBuckets keys are walked in a fixed order so a file with multiple
 // invalid entries always reports the same one.
-func validateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
+func ValidateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
 	if cfg.Metrics == nil {
 		return nil
 	}

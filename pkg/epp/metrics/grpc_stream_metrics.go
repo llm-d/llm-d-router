@@ -36,16 +36,7 @@ var (
 		},
 	)
 
-	extProcStreamDurationSpec = histogramSpec{
-		opts: prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "extproc_stream_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Duration an ext_proc gRPC stream stays open, in seconds.", compbasemetrics.ALPHA),
-			Buckets:   []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600},
-		},
-	}
-
-	extProcStreamDuration = extProcStreamDurationSpec.new(nil)
+	extProcStreamDuration prometheus.Histogram
 
 	extProcStreamsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -56,6 +47,15 @@ var (
 		[]string{"code"},
 	)
 )
+
+func init() {
+	registerHistogram(&extProcStreamDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "extproc_stream_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Duration an ext_proc gRPC stream stays open, in seconds.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600},
+	})
+}
 
 var registerGRPCStreamMetricsOnce sync.Once
 
