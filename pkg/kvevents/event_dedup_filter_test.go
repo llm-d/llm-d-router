@@ -168,6 +168,22 @@ func TestEventDedupFilter_ReportsHashesReleasedPodWide(t *testing.T) {
 	assert.Empty(t, released)
 }
 
+func TestEventDedupFilter_SharedIndexSuppressesUnknownRemoves(t *testing.T) {
+	f := newEventDedupFilter()
+	f.sharedIndex = true
+	s := gpuScope("pod-a")
+
+	assert.Empty(t, forwarded(f.filterRemove(s, []uint64{42}, false)),
+		"unknown hash must not be forwarded for a shared index")
+
+	f.trackStore(s, []uint64{7})
+	f.trackStore(s, []uint64{7})
+	assert.Empty(t, forwarded(f.filterRemove(s, []uint64{7}, false)),
+		"duplicate store must still suppress the first remove")
+	assert.Equal(t, []uint64{7}, forwarded(f.filterRemove(s, []uint64{7, 42}, false)),
+		"last reference forwards while an unknown hash stays suppressed")
+}
+
 // TestEventDedupFilter_PartialForward verifies a mixed remove forwards only the
 // hashes that are released or unknown, preserving input order.
 func TestEventDedupFilter_PartialForward(t *testing.T) {

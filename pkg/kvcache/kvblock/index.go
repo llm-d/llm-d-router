@@ -163,6 +163,23 @@ type Index interface {
 	Clear(ctx context.Context, podIdentifier string) error
 }
 
+// sharedIndex is implemented by index backends whose entries are visible to
+// other processes using the same store.
+type sharedIndex interface {
+	isShared() bool
+}
+
+// IsSharedIndex reports whether index is backed by a store shared with other
+// processes. A shared index can hold blocks referenced by another process's
+// event stream, so a removal this process cannot count must not be forwarded.
+func IsSharedIndex(index Index) bool {
+	if index == nil {
+		return false
+	}
+	shared, ok := index.(sharedIndex)
+	return ok && shared.isShared()
+}
+
 // KeyType indicates whether a key passed to Evict is an engine key or a request key.
 type KeyType int
 

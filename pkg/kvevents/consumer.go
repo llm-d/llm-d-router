@@ -72,7 +72,7 @@ func NewIndexConsumer(index kvblock.Index, tokenProcessor kvblock.TokenProcessor
 		tokenProcessor: tokenProcessor,
 		groupCatalog:   kvblock.NewGroupCatalog(),
 		cacheFormats:   kvblock.NewCacheFormatCatalog(),
-		dedup:          newEventDedupFilter(),
+		dedup:          newEventDedupFilterForIndex(index),
 		anchors:        newPartialBlockAnchors(),
 	}
 }

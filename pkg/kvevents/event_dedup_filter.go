@@ -17,6 +17,7 @@ package kvevents
 import (
 	"sync"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
@@ -83,9 +84,12 @@ func (s blockScope) podScope() podScope {
 // The filter mirrors the wire event stream rather than the index state: every
 // BlockStored increments the count for its hashes unconditionally (duplicates
 // included), and a BlockRemoved only forwards a hash to the index once its
-// count returns to zero. Removes for never-seen hashes pass through defensively
-// (the index treats an unknown evict as a no-op), and a count never goes
-// negative. The index may independently evict an entry (LRU/cost) without a
+// count returns to zero. For a process-local index, removes for never-seen
+// hashes pass through defensively (the index treats an unknown evict as a
+// no-op). For a shared index they are suppressed, because another process may
+// have counted stores this process never observed and forwarding the remove
+// would delete a block that is still held. A count never goes negative. The
+// index may independently evict an entry (LRU/cost) without a
 // wire remove; that only makes the filter's count an over-estimate, which stays
 // safe because a suppressed or forwarded evict on an already-absent entry is a
 // no-op either way.
@@ -113,10 +117,22 @@ func (s blockScope) podScope() podScope {
 type eventDedupFilter struct {
 	mu   sync.Mutex
 	refs map[string]map[podScope]map[uint64]int // podIdentifier -> scope -> block hash -> reference count
+
+	// sharedIndex suppresses pass-through for removals this process did not
+	// observe. A shared backend can hold a block another process referenced.
+	sharedIndex bool
 }
 
 func newEventDedupFilter() *eventDedupFilter {
 	return &eventDedupFilter{refs: make(map[string]map[podScope]map[uint64]int)}
+}
+
+// newEventDedupFilterForIndex enables shared-index removal handling when the
+// index backend is shared across processes.
+func newEventDedupFilterForIndex(index kvblock.Index) *eventDedupFilter {
+	f := newEventDedupFilter()
+	f.sharedIndex = kvblock.IsSharedIndex(index)
+	return f
 }
 
 // trackStore records one reference for each stored block hash within scope.
@@ -149,10 +165,11 @@ func (f *eventDedupFilter) trackStore(scope blockScope, blockHashes []uint64) {
 
 // filterRemove decrements the reference count for each removed block hash and
 // returns only the hashes that should actually be evicted from the index: a
-// hash is forwarded when its count reaches zero, or when it was never tracked
-// (defensive pass-through). The returned slice preserves the input order and
-// multiplicity. With podWide, the second result holds the hashes whose last
-// reference in any scope of the pod this call released.
+// hash is forwarded when its count reaches zero. Hashes this process never
+// tracked are forwarded for a process-local index and suppressed for a shared
+// index. The returned slice preserves the input order and multiplicity. With
+// podWide, the second result holds the hashes whose last reference in any scope
+// of the pod this call released.
 func (f *eventDedupFilter) filterRemove(
 	scope blockScope, blockHashes []uint64, podWide bool,
 ) (kept, released []uint64) {
@@ -167,6 +184,9 @@ func (f *eventDedupFilter) filterRemove(
 	ps := scope.podScope()
 	counts := pod[ps]
 	if counts == nil {
+		if f.sharedIndex {
+			return nil, nil
+		}
 		return blockHashes, nil // unknown pod or scope -> defensive pass-through
 	}
 	held := len(counts)
@@ -174,7 +194,9 @@ func (f *eventDedupFilter) filterRemove(
 	for _, h := range blockHashes {
 		count, ok := counts[h]
 		if !ok || count <= 0 {
-			kept = append(kept, h) // never tracked -> defensive pass-through
+			if !f.sharedIndex {
+				kept = append(kept, h) // never tracked -> defensive pass-through
+			}
 			continue
 		}
 		count--
