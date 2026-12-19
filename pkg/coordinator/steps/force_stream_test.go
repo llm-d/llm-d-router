@@ -2216,6 +2216,7 @@ func TestKVHandoffReplaySafe(t *testing.T) {
 	for name, want := range map[string]bool{
 		kv.SharedStorage: true,
 		kv.NIXL:          false,
+		kv.MoRIIO:        false,
 		kv.SGLang:        false,
 		kv.Offloading:    false,
 		kv.None:          true,

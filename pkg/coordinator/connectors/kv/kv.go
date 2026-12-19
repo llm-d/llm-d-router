@@ -74,6 +74,8 @@ func Build(name string, params map[string]any) (Connector, error) {
 	switch name {
 	case NIXL:
 		c = nixlKV{}
+	case MoRIIO:
+		c = moriioKV{}
 	case SharedStorage:
 		c = sharedStorageKV{}
 	case SGLang:

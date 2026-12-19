@@ -125,7 +125,7 @@ func writeGatewayVLLMFrames(t *testing.T, w http.ResponseWriter, frames ...*vllm
 }
 
 func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
-	for _, kvName := range []string{kv.NIXL, kv.SharedStorage, kv.Offloading} {
+	for _, kvName := range []string{kv.NIXL, kv.MoRIIO, kv.SharedStorage, kv.Offloading} {
 		t.Run(kvName, func(t *testing.T) {
 			var (
 				mu             sync.Mutex
@@ -173,15 +173,23 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 					}
 
 					var kvOut *structpb.Struct
-					if kvName == kv.NIXL {
-						var sErr error
-						kvOut, sErr = structpb.NewStruct(map[string]any{
+					if kvName == kv.NIXL || kvName == kv.MoRIIO {
+						params := map[string]any{
 							"do_remote_prefill": true,
 							"remote_engine_id":  "eng-prefill-1",
 							"remote_host":       "10.1.2.3",
 							"remote_port":       5557,
 							"remote_block_ids":  []any{11, 12},
-						})
+						}
+						if kvName == kv.MoRIIO {
+							params["remote_handshake_port"] = 6301
+							params["remote_notify_port"] = 61005
+							params["remote_dp_rank"] = 3
+							params["remote_dp_rank_override"] = true
+							params["transfer_id"] = "tx-abc"
+						}
+						var sErr error
+						kvOut, sErr = structpb.NewStruct(params)
 						require.NoError(t, sErr)
 					}
 					prefillDone.Store(true)
@@ -320,6 +328,15 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 			case kv.NIXL:
 				require.Equal(t, true, prefillReq.GetKv().GetKvTransferParams().AsMap()["do_remote_decode"])
 				require.Equal(t, "10.1.2.3", decodeReq.GetKv().GetKvTransferParams().AsMap()["remote_host"])
+			case kv.MoRIIO:
+				require.Equal(t, true, prefillReq.GetKv().GetKvTransferParams().AsMap()["do_remote_decode"])
+				decodeKV := decodeReq.GetKv().GetKvTransferParams().AsMap()
+				require.Equal(t, "10.1.2.3", decodeKV["remote_host"])
+				require.Equal(t, "tx-abc", decodeKV["transfer_id"])
+				require.Equal(t, float64(6301), decodeKV["remote_handshake_port"])
+				require.Equal(t, float64(3), decodeKV["remote_dp_rank"])
+				require.Equal(t, true, decodeKV["do_remote_prefill"])
+				require.Equal(t, false, decodeKV["do_remote_decode"])
 			case kv.SharedStorage:
 				require.Equal(t, map[string]any{
 					"do_remote_decode":  true,
