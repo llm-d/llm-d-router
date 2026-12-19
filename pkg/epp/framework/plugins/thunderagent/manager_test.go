@@ -120,16 +120,21 @@ func TestSweepDropsStaleEmptyEndpoints(t *testing.T) {
 	require.Contains(t, m.endpoints, "default/held")
 }
 
-// A session is new until it has an endpoint and a dispatched turn: a session
-// Pick reserved onto a pod but PreRequest has not bound yet is still new, and
-// so is a paused session whose pod left the pool.
+// A session is new until it has an endpoint and a turn in flight or accepted:
+// a session Pick reserved onto a pod but PreRequest has not bound yet is still
+// new, and so are a session whose only turn the model server rejected and a
+// paused session whose pod left the pool.
 func TestSessionClass(t *testing.T) {
 	m := newSessionManager(testConfig())
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
 
 	s := m.bindLocked("s1", ep)
 	require.Equal(t, classNew, s.class(), "bound, never dispatched")
-	s.turnCount = 1
+	s.turnCount, s.inflightTokens = 1, 100
+	require.Equal(t, classAdmitted, s.class(), "turn in flight")
+	s.inflightTokens = 0
+	require.Equal(t, classNew, s.class(), "only turn rejected")
+	s.committedTokens = 300
 	require.Equal(t, classAdmitted, s.class())
 	s.paused = true
 	require.Equal(t, classPaused, s.class())
@@ -179,8 +184,11 @@ func TestReclaimable(t *testing.T) {
 	s.reservedUntil = later.Add(time.Second)
 	require.False(t, m.reclaimableLocked(s, later), "live reservation")
 	s = idle()
-	s.turnCount = 0
+	s.turnCount, s.committedTokens = 0, 0
 	require.False(t, m.reclaimableLocked(s, later), "never dispatched")
+	s = idle()
+	s.committedTokens = 0
+	require.False(t, m.reclaimableLocked(s, later), "only turn rejected")
 }
 
 // A session with a turn queued is never offered for reclaim, and the
