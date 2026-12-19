@@ -127,8 +127,12 @@ var P2PSourceDecisionDataKey = plugin.NewDataKey("P2PSourceDecisionDataKey", p2p
 // outcome and endpoint_role it recorded in
 // llm_d_epp_p2p_source_decisions_total.
 type P2PSourceDecision struct {
-	Outcome      string
-	EndpointRole string
+	Outcome        string
+	EndpointRole   string
+	PrefillProfile string
+	// EffectiveCachedTokens is the selected peer's prefix less the transfer
+	// cost in prefill tokens. It includes the destination's cached prefix.
+	EffectiveCachedTokens int
 }
 
 // SpeculativeTierKey is the CachedBlocksByTier key for speculative index
