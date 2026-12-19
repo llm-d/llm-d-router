@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -41,6 +44,90 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
+
+func TestSGLangHTTPPrefillResponseErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"upstream_failure", http.StatusServiceUnavailable},
+		{"missing_endpoint", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &http.Transport{}
+			transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(tc.status)
+				return rec.Result(), nil
+			}))
+			step, err := NewPrefillStep(gateway.NewWithTransport(transport, "http://worker"), map[string]any{ParamKVConnector: kv.SGLang})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}}
+			err = step.Execute(t.Context(), req)
+			if err == nil || req.SGLangHTTPPrefillStream != nil {
+				t.Fatalf("unexpected prefill result: %v", err)
+			}
+			var upstream *pipeline.UpstreamError
+			if tc.status != http.StatusOK && (!errors.As(err, &upstream) || upstream.StatusCode != tc.status) {
+				t.Fatalf("expected upstream status %d, got %v", tc.status, err)
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPPrefillGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &http.Transport{}
+		transport.RegisterProtocol("http", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			rec := httptest.NewRecorder()
+			_, _ = io.WriteString(rec, `{"text":"ok"}`)
+			return rec.Result(), nil
+		}))
+		step, err := NewDecodeStep(gateway.NewWithTransport(transport, "http://worker"), map[string]any{ParamKVConnector: kv.SGLang})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prefill, closePrefill := context.WithCancel(t.Context())
+		defer closePrefill()
+		req := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{}, ResponseWriter: httptest.NewRecorder(),
+			SGLangHTTPPrefillStream: pipeline.NewSGLangPrefillStream(closePrefill, context.AfterFunc(ctx, closePrefill)),
+		}
+		if err := step.Execute(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		time.Sleep(sglangPrefillGrace - time.Nanosecond)
+		if prefill.Err() != nil {
+			t.Fatal("prefill closed before grace expired")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if prefill.Err() == nil {
+			t.Fatal("prefill still open after grace expired")
+		}
+	})
+}
+
+func TestSGLangPrefillOversizedLine(t *testing.T) {
+	line := strings.Repeat("x", reqcommon.MaxPrefillResponseBytes+1)
+	err := drainSGLangPrefill(strings.NewReader(line))
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("expected line size error, got %v", err)
+	}
+}
+
+func TestSGLangPrefillMissingDone(t *testing.T) {
+	if err := drainSGLangPrefill(strings.NewReader("data: {}\n\n")); err == nil {
+		t.Fatal("accepted EOF without [DONE]")
+	}
+}
 
 func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	var prefillBody map[string]any
@@ -1547,6 +1634,41 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 				if inPrefill != inDecode || got != want {
 					t.Errorf("%s: prefill has %v (present=%v), decode has %v (present=%v)", field, got, inPrefill, want, inDecode)
 				}
+			}
+		})
+	}
+}
+
+func TestSGLangHTTPPrefillRejectsNonObjectSamplingParams(t *testing.T) {
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{ParamKVConnector: kv.SGLang})
+	if err != nil {
+		t.Fatal(err)
+	}
+	EnableLoopback([]pipeline.Step{step})
+	req := &pipeline.RequestContext{OriginalPath: reqcommon.PathCompletions, Body: map[string]any{reqcommon.FieldPrompt: []int{1}, reqcommon.FieldSamplingParams: "invalid"}}
+	if err := step.Execute(t.Context(), req); !errors.Is(err, pipeline.ErrBadRequest) {
+		t.Fatalf("expected bad request, got %v", err)
+	}
+}
+
+func TestSGLangPrefillEventStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+		status      int
+	}{
+		{"long_line", `{"text":"` + strings.Repeat("x", 1<<20) + `"}`, 0},
+		{"abort", `{"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 400},
+		{"error", `{"error":{"code":422}}`, 422},
+		{"batch", `{"index":0,"meta_info":{"finish_reason":{"type":"abort","status_code":400}}}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := drainSGLangPrefill(strings.NewReader("data: " + tc.event + "\n\ndata: [DONE]\n\n"))
+			if tc.status == 0 && err == nil {
+				return
+			}
+			var upstream *pipeline.UpstreamError
+			if !errors.As(err, &upstream) || upstream.StatusCode != tc.status {
+				t.Fatalf("got %v, want status %d", err, tc.status)
 			}
 		})
 	}

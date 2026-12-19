@@ -234,6 +234,36 @@ completions prompt is already a token array). See
 | Config | [pkg/coordinator/config/](../pkg/coordinator/config/) | Viper-backed YAML + env loader. |
 | Entrypoint | [cmd/coordinator/](../cmd/coordinator/) | Wires config to the pipeline: builds each step, merges connector defaults, injects the gateway client. |
 
+### Pod-local SGLang frontend
+
+Set `server.loopback.engine: sglang` and `pipeline.worker_protocol: http`.
+Run `sgl-router` as a separate frontend in the same pod and configure it to
+use the coordinator callback listener as its worker. Use distinct nonzero
+ports on `127.0.0.1` for the frontend
+(`frontend_addr`) and its [HTTP callback](api-routing.md#client-http-paths)
+(`callback_addr`). Only public requests increment request counters.
+
+Configure one `prefill` step immediately followed by one terminal `decode` step, both
+with `kv-sglang`. SGLang Loopback rejects `conditional-decode` and `async-broker`
+at startup. Prefill streams concurrently with decode. The coordinator passes
+the prefill endpoint and rank to decode and cancels both legs on abort.
+
+The gateway must route `/model_info`, `/server_info`, and `/health_generate`
+to an HTTP decode worker. The worker must return a nonempty `served_model_name`
+in `/model_info` and a boolean `incremental_streaming_output` in `/server_info`.
+
+**Media URLs.** The coordinator forwards media URLs in chat requests to
+`sgl-router` as-is. The `replace-media-urls` validation and download
+restrictions do not apply. The frontend and workers enforce their own media
+fetching policies. If you require coordinator media controls, keep SGLang
+loopback disabled for media traffic.
+
+**Cancellation.** `POST /abort_request` cancels only matching callbacks
+already registered with the coordinator. An abort that arrives while the
+`POST /generate` body is still uploading returns HTTP 200 without affecting
+that request. To cancel the upload, the frontend must close the callback
+connection.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
@@ -627,7 +657,7 @@ to and including v1.1.0 accept only 412.
 `conditional-decode` is not supported with `kv-sglang`. The step sends the decode
 request without bootstrap fields, and an SGLang decode server rejects such a request
 with HTTP 400 instead of serving it. When the router forwards the request (the gate
-does not answer 204), the client gets that error. The coordinator does not reject the
+does not answer 204), the client gets that error. Outside SGLang Loopback, the coordinator accepts the
 combination at startup. When `kv_connector` is `kv-sglang`, leave the step out and keep
 the `prefill` step. Every request then runs remote prefill and a KV transfer, including
 short or already-cached prompts.
