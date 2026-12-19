@@ -100,6 +100,7 @@ const (
 	FieldIncludeUsage         = "include_usage"          // stream_options field: emit a final usage-only frame
 	FieldContinuousUsageStats = "continuous_usage_stats" // stream_options field: vLLM emits usage on every frame
 	FieldEcho                 = "echo"
+	FieldSuffix               = "suffix"
 	FieldTruncatePromptTokens = "truncate_prompt_tokens" //#nosec G101 -- request field name, not a credential
 	FieldTruncationSide       = "truncation_side"
 	FieldAddSpecialTokens     = "add_special_tokens"

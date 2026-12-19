@@ -545,6 +545,144 @@ func TestDecodeStep_CompletionsFormat_RewritesPromptAndTopLevelKV(t *testing.T) 
 	}
 }
 
+func TestDecodeStep_CompletionsPrompt_PreservesOrForwardsWireJSON(t *testing.T) {
+	for _, tc := range wireCompletionsPromptCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Errorf("unmarshal request body: %v", err)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"text": "ok"}}})
+			}))
+			defer server.Close()
+
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{})
+			require.NoError(t, err)
+
+			body := map[string]any{"model": "test-model", reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-compl-echo",
+				OriginalPath:     reqcommon.PathCompletions,
+				Model:            "test-model",
+				TokenIDs:         tc.tokens,
+				KVTransferParams: map[string]any{},
+				Body:             body,
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+
+			require.NoError(t, step.Execute(t.Context(), reqCtx))
+			if tc.wantForward {
+				want := make([]any, len(tc.tokens))
+				for i, tok := range tc.tokens {
+					want[i] = float64(tok)
+				}
+				require.Equal(t, want, parsed[reqcommon.FieldPrompt])
+				return
+			}
+			require.Equal(t, tc.prompt, parsed[reqcommon.FieldPrompt])
+		})
+	}
+}
+
+func TestDecodeStep_CompletionsPrompt_MalformedRawFieldPreservesPrompt(t *testing.T) {
+	for _, tc := range completionsPromptCases() {
+		if !tc.invalidWireJSON {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			step, err := NewDecodeStep(gateway.New(config.GatewayConfig{Address: "http://unused"}), map[string]any{})
+			require.NoError(t, err)
+
+			body := map[string]any{"model": "test-model", reqcommon.FieldPrompt: tc.prompt}
+			maps.Copy(body, tc.extra)
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "req-compl-malformed",
+				OriginalPath:     reqcommon.PathCompletions,
+				Model:            "test-model",
+				TokenIDs:         tc.tokens,
+				KVTransferParams: map[string]any{},
+				Body:             body,
+			}
+
+			require.NoError(t, step.(*DecodeStep).prepareDecodeBody(t.Context(), reqCtx))
+			require.Equal(t, tc.prompt, reqCtx.Body[reqcommon.FieldPrompt])
+		})
+	}
+}
+
+func TestCompletionsEcho_RenderConditionalPrefillDecode(t *testing.T) {
+	wantTokens := []uint32{1, 2345, 6789}
+	wantTokensWire := []any{float64(1), float64(2345), float64(6789)}
+
+	renderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != reqcommon.PathCompletions+"/render" {
+			t.Errorf("render path = %s, want %s/render", r.URL.Path, reqcommon.PathCompletions)
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"token_ids": wantTokens}})
+	}))
+	defer renderSrv.Close()
+
+	var condBody, prefillBody, decodeBody map[string]any
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var parsed map[string]any
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Errorf("unmarshal body for phase %q: %v", r.Header.Get(reqcommon.EPPProfileHeaderKey), err)
+		}
+		switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+		case gateway.PhaseDecode:
+			if r.Header.Get("Prefer") == "if-available" {
+				condBody = parsed
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			decodeBody = parsed
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"text": "ok"}}})
+		case gateway.PhasePrefill:
+			prefillBody = parsed
+			_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{"block_id": "b1"}})
+		default:
+			t.Errorf("unexpected phase header: %q", r.Header.Get(reqcommon.EPPProfileHeaderKey))
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer gwSrv.Close()
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gwSrv.URL})
+	renderStep, err := NewRenderStep(nil, map[string]any{"address": renderSrv.URL})
+	require.NoError(t, err)
+	condStep, err := NewConditionalDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+	prefillStep, err := NewPrefillStep(gwClient, nil)
+	require.NoError(t, err)
+	decodeStep, err := NewDecodeStep(gwClient, nil)
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:      "req-compl-chain",
+		OriginalPath:   reqcommon.PathCompletions,
+		Model:          "test-model",
+		Body:           map[string]any{"model": "test-model", reqcommon.FieldPrompt: "Hello", reqcommon.FieldEcho: true},
+		ResponseWriter: httptest.NewRecorder(),
+	}
+
+	require.NoError(t, renderStep.Execute(t.Context(), reqCtx))
+	require.Equal(t, wantTokens, reqCtx.TokenIDs)
+	require.Equal(t, "Hello", reqCtx.Body[reqcommon.FieldPrompt])
+
+	require.NoError(t, condStep.Execute(t.Context(), reqCtx))
+	require.Equal(t, "Hello", condBody[reqcommon.FieldPrompt])
+
+	require.NoError(t, prefillStep.Execute(t.Context(), reqCtx))
+	require.Equal(t, wantTokensWire, prefillBody[reqcommon.FieldPrompt])
+
+	require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
+	require.Equal(t, "Hello", decodeBody[reqcommon.FieldPrompt])
+}
+
 // TestDecodeStep_PromptTokenIDsInKVParams verifies that with
 // forward_prompt_token_ids set, chat-shaped decode requests carry the rendered
 // token ids in kv_transfer_params.prompt_token_ids, except for multimodal

@@ -251,7 +251,7 @@ func (s *ConditionalDecodeStep) prepareBody(reqCtx *pipeline.RequestContext) (ma
 			body[reqcommon.FieldKVTransferParams] = map[string]any{reqcommon.FieldPromptTokenIDs: reqCtx.TokenIDs}
 		}
 	case reqcommon.APITypeCompletions:
-		if len(reqCtx.TokenIDs) > 0 {
+		if forwardsCompletionsTokenIDs(reqCtx) {
 			body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
 	case reqcommon.APITypeVLLMGenerate:
