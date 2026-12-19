@@ -183,14 +183,18 @@ func (p *RequestEvictor) EvictN(ctx context.Context, n int, priorityBound int) (
 	evicted := make([]string, 0, n)
 
 	for range n {
-		item := p.queue.PopIfBelow(priorityBound)
+		// Marking the request as an eviction victim under the queue lock closes the
+		// window in which the stream could terminate between the pop and the mark:
+		// the completion path removes the queue entry and then consumes the marker,
+		// so either it runs before the pop (nothing to consume) or it observes the
+		// marker set here. Marking after PopIfBelow returned left a window in which
+		// cleanupRequest found no marker, and the request's confirmation then never
+		// arrived, holding the reclamation gate closed until the confirmation timeout.
+		item := p.queue.PopIfBelow(priorityBound, p.markPendingEviction)
 		if item == nil {
 			break
 		}
 
-		// Mark before the eviction signal is sent so that cleanupRequest observes the marker no matter
-		// how quickly the stream terminates.
-		p.markPendingEviction(item.RequestID)
 		if err := p.evictor.Evict(ctx, item); err != nil {
 			logger.Error(err, "Failed to evict request, re-tracking", "requestID", item.RequestID, "targetURL", item.TargetURL)
 			p.unmarkPendingEviction(item.RequestID)
