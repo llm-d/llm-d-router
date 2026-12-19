@@ -134,6 +134,18 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 // parent resolves to no position on the canonical hash chain.
 const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
 
+// reasonUnresolvedMisalignedParent labels a skipped store whose engine blocks
+// are larger than the canonical block and not a multiple of it, and whose
+// parent ends inside a canonical block or was itself skipped.
+const reasonUnresolvedMisalignedParent = "unresolved_misaligned_parent"
+
+// misalignedStore reports whether ev's engine blocks are larger than the
+// canonical block and not a multiple of it.
+func misalignedStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
+	size := engineBlockSize(ev)
+	return size > canonicalBlockSize && size%canonicalBlockSize != 0
+}
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -337,6 +349,32 @@ type Pool struct {
 	// loggedUnknownTags holds the tag label values already logged, so each
 	// is logged once per pool.
 	loggedUnknownTags sync.Map
+	// loggedSkippedStores holds the skippedStoreLogKey values already
+	// logged, so each skip reason and engine block size is logged once per
+	// pool.
+	loggedSkippedStores sync.Map
+}
+
+// skippedStoreLogKey names a skip reason and the engine block size of the
+// store it skipped.
+type skippedStoreLogKey struct {
+	reason          string
+	engineBlockSize int
+}
+
+// logSkippedStoreOnce logs the first store skipped for reason with a given
+// engine block size at the default level. The skip counter alone does not
+// tell an operator that the canonical block size does not fit the engine.
+func (p *Pool) logSkippedStoreOnce(ctx context.Context, reason string, ev *BlockStoredEvent, podIdentifier string) {
+	size := engineBlockSize(ev)
+	if _, logged := p.loggedSkippedStores.LoadOrStore(skippedStoreLogKey{reason, size}, struct{}{}); logged {
+		return
+	}
+	log.FromContext(ctx).Info("Skipping KV cache stores chained on a block that ends inside a canonical block",
+		"reason", reason,
+		"engineBlockSize", size,
+		"canonicalBlockSize", p.tokenProcessor.BlockSize(),
+		"podIdentifier", podIdentifier)
 }
 
 // NewPool creates a Pool with a sharded worker setup.
@@ -1233,14 +1271,25 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Engine blocks smaller than the canonical block that end mid
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
-					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
+					// A larger engine block that ends mid canonical block names no
+					// request key either: its child would be hashed from the wrong
+					// offset.
+					reason := ""
+					switch {
+					case subCanonicalStore(ev, p.tokenProcessor.BlockSize()):
+						reason = reasonUnresolvedSubCanonicalParent
+					case misalignedStore(ev, p.tokenProcessor.BlockSize()):
+						reason = reasonUnresolvedMisalignedParent
+					}
+					if reason != "" {
 						metrics.KVEventStoresSkipped.WithLabelValues(
-							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+							cacheKindLabel(specKind), reason).Inc()
+						p.logSkippedStoreOnce(ctx, reason, ev, podIdentifier)
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
-							"reason", reasonUnresolvedSubCanonicalParent,
+							"reason", reason,
 							"parentHash", ev.ParentHash,
 							"parentEngineKey", parentEngineKey,
 							"numTokens", len(ev.Tokens),
@@ -1348,7 +1397,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 
 			// Index.Add infers the engine->request mapping from the ratio of
 			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many), and
-			// needs the block sizes to place the canonical block boundaries.
+			// needs the block sizes to place the canonical block boundaries and
+			// to map larger, misaligned engine blocks by token position.
 			engineKeys = coveredEngineKeys(ev, engineKeys, len(requestKeys), format.BlockSize)
 			geometry := kvblock.EngineGeometry{
 				BlockSize:          engineBlockSize(ev),

@@ -54,7 +54,7 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 		if rng.Intn(2) == 0 {
 			cbs := 2 + rng.Intn(64)
 			geometry = []EngineGeometry{{
-				BlockSize:          1 + rng.Intn(cbs-1),
+				BlockSize:          1 + rng.Intn(3*cbs),
 				CanonicalBlockSize: cbs,
 			}}
 		}
