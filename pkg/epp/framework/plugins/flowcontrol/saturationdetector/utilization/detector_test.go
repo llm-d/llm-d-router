@@ -395,6 +395,15 @@ func withInFlightLoad(e fwkdl.Endpoint, requests int64) fwkdl.Endpoint {
 	return e
 }
 
+// withKVGrowth gives the endpoint a KV cache of 100 blocks of 16 tokens and attaches the growth
+// an inflight-load-producer would project for it.
+func withKVGrowth(e fwksched.Endpoint, tokens int64) fwksched.Endpoint {
+	e.GetMetrics().CacheBlockSize = 16
+	e.GetMetrics().CacheNumBlocks = 100
+	e.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{KVGrowthTokens: tokens})
+	return e
+}
+
 func TestDetector_Saturation_ScrapeLagCredit(t *testing.T) {
 	t.Parallel()
 
@@ -444,6 +453,115 @@ func TestDetector_Saturation_ScrapeLagCredit(t *testing.T) {
 	partial := []fwkdl.Endpoint{withInFlightLoad(pod(1, 2), 4)}
 	require.InDelta(t, 2.0/3.0, detector.Saturation(ctx, partial), 1e-4,
 		"only unobserved in-flight credited, running not double-counted")
+}
+
+func TestDetector_Saturation_KVGrowth(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Now()
+	detector := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Hour,
+	}, logr.Discard())
+
+	// Each endpoint is half full and the scrape shows both requests its InFlightLoad tracks, so
+	// the queue term is zero and the measured KV term is 0.5 / 0.8.
+	tests := []struct {
+		name      string
+		blockSize int
+		numBlocks int
+		load      attrconcurrency.InFlightLoad
+		want      float64
+	}{
+		{
+			name:      "no_growth_published",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, Tokens: 400},
+			want: 0.625,
+		},
+		{
+			// 0.5 + 100/1600 = 0.5625 is below the measured term.
+			name:      "projection_below_measured_term",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 100},
+			want: 0.625,
+		},
+		{
+			// 0.5 + 600/1600. The in-flight tokens are not added.
+			name:      "projection_above_measured_term",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, Tokens: 400, KVGrowthTokens: 600},
+			want: 0.875,
+		},
+		{
+			// 0.5 + 900/1600.
+			name:      "projection_above_capacity",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 900},
+			want: 1.0625,
+		},
+		{
+			name:      "no_block_count",
+			blockSize: 16, numBlocks: 0,
+			load: attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 900},
+			want: 0.625,
+		},
+		{
+			name:      "no_block_size",
+			blockSize: 0, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 900},
+			want: 0.625,
+		},
+		{
+			name:      "negative_block_size_and_count",
+			blockSize: -16, numBlocks: -100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 900},
+			want: 0.625,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics := fwkdl.NewMetrics()
+			metrics.RunningRequestsSize = 2
+			metrics.KVCacheUsagePercent = 0.5
+			metrics.CacheBlockSize = tc.blockSize
+			metrics.CacheNumBlocks = tc.numBlocks
+			metrics.UpdateTime = baseTime
+			e := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "pod1", Namespace: "ns1"}}, metrics)
+			e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &tc.load)
+			require.InDelta(t, tc.want, detector.Saturation(t.Context(), []fwkdl.Endpoint{e}), 1e-9)
+		})
+	}
+}
+
+func TestDetector_Saturation_KVGrowthWithoutCapacityIsLogged(t *testing.T) {
+	t.Parallel()
+
+	sink := &warnCountingSink{match: "reports no KV cache capacity"}
+	detector := NewDetector("test-detector", Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Hour,
+	}, logr.New(sink))
+
+	pod := func(numBlocks int, growth int64) []fwkdl.Endpoint {
+		e := makePodMetric("pod1", 0, 0.5, time.Now())
+		e.GetMetrics().CacheBlockSize = 16
+		e.GetMetrics().CacheNumBlocks = numBlocks
+		e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{KVGrowthTokens: growth})
+		return []fwkdl.Endpoint{e}
+	}
+
+	detector.Saturation(t.Context(), pod(100, 900))
+	require.Zero(t, sink.warnings, "no log while the projection is applied")
+	detector.Saturation(t.Context(), pod(0, 0))
+	require.Zero(t, sink.warnings, "no log while no growth is projected")
+	for range 2 {
+		detector.Saturation(t.Context(), pod(0, 900))
+	}
+	require.Equal(t, 1, sink.warnings, "the second evaluation falls inside the log interval")
 }
 
 func TestDetector_Filter(t *testing.T) {
@@ -521,6 +639,25 @@ func TestDetector_Filter(t *testing.T) {
 				makeSchedulingEndpoint("pod2", 1, 0.1, baseTime),
 			},
 			wantLen: 1,
+		},
+		{
+			name: "projected_kv_usage_at_capacity",
+			endpoints: []fwksched.Endpoint{
+				// Pod1 (Over): KV=0.5 passes, but 0.5 + 800/1600 = 1.0.
+				withKVGrowth(makeSchedulingEndpoint("pod1", 1, 0.5, baseTime), 800),
+				// Pod2 (OK): KV=0.5, no projection.
+				makeSchedulingEndpoint("pod2", 1, 0.5, baseTime),
+			},
+			wantLen: 1,
+		},
+		{
+			name: "projected_kv_usage_below_capacity",
+			endpoints: []fwksched.Endpoint{
+				// Pod1 (OK): 0.5 + 799/1600 < 1.0. The 0.96 KV limit applies to the measured 0.5.
+				withKVGrowth(makeSchedulingEndpoint("pod1", 1, 0.5, baseTime), 799),
+				makeSchedulingEndpoint("pod2", 1, 0.5, baseTime),
+			},
+			wantLen: 2,
 		},
 		{
 			name: "Pass - all stale (Fail open at pool level)",
@@ -757,8 +894,9 @@ func TestDetector_StaleEndpointObservabilityIgnore(t *testing.T) {
 		"the stale endpoint gauge must record under the ignore policy too")
 }
 
-// warnCountingSink records how many Info messages mention the staleness warning.
+// warnCountingSink records how many Info messages contain match.
 type warnCountingSink struct {
+	match    string
 	warnings int
 }
 
@@ -769,7 +907,7 @@ func (s *warnCountingSink) WithValues(...any) logr.LogSink { return s }
 func (s *warnCountingSink) WithName(string) logr.LogSink   { return s }
 
 func (s *warnCountingSink) Info(_ int, msg string, _ ...any) {
-	if strings.Contains(msg, "refresh-metrics-interval exceeds metricsStalenessThreshold") {
+	if strings.Contains(msg, s.match) {
 		s.warnings++
 	}
 }
@@ -793,7 +931,7 @@ func TestUtilizationDetectorFactory_StalenessWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			sink := &warnCountingSink{}
+			sink := &warnCountingSink{match: "refresh-metrics-interval exceeds metricsStalenessThreshold"}
 			ctx := log.IntoContext(context.Background(), logr.New(sink))
 			handle := fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithRefreshMetricsInterval(tc.refreshInterval))
 

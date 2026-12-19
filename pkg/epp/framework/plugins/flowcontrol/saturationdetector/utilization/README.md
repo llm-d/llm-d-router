@@ -16,7 +16,7 @@ The detector implements the `SaturationDetector` interface to provide a utilizat
 
 It relies on a "roofline model", evaluating both the queue depth and the KV cache utilization to find the most constrained resource for a given endpoint:
 
-    EndpointScore = max(QueueDepth / QueueThreshold, KVCacheUsage / KVCacheThreshold)
+    EndpointScore = max(QueueDepth / QueueThreshold, KVCacheUsage / KVCacheThreshold, ProjectedKVCacheUsage)
 
 The global pool saturation is the average of the endpoint scores:
 
@@ -58,13 +58,24 @@ The correction rests on these assumptions:
 - **`RunningRequestsSize` must be populated.** The subtraction of running requests is only sound when the metrics mapping defines `runningRequestsSpec` (defaults exist for vLLM and SGLang). A custom mapping without it leaves `RunningRequestsSize` at 0, and the credit over-counts by the running count.
 - **In-flight view across EPP replicas.** `WaitingQueueSize + RunningRequestsSize` is engine-global. When a cross-replica syncer is configured and the producer's `syncCrossReplicaState` is true (the default), `InFlightRequests` is the sum over all EPP replicas, so the correction holds with multiple replicas. Without a syncer, or with `syncCrossReplicaState: false`, each replica sees only its own requests, the credit floors at 0, and the compensation is lost.
 
+**Projected KV cache growth:** `KVCacheUsage` is the usage at the last scrape, and a running sequence takes more blocks as it decodes. Requests dispatched while the cache reads low can fill it later, and the engine then preempts running sequences. When the `inflight-load-producer` sets `kvGrowthMaxOutputTokens`, the score also covers what the running requests can still take:
+
+    ProjectedKVCacheUsage = KVCacheUsage + KVGrowthTokens / KVCacheCapacity
+
+- `KVGrowthTokens` is the producer's [KV cache growth](../../../requesthandling/dataproducer/inflightload/README.md) for the endpoint. Like `InFlightRequests`, it covers other EPP replicas' requests only when the producer's state is synced across replicas.
+- `KVCacheCapacity` is the scraped block count times the block size (`cacheInfoSpec`, or `cacheBlockSizeSpec` and `cacheNumBlocksSpec`, in the metrics mapping).
+
+The term is compared with the whole cache: it reaches 1.0 when the projected need equals the capacity, whatever `kvCacheUtilThreshold` is. It is zero for an endpoint with no projected growth. It is also zero for an endpoint whose capacity is not scraped, which the detector logs at most once every 30 seconds.
+
+`KVGrowthTokens` is the growth beyond what the running requests hold, so a request's prompt enters the term through `KVCacheUsage`. Until a scrape shows the prompt of a dispatched request in `KVCacheUsage`, the term leaves out that prompt's uncached tokens.
+
 ### Role in Scheduling (The Traffic Shaper)
 The detector implements the `Filter` interface to protect individual endpoints. It removes endpoints from candidate lists if their telemetry is stale, or if they exceed specific safety limits:
 
     MaxQueueLimit = QueueThreshold * (1 + Headroom)
     MaxKVCacheLimit = min(1.0, KVCacheThreshold * (1 + Headroom))
 
-The queue depth compared against `MaxQueueLimit` includes the scrape-lag credit.
+The queue depth compared against `MaxQueueLimit` includes the scrape-lag credit. An endpoint whose `ProjectedKVCacheUsage` reaches 1.0 is also removed; `Headroom` does not apply to it.
 
 This approach allows the Flow Controller to manage average pool load, while the Scheduler retains the flexibility to burst above ideal targets (the "Headroom") to satisfy affinity or scoring objectives.
 
@@ -76,9 +87,10 @@ The plugin consumes standard metrics from endpoints:
 - `WaitingQueueSize` (Queue depth metric).
 - `RunningRequestsSize` (Running requests metric, used by the scrape-lag credit).
 - `KVCacheUsagePercent` (KV cache utilization metric).
+- `CacheBlockSize` and `CacheNumBlocks` (KV cache capacity, used by the projected KV cache growth).
 - `UpdateTime` (Timestamp used to calculate metric staleness).
 
-It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit.
+It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth.
 
 ## Configuration
 
@@ -89,7 +101,7 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `metricsStalenessThreshold` (`string` / duration): Maximum age of metrics before an endpoint is considered stale. How stale endpoints are scored is controlled by `stalenessPolicy`. Must be > 0. (Default: `"200ms"`)
 - `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average. (Default: `"saturated"`)
 - `headroom` (`float64`): Allowed burst capacity above the ideal thresholds, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)
-- `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` whose `InFlightLoad` attribute supplies the scrape-lag credit. Empty selects the default producer. (Default: `""`)
+- `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` whose `InFlightLoad` attribute supplies the scrape-lag credit and the projected KV cache growth. Empty selects the default producer. (Default: `""`)
 
 ## Trade-offs
 
