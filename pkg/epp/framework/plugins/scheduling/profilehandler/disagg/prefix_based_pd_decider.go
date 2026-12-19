@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -224,6 +225,10 @@ func (d *PrefixBasedPDDecider) conditionalDecodeDecision(ctx context.Context, re
 // Fails soft: any read failure is logged and returns false so scheduling
 // falls back to the decode-only path.
 func (d *PrefixBasedPDDecider) disaggregate(ctx context.Context, request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) bool {
+	if decodeSkipsExternalKV(request) {
+		log.FromContext(ctx).V(logging.DEBUG).Info("Decode computes the whole prompt, disaggregation not required")
+		return false
+	}
 	needs, err := d.needsRemotePrefill(ctx, request, endpoint)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "prefix decider: error evaluating disaggregation, decode only")
@@ -296,6 +301,20 @@ func (d *PrefixBasedPDDecider) computeNeedsRemotePrefill(ctx context.Context, re
 		"hitPrefixTokens", hitPrefixTokens, "inputTokens", inputTokens,
 		"nonCachedTokens", nonCachedTokens, "threshold", d.config.NonCachedTokens)
 	return nonCachedTokens >= d.config.NonCachedTokens, nil
+}
+
+// decodeSkipsExternalKV reports whether the decode engine would compute the
+// whole prompt of the request and leave the KV a prefill pod transfers unused.
+func decodeSkipsExternalKV(request *scheduling.InferenceRequest) bool {
+	if request == nil || request.Body == nil {
+		return false
+	}
+	payload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	apiType, ok := reqcommon.MatchAPIType(inferencePath(request))
+	return ok && reqcommon.SkipsExternalKV(payload, apiType)
 }
 
 // getUserInputLenInTokens returns the token count carried on the request.

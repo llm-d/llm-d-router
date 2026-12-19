@@ -173,6 +173,10 @@ const (
 	FieldThinking              = "thinking" // Anthropic Messages thinking config
 	FieldChatTemplateThinking  = "thinking" // chat_template_kwargs reasoning switch (DeepSeek, Granite templates)
 
+	// FieldSkipReadingPrefixCache is the vLLM sampling_params field that sets
+	// whether the engine reads its prefix cache and KV connector hits.
+	FieldSkipReadingPrefixCache = "skip_reading_prefix_cache"
+
 	// SGLang bootstrap coordination fields, carried inside kv_transfer_params.
 	// The prefill pod echoes them back so the decode pod can open the bootstrap
 	// channel to it.
