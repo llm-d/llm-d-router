@@ -48,22 +48,27 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 		e := 1 + rng.Intn(48)
 		r := 1 + rng.Intn(48)
 		engineKeys := distinctKeys(rng, e)
-		requestKeys := distinctKeys(rng, r)
 
 		var geometry []EngineGeometry
 		if rng.Intn(2) == 0 {
 			cbs := 2 + rng.Intn(64)
+			blockSize := cbs + rng.Intn(2*cbs)
+			offset := rng.Intn(cbs)
+			r = (offset + e*blockSize) / cbs
 			geometry = []EngineGeometry{{
-				BlockSize:          1 + rng.Intn(cbs-1),
+				BlockSize:          blockSize,
 				CanonicalBlockSize: cbs,
+				TokenOffset:        offset,
 			}}
 		}
+		requestKeys := distinctKeys(rng, r)
 
-		want := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		want, err := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		require.NoError(t, err)
 
 		idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
 		require.NoError(t, err)
-		idx.setEngineMappings(engineKeys, requestKeys, geometry...)
+		require.NoError(t, idx.setEngineMappings(engineKeys, requestKeys, geometry...))
 
 		require.Equal(t, len(want), idx.engineToRequestKeys.Len(),
 			"iter %d: e=%d r=%d", iter, e, r)
@@ -74,28 +79,48 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 		}
 	}
 
-	// A present-but-invalid geometry must match the map build too:
-	// endsCanonicalBlock falls back to its count-ratio test and the
-	// boundary correction does not apply.
-	for _, sizes := range []EngineGeometry{
-		{BlockSize: 16, CanonicalBlockSize: 16}, // not smaller than canonical
-		{BlockSize: 0, CanonicalBlockSize: 16},  // zero engine block
+	for _, tt := range []struct {
+		geometry EngineGeometry
+		engine   int
+		request  int
+	}{
+		{geometry: EngineGeometry{BlockSize: 16, CanonicalBlockSize: 64}, engine: 4, request: 1},
+		{geometry: EngineGeometry{BlockSize: 24, CanonicalBlockSize: 64}, engine: 8, request: 3},
+		{geometry: EngineGeometry{BlockSize: 128, CanonicalBlockSize: 64}, engine: 2, request: 4},
+		{geometry: EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64}, engine: 4, request: 33},
+		{geometry: EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 16}, engine: 1, request: 8},
+		{geometry: EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 48}, engine: 1, request: 9},
 	} {
-		for _, count := range [][2]int{{8, 2}, {5, 3}, {3, 7}} {
-			engineKeys := distinctKeys(rng, count[0])
-			requestKeys := distinctKeys(rng, count[1])
-			want := engineToRequestMapping(engineKeys, requestKeys, sizes)
-			idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
-			require.NoError(t, err)
-			idx.setEngineMappings(engineKeys, requestKeys, sizes)
-			for ek, wantRks := range want {
-				gotRks, ok := idx.engineToRequestKeys.Peek(ek)
-				require.True(t, ok)
-				require.Equal(t, wantRks, gotRks, "invalid geometry %v e=%d r=%d",
-					sizes, count[0], count[1])
-			}
+		engineKeys := distinctKeys(rng, tt.engine)
+		requestKeys := distinctKeys(rng, tt.request)
+		want, err := engineToRequestMapping(engineKeys, requestKeys, tt.geometry)
+		require.NoError(t, err)
+		idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
+		require.NoError(t, err)
+		require.NoError(t, idx.setEngineMappings(engineKeys, requestKeys, tt.geometry))
+		for ek, wantRks := range want {
+			gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+			require.True(t, ok)
+			require.Equal(t, wantRks, gotRks, "geometry %v engine key %s", tt.geometry, ek)
 		}
 	}
+
+	geometry := EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 16}
+	engineKeys := distinctKeys(rng, 1)
+	requestKeys := distinctKeys(rng, 8)
+	want, err := engineToRequestMapping(engineKeys, requestKeys, geometry)
+	require.NoError(t, err)
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
+	require.NoError(t, err)
+	require.NoError(t, idx.setEngineMappings(engineKeys, requestKeys, geometry))
+	for ek, wantRks := range want {
+		gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+		require.True(t, ok)
+		require.Equal(t, wantRks, gotRks)
+	}
+
+	_, err = engineToRequestMapping(engineKeys, requestKeys[:7], geometry)
+	require.Error(t, err, "inconsistent token geometry must not fall back to ratio mapping")
 }
 
 // TestSetEngineMappingsIndependentOfCallerBuffer requires the stored mappings
@@ -104,11 +129,12 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 func TestSetEngineMappingsIndependentOfCallerBuffer(t *testing.T) {
 	engineKeys := []BlockHash{101, 102, 103}
 	requestKeys := []BlockHash{1, 2, 3}
-	want := engineToRequestMapping(engineKeys, requestKeys)
+	want, err := engineToRequestMapping(engineKeys, requestKeys)
+	require.NoError(t, err)
 
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
 	require.NoError(t, err)
-	idx.setEngineMappings(engineKeys, requestKeys)
+	require.NoError(t, idx.setEngineMappings(engineKeys, requestKeys))
 	for i := range requestKeys {
 		requestKeys[i] = BlockHash(1000 + i)
 	}
@@ -129,7 +155,7 @@ func TestSetEngineMappingsRunsDoNotShareCapacity(t *testing.T) {
 
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
 	require.NoError(t, err)
-	idx.setEngineMappings(engineKeys, requestKeys)
+	require.NoError(t, idx.setEngineMappings(engineKeys, requestKeys))
 
 	first, ok := idx.engineToRequestKeys.Peek(engineKeys[0])
 	require.True(t, ok, "engine key %s missing", engineKeys[0])
