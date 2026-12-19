@@ -177,6 +177,13 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
 		{
+			name: "k8s peer discovery in file-discovery mode",
+			configText: strings.Replace(peersConfig("peers"), "- type: approx-prefix-cache-producer",
+				"- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+"\n- type: approx-prefix-cache-producer", 1) +
+				"    endpoints:\n      pluginRef: file-disc\n",
+			wantErr: "which file-discovery mode does not run",
+		},
+		{
 			// A Kubernetes-backed discovery plugin runs under the controller
 			// manager, so validation accepts it without pool-name.
 			name:       "kubernetes_backed_discovery_plugin",
