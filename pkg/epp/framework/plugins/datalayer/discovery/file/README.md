@@ -107,9 +107,10 @@ endpoints:
   inference); separate metrics endpoints are not supported.
 - File-discovery mode runs the EPP without a Kubernetes controller manager,
   so several K8s-only features are inactive: the `InferenceModelRewrite`
-  and `InferenceObjective` reconcilers do not run, and any
-  `k8s-notification-source` plugin in the data layer config will not bind.
+  and `InferenceObjective` reconcilers do not run.
   The runner emits a startup log naming the inactive features.
+  Data layer notification sources such as `k8s-notification-source` still
+  run, and they need Kubernetes API access.
   Objectives (name, priority) can be loaded with `--objectives-file` (see
   [docs/discovery.md](../../../../../../../docs/discovery.md)).
 - A single bad entry on initial load is logged and skipped, not fatal. If

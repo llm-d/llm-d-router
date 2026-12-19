@@ -36,11 +36,9 @@ import (
 	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -132,6 +130,9 @@ type Runner struct {
 	// on them instead of binding opts.GRPCPort / opts.GRPCHealthPort.
 	grpcListener   net.Listener
 	healthListener net.Listener
+	// notificationManagerOverrides are applied to the file-discovery mode notification manager
+	// options. Tests set them.
+	notificationManagerOverrides []func(*ctrl.Options)
 }
 
 // WithExecutableName sets the name of the executable containing the runner.
@@ -845,9 +846,9 @@ func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
 // bindFileModeNotifications binds the data layer notification sources, such as the Pod source
 // k8s-peer-discovery registers, to a manager that only runs their watches, since file-discovery
 // mode has no EPP controller manager. It returns nil when no source is configured. As in
-// Kubernetes mode, Pods are watched in namespace, a scoped source keeps its scope and other
-// kinds are watched cluster-wide.
-func (r *Runner) bindFileModeNotifications(namespace string) (ctrl.Manager, error) {
+// Kubernetes mode, Pods are watched in the pool namespace, a scoped source of another kind keeps
+// its scope and unscoped kinds are watched cluster-wide.
+func (r *Runner) bindFileModeNotifications(gknn common.GKNN, overrides ...func(*ctrl.Options)) (ctrl.Manager, error) {
 	if !r.dlRuntime.HasNotificationSources() {
 		return nil, nil //nolint:nilnil // no notification source is not an error
 	}
@@ -855,15 +856,11 @@ func (r *Runner) bindFileModeNotifications(namespace string) (ctrl.Manager, erro
 	if err != nil {
 		return nil, fmt.Errorf("notification sources need Kubernetes API access: %w", err)
 	}
-	mgrOpts := ctrl.Options{
-		Scheme: clientgoscheme.Scheme,
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {Namespaces: map[string]cache.Config{namespace: {}}},
-		}},
-		Metrics: metricsserver.Options{BindAddress: "0"},
-	}
-	notificationCacheOverride(r.dlRuntime.NotificationCacheByObject())(&mgrOpts)
-	mgr, err := ctrl.NewManager(cfg, mgrOpts)
+	mgrOverrides := append([]func(*ctrl.Options){
+		notificationCacheOverride(r.dlRuntime.NotificationCacheByObject()),
+	}, overrides...)
+	mgr, err := controller.NewDefaultManager(controller.NewControllerConfig(false), gknn, cfg,
+		metricsserver.Options{BindAddress: "0"}, false, mgrOverrides...)
 	if err != nil {
 		return nil, err
 	}
@@ -1001,7 +998,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	if err != nil {
 		return err
 	}
-	notificationMgr, err := r.bindFileModeNotifications(namespace)
+	notificationMgr, err := r.bindFileModeNotifications(gknn, r.notificationManagerOverrides...)
 	if err != nil {
 		return err
 	}
