@@ -383,14 +383,14 @@ type fallbackRequest struct {
 
 func (r fallbackRequest) FlowKey() flowcontrol.FlowKey { return r.key }
 
-// withConnectionWithFallback acquires a flow connection, falling back to priority 0 when the requested band is not yet
-// provisioned. On fallback, the callback receives a request whose FlowKey reports priority 0, ensuring the item is
-// leased, distributed, and enqueued consistently under priority 0; otherwise it receives the original request.
+// withConnectionWithFallback acquires a flow connection, demoting positive priorities to priority 0 when the requested
+// band is not provisioned. On fallback, the callback receives a request whose FlowKey reports priority 0, ensuring the
+// item is leased, distributed, and enqueued consistently under priority 0; otherwise it receives the original request.
 // It returns the flow key of the last connection attempt, which is the priority 0 key once fallback starts, even when
 // the fallback connection fails before the callback runs.
 //
-// Note: relative to the requested priority this is a demotion for positive priorities but a promotion for negative
-// ones. It is an availability-first fallback for the brief window before the control plane provisions the band.
+// Non-positive priorities (priority <= 0) never fall back to priority 0 and return contracts.ErrPriorityBandNotFound
+// directly, keeping unprovisioned sheddable (negative-priority) traffic out of the non-sheddable band 0.
 func (fc *FlowController) withConnectionWithFallback(
 	req flowcontrol.FlowControlRequest,
 	fn func(conn contracts.ActiveFlowConnection, effectiveReq flowcontrol.FlowControlRequest) error,
@@ -399,7 +399,7 @@ func (fc *FlowController) withConnectionWithFallback(
 	err := fc.registry.WithConnection(key, func(conn contracts.ActiveFlowConnection) error {
 		return fn(conn, req)
 	})
-	if err == nil || !errors.Is(err, contracts.ErrPriorityBandNotFound) || key.Priority == 0 {
+	if err == nil || !errors.Is(err, contracts.ErrPriorityBandNotFound) || key.Priority <= 0 {
 		return key, err
 	}
 
