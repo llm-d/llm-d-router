@@ -1003,11 +1003,20 @@ func (s *Session) BuildRequestDynamicMetadata() *structpb.Struct {
 	return dynamicMetadata
 }
 
-func hasSetHeader(set map[string]string, lowerKey string) bool {
+func hasASCIIUpper(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSetHeader(set map[string]string, mixedCase []string, lowerKey string) bool {
 	if _, ok := set[lowerKey]; ok {
 		return true
 	}
-	for k := range set {
+	for _, k := range mixedCase {
 		if strings.EqualFold(k, lowerKey) {
 			return true
 		}
@@ -1016,9 +1025,16 @@ func hasSetHeader(set map[string]string, lowerKey string) bool {
 }
 
 func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forwardInputControlHeaders bool) []string {
+	var mixedBuf [4]string
+	mixedCase := mixedBuf[:0]
+	for k := range setHeaders {
+		if hasASCIIUpper(k) {
+			mixedCase = append(mixedCase, k)
+		}
+	}
 	remove := make([]string, 0, len(eppOwnedHeaderList))
 	for _, key := range eppOwnedHeaderList {
-		if hasSetHeader(setHeaders, key) {
+		if hasSetHeader(setHeaders, mixedCase, key) {
 			continue
 		}
 		if forwardInputControlHeaders && request.InputControlHeaders.Has(key) {
@@ -1033,7 +1049,7 @@ func unsetRoutingHeaders(reqHeaders, inbound, setHeaders map[string]string, forw
 		if strings.HasPrefix(key, ":") || key == "host" {
 			continue
 		}
-		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, key) {
+		if _, ok := reqHeaders[key]; !ok && !eppOwnedHeaders.Has(key) && !request.IsSystemOwnedHeader(key) && !hasSetHeader(setHeaders, mixedCase, key) {
 			remove = append(remove, key)
 			addedDeleted = true
 		}
@@ -1400,17 +1416,24 @@ func (s *Session) EvictionReply() *LocalReply {
 		return nil
 	}
 	if !s.evicted {
-		s.evicted = true
 		var reqID string
 		if s.Request != nil {
 			reqID = s.Request.ID
 		}
+		s.recordEviction(reqID)
 		s.sessionLogger(s.callCtx).Info("Request evicted by flow control", "requestID", reqID)
-		if s.deps.EvictionLookup != nil && s.evictionBound && reqID != "" {
-			s.requestDroppedReason = s.deps.EvictionLookup.GetReason(reqID)
-		}
 	}
 	return s.formatEvictionReply()
+}
+
+func (s *Session) recordEviction(reqID string) {
+	s.evicted = true
+	if s.responseStatusCode == "" {
+		s.responseStatusCode = errcommon.ResourceExhausted
+	}
+	if s.deps.EvictionLookup != nil && s.evictionBound && reqID != "" {
+		s.requestDroppedReason = s.deps.EvictionLookup.GetReason(reqID)
+	}
 }
 
 func (s *Session) formatEvictionReply() *LocalReply {
@@ -1460,11 +1483,8 @@ func (s *Session) Close(ctx context.Context) {
 	if s.Request != nil {
 		reqID = s.Request.ID
 	}
-	if !s.evicted && !s.responseComplete && context.Cause(s.ctx) == errEvicted {
-		s.evicted = true
-		if s.deps.EvictionLookup != nil && s.evictionBound && reqID != "" {
-			s.requestDroppedReason = s.deps.EvictionLookup.GetReason(reqID)
-		}
+	if !s.evicted && !s.responseComplete && !s.responseProcessingSkipped && context.Cause(s.ctx) == errEvicted {
+		s.recordEviction(reqID)
 	}
 	if s.deps.EvictionLookup != nil && s.evictionBound && reqID != "" {
 		s.deps.EvictionLookup.Deregister(reqID)

@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -37,6 +38,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
@@ -521,4 +523,146 @@ func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
 	lbMeta := decision.DynamicMetadata.GetFields()[metadata.DestinationEndpointNamespace].GetStructValue()
 	require.NotNil(t, lbMeta)
 	assert.Equal(t, joined, lbMeta.GetFields()[metadata.DestinationEndpointKey].GetStringValue())
+}
+
+func gatherCounter(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var total float64
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			matched := 0
+			for _, lp := range m.GetLabel() {
+				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
+					matched++
+				}
+			}
+			if matched == len(labels) {
+				total += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return total
+}
+
+func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	registry := eviction.NewEvictionRegistry()
+	evictor := eviction.NewImmediateResponseEvictor()
+	evictor.SetRegistry(registry)
+	lookup := &countingEvictionLookup{EvictionLookup: registry}
+
+	var gotCause fwkrh.TerminationCause
+	director := &hookDirector{
+		onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+			ch := make(chan struct{})
+			registry.Register(reqCtx.Request.ID, ch)
+			_ = evictor.Evict(ctx, &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch})
+		},
+		onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+			gotCause = reqCtx.TerminationCause
+		},
+	}
+
+	sess := NewSession(ctx, SessionDeps{
+		Director:       director,
+		ParserRegistry: newTestParserRegistry(),
+		EvictionLookup: lookup,
+	})
+	path := reqcommon.PathCompletions + "/render"
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    path,
+		Headers: map[string]string{":method": http.MethodPost, ":path": path},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+
+	decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+	require.True(t, decision.SkipResponseProcessing)
+
+	sess.Close(ctx)
+	assert.Equal(t, fwkrh.TerminationCauseNotObserved, gotCause)
+	assert.Empty(t, sess.responseStatusCode)
+	assert.Equal(t, int32(1), lookup.deregisterCalls.Load())
+}
+
+func TestSessionClose_EvictionWithoutReplySetsResourceExhausted(t *testing.T) {
+	metrics.Register()
+	ctx := t.Context()
+	const model = "evict-close-no-reply"
+
+	errLabels := map[string]string{"model_name": model, "error_code": errcommon.ResourceExhausted}
+	outcomeLabels := map[string]string{"model_name": model, "outcome": OutcomeEvicted}
+	beforeErr := gatherCounter(t, "llm_d_epp_request_error_total", errLabels)
+	beforeOutcome := gatherCounter(t, "llm_d_epp_request_outcome_total", outcomeLabels)
+
+	registry := eviction.NewEvictionRegistry()
+	evictor := eviction.NewImmediateResponseEvictor()
+	evictor.SetRegistry(registry)
+
+	var item *fwkfc.EvictionItem
+	var gotCause fwkrh.TerminationCause
+	director := &hookDirector{
+		onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+			reqCtx.IncomingModelName = model
+			reqCtx.TargetModelName = model
+			ch := make(chan struct{})
+			registry.Register(reqCtx.Request.ID, ch)
+			item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
+		},
+		onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+			gotCause = reqCtx.TerminationCause
+		},
+	}
+
+	sess := NewSession(ctx, SessionDeps{
+		Director:       director,
+		ParserRegistry: newTestParserRegistry(),
+		EvictionLookup: registry,
+	})
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	_, err = sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"`+model+`","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+	require.NoError(t, evictor.Evict(ctx, item))
+
+	sess.Close(ctx)
+	assert.Equal(t, fwkrh.TerminationCauseEvicted, gotCause)
+	assert.Equal(t, errcommon.ResourceExhausted, sess.responseStatusCode)
+	assert.Equal(t, errcommon.RequestDroppedReasonEvicted, sess.requestDroppedReason)
+	assert.Equal(t, beforeErr+1, gatherCounter(t, "llm_d_epp_request_error_total", errLabels))
+	assert.Equal(t, beforeOutcome+1, gatherCounter(t, "llm_d_epp_request_outcome_total", outcomeLabels))
+}
+
+func TestBuildRequestHeaderMutations_MixedCaseSetHeaderNotRemoved(t *testing.T) {
+	t.Parallel()
+	sess := NewSession(t.Context(), SessionDeps{})
+	sess.TargetEndpoint = "10.0.0.1:8000"
+	sess.RequestSize = 128
+	sess.Request.Headers = map[string]string{
+		"X-Prefiller-Host-Port": "10.0.0.9:8000",
+		"X-Custom":              "v2",
+	}
+	inbound := map[string]string{
+		"x-custom": "v1",
+	}
+
+	mut := sess.BuildRequestHeaderMutations(t.Context(), inbound, nil)
+	assert.Equal(t, "10.0.0.9:8000", mut.Set["X-Prefiller-Host-Port"])
+	assert.Equal(t, "128", mut.Set["Content-Length"])
+	assert.Equal(t, "v2", mut.Set["X-Custom"])
+	assert.NotContains(t, mut.Remove, "x-prefiller-host-port")
+	assert.NotContains(t, mut.Remove, "x-custom")
 }
