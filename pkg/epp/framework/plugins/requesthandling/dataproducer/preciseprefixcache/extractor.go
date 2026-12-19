@@ -71,10 +71,7 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 	case event.Type == fwkdl.EventAddOrUpdate && matchesSelector:
 		return p.ensureSubscriber(ctx, meta)
 	case event.Type == fwkdl.EventAddOrUpdate || event.Type == fwkdl.EventDelete:
-		p.rankMu.Lock()
-		p.cancelRankLookupLocked(endpointKey)
 		removed := p.subscribersManager.RemoveSubscriber(ctx, endpointKey)
-		p.rankMu.Unlock()
 		if !removed && event.Type == fwkdl.EventAddOrUpdate {
 			return nil
 		}
@@ -97,11 +94,9 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	endpointKey := meta.ID.String()
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
 	if meta.ZMQPort == 0 && p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort > 0 {
-		return p.ensureGRPCSubscriber(ctx, meta)
+		srckvevents.ReconcileSubscriberGRPC(p.subscriberCtx, p.subscribersManager, meta, p.kvEventsConfig)
+		return nil
 	}
-	p.rankMu.Lock()
-	defer p.rankMu.Unlock()
-	p.cancelRankLookupLocked(endpointKey)
 
 	zmqEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
 	sourceEndpoint := p.indexPodIdentifier(meta)

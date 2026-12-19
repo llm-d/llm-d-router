@@ -240,6 +240,10 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
+	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
+		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
+		return nil
+	}
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
