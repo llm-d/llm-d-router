@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 var (
@@ -76,6 +77,10 @@ type RegisterOptions struct {
 	// request_streaming_itl_seconds. An empty slice keeps
 	// DefaultInterTokenLatencyBuckets.
 	RequestITLBuckets []float64
+
+	// HistogramBuckets overrides bucket edges for EPP histograms keyed by full
+	// Prometheus metric name.
+	HistogramBuckets map[string][]float64
 }
 
 // Register all metrics with the default collector configuration.
@@ -83,13 +88,21 @@ func Register(customCollectors ...prometheus.Collector) {
 	RegisterWithOptions(RegisterOptions{}, customCollectors...)
 }
 
-// RegisterWithOptions registers all metrics after rebuilding the streaming
-// latency histograms from opts. The rebuild happens before registration
-// because a registered HistogramVec has no API to change its buckets, and the
-// recording helpers read these package variables on each call, so they observe
-// the replacement.
+// RegisterWithOptions registers all metrics after rebuilding any histograms
+// overridden in opts. The rebuild happens before registration because a
+// registered Prometheus histogram has no API to change its buckets, and the
+// recording helpers read these package variables on each call.
 func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Collector) {
 	registerMetrics.Do(func() {
+		for name, edges := range opts.HistogramBuckets {
+			if len(edges) == 0 {
+				continue
+			}
+			if rebuild, ok := histogramRebuilders[name]; ok {
+				rebuild(edges)
+			}
+		}
+		kvcachemetrics.ConfigureHistogramBuckets(opts.HistogramBuckets)
 		if len(opts.RequestTPOTBuckets) > 0 {
 			llmdRequestTPOT = newRequestTPOTHistogram(opts.RequestTPOTBuckets)
 		}

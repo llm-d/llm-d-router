@@ -100,25 +100,8 @@ var (
 		[]string{"check", "reason"},
 	)
 
-	llmdRequestLatencies = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("End-to-end request latency distribution in seconds.", compbasemetrics.ALPHA),
-			Buckets:   metricsutil.GeneralLatencyBuckets,
-		},
-		requestLabelsWithAPISurface,
-	)
-
-	llmdRequestSizes = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_size_bytes",
-			Help:      metricsutil.HelpMsgWithStability("Incoming request body size distribution in bytes.", compbasemetrics.ALPHA),
-			Buckets:   metricsutil.RequestSizeBuckets,
-		},
-		requestLabelsWithAPISurface,
-	)
+	llmdRequestLatencies *prometheus.HistogramVec
+	llmdRequestSizes     *prometheus.HistogramVec
 
 	llmdRequestBodyBufferedBytes = prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
@@ -142,45 +125,10 @@ var (
 		},
 	)
 
-	llmdResponseSizes = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "response_size_bytes",
-			Help:      metricsutil.HelpMsgWithStability("Outgoing response body size distribution in bytes.", compbasemetrics.ALPHA),
-			Buckets:   []float64{1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536},
-		},
-		requestLabelsWithAPISurface,
-	)
-
-	llmdInputTokens = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_input_tokens",
-			Help:      metricsutil.HelpMsgWithStability("Input token count distribution per request.", compbasemetrics.ALPHA),
-			Buckets:   metricsutil.TokenCountBuckets,
-		},
-		requestLabelsWithAPISurface,
-	)
-
-	llmdOutputTokens = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_output_tokens",
-			Help:      metricsutil.HelpMsgWithStability("Output token count distribution per request.", compbasemetrics.ALPHA),
-			Buckets:   []float64{1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192},
-		},
-		requestLabelsWithAPISurface,
-	)
-
-	llmdPromptCachedTokens = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_cached_tokens",
-			Help:      metricsutil.HelpMsgWithStability("Distribution of prompt tokens read from cache per request, as reported by the model server in the response.", compbasemetrics.ALPHA),
-			Buckets:   metricsutil.TokenCountBuckets,
-		},
-		requestLabelsWithAPISurface,
-	)
+	llmdResponseSizes      *prometheus.HistogramVec
+	llmdInputTokens        *prometheus.HistogramVec
+	llmdOutputTokens       *prometheus.HistogramVec
+	llmdPromptCachedTokens *prometheus.HistogramVec
 
 	llmdRunningRequests = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -191,30 +139,8 @@ var (
 		requestLabelsWithAPISurface,
 	)
 
-	llmdNormalizedTimePerOutputToken = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_ntpot_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Normalized time per output token in seconds (end-to-end latency divided by output token count).", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0,
-			},
-		},
-		requestLabelsWithAPISurface,
-	)
-
-	llmdRequestTTFT = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_ttft_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Time to first token in seconds, measured from request received to first response byte. For non-streaming requests, this equals total request duration.", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.005, 0.025, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.25, 1.5, 2, 3, 4, 5, 6,
-				8, 10, 15, 20, 30, 45, 60, 120,
-			},
-		},
-		requestLabelsWithAPISurfaceStreaming,
-	)
+	llmdNormalizedTimePerOutputToken *prometheus.HistogramVec
+	llmdRequestTTFT                  *prometheus.HistogramVec
 
 	llmdRequestTPOT = newRequestTPOTHistogram(DefaultRequestTPOTBuckets)
 
@@ -289,17 +215,7 @@ var (
 
 // --- llm-d Scheduling Metrics ---
 var (
-	llmdPluginProcessingLatencies = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "plugin_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Plugin processing latency distribution in seconds for each extension point, plugin type and plugin name.", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1,
-			},
-		},
-		[]string{"extension_point", "plugin_type", "plugin_name"},
-	)
+	llmdPluginProcessingLatencies *prometheus.HistogramVec
 
 	llmdPluginDataScopeViolations = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -314,29 +230,8 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name", "access"},
 	)
 
-	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "request_processing_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("EPP request processing latency distribution in seconds, from request receipt until the request body has been handled, including admission control.", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.0005, 0.001, 0.002, 0.005, 0.01, 0.015, 0.025, 0.04, 0.06, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
-			},
-		},
-		[]string{"api_surface"},
-	)
-
-	llmdResponseProcessingLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "response_processing_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("EPP response processing latency distribution in seconds: the sum of per-chunk handler time for a streamed response, or the interval from response headers to completion for a non-streaming response.", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
-			},
-		},
-		[]string{"api_surface"},
-	)
+	llmdRequestProcessingLatency  *prometheus.HistogramVec
+	llmdResponseProcessingLatency *prometheus.HistogramVec
 )
 
 // --- llm-d Info Metrics ---
@@ -355,39 +250,9 @@ var (
 		0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 	}
 
-	llmdFlowControlRequestQueueDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "flow_control_request_queue_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Distribution of total time requests spend in the Flow Control layer (from enqueue to final outcome).", compbasemetrics.ALPHA),
-			Buckets:   flowControlQueueDurationBuckets,
-		},
-		append([]string{"fairness_id", "priority", "outcome", "inference_pool"}, modelLabels...),
-	)
-
-	llmdFlowControlDispatchCycleDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "flow_control_dispatch_cycle_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Distribution of time taken for each internal dispatch cycle in the Flow Control layer.", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1,
-			},
-		},
-		[]string{},
-	)
-
-	llmdFlowControlRequestEnqueueDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "flow_control_request_enqueue_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Distribution of time taken to enqueue requests into the Flow Control layer.", compbasemetrics.ALPHA),
-			Buckets: []float64{
-				0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1,
-			},
-		},
-		[]string{"fairness_id", "priority", "outcome"},
-	)
+	llmdFlowControlRequestQueueDuration   *prometheus.HistogramVec
+	llmdFlowControlDispatchCycleDuration  *prometheus.HistogramVec
+	llmdFlowControlRequestEnqueueDuration *prometheus.HistogramVec
 
 	llmdFlowControlQueueSize = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -593,15 +458,7 @@ var (
 		[]string{"outcome", "priority", "inference_pool"},
 	)
 
-	llmdFlowControlResumedRequestQueueDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "flow_control_resumed_request_queue_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Distribution of total time resumed requests spend in the Flow Control layer (from enqueue to final outcome).", compbasemetrics.ALPHA),
-			Buckets:   flowControlQueueDurationBuckets,
-		},
-		[]string{"priority", "outcome", "inference_pool"},
-	)
+	llmdFlowControlResumedRequestQueueDuration *prometheus.HistogramVec
 
 	llmdFlowControlRevocationsIssuedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -639,15 +496,7 @@ var (
 		[]string{"inference_pool"},
 	)
 
-	llmdFlowControlRevocationConfirmationDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "flow_control_revocation_confirmation_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Time from revocation issue to confirmed stream termination.", compbasemetrics.ALPHA),
-			Buckets:   []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
-		},
-		[]string{"inference_pool"},
-	)
+	llmdFlowControlRevocationConfirmationDuration *prometheus.HistogramVec
 )
 
 // --- llm-d Inference Model Rewrite Metrics ---
@@ -695,15 +544,7 @@ var (
 	// LlmdDataLayerPollDuration records data-source poll duration per source type.
 	// The ladder resolves sub-millisecond polls and ends past the 1s per-poll
 	// deadline, so a timed-out poll lands in the last finite bucket.
-	LlmdDataLayerPollDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "datalayer_poll_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Data-source poll duration per source type.", compbasemetrics.ALPHA),
-			Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
-		},
-		[]string{"source_type"},
-	)
+	LlmdDataLayerPollDuration *prometheus.HistogramVec
 
 	// LlmdCrossReplicaPublishesTotal records cross-replica publishes, one per
 	// endpoint or flow control state, per state key and outcome.
@@ -733,15 +574,7 @@ var (
 	// over every registered endpoint takes. The ladder starts below the 200ms
 	// default sync interval and ends past it, since a cycle slower than the
 	// interval delays the next one.
-	LlmdCrossReplicaPublishCycleDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Subsystem: LLMDRouterEndpointPickerSubsystem,
-			Name:      "cross_replica_publish_cycle_duration_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Duration of one cross-replica publish cycle over all registered endpoints.", compbasemetrics.ALPHA),
-			Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1, 2.5},
-		},
-		[]string{},
-	)
+	LlmdCrossReplicaPublishCycleDuration *prometheus.HistogramVec
 )
 
 // --- Tool-calling request field integrity metric ---
@@ -796,3 +629,117 @@ var (
 		}, nil,
 	)
 )
+
+func init() {
+	registerHistogramVec(&llmdRequestLatencies, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("End-to-end request latency distribution in seconds.", compbasemetrics.ALPHA),
+		Buckets:   metricsutil.GeneralLatencyBuckets,
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdRequestSizes, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_size_bytes",
+		Help:      metricsutil.HelpMsgWithStability("Incoming request body size distribution in bytes.", compbasemetrics.ALPHA),
+		Buckets:   metricsutil.RequestSizeBuckets,
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdResponseSizes, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "response_size_bytes",
+		Help:      metricsutil.HelpMsgWithStability("Outgoing response body size distribution in bytes.", compbasemetrics.ALPHA),
+		Buckets:   []float64{1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536},
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdInputTokens, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_input_tokens",
+		Help:      metricsutil.HelpMsgWithStability("Input token count distribution per request.", compbasemetrics.ALPHA),
+		Buckets:   metricsutil.TokenCountBuckets,
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdOutputTokens, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_output_tokens",
+		Help:      metricsutil.HelpMsgWithStability("Output token count distribution per request.", compbasemetrics.ALPHA),
+		Buckets:   []float64{1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192},
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdPromptCachedTokens, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_cached_tokens",
+		Help:      metricsutil.HelpMsgWithStability("Distribution of prompt tokens read from cache per request, as reported by the model server in the response.", compbasemetrics.ALPHA),
+		Buckets:   metricsutil.TokenCountBuckets,
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdNormalizedTimePerOutputToken, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_ntpot_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Normalized time per output token in seconds (end-to-end latency divided by output token count).", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0},
+	}, requestLabelsWithAPISurface)
+	registerHistogramVec(&llmdRequestTTFT, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_ttft_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Time to first token in seconds, measured from request received to first response byte. For non-streaming requests, this equals total request duration.", compbasemetrics.ALPHA),
+		Buckets: []float64{
+			0.005, 0.025, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.25, 1.5, 2, 3, 4, 5, 6,
+			8, 10, 15, 20, 30, 45, 60, 120,
+		},
+	}, requestLabelsWithAPISurfaceStreaming)
+	registerHistogramVec(&llmdPluginProcessingLatencies, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "plugin_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Plugin processing latency distribution in seconds for each extension point, plugin type and plugin name.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1},
+	}, []string{"extension_point", "plugin_type", "plugin_name"})
+	registerHistogramVec(&llmdRequestProcessingLatency, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "request_processing_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("EPP request processing latency distribution in seconds, from request receipt until the request body has been handled, including admission control.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0005, 0.001, 0.002, 0.005, 0.01, 0.015, 0.025, 0.04, 0.06, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{"api_surface"})
+	registerHistogramVec(&llmdResponseProcessingLatency, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "response_processing_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("EPP response processing latency distribution in seconds: the sum of per-chunk handler time for a streamed response, or the interval from response headers to completion for a non-streaming response.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+	}, []string{"api_surface"})
+	registerHistogramVec(&llmdFlowControlRequestQueueDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "flow_control_request_queue_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Distribution of total time requests spend in the Flow Control layer (from enqueue to final outcome).", compbasemetrics.ALPHA),
+		Buckets:   flowControlQueueDurationBuckets,
+	}, append([]string{"fairness_id", "priority", "outcome", "inference_pool"}, modelLabels...))
+	registerHistogramVec(&llmdFlowControlDispatchCycleDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "flow_control_dispatch_cycle_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Distribution of time taken for each internal dispatch cycle in the Flow Control layer.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1},
+	}, []string{})
+	registerHistogramVec(&llmdFlowControlRequestEnqueueDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "flow_control_request_enqueue_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Distribution of time taken to enqueue requests into the Flow Control layer.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1},
+	}, []string{"fairness_id", "priority", "outcome"})
+	registerHistogramVec(&llmdFlowControlResumedRequestQueueDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "flow_control_resumed_request_queue_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Distribution of total time resumed requests spend in the Flow Control layer (from enqueue to final outcome).", compbasemetrics.ALPHA),
+		Buckets:   flowControlQueueDurationBuckets,
+	}, []string{"priority", "outcome", "inference_pool"})
+	registerHistogramVec(&llmdFlowControlRevocationConfirmationDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "flow_control_revocation_confirmation_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Time from revocation issue to confirmed stream termination.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
+	}, []string{"inference_pool"})
+	registerHistogramVec(&LlmdDataLayerPollDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "datalayer_poll_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Data-source poll duration per source type.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
+	}, []string{"source_type"})
+	registerHistogramVec(&LlmdCrossReplicaPublishCycleDuration, prometheus.HistogramOpts{
+		Subsystem: LLMDRouterEndpointPickerSubsystem,
+		Name:      "cross_replica_publish_cycle_duration_seconds",
+		Help:      metricsutil.HelpMsgWithStability("Duration of one cross-replica publish cycle over all registered endpoints.", compbasemetrics.ALPHA),
+		Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1, 2.5},
+	}, []string{})
+}

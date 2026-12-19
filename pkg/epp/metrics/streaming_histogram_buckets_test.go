@@ -206,3 +206,63 @@ func TestMaxHistogramBucketsLeavesRoomAboveTheDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestIsConfigurableHistogram(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		metric string
+		want   bool
+	}{
+		{name: "request_duration", metric: "llm_d_epp_request_duration_seconds", want: true},
+		{name: "request_ttft", metric: "llm_d_epp_request_ttft_seconds", want: true},
+		{name: "request_tpot", metric: RequestTPOTMetricName, want: true},
+		{name: "request_itl", metric: RequestITLMetricName, want: true},
+		{name: "scheduler_e2e", metric: "llm_d_epp_scheduler_e2e_duration_seconds", want: true},
+		{name: "extproc_stream_duration", metric: "llm_d_epp_extproc_stream_duration_seconds", want: true},
+		{name: "kvcache_lookup_latency", metric: "llm_d_epp_kv_cache_index_lookup_latency_seconds", want: true},
+		{name: "unknown_metric", metric: "llm_d_epp_does_not_exist", want: false},
+		{name: "counter_metric", metric: "llm_d_epp_request_total", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, IsConfigurableHistogram(tc.metric))
+		})
+	}
+}
+
+// TestSchedulerE2ESpecMatchesGeneratedDescriptor guards schedulerE2ELatencyOpts
+// against drifting from zz_generated.scheduler_metrics.go.
+func TestSchedulerE2ESpecMatchesGeneratedDescriptor(t *testing.T) {
+	require.Equal(t, collectorDescString(llmdSchedulerE2ELatency), collectorDescString(prometheus.NewHistogramVec(schedulerE2ELatencyOpts, nil)))
+}
+
+func TestRegisterHistogramCopiesEdges(t *testing.T) {
+	const testVecName = "llm_d_epp_test_copy_vec"
+	const testHistName = "llm_d_epp_test_copy_hist"
+	t.Cleanup(func() {
+		delete(histogramRebuilders, testVecName)
+		delete(histogramRebuilders, testHistName)
+	})
+
+	var vec *prometheus.HistogramVec
+	registerHistogramVec(&vec, prometheus.HistogramOpts{Subsystem: LLMDRouterEndpointPickerSubsystem, Name: "test_copy_vec"}, requestLabelsWithAPISurface)
+	vecEdges := []float64{0.1, 0.2, 0.3}
+	histogramRebuilders[testVecName](vecEdges)
+	vecEdges[1] = 99
+	require.Equal(t, []float64{0.1, 0.2, 0.3}, bucketEdges(gatherSingle(t, vec, 0.15)))
+
+	var hist prometheus.Histogram
+	registerHistogram(&hist, prometheus.HistogramOpts{Subsystem: LLMDRouterEndpointPickerSubsystem, Name: "test_copy_hist"})
+	histEdges := []float64{0.5, 1.0}
+	histogramRebuilders[testHistName](histEdges)
+	histEdges[0] = 99
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(hist))
+	hist.Observe(0.75)
+	require.Equal(t, []float64{0.5, 1.0}, bucketEdges(gatherFrom(t, reg)))
+}
+
+func collectorDescString(c prometheus.Collector) string {
+	ch := make(chan *prometheus.Desc, 1)
+	c.Describe(ch)
+	return (<-ch).String()
+}

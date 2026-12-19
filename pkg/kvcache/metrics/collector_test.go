@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -347,5 +348,59 @@ func TestStartMetricsLoggingStopsWhenContextEnds(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := beats.Load(); got != stopped {
 		t.Fatalf("metrics beats kept coming after the context ended: %d, then %d", stopped, got)
+	}
+}
+
+func TestIsConfigurableHistogram(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		metric string
+		want   bool
+	}{
+		{name: "lookup_latency", metric: "llm_d_epp_kv_cache_index_lookup_latency_seconds", want: true},
+		{name: "snapshot_load_duration", metric: "llm_d_epp_kv_cache_events_snapshot_load_duration_seconds", want: true},
+		{name: "events_processing_lag", metric: "llm_d_epp_kv_cache_events_processing_lag_seconds", want: true},
+		{name: "index_clear_duration", metric: "llm_d_epp_kv_cache_index_clear_duration_seconds", want: true},
+		{name: "counter_metric", metric: "llm_d_epp_kv_cache_index_admissions_total", want: false},
+		{name: "unknown_metric", metric: "llm_d_epp_unknown", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsConfigurableHistogram(tc.metric); got != tc.want {
+				t.Fatalf("IsConfigurableHistogram(%q) = %v, want %v", tc.metric, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRegisterHistogramCopiesEdges(t *testing.T) {
+	const testName = "llm_d_epp_test_copy_hist"
+	t.Cleanup(func() { delete(histogramRebuilders, testName) })
+
+	var h prometheus.Histogram
+	registerHistogram(&h, prometheus.HistogramOpts{Subsystem: routerSubsystem, Name: "test_copy_hist"})
+	edges := []float64{0.001, 0.01, 0.1}
+	histogramRebuilders[testName](edges)
+	edges[1] = 99
+
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(h); err != nil {
+		t.Fatalf("register histogram: %v", err)
+	}
+	h.Observe(0.005)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	if len(families) != 1 || len(families[0].GetMetric()) != 1 {
+		t.Fatalf("unexpected families: %v", families)
+	}
+	buckets := families[0].GetMetric()[0].GetHistogram().GetBucket()
+	got := make([]float64, 0, len(buckets))
+	for _, b := range buckets {
+		got = append(got, b.GetUpperBound())
+	}
+	want := []float64{0.001, 0.01, 0.1}
+	if !slices.Equal(got, want) {
+		t.Fatalf("bucket edges = %v, want %v", got, want)
 	}
 }

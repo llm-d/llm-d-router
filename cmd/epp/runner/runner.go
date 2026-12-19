@@ -199,6 +199,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/version"
 )
 
@@ -553,6 +554,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 	ds.WithDataParallelStartRankLabel(opts.DataParallelStartRankLabel)
+	configureKVCacheMetricBuckets(rawConfig)
 	eppConfig, err := r.parseConfigurationPhaseTwo(servingCtx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {
 		setupLog.Error(err, "Failed to parse configuration")
@@ -844,7 +846,22 @@ func metricsRegisterOptions(rawConfig *configapiv1.EndpointPickerConfig) metrics
 	return metrics.RegisterOptions{
 		RequestTPOTBuckets: rawConfig.Metrics.RequestTPOTBuckets,
 		RequestITLBuckets:  rawConfig.Metrics.RequestITLBuckets,
+		HistogramBuckets:   rawConfig.Metrics.HistogramBuckets,
 	}
+}
+
+// configureKVCacheMetricBuckets applies KV-cache histogram overrides before
+// parseConfigurationPhaseTwo, because KV-cache plugins register their
+// collectors during plugin instantiation. Invalid configs are skipped here and
+// rejected by config validation in parseConfigurationPhaseTwo.
+func configureKVCacheMetricBuckets(rawConfig *configapiv1.EndpointPickerConfig) {
+	if rawConfig == nil || rawConfig.Metrics == nil || len(rawConfig.Metrics.HistogramBuckets) == 0 {
+		return
+	}
+	if err := loader.ValidateMetrics(rawConfig); err != nil {
+		return
+	}
+	kvcachemetrics.ConfigureHistogramBuckets(rawConfig.Metrics.HistogramBuckets)
 }
 
 // newMetricsServerOptions configures the EPP metrics server. OpenMetrics is
@@ -1757,6 +1774,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
 		"k8s-notification-source data layer plugins); see docs/discovery.md")
 
+	configureKVCacheMetricBuckets(rawConfig)
 	eppConfig, err := r.parseConfigurationPhaseTwo(r.servingCtx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {
 		return err

@@ -93,11 +93,83 @@ func TestValidateMetrics(t *testing.T) {
 			cfg:     metricsConfig(nil, []float64{0.01, math.Inf(1)}),
 			wantErr: "metrics.requestITLBuckets: bucket boundary 1 is +Inf, want a finite value",
 		},
+		{
+			name: "histogram_buckets_valid_core_and_kvcache",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: map[string][]float64{
+					"llm_d_epp_request_duration_seconds":              {0.005, 0.05, 0.5, 5},
+					"llm_d_epp_kv_cache_index_lookup_latency_seconds": {0.0001, 0.001},
+					eppmetrics.RequestTPOTMetricName:                  {0.005, 0.01},
+				},
+			}},
+		},
+		{
+			name: "histogram_buckets_empty_map",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: map[string][]float64{},
+			}},
+		},
+		{
+			name: "histogram_buckets_unknown_metric",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: map[string][]float64{
+					"llm_d_epp_does_not_exist": {0.1, 0.5},
+				},
+			}},
+			wantErr: "metrics.histogramBuckets.llm_d_epp_does_not_exist: unknown histogram metric",
+		},
+		{
+			name: "histogram_buckets_empty_edges",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: map[string][]float64{
+					"llm_d_epp_request_duration_seconds": {},
+				},
+			}},
+			wantErr: "metrics.histogramBuckets.llm_d_epp_request_duration_seconds: at least one bucket boundary is required",
+		},
+		{
+			name: "histogram_buckets_nil_edges",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: map[string][]float64{
+					"llm_d_epp_request_duration_seconds": nil,
+				},
+			}},
+			wantErr: "metrics.histogramBuckets.llm_d_epp_request_duration_seconds: at least one bucket boundary is required",
+		},
+		{
+			name: "histogram_buckets_descending_edges",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: map[string][]float64{
+					"llm_d_epp_request_ttft_seconds": {0.2, 0.1},
+				},
+			}},
+			wantErr: "metrics.histogramBuckets.llm_d_epp_request_ttft_seconds: bucket boundary 1 is 0.1, want a value greater than the preceding 0.2",
+		},
+		{
+			name: "histogram_buckets_conflicts_with_request_tpot_buckets",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				RequestTPOTBuckets: []float64{0.01, 0.02},
+				HistogramBuckets: map[string][]float64{
+					eppmetrics.RequestTPOTMetricName: {0.005, 0.01},
+				},
+			}},
+			wantErr: "metrics.histogramBuckets." + eppmetrics.RequestTPOTMetricName + ": conflicts with metrics.requestTPOTBuckets",
+		},
+		{
+			name: "histogram_buckets_conflicts_with_request_itl_buckets",
+			cfg: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				RequestITLBuckets: []float64{0.01, 0.02},
+				HistogramBuckets: map[string][]float64{
+					eppmetrics.RequestITLMetricName: {0.005, 0.01},
+				},
+			}},
+			wantErr: "metrics.histogramBuckets." + eppmetrics.RequestITLMetricName + ": conflicts with metrics.requestITLBuckets",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateMetrics(tc.cfg)
+			err := ValidateMetrics(tc.cfg)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.EqualError(t, err, tc.wantErr)
@@ -115,9 +187,23 @@ func TestValidateMetrics(t *testing.T) {
 func TestValidateMetricsReportsLaddersInAFixedOrder(t *testing.T) {
 	cfg := metricsConfig([]float64{}, []float64{})
 	for range 32 {
-		err := validateMetrics(cfg)
+		err := ValidateMetrics(cfg)
 		require.Error(t, err)
 		assert.EqualError(t, err, "metrics.requestTPOTBuckets: at least one bucket boundary is required")
+	}
+}
+
+func TestValidateMetricsHistogramBucketsDeterministicOrder(t *testing.T) {
+	cfg := &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+		HistogramBuckets: map[string][]float64{
+			"llm_d_epp_request_ttft_seconds":     {},
+			"llm_d_epp_request_duration_seconds": {},
+		},
+	}}
+	for range 32 {
+		err := ValidateMetrics(cfg)
+		require.Error(t, err)
+		assert.EqualError(t, err, "metrics.histogramBuckets.llm_d_epp_request_duration_seconds: at least one bucket boundary is required")
 	}
 }
 
@@ -162,6 +248,26 @@ func TestMetricsBucketsRejectedOnTheConfigFilePath(t *testing.T) {
 			metricsFragment: "metrics:\n  requestTPOTBuckets: [" + strings.Join(edgeLiterals(eppmetrics.MaxHistogramBuckets+1), ", ") + "]\n",
 			wantErr: fmt.Sprintf("metrics validation failed: metrics.requestTPOTBuckets: %d bucket boundaries exceed the maximum of %d",
 				eppmetrics.MaxHistogramBuckets+1, eppmetrics.MaxHistogramBuckets),
+		},
+		{
+			name:            "histogram_buckets_valid_yaml",
+			metricsFragment: "metrics:\n  histogramBuckets:\n    llm_d_epp_request_duration_seconds: [0.005, 0.05, 0.5]\n",
+			wantEdgesNil:    true,
+		},
+		{
+			name:            "histogram_buckets_unknown_metric_yaml",
+			metricsFragment: "metrics:\n  histogramBuckets:\n    llm_d_epp_bogus: [0.1, 0.5]\n",
+			wantErr:         "metrics validation failed: metrics.histogramBuckets.llm_d_epp_bogus: unknown histogram metric",
+		},
+		{
+			name:            "histogram_buckets_conflict_yaml",
+			metricsFragment: "metrics:\n  requestTPOTBuckets: [0.01, 0.02]\n  histogramBuckets:\n    llm_d_epp_request_streaming_tpot_seconds: [0.005, 0.01]\n",
+			wantErr:         "metrics validation failed: metrics.histogramBuckets.llm_d_epp_request_streaming_tpot_seconds: conflicts with metrics.requestTPOTBuckets",
+		},
+		{
+			name:            "histogram_buckets_null_value_yaml",
+			metricsFragment: "metrics:\n  histogramBuckets:\n    llm_d_epp_request_duration_seconds: null\n",
+			wantErr:         "metrics validation failed: metrics.histogramBuckets.llm_d_epp_request_duration_seconds: at least one bucket boundary is required",
 		},
 	}
 
