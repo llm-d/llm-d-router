@@ -57,6 +57,12 @@ const (
 	// read it, so the coordinator drops a client copy on public ingress.
 	RenderFingerprintHeaderKey = "x-render-fingerprint"
 
+	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
+	SGLangOverrideBootstrapPortHeaderKey       = "x-override-bootstrap-port"
+	SGLangOverrideBootstrapRoomHeaderKey       = "x-override-bootstrap-room"
+	SGLangOverrideRoutedDPRankHeaderKey        = "x-override-routed-dp-rank"
+	SGLangOverrideDisaggPrefillDPRankHeaderKey = "x-override-disagg-prefill-dp-rank"
+
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
 	// system.

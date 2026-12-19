@@ -64,10 +64,12 @@ var (
 	)
 
 	// InternalRoutingHeaders carry worker addresses and ports that the P/D
-	// sidecar connects to or forwards to the model server. Only EPP plugins may
-	// set them: client values are dropped on ingress and removed from the
-	// forwarded request when no plugin sets them. Deprecated aliases and retired
-	// names are included, so no spelling can be supplied by a client.
+	// sidecar connects to or forwards to the model server, and the SGLang
+	// headers that override the bootstrap and rank fields of the request body.
+	// Only EPP plugins may set them: client values are dropped on ingress and
+	// removed from the forwarded request when no plugin sets them. Deprecated
+	// aliases and retired names are included, so no spelling can be supplied by
+	// a client.
 	InternalRoutingHeaders = sets.New(routing.AllHeaderNames(
 		routing.PrefillEndpointHeader,
 		routing.KVCachePrefillHeader,
@@ -75,7 +77,7 @@ var (
 		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
-	)...)
+	)...).Insert(reqcommon.SGLangOverrideHeaderKeys...)
 
 	// ScreeningHeaders are client headers that screener plugins read. They stay
 	// on the request on ingress, unlike InternalRoutingHeaders. EPP does not

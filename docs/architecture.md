@@ -140,6 +140,12 @@ requestHandler:
 SGLang OpenAI routes give the `x-data-parallel-rank` header precedence over
 `routed_dp_rank` in the body. The Coordinator strips the header from incoming
 HTTP requests unless its `server.body_fields_sanitization_policy` is `trustCaller`.
+SGLang also reads `x-override-bootstrap-host`, `x-override-bootstrap-port`,
+`x-override-bootstrap-room`, `x-override-routed-dp-rank`, and
+`x-override-disagg-prefill-dp-rank` ahead of the matching body fields. The EPP
+drops client copies of these headers at ingress and removes them from the
+forwarded request under every sanitization policy, and the standalone chart's
+fail-open route removes them too.
 
 To trust an internal caller such as the Coordinator while still sanitizing
 direct client traffic, configure `requestHandler.trustedCallerAuth` with a

@@ -371,6 +371,11 @@ router:
                                           - x-llm-d-pin-host-port
                                           - x-llm-d-trusted-caller-auth
                                           - x-llm-d-trusted-routing-auth
+                                          - x-override-bootstrap-host
+                                          - x-override-bootstrap-port
+                                          - x-override-bootstrap-room
+                                          - x-override-routed-dp-rank
+                                          - x-override-disagg-prefill-dp-rank
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
