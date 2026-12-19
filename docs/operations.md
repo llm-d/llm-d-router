@@ -21,12 +21,16 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
 - **Inflight Requests Impact**: Memory usage increases with the number of concurrent inflight requests and the output (decode) token length.
 - **Flow Control Queues**: With flow control enabled, requests that cannot dispatch
   under saturation are buffered in EPP memory, including their request bodies. The buffered volume
-  is bounded per priority band by `priorityBands[].maxRequests` (default 5000) and `maxBytes`
-  (default 1G), which `defaultPriorityBand` sets as a template for bands you do not list; budget for
-  the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses, on top
-  of the inflight-request sizing above. The global `flowControl.maxRequests` / `maxBytes` caps
-  default to unlimited, so set a global `maxBytes` under the container memory limit: at the per-band
-  default, a handful of bands clears the sizing guidance below before any band cap engages. Lower
+  is bounded per priority band by `priorityBands[].maxRequests` and `maxBytes` (default 1G). An
+  unset `maxRequests` follows the pool's live intake request capacity (scale with replicas and
+  per-pod engine limits), falling back to 5000 when no capacity is reported, and an explicit value
+  is authoritative. `defaultPriorityBand` sets both as a template for bands you do not list; budget
+  for the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses,
+  on top of the inflight-request sizing above. The global `flowControl.maxRequests` follows the same
+  live capacity when unset (unlimited when no capacity is reported), and `flowControl.maxBytes`
+  defaults to unlimited, so set a global `maxBytes` under the container memory limit: at the
+  per-band request default, a handful of bands clears the sizing guidance below before any band
+  cap engages. Lower
   these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding. A
   `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.

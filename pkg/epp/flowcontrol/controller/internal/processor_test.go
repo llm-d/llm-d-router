@@ -3360,3 +3360,122 @@ func TestProcessor_BurstDrain_DetectorGating(t *testing.T) {
 		})
 	}
 }
+
+// capacityReporterDetector is a saturation detector that also implements flowcontrol.EndpointCapacityReporter,
+// returning fixed per-source capacity sums.
+type capacityReporterDetector struct {
+	flowcontrol.SaturationDetector
+	requests map[flowcontrol.CapacitySource]int64
+	tokens   map[flowcontrol.CapacitySource]int64
+}
+
+func (m *capacityReporterDetector) EndpointCapacity([]fwkdl.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	return m.requests, m.tokens
+}
+
+// liveCapacityRegistry wraps the harness registry mock and records the live intake capacity the
+// processor publishes.
+type liveCapacityRegistry struct {
+	*mocks.MockRegistryDataPlane
+	live atomic.Uint64
+}
+
+func (r *liveCapacityRegistry) SetLiveRequestCapacity(capacity uint64) { r.live.Store(capacity) }
+
+// poolCapacityTestPoolName is the inference pool the pool-capacity gauge test records under. A
+// unique name isolates the test's series from other tests in the package that run the real
+// concurrency detector under the harness pool name.
+const poolCapacityTestPoolName = "pool-capacity-metrics-test"
+
+// poolCapacityGaugeValue reads one series of the given flow_control_pool_capacity_* gauge for
+// poolCapacityTestPoolName and the given capacity_source. It returns -1 when the series is absent.
+func poolCapacityGaugeValue(t *testing.T, metric, source string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["inference_pool"] == poolCapacityTestPoolName && labels["capacity_source"] == source {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_PoolCapacityMetrics covers the flow_control_pool_capacity_* gauges: a saturation
+// detector that reports endpoint capacity produces one series per capacity source and unit, and a
+// detector that does not produce none. The subtests run sequentially because they share the
+// Prometheus registry state.
+func TestProcessor_PoolCapacityMetrics(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	t.Run("reporting detector produces one series per source", func(t *testing.T) {
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.poolName = poolCapacityTestPoolName
+		h.processor.saturationDetector = &capacityReporterDetector{
+			SaturationDetector: h.saturationDetector,
+			requests: map[flowcontrol.CapacitySource]int64{
+				flowcontrol.CapacitySourceOverride: 30,
+				flowcontrol.CapacitySourceEngine:   512,
+				flowcontrol.CapacitySourceConfig:   20,
+				flowcontrol.CapacitySourceDefault:  100,
+			},
+			tokens: map[flowcontrol.CapacitySource]int64{
+				flowcontrol.CapacitySourceOverride: 3000,
+				flowcontrol.CapacitySourceEngine:   0,
+				flowcontrol.CapacitySourceConfig:   2000,
+				flowcontrol.CapacitySourceDefault:  1000000,
+			},
+		}
+
+		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = liveRegistry
+		h.processor.recordPoolCapacity(h.endpointCandidates.Candidates)
+
+		require.Equal(t, uint64(662), liveRegistry.live.Load(),
+			"the processor publishes the summed request capacity across all sources")
+
+		for _, source := range []string{"override", "engine", "config", "default"} {
+			require.Equalf(t, map[string]float64{
+				"override": 30,
+				"engine":   512,
+				"config":   20,
+				"default":  100,
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", source),
+				"requests gauge for %s", source)
+			require.Equalf(t, map[string]float64{
+				"override": 3000,
+				"engine":   0,
+				"config":   2000,
+				"default":  1000000,
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", source),
+				"tokens gauge for %s", source)
+		}
+	})
+
+	t.Run("detector without capacity reporting produces no series", func(t *testing.T) {
+		metrics.Reset()
+		h := newTestHarness(t, testCleanupTick)
+		h.processor.poolName = poolCapacityTestPoolName
+
+		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = liveRegistry
+		h.processor.recordPoolCapacity(h.endpointCandidates.Candidates)
+
+		require.Zero(t, liveRegistry.live.Load(),
+			"a detector that does not report capacity publishes nothing")
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", "config"),
+			"a detector that does not report capacity records no series")
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", "config"),
+			"a detector that does not report capacity records no series")
+	})
+}

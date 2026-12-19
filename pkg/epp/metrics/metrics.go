@@ -148,6 +148,8 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
+		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityRequests)
+		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityTokens)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
@@ -240,6 +242,8 @@ func Reset() {
 	llmdFlowControlStaleEndpoints.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
+	llmdFlowControlPoolCapacityRequests.Reset()
+	llmdFlowControlPoolCapacityTokens.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -918,6 +922,20 @@ func RecordFlowControlDetectorCapacity(detector, stage, unit string, capacity in
 // detector for a pipeline stage.
 func DeleteFlowControlDetectorCapacityStage(stage string) {
 	llmdFlowControlDetectorCapacity.DeletePartialMatch(prometheus.Labels{"stage": stage})
+}
+
+// RecordFlowControlPoolCapacityRequests sets the pool's live intake request capacity, summed
+// over the endpoints whose resolved capacity came from the given source, as of the most recent
+// dispatch cycle.
+func RecordFlowControlPoolCapacityRequests(inferencePool, source string, capacity int64) {
+	llmdFlowControlPoolCapacityRequests.WithLabelValues(inferencePool, source).Set(float64(capacity))
+}
+
+// RecordFlowControlPoolCapacityTokens sets the pool's live intake token capacity, summed over
+// the endpoints whose resolved capacity came from the given source, as of the most recent
+// dispatch cycle.
+func RecordFlowControlPoolCapacityTokens(inferencePool, source string, capacity int64) {
+	llmdFlowControlPoolCapacityTokens.WithLabelValues(inferencePool, source).Set(float64(capacity))
 }
 
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio
