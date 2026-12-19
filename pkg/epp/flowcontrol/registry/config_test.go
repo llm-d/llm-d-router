@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/edf"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 )
@@ -62,6 +63,14 @@ func mustBand(t *testing.T, priority int, opts ...PriorityBandConfigOption) *Pri
 
 func TestNewConfig(t *testing.T) {
 	t.Parallel()
+
+	// Fair-admission policies carry the default names over other types, so validation must read the type.
+	misnamedEDF := &fwkfcmocks.MockOrderingPolicy{TypedNameV: plugin.TypedName{
+		Type: edf.EDFOrderingPolicyType, Name: DefaultOrderingPolicyRef,
+	}}
+	misnamedWeighted := &fwkfcmocks.MockFairnessPolicy{TypedNameV: plugin.TypedName{
+		Type: weightedfairshare.WeightedFairShareFairnessPolicyType, Name: DefaultFairnessPolicyRef,
+	}}
 
 	testCases := []struct {
 		name          string
@@ -221,6 +230,34 @@ func TestNewConfig(t *testing.T) {
 			opts:      []ConfigOption{WithPriorityBand(nil)},
 			defaults:  newTestPriorityBandPolicyDefaults(),
 			expectErr: true,
+		},
+
+		// --- Validation Errors (Fair Admission) ---
+		{
+			name: "ShouldError_WhenFairAdmissionBandUsesNonFCFSOrdering",
+			opts: []ConfigOption{
+				WithPriorityBand(&PriorityBandConfig{Priority: 1, FairAdmission: true, OrderingPolicy: misnamedEDF}),
+			},
+			defaults:      newTestPriorityBandPolicyDefaults(),
+			expectErr:     true,
+			expectedErrIs: errFairAdmissionPolicy,
+		},
+		{
+			name:          "ShouldError_WhenFairAdmissionTemplateUsesWeightedFairShare",
+			opts:          []ConfigOption{WithDefaultPriorityBand(&PriorityBandConfig{FairAdmission: true, FairnessPolicy: misnamedWeighted})},
+			defaults:      newTestPriorityBandPolicyDefaults(),
+			expectErr:     true,
+			expectedErrIs: errFairAdmissionPolicy,
+		},
+		{
+			name: "ShouldSucceed_WhenBandWithoutFairAdmissionUsesEDFAndWeightedFairShare",
+			opts: []ConfigOption{
+				WithPriorityBand(&PriorityBandConfig{Priority: 1, OrderingPolicy: misnamedEDF, FairnessPolicy: misnamedWeighted}),
+			},
+			defaults: newTestPriorityBandPolicyDefaults(),
+			assertion: func(t *testing.T, cfg *Config) {
+				assert.Equal(t, edf.EDFOrderingPolicyType, cfg.PriorityBands[1].OrderingPolicy.TypedName().Type)
+			},
 		},
 
 		// --- Hydration Failures ---
