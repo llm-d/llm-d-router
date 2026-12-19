@@ -17,7 +17,12 @@ limitations under the License.
 package kvblock
 
 import (
+	"context"
+	"runtime"
+	"sync"
 	"unsafe"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -83,6 +88,64 @@ func (m *InMemoryIndex) residentBytes() int64 {
 // call. The gauges inform capacity sizing, so lagging a concurrent mutation
 // by one call is fine.
 func (m *InMemoryIndex) reportResidency() {
-	metrics.IndexResidentKeys.Set(float64(m.data.Len()))
-	metrics.IndexResidentBytes.Set(float64(m.residentBytes()))
+	m.residency.update(m)
+	runtime.KeepAlive(m)
+}
+
+// StopReportingResidency permanently withdraws this index's residency contribution.
+// Repeated calls have no effect. Index operations and Stats remain available.
+func (m *InMemoryIndex) StopReportingResidency() {
+	m.residency.close()
+}
+
+// indexResidency outlives the index only until its final contribution is removed.
+// It holds no index reference, so context callbacks cannot retain the caches.
+type indexResidency struct {
+	mu         sync.Mutex
+	keysGauge  prometheus.Gauge
+	bytesGauge prometheus.Gauge
+	keys       int64
+	bytes      int64
+	closed     bool
+	stop       func() bool
+}
+
+func (r *indexResidency) bind(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed {
+		r.stop = context.AfterFunc(ctx, r.close)
+	}
+}
+
+func (r *indexResidency) update(m *InMemoryIndex) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	// Sample after locking so an older caller cannot publish a stale balance.
+	keys := int64(m.data.Len())
+	bytes := m.residentBytes()
+	r.keysGauge.Add(float64(keys - r.keys))
+	r.bytesGauge.Add(float64(bytes - r.bytes))
+	r.keys, r.bytes = keys, bytes
+}
+
+func (r *indexResidency) close() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	r.keysGauge.Sub(float64(r.keys))
+	r.bytesGauge.Sub(float64(r.bytes))
+	r.keys, r.bytes = 0, 0
+	stop := r.stop
+	r.stop = nil
+	r.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }
