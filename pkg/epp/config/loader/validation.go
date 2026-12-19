@@ -20,6 +20,7 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -59,6 +60,9 @@ func validateConfig(cfg *configapiv1.EndpointPickerConfig) error {
 	}
 	if err := validateSchedulingProfiles(cfg); err != nil {
 		return fmt.Errorf("scheduling profile validation failed: %w", err)
+	}
+	if err := validateShadowProfiles(cfg); err != nil {
+		return fmt.Errorf("shadow profile validation failed: %w", err)
 	}
 	if err := validateSaturationDetector(cfg); err != nil {
 		return fmt.Errorf("saturation detector validation failed: %w", err)
@@ -210,6 +214,58 @@ func validateSchedulingProfiles(cfg *configapiv1.EndpointPickerConfig) error {
 
 			if !definedPlugins.Has(pluginRef.PluginRef) {
 				return fmt.Errorf("schedulingProfiles[%s] references undefined plugin '%s'",
+					profile.Name, pluginRef.PluginRef)
+			}
+		}
+	}
+	return nil
+}
+
+func validateShadowProfiles(cfg *configapiv1.EndpointPickerConfig) error {
+	if len(cfg.ShadowProfiles) == 0 {
+		return nil
+	}
+
+	definedPlugins := sets.New[string]()
+	for _, p := range cfg.Plugins {
+		definedPlugins.Insert(p.Name)
+	}
+	primaryProfiles := sets.New[string]()
+	for _, profile := range cfg.SchedulingProfiles {
+		primaryProfiles.Insert(profile.Name)
+	}
+	seenShadowNames := sets.New[string]()
+
+	for i, profile := range cfg.ShadowProfiles {
+		if profile.Name == "" {
+			return fmt.Errorf("shadowProfiles[%d] is missing a name", i)
+		}
+		if seenShadowNames.Has(profile.Name) {
+			return fmt.Errorf("shadowProfiles[%d] has duplicate name '%s'", i, profile.Name)
+		}
+		if primaryProfiles.Has(profile.Name) {
+			return fmt.Errorf("shadowProfiles[%d] name '%s' conflicts with a primary scheduling profile", i, profile.Name)
+		}
+		seenShadowNames.Insert(profile.Name)
+
+		if profile.TargetProfile == "" {
+			return fmt.Errorf("shadowProfiles[%s] is missing a 'targetProfile'", profile.Name)
+		}
+		if !primaryProfiles.Has(profile.TargetProfile) {
+			return fmt.Errorf("shadowProfiles[%s] references undefined targetProfile '%s'",
+				profile.Name, profile.TargetProfile)
+		}
+		if math.IsNaN(profile.SampleRate) || profile.SampleRate < 0 || profile.SampleRate > 1 {
+			return fmt.Errorf("shadowProfiles[%s].sampleRate must be in [0.0, 1.0], got %v",
+				profile.Name, profile.SampleRate)
+		}
+
+		for j, pluginRef := range profile.Plugins {
+			if pluginRef.PluginRef == "" {
+				return fmt.Errorf("shadowProfiles[%s].plugins[%d] is missing a 'pluginRef'", profile.Name, j)
+			}
+			if !definedPlugins.Has(pluginRef.PluginRef) {
+				return fmt.Errorf("shadowProfiles[%s] references undefined plugin '%s'",
 					profile.Name, pluginRef.PluginRef)
 			}
 		}
