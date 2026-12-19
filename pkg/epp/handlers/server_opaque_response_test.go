@@ -45,6 +45,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -501,9 +502,9 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 		wantOutcome      [2]string
 	}{
 		// grpc-status 5 (NOT_FOUND) maps to HTTP 404 and 13 (INTERNAL) to HTTP 500.
-		{name: "not_found_status", grpcStatus: "5", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerClientError}},
-		{name: "internal_status", grpcStatus: "13", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{outcomeFailed, errcommon.ModelServerError}},
-		{name: "ok_status", grpcStatus: "0", wantOutcome: [2]string{outcomeCompleted, ""}},
+		{name: "not_found_status", grpcStatus: "5", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{engine.OutcomeFailed, errcommon.ModelServerClientError}},
+		{name: "internal_status", grpcStatus: "13", wantCause: fwkrh.TerminationCauseError, wantOutcome: [2]string{engine.OutcomeFailed, errcommon.ModelServerError}},
+		{name: "ok_status", grpcStatus: "0", wantOutcome: [2]string{engine.OutcomeCompleted, ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The fake clock of the bubble pins the completion timestamp to the headers.

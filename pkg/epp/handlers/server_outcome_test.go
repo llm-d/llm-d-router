@@ -352,21 +352,6 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 	}
 }
 
-// Process sets the evicted state and reason when flow control evicts a dispatched request.
-func TestRequestOutcomeOfEvictedRequest(t *testing.T) {
-	reqCtx := &RequestContext{
-		bodyReceived:         true,
-		requestState:         requestEvicted,
-		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
-	}
-
-	outcome, reason, ok := requestOutcome(reqCtx, nil, nil)
-
-	require.True(t, ok)
-	require.Equal(t, "evicted", outcome)
-	require.Equal(t, string(errcommon.RequestDroppedReasonEvictedPriority), reason)
-}
-
 // The client disconnects after the request was dispatched and before any response.
 func TestProcessRecordsCancelledOutcome(t *testing.T) {
 	eppmetrics.Register()

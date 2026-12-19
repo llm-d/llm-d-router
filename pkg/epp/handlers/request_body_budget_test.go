@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -636,6 +638,101 @@ func TestRequestBodyBudgetRetainedAcrossAsyncHolder(t *testing.T) {
 		lateRelease()
 		require.Zero(t, b.usedBytes())
 	})
+}
+
+type earlyExitCleanupDirector struct {
+	mockDirector
+	answerStatus int
+	answerReason string
+	entered      chan struct{}
+	release      chan struct{}
+	calls        atomic.Int32
+}
+
+func (d *earlyExitCleanupDirector) HandleRequest(_ context.Context, req *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	req.TargetPod = &fwkdl.EndpointMetadata{}
+	req.TargetEndpoint = "10.0.0.1:8000"
+	req.AnswerStatus = d.answerStatus
+	req.AnswerReason = d.answerReason
+	return req, nil
+}
+
+func (d *earlyExitCleanupDirector) HandleResponseBody(_ context.Context, req *requestcontrol.RequestContext, _ bool) *requestcontrol.RequestContext {
+	if d.calls.Add(1) == 1 {
+		close(d.entered)
+		<-d.release
+	}
+	return req
+}
+
+func TestRequestBodyBudgetHeldDuringCloseOnEarlyExit(t *testing.T) {
+	const body = `{"model":"m","prompt":"hello"}`
+	limit := int64(len(body))
+
+	tests := []struct {
+		name         string
+		path         string
+		answerStatus int
+		answerReason string
+		wantStatus   envoyTypePb.StatusCode
+	}{
+		{
+			name: "skipped response",
+			path: reqcommon.PathCompletions + "/render",
+		},
+		{
+			name:         "conditional decode miss",
+			path:         reqcommon.PathCompletions,
+			answerStatus: http.StatusNoContent,
+			answerReason: requestcontrol.AnswerReasonCacheMiss,
+			wantStatus:   envoyTypePb.StatusCode_NoContent,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := &earlyExitCleanupDirector{
+				answerStatus: tc.answerStatus,
+				answerReason: tc.answerReason,
+				entered:      make(chan struct{}),
+				release:      make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			releaseCleanup := func() { releaseOnce.Do(func() { close(dir.release) }) }
+			t.Cleanup(releaseCleanup)
+
+			server := newBudgetTestServer(t, dir, limit)
+			stream1 := &replayProcessServer{
+				ctx:  context.Background(),
+				reqs: requestMessages(tc.path, []byte(body), 8),
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- server.Process(stream1)
+			}()
+
+			select {
+			case <-dir.entered:
+			case err := <-done:
+				t.Fatalf("Process exited before cleanup hook ran: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for cleanup hook")
+			}
+
+			require.Equal(t, limit, server.requestBodyBudget.usedBytes(), "budget must stay reserved while Close runs cleanup hooks")
+			stream2 := &replayProcessServer{
+				ctx:  context.Background(),
+				reqs: requestMessages(tc.path, []byte(body), 8),
+			}
+			require.NoError(t, server.Process(stream2))
+			require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(stream2.sentResponses))
+
+			releaseCleanup()
+			require.NoError(t, <-done)
+			require.Equal(t, tc.wantStatus, immediateStatus(stream1.sentResponses))
+			require.Zero(t, server.requestBodyBudget.usedBytes())
+		})
+	}
 }
 
 func BenchmarkProcessMultiChunkBody(b *testing.B) {
