@@ -59,20 +59,21 @@ The `step` and `upstream` labels carry the same values, but measure different bo
 
 ## Error classes
 
-The `error_code` label on `request_error_total` and `step_errors_total` uses six values:
+The `error_code` label on `request_error_total` and `step_errors_total` uses seven values:
 
 - **`bad_request`**: Client-side errors (e.g., malformed body).
 - **`upstream_4xx`**: 4xx errors from upstream (e.g., render, prefill, encode).
 - **`upstream_5xx`**: 5xx errors from upstream.
-- **`upstream_transport`**: The round trip failed before a response arrived (connection refused, timeout, TCP reset), so no status code was received.
-- **`internal`**: All other coordinator-internal faults. Not used for reachability failures, which are `upstream_transport`.
+- **`upstream_timeout`**: An upstream transport timeout, including expiry of `gateway.timeout`. An HTTP 504 received from the upstream counts as `upstream_5xx`.
+- **`upstream_transport`**: Other transport failures, including refused connections, TCP resets and renderer dial timeouts that return 503.
+- **`internal`**: All other coordinator-internal faults.
 - **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the expected count. The request itself succeeds. See `prompt_token_mismatch_total`.
 
 **Key behaviors:**
 - The conditional-decode probe's cache-miss answer (HTTP 204, or HTTP 412 from a router without a gate plugin) is handled internally and is **not** an error. It is tracked separately by [`conditional_decode_probes_total`](#conditional_decode_probes_total-counter).
 - A client disconnect is not counted in `request_error_total` or `step_errors_total`. A step error that does not derive from the disconnect, such as an upstream status received before the client left, keeps its own `error_code`.
 - An error response that a pipeline step writes to the client itself counts in `request_error_total` and `step_errors_total`. The `async-broker` step does this for its validation 400s (`bad_request`), a failed enqueue (503, `upstream_transport`), the hold deadline (504, `upstream_5xx`), and every error status it relays from a stored result (`upstream_4xx` / `upstream_5xx` by band, including the 499 it writes for a cancelled result).
-- `upstream_4xx`, `upstream_5xx` and `upstream_transport` are recorded for every step that calls out, including `decode` and `conditional-decode`: their reverse proxy captures the upstream status in `ModifyResponse` and transport failures in `ErrorHandler`, and both steps translate a 4xx/5xx or transport error into an `UpstreamStreamedError` before any bytes are forwarded. A transport failure carries no status code, so it classifies as `upstream_transport` instead of by status band. What stays uncountable is a failure that surfaces after streaming has begun, since the 200 and a partial body are already on the wire.
+- The `decode` and `conditional-decode` reverse proxy records upstream HTTP errors by status band and transport failures as `upstream_timeout` or `upstream_transport`. A failure after streaming starts cannot change the status or be counted by these counters.
 
 ## Metrics catalog
 
@@ -155,7 +156,7 @@ Recorded by every step that calls out: render to the renderer service, replace-m
     *   `served`: The worker handled the request itself, whether because the prompt was cached or too short to disaggregate. The pipeline stops early (`decode-only`).
     *   `deferred`: The router answered HTTP 204, or HTTP 412 when it has no conditional-decode gate plugin. The pipeline continues to encode/prefill/decode.
     *   `error`: Any other 4xx/5xx status. The step returns an `UpstreamStreamedError` carrying that status, and the request is classified as `upstream_4xx` or `upstream_5xx`.
-    *   `transport_error`: No response arrived (connection refused, timeout, TCP reset). The step returns an upstream error with no status code, and the request is classified as `upstream_transport`.
+    *   `transport_error`: No response arrived (connection refused, timeout, TCP reset). The request is classified as `upstream_timeout` or `upstream_transport`.
 *   A probe the client abandons before the worker answers records no result.
 *   A force-streamed probe records the same result for the worker's answer, except that an error frame streamed after the 200 counts as `error`. The pass-through counts `served` when the response headers arrive, before any frame. When a forced probe falls back, only the re-sent probe is counted, so each request records one result.
 *   **Note:** Not redundant with `execution_path_total` since a deferred probe does not indicate whether the subsequent path was `prefill-decode` or `encode-prefill-decode`.

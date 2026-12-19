@@ -289,6 +289,7 @@ until public requests finish draining.
    - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
      the render service) returns `503 Service Unavailable` with a message that names the
      step's service;
+   - an upstream transport timeout returns `504 Gateway Timeout`;
    - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.

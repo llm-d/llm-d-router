@@ -75,8 +75,8 @@ func (e *UpstreamError) Error() string {
 //   - streamed a 4xx/5xx body from the worker; StatusCode carries that status.
 //   - wrote 502 for an upstream 5xx that had no body; StatusCode carries the
 //     upstream status and Cause is nil.
-//   - wrote 502 on a transport failure; StatusCode is 0 and Cause carries the
-//     transport error.
+//   - wrote 504 on timeout or 502 on another transport failure. StatusCode
+//     is 0 and Cause carries the transport error.
 //
 // Callers must classify this for request_error_total / step_errors_total but
 // must not write another response body: the client is already committed.
@@ -411,7 +411,8 @@ func classifyExecutionPath(started, executed map[string]bool, doneBy, cancelledI
 // coordmetrics.ClassifyErrorCode. Exported so step_errors_total (pipeline)
 // and request_error_total (server) share one mapping. Treat as immutable.
 var ClassifyOpts = coordmetrics.ClassifyOptions{
-	BadRequest: ErrBadRequest,
+	BadRequest:         ErrBadRequest,
+	ServiceUnavailable: ErrServiceUnavailable,
 	IsUpstream: func(err error) (int, bool) {
 		var u *UpstreamError
 		if errors.As(err, &u) {

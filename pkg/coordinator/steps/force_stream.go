@@ -428,9 +428,7 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 			logger.V(logutil.VERBOSE).Info("force-stream: client cancelled", "error", err)
 			return fmt.Errorf("%s: %w", leg.step, ctxErr)
 		}
-		// No response headers arrived, so nothing is on the wire; an unwritten
-		// error lets the server answer a clean 502. The status-less UpstreamError
-		// classifies it upstream_transport, as the pass-through's failure is.
+		// No response headers arrived. Leave the response to the server.
 		coordmetrics.IncForceStreamTotal(reqCtx.Model, leg.step, coordmetrics.ForceStreamResultErrorTransport)
 		return fmt.Errorf("force-stream request: %w: %w", &pipeline.UpstreamError{Step: leg.step}, err)
 	}
@@ -813,7 +811,7 @@ func writeForcedResponse(ctx context.Context, logger logr.Logger, step string, r
 // another response.
 func forwardUpstreamError(logger logr.Logger, step string, reqCtx *pipeline.RequestContext, resp *http.Response, respBody []byte) error {
 	if resp.StatusCode >= http.StatusInternalServerError && len(respBody) == 0 {
-		writeGatewayError(logger, reqCtx.ResponseWriter, reqcommon.DetectAPIType(reqCtx.OriginalPath), reqCtx.RequestID)
+		writeGatewayError(logger, reqCtx.ResponseWriter, reqcommon.DetectAPIType(reqCtx.OriginalPath), http.StatusBadGateway, reqCtx.RequestID)
 		return &pipeline.UpstreamStreamedError{Step: step, StatusCode: resp.StatusCode}
 	}
 	contentType := resp.Header.Get(gateway.ContentTypeHeader)
