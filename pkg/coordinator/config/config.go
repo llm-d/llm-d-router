@@ -55,6 +55,9 @@ type DeprecatedAlias struct {
 // BytesPerMB is the number of bytes in one megabyte.
 const BytesPerMB = 1024 * 1024
 
+// DefaultServerReadTimeout bounds server reads when no timeout is configured.
+const DefaultServerReadTimeout = 30 * time.Second
+
 // DefaultMaxRequestBodySize is the default cap for server.max_request_body_size,
 // in megabytes. It is generous enough to accommodate multimodal requests that
 // inline images as data: URIs; text-only deployments can lower it.
@@ -78,6 +81,8 @@ type ServerConfig struct {
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
 }
 
+const LoopbackEngineSGLang = "sglang"
+
 const LoopbackEngineVLLM = "vllm"
 
 const loopbackHost = "127.0.0.1"
@@ -96,11 +101,17 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	if l == (FrontendLoopbackConfig{}) {
 		return nil
 	}
-	if l.Engine != LoopbackEngineVLLM {
-		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineVLLM, l.Engine)
-	}
-	if workerProtocol != WorkerProtocolGRPC {
-		return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+	switch l.Engine {
+	case LoopbackEngineVLLM:
+		if workerProtocol != WorkerProtocolGRPC {
+			return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+		}
+	case LoopbackEngineSGLang:
+		if workerProtocol != WorkerProtocolHTTP {
+			return fmt.Errorf("SGLang loopback requires pipeline.worker_protocol %q", WorkerProtocolHTTP)
+		}
+	default:
+		return fmt.Errorf("server.loopback.engine must be %q or %q, got %q", LoopbackEngineVLLM, LoopbackEngineSGLang, l.Engine)
 	}
 	frontend, err := loopbackPort(l.FrontendAddr)
 	if err != nil {
@@ -253,7 +264,7 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.cert_path", "")
 	v.SetDefault("server.tls_min_version", "")
 	v.SetDefault("server.tls_cipher_suites", []string{})
-	v.SetDefault("server.read_timeout", 30*time.Second)
+	v.SetDefault("server.read_timeout", DefaultServerReadTimeout)
 	v.SetDefault("server.shutdown_timeout", 25*time.Second)
 	v.SetDefault("server.drain_timeout", 0)
 	v.SetDefault("server.max_request_body_size", DefaultMaxRequestBodySize)

@@ -199,6 +199,7 @@ func WithWorkerProtocol(protocol string) Option {
 
 type Server struct {
 	frontendProxy                *httputil.ReverseProxy
+	loopback                     config.FrontendLoopbackConfig
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -274,14 +275,16 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	if err := cfg.ValidateLoopback(s.workerProtocol); err != nil {
 		return nil, err
 	}
-	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
-		protocols := new(http.Protocols)
-		protocols.SetUnencryptedHTTP2(true)
-		s.callbackServer = &http.Server{
-			Addr:        cfg.Loopback.CallbackAddr,
-			Handler:     s.vllmGenerationHandler(),
-			ReadTimeout: cfg.ReadTimeout,
-			Protocols:   protocols,
+	if cfg.Loopback.Engine != "" {
+		s.loopback = cfg.Loopback
+		s.callbackServer = &http.Server{Addr: cfg.Loopback.CallbackAddr, ReadTimeout: cfg.ReadTimeout}
+		if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+			protocols := new(http.Protocols)
+			protocols.SetUnencryptedHTTP2(true)
+			s.callbackServer.Protocols = protocols
+			s.callbackServer.Handler = s.vllmGenerationHandler()
+		} else {
+			s.callbackServer.Handler = s.sglangCallbackHandler(gwClient)
 		}
 		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
 	}
@@ -301,7 +304,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	r.Post(reqcommon.PathResponses, s.handleInference)
 	r.Post(reqcommon.PathMessages, s.handleInference)
 	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	if cfg.Loopback.Engine == config.LoopbackEngineSGLang {
+		r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+	}
 	for _, gr := range grpcRoutes {
 		scan := gr.scan
 		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
@@ -352,6 +357,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	if s.callbackServer == nil {
 		return s.servePublic(ctx, l)
+	}
+	// Serve may receive a listener bound to a different port than listen_addr.
+	bound := config.ServerConfig{ListenAddr: l.Addr().String(), Loopback: s.loopback}
+	if err := bound.ValidateLoopback(s.workerProtocol); err != nil {
+		_ = l.Close()
+		return err
 	}
 	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
 	if err != nil {
