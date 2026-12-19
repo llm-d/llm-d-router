@@ -74,6 +74,43 @@ var coordinatorConfigNIXLGenerateMMPayload = mustReplace(
 	coordinatorConfigNIXLGenerate, "timeout: 60s\n    - type: encode",
 	"timeout: 60s\n        mm_payload: none\n    - type: encode")
 
+// coordinatorConfigTokenizeOnce is the non-disaggregated tokenize-once
+// pipeline: render tokenizes the request and decode serves it on one pod with
+// no KV transfer.
+var coordinatorConfigTokenizeOnce = withPipeline(`  kv_connector: kv-none
+  worker_format: tokens
+  steps:
+    - type: render
+      params:
+        address: "http://vllm-render.${RENDER_NAMESPACE}.svc:${VLLM_RENDER_PORT}"
+        timeout: 60s
+    - type: decode
+`)
+
+// coordinatorConfigPassthrough has no steps, so the coordinator registers no
+// inference route and forwards every request to a decode pod.
+var coordinatorConfigPassthrough = withPipeline("  steps: []\n")
+
+// coordinatorConfigGRPCRerun runs prefill and decode over vllm.Inference gRPC
+// and allows one step re-run per request.
+var coordinatorConfigGRPCRerun = withPipeline(`  kv_connector: kv-nixl
+  worker_protocol: grpc
+  max_step_reruns: 1
+  steps:
+    - type: prefill
+    - type: decode
+`)
+
+// withPipeline returns coordinatorConfigNIXL with its pipeline section
+// replaced by body.
+func withPipeline(body string) string {
+	head, _, found := strings.Cut(coordinatorConfigNIXL, "pipeline:\n")
+	if !found {
+		panic("coordinator config: base no longer contains a pipeline section")
+	}
+	return head + "pipeline:\n" + body
+}
+
 // mustReplace is strings.Replace that fails at initialization when old is
 // absent from s, so a base-config edit cannot silently turn a derived config
 // into the base and leave a spec exercising the wrong pipeline.
@@ -144,6 +181,13 @@ schedulingProfiles:
     weight: 1
   - pluginRef: max-score-picker
 `
+
+// eppConfigGRPC is eppConfig that also parses vllm.Inference gRPC calls. The
+// EPP reports ready only when every parser accepts the pool's appProtocol, and
+// vllminference-parser accepts only kubernetes.io/h2c, so its pool must declare that.
+var eppConfigGRPC = mustReplace(
+	mustReplace(eppConfig, "- type: vllmhttp-parser\n", "- type: vllmhttp-parser\n- type: vllminference-parser\n"),
+	"  - pluginRef: vllmhttp-parser\n", "  - pluginRef: vllmhttp-parser\n  - pluginRef: vllminference-parser\n")
 
 // The 3-EPP topology (E2E_EPP_TOPOLOGY=3epp) runs one role-scoped EPP per phase,
 // each backing its own role-scoped InferencePool. Because a role-scoped EPP only

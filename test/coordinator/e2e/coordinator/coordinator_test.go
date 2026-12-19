@@ -161,55 +161,14 @@ type tokenLimits struct{ min, max, maxCompletion int }
 // assertions on them.
 func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, expectedImages int, limits tokenLimits, coordinatorConfig ...string) string {
 	nsName := getNamespace()
-
-	// Pool first so the EPP can resolve its --pool-name.
-	createInferencePool(nsName, true)
-	expectPoolExists()
-
-	encodeReplicas, prefillReplicas, decodeReplicas := 1, 1, 1
 	cfg := coordinatorConfigNIXL
 	if len(coordinatorConfig) > 0 {
 		cfg = coordinatorConfig[0]
 	}
+	deployPipeline(nsName, pipelineDeployment{coordinatorConfig: cfg})
 
-	workloads := createEndPointPickers(nsName)
-	workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas)...)
-	workloads = append(workloads, createCoordinator(nsName, cfg)...)
-	podsInDeploymentsReady(nsName, workloads)
-
-	waitForPhaseRoutesReady()
-	waitForCoordinatorReady()
-
-	encodePods := getPodNames(encodeSelector)
-	prefillPods := getPodNames(prefillSelector)
-	decodePods := getPodNames(decodeSelector)
-	gomega.Expect(encodePods).Should(gomega.HaveLen(encodeReplicas))
-	gomega.Expect(prefillPods).Should(gomega.HaveLen(prefillReplicas))
-	gomega.Expect(decodePods).Should(gomega.HaveLen(decodeReplicas))
-
-	req, err := http.NewRequest(http.MethodPost,
-		gatewayBaseURL()+path,
-		bytes.NewReader(body))
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	req.Header.Set("Content-Type", "application/json")
-	// Envoy's pipeline listener preserves a client-supplied x-request-id
-	// (preserve_external_request_id) and the coordinator propagates it to every
-	// pipeline request, so a unique id here scopes the per-role routing check to this
-	// one request. Envoy outlives the per-spec workload and its access log
-	// accumulates every request and readiness probe the group sends, so an unscoped
-	// parse would match unrelated entries on since-recycled pod IPs.
-	reqID := uuid.NewString()
-	req.Header.Set("X-Request-Id", reqID)
-
-	client := &http.Client{Timeout: requestTimeout}
-	resp, err := client.Do(req)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(resp.Body)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-
-	gomega.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK),
+	status, raw, reqID := postToGateway(path, body)
+	gomega.Expect(status).To(gomega.Equal(http.StatusOK),
 		"coordinator returned non-200: body=%s", string(raw))
 	gomega.Expect(raw).NotTo(gomega.BeEmpty(), "coordinator returned empty body")
 
@@ -245,6 +204,68 @@ func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, ex
 	}
 
 	return logs
+}
+
+// pipelineDeployment selects what deployPipeline deploys.
+type pipelineDeployment struct {
+	coordinatorConfig string
+	// decodeExtraArgs, when set, replaces the decode workers' extra vLLM args.
+	decodeExtraArgs string
+	// grpcWorkers declares the pool kubernetes.io/h2c and runs eppConfigGRPC,
+	// so the EPP schedules vllm.Inference gRPC worker calls.
+	grpcWorkers bool
+}
+
+// deployPipeline deploys one worker of each role, the EPP, and a coordinator,
+// then waits until the gateway reaches each phase route and the coordinator.
+func deployPipeline(nsName string, d pipelineDeployment) {
+	// Pool first so the EPP can resolve its --pool-name.
+	createInferencePool(nsName, true, d.grpcWorkers)
+	expectPoolExists()
+
+	eppConfigOverride := ""
+	if d.grpcWorkers {
+		eppConfigOverride = eppConfigGRPC
+	}
+	encodeReplicas, prefillReplicas, decodeReplicas := 1, 1, 1
+	workloads := createEndPointPickers(nsName, eppConfigOverride)
+	workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
+	workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
+	podsInDeploymentsReady(nsName, workloads)
+
+	waitForPhaseRoutesReady()
+	waitForCoordinatorReady()
+
+	gomega.Expect(getPodNames(encodeSelector)).Should(gomega.HaveLen(encodeReplicas))
+	gomega.Expect(getPodNames(prefillSelector)).Should(gomega.HaveLen(prefillReplicas))
+	gomega.Expect(getPodNames(decodeSelector)).Should(gomega.HaveLen(decodeReplicas))
+}
+
+// postToGateway posts a JSON body to path through the gateway and returns the
+// response status, the response body, and the X-Request-Id it sent.
+func postToGateway(path string, body []byte) (int, []byte, string) {
+	req, err := http.NewRequest(http.MethodPost,
+		gatewayBaseURL()+path,
+		bytes.NewReader(body))
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	req.Header.Set("Content-Type", "application/json")
+	// Envoy's pipeline listener preserves a client-supplied x-request-id
+	// (preserve_external_request_id) and the coordinator propagates it to every
+	// pipeline request, so a unique id here scopes the per-role routing check to this
+	// one request. Envoy outlives the per-spec workload and its access log
+	// accumulates every request and readiness probe the group sends, so an unscoped
+	// parse would match unrelated entries on since-recycled pod IPs.
+	reqID := uuid.NewString()
+	req.Header.Set("X-Request-Id", reqID)
+
+	client := &http.Client{Timeout: requestTimeout}
+	resp, err := client.Do(req)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	return resp.StatusCode, raw, reqID
 }
 
 // verifyCoordinatorSteps asserts that the coordinator logs show every expected
