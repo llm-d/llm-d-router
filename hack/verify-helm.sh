@@ -1743,7 +1743,7 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
       fi
       client_regex=$("${YQ}" -N "${client_envoy_expr} | .[0].match.safe_regex.regex" "${client_output}") || exit 1
       if ! CLIENT_REGEX="${client_regex}" EXTENDED="${extended}" "${YQ}" -ne '
-        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content"]
+        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content", "/v1/rerank", "/score"]
          | all_c(test(strenv(CLIENT_REGEX))))
         and (["/pause_generation", "/v1/load_lora_adapter", "/health_generate", "/metrics", "/v1/videos/job/other",
               "/v1/exampleXextension", "/vllm.grpc.engine.VllmEngine/Embed", "/grpc.health.v1.Health/Watch"]
@@ -1757,6 +1757,7 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
     elif ! EXTENDED="${extended}" "${YQ}" -e "${client_expr}"'
       | (any_c(. == "/v1/chat/completions") and any_c(. == "/v1/systemone")
         and any_c(. == "/v1/messages/render") and any_c(. == "/v1/models")
+        and any_c(. == "/v1/rerank") and any_c(. == "/score")
         and (any_c(. == "/" or . == "/v1" or . == "/health_generate" or . == "/v1/load_lora_adapter"
           or . == "/pause_generation" or . == "/metrics" or . == "/vllm.grpc.engine.VllmEngine/Embed"
           or . == "/grpc.health.v1.Health/Watch") | not)
