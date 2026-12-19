@@ -3755,6 +3755,15 @@ func TestProcessRawMessage_ProcessingLagMetric(t *testing.T) {
 	adapter := &timestampAdapter{}
 	pool.adapter = adapter
 
+	// The subscriber key, the source endpoint and the adapter's pod are three
+	// different strings here, so the series can only be read under the one the
+	// label is meant to carry.
+	const subscriber = "ns/pod-a"
+	const endpoint = "192.0.2.1:8000"
+	live := func() *RawMessage {
+		return &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: subscriber, SourceEndpoint: endpoint}
+	}
+
 	readLag := func(engineType, podIdentifier string) (uint64, float64) {
 		t.Helper()
 		observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(engineType, podIdentifier)
@@ -3763,43 +3772,63 @@ func TestProcessRawMessage_ProcessingLagMetric(t *testing.T) {
 		require.NoError(t, observer.(prometheus.Metric).Write(&m))
 		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
 	}
-	readDefault := func() (uint64, float64) { return readLag(EngineTypeVLLM, "pod-a") }
+	readDefault := func() (uint64, float64) { return readLag(EngineTypeVLLM, subscriber) }
+	t.Cleanup(func() { metrics.CleanupSubscriber(subscriber) })
 
 	countBefore, sumBefore := readDefault()
 
 	// A batch without a timestamp carries no lag to measure.
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+	pool.processRawMessage(ctx, live())
 	countZero, _ := readDefault()
 	assert.Equal(t, countBefore, countZero)
 
 	// A replayed batch keeps the original engine timestamp, which would report
 	// the age of the snapshot rather than of live indexing.
 	adapter.timestamp = float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
+	replay := live()
+	replay.replayed = true
+	pool.processRawMessage(ctx, replay)
 	countReplay, _ := readDefault()
 	assert.Equal(t, countBefore, countReplay)
 
-	// A live batch from the past observes its age under the engine and pod.
+	// A live batch from the past observes its age under the engine and the
+	// subscriber the batch arrived on.
 	adapter.timestamp = float64(time.Now().Add(-200*time.Millisecond).UnixNano()) / 1e9
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+	pool.processRawMessage(ctx, live())
 	countAfter, sumAfter := readDefault()
 	assert.Equal(t, countBefore+1, countAfter)
 	assert.GreaterOrEqual(t, sumAfter-sumBefore, 0.15)
+
+	// Neither the source endpoint nor the adapter's pod labels the series:
+	// CleanupSubscriber deletes by the subscriber key and reaches neither.
+	endpointCount, _ := readLag(EngineTypeVLLM, endpoint)
+	assert.Zero(t, endpointCount, "the endpoint must not label the series")
+	adapterCount, _ := readLag(EngineTypeVLLM, "pod-a")
+	assert.Zero(t, adapterCount, "the adapter's pod must not label the series")
 
 	// A timestamp from a clock ahead of this host is dropped rather than
 	// recorded as zero: a zero claims a fresh index and would pull the
 	// quantiles down.
 	adapter.timestamp = float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+	pool.processRawMessage(ctx, live())
 	countSkew, _ := readDefault()
 	assert.Equal(t, countAfter, countSkew, "clock skew must not observe")
 
-	// The series is per pod, so another pod's batch does not land on pod-a.
-	otherCount, _ := readLag(EngineTypeVLLM, "pod-b")
+	// The series is per pod, so another subscriber's batch does not land here.
+	otherCount, _ := readLag(EngineTypeVLLM, "ns/pod-b")
 	assert.Zero(t, otherCount)
 
+	// A message with no subscriber key cannot be cleaned up under one, so it
+	// falls back to the same label the decode-error path uses.
+	adapter.timestamp = float64(time.Now().Add(-50*time.Millisecond).UnixNano()) / 1e9
+	unknownBefore, _ := readLag(EngineTypeVLLM, "unknown")
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", SourceEndpoint: endpoint})
+	unknownAfter, _ := readLag(EngineTypeVLLM, "unknown")
+	assert.Equal(t, unknownBefore+1, unknownAfter)
+	t.Cleanup(func() { metrics.CleanupSubscriber("unknown") })
+
 	// CleanupSubscriber drops the pod's series with its subscriber.
-	metrics.CleanupSubscriber("pod-a")
+	metrics.CleanupSubscriber(subscriber)
 	countCleaned, sumCleaned := readDefault()
 	assert.Zero(t, countCleaned)
 	assert.Zero(t, sumCleaned)
@@ -3813,11 +3842,11 @@ func TestProcessRawMessage_ProcessingLagEngineLabel(t *testing.T) {
 	pool.engineType = EngineTypeSGLang
 	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(-50*time.Millisecond).UnixNano()) / 1e9}
 	pool.adapter = adapter
-	t.Cleanup(func() { metrics.CleanupSubscriber("pod-a") })
+	t.Cleanup(func() { metrics.CleanupSubscriber("ns/pod-a") })
 
-	observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(EngineTypeSGLang, "pod-a")
+	observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(EngineTypeSGLang, "ns/pod-a")
 	require.NoError(t, err)
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
 
 	var m dto.Metric
 	require.NoError(t, observer.(prometheus.Metric).Write(&m))
@@ -3906,6 +3935,99 @@ func TestProcessRawMessage_RecordsFreshnessWithoutTracing(t *testing.T) {
 	require.Equal(t, 1, obs.Known)
 	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
 	assert.Empty(t, obs.Links, "no span to link to with event tracing off")
+}
+
+// An engine clock ahead of the router stamps a batch in the future. Recording
+// it would report the index as current and would outrank the batches behind it,
+// so the owned pool leaves the tracker alone and the next live batch sets the
+// age.
+func TestProcessRawMessage_FutureTimestampRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9}
+	pool.adapter = adapter
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
+	t.Cleanup(func() { metrics.CleanupSubscriber("ns/pod-a") })
+	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known, "a skewed batch reports no age")
+
+	adapter.timestamp = float64(time.Now().Add(-2*time.Second).UnixNano()) / 1e9
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
+
+	obs := freshness.Observe([]string{"pod-a"})
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
+}
+
+// The consumer path reaches the same tracker, so a skewed batch is dropped
+// there on the same terms as on the owned pool.
+func TestIndexConsumer_FutureTimestampRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model"}
+	events := []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, EventBatch{
+		Timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9,
+		Events:    events,
+	}))
+	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known, "a skewed batch reports no age")
+
+	require.NoError(t, consumer.ProcessEvents(ctx, source, EventBatch{
+		Timestamp: float64(time.Now().Add(-2*time.Second).UnixNano()) / 1e9,
+		Events:    events,
+	}))
+
+	obs := freshness.Observe([]string{"pod-a"})
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
+}
+
+// Each subscriber owns its own lag series, and removing one subscriber leaves
+// the other reporting. The endpoints differ from the subscriber keys so a
+// series labeled by the endpoint would survive the cleanup that should remove
+// it.
+func TestProcessRawMessage_ProcessingLagCleanupIsPerSubscriber(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-100*time.Millisecond).UnixNano()) / 1e9}
+
+	lagCount := func(subscriber string) uint64 {
+		t.Helper()
+		observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(EngineTypeVLLM, subscriber)
+		require.NoError(t, err)
+		var m dto.Metric
+		require.NoError(t, observer.(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	t.Cleanup(func() {
+		metrics.CleanupSubscriber("ns/pod-a")
+		metrics.CleanupSubscriber("ns/pod-b")
+	})
+
+	beforeA, beforeB := lagCount("ns/pod-a"), lagCount("ns/pod-b")
+	pool.processRawMessage(ctx, &RawMessage{
+		Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a", SourceEndpoint: "192.0.2.1:8000",
+	})
+	pool.processRawMessage(ctx, &RawMessage{
+		Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b", SourceEndpoint: "192.0.2.2:8000",
+	})
+	require.Equal(t, beforeA+1, lagCount("ns/pod-a"))
+	require.Equal(t, beforeB+1, lagCount("ns/pod-b"))
+
+	metrics.CleanupSubscriber("ns/pod-a")
+	assert.Zero(t, lagCount("ns/pod-a"), "the removed subscriber's series is gone")
+	assert.Equal(t, beforeB+1, lagCount("ns/pod-b"), "the other subscriber still reports")
+
+	metrics.CleanupSubscriber("ns/pod-b")
+	assert.Zero(t, lagCount("ns/pod-b"))
 }
 
 // A replayed batch carries the original engine timestamp, so recording it

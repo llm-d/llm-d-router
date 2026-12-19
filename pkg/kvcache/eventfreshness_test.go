@@ -203,3 +203,90 @@ func TestEventFreshnessNilIsUsable(t *testing.T) {
 	_, known := f.AgeFor("pod-a")
 	assert.False(t, known)
 }
+
+// A batch stamped ahead of this host's clock describes no age the reader can
+// use: Observe clamps a negative age to zero and would call the index current,
+// and the entry would outrank every batch that follows until the engine's
+// clock catches up.
+func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
+	now := time.Now()
+
+	t.Run("first batch leaves the pod unknown", func(t *testing.T) {
+		f := NewEventFreshness(0)
+		fixedNow(f, now)
+
+		f.Record("pod-a", now.Add(10*time.Second), sampledSpanContext(t, 1, 1))
+
+		_, known := f.AgeFor("pod-a")
+		assert.False(t, known, "a skewed batch is not an applied batch")
+		obs := f.Observe([]string{"pod-a"})
+		assert.Zero(t, obs.Known, "scoring must not read an age of zero for it")
+		assert.Zero(t, obs.MaxAge)
+		assert.Empty(t, obs.Links)
+	})
+
+	t.Run("a valid entry survives it", func(t *testing.T) {
+		f := NewEventFreshness(0)
+		fixedNow(f, now)
+
+		f.Record("pod-a", now.Add(-3*time.Second), sampledSpanContext(t, 1, 1))
+		f.Record("pod-a", now.Add(10*time.Second), sampledSpanContext(t, 2, 2))
+
+		age, known := f.AgeFor("pod-a")
+		require.True(t, known)
+		assert.Equal(t, 3*time.Second, age, "the last valid batch still describes the index")
+
+		obs := f.Observe([]string{"pod-a"})
+		assert.Equal(t, 3*time.Second, obs.MaxAge)
+		require.Len(t, obs.Links, 1)
+		assert.Equal(t, sampledSpanContext(t, 1, 1).SpanID(), obs.Links[0].SpanContext.SpanID(),
+			"the link belongs to the batch that was applied, not to the skewed one")
+	})
+
+	t.Run("the next valid batch is recorded", func(t *testing.T) {
+		f := NewEventFreshness(0)
+		fixedNow(f, now)
+
+		f.Record("pod-a", now.Add(10*time.Second), sampledSpanContext(t, 2, 2))
+		f.Record("pod-a", now.Add(-2*time.Second), sampledSpanContext(t, 1, 1))
+
+		age, known := f.AgeFor("pod-a")
+		require.True(t, known, "a skewed batch must not block the batches behind it")
+		assert.Equal(t, 2*time.Second, age)
+
+		obs := f.Observe([]string{"pod-a"})
+		assert.Equal(t, 1, obs.Known)
+		assert.Equal(t, 2*time.Second, obs.MaxAge, "the age is the valid batch's, not zero")
+		require.Len(t, obs.Links, 1)
+		assert.Equal(t, sampledSpanContext(t, 1, 1).SpanID(), obs.Links[0].SpanContext.SpanID())
+	})
+
+	// The limit is spent on pods that reported an age, so a skewed batch must
+	// not evict one of them to store an entry the reader skips.
+	t.Run("it evicts nothing at the limit", func(t *testing.T) {
+		f := NewEventFreshness(1)
+		fixedNow(f, now)
+
+		f.Record("pod-a", now.Add(-time.Hour), trace.SpanContext{})
+		f.Record("pod-b", now.Add(10*time.Second), trace.SpanContext{})
+
+		_, known := f.AgeFor("pod-a")
+		assert.True(t, known)
+		_, known = f.AgeFor("pod-b")
+		assert.False(t, known)
+	})
+}
+
+// The clock the guard reads is the one the reader ages entries against, so a
+// batch stamped at exactly now is applied rather than treated as skew.
+func TestEventFreshnessRecordsTheCurrentInstant(t *testing.T) {
+	now := time.Now()
+	f := NewEventFreshness(0)
+	fixedNow(f, now)
+
+	f.Record("pod-a", now, trace.SpanContext{})
+
+	age, known := f.AgeFor("pod-a")
+	require.True(t, known)
+	assert.Zero(t, age)
+}

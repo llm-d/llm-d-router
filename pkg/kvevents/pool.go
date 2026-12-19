@@ -619,17 +619,10 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 
 	podID, modelName, batch, err := p.decode(ctx, msg)
 	if err != nil {
-		// Attribute decode drops to the subscriber's pod identifier, or "unknown"
-		// when unset, so CleanupSubscriber removes the series and untrusted
-		// wire topics do not mint unbounded labels.
-		dropPodID := msg.PodIdentifier
-		if dropPodID == "" {
-			dropPodID = "unknown"
-		}
 		if msg.subscriberMetrics != nil {
 			msg.subscriberMetrics.RecordEventDropped("decode_error")
 		} else {
-			metrics.EventsDropped.WithLabelValues(dropPodID, "decode_error").Inc()
+			metrics.EventsDropped.WithLabelValues(subscriberLabel(msg), "decode_error").Inc()
 		}
 		if tracingActive {
 			span.SetStatus(codes.Error, err.Error())
@@ -678,7 +671,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	// the snapshot, not of live indexing.
 	if applied && !msg.replayed {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
-			if lag, measured := p.observeApplyLag(eventTime, podID); measured && tracingActive {
+			if lag, measured := p.observeApplyLag(eventTime, subscriberLabel(msg)); measured && tracingActive {
 				span.SetAttributes(semconv.LLMDKVCacheEventsApplyLagSeconds(lag))
 			}
 			// Freshness describes the index, which scoring reports with event
@@ -1014,6 +1007,21 @@ func engineTypeOrDefault(engineType string) string {
 	return engineType
 }
 
+// subscriberLabel is the pod identity every per-pod kvevents series carries:
+// the subscriber key, which is the identity CleanupSubscriber deletes by. A
+// message without one falls back to "unknown" rather than to the wire topic or
+// the source endpoint, since cleanup reaches neither and an untrusted topic
+// mints unbounded labels.
+//
+// The index keys blocks by the adapter's pod identifier instead, so a span
+// attribute or an EventFreshness entry names that one and this label does not.
+func subscriberLabel(msg *RawMessage) string {
+	if msg.PodIdentifier == "" {
+		return "unknown"
+	}
+	return msg.PodIdentifier
+}
+
 // observeApplyLag records how far behind the engine's batch timestamp the index
 // now is, both as a metric and on the open events_process span so one
 // measurement feeds both.
@@ -1023,12 +1031,12 @@ func engineTypeOrDefault(engineType string) string {
 // and would pull a latency quantile down, which is worse than a gap in the
 // series. Clock skew between the engine and the router is the usual cause, so
 // the condition is reported where an operator can see it.
-func (p *Pool) observeApplyLag(eventTime time.Time, podIdentifier string) (float64, bool) {
+func (p *Pool) observeApplyLag(eventTime time.Time, subscriber string) (float64, bool) {
 	lag := time.Since(eventTime).Seconds()
 	if lag < 0 {
 		return 0, false
 	}
-	metrics.EventsProcessingLag.WithLabelValues(p.engineType, podIdentifier).Observe(lag)
+	metrics.EventsProcessingLag.WithLabelValues(p.engineType, subscriber).Observe(lag)
 	return lag, true
 }
 

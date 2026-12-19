@@ -83,8 +83,17 @@ func NewEventFreshness(limit int) *EventFreshness {
 // older timestamp is ignored: batches can be applied out of order, and the
 // freshest one is what describes the index. spanCtx is kept only when it can
 // be linked to, so an unsampled span costs nothing at read time.
+//
+// A timestamp ahead of this host's clock is ignored, the same rule the lag
+// metric applies. A kept one reports a negative age, which the reader clamps
+// to zero and reads as a current index, and it outranks every batch behind it
+// until the engine's clock catches up. Clock skew between the engine and the
+// router is the usual cause.
 func (f *EventFreshness) Record(podIdentifier string, eventTime time.Time, spanCtx trace.SpanContext) {
 	if f == nil || podIdentifier == "" || eventTime.IsZero() {
+		return
+	}
+	if eventTime.After(f.now()) {
 		return
 	}
 
