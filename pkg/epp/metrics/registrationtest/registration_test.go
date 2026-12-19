@@ -42,10 +42,16 @@ import (
 func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
 	tpotEdges := []float64{0.01, 0.02}
 	itlEdges := []float64{0.005, 0.01}
+	requestSizeEdges := []float64{512, 4096}
+	inputTokenEdges := []float64{8, 64, 1024}
 
 	metrics.RegisterWithOptions(metrics.RegisterOptions{
 		RequestTPOTBuckets: tpotEdges,
 		RequestITLBuckets:  itlEdges,
+		HistogramBuckets: map[string][]float64{
+			"llm_d_epp_request_size_bytes":   requestSizeEdges,
+			"llm_d_epp_request_input_tokens": inputTokenEdges,
+		},
 	})
 
 	ctx := context.Background()
@@ -64,6 +70,16 @@ func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
 	itl := gatherHistogram(t, "llm_d_epp_request_streaming_itl_seconds")
 	require.Equal(t, itlEdges, upperBounds(itl))
 	require.Equal(t, []uint64{1, 2}, cumulativeCounts(itl))
+
+	metrics.RecordRequestSizes("m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", 100)
+	size := gatherHistogram(t, "llm_d_epp_request_size_bytes")
+	require.Equal(t, requestSizeEdges, upperBounds(size))
+	require.Equal(t, []uint64{1, 1}, cumulativeCounts(size))
+
+	metrics.RecordInputTokens("m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", 16)
+	inputTokens := gatherHistogram(t, "llm_d_epp_request_input_tokens")
+	require.Equal(t, inputTokenEdges, upperBounds(inputTokens))
+	require.Equal(t, []uint64{0, 1, 1}, cumulativeCounts(inputTokens))
 }
 
 func gatherHistogram(t *testing.T, name string) *dto.Histogram {

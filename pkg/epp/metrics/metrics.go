@@ -67,13 +67,19 @@ func RecordRequestBodyBudgetRejection() {
 // collectors are built rather than how they are observed. The zero value keeps
 // every default.
 type RegisterOptions struct {
-	// RequestTPOTBuckets overrides the bucket edges of
-	// request_streaming_tpot_seconds. An empty slice keeps
+	// HistogramBuckets overrides bucket edges by full Prometheus metric name.
+	// Names absent from the map keep their built-in edges.
+	HistogramBuckets map[string][]float64
+
+	// RequestTPOTBuckets is the config layer's deprecated field, kept for the
+	// request_streaming_tpot_seconds override. Prefer
+	// HistogramBuckets[RequestTPOTHistogramName]. An empty slice keeps
 	// DefaultRequestTPOTBuckets.
 	RequestTPOTBuckets []float64
 
-	// RequestITLBuckets overrides the bucket edges of
-	// request_streaming_itl_seconds. An empty slice keeps
+	// RequestITLBuckets is the config layer's deprecated field, kept for the
+	// request_streaming_itl_seconds override. Prefer
+	// HistogramBuckets[RequestITLHistogramName]. An empty slice keeps
 	// DefaultInterTokenLatencyBuckets.
 	RequestITLBuckets []float64
 }
@@ -83,11 +89,12 @@ func Register(customCollectors ...prometheus.Collector) {
 	RegisterWithOptions(RegisterOptions{}, customCollectors...)
 }
 
-// RegisterWithOptions registers all metrics after rebuilding the streaming
-// latency histograms from opts. The rebuild happens before registration
-// because a registered HistogramVec has no API to change its buckets, and the
-// recording helpers read these package variables on each call, so they observe
-// the replacement.
+// RegisterWithOptions registers all metrics after rebuilding the overridable
+// histograms from opts. The rebuild happens before registration because a
+// registered HistogramVec has no API to change its buckets, and the recording
+// helpers read these package variables on each call, so they observe the
+// replacement. The deprecated fields are applied first; the map is applied
+// after them.
 func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Collector) {
 	registerMetrics.Do(func() {
 		if len(opts.RequestTPOTBuckets) > 0 {
@@ -95,6 +102,11 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		}
 		if len(opts.RequestITLBuckets) > 0 {
 			llmdInterTokenLatency = newInterTokenLatencyHistogram(opts.RequestITLBuckets)
+		}
+		for name, edges := range opts.HistogramBuckets {
+			if rebuild, ok := overridableHistograms[name]; ok {
+				rebuild(edges)
+			}
 		}
 
 		// Register other metrics

@@ -489,6 +489,16 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
 	setupLog.Info("fairness_id metric label cap", "limit", opts.FairnessIDMetricLabelLimit, "pinnedFairnessIDs", metricsutil.PinnedFairnessIDCount())
 	r.customCollectors = append(r.customCollectors, collectors.NewInferencePoolMetricsCollector(ds))
+	if rawConfig != nil && rawConfig.Metrics != nil {
+		if rawConfig.Metrics.RequestTPOTBuckets != nil {
+			setupLog.Info("metrics.requestTPOTBuckets is deprecated; use metrics.histogramBuckets with the metric name",
+				"histogram", metrics.RequestTPOTHistogramName)
+		}
+		if rawConfig.Metrics.RequestITLBuckets != nil {
+			setupLog.Info("metrics.requestITLBuckets is deprecated; use metrics.histogramBuckets with the metric name",
+				"histogram", metrics.RequestITLHistogramName)
+		}
+	}
 	metrics.RegisterWithOptions(metricsRegisterOptions(rawConfig), r.customCollectors...)
 	metrics.InitFairnessIDResolutionMetrics(poolName)
 	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
@@ -530,6 +540,7 @@ func metricsRegisterOptions(rawConfig *configapiv1.EndpointPickerConfig) metrics
 		return metrics.RegisterOptions{}
 	}
 	return metrics.RegisterOptions{
+		HistogramBuckets:   rawConfig.Metrics.HistogramBuckets,
 		RequestTPOTBuckets: rawConfig.Metrics.RequestTPOTBuckets,
 		RequestITLBuckets:  rawConfig.Metrics.RequestITLBuckets,
 	}
