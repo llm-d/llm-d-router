@@ -61,7 +61,11 @@ Tuning knobs, all under the `flowControl:` config section:
 
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
-  behavior for sheddable traffic).
+  behavior for sheddable traffic). An unset `maxRequests` (per band, or `flowControl.maxRequests`
+  globally) follows the pool's live intake request capacity reported by the saturation detector,
+  recomputed each dispatch cycle, so the allowance tracks replicas and per-pod engine limits with no
+  restart; without a reported capacity the static defaults apply (5000 per band, unlimited global).
+  An explicitly configured value is authoritative.
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
   exact boundary; aggregate band and global limits still apply. Dispatch and cleanup release queue
