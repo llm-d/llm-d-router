@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -52,6 +53,7 @@ func NewSchedulerProfile() *SchedulerProfile {
 		filters: []fwksched.Filter{},
 		scorers: []*WeightedScorer{},
 		// picker remains nil since profile doesn't support multiple pickers
+		pickMu: &sync.Mutex{},
 	}
 }
 
@@ -61,6 +63,47 @@ type SchedulerProfile struct {
 	filters []fwksched.Filter
 	scorers []*WeightedScorer
 	picker  fwksched.Picker
+
+	// reservers reserve the endpoint the picker selects, under
+	// reservationName, as soon as the picker returns. Bound by
+	// NewSchedulerWithConfig; empty means no reserving.
+	reservers       []fwksched.EndpointReserver
+	reservationName string
+	// bound records that NewSchedulerWithConfig bound the profile, so the
+	// scheduler leaves reserving its picks to the profile.
+	bound bool
+	// lockOnReserve gates pickMu around this profile's reserve when it runs
+	// without pick-time scorers. It is true only when reservers are wired and
+	// some profile re-reads the live load inside pickMu: then a reserve made
+	// outside a pick critical section must be serialized against that reader.
+	// Otherwise the reserve must stay lock-free. Reserving is not trivial
+	// (plugin-state writes and tracker updates), so holding pickMu for it
+	// queues a burst's reservations behind each other and each one becomes
+	// visible later than the previous; with no locked reader nothing gains
+	// from that serialization, and the delayed visibility reopens the herd.
+	lockOnReserve bool
+	// pickMu serializes the pick-time critical section: pick-time scorers,
+	// picker and reservation. NewSchedulerWithConfig shares one mutex across
+	// the profiles of a scheduler, because their picks can reserve the same
+	// endpoints.
+	pickMu *sync.Mutex
+	// hasPickTimeScorers and hasPrePickScorers are computed in WithScorers
+	// and AddPlugins (the two construction paths: programmatic and
+	// config-loader) so the per-request path does not re-assert
+	// PickTimeScorer on every scorer of every request.
+	hasPickTimeScorers bool
+	hasPrePickScorers  bool
+}
+
+// bindReservations makes the profile reserve every pick through reservers
+// under the profile name the scheduler knows it by, and run its pick-time
+// critical section under pickMu.
+func (p *SchedulerProfile) bindReservations(name string, reservers []fwksched.EndpointReserver, pickMu *sync.Mutex, lockOnReserve bool) {
+	p.reservationName = name
+	p.reservers = reservers
+	p.pickMu = pickMu
+	p.lockOnReserve = lockOnReserve
+	p.bound = true
 }
 
 // WithName sets the profile name that labels the profile's scheduler metrics.
@@ -80,6 +123,15 @@ func (p *SchedulerProfile) WithFilters(filters ...fwksched.Filter) *SchedulerPro
 // if the SchedulerProfile has Scorer plugins, this call replaces the existing plugins with the given ones.
 func (p *SchedulerProfile) WithScorers(scorers ...*WeightedScorer) *SchedulerProfile {
 	p.scorers = scorers
+	p.hasPickTimeScorers = false
+	p.hasPrePickScorers = false
+	for _, scorer := range scorers {
+		if scorer.scoresAtPick() {
+			p.hasPickTimeScorers = true
+		} else {
+			p.hasPrePickScorers = true
+		}
+	}
 	return p
 }
 
@@ -104,6 +156,11 @@ func (p *SchedulerProfile) AddPlugins(pluginObjects ...plugin.Plugin) error {
 		}
 		if weightedScorer, ok := plugin.(*WeightedScorer); ok {
 			p.scorers = append(p.scorers, weightedScorer)
+			if weightedScorer.scoresAtPick() {
+				p.hasPickTimeScorers = true
+			} else {
+				p.hasPrePickScorers = true
+			}
 			plugin = weightedScorer.Scorer // if we got WeightedScorer, unwrap the plugin
 		} else if scorer, ok := plugin.(fwksched.Scorer); ok { // if we got a Scorer instead of WeightedScorer that's an error.
 			return fmt.Errorf("failed to register scorer '%s' without a weight. follow function documentation to register a scorer", scorer.TypedName())
@@ -140,7 +197,10 @@ func (p *SchedulerProfile) String() string {
 }
 
 // Run runs a SchedulerProfile. It invokes all the SchedulerProfile plugins for the given request in this
-// order - Filters, Scorers, Picker. After completing all, it returns the result.
+// order - Filters, Scorers, Picker - and then reserves the picked endpoint through the bound reservers.
+// Scorers that opt into pick-time scoring (fwksched.PickTimeScorer) run after the other scorers, together
+// with the picker and the reservation, in one critical section (see pickWithLiveLoad).
+// After completing all, it returns the result.
 func (p *SchedulerProfile) Run(ctx context.Context, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
 	return p.runWithLoggerAndTracer(ctx, log.FromContext(ctx), tracing.Tracer(TracerScope), request, candidateEndpoints)
 }
@@ -166,9 +226,56 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 	// if we got here, there is at least one endpoint to score
 	endpoints, storage := p.runScorerPlugins(ctx, logger, tracer, &scopeBuf, request, endpoints)
 
+	if p.hasPickTimeScorers {
+		return p.pickWithLiveLoad(ctx, logger, tracer, &scopeBuf, request, endpoints, storage), nil
+	}
+
 	result := p.runPickerPlugin(ctx, logger, tracer, &scopeBuf, request, endpoints, storage)
+	// Under the pick mutex, so a concurrent request in a sibling profile's
+	// pickWithLiveLoad cannot re-score the live load before this reservation
+	// lands (the burst race would otherwise reopen across profiles in mixed
+	// configurations). With no reserver wired there is nothing to serialize
+	// and nothing to reserve, so that path stays lock-free.
+	if len(p.reservers) > 0 && p.lockOnReserve {
+		p.pickMu.Lock()
+		p.reserve(ctx, request, result)
+		p.pickMu.Unlock()
+	} else {
+		p.reserve(ctx, request, result)
+	}
 
 	return result, nil
+}
+
+// pickWithLiveLoad runs the pick-time scorers, the picker and the reservation
+// of the picked endpoint as one critical section: the load is read only after
+// every earlier pick has been reserved, and this request's reservation lands
+// before the next request reads it, so a concurrent burst is placed exactly
+// as if its requests had been scheduled one at a time (see PickTimeScorer for
+// the full rationale). The critical section holds only the pick-time scorers,
+// the picker and the reservation; filters and the other scorers run
+// concurrently before it.
+func (p *SchedulerProfile) pickWithLiveLoad(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, storage []fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
+	p.pickMu.Lock()
+	defer p.pickMu.Unlock()
+
+	endpoints, storage = p.addScores(ctx, logger, tracer, scopeBuf, request, endpoints, storage, true)
+	result := p.runPickerPlugin(ctx, logger, tracer, scopeBuf, request, endpoints, storage)
+	p.reserve(ctx, request, result)
+
+	return result
+}
+
+// reserve reserves the picked endpoint through every bound reserver, so that
+// requests scheduled concurrently observe the pick immediately instead of
+// after the dispatch-time (PreRequest) accounting lands.
+func (p *SchedulerProfile) reserve(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.ProfileRunResult) {
+	if result == nil || len(result.TargetEndpoints) == 0 {
+		return
+	}
+	for _, reserver := range p.reservers {
+		reserver.ReserveProfileResult(ctx, request.RequestID, p.reservationName, result)
+	}
 }
 
 // runFilterPlugins returns the endpoints left by the filters and, when none are
@@ -240,7 +347,28 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 	return filteredEndpoints, drainedBy
 }
 
+// runScorerPlugins runs the scorers that do not run at pick time and returns
+// the candidate endpoints paired with their accumulated weighted scores,
+// index-aligned: runPickerPlugin pairs endpoints[i] with storage[i].
 func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, []fwksched.ScoredEndpoint) {
+	storage := make([]fwksched.ScoredEndpoint, len(endpoints))
+	// When every configured scorer runs at pick time (the all-pick-time
+	// configuration), there is nothing to score in this phase: skip the
+	// span and the loop instead of entering addScores only to skip every
+	// scorer - the pick-time phase emits the scoring span. Profiles with
+	// no scorers at all still emit the phase span, preserving the
+	// telemetry contract.
+	if !p.hasPrePickScorers && p.hasPickTimeScorers {
+		return endpoints, storage
+	}
+	return p.addScores(ctx, logger, tracer, scopeBuf, request, endpoints, storage, false)
+}
+
+// addScores runs the scorers of one phase, the pick-time scorers when atPick
+// is true and the other scorers otherwise, and accumulates their weighted
+// scores into storage, returning endpoints and storage kept index-aligned
+// (a scorer may score an endpoint the others did not, which grows both).
+func (p *SchedulerProfile) addScores(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, storage []fwksched.ScoredEndpoint, atPick bool) ([]fwksched.Endpoint, []fwksched.ScoredEndpoint) {
 	// Cache the leveled loggers and their enabled state once. The per-endpoint
 	// Info call in the scoring loop below evaluates and boxes its variadic args
 	// even when the verbosity gate would suppress output; on a 100-endpoint,
@@ -251,7 +379,15 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 	debugEnabled := debug.Enabled()
 	verbose := logger.V(logutil.VERBOSE)
 	verboseEnabled := verbose.Enabled()
-	if debugEnabled {
+	completedMsg := "Completed running scorer plugins successfully"
+	if atPick {
+		// The candidates were already logged before the first scorer phase;
+		// keep the critical section free of the endpoint dump.
+		completedMsg = "Completed running pick-time scorer plugins successfully"
+		if verboseEnabled {
+			verbose.Info("Running pick-time scorer plugins")
+		}
+	} else if debugEnabled {
 		debug.Info("Before running scorer plugins", "endpoints", endpoints)
 	}
 
@@ -267,6 +403,11 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 	// stays allocation-free, matching the rest of this package.
 	tracingActive := span.IsRecording()
 	if tracingActive {
+		// Report the configured scorer count on both phases' spans (with a
+		// pick-time scorer configured, addScores runs twice and each span
+		// would otherwise report only its own phase's count, and the
+		// attribute's documented meaning - the number of scorers configured
+		// in the profile - would silently change between the two spans).
 		span.SetAttributes(
 			semconv.LLMDEPPScorerCount(len(p.scorers)),
 			semconv.LLMDEPPScoringCandidateEndpoints(len(endpoints)),
@@ -274,19 +415,20 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 		span.SetAttributes(requestSpanAttributes(request)...)
 	}
 
-	// Allocate the picker's ScoredEndpoint backing array once and accumulate
-	// weighted scores by ScopedEndpoint index instead of an interface-keyed
-	// map. Keep resultEndpoints separate from endpoints so an extra endpoint
-	// from one scorer does not leak into later scorers. Keep resultEndpoints
-	// and storage index-aligned at the same length because runPickerPlugin
-	// pairs endpoints[i] with storage[i].
+	// Accumulate weighted scores by ScopedEndpoint index instead of an
+	// interface-keyed map. Keep resultEndpoints separate from endpoints so
+	// an extra endpoint from one scorer does not leak into later scorers.
+	// Keep resultEndpoints and storage index-aligned at the same length
+	// because runPickerPlugin pairs endpoints[i] with storage[i].
 	resultEndpoints := endpoints
-	storage := make([]fwksched.ScoredEndpoint, len(endpoints))
 	var indexByEndpoint map[fwksched.Endpoint]int
 
 	collector := decisionhistory.CollectorFromContext(ctx)
-	// Iterate through each scorer in the chain and accumulate the weighted scores.
+	// Iterate through each scorer of this phase and accumulate the weighted scores.
 	for _, scorer := range p.scorers {
+		if scorer.scoresAtPick() != atPick {
+			continue
+		}
 		typedName := scorer.TypedName()
 		if verboseEnabled {
 			verbose.Info("Running scorer plugin", "plugin", typedName)
@@ -327,7 +469,7 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 		}
 	}
 	if verboseEnabled {
-		verbose.Info("Completed running scorer plugins successfully")
+		verbose.Info(completedMsg)
 	}
 
 	return resultEndpoints, storage

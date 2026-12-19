@@ -335,8 +335,11 @@ func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
 // endpoints whose capacity exceeds the average.
 //
 // The inflight counts are read from the InFlightLoad attribute, which the
-// InFlightLoadProducer increments at dispatch and decrements on request
-// completion, so the signal already reflects completions with no scrape lag.
+// InFlightLoadProducer increments at dispatch and at scheduling time
+// through per-endpoint reservations, and decrements on request
+// completion, so the signal already reflects completions with no scrape
+// lag. Scheduled-but-not-dispatched requests count toward this
+// saturation signal.
 func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(endpoints) == 0 {
@@ -391,9 +394,12 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 		if endpointCount == 0 {
 			return 1.0
 		}
-		// The aggregate ratios cover endpoints whose capacity exceeds the average, and the
-		// request ratio also counts pending dispatches. With uniform capacities the token
-		// ratio never exceeds the per-endpoint average.
+		// The aggregate ratios cover endpoints whose capacity exceeds the average.
+		// Local dispatch reservations cover the window from flow-control
+		// dispatch to the pick (or to PreRequest for configurations without
+		// pick-time reservations); the director hands the reservation off to
+		// the pick-time reservation as soon as the pick lands, so a request
+		// is counted exactly once from dispatch to completion.
 		return max(
 			hybridSatSum/float64(endpointCount),
 			ratio(reqInflight+pendingDispatches, reqCapacity),

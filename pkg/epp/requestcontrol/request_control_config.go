@@ -26,6 +26,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 // NewConfig creates a new Config object and returns its pointer.
@@ -41,6 +42,33 @@ func NewConfig() *Config {
 		responseReceivedPlugins:      []fwkrh.ResponseHeaderProcessor{},
 		responseStreamingPlugins:     []fwkrh.ResponseBodyProcessor{},
 	}
+}
+
+// EndpointReservers returns the configured data producers that implement
+// fwksched.EndpointReserver, so the scheduler can reserve each pick.
+//
+// Both producer phases are scanned: ApplyDataProducerPhases moves a producer
+// configured under requestHandler.dataProducers out of the scheduling list, so
+// an inflight-load-producer placed there still implements EndpointReserver and
+// skipping that list would silently turn reserve-at-pick off.
+func (c *Config) EndpointReservers() []fwksched.EndpointReserver {
+	if c == nil {
+		// Partially-constructed runners (config-reload tests) have no
+		// request-control config; there is nothing to wire.
+		return nil
+	}
+	var reservers []fwksched.EndpointReserver
+	for _, plugin := range c.SchedulingDataProducers() {
+		if r, ok := plugin.(fwksched.EndpointReserver); ok {
+			reservers = append(reservers, r)
+		}
+	}
+	for _, plugin := range c.RequestHandlingDataProducers() {
+		if r, ok := plugin.(fwksched.EndpointReserver); ok {
+			reservers = append(reservers, r)
+		}
+	}
+	return reservers
 }
 
 // Config provides a configuration for the requestcontrol plugins.
@@ -221,11 +249,24 @@ func (c *Config) WithResponseStreamingPlugins(plugins ...fwkrh.ResponseBodyProce
 	return c
 }
 
+// SchedulingDataProducers returns the DataProducer plugins that run in the
+// scheduling phase, ordered by the data-dependency DAG and then by name.
+// The scheduler consults these for EndpointReserver implementations.
+func (c *Config) SchedulingDataProducers() []fwkrh.DataProducer {
+	return c.dataProducerPlugins
+}
+
 // WithDataProducerPlugins sets the given plugins as the DataProducer plugins
 // that run in fwkrh.DataProducerPhaseScheduling.
 func (c *Config) WithDataProducerPlugins(plugins ...fwkrh.DataProducer) *Config {
 	c.dataProducerPlugins = plugins
 	return c
+}
+
+// RequestHandlingDataProducers returns the DataProducer plugins that run in
+// the request-handling phase, ordered by configuration.
+func (c *Config) RequestHandlingDataProducers() []fwkrh.DataProducer {
+	return c.requestHandlingDataProducers
 }
 
 // WithRequestHandlingDataProducers sets the given plugins as the DataProducer

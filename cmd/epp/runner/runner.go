@@ -783,7 +783,11 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 		return nil, errSchedulerConfigMissing
 	}
 	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig).WithDecisionRecorder(r.decisionRecorder))
+	// The reservers wire pick-time accounting into the scheduler; the
+	// scheduler config is rebuilt with them on every reload (see
+	// BuildSchedulerForReload), so reserved endpoints survive config changes.
+	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(
+		r.schedulerConfig.WithReservers(r.requestControlConfig.EndpointReservers())).WithDecisionRecorder(r.decisionRecorder))
 
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
 		return nil, fmt.Errorf("plugin stability validation failed: %w", err)

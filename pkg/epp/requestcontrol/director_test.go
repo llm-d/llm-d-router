@@ -3906,6 +3906,71 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	require.True(t, released)
 }
 
+func TestDirector_DispatchReservationHandoff(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+
+	tests := []struct {
+		name           string
+		reservesAtPick bool
+	}{
+		{name: "picks are reserved, handoff fires before PreRequest", reservesAtPick: true},
+		{name: "picks are not reserved, release stays after PreRequest", reservesAtPick: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, ctx := newSinglePodDirector(t, result)
+			dir.reservesAtPick = tc.reservesAtPick
+
+			released := false
+			dir.admissionController = &mockAdmissionController{releaseDispatch: func(requestID string) {
+				require.Equal(t, "test-reservation", requestID)
+				require.False(t, released, "reservation must be released exactly once")
+				released = true
+			}}
+			dir.requestControlPlugins = *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+				name: "observe-reservation",
+				modifyFn: func(*fwksched.InferenceRequest) {
+					// With the pick handoff, the release must already have happened
+					// when the first PreRequest hook runs; without it, the dispatch
+					// reservation must still cover the hooks.
+					require.Equal(t, tc.reservesAtPick, released,
+						"release state at PreRequest must match whether picks are reserved")
+				},
+			})
+
+			body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+			require.NoError(t, err)
+			reqCtx := &handlers.RequestContext{
+				Request: &handlers.Request{
+					ID: "test-reservation",
+					Headers: map[string]string{
+						reqcommon.RequestIDHeaderKey: "test-reservation",
+						":path":                      "/v1/completions",
+					},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, err)
+
+			_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			require.NoError(t, err)
+			require.True(t, released, "reservation must be released by the end of the request")
+		})
+	}
+}
+
 // TestDirector_AnsweredRequestKeepsBody covers the HandleRequest return for an
 // answered request: with priority propagation enabled, the body of a
 // conditional-decode cache miss is not rewritten.
@@ -3921,6 +3986,7 @@ func TestDirector_AnsweredRequestKeepsBody(t *testing.T) {
 			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
 		},
 	}
+
 	dir, ctx := newSinglePodDirector(t, result)
 	dir.requestControlPlugins = *NewConfig().WithPropagatePriority(true).WithPreRequestPlugins(&mockPreRequestPlugin{
 		name: "gate",

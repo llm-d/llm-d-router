@@ -44,6 +44,15 @@ func (s *ReloadableScheduler) Schedule(ctx context.Context, request *fwksched.In
 }
 
 // Replace publishes scheduler as the next active generation.
+//
+// The replacement scheduler carries its own pick mutex: requests already
+// inside the previous generation's pick critical section when Replace
+// lands do not serialize against the new generation's. The reservation
+// trackers live in the shared producer, so the load data stays
+// consistent; only the mutual exclusion is generation-scoped. The
+// exposure is the in-flight scheduling window (microseconds) once per
+// reload, equivalent to the unsynchronized behavior of a
+// non-pick-time configuration.
 func (s *ReloadableScheduler) Replace(scheduler *Scheduler) uint64 {
 	for {
 		current := s.active.Load()

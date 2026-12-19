@@ -50,7 +50,9 @@ type InFlightLoad struct {
 
 	// PendingRequests is the number of in-flight requests whose tokens are still
 	// counted in Tokens: until the first chunk, or until end of stream when
-	// estimated output tokens are added.
+	// estimated output tokens are added. It includes pick-time reservations, so
+	// it stays consistent with Requests and Tokens, which count them too; a
+	// consumer that derives a fraction of Requests from it needs the same base.
 	PendingRequests int64
 
 	// CompletionsPerSecond is the rate at which requests sent to this endpoint

@@ -27,6 +27,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
@@ -39,6 +40,7 @@ func BuildSchedulerForReload(
 	startupSource *configapiv1.EndpointPickerConfig,
 	startupProfiles []configapiv1.SchedulingProfile,
 	handle fwkplugin.Handle,
+	reservers []fwksched.EndpointReserver,
 	extraGates ...string,
 ) (*scheduling.Scheduler, *scheduling.SchedulerConfig, error) {
 	if len(configBytes) == 0 {
@@ -66,6 +68,11 @@ func BuildSchedulerForReload(
 	if err != nil {
 		return nil, nil, err
 	}
+	// Wire the reservers exactly as the startup path does: without them a
+	// reloaded scheduler would silently stop reserving picks (and any
+	// scoreAtPick scorer would read load that no longer changes at pick
+	// time).
+	schedulerConfig.WithReservers(reservers)
 	return scheduling.NewSchedulerWithConfig(schedulerConfig), schedulerConfig, nil
 }
 
