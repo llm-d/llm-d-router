@@ -197,13 +197,13 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 // Exported fields are read and written by the request-control layers (director and
 // admission control). Unexported fields are private to this package.
 type RequestContext struct {
-	// AnswerStatus, when set after HandleRequest, is the status of a bodiless
+	// AnswerStatus, when set after HandleRequest, is the HTTP status of a bodiless
 	// immediate response sent to the caller in place of forwarding the request.
 	// The handler sends each answer with the conditional-decode contract: gRPC
 	// status FAILED_PRECONDITION and outcome "deferred" on
 	// llm_d_epp_request_outcome_total. A second use of AnswerStatus must first
 	// carry these two values with the answer.
-	AnswerStatus envoyTypePb.StatusCode
+	AnswerStatus int
 	// AnswerReason says why the EPP answers. It is the reason label of the
 	// deferred outcome on llm_d_epp_request_outcome_total.
 	AnswerReason string
@@ -414,7 +414,7 @@ type Response struct {
 // HasAnswer reports whether the EPP answers the caller itself in place of
 // forwarding the request to a model server.
 func (r *RequestContext) HasAnswer() bool {
-	return r.AnswerStatus != envoyTypePb.StatusCode_Empty
+	return r.AnswerStatus != 0
 }
 
 type streamRequestState int
@@ -1143,7 +1143,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					// Envoy applies grpc_status to a gRPC request only. Without it Envoy
 					// derives UNKNOWN from the HTTP status, which a gRPC caller reads as a
 					// failure.
-					resp := envoy.BuildImmediateResponse(reqCtx.AnswerStatus, nil, nil,
+					resp := envoy.BuildImmediateResponse(envoyTypePb.StatusCode(reqCtx.AnswerStatus), nil, nil, //#nosec G115 -- an HTTP status from net/http
 						&extProcPb.GrpcStatus{Status: uint32(codes.FailedPrecondition)})
 					if sendErr := sendImmediateResponse(ctx, srv, logger, resp); sendErr != nil {
 						// A cancelled stream ends as cancelled, so it is not a request error.

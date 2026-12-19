@@ -28,6 +28,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -38,7 +39,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
-	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
@@ -1326,7 +1326,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 		}
 		if decision == fwkrh.ConditionalDecodeMiss {
 			// An answered request is not forwarded, so it is not tracked for eviction.
-			reqCtx.AnswerStatus = envoyTypePb.StatusCode_NoContent
+			reqCtx.AnswerStatus = http.StatusNoContent
 			reqCtx.AnswerReason = handlers.AnswerReasonCacheMiss
 			return reqCtx, nil
 		}
