@@ -666,3 +666,68 @@ func TestBuildRequestHeaderMutations_MixedCaseSetHeaderNotRemoved(t *testing.T) 
 	assert.NotContains(t, mut.Remove, "x-prefiller-host-port")
 	assert.NotContains(t, mut.Remove, "x-custom")
 }
+
+type cloningDirector struct{}
+
+func (*cloningDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	cloned := *reqCtx
+	cloned.TargetEndpoint = "10.0.0.42:8000"
+	cloned.TargetModelName = "cloned-model"
+	return &cloned, nil
+}
+
+func (*cloningDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	cloned := *reqCtx
+	headers := make(map[string]string, len(reqCtx.Response.Headers)+1)
+	for k, v := range reqCtx.Response.Headers {
+		headers[k] = v
+	}
+	headers["x-cloned-response"] = "yes"
+	respCopy := *reqCtx.Response
+	respCopy.Headers = headers
+	cloned.Response = &respCopy
+	return &cloned
+}
+
+func (*cloningDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	cloned := *reqCtx
+	if endOfStream {
+		cloned.TargetModelName = "cloned-final-model"
+	}
+	return &cloned
+}
+
+func (*cloningDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata { return nil }
+
+func TestSession_DirectorReturningNewRequestContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &cloningDirector{},
+		ParserRegistry: newTestParserRegistry(),
+	})
+	action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	require.True(t, action.NeedBody)
+
+	decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"orig","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+	require.Len(t, decision.Targets, 1)
+	assert.Equal(t, "10.0.0.42:8000", decision.Targets[0].HostPort)
+	assert.Equal(t, "cloned-model", sess.TargetModelName)
+
+	respAction := sess.OnResponseHeaders(sess.CallContext(), ResponseHeadersInput{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{":status": "200", "content-type": "application/json"},
+	})
+	assert.Equal(t, "yes", respAction.Mutations.Set["x-cloned-response"])
+
+	sess.OnResponseBodyChunk(sess.CallContext(), []byte(`{"id":"1"}`), true)
+	assert.Equal(t, "cloned-final-model", sess.TargetModelName)
+}

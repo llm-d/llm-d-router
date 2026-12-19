@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
@@ -247,10 +248,25 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
+func gatherGaugeValue(name string) (float64, bool) {
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		return 0, false
+	}
+	for _, family := range families {
+		if family.GetName() == name && len(family.GetMetric()) == 1 {
+			return family.GetMetric()[0].GetGauge().GetValue(), true
+		}
+	}
+	return 0, false
+}
+
 func TestEngine_StartAndSetupWithManager(t *testing.T) {
+	metrics.Register()
 	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
 
-	// Nil datastore and zero refresh interval must not panic.
+	// Nil datastore and zero refresh interval must not panic, and Start must wire
+	// the engine's request-body budget into llm_d_epp_request_body_buffered_bytes.
 	eng := NewWithDependencies(Dependencies{
 		Config: Config{RequestBodyMemoryLimit: 128},
 		Logger: logr.Discard(),
@@ -260,10 +276,24 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- eng.Start(ctx) }()
+
+	require.True(t, eng.RequestBodyBudget().TryReserve(48))
+	require.Eventually(t, func() bool {
+		val, ok := gatherGaugeValue("llm_d_epp_request_body_buffered_bytes")
+		return ok && val == 48
+	}, 2*time.Second, 5*time.Millisecond, "buffered-bytes gauge should reflect active engine reservations")
+	eng.RequestBodyBudget().Release(48)
+	val, ok := gatherGaugeValue("llm_d_epp_request_body_buffered_bytes")
+	require.True(t, ok)
+	require.Zero(t, val)
+
 	cancel()
 	require.NoError(t, <-done)
 
-	// Start refreshes pool metrics on the configured interval and blocks until canceled.
+	// Start with an unlimited budget clears the previous provider, refreshes pool
+	// metrics on the configured interval, and blocks until canceled.
+	require.True(t, eng.RequestBodyBudget().TryReserve(32))
+	defer eng.RequestBodyBudget().Release(32)
 	refreshed := make(chan struct{})
 	ds := &recordingDatastore{
 		Datastore: datastore.NewDatastore(t.Context(), nil).WithEndpointPool(datalayer.NewEndpointPool("default", "pool")),
@@ -289,6 +319,9 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for metrics refresh")
 	}
+	val, ok = gatherGaugeValue("llm_d_epp_request_body_buffered_bytes")
+	require.True(t, ok)
+	require.Zero(t, val)
 	select {
 	case err := <-mDone:
 		t.Fatalf("Start returned before context cancellation: %v", err)

@@ -778,6 +778,21 @@ func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
 	require.Equal(t, int64(len(body)), eng.RequestBodyBudget().UsedBytes())
 	dir.releases[0]()
 	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+
+	// Enforce a non-zero requestBodyTimeout supplied to the exported constructor
+	// and release the partial upload's bytes on 408.
+	timedServer := NewStreamingServerWithEngine(eng, 64<<10, 30*time.Millisecond)
+	timeoutCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	stalled := &stallingProcessServer{
+		replayProcessServer: replayProcessServer{
+			ctx:  timeoutCtx,
+			reqs: requestMessages(reqcommon.PathCompletions, body, 8)[:2],
+		},
+	}
+	require.NoError(t, timedServer.Process(stalled))
+	require.Equal(t, envoyTypePb.StatusCode_RequestTimeout, immediateStatus(stalled.sentResponses))
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
 }
 
 func BenchmarkProcessMultiChunkBody(b *testing.B) {

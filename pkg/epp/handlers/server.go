@@ -45,9 +45,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
-// EvictChannelLookup binds eviction cancellation hooks for in-flight requests.
-type EvictChannelLookup = engine.EvictionLookup
-
 // Director drives request scheduling and response lifecycle hooks.
 type Director = engine.Director
 
