@@ -1980,6 +1980,80 @@ func TestSGLangMultimodal_EndToEndIndexParity(t *testing.T) {
 		assert.Equal(t, 4, countMatched(t, idx, matchKeys))
 	})
 
+	t.Run("page_size_not_aligned_with_block_size", func(t *testing.T) {
+		t.Parallel()
+		// Each image starts inside a page that straddles a canonical boundary, unless noted.
+		cases := []struct {
+			name     string
+			pageSize int
+			imgStart int
+		}{
+			{"page_3", 3, 17},
+			{"page_5", 5, 17},
+			{"page_6", 6, 17},
+			{"page_12", 12, 33},
+			{"page_24", 24, 22},
+			{"page_5_image_not_in_straddling_page", 5, 20},
+			{"page_4", 4, 17},
+			{"page_8", 8, 17},
+			{"page_48", 48, 22},
+		}
+		const imgLen = 8
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+				require.NoError(t, err)
+				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+					BlockSizeTokens: canonicalBlockSize,
+					HashSeed:        "test",
+				})
+				require.NoError(t, err)
+				consumer := kvevents.NewIndexConsumer(idx, tp)
+
+				numTokens := (48 + tc.pageSize - 1) / tc.pageSize * tc.pageSize
+				reqTokens := make([]uint32, numTokens)
+				evTokens := make([]any, numTokens)
+				for i := range numTokens {
+					reqTokens[i] = uint32(500 + i) //nolint:gosec // small fixed bound
+					evTokens[i] = uint64(reqTokens[i])
+				}
+				sentinels := makeSentinels(0x5555, imgLen)
+				for i := range imgLen {
+					reqTokens[tc.imgStart+i] = placeholderTokenID
+					evTokens[tc.imgStart+i] = sentinels[i]
+				}
+				numPages := numTokens / tc.pageSize
+				hashes := make([]uint64, numPages)
+				spans := make([]any, numPages)
+				for p := range numPages {
+					hashes[p] = uint64(5000 + p) //nolint:gosec // small fixed bound
+					pageStart := p * tc.pageSize
+					start := max(tc.imgStart, pageStart)
+					end := min(tc.imgStart+imgLen, pageStart+tc.pageSize)
+					if start < end {
+						spans[p] = []any{[]any{start - pageStart, end - start, "img-a"}}
+					}
+				}
+				scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-a"})
+
+				ingest(t, consumer, map[string]any{
+					"type":               eventTagBlockStored,
+					"block_hashes":       hashes,
+					"token_ids":          evTokens,
+					"block_size":         tc.pageSize,
+					"cache_salt":         "sglang-mm-v1:5555",
+					"request_cache_salt": scopedSalt,
+					"mm_routing_spans":   spans,
+				})
+
+				matchKeys := requestKeys(t, tp, reqTokens, scopedSalt, []string{"img-a"},
+					[]kvblock.PlaceholderRange{{Offset: tc.imgStart, Length: imgLen}})
+				assert.Equal(t, numTokens/canonicalBlockSize, countMatched(t, idx, matchKeys))
+			})
+		}
+	})
+
 	t.Run("leading_text_eviction_isolation", func(t *testing.T) {
 		t.Parallel()
 		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
