@@ -1,0 +1,184 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package index
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/hash"
+)
+
+const (
+	model = "/models/x"
+	rank1 = 0x01000100
+)
+
+func digest(i byte) hash.Digest {
+	var d hash.Digest
+	d[0] = i
+	return d
+}
+
+func key(i byte) Key {
+	return Key{ModelName: model, KVRank: rank1, ObjectGroup: 0, Hash: digest(i)}
+}
+
+// wire is the directory form of key(i).
+func wire(i byte) coord.ObjectKey {
+	return coord.ObjectKey{ChunkHashHex: digest(i).Hex(), ModelName: model, KVRank: rank1}
+}
+
+// onL1 is an L1 placement of the server.
+func onL1(server string) coord.Placement {
+	return coord.Placement{InstanceID: server, Incarnation: 1, Tier: coord.TierL1}
+}
+
+// onL2 is an L2 placement that the server reported.
+func onL2(server, backend string, shared bool) coord.Placement {
+	return coord.Placement{InstanceID: server, Incarnation: 1, Tier: coord.TierL2, Backend: backend, Shared: shared}
+}
+
+// held is one entry of a snapshot: key(i) with its placements.
+func held(i byte, ps ...coord.Placement) coord.KeyPlacements {
+	return coord.KeyPlacements{Key: wire(i), Placements: ps}
+}
+
+func newTestIndex(t *testing.T) (*Index, *time.Time) {
+	t.Helper()
+	now := time.Unix(1000, 0)
+	ix := New(newKV(t), TierNames{})
+	ix.now = func() time.Time { return now }
+	return ix, &now
+}
+
+// placements returns the placements of one key.
+func (ix *Index) placements(k Key) ([]Placement, bool) {
+	ps := ix.st.getMany([]Key{k})[0]
+	return ps, len(ps) > 0
+}
+
+// tiers is LookupByTier with no time limit. The test fails on an error.
+func (ix *Index) tiers(t *testing.T, q Query) map[string]TierMatch {
+	t.Helper()
+	m, err := ix.LookupByTier(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// getMany returns the placements of every key, in the order of keys.
+func (s *sharedStore) getMany(keys []Key) [][]Placement {
+	hashes := hashesOf(keys)
+	found, err := s.lookupAll(context.Background(), hashes)
+	if err != nil {
+		panic(err)
+	}
+	out := make([][]Placement, len(keys))
+	for i, h := range hashes {
+		for _, e := range found[h] {
+			if p, ok := s.placementFrom(e); ok {
+				out[i] = append(out[i], p)
+			}
+		}
+	}
+	return out
+}
+
+func TestLookupNeedsEveryRankAndGroup(t *testing.T) {
+	ix, _ := newTestIndex(t)
+	s := "ns:eng:node1"
+	k0r0 := Key{ModelName: model, KVRank: coord.KVRank(2, 0, 2, 0), Hash: digest(0)}
+	k0r1 := Key{ModelName: model, KVRank: coord.KVRank(2, 1, 2, 1), Hash: digest(0)}
+	r0 := coord.KeyPlacements{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r0.KVRank}, Placements: []coord.Placement{onL1(s)}}
+	r1 := coord.KeyPlacements{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r1.KVRank}, Placements: []coord.Placement{onL1(s)}}
+	ix.ApplySnapshot([]coord.KeyPlacements{r0})
+	q := Query{Keys: [][]Key{{k0r0, k0r1}}, Servers: []string{s}}
+	if got := ix.tiers(t, q)[s]; got.Chunks["cpu"] != 0 || got.ReadOrder != 0 {
+		t.Fatalf("one rank missing: chunk must not count, got %+v", got)
+	}
+	ix.ApplySnapshot([]coord.KeyPlacements{r0, r1})
+	if got := ix.tiers(t, q)[s]; got.Chunks["cpu"] != 1 || got.ReadOrder != 1 {
+		t.Fatalf("both ranks present: chunk must count, got %+v", got)
+	}
+}
+
+func TestSnapshotReplacesAndMarksSeen(t *testing.T) {
+	ix, now := newTestIndex(t)
+	s := "ns:eng:node1"
+	ix.ApplySnapshot([]coord.KeyPlacements{held(9, onL1(s))})
+	*now = now.Add(10 * time.Second)
+	ix.ApplySnapshot([]coord.KeyPlacements{held(1, onL2(s, "fs_native", false))})
+	if _, ok := ix.placements(key(9)); ok {
+		t.Fatal("snapshot must replace the placements")
+	}
+	p, ok := ix.placements(key(1))
+	if !ok || p[0].Tier != coord.TierL2 {
+		t.Fatalf("snapshot placement missing: %+v", p)
+	}
+	if ix.Server(s).LastSeen != *now {
+		t.Fatal("snapshot must mark servers with placements as seen")
+	}
+	if got := ix.Models(); len(got) != 1 || got[0] != model {
+		t.Fatalf("models = %v", got)
+	}
+	if got := ix.L2Backends(); len(got) != 1 || got[0] != "fs_native" {
+		t.Fatalf("L2 backends = %v", got)
+	}
+	// a key with a hash that is not 32 bytes is not kept
+	ix.ApplySnapshot([]coord.KeyPlacements{{Key: coord.ObjectKey{ChunkHashHex: "zz", ModelName: model}, Placements: []coord.Placement{onL1(s)}}})
+	if st := ix.Stats(); st.Keys != 0 {
+		t.Fatalf("keys = %d, want 0", st.Keys)
+	}
+}
+
+func TestStaleServer(t *testing.T) {
+	ix, now := newTestIndex(t)
+	s := "ns:eng:node1"
+	ix.ApplySnapshot([]coord.KeyPlacements{held(0, onL1(s))})
+	q := Query{Keys: [][]Key{{key(0)}}, Servers: []string{s}, StaleAfter: 30 * time.Second}
+	if m := ix.tiers(t, q)[s]; m.Unknown || m.Chunks["cpu"] != 1 {
+		t.Fatalf("fresh server: %+v", m)
+	}
+	*now = now.Add(time.Minute)
+	if m := ix.tiers(t, q)[s]; !m.Unknown || len(m.Chunks) != 0 {
+		t.Fatalf("stale server must be unknown with no tiers: %+v", m)
+	}
+}
+
+func TestNodeFromInstance(t *testing.T) {
+	ix, _ := newTestIndex(t)
+	ix.SetInstances([]coord.Instance{
+		{InstanceID: "ns:eng:gc8367a", IP: "10.0.0.186", Metadata: map[string]any{}},
+		{InstanceID: "other", IP: "10.0.0.2", Metadata: map[string]any{"node": "nodeZ"}},
+	})
+	if got := ix.Server("ns:eng:gc8367a").Node; got != "gc8367a" {
+		t.Fatalf("node from instance_id suffix = %q", got)
+	}
+	if got := ix.Server("other").Node; got != "nodeZ" {
+		t.Fatalf("node from metadata = %q", got)
+	}
+	if got := ix.ServerForNode("gc8367a"); got != "ns:eng:gc8367a" {
+		t.Fatalf("ServerForNode = %q", got)
+	}
+	if got := ix.ServerForIP("10.0.0.2"); got != "other" {
+		t.Fatalf("ServerForIP = %q", got)
+	}
+}

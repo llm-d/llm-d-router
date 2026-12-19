@@ -48,6 +48,7 @@ The DAG order applies to every request-control hook (`PreRequest`, `ResponseBody
 | `session-state-producer` | [`sessionstate`](sessionstate/) | `SessionState` | Tracks per-EPP session history for `agent-identity` sessions and publishes it before flow control for flow-control and scheduling plugins. |
 | `mm-embeddings-cache-producer` | [`multimodal`](multimodal/) | `EncoderCacheMatchInfo` | Tracks which pods recently processed each multimodal input hash and scores encoder-cache affinity. |
 | `p2p-source-producer` | [`p2psource`](p2psource/) | `ReusablePrefixTokens` | Samples a P2P source, publishes a reusable-prefix floor for scheduling, and sets the source header after the computing pod is selected. |
+| `lmcache-residency-producer` | [`lmcacheresidency`](lmcacheresidency/) | _(none; adds tiers to `PrefixCacheMatchInfo`)_ | Keeps the LMCache chunk placements from the LMCache coordinator in the KV-block index of a `precise-prefix-cache-producer`, which publishes the cached prefix of each LMCache tier in `CachedBlocksByTier`. |
 
 ## Plugin ordering and dependencies
 
@@ -60,6 +61,8 @@ The framework resolves a DAG from each plugin's `Produces` and `Consumes` declar
 - `p2p-source-producer` **requires** `PrefixCacheMatchInfo` from a prefix producer; set `prefixMatchInfoProducerName` to select a non-default producer instance. Omitting it binds the default key, which auto-wires the approximate producer (no error). Set it explicitly for precise-only deployments. `prefillProfileName` is unset by default and follows the prefill profile the scheduling result
 names; set it only to pin a name the result does not carry.
 - `context-length-aware` can require the name-bound `ReusablePrefixTokens` output by setting `reusableTokensProducerName` to the `p2p-source-producer` instance name. See [P2P cache-aware prefill work](../../scheduling/scorer/contextlengthaware/README.md#p2p-cache-aware-prefill-work) for the profile and label requirements.
+- `lmcache-residency-producer` **requires** a `precise-prefix-cache-producer`, named in `sharedIndexProducerRef` and defined before it. It declares no data of its own: it runs inside that producer.
+- `precise-prefix-cache-producer` **optionally** consumes `Topology` from `topology-extractor`; set `topologyProducerName` to select a non-default instance. A tier source such as `lmcache-residency-producer` uses it to find the node of each endpoint.
 - `predicted-latency-producer` **requires** `PrefixCacheMatchInfo` (auto-wiring `approx-prefix-cache-producer` when absent and `prefixMatchInfoProducerName` is unset); set `prefixMatchInfoProducerName` in its config to select a specific prefix producer instance.
 - `latency-observer-producer-hub` **requires** `InFlightLoad`, so `inflight-load-producer` is ordered ahead of it and auto-created when absent. It must itself be listed under `dataLayer.sources`; auto-creation from `latency-observation-scorer-hub`'s required data key only wires the attribute, not the periodic tick that publishes it. See the [producer README](latencyobserver/README.md#configuration).
 
