@@ -144,11 +144,12 @@ func InstantiateConfig(
 		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
 	}
 	addUniquePlugin := func(p fwkplugin.Plugin) error {
-		name := p.TypedName().Name
-		if handle.Plugin(name) != nil {
-			return fmt.Errorf("duplicate plugin name %q", name)
+		typedName := p.TypedName()
+		if existing := handle.Plugin(typedName.Name); existing != nil {
+			return fmt.Errorf("duplicate plugin name %q: plugin %s conflicts with built-in plugin %s; rename the configured plugin and update its pluginRef entries",
+				typedName.Name, existing.TypedName(), typedName)
 		}
-		handle.AddPlugin(name, p)
+		handle.AddPlugin(typedName.Name, p)
 		return nil
 	}
 	if extraDiscovery != nil {

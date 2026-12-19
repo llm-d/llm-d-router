@@ -182,4 +182,40 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		require.NoError(t, err)
 		assert.Same(t, p, disc)
 	})
+
+	t.Run("extra_syncer_peer_consumer_requires_and_receives_peers", func(t *testing.T) {
+		disc := newStubPeerDiscovery()
+		fcSyncer := &peerConsumingSyncer{}
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("my-peers", disc)
+		mgr := &addOnlyManager{}
+
+		// Flow-control-only PeerConsumer requires dataLayer.discovery.peers.
+		err := SetupPeerDiscovery(mgr, h, &configapiv1.EndpointPickerConfig{}, "pool-ns", logr.Discard(), fcSyncer)
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+		assert.Empty(t, mgr.added)
+
+		// When peers are configured, the flow-control-only PeerConsumer receives the peer store.
+		require.NoError(t, SetupPeerDiscovery(mgr, h, peersRawConfig("my-peers"), "pool-ns", logr.Discard(), fcSyncer))
+		require.Len(t, mgr.added, 1)
+		assert.NotNil(t, fcSyncer.source)
+	})
+}
+
+type dynamicUncomparablePlugin struct {
+	extra any
+}
+
+func (dynamicUncomparablePlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "dynamic-uncomparable", Name: "dynamic-uncomparable"}
+}
+
+func TestSamePlugin_DynamicUncomparableValue(t *testing.T) {
+	a := dynamicUncomparablePlugin{extra: []int{1}}
+	b := dynamicUncomparablePlugin{extra: []int{1}}
+	assert.NotPanics(t, func() {
+		assert.False(t, samePlugin(a, b))
+	})
+	c := dynamicUncomparablePlugin{extra: 1}
+	assert.True(t, samePlugin(c, dynamicUncomparablePlugin{extra: 1}))
 }

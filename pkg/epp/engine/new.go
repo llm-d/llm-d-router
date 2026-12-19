@@ -277,6 +277,11 @@ func assembleDiscovery(
 // MinRefreshMetricsInterval when lower) and applies process-wide
 // PluginStateStalenessThreshold and FairnessIDMetricLabelLimit before
 // instantiating plugins.
+//
+// Only one Engine may be constructed per process. New writes process-wide
+// PluginStateStalenessThreshold and FairnessIDMetricLabelLimit globals, so
+// concurrent calls race and constructing a second Engine resets the
+// fairness_id limiter and drops admitted IDs.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -408,6 +413,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		startupSourceConfig = rawConfig.DeepCopy()
 	}
 	eng.dlRuntime = dlRuntime
+	if eppConfig.DataConfig != nil {
+		eng.dataLayerSyncer = eppConfig.DataConfig.Syncer
+	}
+	if eppConfig.FlowControlConfig != nil {
+		eng.flowControlSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+	}
 	eng.endpointDiscovery = disc
 	eng.reloadableScheduler = reloadable
 	eng.runMode = da.mode
@@ -429,11 +440,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 // Kubernetes cluster, modifies no process-wide settings, and starts no servers
 // or data sources.
 func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
-	if cfg.PluginStateStalenessThreshold < 0 {
-		return fmt.Errorf("plugin-state-staleness-threshold must be positive, got %v", cfg.PluginStateStalenessThreshold)
-	}
-	if cfg.FairnessIDMetricLabelLimit < 0 {
-		return fmt.Errorf("fairness-id-metric-label-limit must be non-negative, got %d", cfg.FairnessIDMetricLabelLimit)
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -451,9 +459,6 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 
 	loaded := o.rawConfig
 	if loaded != nil {
-		if err := ValidateConfigSource(&cfg); err != nil {
-			return err
-		}
 		if loaded.RawConfig == nil {
 			return errors.New("raw configuration must not be nil")
 		}
@@ -504,7 +509,11 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 		}
 	}
 	if mode == RunModeK8s {
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, namespace); err != nil {
+		var fcSyncer fwkplugin.Plugin
+		if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
+			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+		}
+		if _, err := ResolvePeerDiscovery(handle, rawConfig, namespace, fcSyncer); err != nil {
 			return err
 		}
 	}

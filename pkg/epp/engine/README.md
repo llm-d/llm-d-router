@@ -13,6 +13,10 @@ Callers embed `Engine` with this sequence:
 1. Build configuration from `DefaultConfig()`, apply caller overrides, and call
    `cfg.Validate()`.
 2. Create an engine with `New(servingCtx, cfg, opts...)`.
+   - Create at most one `Engine` per process. `New` writes process-wide
+     `PluginStateStalenessThreshold` and `FairnessIDMetricLabelLimit` globals,
+     so concurrent calls race and a second call resets the `fairness_id`
+     limiter.
    - `servingCtx` controls the lifetime of the datastore, plugins, data layer
      pollers, cross-replica syncing, and flow control.
    - Cancel `servingCtx` when `New` fails or after serving stops.

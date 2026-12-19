@@ -114,7 +114,7 @@ func sessionTracer() trace.Tracer {
 		return cached.tracer
 	}
 	tracer := tracing.Tracer(tracerScope)
-	if provider != nil && reflect.TypeOf(provider).Comparable() && otel.GetTracerProvider() == provider {
+	if provider != nil && reflect.ValueOf(provider).Comparable() && otel.GetTracerProvider() == provider {
 		sessionTracerCache.Store(&cachedTracer{provider: provider, tracer: tracer})
 	}
 	return tracer

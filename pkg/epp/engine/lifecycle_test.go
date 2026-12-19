@@ -64,10 +64,12 @@ type lifecycleSyncer struct {
 	typedName            fwkplugin.TypedName
 	started              atomic.Bool
 	startCount           atomic.Int32
+	startErr             error
 	publishedBeforeStart chan string
 	mu                   sync.RWMutex
 	sets                 map[string]struct{}
 	peerSource           fwkdl.PeerSource
+	setPeerCount         atomic.Int32
 }
 
 func newLifecycleSyncer(pluginType, name string) *lifecycleSyncer {
@@ -83,6 +85,9 @@ func (s *lifecycleSyncer) TypedName() fwkplugin.TypedName { return s.typedName }
 
 func (s *lifecycleSyncer) Start(context.Context) error {
 	s.startCount.Add(1)
+	if s.startErr != nil {
+		return s.startErr
+	}
 	s.started.Store(true)
 	return nil
 }
@@ -103,10 +108,10 @@ func (s *lifecycleSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, 
 	return nil
 }
 
-func (s *lifecycleSyncer) hasSet(key fwkdl.StateKey, endpointID string) bool {
+func (s *lifecycleSyncer) hasBandDemand(scope string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.sets[string(key)+":"+endpointID]
+	_, ok := s.sets["flowcontrol-priorityband-demand:"+scope+":0"]
 	return ok
 }
 
@@ -115,6 +120,7 @@ type peerConsumerLifecycleSyncer struct {
 }
 
 func (s *peerConsumerLifecycleSyncer) SetPeerSource(source fwkdl.PeerSource) {
+	s.setPeerCount.Add(1)
 	s.peerSource = source
 }
 
@@ -314,7 +320,7 @@ flowControl:
 	go func() { done1 <- eng.Start(startCtx) }()
 
 	require.Eventually(t, func() bool {
-		return syncer.hasSet("flowcontrol-priorityband-demand:ns/pool", "0")
+		return syncer.hasBandDemand("ns/pool")
 	}, 2*time.Second, 10*time.Millisecond, "Engine.Start must start syncer and flow-control publisher")
 	assert.Empty(t, syncer.publishedBeforeStart, "publisher must not run before syncer.Start")
 	assert.Equal(t, int32(1), syncer.startCount.Load())
@@ -444,14 +450,257 @@ flowControl:
 	assert.Same(t, eng.Datastore(), k8sDisc.boundDS)
 	assert.Equal(t, fakeCache, k8sDisc.boundRead)
 	assert.NotNil(t, syncer.peerSource, "PeerConsumer must receive peer store before syncer starts")
-	assert.Equal(t, int32(1), syncer.startCount.Load())
+	assert.Equal(t, int32(1), syncer.setPeerCount.Load(), "shared PeerConsumer must receive peer store exactly once")
+	assert.Equal(t, int32(1), syncer.startCount.Load(), "shared syncer must start exactly once even without data-layer contributors")
 	// Runnables: peer discovery + endpoint discovery + config watcher.
 	assert.Len(t, mgr.added, 3)
 
 	require.Eventually(t, func() bool {
-		return syncer.hasSet("flowcontrol-priorityband-demand:prod/pool-a", "0")
+		return syncer.hasBandDemand("prod/pool-a")
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.Empty(t, syncer.publishedBeforeStart)
+}
+
+func TestEngine_FlowControlOnlyCrossReplicaSyncer(t *testing.T) {
+	const syncerType = "test-engine-fc-only-syncer"
+	const peerType = "test-engine-fc-only-peers"
+
+	newPair := func(startErr error) (*peerConsumerLifecycleSyncer, *stubPeerDiscovery) {
+		base := newLifecycleSyncer(syncerType, "fc-syncer")
+		base.startErr = startErr
+		return &peerConsumerLifecycleSyncer{lifecycleSyncer: base}, newStubPeerDiscovery()
+	}
+
+	var curSyncer *peerConsumerLifecycleSyncer
+	var curPeers *stubPeerDiscovery
+	fwkplugin.Register(syncerType, fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return curSyncer, nil
+	})
+	fwkplugin.Register(peerType, fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return curPeers, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, syncerType)
+		delete(fwkplugin.RegistryMetadata, syncerType)
+		delete(fwkplugin.Registry, peerType)
+		delete(fwkplugin.RegistryMetadata, peerType)
+	})
+
+	fcOnlyWithoutPeers := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+  - flowControl
+plugins:
+  - name: fc-syncer
+    type: %s
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+flowControl:
+  priorityBands:
+    - priority: 0
+  crossReplica:
+    syncerPluginRef: fc-syncer
+    syncInterval: 5ms
+`, syncerType)
+
+	fcOnlyWithPeers := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+  - flowControl
+plugins:
+  - name: fc-syncer
+    type: %s
+  - name: peers
+    type: %s
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  discovery:
+    peers:
+      pluginRef: peers
+flowControl:
+  priorityBands:
+    - priority: 0
+  crossReplica:
+    syncerPluginRef: fc-syncer
+    syncInterval: 5ms
+`, syncerType, peerType)
+
+	t.Run("validate_config_requires_peers_for_flow_control_only_consumer", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		err := ValidateConfig(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithoutPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithLogger(logr.Discard()))
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+	})
+
+	t.Run("k8s_setup_connects_peers_starts_syncer_and_publishes", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: "prod", Name: "pool-a"},
+			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
+		}
+		k8sDisc := &recordingK8sDiscovery{
+			countingDiscovery: countingDiscovery{
+				name:  fwkplugin.TypedName{Type: k8sdiscovery.StaticSelectorPluginType, Name: "k8s-disc"},
+				ready: make(chan struct{}),
+			},
+			gknn: gknn,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{8000}
+		}), WithEndpointDiscovery(k8sDisc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+
+		mgr := &fakeSetupManager{cache: &informertest.FakeInformers{}}
+		require.NoError(t, eng.SetupWithManager(mgr, controller.NewControllerConfig(false)))
+		assert.NotNil(t, curSyncer.peerSource)
+		assert.Equal(t, int32(1), curSyncer.setPeerCount.Load())
+		assert.Equal(t, int32(1), curSyncer.startCount.Load())
+		require.Eventually(t, func() bool {
+			return curSyncer.hasBandDemand("prod/pool-a")
+		}, 2*time.Second, 10*time.Millisecond)
+		assert.Empty(t, curSyncer.publishedBeforeStart)
+	})
+
+	t.Run("k8s_setup_propagates_flow_control_syncer_start_error", func(t *testing.T) {
+		curSyncer, curPeers = newPair(errors.New("address already in use"))
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: "prod", Name: "pool-a"},
+			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
+		}
+		k8sDisc := &recordingK8sDiscovery{
+			countingDiscovery: countingDiscovery{
+				name:  fwkplugin.TypedName{Type: k8sdiscovery.StaticSelectorPluginType, Name: "k8s-disc"},
+				ready: make(chan struct{}),
+			},
+			gknn: gknn,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{8000}
+		}), WithEndpointDiscovery(k8sDisc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+
+		mgr := &fakeSetupManager{cache: &informertest.FakeInformers{}}
+		err = eng.SetupWithManager(mgr, controller.NewControllerConfig(false))
+		require.ErrorContains(t, err, "address already in use")
+	})
+
+	t.Run("non_k8s_start_starts_flow_control_only_syncer_and_propagates_error", func(t *testing.T) {
+		curSyncer, curPeers = newPair(errors.New("port busy"))
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
+			ready: make(chan struct{}),
+			block: true,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithoutPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+
+		startCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err = eng.Start(startCtx)
+		require.ErrorContains(t, err, "port busy")
+		assert.Equal(t, int32(1), curSyncer.startCount.Load())
+	})
+
+	t.Run("shared_syncer_with_no_datalayer_contributors_still_starts_once", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		noContribYAML := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+  - flowControl
+plugins:
+  - name: fc-syncer
+    type: %s
+  - name: peers
+    type: %s
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+  - name: metrics-source
+    type: metrics-data-source
+  - name: metrics-extractor
+    type: core-metrics-extractor
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  injectDefaults: false
+  sources:
+    - pluginRef: metrics-source
+      extractors:
+        - pluginRef: metrics-extractor
+  discovery:
+    peers:
+      pluginRef: peers
+  crossReplica:
+    syncerPluginRef: fc-syncer
+    syncInterval: 5ms
+flowControl:
+  priorityBands:
+    - priority: 0
+  crossReplica:
+    syncerPluginRef: fc-syncer
+    syncInterval: 5ms
+`, syncerType, peerType)
+
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: "prod", Name: "pool-a"},
+			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
+		}
+		k8sDisc := &recordingK8sDiscovery{
+			countingDiscovery: countingDiscovery{
+				name:  fwkplugin.TypedName{Type: k8sdiscovery.StaticSelectorPluginType, Name: "k8s-disc"},
+				ready: make(chan struct{}),
+			},
+			gknn: gknn,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = noContribYAML
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{8000}
+		}), WithEndpointDiscovery(k8sDisc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+
+		mgr := &fakeSetupManager{cache: &informertest.FakeInformers{}}
+		require.NoError(t, eng.SetupWithManager(mgr, controller.NewControllerConfig(false)))
+		assert.Equal(t, int32(1), curSyncer.setPeerCount.Load())
+		assert.Equal(t, int32(1), curSyncer.startCount.Load())
+		require.Eventually(t, func() bool {
+			return curSyncer.hasBandDemand("prod/pool-a")
+		}, 2*time.Second, 10*time.Millisecond)
+		assert.Empty(t, curSyncer.publishedBeforeStart)
+	})
 }
 
 func TestValidateConfig(t *testing.T) {

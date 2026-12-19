@@ -146,11 +146,13 @@ func TestInstantiateConfig(t *testing.T) {
 	duplicate := &stubDiscovery{name: fwkplugin.TypedName{Type: "test-discovery", Name: "random-picker"}}
 	_, _, _, err = InstantiateConfig(ctx, loaded.RawConfig.DeepCopy(), ds, dlRuntime, 50*time.Millisecond, nil, duplicate)
 	require.ErrorContains(t, err, `duplicate plugin name "random-picker"`)
+	require.ErrorContains(t, err, "conflicts with built-in plugin")
 
 	pollStatusName := datalayer.NewPollStatusProducer(nil).TypedName().Name
 	pollStatusDup := &stubDiscovery{name: fwkplugin.TypedName{Type: "test-discovery", Name: pollStatusName}}
 	_, _, _, err = InstantiateConfig(ctx, loaded.RawConfig.DeepCopy(), ds, dlRuntime, 50*time.Millisecond, nil, pollStatusDup)
 	require.ErrorContains(t, err, fmt.Sprintf("duplicate plugin name %q", pollStatusName))
+	require.ErrorContains(t, err, "conflicts with built-in plugin")
 
 	pickerCollisionYAML := strings.ReplaceAll(minimalConfigYAML, "random-picker", pollStatusName)
 	pickerCollisionYAML = strings.Replace(pickerCollisionYAML, "type: "+pollStatusName, "type: random-picker", 1)
@@ -158,4 +160,5 @@ func TestInstantiateConfig(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = InstantiateConfig(ctx, collidingLoaded.RawConfig, ds, dlRuntime, 50*time.Millisecond, nil, nil)
 	require.ErrorContains(t, err, fmt.Sprintf("duplicate plugin name %q", pollStatusName))
+	require.ErrorContains(t, err, "conflicts with built-in plugin "+datalayer.NewPollStatusProducer(nil).TypedName().String())
 }

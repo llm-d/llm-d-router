@@ -96,6 +96,8 @@ type Engine struct {
 	metricsStalenessThreshold        time.Duration
 	logger                           logr.Logger
 	dlRuntime                        *datalayer.Runtime
+	dataLayerSyncer                  fwkdl.CrossReplicaSyncer
+	flowControlSyncer                fwkdl.CrossReplicaSyncer
 	endpointDiscovery                fwkdl.EndpointDiscovery
 	reloadableScheduler              *scheduling.ReloadableScheduler
 	runMode                          RunMode
@@ -214,7 +216,7 @@ func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.Con
 			return errors.New("manager must not be nil")
 		}
 		if e.rawConfig != nil && e.PluginHandle() != nil {
-			if err := SetupPeerDiscovery(mgr, e.PluginHandle(), e.rawConfig, e.gknn.Namespace, e.logger); err != nil {
+			if err := SetupPeerDiscovery(mgr, e.PluginHandle(), e.rawConfig, e.gknn.Namespace, e.logger, e.flowControlSyncer); err != nil {
 				return fmt.Errorf("setup peer discovery: %w", err)
 			}
 		}
@@ -228,6 +230,9 @@ func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.Con
 		}
 		if err := e.dlRuntime.Start(lifeCtx, mgr); err != nil {
 			return fmt.Errorf("initialize data layer: %w", err)
+		}
+		if err := e.startFlowControlSyncer(lifeCtx); err != nil {
+			return fmt.Errorf("start flow-control cross-replica syncer: %w", err)
 		}
 		e.startCrossReplica()
 		if e.endpointDiscovery != nil {
@@ -316,6 +321,9 @@ func (e *Engine) startNonK8s(ctx context.Context) error {
 			if err := e.dlRuntime.StartCrossReplicaSync(lifeCtx); err != nil {
 				return fmt.Errorf("cross-replica-sync: %w", err)
 			}
+			if err := e.startFlowControlSyncer(lifeCtx); err != nil {
+				return fmt.Errorf("cross-replica-sync: %w", err)
+			}
 			e.startCrossReplica()
 			<-egCtx.Done()
 			return nil
@@ -327,6 +335,18 @@ func (e *Engine) startNonK8s(ctx context.Context) error {
 	})
 	if err := eg.Wait(); err != nil && ctx.Err() == nil {
 		return err
+	}
+	return nil
+}
+
+func (e *Engine) startFlowControlSyncer(ctx context.Context) error {
+	if e.flowControlSyncer == nil || samePlugin(e.flowControlSyncer, e.dataLayerSyncer) {
+		return nil
+	}
+	if starter, ok := e.flowControlSyncer.(fwkdl.CrossReplicaStarter); ok {
+		if err := starter.Start(ctx); err != nil {
+			return fmt.Errorf("failed to start flow-control cross-replica syncer: %w", err)
+		}
 	}
 	return nil
 }

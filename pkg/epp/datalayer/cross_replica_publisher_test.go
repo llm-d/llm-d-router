@@ -325,6 +325,19 @@ func TestStartCrossReplicaSync_ReturnsStartError(t *testing.T) {
 	require.ErrorContains(t, err, "address already in use")
 }
 
+func TestStartCrossReplicaSync_StartsSyncerWithoutContributors(t *testing.T) {
+	syncer := &startingSyncer{}
+	r := &Runtime{crossReplicaSyncer: syncer}
+	require.Nil(t, r.crossReplicaPub)
+
+	require.NoError(t, r.StartCrossReplicaSync(t.Context()))
+	assert.Equal(t, 1, syncer.started)
+
+	failing := &startingSyncer{startErr: errors.New("address already in use")}
+	rFail := &Runtime{crossReplicaSyncer: failing}
+	require.ErrorContains(t, rFail.StartCrossReplicaSync(t.Context()), "address already in use")
+}
+
 func TestCrossReplicaPublisher_PublishesForEndpoint(t *testing.T) {
 	syncer := &fakeSyncer{}
 	pub := testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"})
