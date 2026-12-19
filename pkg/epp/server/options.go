@@ -140,6 +140,7 @@ type Options struct {
 	GRPCHealthPort             uint16   // The port used for gRPC liveness and readiness probes.
 	EnablePprof                bool     // Enables pprof handlers.
 	EnableEndpointsAPI         bool     // Serves the read-only endpoints API on the metrics server.
+	EnableSchedulingCapture    bool     // Serves the scheduling capture endpoints on the metrics server.
 	CertPath                   string   // The path to the certificate for secure serving.
 	EnableCertReload           bool     // Enables certificate reloading of the certificates specified in --cert-path.
 	SecureServing              bool     // Enables secure serving.
@@ -339,6 +340,9 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"IP address the metrics server listens on, with the port from --metrics-port. Empty listens on all interfaces.")
 	fs.Uint16Var(&opts.GRPCHealthPort, "grpc-health-port", opts.GRPCHealthPort,
 		"The port used for gRPC liveness and readiness probes.")
+	fs.BoolVar(&opts.EnableSchedulingCapture, "enable-scheduling-capture", opts.EnableSchedulingCapture,
+		"Serves endpoints under /debug/capture/ on the metrics server that record scheduling decisions for "+
+			"tools/doctor. Not supported in file-discovery mode. Defaults to false.")
 	fs.BoolVar(&opts.EnablePprof, "enable-pprof", opts.EnablePprof,
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,

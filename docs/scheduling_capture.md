@@ -1,0 +1,44 @@
+# Scheduling capture
+
+A scheduling capture records the router's scheduling decisions for a bounded time, one NDJSON record per decision and scheduling profile, in the format `tools/doctor analyze` reads (`pkg/epp/scheduling/capture.Record`). `doctor analyze` replays a capture through cache models and prints the prefix-cache hit-rate ladder: the reuse the workload allows, what the fleet's KV capacity keeps of it, what the router's picks keep, and the hit rates the router predicted and the engines reported.
+
+The endpoints are off by default. Enable them with `--enable-scheduling-capture`. They are not supported in file-discovery mode, whose metrics server has no authentication.
+
+## Endpoints
+
+| Path | Method | Effect |
+|---|---|---|
+| `/debug/capture/start` | `POST` | Starts a capture and returns its status. `409` while one runs. |
+| `/debug/capture/status` | `GET` | Status of the most recent capture: state, stop reason, bounds and counters. |
+| `/debug/capture/records` | `GET` | The most recent capture's records as NDJSON. On a running capture the response follows it until it stops, and closing the connection stops the capture. |
+| `/debug/capture/stop` | `POST` | Stops the running capture and returns its status. |
+
+`start` takes these query parameters:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `sampleRate` | `1` | Fraction of scheduling decisions recorded, in (0, 1]. |
+| `duration` | `5m` | The capture stops after this long. |
+| `maxBytes` | `52428800` | The capture stops when the next decision's records would take its NDJSON past this size. No record after that is kept, so a capture has no gaps. |
+| `blockSize` | `64` | Tokens per block of the records' prompt hashes, the approximate prefix producer's default. |
+
+A capture keeps its records in memory until the next `start`. The status counts decisions sampled and records dropped because the write queue was full (`dropped`) or because the response ended after the capture stopped (`unfinished`).
+
+## Example
+
+```shell
+# METRICS is the router's metrics/admin server, reached with the credentials /metrics needs.
+curl -X POST "$METRICS/debug/capture/start?duration=2m"
+curl -N "$METRICS/debug/capture/records" > capture.ndjson
+go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
+```
+
+`records` returns when the capture stops. With several router replicas, capture each and pass all files to `doctor analyze`, which merges them by time. `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
+
+## What a record holds
+
+A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens a prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
+
+## Access control
+
+The endpoints share the metrics/admin server with `/metrics` and [`/debug/plugins/state`](plugin_debug.md), so the same exposure rules apply. With metrics endpoint authentication (`--metrics-endpoint-auth`, on by default), a client's service account needs RBAC for the four paths as `nonResourceURLs`, with verb `get` for `status` and `records` and `post` for `start` and `stop`.

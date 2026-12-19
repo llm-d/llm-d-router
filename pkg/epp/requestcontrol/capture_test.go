@@ -1,0 +1,283 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package requestcontrol
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
+)
+
+func captureTestEndpoint(name string) fwksched.Endpoint {
+	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Namespace: "ns", Name: name},
+	}, nil, fwkdl.NewAttributes())
+}
+
+func captureTestRequest(tokens []uint32) *fwksched.InferenceRequest {
+	return &fwksched.InferenceRequest{
+		RequestID:   "request-1",
+		TargetModel: "model",
+		Headers:     map[string]string{},
+		Body: &fwkrequest.InferenceRequestBody{
+			TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{tokens}),
+		},
+	}
+}
+
+func singleProfileResult(picked fwksched.Endpoint, candidates ...fwksched.Endpoint) *fwksched.SchedulingResult {
+	scored := make([]fwksched.ScoredEndpoint, len(candidates))
+	for i, candidate := range candidates {
+		scored[i] = fwksched.ScoredEndpoint{Endpoint: candidate, Score: 0.5}
+	}
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{picked}, ScoredCandidates: scored},
+		},
+	}
+}
+
+func newCaptureTestRequestContext(request *fwksched.InferenceRequest) *handlers.RequestContext {
+	return &handlers.RequestContext{
+		Request:           &handlers.Request{Headers: map[string]string{}},
+		Response:          &handlers.Response{Headers: map[string]string{}},
+		SchedulingRequest: request,
+	}
+}
+
+// readCapture reads a stopped capture's NDJSON.
+func readCapture(t *testing.T, session *capture.Session) ([]byte, []capture.Record) {
+	t.Helper()
+	var out bytes.Buffer
+	require.NoError(t, session.WriteRecords(t.Context(), &out))
+	var records []capture.Record
+	scanner := bufio.NewScanner(bytes.NewReader(out.Bytes()))
+	for scanner.Scan() {
+		var record capture.Record
+		require.NoError(t, json.Unmarshal(scanner.Bytes(), &record))
+		records = append(records, record)
+	}
+	require.NoError(t, scanner.Err())
+	return out.Bytes(), records
+}
+
+func TestCaptureDecision_RecordsEachProfile(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{BlockSize: 4})
+	require.NoError(t, err)
+	director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil, NewConfig(), "")
+	director.SetCaptureRecorder(&recorder)
+
+	// Ten tokens in blocks of four: the third block is partial.
+	request := captureTestRequest([]uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+	decodeA, decodeB, prefill := captureTestEndpoint("decode-a"), captureTestEndpoint("decode-b"), captureTestEndpoint("prefill-a")
+	decodeA.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 3, 4))
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {
+				TargetEndpoints: []fwksched.Endpoint{decodeA},
+				ScoredCandidates: []fwksched.ScoredEndpoint{
+					{Endpoint: decodeB, Score: 0.2},
+					{Endpoint: decodeA, Score: 0.9},
+				},
+			},
+			"prefill": {
+				TargetEndpoints:  []fwksched.Endpoint{prefill},
+				ScoredCandidates: []fwksched.ScoredEndpoint{{Endpoint: prefill, Score: 1}},
+			},
+		},
+	}
+
+	reqCtx := newCaptureTestRequestContext(request)
+	reqCtx.Capture = director.captureDecision(t.Context(), request, result)
+	require.NotNil(t, reqCtx.Capture)
+	reqCtx.Usage = fwkrequest.Usage{PromptTokens: 10, PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 8}}
+	director.HandleResponseBody(t.Context(), reqCtx, true)
+	require.Nil(t, reqCtx.Capture)
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	perPrompt := prefixhash.GetBlockHashes(t.Context(), request, 4, math.MaxInt)
+	require.Len(t, perPrompt, 1)
+	require.Len(t, perPrompt[0], 3)
+	wantHashes := make([]uint64, len(perPrompt[0]))
+	for i, h := range perPrompt[0] {
+		wantHashes[i] = uint64(h)
+	}
+
+	require.Len(t, records, 2)
+	decode, prefillRecord := records[0], records[1]
+	require.Equal(t, capture.SchemaVersion, decode.SchemaVersion)
+	require.Equal(t, "request-1", decode.RequestID)
+	require.Equal(t, "decode", decode.Profile)
+	require.Equal(t, []string{"ns/decode-a", "ns/decode-b"}, decode.Candidates)
+	require.Equal(t, "ns/decode-a", decode.Endpoint)
+	require.Equal(t, capture.HashSchemePrefixHash, decode.HashScheme)
+	require.Equal(t, 4, decode.BlockSize)
+	require.Equal(t, wantHashes, decode.BlockHashes)
+	require.Equal(t, ptr.To(8), decode.PredictedCachedTokens)
+	require.Equal(t, ptr.To(8), decode.EngineCachedTokens)
+
+	require.Equal(t, "prefill", prefillRecord.Profile)
+	require.Equal(t, []string{"ns/prefill-a"}, prefillRecord.Candidates)
+	require.Equal(t, "ns/prefill-a", prefillRecord.Endpoint)
+	require.Equal(t, wantHashes, prefillRecord.BlockHashes)
+	require.Nil(t, prefillRecord.PredictedCachedTokens)
+	require.Nil(t, prefillRecord.EngineCachedTokens)
+}
+
+func TestCaptureDecision_PredictionBoundedByPrompt(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{BlockSize: 4})
+	require.NoError(t, err)
+	director := &Director{captureRecorder: &recorder}
+
+	// Three blocks match, but the last holds two of the prompt's ten tokens.
+	request := captureTestRequest([]uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+	endpoint := captureTestEndpoint("pod-a")
+	endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(3, 3, 4))
+	director.captureDecision(t.Context(), request, singleProfileResult(endpoint, endpoint)).Finish(nil)
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 1)
+	require.Equal(t, ptr.To(10), records[0].PredictedCachedTokens)
+	require.Nil(t, records[0].EngineCachedTokens)
+}
+
+func TestCaptureRecords_HoldNoPromptHeadersOrSessionID(t *testing.T) {
+	const (
+		promptText = "summarize the kestrel quarterly numbers"
+		sessionID  = "session-7f3a9c"
+		authHeader = "Bearer sk-test-4c2d"
+	)
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{BlockSize: 4})
+	require.NoError(t, err)
+	director := &Director{captureRecorder: &recorder}
+
+	request := captureTestRequest([]uint32{11, 12, 13, 14, 15, 16, 17, 18})
+	request.Headers = map[string]string{"x-session-id": sessionID, "authorization": authHeader}
+	request.Body.Completions = &fwkrequest.CompletionsRequest{
+		Prompt: fwkrequest.Prompt{Raw: promptText, Strings: []string{promptText}},
+	}
+	endpoint := captureTestEndpoint("pod-a")
+	director.captureDecision(t.Context(), request, singleProfileResult(endpoint, endpoint)).Finish(ptr.To(4))
+	recorder.Stop()
+
+	raw, records := readCapture(t, session)
+	require.Len(t, records, 1)
+	for _, secret := range []string{promptText, "kestrel", sessionID, authHeader, "sk-test"} {
+		require.NotContains(t, string(raw), secret)
+	}
+	// A record holds only these fields. A new field needs a privacy review,
+	// then an entry here.
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(raw), &fields))
+	allowed := []string{
+		"schemaVersion", "time", "requestID", "profile", "candidates", "endpoint",
+		"hashScheme", "blockSize", "blockHashes", "predictedCachedTokens", "engineCachedTokens",
+	}
+	for name := range fields {
+		require.Contains(t, allowed, name)
+	}
+}
+
+func TestCaptureDecision_WithoutCaptureAllocatesNothing(t *testing.T) {
+	ctx := t.Context()
+	request := captureTestRequest([]uint32{1, 2, 3, 4})
+	endpoint := captureTestEndpoint("pod-a")
+	result := singleProfileResult(endpoint, endpoint)
+	for name, recorder := range map[string]*capture.Recorder{"disabled": nil, "idle": {}} {
+		director := &Director{captureRecorder: recorder}
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = director.captureDecision(ctx, request, result)
+		})
+		require.Zero(t, allocs, name)
+	}
+}
+
+// BenchmarkCaptureDecision measures what the capture adds to a scheduling
+// decision: with the capture endpoints disabled, enabled with no capture
+// running, and with a capture at sample rate 1 recording a 2,048-token prompt
+// picked from 16 candidates, its records written when the response ends.
+//
+// Run:
+//
+//	go test -run='^$' -bench=BenchmarkCaptureDecision -benchmem -count=10 \
+//	    ./pkg/epp/requestcontrol/ | tee bench.out
+//	benchstat bench.out
+func BenchmarkCaptureDecision(b *testing.B) {
+	ctx := context.Background()
+	tokens := make([]uint32, 2048)
+	for i := range tokens {
+		tokens[i] = uint32(i)
+	}
+	request := captureTestRequest(tokens)
+	candidates := make([]fwksched.Endpoint, 16)
+	for i := range candidates {
+		candidates[i] = captureTestEndpoint(fmt.Sprintf("pod-%02d", i))
+		candidates[i].Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(i, 32, 64))
+	}
+	result := singleProfileResult(candidates[0], candidates...)
+
+	for _, bc := range []struct {
+		name     string
+		recorder *capture.Recorder
+	}{
+		{name: "disabled"},
+		{name: "idle", recorder: &capture.Recorder{}},
+	} {
+		director := &Director{captureRecorder: bc.recorder}
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = director.captureDecision(ctx, request, result)
+			}
+		})
+	}
+	b.Run("rate_1", func(b *testing.B) {
+		var recorder capture.Recorder
+		_, err := recorder.Start(capture.Config{Duration: time.Hour, MaxBytes: 1 << 30})
+		require.NoError(b, err)
+		defer recorder.Stop()
+		director := &Director{captureRecorder: &recorder}
+		b.ReportAllocs()
+		for b.Loop() {
+			director.captureDecision(ctx, request, result).Finish(nil)
+		}
+	})
+}
