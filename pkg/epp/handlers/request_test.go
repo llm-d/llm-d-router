@@ -67,6 +67,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
@@ -131,7 +132,7 @@ func TestExtractTraceContext(t *testing.T) {
 				},
 			}
 
-			r := &Request{}
+			r := &requestcontrol.Request{}
 			var in inboundRequest
 			in.populate(r, req)
 			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
@@ -160,7 +161,7 @@ func TestExtractTraceContextPrefersHTTPHeadersOverGRPCMetadata(t *testing.T) {
 		},
 	}
 
-	r := &Request{}
+	r := &requestcontrol.Request{}
 	var in inboundRequest
 	in.populate(r, req)
 	sc := trace.SpanContextFromContext(extractTraceContextFromRequest(ctx, r, in.traceHeaders))
@@ -253,9 +254,7 @@ func TestHandleRequestHeaders(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &StreamingServer{}
-			reqCtx := &RequestContext{
-				Request: &Request{Headers: make(map[string]string)},
-			}
+			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{Headers: make(map[string]string)}}}
 			req := &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{
 					Headers: &configPb.HeaderMap{Headers: tc.headers},
@@ -293,11 +292,13 @@ func TestGenerateHeaders_InjectsTraceContext(t *testing.T) {
 
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		TargetEndpoint: "1.2.3.4:8080",
-		Request: &Request{
-			Headers: map[string]string{
-				"traceparent": clientTraceparent,
-				"x-user-data": "important",
+		RequestContext: requestcontrol.RequestContext{
+			TargetEndpoint: "1.2.3.4:8080",
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					"traceparent": clientTraceparent,
+					"x-user-data": "important",
+				},
 			},
 		},
 	}
@@ -337,7 +338,7 @@ func TestGenerateHeaders_ForwardsTraceContextWhenTracingDisabled(t *testing.T) {
 			{Key: "tracestate", RawValue: []byte("vendor=abc")},
 		}},
 	}}
-	r := &Request{}
+	r := &requestcontrol.Request{}
 	var in inboundRequest
 	in.populate(r, req)
 	ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
@@ -346,11 +347,13 @@ func TestGenerateHeaders_ForwardsTraceContextWhenTracingDisabled(t *testing.T) {
 
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		TargetEndpoint: "1.2.3.4:8080",
-		Request: &Request{Headers: map[string]string{
-			"traceparent": clientTraceparent,
-			"tracestate":  "vendor=abc",
-		}},
+		RequestContext: requestcontrol.RequestContext{
+			TargetEndpoint: "1.2.3.4:8080",
+			Request: &requestcontrol.Request{Headers: map[string]string{
+				"traceparent": clientTraceparent,
+				"tracestate":  "vendor=abc",
+			}},
+		},
 	}
 	got := map[string]string{}
 	for _, h := range server.generateHeaders(ctx, reqCtx) {
@@ -370,15 +373,17 @@ func TestGenerateHeaders_MergesMultipleBaggageHeaders(t *testing.T) {
 			{Key: "baggage", RawValue: []byte("tenant.id=t-7")},
 		}},
 	}}
-	r := &Request{}
+	r := &requestcontrol.Request{}
 	var in inboundRequest
 	in.populate(r, req)
 	ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
 
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		TargetEndpoint: "1.2.3.4:8080",
-		Request:        &Request{Headers: map[string]string{}},
+		RequestContext: requestcontrol.RequestContext{
+			TargetEndpoint: "1.2.3.4:8080",
+			Request:        &requestcontrol.Request{Headers: map[string]string{}},
+		},
 	}
 	got := map[string]string{}
 	for _, h := range server.generateHeaders(ctx, reqCtx) {
@@ -434,7 +439,7 @@ func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.
 			for k, v := range tc.client {
 				clientHeaders = append(clientHeaders, &configPb.HeaderValue{Key: k, RawValue: []byte(v)})
 			}
-			r := &Request{}
+			r := &requestcontrol.Request{}
 			var in inboundRequest
 			in.populate(r, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: clientHeaders}},
@@ -444,9 +449,11 @@ func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.
 			defer span.End()
 
 			reqCtx := &RequestContext{
-				TargetEndpoint: "1.2.3.4:8080",
-				Request:        &Request{Headers: tc.client},
-				Response:       &Response{},
+				RequestContext: requestcontrol.RequestContext{
+					TargetEndpoint: "1.2.3.4:8080",
+					Request:        &requestcontrol.Request{Headers: tc.client},
+					Response:       &requestcontrol.Response{},
+				},
 			}
 			mutation := (&StreamingServer{}).generateRequestHeaderResponse(ctx, reqCtx).
 				GetRequestHeaders().GetResponse().GetHeaderMutation()
@@ -471,16 +478,18 @@ func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.
 func TestGenerateHeaders_Sanitization(t *testing.T) {
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		TargetEndpoint: "1.2.3.4:8080",
-		RequestSize:    123,
-		Request: &Request{
-			Headers: map[string]string{
-				"x-user-data":                   "important",                  // should passthrough
-				metadata.ObjectiveKey:           "sensitive-objective-id",     // should be stripped
-				metadata.OldObjectiveKey:        "old-sensitive-objective-id", // should be stripped
-				metadata.DestinationEndpointKey: "1.1.1.1:666",                // should be stripped
-				"content-length":                "99999",                      // should be stripped (re-added by logic)
-				"traceparent":                   "00-deadbeefdeadbeefdeadbeefdeadbeef-deadbeefdeadbeef-01",
+		RequestContext: requestcontrol.RequestContext{
+			TargetEndpoint: "1.2.3.4:8080",
+			RequestSize:    123,
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					"x-user-data":                   "important",                  // should passthrough
+					metadata.ObjectiveKey:           "sensitive-objective-id",     // should be stripped
+					metadata.OldObjectiveKey:        "old-sensitive-objective-id", // should be stripped
+					metadata.DestinationEndpointKey: "1.1.1.1:666",                // should be stripped
+					"content-length":                "99999",                      // should be stripped (re-added by logic)
+					"traceparent":                   "00-deadbeefdeadbeefdeadbeefdeadbeef-deadbeefdeadbeef-01",
+				},
 			},
 		},
 	}
@@ -521,10 +530,12 @@ func TestGenerateRequestHeaderResponse_HubForwardsInputControlHeaders(t *testing
 		server := &StreamingServer{}
 		server.SetForwardInputControlHeaders(forward)
 		reqCtx := &RequestContext{
-			TargetEndpoint:    "1.2.3.4:8080",
-			Request:           &Request{Headers: maps.Clone(client)},
-			Response:          &Response{},
-			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: resolvedTenant},
+			RequestContext: requestcontrol.RequestContext{
+				TargetEndpoint:    "1.2.3.4:8080",
+				Request:           &requestcontrol.Request{Headers: maps.Clone(client)},
+				Response:          &requestcontrol.Response{},
+				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: resolvedTenant},
+			},
 		}
 		mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
 			GetRequestHeaders().GetResponse().GetHeaderMutation()
@@ -604,12 +615,14 @@ func TestGenerateRequestHeaderResponse_AttributionHandoff(t *testing.T) {
 				tracing.SetRequestAttribution(ctx, "agent-7", tracing.AttributionSourceAgentIdentity)
 			}
 			reqCtx := &RequestContext{
-				TargetEndpoint: "1.2.3.4:8080",
-				Request: &Request{Headers: map[string]string{
-					tracing.FairnessIDHandoffHeader:     "forged",
-					tracing.FairnessSourceHandoffHeader: tracing.AttributionSourceHeader,
-				}},
-				Response: &Response{},
+				RequestContext: requestcontrol.RequestContext{
+					TargetEndpoint: "1.2.3.4:8080",
+					Request: &requestcontrol.Request{Headers: map[string]string{
+						tracing.FairnessIDHandoffHeader:     "forged",
+						tracing.FairnessSourceHandoffHeader: tracing.AttributionSourceHeader,
+					}},
+					Response: &requestcontrol.Response{},
+				},
 			}
 
 			mutation := (&StreamingServer{}).generateRequestHeaderResponse(ctx, reqCtx).
@@ -639,18 +652,20 @@ func TestGenerateRequestHeaderResponse_MergeMetadata(t *testing.T) {
 
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		TargetEndpoint: "1.2.3.4:8080",
-		Request: &Request{
-			Headers: make(map[string]string),
-		},
-		Response: &Response{
-			DynamicMetadata: &structpb.Struct{
-				Fields: map[string]*structpb.Value{
-					"existing_namespace": {
-						Kind: &structpb.Value_StructValue{
-							StructValue: &structpb.Struct{
-								Fields: map[string]*structpb.Value{
-									"existing_key": {Kind: &structpb.Value_StringValue{StringValue: "existing_value"}},
+		RequestContext: requestcontrol.RequestContext{
+			TargetEndpoint: "1.2.3.4:8080",
+			Request: &requestcontrol.Request{
+				Headers: make(map[string]string),
+			},
+			Response: &requestcontrol.Response{
+				DynamicMetadata: &structpb.Struct{
+					Fields: map[string]*structpb.Value{
+						"existing_namespace": {
+							Kind: &structpb.Value_StructValue{
+								StructValue: &structpb.Struct{
+									Fields: map[string]*structpb.Value{
+										"existing_key": {Kind: &structpb.Value_StringValue{StringValue: "existing_value"}},
+									},
 								},
 							},
 						},
@@ -712,12 +727,14 @@ func TestGenerateRequestHeaderResponse_EndpointScores(t *testing.T) {
 			server := &StreamingServer{}
 			server.SetEmitEndpointScores(tc.emitEndpointScores)
 			reqCtx := &RequestContext{
-				TargetEndpoint:       "1.2.3.4:8080,5.6.7.8:8080",
-				TargetEndpointScores: tc.targetScores,
-				Request: &Request{
-					Headers: make(map[string]string),
+				RequestContext: requestcontrol.RequestContext{
+					TargetEndpoint:       "1.2.3.4:8080,5.6.7.8:8080",
+					TargetEndpointScores: tc.targetScores,
+					Request: &requestcontrol.Request{
+						Headers: make(map[string]string),
+					},
+					Response: &requestcontrol.Response{},
 				},
-				Response: &Response{},
 			}
 
 			resp := server.generateRequestHeaderResponse(context.Background(), reqCtx)
@@ -749,7 +766,7 @@ type emitScoresCapturingDirector struct {
 	scores                 map[string]float64
 }
 
-func (d *emitScoresCapturingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *emitScoresCapturingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.seenEmitEndpointScores = reqCtx.EmitEndpointScores
 	reqCtx.TargetEndpoint = "1.2.3.4:8080"
 	if reqCtx.EmitEndpointScores {
@@ -941,9 +958,11 @@ func TestGenerateRequestHeaderResponse_RemovesUnsetRoutingHeaders(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			server := &StreamingServer{}
 			reqCtx := &RequestContext{
-				TargetEndpoint: "1.2.3.4:8080",
-				Request:        &Request{Headers: tc.headers},
-				Response:       &Response{},
+				RequestContext: requestcontrol.RequestContext{
+					TargetEndpoint: "1.2.3.4:8080",
+					Request:        &requestcontrol.Request{Headers: tc.headers},
+					Response:       &requestcontrol.Response{},
+				},
 			}
 
 			mutation := server.generateRequestHeaderResponse(context.Background(), reqCtx).
@@ -988,9 +1007,11 @@ func TestGenerateRequestHeaderResponse_RemovesClientControlHeaders(t *testing.T)
 		headers[h] = "client-value"
 	}
 	reqCtx := &RequestContext{
-		TargetEndpoint: "1.2.3.4:8080",
-		Request:        &Request{Headers: headers},
-		Response:       &Response{},
+		RequestContext: requestcontrol.RequestContext{
+			TargetEndpoint: "1.2.3.4:8080",
+			Request:        &requestcontrol.Request{Headers: headers},
+			Response:       &requestcontrol.Response{},
+		},
 	}
 
 	mutation := (&StreamingServer{}).generateRequestHeaderResponse(context.Background(), reqCtx).
@@ -1049,8 +1070,10 @@ func TestGenerateRequestHeaderResponse_RemovesDeletedClientHeaders(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			server := &StreamingServer{}
 			reqCtx := &RequestContext{
-				Request:  &Request{Headers: make(map[string]string)},
-				Response: &Response{},
+				RequestContext: requestcontrol.RequestContext{
+					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+					Response: &requestcontrol.Response{},
+				},
 			}
 			req := &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{
@@ -1138,8 +1161,10 @@ func TestFallbackToRandomEndpoint(t *testing.T) {
 				director: &mockDirectorRequest{endpoint: tc.endpoint},
 			}
 			reqCtx := &RequestContext{
-				Request:  &Request{Headers: make(map[string]string), RawBody: []byte("test body")},
-				Response: &Response{Headers: make(map[string]string)},
+				RequestContext: requestcontrol.RequestContext{
+					Request:  &requestcontrol.Request{Headers: make(map[string]string), RawBody: []byte("test body")},
+					Response: &requestcontrol.Response{Headers: make(map[string]string)},
+				},
 			}
 
 			err := server.fallbackToRandomEndpoint(context.Background(), reqCtx, tc.requestSize)
@@ -1166,8 +1191,10 @@ func TestFallbackToRandomEndpointWithoutEndpoints(t *testing.T) {
 
 	server := &StreamingServer{director: &emptyPoolDirector{}}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	err := server.fallbackToRandomEndpoint(context.Background(), reqCtx, 0)
@@ -1215,8 +1242,10 @@ func TestFallbackToEndpoint_DataParallelRankHeader(t *testing.T) {
 				director: &mockDirectorRequest{endpoint: tc.endpoint},
 			}
 			reqCtx := &RequestContext{
-				Request:  &Request{Headers: make(map[string]string)},
-				Response: &Response{Headers: make(map[string]string)},
+				RequestContext: requestcontrol.RequestContext{
+					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+					Response: &requestcontrol.Response{Headers: make(map[string]string)},
+				},
 			}
 
 			require.NoError(t, server.fallbackToRandomEndpoint(context.Background(), reqCtx, 0))
@@ -1247,7 +1276,7 @@ func (*emptyPoolDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	return nil
 }
 
-func (*emptyPoolDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (*emptyPoolDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	return reqCtx, errcommon.Error{
 		Code:    errcommon.ServiceUnavailable,
 		Msg:     "no pods available in datastore",
@@ -1302,7 +1331,7 @@ func TestIsWebSocketUpgrade(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &Request{}
+			r := &requestcontrol.Request{}
 			var in inboundRequest
 			in.populate(r, headersFrame(tc.headers))
 			assert.Equal(t, tc.want, in.webSocketUpgrade)
@@ -1315,8 +1344,10 @@ func TestHandleRequestHeadersRejectsNonGetWebSocketUpgrade(t *testing.T) {
 
 	server := &StreamingServer{director: &mockDirectorRequest{}}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
@@ -1349,7 +1380,7 @@ func TestHandleRequestHeadersAcceptsClientHTTPPaths(t *testing.T) {
 	registry.SetHTTPPathAllowlist(paths)
 	server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
 	for _, path := range []string{"/provider/v1/messages", "/v1/videos/job/content", "/v1/example?model=m"} {
-		reqCtx := &RequestContext{Request: &Request{}, Response: &Response{}}
+		reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{}, Response: &requestcontrol.Response{}}}
 		req := headersFrame(map[string]string{":method": http.MethodPost, ":path": path})
 		require.NoError(t, server.HandleRequestHeaders(t.Context(), reqCtx, req), "path %q", path)
 	}
@@ -1375,7 +1406,7 @@ func TestHandleRequestHeadersRejectsDisallowedHTTPPath(t *testing.T) {
 				anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 			}, logr.Discard())
 			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
-			reqCtx := &RequestContext{Request: &Request{}, Response: &Response{}}
+			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{}, Response: &requestcontrol.Response{}}}
 			headers := map[string]string{":method": http.MethodGet, ":path": tt.path}
 			if tt.upgrade {
 				headers["connection"] = "upgrade"
@@ -1422,8 +1453,10 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 			t.Parallel()
 			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
 			reqCtx := &RequestContext{
-				Request:  &Request{Headers: make(map[string]string)},
-				Response: &Response{Headers: make(map[string]string)},
+				RequestContext: requestcontrol.RequestContext{
+					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+					Response: &requestcontrol.Response{Headers: make(map[string]string)},
+				},
 			}
 			headers := map[string]string{":method": http.MethodPost, ":path": tt.path}
 			if tt.contentType != "" {
@@ -1446,8 +1479,10 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		t.Parallel()
 		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
 		reqCtx := &RequestContext{
-			Request:  &Request{Headers: make(map[string]string)},
-			Response: &Response{Headers: make(map[string]string)},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+				Response: &requestcontrol.Response{Headers: make(map[string]string)},
+			},
 		}
 		req := headersFrameLines(
 			[2]string{":method", http.MethodPost},
@@ -1466,8 +1501,10 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		t.Parallel()
 		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
 		reqCtx := &RequestContext{
-			Request:  &Request{Headers: make(map[string]string)},
-			Response: &Response{Headers: make(map[string]string)},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+				Response: &requestcontrol.Response{Headers: make(map[string]string)},
+			},
 		}
 		req := headersFrameLines(
 			[2]string{":method", http.MethodPost},
@@ -1487,8 +1524,10 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		t.Parallel()
 		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
 		reqCtx := &RequestContext{
-			Request:  &Request{Headers: make(map[string]string)},
-			Response: &Response{Headers: make(map[string]string)},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+				Response: &requestcontrol.Response{Headers: make(map[string]string)},
+			},
 		}
 		req := headersFrameLines(
 			[2]string{":method", http.MethodPost},
@@ -1507,8 +1546,10 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 		t.Parallel()
 		server := &StreamingServer{director: &mockDirectorRequest{}}
 		reqCtx := &RequestContext{
-			Request:  &Request{Headers: make(map[string]string)},
-			Response: &Response{Headers: make(map[string]string)},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+				Response: &requestcontrol.Response{Headers: make(map[string]string)},
+			},
 		}
 		req := headersFrame(map[string]string{
 			":method": http.MethodPost, ":path": "/vllm.Control/Shutdown", "content-type": "application/grpc",
@@ -1548,8 +1589,10 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 			t.Parallel()
 			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
 			reqCtx := &RequestContext{
-				Request:  &Request{Headers: make(map[string]string)},
-				Response: &Response{Headers: make(map[string]string)},
+				RequestContext: requestcontrol.RequestContext{
+					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+					Response: &requestcontrol.Response{Headers: make(map[string]string)},
+				},
 			}
 			headers := map[string]string{
 				":method": http.MethodPost, ":path": tt.path, "content-type": tt.contentType,
@@ -1686,7 +1729,7 @@ func TestIsWebSocketUpgradeMultiLineHeaders(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &Request{}
+			r := &requestcontrol.Request{}
 			var in inboundRequest
 			in.populate(r, headersFrameLines(tc.lines...))
 			assert.Equal(t, tc.want, in.webSocketUpgrade)
@@ -1700,8 +1743,10 @@ func TestHandleRequestHeaders_WebSocketUpgradeRoutesThroughDirector(t *testing.T
 	director := &schedulingDirector{}
 	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
@@ -1724,8 +1769,10 @@ func TestHandleRequestHeaders_WebSocketUpgradeResolvesModelFromPathQuery(t *test
 	director := &schedulingDirector{}
 	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
@@ -1747,8 +1794,10 @@ func TestHandleRequestHeaders_WebSocketUpgradeKeepsRewriteTargetOutOfIncomingMod
 	director := &schedulingDirector{}
 	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
@@ -1772,8 +1821,10 @@ func TestHandleRequestHeaders_WebSocketUpgradeWithoutEndpoints(t *testing.T) {
 
 	server := &StreamingServer{director: &emptyPoolDirector{}}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	err := server.HandleRequestHeaders(context.Background(), reqCtx, headersFrame(map[string]string{
@@ -1799,8 +1850,10 @@ func TestHandleRequestHeaders_WebSocketUpgradeWithEndOfStreamStillSchedules(t *t
 	director := &schedulingDirector{}
 	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{Headers: make(map[string]string)},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{Headers: make(map[string]string)},
+		},
 	}
 
 	frame := headersFrame(map[string]string{
@@ -1932,7 +1985,7 @@ type mockDirectorRequest struct {
 	rank string
 }
 
-func (m *mockDirectorRequest) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (m *mockDirectorRequest) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	endpoint := defaultTestEndpoint()
 	reqCtx.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
 	// prepareRequest sets the scheduler-picked rank after the client headers
@@ -1971,7 +2024,7 @@ func (*schedulingDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
 	return nil
 }
 
-func (d *schedulingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *schedulingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.handleRequestCalls++
 	d.handleRequestBody = body
 	endpoint := defaultTestEndpoint()
@@ -2005,7 +2058,7 @@ func TestRequestAttributionAtIngress(t *testing.T) {
 		{"nonempty_then_empty_canonical_falls_back_to_alias", []*configPb.HeaderValue{{Key: metadata.FlowFairnessIDKey, Value: "team-a"}, {Key: metadata.FlowFairnessIDKey, Value: ""}, {Key: metadata.OldFlowFairnessIDKey, Value: "team-b"}}, "team-b", tracing.AttributionSourceHeader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &Request{}
+			r := &requestcontrol.Request{}
 			var in inboundRequest
 			in.populate(r, &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{
@@ -2162,7 +2215,7 @@ type requestIntegrityDirector struct {
 	checkSnapshot      func(context.Context, []byte)
 }
 
-func (d *requestIntegrityDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *requestIntegrityDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.called = true
 	if d.checkSnapshot != nil {
 		d.checkSnapshot(ctx, reqCtx.Request.RawBody)
@@ -2194,16 +2247,22 @@ func TestProcessSGLangGenerate(t *testing.T) {
 		{name: "single_input_ids", body: `{"input_ids":[1,2]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, director := processGenerate(t, tc.body)
+			headersEoS := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{EndOfStream: true},
+				},
+			}
+			srv, director := processGenerate(t, tc.body, headersEoS)
 
-			require.Len(t, srv.sentResponses, 2)
+			require.Len(t, srv.sentResponses, 3)
 			require.Equal(t, tc.body, string(srv.sentResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()))
 			require.NotNil(t, director.body)
 			require.NotNil(t, director.body.Generate)
 			require.IsType(t, fwkrequest.PayloadMap{}, director.body.Payload)
 			hasPrompt := len(director.body.Generate.TokenIDs) > 0 || director.body.Generate.Text != ""
 			require.Equal(t, !tc.wantBatch, hasPrompt)
-			require.Equal(t, tc.wantBatch, director.reqCtx.opaqueResponse)
+			// Only an opaque response completes in HandleResponseBody on a headers-only response.
+			require.Equal(t, tc.wantBatch, director.responseBodyEoS)
 		})
 	}
 }
@@ -2228,15 +2287,16 @@ func TestProcessSGLangGenerateRejectsRequest(t *testing.T) {
 	}
 }
 
-func processGenerate(t *testing.T, body string) (*scriptedProcessServer, *generateRequestDirector) {
+func processGenerate(t *testing.T, body string, extra ...*extProcPb.ProcessingRequest) (*scriptedProcessServer, *generateRequestDirector) {
 	t.Helper()
 	director := &generateRequestDirector{}
+	reqs := append([]*extProcPb.ProcessingRequest{
+		newRequestHeaders(map[string]string{":path": "/generate"}),
+		requestBodyMsg([]byte(body)),
+	}, extra...)
 	srv := &scriptedProcessServer{
-		ctx: t.Context(),
-		reqs: []*extProcPb.ProcessingRequest{
-			newRequestHeaders(map[string]string{":path": "/generate"}),
-			requestBodyMsg([]byte(body)),
-		},
+		ctx:  t.Context(),
+		reqs: reqs,
 	}
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
 	require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
@@ -2245,14 +2305,20 @@ func processGenerate(t *testing.T, body string) (*scriptedProcessServer, *genera
 
 type generateRequestDirector struct {
 	mockDirector
-	reqCtx *RequestContext
-	body   *fwkrequest.InferenceRequestBody
+	body            *fwkrequest.InferenceRequestBody
+	responseBodyEoS bool
 }
 
-func (d *generateRequestDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
-	d.reqCtx = reqCtx
+func (d *generateRequestDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.body = body
 	return reqCtx, nil
+}
+
+func (d *generateRequestDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	if endOfStream {
+		d.responseBodyEoS = true
+	}
+	return reqCtx
 }
 
 func TestRequestParserJSONValidation(t *testing.T) {
@@ -2707,10 +2773,12 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 	t.Run("unchanged client headers are not echoed; added and modified headers are set", func(t *testing.T) {
 		server := &StreamingServer{}
 		reqCtx := &RequestContext{
-			TargetEndpoint: "10.0.0.1:8000",
-			RequestSize:    128,
-			Request:        &Request{},
-			Response:       &Response{},
+			RequestContext: requestcontrol.RequestContext{
+				TargetEndpoint: "10.0.0.1:8000",
+				RequestSize:    128,
+				Request:        &requestcontrol.Request{},
+				Response:       &requestcontrol.Response{},
+			},
 		}
 		envoyReq := &extProcPb.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extProcPb.HttpHeaders{
@@ -2757,9 +2825,11 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 		server := &StreamingServer{}
 		server.SetForwardInputControlHeaders(true)
 		reqCtx := &RequestContext{
-			TargetEndpoint: "10.0.0.2:8000",
-			Request:        &Request{},
-			Response:       &Response{},
+			RequestContext: requestcontrol.RequestContext{
+				TargetEndpoint: "10.0.0.2:8000",
+				Request:        &requestcontrol.Request{},
+				Response:       &requestcontrol.Response{},
+			},
 		}
 		envoyReq := &extProcPb.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extProcPb.HttpHeaders{
@@ -2831,9 +2901,11 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 	t.Run("duplicate inbound request header is re-emitted so Envoy collapses it", func(t *testing.T) {
 		server := &StreamingServer{}
 		reqCtx := &RequestContext{
-			TargetEndpoint: "10.0.0.3:8000",
-			Request:        &Request{},
-			Response:       &Response{},
+			RequestContext: requestcontrol.RequestContext{
+				TargetEndpoint: "10.0.0.3:8000",
+				Request:        &requestcontrol.Request{},
+				Response:       &requestcontrol.Response{},
+			},
 		}
 		envoyReq := &extProcPb.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extProcPb.HttpHeaders{
@@ -2913,8 +2985,10 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 				server := &StreamingServer{director: &mockDirectorRequest{}}
 				server.SetForwardInputControlHeaders(tc.forward)
 				reqCtx := &RequestContext{
-					Request:  &Request{},
-					Response: &Response{},
+					RequestContext: requestcontrol.RequestContext{
+						Request:  &requestcontrol.Request{},
+						Response: &requestcontrol.Response{},
+					},
 				}
 				envoyReq := &extProcPb.ProcessingRequest_RequestHeaders{
 					RequestHeaders: &extProcPb.HttpHeaders{
@@ -2941,10 +3015,12 @@ func TestGenerateRequestHeaderResponse_ConstantAllocsForUnchangedHeaders(t *test
 	measure := func(count int) float64 {
 		server := &StreamingServer{director: &mockDirector{}}
 		reqCtx := &RequestContext{
-			TargetEndpoint: "10.0.0.1:8000",
-			RequestSize:    512,
-			Request:        &Request{},
-			Response:       &Response{},
+			RequestContext: requestcontrol.RequestContext{
+				TargetEndpoint: "10.0.0.1:8000",
+				RequestSize:    512,
+				Request:        &requestcontrol.Request{},
+				Response:       &requestcontrol.Response{},
+			},
 		}
 		require.NoError(t, server.HandleRequestHeaders(ctx, reqCtx, buildBenchEnvoyRequestHeaders(count)))
 		return testing.AllocsPerRun(50, func() {

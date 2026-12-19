@@ -57,7 +57,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -209,8 +208,8 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 			headers := map[string]string{":path": tc.path}
 			parsed, err := tc.parser.ParseRequest(ctx, raw, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-1", Headers: headers, RawBody: raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-1", Headers: headers, RawBody: raw},
 				Parser:  tc.parser,
 			}
 
@@ -263,8 +262,8 @@ llm_d_epp_body_fields_sanitized_total{action="stripped",component="epp",route="`
 			headers := map[string]string{":path": tc.path}
 			parsed, err := tc.parser.ParseRequest(ctx, raw, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-2", Headers: headers, RawBody: raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-2", Headers: headers, RawBody: raw},
 				Parser:  tc.parser,
 			}
 
@@ -296,8 +295,8 @@ llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="`
 			headers := map[string]string{":path": tc.path}
 			parsed, err := tc.parser.ParseRequest(ctx, raw, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-3", Headers: headers, RawBody: raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-3", Headers: headers, RawBody: raw},
 				Parser:  tc.parser,
 			}
 
@@ -327,8 +326,8 @@ func TestDirector_RejectPolicyAlsoRejectsKVTransferParams(t *testing.T) {
 	headers := map[string]string{":path": reqcommon.PathChatCompletions}
 	parsed, err := parser.ParseRequest(ctx, raw, headers)
 	require.NoError(t, err)
-	reqCtx := &handlers.RequestContext{
-		Request: &handlers.Request{ID: "req-kv", Headers: headers, RawBody: raw},
+	reqCtx := &RequestContext{
+		Request: &Request{ID: "req-kv", Headers: headers, RawBody: raw},
 		Parser:  parser,
 	}
 
@@ -360,7 +359,7 @@ llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="`
 
 // handleSanitizeRequest parses raw with parser and runs it through a
 // single-pod Director that uses cfg.
-func handleSanitizeRequest(t *testing.T, cfg *Config, parser fwkrh.Parser, path string, raw []byte) (*handlers.RequestContext, *fwkrequest.InferenceRequestBody, error) {
+func handleSanitizeRequest(t *testing.T, cfg *Config, parser fwkrh.Parser, path string, raw []byte) (*RequestContext, *fwkrequest.InferenceRequestBody, error) {
 	t.Helper()
 	metrics.Reset()
 	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
@@ -369,15 +368,15 @@ func handleSanitizeRequest(t *testing.T, cfg *Config, parser fwkrh.Parser, path 
 	headers := map[string]string{":path": path}
 	parsed, err := parser.ParseRequest(ctx, raw, headers)
 	require.NoError(t, err)
-	reqCtx := &handlers.RequestContext{
-		Request: &handlers.Request{ID: "req-sanitize", Headers: headers, RawBody: raw},
+	reqCtx := &RequestContext{
+		Request: &Request{ID: "req-sanitize", Headers: headers, RawBody: raw},
 		Parser:  parser,
 	}
 	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
 	return reqCtx, parsed.Body, err
 }
 
-func forwardedBody(t *testing.T, reqCtx *handlers.RequestContext) map[string]any {
+func forwardedBody(t *testing.T, reqCtx *RequestContext) map[string]any {
 	t.Helper()
 	var out map[string]any
 	require.NoError(t, json.Unmarshal(reqCtx.Request.RawBody, &out))
@@ -638,8 +637,8 @@ func TestDirector_CleanExternalTextRequestLeavesRawBodyUnmutated(t *testing.T) {
 	headers := map[string]string{":path": reqcommon.PathChatCompletions}
 	parsed, err := parser.ParseRequest(ctx, raw, headers)
 	require.NoError(t, err)
-	reqCtx := &handlers.RequestContext{
-		Request: &handlers.Request{ID: "req-clean", Headers: headers, RawBody: raw},
+	reqCtx := &RequestContext{
+		Request: &Request{ID: "req-clean", Headers: headers, RawBody: raw},
 		Parser:  parser,
 	}
 
@@ -1015,7 +1014,7 @@ func TestDirector_OtherPayloadMapRoutesDropTransferParams(t *testing.T) {
 func TestDirector_UnsanitizedBodyHeaderOverridesTrustCallerPolicy(t *testing.T) {
 	metrics.Register()
 
-	runWithHeaders := func(t *testing.T, parser fwkrh.Parser, path string, extraHeaders map[string]string, raw []byte) (*handlers.RequestContext, *fwkrequest.InferenceRequestBody, error) {
+	runWithHeaders := func(t *testing.T, parser fwkrh.Parser, path string, extraHeaders map[string]string, raw []byte) (*RequestContext, *fwkrequest.InferenceRequestBody, error) {
 		t.Helper()
 		metrics.Reset()
 		dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
@@ -1029,8 +1028,8 @@ func TestDirector_UnsanitizedBodyHeaderOverridesTrustCallerPolicy(t *testing.T) 
 		}
 		parsed, err := parser.ParseRequest(ctx, raw, headers)
 		require.NoError(t, err)
-		reqCtx := &handlers.RequestContext{
-			Request: &handlers.Request{ID: "req-passthrough", Headers: headers, RawBody: raw},
+		reqCtx := &RequestContext{
+			Request: &Request{ID: "req-passthrough", Headers: headers, RawBody: raw},
 			Parser:  parser,
 		}
 		_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -1253,8 +1252,8 @@ func TestDirector_TrustedCallerAuthPreservesSignedRequests(t *testing.T) {
 			}
 			parsed, err := tc.parser.ParseRequest(ctx, tc.raw, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-signed", Headers: headers, RawBody: tc.raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-signed", Headers: headers, RawBody: tc.raw},
 				Parser:  tc.parser,
 			}
 
@@ -1374,8 +1373,8 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 			parser := openai.NewOpenAIParser()
 			parsed, err := parser.ParseRequest(ctx, raw, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-unauth-strip", Headers: headers, RawBody: raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-unauth-strip", Headers: headers, RawBody: raw},
 				Parser:  parser,
 			}
 
@@ -1401,8 +1400,8 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 			parser := openai.NewOpenAIParser()
 			parsed, err := parser.ParseRequest(ctx, raw, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-unauth-reject", Headers: headers, RawBody: raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-unauth-reject", Headers: headers, RawBody: raw},
 				Parser:  parser,
 			}
 
@@ -1472,8 +1471,8 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 				}
 				parsed, err := rt.parser.ParseRequest(ctx, rt.raw, headers)
 				require.NoError(t, err)
-				reqCtx := &handlers.RequestContext{
-					Request: &handlers.Request{ID: "req-unauth-drop-transfer", Headers: headers, RawBody: rt.raw},
+				reqCtx := &RequestContext{
+					Request: &Request{ID: "req-unauth-drop-transfer", Headers: headers, RawBody: rt.raw},
 					Parser:  rt.parser,
 				}
 
@@ -1572,8 +1571,8 @@ func TestDirector_TrustedCallerAuthSanitizesUnauthenticatedRequests(t *testing.T
 				}
 				parsed, err := rt.parser.ParseRequest(ctx, rt.raw, headers)
 				require.NoError(t, err)
-				reqCtx := &handlers.RequestContext{
-					Request: &handlers.Request{ID: "req-unauth-native-grpc", Headers: headers, RawBody: rt.raw},
+				reqCtx := &RequestContext{
+					Request: &Request{ID: "req-unauth-native-grpc", Headers: headers, RawBody: rt.raw},
 					Parser:  rt.parser,
 				}
 
@@ -1625,8 +1624,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 			}
 			parsed, err := parser.ParseRequest(ctx, raw, reqHeaders)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-warn", Headers: reqHeaders, RawBody: raw},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-warn", Headers: reqHeaders, RawBody: raw},
 				Parser:  parser,
 			}
 			_, _ = dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -1676,8 +1675,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 			}
 			parsed, parseErr := parser.ParseRequest(ctx, kvBody, reqHeaders)
 			require.NoError(t, parseErr)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-warn-distinct", Headers: reqHeaders, RawBody: kvBody},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-warn-distinct", Headers: reqHeaders, RawBody: kvBody},
 				Parser:  parser,
 			}
 			_, handleErr := dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -1769,8 +1768,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 		}
 		parsed, err := parser.ParseRequest(ctx, vertexFramed, headers)
 		require.NoError(t, err)
-		reqCtx := &handlers.RequestContext{
-			Request: &handlers.Request{ID: "req-vertex-reject-log", Headers: headers, RawBody: vertexFramed},
+		reqCtx := &RequestContext{
+			Request: &Request{ID: "req-vertex-reject-log", Headers: headers, RawBody: vertexFramed},
 			Parser:  parser,
 		}
 		_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -1809,8 +1808,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 			}
 			parsed, err := parser.ParseRequest(ctx, frame, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-grpc-warn", Headers: headers, RawBody: frame},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-grpc-warn", Headers: headers, RawBody: frame},
 				Parser:  parser,
 			}
 			_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -1854,8 +1853,8 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 			}
 			parsed, err := parser.ParseRequest(ctx, frame, headers)
 			require.NoError(t, err)
-			reqCtx := &handlers.RequestContext{
-				Request: &handlers.Request{ID: "req-grpc-auth-warn", Headers: headers, RawBody: frame},
+			reqCtx := &RequestContext{
+				Request: &Request{ID: "req-grpc-auth-warn", Headers: headers, RawBody: frame},
 				Parser:  parser,
 			}
 			_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -1906,8 +1905,8 @@ func handleNativeGRPCRequest(t *testing.T, policy reqcommon.BodyFieldsSanitizati
 	}
 	parsed, err := parser.ParseRequest(ctx, frame, headers)
 	require.NoError(t, err)
-	reqCtx := &handlers.RequestContext{
-		Request: &handlers.Request{ID: "req-grpc", Headers: headers, RawBody: frame},
+	reqCtx := &RequestContext{
+		Request: &Request{ID: "req-grpc", Headers: headers, RawBody: frame},
 		Parser:  parser,
 	}
 	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
@@ -2025,8 +2024,8 @@ func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
 	dir := &Director{}
 
 	t.Run("untyped_error_becomes_internal", func(t *testing.T) {
-		reqCtx := &handlers.RequestContext{
-			Request: &handlers.Request{},
+		reqCtx := &RequestContext{
+			Request: &Request{},
 			Parser: &failingDropperParser{
 				Parser: baseParser,
 				err:    errors.New("malformed frame"),
@@ -2038,8 +2037,8 @@ func TestDropWireTransferFieldsMapsErrorsToCanonicalError(t *testing.T) {
 
 	t.Run("typed_error_is_preserved", func(t *testing.T) {
 		want := errcommon.Error{Code: errcommon.BadRequest, Msg: "bad payload"}
-		reqCtx := &handlers.RequestContext{
-			Request: &handlers.Request{},
+		reqCtx := &RequestContext{
+			Request: &Request{},
 			Parser: &failingDropperParser{
 				Parser: baseParser,
 				err:    want,

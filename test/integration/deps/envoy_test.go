@@ -47,9 +47,6 @@ var envoyDependents = []string{
 	"pkg/common/envoy",
 	"pkg/epp/handlers",
 	"pkg/epp/server",
-
-	// Not a transport. It depends on Envoy through pkg/epp/handlers (#5196).
-	"pkg/epp/requestcontrol",
 }
 
 // trackSources reads the status of go.mod, go.sum and every Go file in the

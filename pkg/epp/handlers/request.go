@@ -48,10 +48,11 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
-func (in *inboundRequest) populate(r *Request, req *extProcPb.ProcessingRequest_RequestHeaders) {
+func (in *inboundRequest) populate(r *requestcontrol.Request, req *extProcPb.ProcessingRequest_RequestHeaders) {
 	if in.populated {
 		return
 	}
@@ -162,8 +163,8 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 		reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
 		reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
 		body := &fwkrequest.InferenceRequestBody{Model: websocketUpgradeModel(reqCtx)}
-		var directorErr error
-		reqCtx, directorErr = s.director.HandleRequest(ctx, reqCtx, body)
+		updated, directorErr := s.director.HandleRequest(ctx, &reqCtx.RequestContext, body)
+		reqCtx.apply(updated)
 		if directorErr != nil {
 			return directorErr
 		}
@@ -387,7 +388,7 @@ func hasSetHeader(setHeaders []*configPb.HeaderValueOption, lowerKey string) boo
 // unsetRoutingHeaders lists the EPP-owned headers that setHeaders does not
 // carry, and the client headers a plugin deleted from req. Envoy forwards a
 // client header unless the mutation removes it.
-func unsetRoutingHeaders(req *Request, inbound map[string]string, setHeaders []*configPb.HeaderValueOption, forwardInputControlHeaders bool) []string {
+func unsetRoutingHeaders(req *requestcontrol.Request, inbound map[string]string, setHeaders []*configPb.HeaderValueOption, forwardInputControlHeaders bool) []string {
 	remove := make([]string, 0, len(eppOwnedHeaderList))
 	for _, key := range eppOwnedHeaderList {
 		if hasSetHeader(setHeaders, key) {

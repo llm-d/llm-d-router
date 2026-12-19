@@ -54,8 +54,8 @@ import (
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	fwkepp "github.com/llm-d/llm-d-router/test/framework/epp"
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
@@ -288,8 +288,8 @@ featureGates:
 			_, admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates, "", "")
 
 			admit := func(id string) error {
-				reqCtx := &handlers.RequestContext{
-					Request: &handlers.Request{},
+				reqCtx := &requestcontrol.RequestContext{
+					Request: &requestcontrol.Request{},
 					SchedulingRequest: &fwksched.InferenceRequest{
 						RequestID:  id,
 						FairnessID: "team-a",

@@ -34,6 +34,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 type responderTestDatastore struct {
@@ -91,8 +92,10 @@ func requestHeaders(method string) *extProcPb.ProcessingRequest_RequestHeaders {
 
 func newResponderRequestContext() *RequestContext {
 	return &RequestContext{
-		Request:  &Request{Headers: make(map[string]string)},
-		Response: &Response{},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
+			Response: &requestcontrol.Response{},
+		},
 	}
 }
 

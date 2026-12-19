@@ -42,6 +42,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -187,7 +188,7 @@ type responsePhaseDirector struct {
 	responseBodies int
 }
 
-func (d *responsePhaseDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *responsePhaseDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	// A DataProducer sets TokenizedRequest before scheduling.
 	body.TokenizedRequest = d.tokenized
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
@@ -198,12 +199,12 @@ func (d *responsePhaseDirector) HandleRequest(_ context.Context, reqCtx *Request
 	return reqCtx, nil
 }
 
-func (d *responsePhaseDirector) HandleResponseHeader(_ context.Context, reqCtx *RequestContext) *RequestContext {
+func (d *responsePhaseDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	d.headerBody = *reqCtx.SchedulingRequest.Body
 	return reqCtx
 }
 
-func (d *responsePhaseDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, _ bool) *RequestContext {
+func (d *responsePhaseDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) *requestcontrol.RequestContext {
 	if d.responseBodies == 0 {
 		d.bodyChunkBody = *reqCtx.SchedulingRequest.Body
 	}
@@ -254,7 +255,7 @@ type stragglerDirector struct {
 	contentKept     bool
 }
 
-func (d *stragglerDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *stragglerDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
 	producerRequest := *reqCtx.SchedulingRequest
 	go func() {
@@ -274,7 +275,7 @@ func (d *stragglerDirector) HandleRequest(_ context.Context, reqCtx *RequestCont
 	return reqCtx, nil
 }
 
-func (d *stragglerDirector) HandleResponseHeader(_ context.Context, reqCtx *RequestContext) *RequestContext {
+func (d *stragglerDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	close(d.responseStarted)
 	return reqCtx
 }
@@ -305,7 +306,7 @@ type rawBodyDirector struct {
 	rawBody []byte
 }
 
-func (d *rawBodyDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *rawBodyDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.rawBody = reqCtx.Request.RawBody
 	return reqCtx, nil
 }
@@ -389,7 +390,7 @@ func TestProcessToolCallingSnapshotWithBufferAbovePoolCap(t *testing.T) {
 // for scheduling.
 type retainingDirector struct{ mockDirector }
 
-func (d *retainingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *retainingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
 	return reqCtx, nil
 }

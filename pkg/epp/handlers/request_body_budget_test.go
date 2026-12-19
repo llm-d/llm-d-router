@@ -37,6 +37,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -47,7 +48,7 @@ type bodyBudgetDirector struct {
 	calls   atomic.Int32
 }
 
-func (d *bodyBudgetDirector) HandleRequest(ctx context.Context, req *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *bodyBudgetDirector) HandleRequest(ctx context.Context, req *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	if d.calls.Add(1) == 1 {
 		close(d.entered)
 		select {
@@ -98,7 +99,7 @@ type slowDirector struct {
 	delay time.Duration
 }
 
-func (d *slowDirector) HandleRequest(ctx context.Context, req *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *slowDirector) HandleRequest(ctx context.Context, req *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	time.Sleep(d.delay)
 	return d.mockDirector.HandleRequest(ctx, req, body)
 }
@@ -246,8 +247,10 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		defer server.requestBodyBudget.release(1024)
 
 		reqCtx := &RequestContext{
-			Request:  &Request{Headers: make(map[string]string), Metadata: make(map[string]any)},
-			Response: &Response{Headers: make(map[string]string)},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{Headers: make(map[string]string), Metadata: make(map[string]any)},
+				Response: &requestcontrol.Response{Headers: make(map[string]string)},
+			},
 		}
 		headers := newRequestHeaders(map[string]string{
 			":path":          reqcommon.PathCompletions,
@@ -562,7 +565,7 @@ type budgetRetainingDirector struct {
 	releases []func()
 }
 
-func (d *budgetRetainingDirector) HandleRequest(ctx context.Context, req *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *budgetRetainingDirector) HandleRequest(ctx context.Context, req *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	release := fwkrequest.RetainRequestBody(ctx)
 	d.mu.Lock()
 	d.releases = append(d.releases, release)

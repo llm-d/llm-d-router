@@ -27,6 +27,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 func TestProcessMissingMessage(t *testing.T) {
@@ -82,7 +83,7 @@ func TestProcessOmittedFields(t *testing.T) {
 
 func TestHandleNilHeaders(t *testing.T) {
 	server := NewStreamingServer(nil, &mockDirector{}, nil, 0)
-	ctx := &RequestContext{Request: &Request{}, Response: &Response{}}
+	ctx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{}, Response: &requestcontrol.Response{}}}
 	require.NoError(t, server.HandleRequestHeaders(t.Context(), ctx, nil))
 	require.Same(t, ctx, server.HandleResponseHeaders(t.Context(), ctx, nil))
 }

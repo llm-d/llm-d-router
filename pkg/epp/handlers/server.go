@@ -43,7 +43,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -59,9 +58,9 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -145,9 +144,9 @@ func (s *StreamingServer) SetResponders(responders []fwkrh.Responder) {
 }
 
 type Director interface {
-	HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*RequestContext, error)
-	HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext
-	HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext
+	HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error)
+	HandleResponseHeader(ctx context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext
+	HandleResponseBody(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext
 	GetRandomEndpoint() *fwkdl.EndpointMetadata
 }
 
@@ -192,66 +191,12 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 	s.forwardInputControlHeaders = forward
 }
 
-// RequestContext stores context information during the life time of an HTTP request.
+// RequestContext stores context information during the lifetime of an ext_proc stream.
 //
-// Exported fields are read and written by the request-control layers (director and
-// admission control). Unexported fields are private to this package.
+// It embeds requestcontrol.RequestContext by value for transport-neutral state shared
+// with the director and admission control. Unexported fields are private to this package.
 type RequestContext struct {
-	// AnswerStatus, when set after HandleRequest, is the HTTP status of a bodiless
-	// immediate response sent to the caller in place of forwarding the request.
-	// The handler sends each answer with the conditional-decode contract: gRPC
-	// status FAILED_PRECONDITION and outcome "deferred" on
-	// llm_d_epp_request_outcome_total. A second use of AnswerStatus must first
-	// carry these two values with the answer.
-	AnswerStatus int
-	// AnswerReason says why the EPP answers. It is the reason label of the
-	// deferred outcome on llm_d_epp_request_outcome_total.
-	AnswerReason string
-
-	TargetPod      *fwkdl.EndpointMetadata
-	TargetEndpoint string
-	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
-	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
-	// Nil when the primary profile ran no scorers or EmitEndpointScores is false.
-	TargetEndpointScores     map[string]float64
-	IncomingModelName        string
-	TargetModelName          string
-	ObjectiveKey             string
-	Priority                 int
-	RequestReceivedTimestamp time.Time
-	RequestSize              int
-	Usage                    fwkrequest.Usage
-	StreamedEvents           int
-	// Completion is set at end of stream from a response with a 200 status.
-	Completion *fwkrh.Completion
-	// StreamUsageRequested is set when the director asked the model server for
-	// usage the client did not ask for; the usage-only frame is then removed
-	// from the streamed response before it reaches the client.
-	StreamUsageRequested bool
-	// ResponseBodyStarted is maintained by the director for start-of-stream detection.
-	ResponseBodyStarted bool
-	// EmitEndpointScores controls whether the director populates TargetEndpointScores.
-	// StreamingServer copies it from emitEndpointScores. Off by default.
-	EmitEndpointScores bool
-	// FlowControlAdmitted reports whether flow control processed this request. It gates emission of the
-	// FlowQueueDuration response header, distinguishing a genuine zero-wait dispatch from flow control
-	// not running.
-	FlowControlAdmitted bool
-	// ModelServerStreaming reports whether the model server answered with an event stream. The
-	// handler sets it.
-	ModelServerStreaming bool
-	Request              *Request
-	Response             *Response
-	Parser               fwkrh.Parser
-	SchedulingRequest    *fwksched.InferenceRequest
-
-	// TerminationCause is set only when the stream ends without completing; the end-of-stream
-	// response record defaults an unset cause to a natural completion.
-	TerminationCause fwkrh.TerminationCause
-
-	// FlowControlQueueDuration is the wall-clock time the request spent in flow control admission
-	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
-	FlowControlQueueDuration time.Duration
+	requestcontrol.RequestContext
 
 	// xRequestID is the client's x-request-id, or the generated one when the
 	// client sent none. It is set when the request headers arrive, before any
@@ -259,30 +204,10 @@ type RequestContext struct {
 	xRequestID string
 
 	// Lifecycle bookkeeping.
-	apiSurface reqcommon.APISurface
-	// FirstTokenTimestamp is when the first response body bytes were received; zero if none were.
-	// The handler sets it.
-	FirstTokenTimestamp        time.Time
+	apiSurface                 reqcommon.APISurface
 	lastChunkReceivedTimestamp time.Time
-	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
-	// sets it.
-	ResponseCompleteTimestamp time.Time
-	// ResponseSize is the number of response body bytes received from the model server so far.
-	// The handler sets it.
-	ResponseSize       int
-	responseStatusCode string
-	// ResponseGRPCStatus is the grpc-status the response carried, in its
-	// headers for a trailers-only response or in its trailers otherwise. The
-	// director writes it onto the end-of-stream response headers, after the
-	// streaming plugins' async queue drains, so response plugins can classify
-	// a gRPC stream by its final status.
-	ResponseGRPCStatus string
-	// ResponseStreamErrorStatus is the HTTP status named by the error event
-	// that a 2xx event-stream response carried, or 0. The director writes it
-	// as the status on the end-of-stream response headers, so response
-	// plugins classify the request as they would a response with that status.
-	ResponseStreamErrorStatus int
-	runningRequestsGauge      prometheus.Gauge
+	responseStatusCode         string
+	runningRequestsGauge       prometheus.Gauge
 
 	// disjointInput holds the input token buckets folded from the response chunks
 	// whose parser reports them separately; Usage.PromptTokens is their sum.
@@ -341,8 +266,6 @@ type RequestContext struct {
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
-	// Only the stream handler updates the parser's per-request progress.
-	observeBatchPrefill func([]byte) bool
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -372,24 +295,19 @@ type RequestContext struct {
 	toolCallingResponseRecorded    bool
 	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
 	opaqueResponse bool
-	batchPrefill   fwkrh.BatchPrefillProgress
+}
+
+// apply copies updated into the embedded requestcontrol.RequestContext when a
+// Director returns a distinct non-nil instance.
+func (r *RequestContext) apply(updated *requestcontrol.RequestContext) *RequestContext {
+	if updated != nil && updated != &r.RequestContext {
+		r.RequestContext = *updated
+	}
+	return r
 }
 
 // logKeyEPPRequestID is the log key for Request.ID.
 const logKeyEPPRequestID = "eppRequestID"
-
-type Request struct {
-	// ID is assigned by the EPP and unique per ext_proc stream. It keys per-request state, so
-	// requests sharing a client-supplied x-request-id (kept in Headers) do not collide.
-	ID       string
-	Headers  map[string]string
-	RawBody  []byte // This field will be updated when request body is modified (e.g. model mutation in requestBody)
-	Metadata map[string]any
-}
-type Response struct {
-	Headers         map[string]string
-	DynamicMetadata *structpb.Struct
-}
 
 // inboundRequest is what the handler records about the request headers frame it
 // received from Envoy.
@@ -422,12 +340,6 @@ type inboundResponse struct {
 	headers    map[string]string
 	duplicates sets.Set[string]
 	populated  bool
-}
-
-// HasAnswer reports whether the EPP answers the caller itself in place of
-// forwarding the request to a model server.
-func (r *RequestContext) HasAnswer() bool {
-	return r.AnswerStatus != 0
 }
 
 type streamRequestState int
@@ -550,7 +462,7 @@ func compareEPPToolCallingSnapshotToBody(surface reqcommon.APIType, inbound tool
 // https://www.w3.org/TR/trace-context/
 // Extraction uses OpenTelemetry context propagation:
 // https://opentelemetry.io/docs/concepts/context-propagation/
-func extractTraceContextFromRequest(ctx context.Context, r *Request, traceHeaders http.Header) context.Context {
+func extractTraceContextFromRequest(ctx context.Context, r *requestcontrol.Request, traceHeaders http.Header) context.Context {
 	ctx = tracing.ExtractGRPCMetadata(ctx)
 	if r == nil {
 		return tracing.BeginRequestAttribution(ctx, "")
@@ -657,10 +569,6 @@ const (
 	outcomeDeferred  = "deferred"
 )
 
-// AnswerReasonCacheMiss is the AnswerReason of a conditional-decode request
-// that no decode worker can serve from its KV cache.
-const AnswerReasonCacheMiss = "cache_miss"
-
 // requestOutcome reports how a request ended. ok is false when the EPP did not
 // see the ending: no body was received, or the route skipped response processing.
 // A request dropped before dispatch carries a rejected-* reason header, so its
@@ -746,13 +654,15 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	// Create request context to share states during life time of an HTTP request.
 	// See https://github.com/envoyproxy/envoy/issues/17540.
 	reqCtx := &RequestContext{
-		EmitEndpointScores: s.emitEndpointScores,
-		requestState:       requestReceived,
-		apiSurface:         reqcommon.APISurfaceUnknown,
-		Request: &Request{
-			Metadata: make(map[string]any),
+		RequestContext: requestcontrol.RequestContext{
+			EmitEndpointScores: s.emitEndpointScores,
+			Request: &requestcontrol.Request{
+				Metadata: make(map[string]any),
+			},
+			Response: &requestcontrol.Response{},
 		},
-		Response: &Response{},
+		requestState: requestReceived,
+		apiSurface:   reqcommon.APISurfaceUnknown,
 	}
 	defer func() {
 		// Finalize observations before detector cleanup and span.End.
@@ -888,7 +798,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// Use a fresh context as the request context might be canceled (Client Disconnect).
 			// We only need logging from the original context.
 			cleanupCtx := log.IntoContext(context.Background(), logger)
-			s.director.HandleResponseBody(cleanupCtx, reqCtx, true)
+			s.director.HandleResponseBody(cleanupCtx, &reqCtx.RequestContext, true)
 		}
 	}()
 
@@ -1113,7 +1023,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					reserved = 0
 					directorCtx = fwkrequest.WithRequestBodyRetention(directorCtx, reservation.retain)
 				}
-				reqCtx, err = s.director.HandleRequest(directorCtx, reqCtx, parseResult.Body)
+				var updated *requestcontrol.RequestContext
+				updated, err = s.director.HandleRequest(directorCtx, &reqCtx.RequestContext, parseResult.Body)
+				reqCtx.apply(updated)
 				// The Director may resolve agent identity after this request span opened.
 				tracing.AttributeRequest(ctx, span)
 				if err != nil {
@@ -1182,7 +1094,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					reqCtx.ModelServerStreaming = reqCtx.SchedulingRequest.Body.Stream
 				}
 				reqCtx.opaqueResponse = parseResult.OpaqueResponse
-				reqCtx.observeBatchPrefill = parseResult.ObserveBatchPrefill
+				reqCtx.ObserveBatchPrefill = parseResult.ObserveBatchPrefill
 
 				reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
 				reqCtx.reqInbound.headers = nil
