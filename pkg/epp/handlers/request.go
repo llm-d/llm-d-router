@@ -143,13 +143,13 @@ func (s *StreamingServer) checkRequestBodyHeaderLimits(headers map[string]string
 					Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
 				}
 			}
-			if s.requestBodyBudget != nil && n > 0 && !s.requestBodyBudget.canFit(n) {
-				return rejectRequestBodyBudget()
+			if s.requestBodyBudget != nil && n > 0 && !s.requestBodyBudget.CanFit(n) {
+				return engine.RejectRequestBodyBudget()
 			}
 		}
 	}
-	if s.requestBodyBudget != nil && s.requestBodyBudget.isFull() {
-		return rejectRequestBodyBudget()
+	if s.requestBodyBudget != nil && s.requestBodyBudget.IsFull() {
+		return engine.RejectRequestBodyBudget()
 	}
 	return nil
 }

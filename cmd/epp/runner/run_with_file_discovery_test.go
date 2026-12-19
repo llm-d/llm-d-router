@@ -44,6 +44,7 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
@@ -610,7 +611,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
 
-	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
 	var body []byte
 	require.Eventually(t, func() bool {
@@ -654,7 +655,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 
 			var endpointsAPI http.Handler
 			if tc.enabled {
-				endpointsAPI = runserver.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
+				endpointsAPI = engine.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
 			}
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
@@ -663,7 +664,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
 			}()
 
-			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
+			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.EndpointsAPIPath)
 			client := &http.Client{Timeout: 2 * time.Second}
 			var status int
 			require.Eventually(t, func() bool {

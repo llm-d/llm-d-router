@@ -38,6 +38,7 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	discoveryendpointslice "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/endpointslice"
@@ -222,7 +223,7 @@ func (d *readyDiscovery) Ready() <-chan struct{}                               {
 
 func TestDiscoveryReadiness(t *testing.T) {
 	d := &readyDiscovery{ready: make(chan struct{})}
-	checker := discoveryReadiness{d}
+	checker := engine.DiscoveryReadiness{EndpointDiscovery: d}
 	require.ErrorContains(t, checker.CheckReady(), "test-discovery")
 	close(d.ready)
 	require.NoError(t, checker.CheckReady())
@@ -240,9 +241,9 @@ func TestEndpointsAPIReady(t *testing.T) {
 	require.True(t, ds.PoolHasSynced())
 
 	d := &readyDiscovery{ready: make(chan struct{})}
-	require.True(t, endpointsAPIReady(ds, d, false)(), "without a configured plugin the pool sync gates")
+	require.True(t, engine.EndpointsAPIReady(ds, d, false)(), "without a configured plugin the pool sync gates")
 
-	ready := endpointsAPIReady(ds, d, true)
+	ready := engine.EndpointsAPIReady(ds, d, true)
 	require.False(t, ready(), "a configured plugin gates until its initial sync")
 	close(d.ready)
 	require.True(t, ready())

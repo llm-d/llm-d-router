@@ -72,6 +72,31 @@ func NewStreamingServer(datastore Datastore, director Director, parserRegistry *
 	}
 }
 
+// NewStreamingServerWithEngine creates an ext_proc StreamingServer backed by eng.
+// Session dependencies, body size limits, and the shared request-body budget come
+// from eng; callers still configure transport-only settings such as SetRequestBodyTimeout.
+func NewStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int) *StreamingServer {
+	s := &StreamingServer{
+		engine:            eng,
+		maxPoolBufferSize: maxPoolBufferSize,
+		bufferPool: sync.Pool{
+			New: func() any {
+				return new(bytes.Buffer)
+			},
+		},
+	}
+	if eng != nil {
+		s.maxRequestBodySize = eng.MaxRequestBodySize()
+		s.requestBodyBudget = eng.RequestBodyBudget()
+	}
+	if s.requestBodyBudget != nil {
+		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.UsedBytes)
+	} else {
+		metrics.SetRequestBodyBufferedBytesProvider(nil)
+	}
+	return s
+}
+
 // SetEvictChannelLookup sets the eviction lookup for eviction support.
 func (s *StreamingServer) SetEvictChannelLookup(lookup EvictChannelLookup) {
 	s.evictionLookup = lookup
@@ -108,9 +133,9 @@ func (s *StreamingServer) SetMaxRequestBodySize(n int) {
 // SetRequestBodyMemoryLimit caps total buffered request body bytes across concurrent streams.
 // Zero disables the shared budget.
 func (s *StreamingServer) SetRequestBodyMemoryLimit(limit int64) {
-	s.requestBodyBudget = newRequestBodyBudget(limit)
+	s.requestBodyBudget = engine.NewRequestBodyBudget(limit)
 	if s.requestBodyBudget != nil {
-		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.usedBytes)
+		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.UsedBytes)
 	} else {
 		metrics.SetRequestBodyBufferedBytesProvider(nil)
 	}
@@ -137,6 +162,7 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 // StreamingServer implements the Envoy external processing server as a thin
 // adapter over engine.Session.
 type StreamingServer struct {
+	engine                      *engine.Engine
 	datastore                   Datastore
 	director                    Director
 	parserRegistry              *parsing.ParserRegistry
@@ -147,10 +173,17 @@ type StreamingServer struct {
 	toolCallingTelemetryEnabled bool
 	traceBaggageKeys            []string
 	maxRequestBodySize          int
-	requestBodyBudget           *requestBodyBudget
+	requestBodyBudget           *engine.RequestBodyBudget
 	requestBodyTimeout          time.Duration
 	responders                  []fwkrh.Responder
 	forwardInputControlHeaders  bool
+}
+
+func (s *StreamingServer) newSession(ctx context.Context) *engine.Session {
+	if s.engine != nil {
+		return s.engine.NewSession(ctx)
+	}
+	return engine.NewSession(ctx, s.sessionDeps())
 }
 
 func (s *StreamingServer) sessionDeps() engine.SessionDeps {
@@ -180,7 +213,7 @@ type RequestContext struct {
 
 func (r *RequestContext) ensureSession(ctx context.Context, s *StreamingServer) *engine.Session {
 	if r.session == nil {
-		r.session = engine.NewSession(ctx, s.sessionDeps())
+		r.session = s.newSession(ctx)
 	}
 	r.session.RequestContext = r.RequestContext
 	return r.session
@@ -276,7 +309,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	loggerTrace := logger.V(logutil.TRACE)
 	loggerTrace.Info("Processing")
 
-	sess := engine.NewSession(ctx, s.sessionDeps())
+	sess := s.newSession(ctx)
 
 	var buf *bytes.Buffer
 	defer func() {
@@ -285,14 +318,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}()
 	var reserved int64
-	var reservation *requestBodyReservation
+	var reservation *engine.RequestBodyReservation
 	releaseBody := func() {
 		if reservation != nil {
-			reservation.release()
+			reservation.Release()
 			reservation = nil
 		}
 		if reserved > 0 && s.requestBodyBudget != nil {
-			s.requestBodyBudget.release(reserved)
+			s.requestBodyBudget.Release(reserved)
 			reserved = 0
 		}
 	}
@@ -444,8 +477,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				break
 			}
 			if s.requestBodyBudget != nil && len(chunk) > 0 {
-				if !s.requestBodyBudget.tryReserve(int64(len(chunk))) {
-					err = rejectRequestBodyBudget()
+				if !s.requestBodyBudget.TryReserve(int64(len(chunk))) {
+					err = engine.RejectRequestBodyBudget()
 					sess.RecordError(err)
 					break
 				}
@@ -472,9 +505,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 
 				bodyCtx := ctx
 				if reserved > 0 && s.requestBodyBudget != nil {
-					reservation = s.requestBodyBudget.newReservation(reserved)
+					reservation = s.requestBodyBudget.NewReservation(reserved)
 					reserved = 0
-					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, reservation.retain)
+					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, reservation.Retain)
 				}
 				var decision engine.RoutingDecision
 				if buf != nil {

@@ -29,6 +29,7 @@ import (
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	_ "google.golang.org/grpc/encoding/gzip" // Register gzip compressor for gRPC.
@@ -44,8 +45,8 @@ import (
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
-	datalayerlogger "github.com/llm-d/llm-d-router/pkg/epp/datalayer/logger"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -101,6 +102,11 @@ type ExtProcServerRunner struct {
 	// chosen endpoint. A multi-cluster hub sets it: its endpoints are cluster EPPs
 	// that apply the objective and fairness ID in their own flow control.
 	ForwardInputControlHeaders bool
+
+	// Engine, when set, supplies the transport-neutral runtime state and session
+	// factory for SetupWithManager and AsRunnable. When nil, the runner constructs
+	// one from its fields.
+	Engine *engine.Engine
 
 	// keepaliveTime and keepaliveTimeout are overridden only by tests.
 	keepaliveTime    time.Duration
@@ -177,11 +183,40 @@ func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	return NewExtProcServerRunner(opts, gknn, controller.NewDefaultControllerConfig(), nil, nil, nil, nil, nil)
 }
 
+func (r *ExtProcServerRunner) engine() *engine.Engine {
+	if r.Engine != nil {
+		return r.Engine
+	}
+	var director engine.Director
+	if r.Director != nil {
+		director = r.Director
+	}
+	return engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			RefreshPrometheusMetricsInterval: r.RefreshPrometheusMetricsInterval,
+			MetricsStalenessThreshold:        r.MetricsStalenessThreshold,
+			MaxRequestBodySize:               r.MaxRequestBodySize,
+			RequestBodyMemoryLimit:           r.RequestBodyMemoryLimit,
+			EmitEndpointScores:               r.EmitEndpointScores,
+			TraceBaggageKeys:                 r.TraceBaggageKeys,
+			EnableToolCallingTelemetry:       r.EnableToolCallingTelemetry,
+		},
+		GKNN:                       r.GKNN,
+		Datastore:                  r.Datastore,
+		Director:                   director,
+		ParserRegistry:             r.ParserRegistry,
+		PriorityBandControlPlane:   r.PriorityBandControlPlane,
+		EvictionLookup:             r.EvictChannelLookup,
+		Responders:                 r.Responders,
+		ForwardInputControlHeaders: r.ForwardInputControlHeaders,
+	})
+}
+
 // SetupWithManager registers the InferenceObjective and InferenceModelRewrite
 // reconcilers when the EPP serves an InferencePool. The endpoint discovery
 // plugin watches the pool and its Pods.
 func (r *ExtProcServerRunner) SetupWithManager(mgr ctrl.Manager) error {
-	return r.ControllerCfg.SetupWithManager(mgr, r.GKNN, r.Datastore, r.PriorityBandControlPlane)
+	return r.engine().SetupWithManager(mgr, r.ControllerCfg)
 }
 
 // Keepalive closes dead ext_proc connections so their streams end and release in-flight load.
@@ -215,7 +250,7 @@ func (r *ExtProcServerRunner) Serving() bool { return r.serving.Load() }
 // The runnable implements LeaderElectionRunnable with leader election disabled.
 func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 	return runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
-		datalayerlogger.StartMetricsLogger(ctx, r.Datastore, r.RefreshPrometheusMetricsInterval, r.MetricsStalenessThreshold)
+		eng := r.engine()
 
 		var srv *grpc.Server
 		var creds credentials.TransportCredentials
@@ -275,8 +310,8 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamMetricsInterceptor))
 		}
 		grpcOpts = append(grpcOpts, keepaliveServerOptions(r.keepaliveTime, r.keepaliveTimeout)...)
-		if r.RequestBodyMemoryLimit > 0 {
-			streamWin, connWin := grpcReceiveWindows(r.RequestBodyMemoryLimit)
+		if bodyLimit := eng.RequestBodyMemoryLimit(); bodyLimit > 0 {
+			streamWin, connWin := grpcReceiveWindows(bodyLimit)
 			grpcOpts = append(grpcOpts,
 				grpc.InitialWindowSize(streamWin),
 				grpc.InitialConnWindowSize(connWin),
@@ -293,18 +328,8 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		if r.GRPCMaxRecvMsgSize > 0 && r.GRPCMaxRecvMsgSize < poolCap {
 			poolCap = r.GRPCMaxRecvMsgSize
 		}
-		extProcServer := handlers.NewStreamingServer(r.Datastore, r.Director, r.ParserRegistry, poolCap)
-		extProcServer.SetEmitEndpointScores(r.EmitEndpointScores)
-		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
-		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
-		extProcServer.SetMaxRequestBodySize(r.MaxRequestBodySize)
-		extProcServer.SetRequestBodyMemoryLimit(r.RequestBodyMemoryLimit)
+		extProcServer := handlers.NewStreamingServerWithEngine(eng, poolCap)
 		extProcServer.SetRequestBodyTimeout(r.RequestBodyTimeout)
-		extProcServer.SetResponders(r.Responders)
-		extProcServer.SetForwardInputControlHeaders(r.ForwardInputControlHeaders)
-		if r.EvictChannelLookup != nil {
-			extProcServer.SetEvictChannelLookup(r.EvictChannelLookup)
-		}
 		extProcPb.RegisterExternalProcessorServer(srv, extProcServer)
 
 		if r.HealthChecking {
@@ -330,7 +355,17 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		// Readiness depends on this flag.
 		r.serving.Store(true)
 		defer r.serving.Store(false)
-		return runnable.GRPCServerOnListener("ext-proc", srv, lis).Start(ctx)
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		eg, egCtx := errgroup.WithContext(runCtx)
+		eg.Go(func() error {
+			return eng.Start(egCtx)
+		})
+		eg.Go(func() error {
+			defer cancelRun()
+			return runnable.GRPCServerOnListener("ext-proc", srv, lis).Start(egCtx)
+		})
+		return eg.Wait()
 	}))
 }
 

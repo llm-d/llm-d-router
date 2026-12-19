@@ -18,6 +18,7 @@ limitations under the License.
 package server_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -26,6 +27,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,8 +43,10 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/server"
@@ -95,7 +99,7 @@ type stubBands struct {
 // a new Options flag reach only one of the two hand-written composite literals.
 func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
 	// Fields the caller sets after construction, not the factory.
-	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "ForwardInputControlHeaders": true, "serving": true}
+	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "ForwardInputControlHeaders": true, "Engine": true, "serving": true}
 
 	opts := server.NewOptions()
 	// AddFlags registers the logging flag set that Complete() dereferences.
@@ -196,4 +200,36 @@ func TestNewExtProcServerRunnerMapsEachBoolOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtProcServerRunnerUsesEngine(t *testing.T) {
+	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = lis.Close() }()
+
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{RequestBodyMemoryLimit: 128},
+		Logger: logutil.NewTestLogger(),
+	})
+	r := server.NewDefaultExtProcServerRunner()
+	r.SecureServing = false
+	r.GrpcListener = lis
+	r.ControllerCfg = controller.NewControllerConfig(false)
+	r.Engine = eng
+
+	require.NoError(t, r.SetupWithManager(nil))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- r.AsRunnable(logutil.NewTestLogger()).Start(ctx)
+	}()
+
+	require.Eventually(t, r.Serving, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+	require.False(t, r.Serving())
 }
