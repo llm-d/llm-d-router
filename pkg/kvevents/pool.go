@@ -368,12 +368,19 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	maxConcurrentReplays := defaultMaxConcurrentReplays
-	if pd := cfg.PodDiscoveryConfig; pd != nil && pd.MaxConcurrentReplays != 0 {
+	if pd := cfg.PodDiscoveryConfig; pd != nil {
+		if pd.GrpcBasePort < 0 {
+			return nil, fmt.Errorf(
+				"podDiscoveryConfig.grpcBasePort must not be negative, got %d",
+				pd.GrpcBasePort)
+		}
 		if pd.MaxConcurrentReplays < 0 {
 			return nil, fmt.Errorf("kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays must not be negative, got %d",
 				pd.MaxConcurrentReplays)
 		}
-		maxConcurrentReplays = pd.MaxConcurrentReplays
+		if pd.MaxConcurrentReplays > 0 {
+			maxConcurrentReplays = pd.MaxConcurrentReplays
+		}
 	}
 
 	p := &Pool{
