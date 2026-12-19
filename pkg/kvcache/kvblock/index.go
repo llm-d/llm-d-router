@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -268,6 +269,61 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 func trimInteriorMark(rks []BlockHash) []BlockHash {
 	if n := len(rks); n > 0 && rks[n-1] == EmptyBlockHash {
 		return rks[:n-1]
+	}
+	return rks
+}
+
+// maxMergedStores caps the earlier stores an engine key mapping keeps. Each pod
+// that stores a colliding engine hash adds one, and a request key holds at most
+// defaultPodsPerKey pods.
+const maxMergedStores = defaultPodsPerKey
+
+// mergeRequestKeys returns the request keys of old that rks lacks, grouped by
+// store and separated by EmptyBlockHash, up to the newest maxMergedStores
+// stores, then EmptyBlockHash, then rks. The cap drops whole stores, so a
+// kept store keeps all its request keys. Another pod storing the same engine
+// hash with other tokens must not unmap this pod's request keys, or its
+// removal misses them. rks keeps the tail, so GetRequestKey still resolves to
+// the latest store, and latestStoreKeys finds rks after the separator.
+func mergeRequestKeys(old, rks []BlockHash) []BlockHash {
+	var kept []BlockHash
+	for _, rk := range old {
+		switch {
+		case rk == EmptyBlockHash:
+			if len(kept) > 0 && kept[len(kept)-1] != EmptyBlockHash {
+				kept = append(kept, EmptyBlockHash)
+			}
+		case !slices.Contains(rks, rk):
+			kept = append(kept, rk)
+		}
+	}
+	if kept == nil {
+		return rks
+	}
+	if kept[len(kept)-1] != EmptyBlockHash {
+		kept = append(kept, EmptyBlockHash)
+	}
+	start, stores := 0, 0
+	for i := len(kept) - 2; i >= 0; i-- {
+		if kept[i] == EmptyBlockHash {
+			if stores++; stores == maxMergedStores {
+				start = i + 1
+				break
+			}
+		}
+	}
+	return append(kept[start:], rks...)
+}
+
+// latestStoreKeys returns the request keys of the latest store in a mapping
+// built by mergeRequestKeys, without its interior mark. Tier stores split an
+// engine block across these keys, so the merged history must not count.
+func latestStoreKeys(rks []BlockHash) []BlockHash {
+	rks = trimInteriorMark(rks)
+	for i := len(rks) - 1; i >= 0; i-- {
+		if rks[i] == EmptyBlockHash {
+			return rks[i+1:]
+		}
 	}
 	return rks
 }
