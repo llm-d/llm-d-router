@@ -891,19 +891,44 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
 	}
-	var targets []EndpointTarget
-	if s.TargetEndpoint != "" {
-		targets = []EndpointTarget{{HostPort: s.TargetEndpoint, Metadata: targetPod}}
-	}
 	return RoutingDecision{
 		Kind:                   DecisionRoute,
-		Targets:                targets,
+		Targets:                s.routingTargets(targetPod),
 		EndpointScores:         endpointScores,
 		HeaderMutations:        s.BuildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
 		SkipResponseProcessing: skipResponse,
 		DynamicMetadata:        s.BuildRequestDynamicMetadata(),
 	}
+}
+
+func (s *Session) routingTargets(targetPod *fwkdl.EndpointMetadata) []EndpointTarget {
+	if s.SchedulingRequest != nil && s.SchedulingRequest.SchedulingResult != nil {
+		res := s.SchedulingRequest.SchedulingResult
+		if primary := res.ProfileResults[res.PrimaryProfileName]; primary != nil && len(primary.TargetEndpoints) > 0 {
+			targets := make([]EndpointTarget, 0, len(primary.TargetEndpoints))
+			for _, ep := range primary.TargetEndpoints {
+				if ep == nil {
+					continue
+				}
+				md := ep.GetMetadata()
+				if md == nil {
+					continue
+				}
+				targets = append(targets, EndpointTarget{
+					HostPort: net.JoinHostPort(md.GetIPAddress(), md.GetPort()),
+					Metadata: md,
+				})
+			}
+			if len(targets) > 0 {
+				return targets
+			}
+		}
+	}
+	if s.TargetEndpoint != "" {
+		return []EndpointTarget{{HostPort: s.TargetEndpoint, Metadata: targetPod}}
+	}
+	return nil
 }
 
 // BuildRequestHeaderMutations computes the request header additions and removals

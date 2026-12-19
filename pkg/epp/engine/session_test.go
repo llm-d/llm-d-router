@@ -34,6 +34,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -459,4 +460,65 @@ func TestSessionEvictionReply_CompleteWithNilRequest(t *testing.T) {
 	sess.evicted = true
 	sess.responseComplete = true
 	assert.Nil(t, sess.EvictionReply())
+}
+
+func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
+	t.Parallel()
+
+	primary := &fwkdl.EndpointMetadata{Address: "10.0.0.2", Port: "8000"}
+	fallback := &fwkdl.EndpointMetadata{Address: "2001:db8::3", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{Address: "10.0.0.9", Port: "8001"}
+	primaryEP := fwksched.NewEndpoint(primary, nil, nil)
+	fallbackEP := fwksched.NewEndpoint(fallback, nil, nil)
+	const joined = "10.0.0.2:8000,[2001:db8::3]:8000"
+
+	director := &hookDirector{
+		onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+			reqCtx.TargetPod = primaryEP.GetMetadata()
+			reqCtx.TargetEndpoint = joined
+			reqCtx.SchedulingRequest = &fwksched.InferenceRequest{
+				SchedulingResult: &fwksched.SchedulingResult{
+					PrimaryProfileName: "decode",
+					ProfileResults: map[string]*fwksched.ProfileRunResult{
+						"decode": {
+							TargetEndpoints: []fwksched.Endpoint{primaryEP, fallbackEP},
+						},
+						"prefill": {
+							TargetEndpoints: []fwksched.Endpoint{
+								fwksched.NewEndpoint(prefill, nil, nil),
+							},
+						},
+					},
+				},
+			}
+		},
+	}
+
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{
+		Director:       director,
+		ParserRegistry: newTestParserRegistry(),
+	})
+	defer sess.Close(ctx)
+
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+
+	decision, err := sess.OnRequestBody(ctx, []byte(`{"model":"m","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+
+	require.Len(t, decision.Targets, 2)
+	assert.Equal(t, "10.0.0.2:8000", decision.Targets[0].HostPort)
+	assert.Same(t, primaryEP.GetMetadata(), decision.Targets[0].Metadata)
+	assert.Equal(t, "[2001:db8::3]:8000", decision.Targets[1].HostPort)
+	assert.Same(t, fallbackEP.GetMetadata(), decision.Targets[1].Metadata)
+	assert.Equal(t, joined, decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
+	lbMeta := decision.DynamicMetadata.GetFields()[metadata.DestinationEndpointNamespace].GetStructValue()
+	require.NotNil(t, lbMeta)
+	assert.Equal(t, joined, lbMeta.GetFields()[metadata.DestinationEndpointKey].GetStringValue())
 }

@@ -38,7 +38,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
-	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -72,20 +71,64 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
-func extractTraceContextFromRequest(ctx context.Context, r *requestcontrol.Request, traceHeaders http.Header) context.Context {
-	ctx = tracing.ExtractGRPCMetadata(ctx)
-	if r == nil {
-		return tracing.BeginRequestAttribution(ctx, "")
+func newTraceTestServer() *StreamingServer {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	return NewStreamingServer(nil, &mockDirector{}, registry, 0)
+}
+
+func requestHeadersWithPath(headers []*configPb.HeaderValue) []*configPb.HeaderValue {
+	all := make([]*configPb.HeaderValue, 0, len(headers)+1)
+	all = append(all, &configPb.HeaderValue{Key: ":path", RawValue: []byte(reqcommon.PathCompletions)})
+	return append(all, headers...)
+}
+
+func processRequestHeaders(t *testing.T, ctx context.Context, headers []*configPb.HeaderValue) {
+	t.Helper()
+	stream := &scriptedProcessServer{
+		ctx: ctx,
+		reqs: []*extProcPb.ProcessingRequest{{
+			Request: &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{Headers: requestHeadersWithPath(headers)},
+				},
+			},
+		}},
 	}
-	if len(traceHeaders) > 0 {
-		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(traceHeaders))
+	require.NoError(t, newTraceTestServer().Process(stream))
+}
+
+func processRequestHeaderMutation(t *testing.T, headers []*configPb.HeaderValue) *extProcPb.HeaderMutation {
+	t.Helper()
+	stream := &replayProcessServer{
+		ctx: context.Background(),
+		reqs: []*extProcPb.ProcessingRequest{
+			{
+				Request: &extProcPb.ProcessingRequest_RequestHeaders{
+					RequestHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{Headers: requestHeadersWithPath(headers)},
+					},
+				},
+			},
+			{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{
+						Body:        []byte(`{"model":"m","prompt":"hi"}`),
+						EndOfStream: true,
+					},
+				},
+			},
+		},
 	}
-	id, _ := metadata.GetLowerCaseHeaderValue(r.Headers, metadata.FlowFairnessIDKey)
-	return tracing.BeginRequestAttribution(ctx, id)
+	require.NoError(t, newTraceTestServer().Process(stream))
+	require.NotEmpty(t, stream.sentResponses)
+	return stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
 }
 
 func TestExtractTraceContext(t *testing.T) {
-	otel.SetTextMapPropagator(propagation.TraceContext{})
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	useTracerProvider(t, provider)
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 
 	const (
 		traceID = "0af7651916cd43dd8448eb211c80319c"
@@ -138,48 +181,44 @@ func TestExtractTraceContext(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := &extProcPb.ProcessingRequest_RequestHeaders{
-				RequestHeaders: &extProcPb.HttpHeaders{
-					Headers: &configPb.HeaderMap{Headers: tc.headers},
-				},
-			}
+			recorder.Reset()
+			processRequestHeaders(t, context.Background(), tc.headers)
+			ended := recorder.Ended()
+			require.Len(t, ended, 1)
 
-			r := &requestcontrol.Request{}
-			var in inboundRequest
-			in.populate(r, req)
-			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
-			sc := trace.SpanContextFromContext(ctx)
-
-			assert.Equal(t, tc.wantHasTrace, sc.IsValid(), "span context validity should match")
+			parent := ended[0].Parent()
+			assert.Equal(t, tc.wantHasTrace, parent.IsValid(), "parent span context validity should match")
 			if tc.wantHasTrace {
-				assert.Equal(t, tc.wantTraceID, sc.TraceID().String(), "trace ID should match upstream")
-				assert.Equal(t, tc.wantRemote, sc.IsRemote(), "span context should be remote")
+				assert.Equal(t, tc.wantTraceID, parent.TraceID().String(), "parent trace ID should match upstream")
+				assert.Equal(t, spanID, parent.SpanID().String(), "parent span ID should match upstream")
+				assert.Equal(t, tc.wantRemote, parent.IsRemote(), "parent span context should be remote")
+				assert.Equal(t, tc.wantTraceID, ended[0].SpanContext().TraceID().String(), "request span should join upstream trace")
 			}
 		})
 	}
 }
 
 func TestExtractTraceContextPrefersHTTPHeadersOverGRPCMetadata(t *testing.T) {
-	otel.SetTextMapPropagator(propagation.TraceContext{})
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	useTracerProvider(t, provider)
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
 
 	const (
 		metadataTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0c9902b7-01"
 		headerTraceparent   = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 	)
 	ctx := grpcmetadata.NewIncomingContext(context.Background(), grpcmetadata.Pairs("traceparent", metadataTraceparent))
-	req := &extProcPb.ProcessingRequest_RequestHeaders{
-		RequestHeaders: &extProcPb.HttpHeaders{
-			Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{{Key: "traceparent", Value: headerTraceparent}}},
-		},
-	}
+	processRequestHeaders(t, ctx, []*configPb.HeaderValue{{Key: "traceparent", Value: headerTraceparent}})
 
-	r := &requestcontrol.Request{}
-	var in inboundRequest
-	in.populate(r, req)
-	sc := trace.SpanContextFromContext(extractTraceContextFromRequest(ctx, r, in.traceHeaders))
-
-	assert.True(t, sc.IsValid())
-	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", sc.TraceID().String())
+	ended := recorder.Ended()
+	require.Len(t, ended, 1)
+	parent := ended[0].Parent()
+	assert.True(t, parent.IsValid())
+	assert.True(t, parent.IsRemote())
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", parent.TraceID().String())
+	assert.Equal(t, "b7ad6b7169203331", parent.SpanID().String())
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", ended[0].SpanContext().TraceID().String())
 }
 
 func TestHandleRequestHeaders(t *testing.T) {
@@ -344,31 +383,12 @@ func TestGenerateHeaders_ForwardsTraceContextWhenTracingDisabled(t *testing.T) {
 	tracing.InitTextMapPropagator()
 
 	const clientTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0c9902b7-01"
-	req := &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{
-		Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
-			{Key: "traceparent", RawValue: []byte(clientTraceparent)},
-			{Key: "tracestate", RawValue: []byte("vendor=abc")},
-		}},
-	}}
-	r := &requestcontrol.Request{}
-	var in inboundRequest
-	in.populate(r, req)
-	ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
-	ctx, span := tracing.Tracer("test").Start(ctx, "request", trace.WithSpanKind(trace.SpanKindServer))
-	defer span.End()
-
-	server := &StreamingServer{}
-	reqCtx := &RequestContext{
-		RequestContext: requestcontrol.RequestContext{
-			TargetEndpoint: "1.2.3.4:8080",
-			Request: &requestcontrol.Request{Headers: map[string]string{
-				"traceparent": clientTraceparent,
-				"tracestate":  "vendor=abc",
-			}},
-		},
-	}
+	mutation := processRequestHeaderMutation(t, []*configPb.HeaderValue{
+		{Key: "traceparent", RawValue: []byte(clientTraceparent)},
+		{Key: "tracestate", RawValue: []byte("vendor=abc")},
+	})
 	got := map[string]string{}
-	for _, h := range server.generateHeaders(ctx, reqCtx) {
+	for _, h := range mutation.GetSetHeaders() {
 		got[strings.ToLower(h.Header.Key)] = string(h.Header.RawValue)
 	}
 	assert.Equal(t, clientTraceparent, got["traceparent"])
@@ -379,26 +399,12 @@ func TestGenerateHeaders_MergesMultipleBaggageHeaders(t *testing.T) {
 	useTracerProvider(t, noop.NewTracerProvider())
 	tracing.InitTextMapPropagator()
 
-	req := &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{
-		Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
-			{Key: "Baggage", RawValue: []byte("focus.workload.id=support_bot")},
-			{Key: "baggage", RawValue: []byte("tenant.id=t-7")},
-		}},
-	}}
-	r := &requestcontrol.Request{}
-	var in inboundRequest
-	in.populate(r, req)
-	ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
-
-	server := &StreamingServer{}
-	reqCtx := &RequestContext{
-		RequestContext: requestcontrol.RequestContext{
-			TargetEndpoint: "1.2.3.4:8080",
-			Request:        &requestcontrol.Request{Headers: map[string]string{}},
-		},
-	}
+	mutation := processRequestHeaderMutation(t, []*configPb.HeaderValue{
+		{Key: "Baggage", RawValue: []byte("focus.workload.id=support_bot")},
+		{Key: "baggage", RawValue: []byte("tenant.id=t-7")},
+	})
 	got := map[string]string{}
-	for _, h := range server.generateHeaders(ctx, reqCtx) {
+	for _, h := range mutation.GetSetHeaders() {
 		got[strings.ToLower(h.Header.Key)] = string(h.Header.RawValue)
 	}
 
@@ -451,24 +457,7 @@ func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.
 			for k, v := range tc.client {
 				clientHeaders = append(clientHeaders, &configPb.HeaderValue{Key: k, RawValue: []byte(v)})
 			}
-			r := &requestcontrol.Request{}
-			var in inboundRequest
-			in.populate(r, &extProcPb.ProcessingRequest_RequestHeaders{
-				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: clientHeaders}},
-			})
-			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
-			ctx, span := tracing.Tracer("test").Start(ctx, "request", trace.WithSpanKind(trace.SpanKindServer))
-			defer span.End()
-
-			reqCtx := &RequestContext{
-				RequestContext: requestcontrol.RequestContext{
-					TargetEndpoint: "1.2.3.4:8080",
-					Request:        &requestcontrol.Request{Headers: tc.client},
-					Response:       &requestcontrol.Response{},
-				},
-			}
-			mutation := (&StreamingServer{}).generateRequestHeaderResponse(ctx, reqCtx).
-				GetRequestHeaders().GetResponse().GetHeaderMutation()
+			mutation := processRequestHeaderMutation(t, clientHeaders)
 
 			gotSet := make(map[string]string)
 			for _, h := range mutation.GetSetHeaders() {
@@ -2070,21 +2059,12 @@ func TestRequestAttributionAtIngress(t *testing.T) {
 		{"nonempty_then_empty_canonical_falls_back_to_alias", []*configPb.HeaderValue{{Key: metadata.FlowFairnessIDKey, Value: "team-a"}, {Key: metadata.FlowFairnessIDKey, Value: ""}, {Key: metadata.OldFlowFairnessIDKey, Value: "team-b"}}, "team-b", tracing.AttributionSourceHeader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &requestcontrol.Request{}
-			var in inboundRequest
-			in.populate(r, &extProcPb.ProcessingRequest_RequestHeaders{
-				RequestHeaders: &extProcPb.HttpHeaders{
-					Headers:     &configPb.HeaderMap{Headers: tc.headers},
-					EndOfStream: true,
-				},
-			})
-			ctx := extractTraceContextFromRequest(context.Background(), r, in.traceHeaders)
-
-			_, span := tracing.Tracer().Start(ctx, "request")
-			span.End()
+			recorder.Reset()
+			processRequestHeaders(t, context.Background(), tc.headers)
 
 			ended := recorder.Ended()
-			attrs := attribute.NewSet(ended[len(ended)-1].Attributes()...)
+			require.Len(t, ended, 1)
+			attrs := attribute.NewSet(ended[0].Attributes()...)
 			id, hasID := attrs.Value(semconv.LLMDEPPFairnessIDKey)
 			source, hasSource := attrs.Value(semconv.LLMDEPPFairnessSourceKey)
 

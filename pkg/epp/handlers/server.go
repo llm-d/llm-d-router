@@ -277,7 +277,6 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	loggerTrace.Info("Processing")
 
 	sess := engine.NewSession(ctx, s.sessionDeps())
-	defer sess.Close(ctx)
 
 	var buf *bytes.Buffer
 	defer func() {
@@ -298,6 +297,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}
 	defer releaseBody()
+	// Close runs before releaseBody and putBuffer so cleanup hooks keep the body reserved.
+	defer sess.Close(ctx)
 
 	var bodyTimer *time.Timer
 	var bodyTimeoutC <-chan time.Time
