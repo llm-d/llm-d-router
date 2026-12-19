@@ -1064,9 +1064,12 @@ func TestPassthrough_RedirectsEncodedSeparators(t *testing.T) {
 		{name: "encoded_backslash", path: "/v1/videos/example%5Ccontent", wantLocation: "/v1/videos/example/content"},
 		{name: "query_kept", path: "/v1%2Fmodels?limit=1", wantLocation: "/v1/models?limit=1"},
 		{name: "dot_segments_resolved", path: "/v1/models/..%2F..%2Fadmin", wantLocation: "/admin"},
+		{name: "no_open_redirect_single_encoded_slash", path: "/%2Fevil.example/x", wantLocation: "/evil.example/x"},
 		{name: "no_open_redirect", path: "/%2F%2Fevil.example/x", wantLocation: "/evil.example/x"},
 		{name: "trailing_slash_kept", path: "/v1%2Fmodels/", wantLocation: "/v1/models/"},
 		{name: "literal_backslash", path: `/v1\models`, wantLocation: "/v1/models"},
+		{name: "no_open_redirect_single_encoded_backslash", path: "/%5Cevil.example/x", wantLocation: "/evil.example/x"},
+		{name: "no_open_redirect_single_literal_backslash", path: `/\evil.example/x`, wantLocation: "/evil.example/x"},
 		{name: "encoded_backslash_no_open_redirect", path: "/%5C%5Cevil.example/x", wantLocation: "/evil.example/x"},
 	}
 	for _, tt := range tests {
@@ -1086,14 +1089,28 @@ func TestPassthrough_RedirectsEncodedSeparators(t *testing.T) {
 }
 
 // gRPC clients do not follow redirects, so a gRPC path with an encoded
-// separator keeps the method allowlist check.
-func TestPassthrough_GRPCEncodedSeparatorIsNotRedirected(t *testing.T) {
-	srv := newTestServerWithGateway(nil, stubGatewayURL)
-	req := httptest.NewRequest(http.MethodPost, "/vllm.Control%2FShutdown", nil)
-	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
-	rec := doPassthrough(t, srv, req)
+// separator is not redirected, and the method allowlist rejects it even when
+// the decoded path is a listed method.
+func TestPassthrough_GRPCEncodedSeparatorIsDenied(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "unlisted_method", path: "/vllm.Control%2FShutdown"},
+		{name: "listed_method", path: "/grpc.health.v1.Health%2FCheck"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader("\x00\x00\x00\x00\x00"))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			rec := doPassthrough(t, srv, req)
 
-	require.Equal(t, http.StatusOK, rec.Code)
-	require.Empty(t, rec.Header().Get("Location"))
-	require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Empty(t, rec.Header().Get("Location"))
+			require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
+			method, _, _, _, _ := capture.get()
+			require.Empty(t, method, "the gateway must not see the request")
+		})
+	}
 }

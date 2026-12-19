@@ -108,13 +108,14 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// allowlist and EPP see it, so the forwarded path does not depend on a
 	// gateway doing the same. EscapedPath encodes a literal backslash as %5C, so
 	// it counts as an encoded separator. An HTTP path with one is never
-	// forwarded: the client is redirected to the decoded path, which
-	// http.Redirect cleans and the follow-up request takes through the
-	// allowlist. gRPC clients do not follow redirects, so a gRPC path with one
-	// stays as sent.
+	// forwarded: the client is redirected to the decoded, cleaned path, and the
+	// follow-up request takes it through the allowlist. The target is cleaned
+	// here because http.Redirect treats a leading "//" as a scheme-relative URL
+	// to another host. gRPC clients do not follow redirects, so a gRPC path
+	// with one is checked as sent and the method allowlist rejects it.
 	if hasEncodedSeparator(r.URL.EscapedPath()) {
 		if !isGRPCRequest(r) {
-			target := url.URL{Path: strings.ReplaceAll(r.URL.Path, `\`, "/"), RawQuery: r.URL.RawQuery}
+			target := url.URL{Path: cleanPassthroughPath(strings.ReplaceAll(r.URL.Path, `\`, "/")), RawQuery: r.URL.RawQuery}
 			logger.V(logutil.DEFAULT).Info("redirected encoded path separator", "location", target.String())
 			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
 			return
@@ -124,7 +125,7 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isGRPCRequest(r) {
-		if !h.grpcMethods.Allows(r.URL.Path) {
+		if !h.grpcMethods.Allows(r.URL.EscapedPath()) {
 			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 			return
@@ -154,6 +155,9 @@ func cleanPassthroughPath(p string) string {
 }
 
 func hasEncodedSeparator(escapedPath string) bool {
+	if strings.IndexByte(escapedPath, '%') < 0 {
+		return false
+	}
 	p := strings.ToUpper(escapedPath)
 	return strings.Contains(p, "%2F") || strings.Contains(p, "%5C")
 }
