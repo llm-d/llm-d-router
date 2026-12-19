@@ -136,6 +136,8 @@ const (
 	LLMDKVCacheBlockKeysCountKey = attribute.Key("llm_d.kv_cache.block_keys.count")
 	// LLMDKVCacheBlocksFoundKey: KV cache blocks found.
 	LLMDKVCacheBlocksFoundKey = attribute.Key("llm_d.kv_cache.blocks_found")
+	// LLMDKVCacheEventsApplyLagSecondsKey: Seconds between the engine creating a KV event batch and the indexer applying it.
+	LLMDKVCacheEventsApplyLagSecondsKey = attribute.Key("llm_d.kv_cache.events.apply_lag_seconds")
 	// LLMDKVCacheEventsEventCountKey: KV cache event batch count.
 	LLMDKVCacheEventsEventCountKey = attribute.Key("llm_d.kv_cache.events.event_count")
 	// LLMDKVCacheEventsPayloadSizeBytesKey: KV cache event payload size.
@@ -164,6 +166,10 @@ const (
 	LLMDKVCacheIndexEvictKeyTypeKey = attribute.Key("llm_d.kv_cache.index.evict.key_type")
 	// LLMDKVCacheIndexEvictPodEntryCountKey: KV cache index evicted pod entries count.
 	LLMDKVCacheIndexEvictPodEntryCountKey = attribute.Key("llm_d.kv_cache.index.evict.pod_entry_count")
+	// LLMDKVCacheIndexFreshnessMaxAgeSecondsKey: Age in seconds of the newest applied KV event for the least recently updated scored pod.
+	LLMDKVCacheIndexFreshnessMaxAgeSecondsKey = attribute.Key("llm_d.kv_cache.index.freshness.max_age_seconds")
+	// LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey: Age in seconds of the newest applied KV event for the top-scoring pod.
+	LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey = attribute.Key("llm_d.kv_cache.index.freshness.top_pod_age_seconds")
 	// LLMDKVCacheIndexLookupBlockCountKey: KV cache index lookup block count.
 	LLMDKVCacheIndexLookupBlockCountKey = attribute.Key("llm_d.kv_cache.index.lookup.block_count")
 	// LLMDKVCacheIndexWalkKeyCountKey: KV cache index walk key count.
@@ -566,6 +572,11 @@ func LLMDKVCacheBlocksFound(value int) attribute.KeyValue {
 	return LLMDKVCacheBlocksFoundKey.Int(value)
 }
 
+// LLMDKVCacheEventsApplyLagSeconds: Seconds between the engine creating a KV event batch and the indexer applying it.
+func LLMDKVCacheEventsApplyLagSeconds(value float64) attribute.KeyValue {
+	return LLMDKVCacheEventsApplyLagSecondsKey.Float64(value)
+}
+
 // LLMDKVCacheEventsEventCount: KV cache event batch count.
 func LLMDKVCacheEventsEventCount(value int) attribute.KeyValue {
 	return LLMDKVCacheEventsEventCountKey.Int(value)
@@ -634,6 +645,16 @@ func LLMDKVCacheIndexEvictKeyType(value string) attribute.KeyValue {
 // LLMDKVCacheIndexEvictPodEntryCount: KV cache index evicted pod entries count.
 func LLMDKVCacheIndexEvictPodEntryCount(value int) attribute.KeyValue {
 	return LLMDKVCacheIndexEvictPodEntryCountKey.Int(value)
+}
+
+// LLMDKVCacheIndexFreshnessMaxAgeSeconds: Age in seconds of the newest applied KV event for the least recently updated scored pod.
+func LLMDKVCacheIndexFreshnessMaxAgeSeconds(value float64) attribute.KeyValue {
+	return LLMDKVCacheIndexFreshnessMaxAgeSecondsKey.Float64(value)
+}
+
+// LLMDKVCacheIndexFreshnessTopPodAgeSeconds: Age in seconds of the newest applied KV event for the top-scoring pod.
+func LLMDKVCacheIndexFreshnessTopPodAgeSeconds(value float64) attribute.KeyValue {
+	return LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey.Float64(value)
 }
 
 // LLMDKVCacheIndexLookupBlockCount: KV cache index lookup block count.

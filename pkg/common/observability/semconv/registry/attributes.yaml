@@ -365,6 +365,12 @@ groups:
         stability: development
         annotations:
           go.name: LLMDKVCacheBlocksFound
+      - id: llm_d.kv_cache.events.apply_lag_seconds
+        type: double
+        brief: "Seconds between the engine creating a KV event batch and the indexer applying it."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheEventsApplyLagSeconds
       - id: llm_d.kv_cache.events.event_count
         type: int
         brief: "KV cache event batch count."
@@ -454,6 +460,18 @@ groups:
         stability: development
         annotations:
           go.name: LLMDKVCacheIndexEvictPodEntryCount
+      - id: llm_d.kv_cache.index.freshness.max_age_seconds
+        type: double
+        brief: "Age in seconds of the newest applied KV event for the least recently updated scored pod."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexFreshnessMaxAgeSeconds
+      - id: llm_d.kv_cache.index.freshness.top_pod_age_seconds
+        type: double
+        brief: "Age in seconds of the newest applied KV event for the top-scoring pod."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexFreshnessTopPodAgeSeconds
       - id: llm_d.kv_cache.index.lookup.block_count
         type: int
         brief: "KV cache index lookup block count."
