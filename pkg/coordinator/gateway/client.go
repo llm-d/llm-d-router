@@ -100,6 +100,13 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		// stays fixed per method: the passthrough forwards arbitrary paths.
 		rt = otelhttp.NewTransport(baseRT)
 	}
+	return NewWithRoundTripper(rt, baseURL, opts...)
+}
+
+// NewWithRoundTripper creates a Client that sends every request through rt
+// unwrapped: it adds no h2c or otelhttp layer, so rt owns protocol selection
+// and trace injection. A nil rt selects http.DefaultTransport.
+func NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client {
 	c := &Client{
 		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
