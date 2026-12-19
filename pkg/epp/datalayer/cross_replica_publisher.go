@@ -32,14 +32,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
-)
-
-const (
-	// defaultCrossReplicaSyncInterval is the fallback cadence at which local
-	// per-endpoint state is pushed to the syncer when none is configured.
-	defaultCrossReplicaSyncInterval   = 200 * time.Millisecond
-	defaultCrossReplicaPublishTimeout = time.Second
-	publishFailureLogInterval         = 30 * time.Second
+	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 )
 
 // crossReplicaPublisher owns cross-replica publishing and endpoint lifecycle
@@ -92,10 +85,10 @@ func newCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, extractors *extra
 		return nil
 	}
 	if interval <= 0 {
-		interval = defaultCrossReplicaSyncInterval
+		interval = statesync.DefaultSyncInterval
 	}
 	if publishTimeout <= 0 {
-		publishTimeout = defaultCrossReplicaPublishTimeout
+		publishTimeout = statesync.DefaultPublishTimeout
 	}
 	for _, c := range contributors {
 		metrics.InitCrossReplicaPublishMetrics(string(c.CrossReplicaState().StateKey))
@@ -105,7 +98,7 @@ func newCrossReplicaPublisher(syncer fwkdl.CrossReplicaSyncer, extractors *extra
 		contributors:      contributors,
 		interval:          interval,
 		publishTimeout:    publishTimeout,
-		publishFailureLog: rate.Sometimes{Interval: publishFailureLogInterval},
+		publishFailureLog: rate.Sometimes{Interval: statesync.PublishFailureLogInterval},
 		importers:         make([]*importWorker, len(contributors)),
 	}
 	reader, hasReader := syncer.(fwkdl.CrossReplicaPeerReader)
