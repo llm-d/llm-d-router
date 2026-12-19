@@ -141,6 +141,9 @@ documents the strategy and its calibration.
 | `maxTTFTPenaltyMs` | `float64` | No | `18000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
+| `prefixMatchInfoProducerName` | `string` | No | (empty) | Name of the prefix cache producer to read `PrefixCacheMatchInfo` from; empty reads the default producer |
+| `inFlightLoadProducerName` | `string` | No | (empty) | Name of the `inflight-load-producer` to read `InFlightLoad` and `UncachedRequestTokens` from; empty reads the default producer |
+| `latencyPredictionInfoProducerName` | `string` | No | (empty) | Name of the `predicted-latency-producer` to read `LatencyPredictionInfo` from when `ttftSource` is `latencyPredictor`; empty reads the default producer |
 | `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
 | `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
 | `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |

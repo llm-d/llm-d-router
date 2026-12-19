@@ -37,8 +37,24 @@ kind: EndpointPickerConfig
 featureGates:
 - flowControl
 plugins:
-- type: queue-scorer
-- type: kv-cache-utilization-scorer
+- name: queue-scorer
+  type: endpoint-attribute-scorer
+  parameters:
+    attributeKey: WaitingQueueSize
+    algorithm:
+      type: linear_lower_is_better
+      normalization:
+        adaptiveRange: {}
+- name: kv-cache-utilization-scorer
+  type: endpoint-attribute-scorer
+  parameters:
+    attributeKey: KVCacheUsagePercent
+    algorithm:
+      type: linear_lower_is_better
+      normalization:
+        fixedRange:
+          min: 0
+          max: 1
 - type: passthrough-parser
 - type: round-robin-fairness-policy
 - type: fcfs-ordering-policy

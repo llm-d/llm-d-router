@@ -26,31 +26,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/labels"
-
-	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
-
-func TestValidateKubernetesDiscoveryFlags(t *testing.T) {
-	opts := runserver.NewOptions()
-	require.ErrorContains(t, validateKubernetesDiscoveryFlags(opts), "either pool-name or endpoint-selector must be set")
-
-	opts.PoolName = "pool"
-	require.NoError(t, validateKubernetesDiscoveryFlags(opts))
-
-	selector, err := labels.Parse("app=vllm")
-	require.NoError(t, err)
-	opts = runserver.NewOptions()
-	opts.EndpointSelector = selector
-	require.NoError(t, validateKubernetesDiscoveryFlags(opts))
-
-	opts.PoolName = "pool"
-	require.ErrorContains(t, validateKubernetesDiscoveryFlags(opts), "cannot both be set")
-
-	opts.EndpointSelector = nil
-	opts.ObjectivesFile = "/etc/epp/objectives.yaml"
-	require.ErrorIs(t, validateKubernetesDiscoveryFlags(opts), errObjectivesFileRequiresFileDiscovery)
-}
 
 func TestRun_LogsCompleteFlagsError(t *testing.T) {
 	prevFlagSet := pflag.CommandLine

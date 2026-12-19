@@ -35,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -171,6 +172,9 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
 			if markUnsanitizedBody {
+				if !isGRPCRequest(pr.In) {
+					pr.Out.Header.Del(routing.DataParallelRankHeader)
+				}
 				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
 			}
 		},

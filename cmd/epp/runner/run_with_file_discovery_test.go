@@ -39,14 +39,17 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	datasourcemocks "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/mocks"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -257,7 +260,7 @@ dataLayer:
 	}
 
 	// Confirm the resolved discovery plugin matches the one the loader registered.
-	disc, err := r.resolveDiscovery(rawConfig)
+	disc, err := engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig)
 	require.NoError(t, err)
 	assert.Equal(t, "file-discovery", disc.TypedName().Type)
 	assert.Equal(t, "file-discovery", disc.TypedName().Name)
@@ -267,6 +270,179 @@ dataLayer:
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("inflight:inflight-load-producer", "test-ns/stub")
 	}, 2*time.Second, 10*time.Millisecond, "file-discovery endpoint should publish cross-replica state")
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runWithFileDiscovery did not return after context cancel")
+	}
+}
+
+// startOrderSyncer records whether a write reached it before Start, and keeps the peer set it is given.
+type startOrderSyncer struct {
+	fwkdl.CrossReplicaSyncer
+	mu             sync.Mutex
+	started        bool
+	sets           int
+	setBeforeStart bool
+	source         fwkdl.PeerSource
+}
+
+func (s *startOrderSyncer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "start-order-syncer", Name: "start-order-syncer"}
+}
+
+func (s *startOrderSyncer) Start(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.started = true
+	return nil
+}
+
+func (s *startOrderSyncer) SetPeerSource(source fwkdl.PeerSource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.source = source
+}
+
+func (s *startOrderSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
+	s.recordSet()
+	return s.CrossReplicaSyncer.Set(ctx, spec, endpointID)
+}
+
+func (s *startOrderSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, _ time.Duration) map[string]error {
+	s.recordSet()
+	failed := map[string]error{}
+	for _, id := range endpointIDs {
+		if err := s.CrossReplicaSyncer.Set(ctx, spec, id); err != nil {
+			failed[id] = err
+		}
+	}
+	return failed
+}
+
+func (s *startOrderSyncer) recordSet() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sets++
+	if !s.started {
+		s.setBeforeStart = true
+	}
+}
+
+// peers returns the peer set once the publisher has written at least once.
+func (s *startOrderSyncer) peers() []fwkdl.PeerMetadata {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sets == 0 || s.source == nil {
+		return nil
+	}
+	return s.source.Peers()
+}
+
+// pushingPeerDiscovery reports one peer as soon as it starts.
+type pushingPeerDiscovery struct {
+	peer  fwkdl.PeerMetadata
+	ready chan struct{}
+}
+
+func (d *pushingPeerDiscovery) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "pushing-peer-discovery", Name: "pushing-peer-discovery"}
+}
+
+func (d *pushingPeerDiscovery) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
+	notifier.Upsert(&d.peer)
+	close(d.ready)
+	<-ctx.Done()
+	return nil
+}
+
+func (d *pushingPeerDiscovery) Ready() <-chan struct{} { return d.ready }
+
+// TestRunWithFileDiscovery_FlowControlSyncer covers a syncer set only under flowControl.crossReplica:
+// it is started before the flow control publisher writes to it, and peer discovery runs and feeds it.
+func TestRunWithFileDiscovery_FlowControlSyncer(t *testing.T) {
+	syncer := &startOrderSyncer{CrossReplicaSyncer: localsyncer.NewLocalSyncer("start-order-syncer", "test-replica")}
+	fwkplugin.Register("start-order-syncer", fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return syncer, nil
+	})
+	peer := fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: "test-ns", Name: "epp-1"}, Address: "10.0.0.2", Port: "9002"}
+	disc := &pushingPeerDiscovery{peer: peer, ready: make(chan struct{})}
+	fwkplugin.Register("pushing-peer-discovery", fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return disc, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	grpcListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = grpcListener.Close() })
+	healthListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = healthListener.Close() })
+
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.SecureServing = false
+	opts.PoolName = testPoolName
+	opts.PoolNamespace = "test-ns"
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: file-discovery
+  type: file-discovery
+  parameters:
+    path: %q
+    watchFile: false
+- type: start-order-syncer
+- type: pushing-peer-discovery
+flowControl:
+  crossReplica:
+    syncerPluginRef: start-order-syncer
+    syncInterval: 5ms
+  priorityBands:
+  - priority: 0
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+    peers:
+      pluginRef: pushing-peer-discovery
+`, endpointsPath)
+
+	r := NewRunner()
+	r.grpcListener = grpcListener
+	r.healthListener = healthListener
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	deadline := time.After(10 * time.Second)
+	for len(syncer.peers()) == 0 {
+		select {
+		case err := <-runErr:
+			t.Fatalf("runWithFileDiscovery exited before the syncer was written to: %v", err)
+		case <-deadline:
+			t.Fatal("timeout waiting for a flow control write and a discovered peer")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	assert.Equal(t, []fwkdl.PeerMetadata{peer}, syncer.peers(), "the syncer sees the peer that discovery reported")
+	syncer.mu.Lock()
+	assert.False(t, syncer.setBeforeStart, "the flow control publisher wrote before the syncer was started")
+	syncer.mu.Unlock()
 
 	cancel()
 	select {
@@ -523,8 +699,9 @@ dataLayer:
 	require.NoError(t, err)
 	defer healthListener.Close()
 
-	// The metrics server binds its port by number on the wildcard address, so
-	// a listener already holding that address makes it fail to start.
+	// With no --metrics-bind-address the metrics server binds its port on the
+	// wildcard address, so a listener already holding that address makes it
+	// fail to start.
 	heldListener, err := net.Listen("tcp", ":0") //#nosec -- wildcard address, the one serveMetrics binds
 	require.NoError(t, err)
 	defer heldListener.Close()
@@ -606,9 +783,9 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, uint16(port), false, handle, nil) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
 
-	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
 	var body []byte
 	require.Eventually(t, func() bool {
@@ -652,14 +829,16 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 
 			var endpointsAPI http.Handler
 			if tc.enabled {
-				endpointsAPI = runserver.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
+				endpointsAPI = engine.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
 			}
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
-			go func() { errCh <- serveMetrics(ctx, uint16(port), false, testutils.NewTestHandle(ctx), endpointsAPI) }() //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+			go func() {
+				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
+			}()
 
-			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
+			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.EndpointsAPIPath)
 			client := &http.Client{Timeout: 2 * time.Second}
 			var status int
 			require.Eventually(t, func() bool {
@@ -951,4 +1130,215 @@ dataLayer:
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return after the context was canceled")
 	}
+}
+
+// startableSource records that the runner called its Start.
+type startableSource struct {
+	*datasourcemocks.MetricsDataSource
+	started  chan struct{}
+	once     sync.Once
+	startCtx context.Context
+	startErr error
+}
+
+func (s *startableSource) Start(ctx context.Context) error {
+	s.once.Do(func() {
+		s.startCtx = ctx
+		close(s.started)
+	})
+	return s.startErr
+}
+
+// File-discovery mode must start polling sources (e.g. HTTP cert reload) like Kubernetes mode does.
+func TestRunWithFileDiscovery_StartsPollingSources(t *testing.T) {
+	t.Run("serves after start", func(t *testing.T) { testStartsPollingSources(t, nil) })
+	t.Run("start error stops startup", func(t *testing.T) {
+		testStartsPollingSources(t, errors.New("certificate watcher failed"))
+	})
+}
+
+func testStartsPollingSources(t *testing.T, startErr error) {
+	const srcType = "startable-polling-source"
+	src := &startableSource{
+		MetricsDataSource: datasourcemocks.NewDataSource(fwkplugin.TypedName{Type: srcType, Name: "src"}),
+		started:           make(chan struct{}),
+		startErr:          startErr,
+	}
+	fwkplugin.Register(srcType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return src, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, srcType)
+		delete(fwkplugin.RegistryMetadata, srcType)
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - {name: file-discovery, type: file-discovery, parameters: {path: %q, watchFile: false}}
+  - {name: src, type: %s}
+  - {name: extractor, type: core-metrics-extractor}
+dataLayer:
+  injectDefaults: false
+  discovery: {endpoints: {pluginRef: file-discovery}}
+  sources: [{pluginRef: src, extractors: [{pluginRef: extractor}]}]
+`, endpointsPath, srcType)
+
+	r := NewRunner()
+	var err error
+	r.grpcListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.grpcListener.Close()
+	r.healthListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	defer r.healthListener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	if startErr != nil {
+		// A source that cannot start stops startup instead of serving without its background work.
+		// The runner returns as soon as Start fails, so started is checked only after that.
+		select {
+		case err := <-runErr:
+			require.ErrorIs(t, err, startErr)
+		case <-time.After(10 * time.Second):
+			t.Fatal("runWithFileDiscovery did not return")
+		}
+		select {
+		case <-src.started:
+		default:
+			t.Fatal("runWithFileDiscovery returned without starting the polling source")
+		}
+	} else {
+		select {
+		case <-src.started:
+		case err := <-runErr:
+			t.Fatalf("runWithFileDiscovery exited before starting the polling source: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("polling source was not started")
+		}
+		cancel()
+		select {
+		case err := <-runErr:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("runWithFileDiscovery did not return")
+		}
+	}
+	// The source runs on the serving context, which ends when the runner returns.
+	require.Same(t, r.servingCtx, src.startCtx)
+	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled)
+}
+
+type blockingDiscovery struct {
+	*readyDiscovery
+}
+
+func (d *blockingDiscovery) Start(ctx context.Context, _ fwkdl.DiscoveryNotifier) error {
+	<-ctx.Done()
+	return nil
+}
+
+func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (string, *blockingDiscovery, func()) {
+	t.Helper()
+	const discType = "endpoints-api-blocking-discovery"
+	disc := &blockingDiscovery{readyDiscovery: &readyDiscovery{ready: make(chan struct{})}}
+	fwkplugin.Register(discType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return disc, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, discType)
+		delete(fwkplugin.RegistryMetadata, discType)
+	})
+
+	metricsPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+	opts := runserver.NewOptions()
+	opts.MetricsBindAddress = "127.0.0.1"
+	opts.MetricsPort = uint16(metricsPort) //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	opts.EnableEndpointsAPI = enableEndpointsAPI
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - {name: disc, type: %s}
+  - {name: src, type: metrics-data-source}
+  - {name: extractor, type: core-metrics-extractor}
+dataLayer:
+  injectDefaults: false
+  discovery: {endpoints: {pluginRef: disc}}
+  sources: [{pluginRef: src, extractors: [{pluginRef: extractor}]}]
+`, discType)
+
+	r := NewRunner()
+	r.grpcListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.grpcListener.Close() })
+	r.healthListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.healthListener.Close() })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case err := <-runErr:
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("runWithFileDiscovery returned unexpected error: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("runWithFileDiscovery did not return")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return fmt.Sprintf("http://127.0.0.1:%d%s", metricsPort, engine.EndpointsAPIPath), disc, stop
+}
+
+func TestRunWithFileDiscovery_EndpointsAPI(t *testing.T) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	waitStatus := func(t *testing.T, url string) int {
+		t.Helper()
+		var status int
+		require.Eventually(t, func() bool {
+			resp, err := client.Get(url)
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			status = resp.StatusCode
+			return true
+		}, 5*time.Second, 10*time.Millisecond, "metrics server did not accept connections")
+		return status
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		url, _, stop := startFileDiscoveryForEndpointsAPI(t, false)
+		require.Equal(t, http.StatusNotFound, waitStatus(t, url))
+		stop()
+	})
+
+	t.Run("enabled", func(t *testing.T) {
+		url, disc, stop := startFileDiscoveryForEndpointsAPI(t, true)
+		require.Equal(t, http.StatusServiceUnavailable, waitStatus(t, url))
+		close(disc.ready)
+		require.Equal(t, http.StatusOK, waitStatus(t, url))
+		stop()
+	})
 }

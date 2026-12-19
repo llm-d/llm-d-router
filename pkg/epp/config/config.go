@@ -25,7 +25,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
@@ -35,7 +35,7 @@ type Config struct {
 	SaturationDetector fwkfc.SaturationDetector
 	DataConfig         *datalayer.Config
 	FlowControlConfig  *flowcontrol.Config
-	ParserRegistry     *handlers.ParserRegistry
+	ParserRegistry     *parsing.ParserRegistry
 	// PropagatePriority mirrors requestHandler.propagatePriority: when true the
 	// director injects the resolved priority into the outbound request body.
 	PropagatePriority bool

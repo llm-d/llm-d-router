@@ -170,6 +170,33 @@ func TestNewDecodeProxyRequest_SignsWhenTrustedCallerAuthConfigured(t *testing.T
 	})
 }
 
+func TestNewDecodeProxyRequest_SignsCapturedRoutingHeaders(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+	body := map[string]any{"model": "llama-3-8b"}
+
+	t.Run("signed_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		req, err := newDecodeProxyRequest(t.Context(), logr.Discard(), DecodeStepName, newCapturedRevisionRequestContext(t), gwClient, body, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.Equal(t, capturedRevision, req.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+		verified, err := auth.VerifyRoutingHeaders(req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey), gateway.PhaseDecode, wireBody)
+		require.NoError(t, err)
+		require.Equal(t, capturedRevision, verified.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	})
+
+	t.Run("omitted_when_unconfigured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+		req, err := newDecodeProxyRequest(t.Context(), logr.Discard(), DecodeStepName, newCapturedRevisionRequestContext(t), gwClient, body, nil)
+		require.NoError(t, err)
+		require.Equal(t, capturedRevision, req.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+		require.Empty(t, req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	})
+}
+
 // TestNewDecodeProxy_StripsPeerTopologyFromClientResponse verifies that
 // x-llm-d-peer-topology never reaches the client, even if a decode profile's
 // response carries it (e.g. topology-stamp-handler misconfigured on decode

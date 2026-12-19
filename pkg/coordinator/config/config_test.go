@@ -51,6 +51,7 @@ func TestLoadDefaults(t *testing.T) {
 	}{
 		{"log_level", cfg.LogLevel, 2},
 		{"server.listen_addr", cfg.Server.ListenAddr, ":8080"},
+		{"server.loopback", cfg.Server.Loopback, FrontendLoopbackConfig{}},
 		{"server.metrics_port", cfg.Server.MetricsPort, 9090},
 		{"server.metrics_cert_dir", cfg.Server.MetricsCertDir, ""},
 		{"server.secure_serving", cfg.Server.SecureServing, true},
@@ -527,5 +528,23 @@ func TestLoadMaxStepReruns(t *testing.T) {
 func TestLoadMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
 		t.Fatal("Load() of missing file: got nil error, want failure")
+	}
+}
+
+func TestLoadLoopback(t *testing.T) {
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "127.0.0.1:8081")
+	cfg, err := Load(writeConfig(t, `server:
+  loopback:
+    engine: vllm
+    frontend_addr: "127.0.0.1:8000"
+pipeline:
+  worker_protocol: grpc
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := FrontendLoopbackConfig{Engine: "vllm", FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081"}
+	if cfg.Server.Loopback != want {
+		t.Errorf("loopback = %+v, want %+v", cfg.Server.Loopback, want)
 	}
 }

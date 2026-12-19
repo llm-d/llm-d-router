@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -1304,5 +1305,42 @@ func TestPostToGateway_TransportError(t *testing.T) {
 				t.Errorf("a transport failure must not be a pipeline.UpstreamError: %v", err)
 			}
 		})
+	}
+}
+
+const capturedRevision = "ready-revision"
+
+// newCapturedRevisionRequestContext returns a request context that has
+// captured DisaggregatedRevisionHeaderKey from an earlier step's response.
+func newCapturedRevisionRequestContext(t *testing.T) *pipeline.RequestContext {
+	t.Helper()
+	p, err := pipeline.NewWithForwardResponseHeaders(nil, []string{reqcommon.DisaggregatedRevisionHeaderKey})
+	if err != nil {
+		t.Fatalf("NewWithForwardResponseHeaders: %v", err)
+	}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-routing-auth",
+		OriginalPath: reqcommon.PathChatCompletions,
+	}
+	if err := p.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	reqCtx.CaptureResponseHeaders(http.Header{
+		http.CanonicalHeaderKey(reqcommon.DisaggregatedRevisionHeaderKey): {capturedRevision},
+	})
+	return reqCtx
+}
+
+func TestGatewayHeaders_IncludesCapturedRoutingAuthMetadata(t *testing.T) {
+	reqCtx := newCapturedRevisionRequestContext(t)
+
+	headers := gatewayHeaders(reqCtx, gateway.PhaseDecode)
+
+	if got := headers[reqcommon.DisaggregatedRevisionHeaderKey]; got != capturedRevision {
+		t.Fatalf("%s = %q, want %q", reqcommon.DisaggregatedRevisionHeaderKey, got, capturedRevision)
+	}
+	want := url.Values{reqcommon.DisaggregatedRevisionHeaderKey: {capturedRevision}}.Encode()
+	if got := headers[reqcommon.TrustedRoutingAuthHeaderKey]; got != want {
+		t.Fatalf("%s = %q, want %q", reqcommon.TrustedRoutingAuthHeaderKey, got, want)
 	}
 }

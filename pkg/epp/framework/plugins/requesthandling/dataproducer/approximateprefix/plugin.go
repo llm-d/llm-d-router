@@ -73,9 +73,7 @@ var (
 	_ datalayer.CrossReplicaImporter    = (*dataProducer)(nil)
 )
 
-// indexUpdateStateKey identifies the per-request record of indexer entries
-// PreRequest added. The record lives until the response arrives so a failed
-// response can remove the entries.
+// indexUpdateStateKey identifies the optimistic index update for a request.
 const indexUpdateStateKey plugin.StateKey = "indexUpdate"
 
 // errEndpointNotReady is returned by ImportCrossReplica for an endpoint whose
@@ -661,12 +659,11 @@ func (p *dataProducer) forgetPeerMerged(endpointID string) {
 
 // PreRequest records in the shared indexer the result of the scheduling selection.
 // It updates the indexer with the prefix hashes for the selected endpoint(s).
-// The entries are optimistic: ResponseBody removes them when the response
-// reports the request never ran, so a retry is not routed as cached.
+// RequestAbandoned and ResponseBody roll back the optimistic entries when
+// the director rejects the request or the response indicates it never ran.
 // See https://github.com/llm-d/llm-d-router/issues/3919.
 func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error {
-	// Release the scheduling state; the index-update record and continuation
-	// state written below are kept until the response arrives.
+	// Keep the index update and continuation state until abandonment or end of stream.
 	defer p.pluginState.DeleteKey(request.RequestID, plugin.StateKey(p.typedName.Name))
 	primaryProfileResult := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]
 	if len(primaryProfileResult.TargetEndpoints) == 0 {
@@ -774,7 +771,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	}
 	record, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	if err != nil {
-		// PreRequest never ran, or the staleness janitor already reaped the record.
+		// PreRequest never ran or the record was already released.
 		return
 	}
 	continuation, _ := plugin.ReadPluginStateKey[*continuationState](p.pluginState, request.RequestID, continuationStateKey)
@@ -784,6 +781,12 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 		return
 	}
 
+	p.rollbackIndexUpdate(record)
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("Removed prefix index entries for failed request",
+		"requestID", request.RequestID, "terminationCause", response.TerminationCause)
+}
+
+func (p *dataProducer) rollbackIndexUpdate(record *indexUpdateRecord) {
 	record.cell.mu.Lock()
 	defer record.cell.mu.Unlock()
 	if record.cell.rolledBack {
@@ -804,8 +807,6 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 			}
 		}
 	}
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("Removed prefix index entries for failed request",
-		"requestID", request.RequestID, "terminationCause", response.TerminationCause)
 }
 
 // responseFailed reports whether the response says the request did not run to
@@ -1089,8 +1090,12 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 	return p, nil
 }
 
-// RequestAbandoned releases the per-request state when the request is abandoned
-// before reaching PreRequest.
+// RequestAbandoned releases per-request state and rolls back any optimistic
+// index update if PreRequest ran before the director rejected the request.
 func (p *dataProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	record, _ := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	p.pluginState.Delete(request.RequestID)
+	if record != nil {
+		p.rollbackIndexUpdate(record)
+	}
 }

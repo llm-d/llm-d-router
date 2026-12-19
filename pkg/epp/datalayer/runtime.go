@@ -442,6 +442,21 @@ func (r *Runtime) findSourceByType(sourceType string, gvkFilter *schema.GroupVer
 	return matched.name, matched.src, nil
 }
 
+// StartPollingSources starts polling sources' background work (e.g. cert reload).
+func (r *Runtime) StartPollingSources(ctx context.Context) error {
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if err := s.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
+			}
+		}
+	}
+	return nil
+}
+
 // Start is called to enable the Runtime to start processing data collection. It wires
 // Kubernetes notifications into the manager, starts cross-replica syncing and starts
 // the background work of polling sources that have any.
@@ -453,16 +468,8 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 	if err := r.StartCrossReplicaSync(ctx); err != nil {
 		return err
 	}
-
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = id.PollingDispatcher
-		}
-		if s, ok := d.(fwkdl.StartablePollingSource); ok {
-			if err := s.Start(ctx); err != nil {
-				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
-			}
-		}
+	if err := r.StartPollingSources(ctx); err != nil {
+		return err
 	}
 
 	return r.BindNotificationSources(mgr)

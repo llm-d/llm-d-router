@@ -64,7 +64,7 @@ type modelsDatasourceParams struct {
 func NewHTTPModelsDataSource(scheme, path, name string) (*http.HTTPDataSource[*extmodels.ModelResponse], error) {
 	return http.NewHTTPDataSource(scheme, path,
 		http.TLSOptions{SkipVerify: defaultModelsInsecureSkipVerify},
-		ModelsDataSourceType, name, parseModels)
+		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint())
 }
 
 // NewDefaultHTTPModelsDataSource constructs the default source used by models-responder.
@@ -95,6 +95,8 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
+	// Query the model server's inference address, not MetricsHost, which some
+	// discovery modes point at a separate metrics listener.
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
 			SkipVerify:     cfg.InsecureSkipVerify,
@@ -102,7 +104,7 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		ModelsDataSourceType, name, parseModels, intervalOpt, sharedOpt)
+		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt, sharedOpt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP data source: %w", err)
 	}

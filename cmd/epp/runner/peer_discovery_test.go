@@ -243,7 +243,7 @@ func TestFlowControlOnlySyncer(t *testing.T) {
 
 	r.dlRuntime = datalayer.NewRuntime(time.Second)
 	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource()}))
-	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(context.Background()))
+	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(t.Context()))
 	assert.Equal(t, 1, syncer.starts)
 }
 
@@ -257,6 +257,34 @@ func TestSharedSyncerStartedOnce(t *testing.T) {
 
 	r.dlRuntime = datalayer.NewRuntime(time.Second)
 	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource(), Syncer: syncer}))
-	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(context.Background()))
+	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(t.Context()))
 	assert.Equal(t, 1, syncer.starts)
+}
+
+// dataLayerSyncer is a second syncer with its own name, set under dataLayer.crossReplica.
+type dataLayerSyncer struct {
+	flowControlSyncer
+}
+
+func (s *dataLayerSyncer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "p2p-syncer", Name: "p2p-datalayer"}
+}
+
+// When the two sections name different syncers, each one gets the peer set and is started once.
+func TestDistinctSyncersBothConnectedAndStarted(t *testing.T) {
+	dlSyncer := &dataLayerSyncer{}
+	fcSyncer := &flowControlSyncer{}
+	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), dlSyncer)
+	r.flowControlSyncer = fcSyncer
+	assert.Equal(t, []fwkplugin.Plugin{dlSyncer, fcSyncer}, r.crossReplicaSyncers())
+
+	require.NoError(t, r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns"))
+	require.NotNil(t, dlSyncer.source, "the data layer syncer was given the peer set")
+	assert.Same(t, dlSyncer.source, fcSyncer.source, "both syncers share one peer set")
+
+	r.dlRuntime = datalayer.NewRuntime(time.Second)
+	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource(), Syncer: dlSyncer}))
+	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(t.Context()))
+	assert.Equal(t, 1, dlSyncer.starts)
+	assert.Equal(t, 1, fcSyncer.starts)
 }

@@ -306,10 +306,11 @@ func TestDominantRoleUsesCountsAcrossCoveredRevisions(t *testing.T) {
 
 func TestRevisionModesCacheExpectedShares(t *testing.T) {
 	tests := []struct {
-		name   string
-		mode   GatingMode
-		counts map[string]map[string]int
-		wantV2 float64
+		name      string
+		mode      GatingMode
+		shareRole string
+		counts    map[string]map[string]int
+		wantV2    float64
 	}{
 		{
 			name: "2p10d sum",
@@ -384,11 +385,61 @@ func TestRevisionModesCacheExpectedShares(t *testing.T) {
 			},
 			wantV2: 2.0 / 10.0,
 		},
+		{
+			name: "6p9d_max_role",
+			mode: GatingModeMaxRole,
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 2.0 / 9.0,
+		},
+		{
+			name:      "6p9d_share_role_prefill",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 1.0 / 6.0,
+		},
+		{
+			name:      "6p5d_share_role_prefill",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 3},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 1.0 / 6.0,
+		},
+		{
+			name:      "6p5d_share_role_decode",
+			mode:      GatingModeMaxRole,
+			shareRole: "decode",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 3},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 2.0 / 5.0,
+		},
+		{
+			name:      "share_role_prefill_missing_decode",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1},
+			},
+			wantV2: 0,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			config := validConfig()
 			config.RevisionGating.Mode = test.mode
+			config.RevisionGating.ShareRole = test.shareRole
 			screener := newTestScreener(config)
 			seedCounts(t, screener, test.counts)
 
@@ -541,6 +592,8 @@ func (s *decisionSyncer) GetOrSet(_ context.Context, _ fwkdl.StateKey, id string
 func TestRequiresCoordinationFollowsRevisionGating(t *testing.T) {
 	disabled := validConfig()
 	disabled.RevisionGating.DisableCoordination = true
+	local := validConfig()
+	local.RevisionGating.LocalCoordination = true
 	inactive := validConfig()
 	inactive.RevisionGating.Mode = GatingModeDisabled
 	for name, tc := range map[string]struct {
@@ -549,6 +602,7 @@ func TestRequiresCoordinationFollowsRevisionGating(t *testing.T) {
 	}{
 		"coordination on":     {config: validConfig(), want: true},
 		"disableCoordination": {config: disabled, want: false},
+		"localCoordination":   {config: local, want: false},
 		"revision gating off": {config: inactive, want: false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -623,6 +677,30 @@ func TestScreenerCoordinationCanBeDisabled(t *testing.T) {
 	}
 	if syncer.calls != 0 {
 		t.Fatalf("disableCoordination=true called GetOrSet %d times", syncer.calls)
+	}
+}
+
+func TestScreenerLocalCoordinationIgnoresSyncer(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.LocalCoordination = true
+	screener := newTestScreener(config)
+	seedCounts(t, screener, map[string]map[string]int{
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"prefill": 1, "decode": 1},
+	})
+	syncer := &decisionSyncer{err: errors.New("must not be called")}
+	screener.handle.SetCrossReplicaSyncer(syncer)
+
+	request := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RevisionDecisionIDHeaderKey: "decision-id"}}
+	if first := screenCandidates(t, screener, request, []fwksched.Endpoint{endpoint("v1", revLabels("v1"))}); len(first) != 1 {
+		t.Fatalf("initial local decision returned %v", first)
+	}
+	second := screenCandidates(t, screener, request, candidatePool(1, 1))
+	if len(second) != 1 || second[0].GetMetadata().Labels[testRevLabel] != "v1" {
+		t.Fatalf("local decision was not stable: %v", second)
+	}
+	if syncer.calls != 0 {
+		t.Fatalf("localCoordination=true called GetOrSet %d times", syncer.calls)
 	}
 }
 
