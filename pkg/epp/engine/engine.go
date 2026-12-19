@@ -30,13 +30,16 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	datalayerlogger "github.com/llm-d/llm-d-router/pkg/epp/datalayer/logger"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -81,6 +84,11 @@ type Engine struct {
 	refreshPrometheusMetricsInterval time.Duration
 	metricsStalenessThreshold        time.Duration
 	logger                           logr.Logger
+	dlRuntime                        *datalayer.Runtime
+	endpointDiscovery                fwkdl.EndpointDiscovery
+	reloadableScheduler              *scheduling.ReloadableScheduler
+	runMode                          RunMode
+	startCrossReplicaPublisher       func()
 }
 
 // NewWithDependencies wraps already-assembled Endpoint Picker dependencies in an Engine.
@@ -200,4 +208,65 @@ func (e *Engine) RequestBodyMemoryLimit() int64 {
 // RequestBodyBudget returns the shared buffered request-body budget, or nil when unlimited.
 func (e *Engine) RequestBodyBudget() *RequestBodyBudget {
 	return e.requestBodyBudget
+}
+
+// GKNN returns the resolved GroupKind and NamespacedName for the pool served by e.
+func (e *Engine) GKNN() common.GKNN {
+	return e.gknn
+}
+
+// Datastore returns the datastore owned by e.
+func (e *Engine) Datastore() datastore.Datastore {
+	return e.datastore
+}
+
+// DataLayerRuntime returns the data layer runtime built by New, or nil when e
+// was constructed with NewWithDependencies.
+func (e *Engine) DataLayerRuntime() *datalayer.Runtime {
+	return e.dlRuntime
+}
+
+// PluginHandle returns the full plugin handle when e holds one, or nil otherwise.
+func (e *Engine) PluginHandle() fwkplugin.Handle {
+	h, _ := e.pluginHandle.(fwkplugin.Handle)
+	return h
+}
+
+// ParserRegistry returns the parser registry configured on e.
+func (e *Engine) ParserRegistry() *parsing.ParserRegistry {
+	return e.sessionDeps.ParserRegistry
+}
+
+// EndpointDiscovery returns the endpoint discovery plugin resolved by New, or
+// nil when e was constructed with NewWithDependencies.
+func (e *Engine) EndpointDiscovery() fwkdl.EndpointDiscovery {
+	return e.endpointDiscovery
+}
+
+// ReloadableScheduler returns the reloadable scheduler built when
+// WatchConfigFile is enabled, or nil otherwise.
+func (e *Engine) ReloadableScheduler() *scheduling.ReloadableScheduler {
+	return e.reloadableScheduler
+}
+
+// ReadinessCheckers returns a copy of the readiness checkers evaluated by Ready.
+func (e *Engine) ReadinessCheckers() []fwkplugin.ReadinessChecker {
+	return slices.Clone(e.readinessCheckers)
+}
+
+// RunMode returns the run mode selected by New, or RunModeUnknown when e was
+// constructed with NewWithDependencies.
+func (e *Engine) RunMode() RunMode {
+	return e.runMode
+}
+
+// StartCrossReplicaPublisher starts the flow-control band demand publisher on
+// the engine's lifecycle context. Call it after starting DataLayerRuntime (or
+// DataLayerRuntime().StartCrossReplicaSync) so a shared CrossReplicaStarter
+// finishes Start before the publisher writes to it. Repeated calls and calls
+// when flow-control cross-replica syncing is disabled are no-ops.
+func (e *Engine) StartCrossReplicaPublisher() {
+	if e.startCrossReplicaPublisher != nil {
+		e.startCrossReplicaPublisher()
+	}
 }

@@ -48,6 +48,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
@@ -100,7 +101,7 @@ func (*mockPlugin) TypedName() fwkplugin.TypedName {
 
 func TestPluginReadinessCheckers(t *testing.T) {
 	want := &mockReadinessChecker{name: "readiness"}
-	got := pluginReadinessCheckers([]fwkplugin.Plugin{&mockPlugin{}, want})
+	got := engine.PluginReadinessCheckers([]fwkplugin.Plugin{&mockPlugin{}, want})
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("pluginReadinessCheckers() = %v, want [%v]", got, want)
 	}

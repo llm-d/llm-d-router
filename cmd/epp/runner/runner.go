@@ -34,7 +34,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/pflag"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -62,20 +61,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
-	fccontroller "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
-	fceviction "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
-	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
-	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
-	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -90,12 +79,7 @@ import (
 // eppComponentName names the EPP in logs, tracing and the startup build message.
 const eppComponentName = "llm-d-epp"
 
-var (
-	setupLog = ctrl.Log.WithName("setup")
-
-	// errSchedulerConfigMissing reports a configuration that sets no scheduler.
-	errSchedulerConfigMissing = errors.New("scheduler config must be set either by config api or through code")
-)
+var setupLog = ctrl.Log.WithName("setup")
 
 // NewRunner initializes a new EPP Runner and returns its pointer.
 func NewRunner() *Runner {
@@ -391,27 +375,46 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	}
 	setupLog.Info("Raw config after phase one", "config", toRawMap(rawConfig))
 
-	epf := r.setupMetricsCollection(opts)
+	var recorder *decisionhistory.Recorder
+	if opts.SchedulingDecisionsHistory > 0 {
+		recorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
+	}
+
+	engineOpts := []engine.Option{
+		engine.WithLogger(ctrl.Log.WithName("engine")),
+		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
+		engine.WithRequestControlConfig(r.requestControlConfig),
+		engine.WithDecisionRecorder(recorder),
+	}
 	// configuredDiscovery is set when a configured plugin registered with
 	// RegisterKubernetesDiscovery supplies the endpoints. Otherwise the flags
 	// select a built-in Kubernetes discovery plugin.
 	configuredDiscovery := engine.KubernetesDiscoveryPlugin(rawConfig)
-	var gknn common.GKNN
-	if configuredDiscovery {
-		pluginGKNN, err := engine.PluginDiscoveryGKNN(opts.PoolName, opts.PoolNamespace)
-		if err != nil {
-			setupLog.Error(err, "Failed to extract GKNN")
-			return nil, nil, err
-		}
-		gknn = *pluginGKNN
-	} else {
+	if !configuredDiscovery {
 		flagDiscovery, err := engine.NewKubernetesDiscovery(&opts.Config)
 		if err != nil {
 			setupLog.Error(err, "Failed to extract GKNN")
 			return nil, nil, err
 		}
 		r.endpointDiscovery = flagDiscovery
-		gknn = flagDiscovery.PoolGKNN()
+		engineOpts = append(engineOpts, engine.WithEndpointDiscovery(flagDiscovery))
+	}
+
+	// Build the engine before the manager exists, so the manager's cache can be
+	// scoped to the objects the notification sources watch.
+	eng, err := engine.New(servingCtx, opts.Config, engineOpts...)
+	if err != nil {
+		setupLog.Error(err, "Failed to build EPP engine")
+		return nil, nil, err
+	}
+	r.syncFromEngine(eng, recorder)
+	gknn := eng.GKNN()
+	ds := eng.Datastore()
+	disc := eng.EndpointDiscovery()
+	if configuredDiscovery {
+		setupLog.Info("Kubernetes-backed discovery plugin supplies the endpoints; "+
+			"built-in Pod discovery and the InferenceObjective and InferenceModelRewrite reconcilers are off",
+			"discoveryPlugin", disc.TypedName(), "pool", gknn.Name, "namespace", gknn.Namespace)
 	}
 
 	// The InferenceObjective and InferenceModelRewrite reconcilers target the
@@ -422,54 +425,6 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	if err := controllerCfg.PopulateControllerConfig(cfg); err != nil {
 		setupLog.Error(err, "Failed to populate controller config")
 		return nil, nil, err
-	}
-
-	var ds datastore.Datastore
-	if configuredDiscovery {
-		// No InferencePool exists; the pool only names the endpoints the
-		// discovery plugin reports.
-		ds = datastore.NewDatastore(servingCtx, epf).WithEndpointPool(datalayer.NewEndpointPool(gknn.Namespace, gknn.Name))
-	} else {
-		ds, err = setupDatastore(servingCtx, epf, startCrdReconcilers,
-			gknn.Namespace, gknn.Name, opts.EndpointSelector, opts.EndpointTargetPorts)
-		if err != nil {
-			setupLog.Error(err, "Failed to setup datastore")
-			return nil, nil, err
-		}
-	}
-	ds.WithDataParallelStartRankLabel(opts.DataParallelStartRankLabel)
-	eppConfig, err := r.parseConfigurationPhaseTwo(servingCtx, rawConfig, ds, opts.RefreshMetricsInterval)
-	if err != nil {
-		setupLog.Error(err, "Failed to parse configuration")
-		return nil, nil, err
-	}
-	setupLog.Info("EPP config after phase two", "config", eppConfig)
-
-	var disc fwkdl.EndpointDiscovery
-	if configuredDiscovery {
-		if disc, err = engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig); err != nil {
-			setupLog.Error(err, "Failed to resolve discovery plugin")
-			return nil, nil, err
-		}
-		setupLog.Info("Kubernetes-backed discovery plugin supplies the endpoints; "+
-			"built-in Pod discovery and the InferenceObjective and InferenceModelRewrite reconcilers are off",
-			"discoveryPlugin", disc.TypedName(), "pool", gknn.Name, "namespace", gknn.Namespace)
-	} else {
-		disc = r.endpointDiscovery
-	}
-
-	// Configure the data layer before the manager exists, so the manager's
-	// cache can be scoped to the objects the notification sources watch.
-	scheduler, err := r.configureServing(opts, eppConfig)
-	if err != nil {
-		setupLog.Error(err, "Failed to configure EPP components")
-		return nil, nil, err
-	}
-	if configuredDiscovery {
-		if err := engine.CheckKubernetesDiscoveryNotificationSource(r.dlRuntime, disc); err != nil {
-			setupLog.Error(err, "Invalid discovery plugin")
-			return nil, nil, err
-		}
 	}
 
 	// --- Setup Metrics Server ---
@@ -517,10 +472,6 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 
-	if opts.SchedulingDecisionsHistory > 0 {
-		r.decisionRecorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
-	}
-
 	// --- Initialize Core EPP Components ---
 	// The discovery plugin's notification sources populate the datastore, so
 	// they follow the same leader-election rule as the datastore reconcilers.
@@ -532,6 +483,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "failed to initialize data layer")
 		return nil, nil, err
 	}
+	eng.StartCrossReplicaPublisher()
 	if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
 	}))); err != nil {
@@ -539,21 +491,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	var engineCheckers []fwkplugin.ReadinessChecker
-	if r.PluginHandle != nil {
-		engineCheckers = pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
-	}
-	engineCheckers = append(engineCheckers, r.dlRuntime)
-	if configuredDiscovery {
-		engineCheckers = append(engineCheckers, engine.DiscoveryReadiness{EndpointDiscovery: disc})
-	}
-	endpointsReady := engine.EndpointsAPIReady(ds, disc, configuredDiscovery)
-	serverRunner, _ := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil, engineCheckers, endpointsReady)
-
-	if r.PluginHandle == nil {
-		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
-	}
-	if err = registerAdminHandlers(mgr, serverRunner.Engine.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+	serverRunner := runserver.NewExtProcServerRunner(opts, controllerCfg, eng)
+	if err = registerAdminHandlers(mgr, eng.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
@@ -577,7 +516,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.draining = &atomic.Bool{}
 	r.serverRunner = serverRunner
 	r.healthGRPCPort = opts.GRPCHealthPort
-	readinessCheckers := append(slices.Clone(engineCheckers), extProcReadiness{serverRunner})
+	readinessCheckers := append(eng.ReadinessCheckers(), extProcReadiness{serverRunner})
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, r.appProtocolSupporters(), readinessCheckers)
 	if opts.WatchConfigFile {
 		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
@@ -629,66 +568,31 @@ func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1
 	metrics.RecordInferenceExtensionInfo(version.CommitSHA, version.BuildRef)
 }
 
-// configureServing builds the scheduler, validates the stability of the
-// instantiated plugins and configures the data layer. It runs after
-// parseConfigurationPhaseTwo. Starting the data layer is left to the caller.
-func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Config) (requestcontrol.Scheduler, error) {
-	if r.schedulerConfig == nil {
-		return nil, errSchedulerConfigMissing
+func (r *Runner) rawConfigResult(rawConfig *configapiv1.EndpointPickerConfig) *engine.RawConfigResult {
+	if rawConfig == nil {
+		return nil
 	}
-	setupLog.Info("parsed config", "scheduler-config", r.schedulerConfig)
-	scheduler := r.newRuntimeScheduler(opts, scheduling.NewSchedulerWithConfig(r.schedulerConfig).WithDecisionRecorder(r.decisionRecorder))
-
-	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
-		return nil, fmt.Errorf("plugin stability validation failed: %w", err)
-	}
-	if err := r.dlRuntime.Configure(eppConfig.DataConfig, setupLog); err != nil {
-		return nil, fmt.Errorf("failed to configure datalayer: %w", err)
-	}
-	return scheduler, nil
-}
-
-// newServerRunner builds admission control, the director and the ext_proc
-// server runner for the pool identified by gknn. objectivePriorities are
-// provisioned as flow control priority bands before the server runner is
-// returned.
-func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
-	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg controller.ControllerConfig,
-	objectivePriorities map[int]struct{}, readinessCheckers []fwkplugin.ReadinessChecker, endpointsReady func() bool) (*runserver.ExtProcServerRunner, contracts.PriorityBandControlPlane) {
-	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
-		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
-	engine.ProvisionObjectiveBands(bandControlPlane, objectivePriorities)
-
-	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
-	var evictionLookup engine.EvictionLookup
-	if requestEvictor != nil {
-		director.SetRequestEvictor(requestEvictor)
-		if reg := requestEvictor.EvictionRegistry(); reg != nil {
-			evictionLookup = reg
+	if r.rawConfig == rawConfig {
+		return &engine.RawConfigResult{
+			RawConfig:           r.rawConfig,
+			StartupSourceConfig: r.startupSourceConfig,
+			StartupConfigBytes:  r.startupConfigBytes,
+			FeatureGates:        r.featureGates,
 		}
 	}
+	return &engine.RawConfigResult{
+		RawConfig:           rawConfig,
+		StartupSourceConfig: rawConfig.DeepCopy(),
+		FeatureGates:        r.featureGates,
+	}
+}
 
-	responders := r.requestControlConfig.Responders()
-	eng := engine.NewWithDependencies(engine.Dependencies{
-		Config:                     opts.Config,
-		GKNN:                       gknn,
-		Datastore:                  ds,
-		Director:                   director,
-		ParserRegistry:             r.parserRegistry,
-		PriorityBandControlPlane:   bandControlPlane,
-		EvictionLookup:             evictionLookup,
-		Responders:                 responders,
-		PluginHandle:               r.PluginHandle,
-		DecisionRecorder:           r.decisionRecorder,
-		ReadinessCheckers:          readinessCheckers,
-		EndpointsReady:             endpointsReady,
-		SpanKind:                   trace.SpanKindServer,
-		Logger:                     ctrl.Log.WithName("engine"),
-		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
-	})
-
-	return runserver.NewExtProcServerRunner(opts, controllerCfg, eng), bandControlPlane
+func (r *Runner) syncFromEngine(eng *engine.Engine, recorder *decisionhistory.Recorder) {
+	r.dlRuntime = eng.DataLayerRuntime()
+	r.PluginHandle = eng.PluginHandle()
+	r.parserRegistry = eng.ParserRegistry()
+	r.reloadableScheduler = eng.ReloadableScheduler()
+	r.decisionRecorder = recorder
 }
 
 // appProtocolSupporters returns the configured parsers as the app protocol
@@ -741,38 +645,7 @@ func NewEndpointPoolFromOptions(
 	endpointSelector labels.Selector,
 	endpointTargetPorts []int,
 ) (*datalayer.EndpointPool, error) {
-	if namespace == "" {
-		return nil, errors.New("namespace must not be empty")
-	}
-	if name == "" {
-		return nil, errors.New("name must not be empty")
-	}
-	if endpointSelector == nil {
-		return nil, errors.New("endpoint selector must not be nil")
-	}
-	if len(endpointTargetPorts) == 0 {
-		return nil, errors.New("endpoint target ports must not be empty")
-	}
-
-	pool := datalayer.NewEndpointPool(namespace, name)
-	pool.Selector = endpointSelector
-	pool.TargetPorts = append(pool.TargetPorts, endpointTargetPorts...)
-
-	return pool, nil
-}
-
-func setupDatastore(ctx context.Context, epFactory datalayer.EndpointFactory,
-	startCrdReconcilers bool, namespace, name string, endpointSelector labels.Selector, endpointTargetPorts []int) (datastore.Datastore, error) {
-
-	if startCrdReconcilers {
-		return datastore.NewDatastore(ctx, epFactory), nil
-	}
-	endpointPool, err := NewEndpointPoolFromOptions(namespace, name, endpointSelector, endpointTargetPorts)
-	if err != nil {
-		setupLog.Error(err, "Failed to construct endpoint pool from options")
-		return nil, err
-	}
-	return datastore.NewDatastore(ctx, epFactory).WithEndpointPool(endpointPool), nil
+	return engine.NewEndpointPoolFromOptions(namespace, name, endpointSelector, endpointTargetPorts)
 }
 
 func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver.Options) (*configapiv1.EndpointPickerConfig, error) {
@@ -798,11 +671,7 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 }
 
 func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, refreshMetricsInterval time.Duration) (*config.Config, error) {
-	var extra []fwkplugin.Plugin
-	if r.endpointDiscovery != nil {
-		extra = append(extra, r.endpointDiscovery)
-	}
-	cfg, handle, rcCfg, err := engine.InstantiateConfig(ctx, rawConfig, ds, r.dlRuntime, refreshMetricsInterval, r.requestControlConfig, extra...)
+	cfg, handle, rcCfg, err := engine.InstantiateConfig(ctx, rawConfig, ds, r.dlRuntime, refreshMetricsInterval, r.requestControlConfig, r.endpointDiscovery)
 	if err != nil {
 		return nil, err
 	}
@@ -852,16 +721,6 @@ func newHealthGRPCServer(logger logr.Logger, ds datastore.Datastore, isLeader, d
 		draining:              draining,
 	})
 	return srv
-}
-
-func pluginReadinessCheckers(plugins []fwkplugin.Plugin) []fwkplugin.ReadinessChecker {
-	checkers := make([]fwkplugin.ReadinessChecker, 0)
-	for _, p := range plugins {
-		if checker, ok := p.(fwkplugin.ReadinessChecker); ok {
-			checkers = append(checkers, checker)
-		}
-	}
-	return checkers
 }
 
 // setupPeerDiscovery runs the PeerDiscovery plugin referenced by
@@ -934,115 +793,6 @@ func (r *Runner) connectPeerStore(source fwkdl.PeerSource) {
 		"syncer", syncer.TypedName().String())
 }
 
-// initAdmissionControl builds the request admission controller, gated by the
-// FlowControl feature gate. With FC on it constructs the FlowRegistry and
-// FlowController; with FC off it returns the legacy saturation-only controller.
-// Shared by the K8s and file-discovery startup paths so the two cannot drift.
-// poolName is the resolved pool name that labels the flow control metrics and
-// admission records, so it is set even when --pool-name is not.
-func (r *Runner) initAdmissionControl(
-	ctx context.Context,
-	opts *runserver.Options,
-	eppConfig *config.Config,
-	endpointCandidates contracts.EndpointCandidates,
-	poolName string,
-	crossReplicaScope string,
-) (contracts.EndpointCandidates, requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
-	if !r.featureGates[flowcontrol.FeatureGate] {
-		setupLog.Info("Flow Control layer is disabled via the flowControl feature gate, using legacy admission control")
-		return endpointCandidates,
-			requestcontrol.NewLegacyAdmissionController(eppConfig.SaturationDetector, endpointCandidates),
-			nil,
-			nil
-	}
-	setupLog.Info("Initializing Flow Control layer")
-	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, setupLog)
-
-	deps := fccontroller.Deps{
-		Registry:            registry,
-		SaturationDetector:  eppConfig.SaturationDetector,
-		EndpointCandidates:  endpointCandidates,
-		UsageLimitPolicy:    eppConfig.FlowControlConfig.UsageLimitPolicy,
-		BandSelectionPolicy: eppConfig.FlowControlConfig.BandSelectionPolicy,
-		CrossReplica:        eppConfig.FlowControlConfig.CrossReplica,
-	}
-	deps.CrossReplica.Scope = crossReplicaScope
-
-	var requestEvictor *fceviction.RequestEvictor
-	if eppConfig.FlowControlConfig.Controller.EnableEviction {
-		var err error
-		requestEvictor, err = buildRequestEvictor()
-		if err != nil {
-			setupLog.Error(err, "Failed to build eviction plumbing; in-flight eviction disabled")
-		} else {
-			deps.InFlightEvictor = requestEvictor
-			grace := deriveEvictionConfirmationGrace(eppConfig.SaturationDetector, opts)
-			eppConfig.FlowControlConfig.Controller.EvictionConfirmationGrace = grace
-			setupLog.Info("In-flight eviction plumbing initialized",
-				"filter", evictfiltering.SheddableFilterType,
-				"ordering", evictordering.PriorityThenTimeOrderingType,
-				"confirmationGrace", grace)
-		}
-	}
-
-	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
-	return endpointCandidates,
-		requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
-		registry,
-		requestEvictor
-}
-
-const (
-	// evictionEngineReclaimBudget covers the engine-side abort and KV garbage-collection time
-	// between a revoked request's stream termination and the freed capacity appearing in scraped
-	// metrics.
-	evictionEngineReclaimBudget = 250 * time.Millisecond
-	// evictionLeadingSensorGrace covers scheduling jitter for sensors whose gauge updates in the
-	// same event chain as the confirmation (a few dispatch ticks).
-	evictionLeadingSensorGrace = 10 * time.Millisecond
-)
-
-// deriveEvictionConfirmationGrace computes the reclamation pacing grace from the paired saturation
-// detector's confirmation-to-visibility lag. The grace is a property of the sensor, not a
-// preference, so it is derived rather than configured (see docs/flow-control-eviction.md).
-func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, opts *runserver.Options) time.Duration {
-	if detector != nil && detector.TypedName().Type == concurrency.ConcurrencyDetectorType {
-		// The concurrency detector's counters decrement when the stream terminates: the gauge leads
-		// physical reclamation, and only dispatch-loop jitter separates confirmation from visibility.
-		return evictionLeadingSensorGrace
-	}
-	// Scraped sensors (utilization detector, or any custom detector, conservatively): the freed
-	// capacity is visible only after the engine reclaims it and the next non-stale scrape lands.
-	// The utilization detector's staleness window is its metricsStalenessThreshold parameter. For
-	// any other detector the window is unknown, so the grace falls back to
-	// --metrics-staleness-threshold. The grace takes the larger of the two, so raising the
-	// detector's threshold above the flag lengthens the grace and the default is unchanged.
-	staleness := opts.MetricsStalenessThreshold
-	if d, ok := detector.(*utilization.Detector); ok {
-		staleness = max(staleness, d.MetricsStalenessThreshold())
-	}
-	return opts.RefreshMetricsInterval + staleness + evictionEngineReclaimBudget
-}
-
-// buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
-// policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
-// together. See docs/flow-control-eviction.md.
-func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
-	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, fwkplugin.StrictDecoder(nil), nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create eviction ordering policy: %w", err)
-	}
-	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, fwkplugin.StrictDecoder(nil), nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create eviction filter policy: %w", err)
-	}
-	return fceviction.NewRequestEvictor(
-		orderingPlugin.(fwkfc.EvictionOrderingPolicy),
-		filterPlugin.(fwkfc.EvictionFilterPolicy),
-		fceviction.NewImmediateResponseEvictor(),
-	), nil
-}
-
 // validateConfig runs the configuration checks of a real start against an
 // empty datastore: the discovery flags of Kubernetes mode, the objectives
 // file of file-discovery mode, plugin instantiation and the config checks of
@@ -1103,7 +853,7 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 		}
 	}
 	if r.schedulerConfig == nil {
-		return errSchedulerConfigMissing
+		return engine.ErrSchedulerConfigMissing
 	}
 	return nil
 }
@@ -1125,20 +875,6 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		err := fmt.Errorf("flag %q is not supported in file-discovery mode: the standalone metrics server serves the decision endpoint without metrics-endpoint authentication", "scheduling-decisions-history")
 		setupLog.Error(err, "Failed to start EPP")
 		return err
-	}
-
-	epf := r.setupMetricsCollection(opts)
-
-	namespace := engine.ResolvePoolNamespace(opts.PoolNamespace)
-	poolName := opts.PoolName
-	if poolName == "" {
-		poolName = "epp"
-	}
-	pool := datalayer.NewEndpointPool(namespace, poolName)
-	ds := datastore.NewDatastore(r.servingCtx, epf).WithEndpointPool(pool)
-	objectivePriorities, err := engine.LoadObjectivesFile(opts.ObjectivesFile, ds)
-	if err != nil {
-		return fmt.Errorf("failed to load objectives file %q: %w", opts.ObjectivesFile, err)
 	}
 
 	// On bare metal / Slurm / Ray (or any deployment without the K8s Downward
@@ -1170,36 +906,22 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
 		"k8s-notification-source data layer plugins); see docs/discovery.md")
 
-	eppConfig, err := r.parseConfigurationPhaseTwo(r.servingCtx, rawConfig, ds, opts.RefreshMetricsInterval)
+	eng, err := engine.New(r.servingCtx, opts.Config,
+		engine.WithLogger(ctrl.Log.WithName("engine")),
+		engine.WithRawConfig(r.rawConfigResult(rawConfig)),
+		engine.WithRequestControlConfig(r.requestControlConfig),
+	)
 	if err != nil {
 		return err
 	}
+	r.syncFromEngine(eng, nil)
+	ds := eng.Datastore()
+	disc := eng.EndpointDiscovery()
+	gknn := eng.GKNN()
+	namespace, poolName := gknn.Namespace, gknn.Name
 
-	disc, err := engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig)
-	if err != nil {
-		return fmt.Errorf("failed to resolve discovery plugin: %w", err)
-	}
-
-	scheduler, err := r.configureServing(opts, eppConfig)
-	if err != nil {
-		return err
-	}
-
-	gknn := common.GKNN{
-		NamespacedName: types.NamespacedName{Name: poolName, Namespace: namespace},
-	}
-	// Per-request priority comes from --objectives-file; a request whose
-	// objective is not loaded gets Director.defaultPriority. Static bands from
-	// config apply at registry construction; --objectives-file bands are
-	// provisioned before the server starts serving.
-	// The objectives-file bands are provisioned inside newServerRunner. The server
-	// runner's band control plane is read only by SetupWithManager, which this
-	// mode never calls, and NewControllerConfig(false) starts no
-	// InferenceObjective reconciler, so nothing updates the bands at runtime.
-	pluginCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
-	engineCheckers := append(slices.Clone(pluginCheckers), engine.DiscoveryReadiness{EndpointDiscovery: disc})
-	serverRunner, _ := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		controller.NewControllerConfig(false), objectivePriorities, engineCheckers, engine.EndpointsAPIReady(ds, disc, true))
+	pluginCheckers := engine.PluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
+	serverRunner := runserver.NewExtProcServerRunner(opts, controller.NewControllerConfig(false), eng)
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
@@ -1244,6 +966,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		if err := r.dlRuntime.StartCrossReplicaSync(r.servingCtx); err != nil {
 			return err
 		}
+		eng.StartCrossReplicaPublisher()
 		<-ctx.Done()
 		return nil
 	})

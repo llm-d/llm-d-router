@@ -43,6 +43,18 @@ type AppProtocolSupporter interface {
 	Claims() fwkrh.Claims
 }
 
+// PluginReadinessCheckers returns the subset of plugins implementing
+// fwkplugin.ReadinessChecker.
+func PluginReadinessCheckers(plugins []fwkplugin.Plugin) []fwkplugin.ReadinessChecker {
+	checkers := make([]fwkplugin.ReadinessChecker, 0)
+	for _, p := range plugins {
+		if checker, ok := p.(fwkplugin.ReadinessChecker); ok {
+			checkers = append(checkers, checker)
+		}
+	}
+	return checkers
+}
+
 // CheckPluginReadiness returns the first readiness error from checkers.
 func CheckPluginReadiness(checkers []fwkplugin.ReadinessChecker) error {
 	for _, checker := range checkers {

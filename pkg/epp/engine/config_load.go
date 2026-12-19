@@ -48,10 +48,25 @@ type RawConfigResult struct {
 	FeatureGates        map[string]bool
 }
 
-// LoadRawConfig executes phase-one configuration loading: it reads ConfigText
-// or ConfigFile, registers feature gates and built-in plugins, and parses the
-// raw EndpointPickerConfig.
+// ValidateConfigSource rejects conflicting or incomplete configuration source
+// settings on cfg.
+func ValidateConfigSource(cfg *Config) error {
+	if cfg.ConfigText != "" && cfg.ConfigFile != "" {
+		return fmt.Errorf("both the %q and %q flags cannot be set at the same time", "config-file", "config-text")
+	}
+	if cfg.WatchConfigFile && cfg.ConfigFile == "" {
+		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
+	}
+	return nil
+}
+
+// LoadRawConfig validates the configuration source, reads ConfigText or
+// ConfigFile, registers feature gates and built-in plugins, and parses the raw
+// EndpointPickerConfig.
 func LoadRawConfig(ctx context.Context, cfg *Config) (*RawConfigResult, error) {
+	if err := ValidateConfigSource(cfg); err != nil {
+		return nil, err
+	}
 	logger := log.FromContext(ctx)
 
 	var configBytes []byte
@@ -100,10 +115,11 @@ func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
 	}
 }
 
-// InstantiateConfig executes phase-two configuration: it instantiates plugins,
-// adds any extraPlugins (such as a built-in discovery plugin), auto-creates
-// missing data producers, validates and orders the producer DAG, registers
-// datalayer dependencies on dlRuntime, and populates rcCfg (creating one when nil).
+// InstantiateConfig instantiates plugins, adds an optional extraDiscovery
+// plugin, creates missing data producers, orders the producer DAG, registers
+// datalayer dependencies on dlRuntime, and populates rcCfg (or creates one when
+// nil). It returns an error when extraDiscovery or the built-in poll-status
+// producer shares a name with an existing plugin on the handle.
 func InstantiateConfig(
 	ctx context.Context,
 	rawConfig *configapiv1.EndpointPickerConfig,
@@ -111,7 +127,7 @@ func InstantiateConfig(
 	dlRuntime *datalayer.Runtime,
 	refreshMetricsInterval time.Duration,
 	rcCfg *requestcontrol.Config,
-	extraPlugins ...fwkplugin.Plugin,
+	extraDiscovery fwkdl.EndpointDiscovery,
 ) (*config.Config, fwkplugin.Handle, *requestcontrol.Config, error) {
 	logger := log.FromContext(ctx)
 	if rcCfg == nil {
@@ -126,14 +142,22 @@ func InstantiateConfig(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
 	}
-	for _, extra := range extraPlugins {
-		if extra != nil {
-			handle.AddPlugin(extra.TypedName().Name, extra)
+	addUniquePlugin := func(p fwkplugin.Plugin) error {
+		name := p.TypedName().Name
+		if handle.Plugin(name) != nil {
+			return fmt.Errorf("duplicate plugin name %q", name)
+		}
+		handle.AddPlugin(name, p)
+		return nil
+	}
+	if extraDiscovery != nil {
+		if err := addUniquePlugin(extraDiscovery); err != nil {
+			return nil, nil, nil, err
 		}
 	}
-
-	pollStatus := datalayer.NewPollStatusProducer(cfg.DataConfig)
-	handle.AddPlugin(pollStatus.TypedName().Name, pollStatus)
+	if err := addUniquePlugin(datalayer.NewPollStatusProducer(cfg.DataConfig)); err != nil {
+		return nil, nil, nil, err
+	}
 
 	// Auto-create any DataProducer plugins that are needed by consumers already in
 	// the config but not yet satisfied by an existing producer.
