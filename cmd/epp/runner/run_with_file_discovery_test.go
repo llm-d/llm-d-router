@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -269,6 +270,179 @@ dataLayer:
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("inflight:inflight-load-producer", "test-ns/stub")
 	}, 2*time.Second, 10*time.Millisecond, "file-discovery endpoint should publish cross-replica state")
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runWithFileDiscovery returned unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runWithFileDiscovery did not return after context cancel")
+	}
+}
+
+// startOrderSyncer records whether a write reached it before Start, and keeps the peer set it is given.
+type startOrderSyncer struct {
+	fwkdl.CrossReplicaSyncer
+	mu             sync.Mutex
+	started        bool
+	sets           int
+	setBeforeStart bool
+	source         fwkdl.PeerSource
+}
+
+func (s *startOrderSyncer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "start-order-syncer", Name: "start-order-syncer"}
+}
+
+func (s *startOrderSyncer) Start(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.started = true
+	return nil
+}
+
+func (s *startOrderSyncer) SetPeerSource(source fwkdl.PeerSource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.source = source
+}
+
+func (s *startOrderSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
+	s.recordSet()
+	return s.CrossReplicaSyncer.Set(ctx, spec, endpointID)
+}
+
+func (s *startOrderSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, _ time.Duration) map[string]error {
+	s.recordSet()
+	failed := map[string]error{}
+	for _, id := range endpointIDs {
+		if err := s.CrossReplicaSyncer.Set(ctx, spec, id); err != nil {
+			failed[id] = err
+		}
+	}
+	return failed
+}
+
+func (s *startOrderSyncer) recordSet() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sets++
+	if !s.started {
+		s.setBeforeStart = true
+	}
+}
+
+// peers returns the peer set once the publisher has written at least once.
+func (s *startOrderSyncer) peers() []fwkdl.PeerMetadata {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sets == 0 || s.source == nil {
+		return nil
+	}
+	return s.source.Peers()
+}
+
+// pushingPeerDiscovery reports one peer as soon as it starts.
+type pushingPeerDiscovery struct {
+	peer  fwkdl.PeerMetadata
+	ready chan struct{}
+}
+
+func (d *pushingPeerDiscovery) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "pushing-peer-discovery", Name: "pushing-peer-discovery"}
+}
+
+func (d *pushingPeerDiscovery) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
+	notifier.Upsert(&d.peer)
+	close(d.ready)
+	<-ctx.Done()
+	return nil
+}
+
+func (d *pushingPeerDiscovery) Ready() <-chan struct{} { return d.ready }
+
+// TestRunWithFileDiscovery_FlowControlSyncer covers a syncer set only under flowControl.crossReplica:
+// it is started before the flow control publisher writes to it, and peer discovery runs and feeds it.
+func TestRunWithFileDiscovery_FlowControlSyncer(t *testing.T) {
+	syncer := &startOrderSyncer{CrossReplicaSyncer: localsyncer.NewLocalSyncer("start-order-syncer", "test-replica")}
+	fwkplugin.Register("start-order-syncer", fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return syncer, nil
+	})
+	peer := fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: "test-ns", Name: "epp-1"}, Address: "10.0.0.2", Port: "9002"}
+	disc := &pushingPeerDiscovery{peer: peer, ready: make(chan struct{})}
+	fwkplugin.Register("pushing-peer-discovery", fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return disc, nil
+	})
+
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	grpcListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = grpcListener.Close() })
+	healthListener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = healthListener.Close() })
+
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.SecureServing = false
+	opts.PoolName = testPoolName
+	opts.PoolNamespace = "test-ns"
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: file-discovery
+  type: file-discovery
+  parameters:
+    path: %q
+    watchFile: false
+- type: start-order-syncer
+- type: pushing-peer-discovery
+flowControl:
+  crossReplica:
+    syncerPluginRef: start-order-syncer
+    syncInterval: 5ms
+  priorityBands:
+  - priority: 0
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+    peers:
+      pluginRef: pushing-peer-discovery
+`, endpointsPath)
+
+	r := NewRunner()
+	r.grpcListener = grpcListener
+	r.healthListener = healthListener
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	deadline := time.After(10 * time.Second)
+	for len(syncer.peers()) == 0 {
+		select {
+		case err := <-runErr:
+			t.Fatalf("runWithFileDiscovery exited before the syncer was written to: %v", err)
+		case <-deadline:
+			t.Fatal("timeout waiting for a flow control write and a discovered peer")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	assert.Equal(t, []fwkdl.PeerMetadata{peer}, syncer.peers(), "the syncer sees the peer that discovery reported")
+	syncer.mu.Lock()
+	assert.False(t, syncer.setBeforeStart, "the flow control publisher wrote before the syncer was started")
+	syncer.mu.Unlock()
 
 	cancel()
 	select {

@@ -87,6 +87,11 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: ` + ref + "\n"
 	}
 
+	// A p2p-syncer set only under flowControl.crossReplica, with no dataLayer.discovery.peers.
+	flowControlP2PConfig := strings.Replace(fileDiscoveryConfig, "- type: approx-prefix-cache-producer",
+		"- name: p2p\n  type: p2p-syncer\n  parameters:\n    port: \"9003\"\n- type: approx-prefix-cache-producer", 1) +
+		"flowControl:\n  crossReplica:\n    syncerPluginRef: p2p\n"
+
 	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
 		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
 			"\n- type: approx-prefix-cache-producer") + `dataLayer:
@@ -177,11 +182,23 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
 		{
-			name: "k8s peer discovery in file-discovery mode",
+			name: "k8s_peer_discovery_in_file_discovery_mode",
 			configText: strings.Replace(peersConfig("peers"), "- type: approx-prefix-cache-producer",
 				"- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+"\n- type: approx-prefix-cache-producer", 1) +
 				"    endpoints:\n      pluginRef: file-disc\n",
 			wantErr: "which file-discovery mode does not run",
+		},
+		{
+			name:       "flow_control_p2p_syncer_without_peers",
+			configText: flowControlP2PConfig + "featureGates:\n- flowControl\n",
+			allowAlpha: true,
+			wantErr:    "dataLayer.discovery.peers",
+		},
+		{
+			// With the gate off the flowControl section is ignored, so its syncer needs no peers.
+			name:       "flow_control_p2p_syncer_without_peers_gate_off",
+			configText: flowControlP2PConfig,
+			allowAlpha: true,
 		},
 		{
 			// A Kubernetes-backed discovery plugin runs under the controller
