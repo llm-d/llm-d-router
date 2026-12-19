@@ -457,10 +457,11 @@ type RequestHandlerConfig struct {
 
 	// +optional
 	// RequestStreamUsage, when true, lets the EPP add
-	// stream_options.include_usage to a streamed OpenAI chat completions or
-	// completions request that does not ask for usage, so the model server
-	// reports the token usage that the EPP's token metrics and usage-reading
-	// plugins depend on. The EPP removes the usage-only frame this adds from the
+	// stream_options.include_usage to a streamed OpenAI chat completions,
+	// completions or vLLM /inference/v1/generate request that does not ask for
+	// usage, so the model server reports the token usage that the EPP's token
+	// metrics and usage-reading plugins depend on. A stream option that is not a
+	// JSON boolean is left for the model server to read. The EPP removes the usage-only frame this adds from the
 	// response before it reaches the client. It is off by default: when disabled
 	// the request body is forwarded unchanged.
 	RequestStreamUsage bool `json:"requestStreamUsage,omitempty"`
