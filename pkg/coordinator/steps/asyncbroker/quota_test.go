@@ -215,3 +215,294 @@ func TestAsyncQuotaCallGuardsExpire(t *testing.T) {
 	}
 	require.Equal(t, 2, guards, "one guard for the acquire and one for the release")
 }
+
+// dropAcquireRepliesConn drops the reply of every EVALSHA whose command carries
+// dropHash while armed is true. Other scripts (such as release and rollback)
+// pass through unchanged.
+type dropAcquireRepliesConn struct {
+	net.Conn
+	armed    *atomic.Bool
+	dropHash []byte
+	drop     bool
+}
+
+func (c *dropAcquireRepliesConn) Write(b []byte) (int, error) {
+	lower := bytes.ToLower(b)
+	if bytes.Contains(lower, []byte("\r\nevalsha\r\n")) && bytes.Contains(lower, c.dropHash) && c.armed.Load() {
+		c.drop = true
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *dropAcquireRepliesConn) Read(b []byte) (int, error) {
+	if c.drop {
+		_, _ = c.Conn.Read(b) // the reply arrived, so the script ran
+		_ = c.Close()
+		return 0, io.EOF
+	}
+	return c.Conn.Read(b)
+}
+
+// processHook adapts a ProcessHook function into a redis.Hook.
+type processHook struct {
+	fn func(redis.ProcessHook) redis.ProcessHook
+}
+
+func (h processHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h processHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h processHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return h.fn(next)
+}
+
+func newTestQuotaClassifier(rdb *redis.Client, windowSeconds int, logger logr.Logger) *asyncQuotaClassifier {
+	return &asyncQuotaClassifier{
+		rdb: rdb,
+		cfg: asyncQuotaConfig{
+			Prefix: "quota:", Attribute: "userid",
+			Limits: map[string]int{"team-a": 2}, WindowSeconds: windowSeconds,
+		},
+		logger: logger,
+	}
+}
+
+func isEvalCmd(cmd redis.Cmder) bool {
+	name := cmd.Name()
+	return name == "eval" || name == "evalsha"
+}
+
+func isNoScriptErr(err error) bool {
+	return err != nil && redis.HasErrorPrefix(err, "NOSCRIPT")
+}
+
+func TestAsyncQuotaClassifyLostAllRepliesRollsBackSlot(t *testing.T) {
+	mr := miniredis.RunT(t)
+	armed := &atomic.Bool{}
+	dropHash := []byte(strings.ToLower(quotaAcquireScript.Hash()))
+	rdb := redis.NewClient(&redis.Options{
+		Addr:            mr.Addr(),
+		MinRetryBackoff: time.Millisecond,
+		MaxRetryBackoff: 5 * time.Millisecond,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &dropAcquireRepliesConn{Conn: conn, armed: armed, dropHash: dropHash}, nil
+		},
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	require.NoError(t, quotaAcquireScript.Load(t.Context(), rdb).Err())
+	require.NoError(t, quotaReleaseScript.Load(t.Context(), rdb).Err())
+	q := newTestQuotaClassifier(rdb, 60, logr.New(failOnErrorSink{t: t}))
+
+	class1, release1, err := q.classify(t.Context(), "team-a")
+	require.NoError(t, err)
+	require.Equal(t, asyncClassificationReserved, class1)
+	require.NotNil(t, release1)
+	requireQuotaCount(t, mr, "1", "first holder takes one slot")
+
+	armed.Store(true)
+	class2, release2, err := q.classify(t.Context(), "team-a")
+	require.Error(t, err)
+	require.Equal(t, asyncClassificationReserved, class2)
+	require.Nil(t, release2)
+	requireQuotaCount(t, mr, "1", "lost-reply acquire rolls back its slot and leaves the other holder intact")
+
+	armed.Store(false)
+	class3, release3, err := q.classify(t.Context(), "team-a")
+	require.NoError(t, err)
+	require.Equal(t, asyncClassificationReserved, class3)
+	require.NotNil(t, release3)
+	requireQuotaCount(t, mr, "2", "full limit remains usable after rollback")
+
+	release1()
+	release3()
+	requireQuotaCount(t, mr, "0", "all slots are returned after release")
+}
+
+func TestAsyncQuotaCanceledClassifySkipsRedis(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	evals := 0
+	rdb.AddHook(processHook{fn: func(next redis.ProcessHook) redis.ProcessHook {
+		return func(ctx context.Context, cmd redis.Cmder) error {
+			if isEvalCmd(cmd) {
+				evals++
+			}
+			return next(ctx, cmd)
+		}
+	}})
+	q := newTestQuotaClassifier(rdb, 60, logr.New(failOnErrorSink{t: t}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	class, release, err := q.classify(ctx, "team-a")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, asyncClassificationReserved, class)
+	require.Nil(t, release)
+	require.Zero(t, evals, "neither acquire nor rollback should call Redis")
+}
+
+func TestAsyncQuotaFailedIncrementMarksGuardAborted(t *testing.T) {
+	mr := miniredis.RunT(t)
+	// Parses as a Lua number below the limit, but Redis INCR rejects it.
+	require.NoError(t, mr.Set(quotaTestKey, "1.5"))
+
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	require.NoError(t, quotaAcquireScript.Load(t.Context(), rdb).Err())
+
+	var (
+		evals             int
+		guardAfterAcquire string
+		guardErr          error
+	)
+	rdb.AddHook(processHook{fn: func(next redis.ProcessHook) redis.ProcessHook {
+		return func(ctx context.Context, cmd redis.Cmder) error {
+			if !isEvalCmd(cmd) {
+				return next(ctx, cmd)
+			}
+			err := next(ctx, cmd)
+			if isNoScriptErr(err) {
+				return err
+			}
+			evals++
+			if evals == 1 {
+				args := cmd.Args()
+				if len(args) > 4 {
+					if guardKey, ok := args[4].(string); ok {
+						guardAfterAcquire, guardErr = mr.Get(guardKey)
+					}
+				}
+			}
+			return err
+		}
+	}})
+	q := newTestQuotaClassifier(rdb, 60, logr.New(failOnErrorSink{t: t}))
+
+	class, release, err := q.classify(t.Context(), "team-a")
+	require.Error(t, err)
+	require.Equal(t, asyncClassificationReserved, class)
+	require.Nil(t, release)
+	require.Equal(t, 2, evals, "one acquire and one rollback")
+	require.NoError(t, guardErr)
+	require.Equal(t, "0", guardAfterAcquire, "acquire aborts its guard before rollback")
+	requireQuotaCount(t, mr, "1.5", "non-integer counter stays unchanged")
+}
+
+func TestAsyncQuotaFailedClassifyRollsBackOnlyItsSlot(t *testing.T) {
+	const windowSeconds = 10
+	tests := []struct {
+		name    string
+		applied bool
+		expired bool
+	}{
+		{name: "grant", applied: true},
+		{name: "no_grant"},
+		{name: "expired_counter", applied: true, expired: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			directRdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = directRdb.Close() })
+			require.NoError(t, quotaAcquireScript.Load(t.Context(), directRdb).Err())
+			directQ := newTestQuotaClassifier(directRdb, windowSeconds, logr.New(failOnErrorSink{t: t}))
+
+			class1, release1, err := directQ.classify(t.Context(), "team-a")
+			require.NoError(t, err)
+			require.Equal(t, asyncClassificationReserved, class1)
+			require.NotNil(t, release1)
+
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+			require.NoError(t, quotaAcquireScript.Load(t.Context(), rdb).Err())
+			q := newTestQuotaClassifier(rdb, windowSeconds, logr.New(failOnErrorSink{t: t}))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var (
+				acquireKeys         []string
+				setupErr            error
+				rollbackCalled      bool
+				rollbackCtxErr      error
+				rollbackHasDeadline bool
+				rollbackRemaining   time.Duration
+				rollbackErr         error
+				rollbackRetryErr    error
+			)
+			acquireHash := quotaAcquireScript.Hash()
+			rdb.AddHook(processHook{fn: func(next redis.ProcessHook) redis.ProcessHook {
+				return func(callCtx context.Context, cmd redis.Cmder) error {
+					if !isEvalCmd(cmd) {
+						return next(callCtx, cmd)
+					}
+					args := cmd.Args()
+					scriptID, _ := args[1].(string)
+					if scriptID == acquireHash {
+						if len(args) > 4 {
+							k0, _ := args[3].(string)
+							k1, _ := args[4].(string)
+							acquireKeys = []string{k0, k1}
+						}
+						if tc.applied {
+							setupErr = next(t.Context(), cmd)
+						}
+						if tc.expired {
+							mr.FastForward(windowSeconds * time.Second)
+							_, _, err := directQ.classify(t.Context(), "team-a")
+							if err != nil {
+								setupErr = err
+							}
+						}
+						cancel()
+						cmd.SetErr(context.Canceled)
+						return context.Canceled
+					}
+
+					err := next(callCtx, cmd)
+					if isNoScriptErr(err) {
+						return err
+					}
+					rollbackCalled = true
+					rollbackCtxErr = callCtx.Err()
+					var deadline time.Time
+					deadline, rollbackHasDeadline = callCtx.Deadline()
+					rollbackRemaining = time.Until(deadline)
+					rollbackErr = err
+					rollbackRetryErr = directRdb.Do(t.Context(), args...).Err()
+					return err
+				}
+			}})
+
+			class, release, err := q.classify(ctx, "team-a")
+			require.NoError(t, setupErr)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, asyncClassificationReserved, class)
+			require.Nil(t, release)
+			require.True(t, rollbackCalled)
+			require.NoError(t, rollbackCtxErr, "cleanup must outlive the canceled acquire")
+			require.True(t, rollbackHasDeadline, "cleanup must have its own deadline")
+			require.Positive(t, rollbackRemaining)
+			require.LessOrEqual(t, rollbackRemaining, quotaRollbackTimeout)
+			require.NoError(t, rollbackErr)
+			require.NoError(t, rollbackRetryErr, "cleanup can be retried")
+
+			if !tc.applied {
+				res, err := quotaAcquireScript.Run(t.Context(), directRdb, acquireKeys, 2, windowSeconds, quotaCallGuardTTL.Milliseconds()).Int64()
+				require.NoError(t, err)
+				require.Zero(t, res, "a late acquire must not take a slot")
+			}
+			requireQuotaCount(t, mr, "1", "the other holder keeps its slot")
+		})
+	}
+}

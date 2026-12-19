@@ -51,6 +51,10 @@ type asyncQuotaClassifier struct {
 // after this deadline.
 const quotaCallTimeout = 30 * time.Second
 
+// quotaRollbackTimeout limits the retry budget for synchronous best-effort
+// cleanup after a failed acquire.
+const quotaRollbackTimeout = 2 * time.Second
+
 // quotaCallGuardTTL outlasts the retries of one script call. The last attempt
 // starts within quotaCallTimeout of the first. The remaining 90s cover that
 // attempt's connection handshake and write, unless the Redis URL raises
@@ -70,17 +74,43 @@ func quotaCallGuardKey(key, token string) string {
 // check-and-increment, including the call guard and the TTL refresh on every
 // acquire so counters cannot expire while requests are in flight.
 var quotaAcquireScript = redis.NewScript(`
-if redis.call("EXISTS", KEYS[2]) == 1 then
-	return 1
+local guard = redis.call("GET", KEYS[2])
+if guard then
+	return tonumber(guard)
 end
 local current = redis.call("GET", KEYS[1])
 if current and tonumber(current) >= tonumber(ARGV[1]) then
 	return 0
 end
 redis.call("SET", KEYS[2], "1", "PX", ARGV[3])
-redis.call("INCR", KEYS[1])
+local count = redis.pcall("INCR", KEYS[1])
+if type(count) == "table" then
+	-- A failed increment must not be mistaken for a grant.
+	redis.call("SET", KEYS[2], "0", "PX", ARGV[3])
+	return count
+end
 redis.call("EXPIRE", KEYS[1], ARGV[2])
 return 1
+`)
+
+//nolint:dupword // Each Lua "end" closes its own nested block.
+var quotaRollbackScript = redis.NewScript(`
+local guard = redis.call("GET", KEYS[2])
+if guard == "0" then
+	return 0
+end
+local remaining = redis.call("PTTL", KEYS[2])
+-- Fence a delayed acquire with the same token, even if it has not run.
+redis.call("SET", KEYS[2], "0", "PX", ARGV[2])
+-- The guard can outlive the counter. Only roll back while the original
+-- counter's TTL still guarantees it has not expired and been recreated.
+if guard == "1" and remaining > 0 and tonumber(ARGV[2]) - remaining < tonumber(ARGV[1]) * 1000 then
+	local current = redis.call("GET", KEYS[1])
+	if current and tonumber(current) > 0 then
+		redis.call("DECR", KEYS[1])
+	end
+end
+return 0
 `)
 
 //nolint:dupword // Each Lua "end" closes its own nested block.
@@ -113,8 +143,12 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 	keys := []string{key, quotaCallGuardKey(key, uuid.NewString())}
 	callCtx, cancel := context.WithTimeout(ctx, quotaCallTimeout)
 	defer cancel()
+	if err := callCtx.Err(); err != nil {
+		return asyncClassificationReserved, nil, fmt.Errorf("quota check failed (failing open): %w", err)
+	}
 	res, err := quotaAcquireScript.Run(callCtx, q.rdb, keys, limit, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Result()
 	if err != nil {
+		q.rollbackAcquire(keys, tenant)
 		return asyncClassificationReserved, nil, fmt.Errorf("quota check failed (failing open): %w", err)
 	}
 	if v, ok := res.(int64); !ok || v == 0 {
@@ -134,4 +168,15 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 		}
 	}
 	return asyncClassificationReserved, release, nil
+}
+
+// rollbackAcquire reuses the acquire guard to undo its grant at most once.
+func (q *asyncQuotaClassifier) rollbackAcquire(keys []string, tenant string) {
+	// Background context: the acquire context may be canceled even when the
+	// increment succeeded.
+	callCtx, cancel := context.WithTimeout(context.Background(), quotaRollbackTimeout)
+	defer cancel()
+	if err := quotaRollbackScript.Run(callCtx, q.rdb, keys, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Err(); err != nil {
+		q.logger.Error(err, "quota rollback failed, counter may stay elevated until the window ttl", "tenant", tenant)
+	}
 }
