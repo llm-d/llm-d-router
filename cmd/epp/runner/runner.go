@@ -803,7 +803,9 @@ func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, e
 	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg controller.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
-	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
+	// Admission leaves out endpoints no new request can reach, such as a rollout revision missing a role.
+	admissionCandidates := requestcontrol.ServedEndpointCandidates(endpointCandidates, r.PluginHandle.GetAllPlugins())
+	admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, admissionCandidates, gknn.Name, gknn.NamespacedName.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
@@ -1523,11 +1525,10 @@ func (r *Runner) initAdmissionControl(
 	endpointCandidates contracts.EndpointCandidates,
 	poolName string,
 	crossReplicaScope string,
-) (contracts.EndpointCandidates, requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
+) (requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
 	if !r.featureGates[flowcontrol.FeatureGate] {
 		setupLog.Info("Flow Control layer is disabled via the flowControl feature gate, using legacy admission control")
-		return endpointCandidates,
-			requestcontrol.NewLegacyAdmissionController(eppConfig.SaturationDetector, endpointCandidates),
+		return requestcontrol.NewLegacyAdmissionController(eppConfig.SaturationDetector, endpointCandidates),
 			nil,
 			nil
 	}
@@ -1562,8 +1563,7 @@ func (r *Runner) initAdmissionControl(
 	}
 
 	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
-	return endpointCandidates,
-		requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
+	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
 		registry,
 		requestEvictor
 }

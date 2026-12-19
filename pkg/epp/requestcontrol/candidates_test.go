@@ -27,7 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -261,4 +263,30 @@ func TestDatastoreEndpointCandidates_IPv6Subset(t *testing.T) {
 			}
 		})
 	}
+}
+
+type dropEndpoint struct{ name string }
+
+func (dropEndpoint) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "drop", Name: "drop"}
+}
+
+func (d dropEndpoint) ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint {
+	var kept []fwkdl.Endpoint
+	for _, ep := range endpoints {
+		if ep.GetMetadata().Name != d.name {
+			kept = append(kept, ep)
+		}
+	}
+	return kept
+}
+
+func TestServedEndpointCandidates(t *testing.T) {
+	a := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Name: "a"}, nil)
+	b := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Name: "b"}, nil)
+	base := NewDatastoreEndpointCandidates(&mockDatastore{pods: []fwkdl.Endpoint{a, b}})
+
+	assert.Same(t, contracts.EndpointCandidates(base), ServedEndpointCandidates(base, nil), "no filter keeps the candidates")
+	got := ServedEndpointCandidates(base, []fwkplugin.Plugin{dropEndpoint{"a"}}).Locate(context.Background(), nil)
+	assert.Equal(t, []fwkdl.Endpoint{b}, got)
 }
