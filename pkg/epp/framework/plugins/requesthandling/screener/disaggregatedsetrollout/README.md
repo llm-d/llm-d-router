@@ -165,9 +165,11 @@ prefill request -> choose revision B -> x-llm-d-disagg-revision: B
 decode request  -> strict revision B -> no GetOrSet
 ```
 
-A decode request without the forwarded `x-llm-d-disagg-revision` does not implement
-the supported P/D protocol. Do not rely on `GetOrSet` to coordinate separate
-prefill and decode EPPs.
+The coordinator omits the header from the decode request described in
+[Revision coordination](../../../../../../../docs/coordinator_architecture.md#revision-coordination).
+Any other decode request without the forwarded `x-llm-d-disagg-revision` does not
+implement the supported P/D protocol. Do not rely on `GetOrSet` to coordinate
+separate prefill and decode EPPs.
 
 On shared ingress, configure Coordinator signing and EPP
 `requestHandler.trustedCallerAuth` with the same secret. Without an EPP
@@ -227,6 +229,11 @@ coordinator's `conditional-decode` phase, which runs before prefill, chooses the
 revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
+
+For the decode request that the coordinator sends without the header, a
+Screener in `disabled` mode keeps every decode endpoint. In an active mode it
+chooses a revision, and fails the request closed when `requiredRoles` names a
+role whose Pods `scope` does not match.
 
 With revision gating active and `disableCoordination` unset, EPP fails at
 startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,

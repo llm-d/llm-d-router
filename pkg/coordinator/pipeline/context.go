@@ -23,6 +23,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -202,6 +204,14 @@ func (rc *RequestContext) CaptureResponseHeaders(responses ...http.Header) {
 		}
 		rc.downstreamHeaders[name] = winner
 	}
+}
+
+// ClearRevisionDecision lets later phases choose their own rollout revision:
+// it drops the captured x-llm-d-disagg-revision and replaces the revision
+// decision ID, under which a coordinating EPP stored the earlier choice.
+func (rc *RequestContext) ClearRevisionDecision() {
+	delete(rc.downstreamHeaders, reqcommon.DisaggregatedRevisionHeaderKey)
+	rc.RevisionDecisionID = uuid.NewString()
 }
 
 // P2PPeer is a pod's OffloadingConnector P2P tier address, the one a KV pull
