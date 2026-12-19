@@ -1098,6 +1098,7 @@ func TestPassthrough_GRPCEncodedSeparatorIsDenied(t *testing.T) {
 	}{
 		{name: "unlisted_method", path: "/vllm.Control%2FShutdown"},
 		{name: "listed_method", path: "/grpc.health.v1.Health%2FCheck"},
+		{name: "listed_method_literal_backslash", path: `/grpc.health.v1.Health\Check`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")

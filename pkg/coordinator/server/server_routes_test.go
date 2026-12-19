@@ -627,15 +627,18 @@ func TestServerNoStepsServesProbesLocally(t *testing.T) {
 func TestServerReadinessChecks(t *testing.T) {
 	errNotReady := errors.New("engine not ready")
 	tests := []struct {
-		name   string
-		checks []func() error
-		want   int
+		name     string
+		checks   []func() error
+		draining bool
+		want     int
+		wantBody string
 	}{
-		{name: "no_checks", want: http.StatusOK},
-		{name: "nil_check_ignored", checks: []func() error{nil}, want: http.StatusOK},
-		{name: "passing_check", checks: []func() error{func() error { return nil }}, want: http.StatusOK},
-		{name: "failing_check", checks: []func() error{func() error { return errNotReady }}, want: http.StatusServiceUnavailable},
-		{name: "second_check_fails", checks: []func() error{func() error { return nil }, func() error { return errNotReady }}, want: http.StatusServiceUnavailable},
+		{name: "no_checks", want: http.StatusOK, wantBody: "ok"},
+		{name: "nil_check_ignored", checks: []func() error{nil}, want: http.StatusOK, wantBody: "ok"},
+		{name: "passing_check", checks: []func() error{func() error { return nil }}, want: http.StatusOK, wantBody: "ok"},
+		{name: "failing_check", checks: []func() error{func() error { return errNotReady }}, want: http.StatusServiceUnavailable, wantBody: "not ready"},
+		{name: "second_check_fails", checks: []func() error{func() error { return nil }, func() error { return errNotReady }}, want: http.StatusServiceUnavailable, wantBody: "not ready"},
+		{name: "drain_checked_first", checks: []func() error{func() error { return errNotReady }}, draining: true, want: http.StatusServiceUnavailable, wantBody: "draining"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -647,9 +650,12 @@ func TestServerReadinessChecks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
+			if tt.draining {
+				srv.StartDrain()
+			}
 			rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, pathReadyz, nil))
-			if rec.Code != tt.want {
-				t.Fatalf("/readyz = %d, want %d", rec.Code, tt.want)
+			if rec.Code != tt.want || rec.Body.String() != tt.wantBody {
+				t.Fatalf("/readyz = %d %q, want %d %q", rec.Code, rec.Body.String(), tt.want, tt.wantBody)
 			}
 		})
 	}
