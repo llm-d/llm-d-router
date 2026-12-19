@@ -723,6 +723,15 @@ func (opts *Options) Validate() error {
 		return fmt.Errorf("--mooncake-bootstrap-port must be between 1 and 65535, got %d", opts.MooncakeBootstrapPort)
 	}
 
+	// Validate the SGLang bootstrap port override. connector_sglang.go reads the
+	// variable process-wide with no range check, so an out-of-range value would
+	// otherwise start cleanly and fail on every P/D request.
+	if portStr := os.Getenv("SGLANG_BOOTSTRAP_PORT"); portStr != "" {
+		if port, err := strconv.Atoi(portStr); err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("SGLANG_BOOTSTRAP_PORT must be an integer between 1 and 65535, got %q", portStr)
+		}
+	}
+
 	if opts.ECConnector == constants.ECConnectorMooncake {
 		if opts.ECMooncakePort < 1 || opts.ECMooncakePort > 65535 {
 			return fmt.Errorf("--ec-mooncake-port must be between 1 and 65535, got %d", opts.ECMooncakePort)
