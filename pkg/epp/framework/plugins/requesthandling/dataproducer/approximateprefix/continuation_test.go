@@ -522,7 +522,7 @@ func TestContinuationOffSkipsPromptExtraction(t *testing.T) {
 	picked := []fwksched.Endpoint{f.decode}
 	target := f.p.makeserver(f.decode)
 	allocs := testing.AllocsPerRun(10, func() {
-		f.p.trackContinuation(context.Background(), req, picked, &target, contBlockSize)
+		f.p.trackContinuation(context.Background(), req, picked, &target, contBlockSize, 0)
 	})
 	assert.Zero(t, allocs)
 }
