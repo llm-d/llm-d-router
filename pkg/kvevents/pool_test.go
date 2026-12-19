@@ -3896,23 +3896,51 @@ func TestProcessEventBatch_MisalignedEngineBlocks(t *testing.T) {
 			cacheKindLabel(KVCacheSpecKindFullAttention), "unresolved_misaligned_parent")
 		before := counterValue(t, skipped)
 
-		misalignedChain(ctx, pool, "pod-a", tokens, blocks, 1)
+		// Block 4 ends at token 2112, a canonical boundary, but it is skipped
+		// itself, so block 5, chained on it, is skipped too.
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks+1, 1)
 
-		chain, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens[:engineBlock*blocks], "test-model", nil)
+		chain, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
 		require.NoError(t, err)
-		require.Len(t, chain, 33)
+		require.Len(t, chain, 41)
 		assert.Equal(t, 8, holds(t, ctx, idx, chain, "pod-a"), "the first block is indexed up to token 512")
-		assert.Equal(t, float64(blocks-1), counterValue(t, skipped)-before,
-			"the stores chained on a block that ends inside a canonical block are skipped")
+		assert.Equal(t, float64(blocks), counterValue(t, skipped)-before,
+			"the stores chained on a skipped block or on one that ends inside a canonical block are skipped")
 
 		// The keys a child hashed from token 512 instead of 528 would get.
 		offChain, err := tp.TokensToKVBlockKeys(chain[7], tokens[engineBlock:2*engineBlock], "test-model", nil)
 		require.NoError(t, err)
 		assert.Zero(t, holds(t, ctx, idx, offChain, "pod-a"), "no request key is hashed from the wrong offset")
-		for hash := uint64(1); hash <= blocks; hash++ {
+		for hash := uint64(1); hash <= blocks+1; hash++ {
 			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", hash))
 			assert.Error(t, err, "engine block %d names no parent position", hash)
 		}
+	})
+
+	t.Run("the skip is logged once per engine block size", func(t *testing.T) {
+		// The default funcr verbosity drops V(1) and above, so a captured line
+		// was logged at the level operators see without raising verbosity.
+		var skipLogs []string
+		logger := funcr.New(func(_, args string) {
+			if strings.Contains(args, "Skipping KV cache stores chained on a block") {
+				skipLogs = append(skipLogs, args)
+			}
+		}, funcr.Options{})
+		ctx := log.IntoContext(context.Background(), logger)
+		pool, _, _ := newTestPool(t, 64)
+
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks+1, 1)
+		misalignedChain(ctx, pool, "pod-b", tokens, blocks+1, 1)
+
+		require.Len(t, skipLogs, 1, "eight skips of one engine block size log one line")
+		assert.Contains(t, skipLogs[0], `"reason"="unresolved_misaligned_parent"`)
+		assert.Contains(t, skipLogs[0], `"engineBlockSize"=528`)
+		assert.Contains(t, skipLogs[0], `"canonicalBlockSize"=64`)
+		assert.Contains(t, skipLogs[0], `"podIdentifier"="pod-a"`)
+
+		other, _, _ := newTestPool(t, 64)
+		misalignedChain(ctx, other, "pod-a", tokens, blocks+1, 1)
+		assert.Len(t, skipLogs, 2, "a new pool logs it again")
 	})
 
 	t.Run("a store that ends on a canonical boundary keeps its child", func(t *testing.T) {

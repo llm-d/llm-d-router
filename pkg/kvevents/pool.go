@@ -349,6 +349,32 @@ type Pool struct {
 	// loggedUnknownTags holds the tag label values already logged, so each
 	// is logged once per pool.
 	loggedUnknownTags sync.Map
+	// loggedSkippedStores holds the skippedStoreLogKey values already
+	// logged, so each skip reason and engine block size is logged once per
+	// pool.
+	loggedSkippedStores sync.Map
+}
+
+// skippedStoreLogKey names a skip reason and the engine block size of the
+// store it skipped.
+type skippedStoreLogKey struct {
+	reason          string
+	engineBlockSize int
+}
+
+// logSkippedStoreOnce logs the first store skipped for reason with a given
+// engine block size at the default level. The skip counter alone does not
+// tell an operator that the canonical block size does not fit the engine.
+func (p *Pool) logSkippedStoreOnce(ctx context.Context, reason string, ev *BlockStoredEvent, podIdentifier string) {
+	size := engineBlockSize(ev)
+	if _, logged := p.loggedSkippedStores.LoadOrStore(skippedStoreLogKey{reason, size}, struct{}{}); logged {
+		return
+	}
+	log.FromContext(ctx).Info("Skipping KV cache stores chained on a block that ends inside a canonical block",
+		"reason", reason,
+		"engineBlockSize", size,
+		"canonicalBlockSize", p.tokenProcessor.BlockSize(),
+		"podIdentifier", podIdentifier)
 }
 
 // NewPool creates a Pool with a sharded worker setup.
@@ -1258,6 +1284,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					if reason != "" {
 						metrics.KVEventStoresSkipped.WithLabelValues(
 							cacheKindLabel(specKind), reason).Inc()
+						p.logSkippedStoreOnce(ctx, reason, ev, podIdentifier)
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
