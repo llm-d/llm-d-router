@@ -540,7 +540,7 @@ func (r *cachedTokensUsageRewriter) observe(response map[string]json.RawMessage)
 		}
 	}
 	if block == nil {
-		for _, key := range []string{reqcommon.FieldResponse, reqcommon.FieldMessage} {
+		for _, key := range WrapperFields {
 			raw, ok := response[key]
 			if !ok {
 				continue

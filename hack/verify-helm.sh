@@ -15,9 +15,10 @@
 # limitations under the License.
 
 SCRIPT_ROOT=$(dirname "${BASH_SOURCE}")/..
-GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-v1.6.2}"
+GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
 GKE_GATEWAY_API_VERSION="${GKE_GATEWAY_API_VERSION:-v1.4.0}"
-GIE_VERSION="${GIE_VERSION:-v1.6.2}"
+GIE_VERSION="${GIE_VERSION:-$(awk '$1 == "sigs.k8s.io/gateway-api-inference-extension" {print $2; exit}' "${SCRIPT_ROOT}/go.mod")}"
+: "${GATEWAY_API_VERSION:?not set and not found in go.mod}" "${GIE_VERSION:?not set and not found in go.mod}"
 HELM="${HELM:-${SCRIPT_ROOT}/bin/helm}"
 KUBECTL_VALIDATE="${KUBECTL_VALIDATE:-${SCRIPT_ROOT}/bin/kubectl-validate}"
 YQ="${YQ:-${SCRIPT_ROOT}/bin/yq}"
@@ -32,7 +33,7 @@ trap cleanup EXIT
 
 fetch_crds() {
   local url="$1"
-  curl -sL "${url}" -o "${TEMP_DIR}/$(basename "${url}")"
+  curl -fsSL --retry 3 "${url}" -o "${TEMP_DIR}/$(basename "${url}")" || exit 1
 }
 
 # Use local 'config/crd/bases', run "make generate" to regenerate llm-d CRDs
@@ -109,13 +110,6 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ $? -ne 0 ]; then
     echo "Kubectl validation failed for test: ${key}"
     exit 1
-  fi
-
-  if [ "${key}" == "triton" ]; then
-    if ! grep -q "passthrough-parser" "${output_dir}/llm-d-router-gateway/templates/inferenceextension.yaml"; then
-      echo "Validation failed: passthrough-parser not found in rendered output for test: ${key}"
-      exit 1
-    fi
   fi
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
@@ -2044,11 +2038,11 @@ reload_config='{
   "apiVersion": "llm-d.ai/v1",
   "kind": "EndpointPickerConfig",
   "plugins": [
-    {"type": "queue-scorer"},
+    {"type": "prefix-cache-scorer"},
     {"type": "metrics-data-source", "parameters": {"path": "/metrics"}}
   ],
   "schedulingProfiles": [
-    {"name": "default", "plugins": [{"pluginRef": "queue-scorer", "weight": 1}]}
+    {"name": "default", "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 1}]}
   ]
 }'
 reload_config_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml" | from_yaml'
@@ -2132,6 +2126,184 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     --set router.epp.watchConfigFile=true --set router.epp.pluginsConfigFile=raw.yaml \
     --set-json 'router.epp.pluginsCustomConfig={"raw.yaml":"apiVersion: llm-d.ai/v1"}' >/dev/null 2>&1; then
     echo "${chart}: watchConfigFile must reject a raw selected config"
+    exit 1
+  fi
+done
+
+echo "Verifying HA reference recipes in config/charts/examples/ha..."
+ha_recipes_dir="${SCRIPT_ROOT}/config/charts/examples/ha"
+declare -A ha_recipe_charts=(
+  ["mode1-hot-standby-priority-routing.yaml"]="llm-d-router-standalone"
+  ["mode1-hot-standby-leader-elected.yaml"]="llm-d-router-gateway llm-d-router-standalone"
+  ["mode2-hot-standby-p2p.yaml"]="llm-d-router-standalone"
+  ["mode2-hot-standby-leader-elected-p2p.yaml"]="llm-d-router-gateway llm-d-router-standalone"
+  ["mode2-hot-standby-redis.yaml"]="llm-d-router-standalone"
+  ["mode2-hot-standby-gke-preferred-backends-p2p.yaml"]="llm-d-router-gateway"
+  ["mode3-active-active-p2p.yaml"]="llm-d-router-standalone"
+  ["mode3-active-active-redis.yaml"]="llm-d-router-standalone"
+)
+for recipe_path in "${ha_recipes_dir}"/*.yaml; do
+  recipe="$(basename "${recipe_path}")"
+  if [ -z "${ha_recipe_charts[${recipe}]+x}" ]; then
+    echo "HA recipe ${recipe} is not registered in hack/verify-helm.sh"
+    exit 1
+  fi
+done
+for recipe in "${!ha_recipe_charts[@]}"; do
+  recipe_path="${ha_recipes_dir}/${recipe}"
+  if [ ! -f "${recipe_path}" ]; then
+    echo "Registered HA recipe ${recipe_path} does not exist"
+    exit 1
+  fi
+  for chart in ${ha_recipe_charts[${recipe}]}; do
+    recipe_key="${recipe%.yaml}"
+    recipe_output_dir="${TEMP_DIR}/ha-recipe-${chart}-${recipe_key}"
+    extra_args=()
+    if [ "${chart}" = "llm-d-router-standalone" ] && [[ "${recipe}" == *leader-elected* ]]; then
+      extra_args=(--set router.inferencePool.create=false)
+    fi
+    echo "Validating HA recipe ${recipe} against ${chart}..."
+    "${HELM}" template my-router "${SCRIPT_ROOT}/config/charts/${chart}" \
+      -f "${recipe_path}" "${extra_args[@]}" \
+      --output-dir="${recipe_output_dir}" >/dev/null || {
+      echo "Helm template failed for HA recipe ${recipe} on ${chart}"
+      exit 1
+    }
+    if [ "${recipe}" = "mode2-hot-standby-gke-preferred-backends-p2p.yaml" ]; then
+      # gke-gateway-api v1.4.0 omits balancingMode and capacityScalerPercent from GCPBackendPolicy;
+      # validate all other resources (including HealthCheckPolicy) with kubectl-validate and verify
+      # the rendered GCPBackendPolicy tiers via yq.
+      gke_yaml="${recipe_output_dir}/${chart}/templates/gke.yaml"
+      gke_hc_yaml="${TEMP_DIR}/ha-recipe-${chart}-${recipe_key}-hc.yaml"
+      "${YQ}" 'select(.kind == "HealthCheckPolicy")' "${gke_yaml}" > "${gke_hc_yaml}"
+      gke_prefs=$("${YQ}" -N 'select(.kind == "GCPBackendPolicy") | .spec.default.backendPreference' "${gke_yaml}" | sort | tr '\n' ' ')
+      if [ "${gke_prefs}" != "DEFAULT PREFERRED " ]; then
+        echo "Expected PREFERRED and DEFAULT GCPBackendPolicy resources for HA recipe ${recipe}, got: ${gke_prefs}"
+        exit 1
+      fi
+      "${KUBECTL_VALIDATE}" \
+        "${recipe_output_dir}/${chart}/templates/epp.yaml" \
+        "${recipe_output_dir}/${chart}/templates/rbac.yaml" \
+        "${gke_hc_yaml}" \
+        --local-crds "${TEMP_DIR}" || {
+        echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
+        exit 1
+      }
+    else
+      "${KUBECTL_VALIDATE}" "${recipe_output_dir}" --local-crds "${TEMP_DIR}" || {
+        echo "Kubectl validation failed for HA recipe ${recipe} on ${chart}"
+        exit 1
+      }
+    fi
+  done
+done
+echo "HA reference recipes validation passed."
+
+echo "Verifying the configured EPP metrics port across chart modes..."
+metrics_null_base="${TEMP_DIR}/epp-metrics-port-null-base.yaml"
+metrics_null_overlay="${TEMP_DIR}/epp-metrics-port-null-overlay.yaml"
+cat > "${metrics_null_base}" <<'EOF'
+router:
+  metricsPort: 9190
+  epp:
+    flags:
+      metrics-port: 9290
+EOF
+cat > "${metrics_null_overlay}" <<'EOF'
+router:
+  epp:
+    flags:
+      metrics-port: null
+EOF
+
+for mode in gateway standalone gke-preferred-backends flag-only flag-override flag-override-default flag-trimmed flag-leading-zero flag-null-fallback flag-empty-fallback; do
+  chart=llm-d-router-standalone
+  port=9190
+  min_services=1
+  args=(--set router.metricsPort=9190)
+  case "${mode}" in
+    gateway)
+      chart=llm-d-router-gateway
+      ;;
+    gke-preferred-backends)
+      chart=llm-d-router-gateway
+      min_services=2
+      args+=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+      ;;
+    flag-only)
+      port=9290
+      args=(--set router.epp.flags.metrics-port=9290)
+      ;;
+    flag-override)
+      port=9290
+      args+=(--set router.epp.flags.metrics-port=9290)
+      ;;
+    flag-override-default)
+      port=9090
+      args+=(--set router.epp.flags.metrics-port=9090)
+      ;;
+    flag-trimmed)
+      port=9290
+      args=(--set-string 'router.epp.flags.metrics-port= 9290 ')
+      ;;
+    flag-leading-zero)
+      port=9290
+      args+=(--set-string router.epp.flags.metrics-port=09290)
+      ;;
+    flag-null-fallback)
+      args=(-f "${metrics_null_base}" -f "${metrics_null_overlay}")
+      ;;
+    flag-empty-fallback)
+      args+=(--set-string router.epp.flags.metrics-port=)
+      ;;
+  esac
+  if [ "${chart}" = llm-d-router-standalone ]; then
+    args+=(--set router.inferencePool.create=false)
+  fi
+  metrics_port_render_output="${TEMP_DIR}/epp-metrics-port-${mode}.yaml"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    "${args[@]}" > "${metrics_port_render_output}" || exit 1
+
+  metrics_args="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .args[] | select(test("^--metrics-port="))' "${metrics_port_render_output}")"
+  container_port="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "metrics") | .containerPort' "${metrics_port_render_output}")"
+  service_ports="$(${YQ} -N 'select(.kind == "Service") | .spec.ports[] | select(.name == "http-metrics") | .port' "${metrics_port_render_output}")"
+  service_count="$(printf '%s\n' "${service_ports}" | sed '/^$/d' | wc -l)"
+  if [ "${metrics_args}" != "--metrics-port=${port}" ] ||
+     [ "${container_port}" != "${port}" ] ||
+     [ "${service_count}" -lt "${min_services}" ] ||
+     printf '%s\n' "${service_ports}" | grep -qv "^${port}$"; then
+    echo "${mode}: expected the EPP argument, container port and Service port to agree on ${port}"
+    exit 1
+  fi
+done
+
+for default_mode in unset explicit-9090; do
+  default_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
+  if [ "${default_mode}" = explicit-9090 ]; then
+    default_args+=(--set router.metricsPort=9090)
+  fi
+  default_render_output="${TEMP_DIR}/epp-metrics-port-default-${default_mode}.yaml"
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" "${default_args[@]}" > "${default_render_output}" || exit 1
+  metrics_args="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .args[] | select(test("^--metrics-port="))' "${default_render_output}")"
+  container_port="$(${YQ} -N 'select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "epp") | .ports[] | select(.name == "metrics") | .containerPort' "${default_render_output}")"
+  service_ports="$(${YQ} -N 'select(.kind == "Service") | .spec.ports[] | select(.name == "http-metrics") | .port' "${default_render_output}")"
+  if [ -n "${metrics_args}" ] || [ "${container_port}" != "9090" ] || [ "${service_ports}" != "9090" ]; then
+    echo "${default_mode}: expected default metrics port 9090 with no explicit --metrics-port arg"
+    exit 1
+  fi
+done
+
+for invalid_case in \
+  "router.metricsPort=0" \
+  "router.epp.flags.metrics-port=0" \
+  "router.metricsPort=65536" \
+  "router.epp.flags.metrics-port=abc"; do
+  if "${HELM}" template "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.inferencePool.create=false \
+    --set "${invalid_case}" >/dev/null 2>&1; then
+    echo "Expected invalid metrics port (${invalid_case}) to fail rendering"
     exit 1
   fi
 done

@@ -261,11 +261,11 @@ func TestFormatError(t *testing.T) {
 			},
 		},
 		{
-			name: "code_without_grpc_mapping",
+			name: "request_timeout_maps_to_deadline_exceeded",
 			err:  Error{Code: RequestTimeout, Msg: "request body not received"},
 			want: Response{
 				StatusCode: http.StatusRequestTimeout,
-				GRPCCode:   codes.OK,
+				GRPCCode:   codes.DeadlineExceeded,
 				Body:       []byte(`{"error":{"message":"request body not received","type":"invalid_request_error","code":408}}`),
 			},
 		},
@@ -309,5 +309,17 @@ func TestFormatError_UnrecognizedCode(t *testing.T) {
 	_, err := FormatError(errors.New("unknown problem"), reqcommon.APITypeCompletions, "")
 	if !errors.Is(err, ErrNoHTTPStatus) {
 		t.Errorf("error = %v, want ErrNoHTTPStatus", err)
+	}
+}
+
+func TestFormatError_HeadersAreCopied(t *testing.T) {
+	failure := Error{Code: ResourceExhausted, Msg: "no capacity", Headers: map[string]string{RetryAfterHeaderKey: "5"}}
+	got, err := FormatError(failure, reqcommon.APITypeCompletions, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got.Headers[reqcommon.HeaderContentType] = reqcommon.ContentTypeJSON
+	if want := map[string]string{RetryAfterHeaderKey: "5"}; !maps.Equal(failure.Headers, want) {
+		t.Errorf("error headers = %v, want %v", failure.Headers, want)
 	}
 }

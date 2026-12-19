@@ -442,3 +442,32 @@ func TestRequestEvictor_EvictN_PriorityBoundDoesNotPopAndReTrack(t *testing.T) {
 	assert.Equal(t, 0, inFlight, "completed requests must not remain in flight after concurrent EvictN")
 	assert.Equal(t, 0, evictable, "completed requests must not remain evictable after concurrent EvictN")
 }
+
+// registeredFilter records whether a request has an eviction registry entry
+// when the queue asks to track it.
+type registeredFilter struct {
+	registry   func() *EvictionRegistry
+	registered bool
+}
+
+func (f *registeredFilter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "registered-filter", Name: "test"}
+}
+
+func (f *registeredFilter) Accept(item *flowcontrol.EvictionItem) bool {
+	f.registered = f.registry().Get(item.RequestID) != nil
+	return true
+}
+
+// A request is evictable from the moment the queue tracks it. The evictor
+// stores the reason on the registry entry, so the entry has to exist by then.
+func TestRequestEvictor_PreRequest_RegistersBeforeTracking(t *testing.T) {
+	t.Parallel()
+	filter := &registeredFilter{}
+	re := NewRequestEvictor(&testOrdering{}, filter, NewImmediateResponseEvictor())
+	filter.registry = re.EvictionRegistry
+
+	require.NoError(t, re.PreRequest(context.Background(), makeInferenceRequest("req-1", -1), makeSchedulingResult()))
+
+	assert.True(t, filter.registered, "the registry entry must exist when the request becomes evictable")
+}

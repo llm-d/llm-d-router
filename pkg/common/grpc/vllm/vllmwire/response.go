@@ -17,6 +17,10 @@ limitations under the License.
 package vllmwire
 
 import (
+	"fmt"
+	"math"
+	"slices"
+
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
@@ -27,8 +31,8 @@ import (
 
 // ResponseInfo holds the fields scanned from a GenerateResponse message.
 // ScanGenerateResponse fills it without allocating on canonical frames. It
-// holds sub-slices of the scanned payload, so call KVTransferParams and
-// ECTransferParams while the payload is alive and unchanged.
+// holds sub-slices of the scanned payload, so call its accessors while the
+// payload is alive and unchanged.
 type ResponseInfo struct {
 	HasPromptInfo   bool
 	NumPromptTokens uint32
@@ -40,29 +44,92 @@ type ResponseInfo struct {
 	HasCachedTokens bool
 	NumCachedTokens uint32
 
-	hasKVTransferParams bool
-	kvTransferRaw       []byte
-	hasECTransferParams bool
-	ecTransferRaw       []byte
+	promptInfoRaw           []byte
+	hasKVTransferParams     bool
+	kvTransferRaw           []byte
+	hasKVTransferParamsJSON bool
+	kvTransferJSON          []byte
+	hasECTransferParams     bool
+	ecTransferRaw           []byte
+	hasECTransferParamsJSON bool
+	ecTransferJSON          []byte
 
 	outputsCount    int
 	finishInfoCount int
+	promptCopied    bool
 	kvCopied        bool
 	ecCopied        bool
 }
 
-// KVTransferParams decodes finish_info.kv_transfer_params. It returns nil
-// when the frame carries none.
+// PreparedPrompt owns the token IDs and media an encoder returned in PromptInfo.
+type PreparedPrompt struct {
+	TokenIDsPacked []byte   // packed varints for TokenIds.ids
+	MediaBodies    [][]byte // MediaItem bodies in wire order
+}
+
+// PreparedPrompt extracts prompt_info.token_ids and prompt_info.media.
+func (info *ResponseInfo) PreparedPrompt() (PreparedPrompt, error) {
+	var out PreparedPrompt
+	err := protoscan.ForEachField(info.promptInfoRaw, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
+		switch num {
+		case promptTokenIDs:
+			if wt != protowire.BytesType && wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			out.TokenIDsPacked = slices.Grow(out.TokenIDsPacked, len(value))
+			for len(value) > 0 {
+				v, n := protowire.ConsumeVarint(value)
+				if n < 0 || v > math.MaxUint32 {
+					return ErrMalformed
+				}
+				out.TokenIDsPacked = protowire.AppendVarint(out.TokenIDsPacked, v)
+				value = value[n:]
+			}
+		case promptMedia:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			if _, err := parseMediaItem(value); err != nil {
+				return err
+			}
+			out.MediaBodies = append(out.MediaBodies, slices.Clone(value))
+		}
+		return nil
+	})
+	if err != nil {
+		return PreparedPrompt{}, err
+	}
+	return out, nil
+}
+
+// KVTransferParams decodes finish_info.kv_transfer_params_json when present,
+// falling back to finish_info.kv_transfer_params. It returns nil when the
+// frame carries neither.
 func (info *ResponseInfo) KVTransferParams() (map[string]any, error) {
+	if info.hasKVTransferParamsJSON {
+		m, err := decodeJSONObject(info.kvTransferJSON)
+		if err != nil {
+			return nil, fmt.Errorf("vllmwire: finish_info kv_transfer_params_json: %w", err)
+		}
+		return m, nil
+	}
 	if !info.hasKVTransferParams {
 		return nil, nil //nolint:nilnil // a nil map reports absence without an allocation
 	}
 	return protoscan.DecodeStruct(info.kvTransferRaw)
 }
 
-// ECTransferParams decodes finish_info.ec_transfer_params. It returns nil
-// when the frame carries none.
+// ECTransferParams decodes finish_info.ec_transfer_params_json when present,
+// falling back to finish_info.ec_transfer_params. It returns nil when the
+// frame carries neither.
 func (info *ResponseInfo) ECTransferParams() (map[string]any, error) {
+	if info.hasECTransferParamsJSON {
+		m, err := decodeJSONObject(info.ecTransferJSON)
+		if err != nil {
+			return nil, fmt.Errorf("vllmwire: finish_info ec_transfer_params_json: %w", err)
+		}
+		return m, nil
+	}
 	if !info.hasECTransferParams {
 		return nil, nil //nolint:nilnil // a nil map reports absence without an allocation
 	}
@@ -79,6 +146,7 @@ func ScanGenerateResponse(payload []byte) (ResponseInfo, error) {
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
+			info.promptInfoRaw = mergeRaw(info.promptInfoRaw, value, info.HasPromptInfo, &info.promptCopied)
 			info.HasPromptInfo = true
 			return scanPromptInfo(value, &info)
 		case respOutputs:
@@ -144,12 +212,24 @@ func scanFinishInfo(b []byte, info *ResponseInfo) error {
 			}
 			info.kvTransferRaw = mergeRaw(info.kvTransferRaw, value, info.hasKVTransferParams, &info.kvCopied)
 			info.hasKVTransferParams = true
+		case finishKVTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			info.kvTransferJSON = value
+			info.hasKVTransferParamsJSON = true
 		case finishECTransferParams:
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
 			info.ecTransferRaw = mergeRaw(info.ecTransferRaw, value, info.hasECTransferParams, &info.ecCopied)
 			info.hasECTransferParams = true
+		case finishECTransferParamsJSON:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			info.ecTransferJSON = value
+			info.hasECTransferParamsJSON = true
 		}
 		return nil
 	})

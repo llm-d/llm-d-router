@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -222,6 +223,9 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
 		return promptTokens(p.Finish(), features), nil
 	}
+	if body.Embeddings != nil && len(body.Embeddings.Messages) > 0 {
+		return b.embeddingsMessagesPrompts(body.Embeddings.Messages, mmMetadataFromContext(ctx)), nil
+	}
 	if body.Messages != nil {
 		p := b.newPacker()
 		features := b.messages(&p, body.Messages)
@@ -387,6 +391,8 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
 	var tools []byte
 	if len(chat.Tools) > 0 {
+		// Marshaling the raw elements only compacts them; the tool schemas
+		// are never decoded.
 		if raw, err := json.Marshal(chat.Tools); err == nil {
 			tools = raw
 		}
@@ -440,6 +446,23 @@ func (b estimateBackend) appendChatMessages(p *tokenPacker, features []fwkreques
 		features = b.appendChatMessage(p, features, msg, meta)
 	}
 	return features
+}
+
+// embeddingsMessagesPrompts estimates one prompt per embeddings conversation,
+// since the engine embeds each conversation separately, while sharing the
+// request-wide multimodal placeholder budget across the batch.
+func (b estimateBackend) embeddingsMessagesPrompts(conversations fwkrequest.EmbeddingsMessages, meta mmMetadata) *fwkrequest.TokenizedRequest {
+	prompts := make([]fwkrequest.PromptTokens, 0, len(conversations))
+	mmUsed := 0
+	for _, conversation := range conversations {
+		p := b.newPacker()
+		p.mmUsed = mmUsed
+		p.Grow(chatTextBytes(conversation))
+		features := b.appendChatMessages(&p, nil, conversation, meta)
+		mmUsed = p.mmUsed
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: p.Finish(), MultiModalFeatures: features})
+	}
+	return &fwkrequest.TokenizedRequest{Prompts: prompts}
 }
 
 // appendChatMessage flattens a single chat-completions message into the token
@@ -590,7 +613,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 // is a string or an array of items (see appendResponsesItem for per-item
 // coverage).
 func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
-	if r.Tools != nil {
+	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if raw, err := json.Marshal(r.Tools); err == nil {
 			p.WriteBytes(raw)
 		}

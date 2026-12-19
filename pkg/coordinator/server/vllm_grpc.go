@@ -28,34 +28,94 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
 var errNumSequencesUnsupported = errors.New("num_sequences > 1 is not supported")
 
-func scanVLLMGenerate(r *http.Request, payload []byte) (grpcScanResult, error) {
-	genReq, err := vllmwire.ScanGenerateRequest(payload)
+func (s *Server) vllmGenerationHandler() http.Handler {
+	mux := http.NewServeMux()
+	generate := func(w http.ResponseWriter, r *http.Request) {
+		// A private generation callback is part of an already counted HTTP request.
+		s.serveGRPC(w, r, scanVLLMGenerate, false)
+	}
+	mux.HandleFunc("POST "+vllmpb.Inference_Generate_FullMethodName, generate)
+	mux.HandleFunc("POST "+vllmpb.Inference_GenerateStream_FullMethodName, generate)
+	mux.HandleFunc("POST "+grpc_health_v1.Health_Watch_FullMethodName, s.serveGenerationHealthWatch)
+	return otelHandler(mux)
+}
+
+// GrpcLlm treats the end of the watch as a disconnect. Generation remains
+// available throughout public drain, until the callback server closes.
+func (s *Server) serveGenerationHealthWatch(w http.ResponseWriter, r *http.Request) {
+	body, code, err := grpcframe.ReadUnaryRequest(r, s.maxRequestBodySize*config.BytesPerMB)
+	if err != nil {
+		grpcframe.WriteError(w, code, grpcframe.ReadErrorMessage(err))
+		return
+	}
+	var req grpc_health_v1.HealthCheckRequest
+	if err := proto.Unmarshal(body[grpcframe.HeaderLen:], &req); err != nil {
+		grpcframe.WriteError(w, codes.InvalidArgument, "invalid HealthCheckRequest")
+		return
+	}
+	resp := grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVICE_UNKNOWN}
+	if req.Service == "" || req.Service == vllmpb.Inference_ServiceDesc.ServiceName {
+		resp.Status = grpc_health_v1.HealthCheckResponse_SERVING
+	}
+	framed, err := grpcframe.MarshalProto(&resp)
+	if err != nil {
+		grpcframe.WriteError(w, codes.Internal, "failed to encode HealthCheckResponse")
+		return
+	}
+	w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(framed); err != nil {
+		return
+	}
+	_ = http.NewResponseController(w).Flush()
+	<-r.Context().Done()
+}
+
+func scanVLLMGenerate(r *http.Request, frame []byte) (grpcScanResult, error) {
+	// Validate the wire payload first so malformed kv_transfer_params still
+	// fail with InvalidArgument before DropTransferParams removes them.
+	genReq, err := vllmwire.ScanGenerateRequest(frame[grpcframe.HeaderLen:])
 	if err != nil {
 		return grpcScanResult{}, err
 	}
 	if n, ok := genReq.NumSequences(); ok && n > 1 {
 		return grpcScanResult{}, errNumSequencesUnsupported
 	}
+	sanitized, dropped, err := vllmwire.DropTransferParams(frame)
+	if err != nil {
+		return grpcScanResult{}, err
+	}
+	if len(dropped) > 0 {
+		genReq, err = vllmwire.ScanGenerateRequest(sanitized[grpcframe.HeaderLen:])
+		if err != nil {
+			return grpcScanResult{}, err
+		}
+	}
 	stream := r.URL.Path == vllmpb.Inference_GenerateStream_FullMethodName
 	return grpcScanResult{
 		req:                   &pipeline.VLLMGRPCRequest{Req: genReq},
+		body:                  sanitized,
 		stream:                stream,
 		clientStream:          stream,
 		model:                 genReq.Model(),
 		hasModel:              true,
-		droppedTransferParams: genReq.HadClientTransferParams(),
+		droppedTransferFields: dropped,
 	}, nil
 }
 
@@ -477,7 +537,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		if rp, ok, err := decodeOptionalFloat32Field(sp, "repetition_penalty"); err != nil {
 			return false, err
 		} else if ok {
-			decoding.RepetitionPenalty = rp
+			decoding.RepetitionPenalty = &rp
 			hasDecoding = true
 		}
 		if bias, ok, err := parseLogitBias(sp, "logit_bias"); err != nil {

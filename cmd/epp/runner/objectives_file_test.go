@@ -26,18 +26,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
-	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
-
-type objectiveStore map[string]int32
-
-func (s objectiveStore) ObjectiveSet(o *apixv1.InferenceObjective) { s[o.Name] = *o.Spec.Priority }
 
 func writeObjectivesFile(t *testing.T, content string) string {
 	t.Helper()
@@ -46,45 +43,9 @@ func writeObjectivesFile(t *testing.T, content string) string {
 	return path
 }
 
-func TestLoadObjectivesFile(t *testing.T) {
-	path := writeObjectivesFile(t, `objectives:
-  - name: interactive
-    priority: 10
-  - name: batch
-    priority: -1
-  - name: unset
-`)
-	store := objectiveStore{}
-	priorities, err := loadObjectivesFile(path, store)
-	require.NoError(t, err)
-	require.Equal(t, objectiveStore{"interactive": 10, "batch": -1, "unset": 0}, store)
-	require.Equal(t, map[int]struct{}{10: {}, -1: {}, 0: {}}, priorities)
-
-	priorities, err = loadObjectivesFile("", store)
-	require.NoError(t, err)
-	require.Empty(t, priorities)
-}
-
-func TestLoadObjectivesFileErrors(t *testing.T) {
-	for name, tc := range map[string]struct{ content, err string }{
-		"missing name":     {"objectives:\n  - priority: 1\n", "objective 0: name is required"},
-		"duplicate name":   {"objectives:\n  - name: o\n  - name: o\n    priority: 1\n", `objective 1: duplicate name "o"`},
-		"unknown field":    {"objectives:\n  - name: o\n    weight: 1\n", "unknown field"},
-		"invalid priority": {"objectives:\n  - name: o\n    priority: high\n", "cannot unmarshal string"},
-		"manifest":         {"apiVersion: llm-d.ai/v1\nkind: InferenceObjective\nmetadata:\n  name: o\n", "unknown field"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := loadObjectivesFile(writeObjectivesFile(t, tc.content), objectiveStore{})
-			require.ErrorContains(t, err, tc.err)
-		})
-	}
-	_, err := loadObjectivesFile(filepath.Join(t.TempDir(), "missing.yaml"), objectiveStore{})
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
 // TestObjectivesFileWiring follows the file-discovery startup path: objectives are
 // loaded into the datastore, and with the flowControl gate their bands exist as
-// soon as provisionObjectiveBands returns, before any request can arrive.
+// soon as ProvisionObjectiveBands returns, before any request can arrive.
 func TestObjectivesFileWiring(t *testing.T) {
 	path := writeObjectivesFile(t, "objectives:\n  - name: interactive\n    priority: 10\n  - name: batch\n    priority: -1\n")
 	for _, gate := range []string{"flowControl", "flowControl=false"} {
@@ -103,7 +64,7 @@ func TestObjectivesFileWiring(t *testing.T) {
 			require.NoError(t, err)
 
 			ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
-			priorities, err := loadObjectivesFile(path, ds)
+			priorities, err := engine.LoadObjectivesFile(path, ds)
 			require.NoError(t, err)
 			require.Equal(t, int32(10), *ds.ObjectiveGet("interactive").Spec.Priority)
 			require.Equal(t, int32(-1), *ds.ObjectiveGet("batch").Spec.Priority)
@@ -111,8 +72,8 @@ func TestObjectivesFileWiring(t *testing.T) {
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			_, _, controlPlane, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig,
-				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "")
-			provisionObjectiveBands(controlPlane, priorities)
+				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "", "")
+			engine.ProvisionObjectiveBands(controlPlane, priorities)
 
 			if gate == "flowControl=false" {
 				require.Nil(t, controlPlane)
@@ -145,7 +106,7 @@ func TestNewServerRunnerObjectiveBands(t *testing.T) {
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	require.NoError(t, err)
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
-	priorities, err := loadObjectivesFile(path, ds)
+	priorities, err := engine.LoadObjectivesFile(path, ds)
 	require.NoError(t, err)
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.NoError(t, err)
@@ -153,10 +114,10 @@ func TestNewServerRunnerObjectiveBands(t *testing.T) {
 	require.NoError(t, err)
 
 	gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		runserver.NewControllerConfig(false), priorities)
+	_, controlPlane := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+		controller.NewControllerConfig(false), priorities, nil, nil)
 
-	registry, ok := serverRunner.PriorityBandControlPlane.(*fcregistry.FlowRegistry)
-	require.True(t, ok, "control plane is %T, want the flow registry", serverRunner.PriorityBandControlPlane)
+	registry, ok := controlPlane.(*fcregistry.FlowRegistry)
+	require.True(t, ok, "control plane is %T, want the flow registry", controlPlane)
 	require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
 }

@@ -1476,3 +1476,78 @@ func TestPrefillStep_RejectsOversizedResponse(t *testing.T) {
 		})
 	}
 }
+
+// TestPrefillStep_CompletionsTokenizesPromptLikeDecode checks that the fresh
+// completions prefill body carries every client field vLLM uses to build the
+// prompt, with the values decode forwards: decode pulls the prefill KV, so a
+// prefill that tokenizes the prompt differently hands decode KV computed for
+// another token sequence.
+func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
+	prefill, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode, err := NewDecodeStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		tokenIDs []uint32
+		body     map[string]any
+		// omitsTruncate marks a truncate_prompt_tokens that prefill must not
+		// forward (-1, see copyCompletionsPromptFields).
+		omitsTruncate bool
+	}{
+		{"unrendered_truncate_prompt_tokens", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(4096)}, false},
+		{"unrendered_truncate_prompt_tokens_minus_one", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": json.RawMessage(`-1`)}, true},
+		{"unrendered_truncate_prompt_tokens_minus_one_float", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(-1)}, true},
+		{"unrendered_truncate_prompt_tokens_minus_one_json_number", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": json.Number("-1")}, true},
+		{"unrendered_truncation_side", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(8), "truncation_side": "right"}, false},
+		{"unrendered_add_special_tokens", nil, map[string]any{"prompt": "hi", "add_special_tokens": false}, false},
+		{"unrendered_prompt_embeds", nil, map[string]any{"prompt_embeds": "ZW1iZWRz"}, false},
+		{"token_prompt_with_truncate_prompt_tokens", []uint32{1, 2, 3}, map[string]any{"prompt": []any{1.0, 2.0, 3.0}, "truncate_prompt_tokens": float64(2)}, false},
+		{"no_prompt_shaping_fields", nil, map[string]any{"prompt": "hi"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newReqCtx := func() *pipeline.RequestContext {
+				return &pipeline.RequestContext{
+					RequestID:        "req-compl",
+					OriginalPath:     reqcommon.PathCompletions,
+					Model:            "test",
+					TokenIDs:         tc.tokenIDs,
+					Body:             maps.Clone(tc.body),
+					KVTransferParams: make(map[string]any),
+				}
+			}
+			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeCompletions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodeCtx := newReqCtx()
+			if err := decode.(*DecodeStep).prepareDecodeBody(context.Background(), decodeCtx); err != nil {
+				t.Fatal(err)
+			}
+			// Prefill always writes prompt, as null when the client sent only
+			// prompt_embeds; vLLM reads a null prompt as absent, so compare its value.
+			// fmt.Sprint also matches a token prompt across slice types.
+			if got, want := prefillBody[reqcommon.FieldPrompt], decodeCtx.Body[reqcommon.FieldPrompt]; fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("prompt: prefill has %v, decode has %v", got, want)
+			}
+			for _, field := range []string{reqcommon.FieldPromptEmbeds, reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens} {
+				got, inPrefill := prefillBody[field]
+				want, inDecode := decodeCtx.Body[field]
+				if field == reqcommon.FieldTruncatePromptTokens && tc.omitsTruncate {
+					if inPrefill || !inDecode {
+						t.Errorf("%s: prefill has %v (present=%v), want absent; decode present=%v, want present", field, got, inPrefill, inDecode)
+					}
+					continue
+				}
+				if inPrefill != inDecode || got != want {
+					t.Errorf("%s: prefill has %v (present=%v), decode has %v (present=%v)", field, got, inPrefill, want, inDecode)
+				}
+			}
+		})
+	}
+}

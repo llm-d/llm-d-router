@@ -29,7 +29,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 func buildBenchEnvoyRequestHeaders(total int) *extProcPb.ProcessingRequest_RequestHeaders {
@@ -94,12 +96,14 @@ func BenchmarkGenerateRequestHeaderResponse(b *testing.B) {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	for _, count := range []int{20, 50} {
 		b.Run("unchanged/"+strconv.Itoa(count)+"headers", func(b *testing.B) {
-			server := &StreamingServer{director: &mockDirector{}}
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 			reqCtx := &RequestContext{
-				TargetEndpoint: "10.0.0.1:8000",
-				RequestSize:    512,
-				Request:        &Request{},
-				Response:       &Response{},
+				RequestContext: requestcontrol.RequestContext{
+					TargetEndpoint: "10.0.0.1:8000",
+					RequestSize:    512,
+					Request:        &requestcontrol.Request{},
+					Response:       &requestcontrol.Response{},
+				},
 			}
 			if err := server.HandleRequestHeaders(ctx, reqCtx, buildBenchEnvoyRequestHeaders(count)); err != nil {
 				b.Fatal(err)
@@ -117,16 +121,18 @@ func BenchmarkHandleRequestHeadersAndMutate(b *testing.B) {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	for _, count := range []int{20, 50} {
 		b.Run(strconv.Itoa(count)+"headers", func(b *testing.B) {
-			server := &StreamingServer{director: &mockDirector{}}
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 			envoyReq := buildBenchEnvoyRequestHeaders(count)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
 				reqCtx := &RequestContext{
-					TargetEndpoint: "10.0.0.1:8000",
-					RequestSize:    512,
-					Request:        &Request{},
-					Response:       &Response{},
+					RequestContext: requestcontrol.RequestContext{
+						TargetEndpoint: "10.0.0.1:8000",
+						RequestSize:    512,
+						Request:        &requestcontrol.Request{},
+						Response:       &requestcontrol.Response{},
+					},
 				}
 				if err := server.HandleRequestHeaders(ctx, reqCtx, envoyReq); err != nil {
 					b.Fatal(err)
@@ -141,14 +147,16 @@ func BenchmarkHandleResponseHeadersAndMutate(b *testing.B) {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	for _, count := range []int{15, 40} {
 		b.Run(strconv.Itoa(count)+"headers", func(b *testing.B) {
-			server := &StreamingServer{director: &mockDirector{}}
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 			envoyResp := buildBenchEnvoyResponseHeaders(count)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
 				reqCtx := &RequestContext{
-					Request:  &Request{},
-					Response: &Response{},
+					RequestContext: requestcontrol.RequestContext{
+						Request:  &requestcontrol.Request{},
+						Response: &requestcontrol.Response{},
+					},
 				}
 				reqCtx = server.HandleResponseHeaders(ctx, reqCtx, envoyResp)
 				_ = server.generateResponseHeaderResponse(reqCtx)

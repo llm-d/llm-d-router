@@ -244,7 +244,7 @@ var (
 					"The fallback outcomes and error_ceiling take the non-forced pass-through (with a vLLM gRPC worker, error_ceiling fails the request); when the forced attempt already "+
 					"consumed a one-shot KV block handoff, the pass-through drops it and decode recomputes the prompt; "+
 					"error_upstream and error_transport are also classified generically by step_errors_total. "+
-					"A conditional-decode probe the worker defers (HTTP 204 or 412) records no outcome; decode records the request's.",
+					"A conditional-decode probe the router defers (HTTP 204 or 412) records no outcome; decode records the request's.",
 				compbasemetrics.ALPHA),
 		},
 		forceStreamLabels,
@@ -321,4 +321,54 @@ var promptTokenMismatchTotal = prometheus.NewCounterVec(
 		Help:      metricsutil.HelpMsgWithStability("Total number of decode responses, including served conditional-decode hits, whose prompt token count differed from the expected token count.", compbasemetrics.ALPHA),
 	},
 	parityLabels,
+)
+
+// Async traffic mirroring family. Recorded by the async-broker step when
+// mirroring_config is enabled.
+var (
+	mirrorRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_requests_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of async-broker mirroring decisions by model, mode, and status (mirrored, enqueue_error, skipped_streaming, skipped_sampling).", compbasemetrics.ALPHA),
+		},
+		[]string{"model_name", "mode", "status"},
+	)
+
+	mirrorResultsStoredTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_results_stored_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of primary and shadow responses stored into durable evaluation queues by pool and status (success, upstream_error, store_error, skipped_oversize).", compbasemetrics.ALPHA),
+		},
+		[]string{"pool", "status"},
+	)
+
+	mirrorShadowDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_shadow_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("End-to-end latency in seconds from shadow request enqueue to durable shadow evaluation storage.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		modelLabel,
+	)
+
+	mirrorEvalEvictedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_eval_evicted_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of unread evaluation records evicted when an evaluation queue exceeds max_entries, by pool (primary, shadow).", compbasemetrics.ALPHA),
+		},
+		[]string{"pool"},
+	)
+
+	mirrorInflight = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "mirror_inflight",
+			Help:      metricsutil.HelpMsgWithStability("Mirrored shadow requests currently queued or in flight for shadow submission.", compbasemetrics.ALPHA),
+		},
+		[]string{},
+	)
 )

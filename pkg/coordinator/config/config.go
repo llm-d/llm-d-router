@@ -19,6 +19,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -59,6 +61,7 @@ const BytesPerMB = 1024 * 1024
 const DefaultMaxRequestBodySize = 64 // 64 MB
 
 type ServerConfig struct {
+	Loopback                     FrontendLoopbackConfig               `mapstructure:"loopback"`
 	ListenAddr                   string                               `mapstructure:"listen_addr"`
 	MetricsPort                  int                                  `mapstructure:"metrics_port"` // default 9090; non-positive disables the endpoint
 	MetricsCertDir               string                               `mapstructure:"metrics_cert_dir"`
@@ -73,6 +76,61 @@ type ServerConfig struct {
 	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 	HTTPAllowedPaths             []string                             `mapstructure:"http_allowed_paths"`
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
+}
+
+const LoopbackEngineVLLM = "vllm"
+
+const loopbackHost = "127.0.0.1"
+
+// FrontendLoopbackConfig connects a pod-local frontend to the generation pipeline.
+// The zero value disables forwarding.
+type FrontendLoopbackConfig struct {
+	Engine       string `mapstructure:"engine"`
+	FrontendAddr string `mapstructure:"frontend_addr"`
+	CallbackAddr string `mapstructure:"callback_addr"`
+}
+
+// ValidateLoopback checks the pod-local endpoints and their worker protocol.
+func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
+	l := s.Loopback
+	if l == (FrontendLoopbackConfig{}) {
+		return nil
+	}
+	if l.Engine != LoopbackEngineVLLM {
+		return fmt.Errorf("server.loopback.engine must be %q, got %q", LoopbackEngineVLLM, l.Engine)
+	}
+	if workerProtocol != WorkerProtocolGRPC {
+		return fmt.Errorf("vLLM loopback requires pipeline.worker_protocol %q", WorkerProtocolGRPC)
+	}
+	frontend, err := loopbackPort(l.FrontendAddr)
+	if err != nil {
+		return fmt.Errorf("server.loopback.frontend_addr: %w", err)
+	}
+	callback, err := loopbackPort(l.CallbackAddr)
+	if err != nil {
+		return fmt.Errorf("server.loopback.callback_addr: %w", err)
+	}
+	if frontend == callback {
+		return errors.New("server.loopback requires distinct frontend and callback ports")
+	}
+	if frontend == s.MetricsPort {
+		return errors.New("server.loopback.frontend_addr must not point to server.metrics_port")
+	}
+	// The coordinator dials the frontend, so a self-forwarding loop would not fail at bind time.
+	if public, err := net.ResolveTCPAddr("tcp", s.ListenAddr); err == nil && public.Port == frontend {
+		if public.IP == nil || public.IP.IsUnspecified() || public.IP.String() == loopbackHost {
+			return errors.New("server.loopback.frontend_addr must not point to server.listen_addr")
+		}
+	}
+	return nil
+}
+
+func loopbackPort(addr string) (int, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || ap.Addr().String() != loopbackHost || ap.Port() == 0 {
+		return 0, fmt.Errorf("expected %s with a nonzero TCP port, got %q", loopbackHost, addr)
+	}
+	return int(ap.Port()), nil
 }
 
 type GatewayConfig struct {
@@ -185,6 +243,9 @@ func Load(path string) (*Config, error) {
 
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
+	v.SetDefault("server.loopback.engine", "")
+	v.SetDefault("server.loopback.frontend_addr", "")
+	v.SetDefault("server.loopback.callback_addr", "")
 	v.SetDefault("server.listen_addr", ":8080")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")

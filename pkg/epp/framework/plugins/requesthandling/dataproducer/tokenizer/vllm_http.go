@@ -240,11 +240,11 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		}
 		endpointPicker = fixedEndpointPicker(url)
 	}
-	timeout, err := parseHTTPDuration(cfg.Timeout, defaultHTTPRenderTimeout)
+	timeout, err := parsePositiveDuration(cfg.Timeout, defaultHTTPRenderTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'timeout': %w", err)
 	}
-	mmTimeout, err := parseHTTPDuration(cfg.MMTimeout, defaultHTTPRenderMMTimeout)
+	mmTimeout, err := parsePositiveDuration(cfg.MMTimeout, defaultHTTPRenderMMTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'mmTimeout': %w", err)
 	}
