@@ -144,7 +144,7 @@ type P2PSyncer struct {
 	recvMu   sync.Mutex
 	specs    map[fwkdl.StateKey]*keySpec
 	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
-	// peers holds the replicas heard from within stateTTL, at most maxPeers.
+	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
 	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
 	version uint64
@@ -165,6 +165,7 @@ type P2PSyncer struct {
 type keySpec struct {
 	prototype any
 	aggregate func([]any) any
+	ttl       time.Duration
 }
 
 type sentValue struct {
@@ -565,7 +566,7 @@ func (s *P2PSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID string)
 }
 
 // Delete stops publishing endpointID and tells peers to drop this replica's
-// value for it. A peer that misses the message drops the value after stateTTL.
+// value for it. A peer that misses the message drops the value at expiry.
 func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID string) error {
 	s.recvMu.Lock()
 	s.sendMu.Lock()
@@ -597,7 +598,11 @@ func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cl
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	if s.specs[spec.StateKey] == nil {
-		s.specs[spec.StateKey] = &keySpec{prototype: prototype, aggregate: spec.Aggregate}
+		s.specs[spec.StateKey] = &keySpec{
+			prototype: prototype,
+			aggregate: spec.Aggregate,
+			ttl:       max(s.stateTTL, spec.StateTTL),
+		}
 	}
 }
 
@@ -743,19 +748,23 @@ func (s *P2PSyncer) maintain() {
 	}
 }
 
-// expire drops peer values not refreshed within stateTTL. A peer that stops
-// sending, whether it exited or is unreachable, stops counting stateTTL after
-// its last message.
+// Each value expires independently of peer heartbeats. A silent peer must
+// keep its slot while any of its values count toward the aggregate.
 func (s *P2PSyncer) expire(now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
+	retained := make(map[string]struct{})
 	for key, byEndpoint := range s.received {
+		ttl := s.specs[key].ttl
 		for endpointID, byReplica := range byEndpoint {
 			expired := false
 			for replica, rv := range byReplica {
-				if now.Sub(rv.receivedAt) > s.stateTTL {
+				age := now.Sub(rv.receivedAt)
+				if age > ttl {
 					delete(byReplica, replica)
 					expired = true
+				} else if age > s.stateTTL {
+					retained[replica] = struct{}{}
 				}
 			}
 			if len(byReplica) == 0 {
@@ -767,7 +776,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 		}
 	}
 	for replica, peer := range s.peers {
-		if now.Sub(peer.heardAt) > s.stateTTL {
+		if _, keep := retained[replica]; !keep && now.Sub(peer.heardAt) > s.stateTTL {
 			delete(s.peers, replica)
 			s.lostPeerLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,
@@ -780,7 +789,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 // reconcileLinks opens a link to each discovered peer and closes links to
 // peers that left the peer set. Peer values are not dropped with the link: a
 // replica that leaves the set while it drains keeps sending, and its values
-// expire stateTTL after its last message.
+// expire according to each state key's TTL.
 func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	source := s.source.Load()
 	if source == nil {

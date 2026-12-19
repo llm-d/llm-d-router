@@ -454,6 +454,69 @@ func TestPeerValueExpiresAfterStateTTLWhenPeerStops(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(stopped), 250*time.Millisecond, "the value counts until stateTTL after the last message")
 }
 
+func TestExpiryUsesTheLongerTTLPerStateKey(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	now := time.Now()
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 3})
+	require.NoError(t, err)
+	env := envelope{Replica: "b", Values: map[string][]byte{testEndpointID: raw}}
+	defaults, short, long := newLoads().spec(), newLoads().spec(), newLoads().spec()
+	short.StateKey, short.StateTTL = "short", time.Second/2
+	long.StateKey, long.StateTTL = "long", 3*time.Second
+	for _, spec := range []fwkdl.CrossReplicaSpec{defaults, short, long} {
+		require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+		s.apply(spec.StateKey, env, now)
+	}
+	requests := func(spec fwkdl.CrossReplicaSpec) int64 {
+		peer, _, ok := s.PeerSnapshot(spec, testEndpointID)
+		require.True(t, ok)
+		return peer.(*attrconcurrency.InFlightLoad).Requests
+	}
+	s.expire(now.Add(750 * time.Millisecond))
+	assert.Equal(t, int64(3), requests(short), "a short TTL cannot reduce the syncer TTL")
+	_, version, _ := s.PeerSnapshot(long, testEndpointID)
+	s.expire(now.Add(2 * time.Second))
+	assert.Zero(t, requests(defaults))
+	assert.Zero(t, requests(short))
+	assert.Equal(t, int64(3), requests(long))
+	_, retained, _ := s.PeerSnapshot(long, testEndpointID)
+	assert.Equal(t, version, retained)
+
+	// Heartbeats report peer liveness without renewing individual values.
+	s.apply(heartbeatKey, envelope{Replica: "b"}, now.Add(3*time.Second))
+	s.expire(now.Add(long.StateTTL + time.Nanosecond))
+	assert.Zero(t, requests(long))
+	_, expired, _ := s.PeerSnapshot(long, testEndpointID)
+	assert.Greater(t, expired, version)
+}
+
+func TestRetainedValuesCountTowardPeerLimit(t *testing.T) {
+	s := newP2PSyncer(t.Context(), "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+	spec := newLoads().spec()
+	spec.StateTTL = 3 * time.Second
+	require.NoError(t, s.Set(t.Context(), spec, testEndpointID))
+	raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: 1})
+	require.NoError(t, err)
+	now := time.Now()
+	for i := range maxPeers {
+		s.apply(spec.StateKey, envelope{Replica: fmt.Sprintf("peer-%d", i), Values: map[string][]byte{testEndpointID: raw}}, now)
+	}
+	extra := envelope{Replica: "extra", Values: map[string][]byte{testEndpointID: raw}}
+	later := now.Add(2 * time.Second)
+	s.expire(later)
+	s.apply(spec.StateKey, extra, later)
+	peer, _, ok := s.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, int64(maxPeers), peer.(*attrconcurrency.InFlightLoad).Requests)
+
+	later = now.Add(spec.StateTTL + time.Nanosecond)
+	s.expire(later)
+	s.apply(spec.StateKey, extra, later)
+	peer, _, ok = s.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, int64(1), peer.(*attrconcurrency.InFlightLoad).Requests, "expiry frees the slots")
+}
+
 func TestDeleteRemovesValueFromPeers(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
 	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
