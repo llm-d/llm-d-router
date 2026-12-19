@@ -762,7 +762,9 @@ dataLayer:
 
 func TestRunWithFileDiscovery_AlphaPluginBlockedByDefault(t *testing.T) {
 	const alphaType = "alpha-test-plugin"
-	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	var pluginHandle fwkplugin.Handle
+	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha, func(name string, _ *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		pluginHandle = h
 		return &dummyAlphaPlugin{name: name, pluginType: alphaType}, nil
 	})
 
@@ -805,7 +807,10 @@ dataLayer:
 	require.Contains(t, err.Error(), "has Alpha stability level, but command line flag --allow-experimental-plugins is not set")
 	require.NotNil(t, r.servingCtx)
 	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled, "serving dependencies must stop on startup failure")
-	require.ErrorIs(t, r.PluginHandle.Context().Err(), context.Canceled, "plugin dependencies must stop on startup failure")
+	require.NotNil(t, pluginHandle)
+	require.Same(t, r.servingCtx, pluginHandle.Context())
+	require.ErrorIs(t, pluginHandle.Context().Err(), context.Canceled, "plugin dependencies must stop on startup failure")
+	require.Nil(t, r.PluginHandle)
 }
 
 func TestRunWithFileDiscovery_AlphaPluginAllowedWithFlag(t *testing.T) {

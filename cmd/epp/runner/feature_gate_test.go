@@ -25,6 +25,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -152,8 +153,8 @@ featureGates:
 
 			endpointCandidates := contracts.EndpointCandidates(
 				requestcontrol.NewDatastoreEndpointCandidates(ds))
-			_, admissionController, controlPlane, _ :=
-				r.initAdmissionControl(r.servingCtx, opts, eppConfig, endpointCandidates, "", "")
+			admissionController, controlPlane, _ :=
+				engine.InitAdmissionControl(r.servingCtx, &opts.Config, r.featureGates[flowcontrol.FeatureGate], eppConfig, endpointCandidates, "", "")
 
 			if wantEnabled {
 				require.IsType(t, &requestcontrol.FlowControlAdmissionController{}, admissionController)

@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
@@ -64,7 +66,7 @@ flowControl:
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.NoError(t, err)
 
-	r.initAdmissionControl(r.servingCtx, opts, eppConfig, &drainEndpointCandidates{}, testPoolName, "test-ns/"+testPoolName)
+	engine.InitAdmissionControl(r.servingCtx, &opts.Config, r.featureGates[flowcontrol.FeatureGate], eppConfig, &drainEndpointCandidates{}, testPoolName, "test-ns/"+testPoolName)
 
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("flowcontrol-priorityband-demand:test-ns/"+testPoolName, "0")

@@ -47,6 +47,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -285,7 +286,7 @@ featureGates:
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
 			candidates := &drainEndpointCandidates{}
-			_, admission, _, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig, candidates, "", "")
+			admission, _, _ := engine.InitAdmissionControl(r.servingCtx, &opts.Config, true, eppConfig, candidates, "", "")
 
 			admit := func(id string) error {
 				reqCtx := &requestcontrol.RequestContext{

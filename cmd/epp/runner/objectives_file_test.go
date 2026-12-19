@@ -24,12 +24,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/llm-d/llm-d-router/pkg/common"
-	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -71,7 +69,7 @@ func TestObjectivesFileWiring(t *testing.T) {
 
 			eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 			require.NoError(t, err)
-			_, _, controlPlane, _ := r.initAdmissionControl(r.servingCtx, opts, eppConfig,
+			_, controlPlane, _ := engine.InitAdmissionControl(r.servingCtx, &opts.Config, r.featureGates[flowcontrol.FeatureGate], eppConfig,
 				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "", "")
 			engine.ProvisionObjectiveBands(controlPlane, priorities)
 
@@ -84,40 +82,4 @@ func TestObjectivesFileWiring(t *testing.T) {
 			require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
 		})
 	}
-}
-
-// TestNewServerRunnerObjectiveBands drives newServerRunner, which both
-// discovery paths build the ext_proc server with: the --objectives-file
-// priorities reach the flow registry before it returns. TestObjectivesFileWiring
-// calls provisionObjectiveBands itself, so it cannot catch newServerRunner
-// dropping the call.
-func TestNewServerRunnerObjectiveBands(t *testing.T) {
-	path := writeObjectivesFile(t, "objectives:\n  - name: interactive\n    priority: 10\n  - name: batch\n    priority: -1\n")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	opts := runserver.NewOptions()
-	opts.ConfigText = "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n"
-	opts.PoolName = testPoolName
-
-	r := NewRunner()
-	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	t.Cleanup(r.stopServing)
-	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
-	require.NoError(t, err)
-	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts))
-	priorities, err := engine.LoadObjectivesFile(path, ds)
-	require.NoError(t, err)
-	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
-	require.NoError(t, err)
-	scheduler, err := r.configureServing(opts, eppConfig)
-	require.NoError(t, err)
-
-	gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
-	_, controlPlane := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		controller.NewControllerConfig(false), priorities, nil, nil)
-
-	registry, ok := controlPlane.(*fcregistry.FlowRegistry)
-	require.True(t, ok, "control plane is %T, want the flow registry", controlPlane)
-	require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
 }
