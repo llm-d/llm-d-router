@@ -60,13 +60,11 @@ func readServerInfo(ctx context.Context, client apiv1.SglangServiceClient) (dpRa
 // this long per endpoint.
 const rankQueryTimeout = 2 * time.Second
 
-// queryRankServer asks the endpoint's rank GetServerInfo server (listening at
-// GrpcBasePort + RankIndex) for its global DP rank and whether it publishes
-// KV events. The connection is per call: endpoint events are rare compared
-// to requests.
-func (p *Producer) queryRankServer(ctx context.Context, meta *fwkdl.EndpointMetadata) (uint32, bool, error) {
-	addr := net.JoinHostPort(meta.Address,
-		strconv.Itoa(p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort+meta.GetRankIndex()))
+// The local rank selects the gRPC listener. The engine reports the global DP rank.
+func retrievePublisherRank(
+	ctx context.Context, meta *fwkdl.EndpointMetadata, grpcBasePort int,
+) (uint32, bool, error) {
+	addr := net.JoinHostPort(meta.Address, strconv.Itoa(grpcBasePort+meta.GetRankIndex()))
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return 0, false, fmt.Errorf("dial %s: %w", addr, err)
@@ -95,7 +93,8 @@ func (p *Producer) ensureGRPCSubscriber(ctx context.Context, meta *fwkdl.Endpoin
 	p.rankLookups[endpointKey] = lookup
 	p.rankMu.Unlock()
 
-	dpRank, publishes, err := p.queryRankServer(ctx, lookup.metadata)
+	dpRank, publishes, err := retrievePublisherRank(ctx, lookup.metadata,
+		p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort)
 	if err != nil {
 		p.rankMu.Lock()
 		shouldRetry := lookup.ctx.Err() == nil &&
@@ -132,7 +131,8 @@ func (p *Producer) retryGRPCSubscriber(lookup *rankLookup) {
 		case <-ticker.C:
 		}
 
-		dpRank, publishes, err := p.queryRankServer(lookup.ctx, lookup.metadata)
+		dpRank, publishes, err := retrievePublisherRank(lookup.ctx, lookup.metadata,
+			p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort)
 		if err != nil {
 			continue
 		}
