@@ -104,8 +104,9 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 }
 
 // NewWithRoundTripper creates a Client that sends every request through rt
-// unwrapped: it adds no h2c or otelhttp layer, so rt owns protocol selection
-// and trace injection. A nil rt selects http.DefaultTransport.
+// unwrapped: it adds no h2c or otelhttp layer, so rt owns protocol selection,
+// trace injection, connection pooling, and timeouts. A nil interface value
+// selects http.DefaultTransport.
 func NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client {
 	c := &Client{
 		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
