@@ -77,7 +77,7 @@ func newRegistryTestHarness(t *testing.T, opts harnessOptions) *registryTestHarn
 	}
 
 	fakeClock := testclock.NewFakeClock(time.Now())
-	registryOpts := []RegistryOption{withClock(fakeClock)}
+	registryOpts := []RegistryOption{WithClock(fakeClock)}
 	fr := NewFlowRegistry(cfg, logr.Discard(), registryOpts...)
 
 	if !opts.manualGC {

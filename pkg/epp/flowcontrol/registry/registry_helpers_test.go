@@ -66,7 +66,7 @@ func newTestHarness(t *testing.T) *testHarness {
 	require.NoError(t, err, "Test setup: validating and defaulting config should not fail")
 
 	fakeClock := testclock.NewFakeClock(time.Now())
-	registryOpts := []RegistryOption{withClock(fakeClock)}
+	registryOpts := []RegistryOption{WithClock(fakeClock)}
 	registry := NewFlowRegistry(globalConfig, logr.Discard(), registryOpts...)
 
 	h := &testHarness{
