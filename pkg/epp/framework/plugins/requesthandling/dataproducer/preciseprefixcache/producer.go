@@ -93,6 +93,7 @@ var (
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
+	srckvevents.SubscriberLookup
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,

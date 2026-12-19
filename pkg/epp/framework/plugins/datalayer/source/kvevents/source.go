@@ -36,6 +36,17 @@ import (
 
 const PluginType = "kv-events-source"
 
+// SubscriberLookup is the part of SubscriberManager used for rank discovery.
+type SubscriberLookup interface {
+	StartLookup(ctx context.Context, key string) context.Context
+	FinishLookup(
+		subscriberCtx, lookupCtx context.Context,
+		podIdentifier, sourceEndpoint, endpoint,
+		snapshotEndpoint, topicFilter string,
+		publishes bool,
+	) error
+}
+
 // consumer is a bound EventConsumer and the plugin that bound it.
 type consumer struct {
 	owner plugin.TypedName
