@@ -31,6 +31,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -171,6 +172,26 @@ func TestValidatePipeline(t *testing.T) {
 			name:    "async-broker after another step is rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{decode, broker}},
 			wantErr: true,
+		},
+		{
+			name:    "kv_none_without_prefill_is_accepted",
+			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{render, decode}},
+			wantErr: false,
+		},
+		{
+			name:    "kv_none_pipeline_default_with_prefill_is_rejected",
+			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{render, {Type: steps.PrefillStepName}, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "kv_none_on_prefill_step_is_rejected",
+			cfg:     config.PipelineConfig{Steps: []config.StepConfig{{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.None}}, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "kv_none_overridden_on_prefill_step_is_accepted",
+			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}, decode}},
+			wantErr: false,
 		},
 	}
 

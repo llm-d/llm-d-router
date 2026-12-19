@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -35,7 +36,8 @@ import (
 // must precede routing), so it is only valid in first position. The tokens-in
 // format (worker_format=tokens) and forward_prompt_token_ids send token IDs
 // that only the render step produces, so both require a render step in the
-// pipeline.
+// pipeline. A prefill step under kv-none would run a capped request whose KV no
+// decode pod reads, so that pairing is rejected.
 func validatePipeline(p config.PipelineConfig) error {
 	if err := config.ValidateWorkerProtocol(p.WorkerProtocol); err != nil {
 		return err
@@ -54,6 +56,11 @@ func validatePipeline(p config.PipelineConfig) error {
 		}
 		if s.Type == steps.RenderStepName {
 			hasRender = true
+		}
+		if s.Type == steps.PrefillStepName {
+			if name, _ := mergePipelineDefaults(s.Params, p)[steps.ParamKVConnector].(string); name == kv.None {
+				return fmt.Errorf("the %q step cannot use %s=%s: no KV moves from prefill to decode", steps.PrefillStepName, steps.ParamKVConnector, kv.None)
+			}
 		}
 	}
 	if hasRender {
