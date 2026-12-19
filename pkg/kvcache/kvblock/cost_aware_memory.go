@@ -70,7 +70,7 @@ func NewCostAwareMemoryIndex(cfg *CostAwareMemoryIndexConfig) (*CostAwareMemoryI
 		numCounters = defaultNumCounters
 	}
 
-	requestKeys, err := lru.New[BlockHash, []BlockHash](defaultNumCounters)
+	requestKeys, err := lru.New[BlockHash, []BlockHash](int(numCounters)) //#nosec G115 -- numCounters is a positive key-count setting
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize in-memory engine key map: %w", err)
 	}
