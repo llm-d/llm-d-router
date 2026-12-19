@@ -516,3 +516,21 @@ func TestRedisLookup_ConcurrentWithSpeculativeFields(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+func TestIsSharedIndex(t *testing.T) {
+	require.False(t, IsSharedIndex(nil))
+
+	inMemory, err := NewInMemoryIndex(DefaultInMemoryIndexConfig())
+	require.NoError(t, err)
+	require.False(t, IsSharedIndex(inMemory))
+	require.False(t, IsSharedIndex(NewTracedIndex(NewInstrumentedIndex(inMemory))))
+
+	costAware, err := NewCostAwareMemoryIndex(DefaultCostAwareMemoryIndexConfig())
+	require.NoError(t, err)
+	require.False(t, IsSharedIndex(costAware))
+
+	redisIndex := createRedisIndexForTesting(t)
+	require.True(t, IsSharedIndex(redisIndex))
+	require.True(t, IsSharedIndex(NewInstrumentedIndex(redisIndex)))
+	require.True(t, IsSharedIndex(NewTracedIndex(NewInstrumentedIndex(redisIndex))))
+}
