@@ -89,7 +89,8 @@ func TestNewConfig(t *testing.T) {
 				require.NotNil(t, band.FairnessPolicy)
 				assert.Equal(t, DefaultFairnessPolicyRef, band.FairnessPolicy.TypedName().Name)
 				assert.Equal(t, defaultPriorityBandMaxBytes, band.MaxBytes)
-				assert.Equal(t, defaultPriorityBandMaxRequests, band.MaxRequests)
+				assert.Zero(t, band.MaxRequests,
+					"an unset request-count capacity stays zero: it resolves from the live intake capacity at read time")
 			},
 		},
 		{
@@ -133,15 +134,15 @@ func TestNewConfig(t *testing.T) {
 				assert.Contains(t, cfg.PriorityBands, 0, "PriorityBands should contain priority 0")
 				assert.Equal(t, defaultPriorityBandMaxBytes, cfg.PriorityBands[0].MaxBytes,
 					"Auto-provisioned priority 0 band should receive the byte-size default")
-				assert.Equal(t, defaultPriorityBandMaxRequests, cfg.PriorityBands[0].MaxRequests,
-					"Auto-provisioned priority 0 band should receive the request-count default")
+				assert.Zero(t, cfg.PriorityBands[0].MaxRequests,
+					"an unset request-count capacity stays zero: it resolves from the live intake capacity at read time")
 				require.NotNil(t, cfg.DefaultPriorityBand, "DefaultPriorityBand template must be initialized")
 				assert.NotNil(t, cfg.DefaultPriorityBand.FairnessPolicy)
 				assert.Equal(t, DefaultFairnessPolicyRef, cfg.DefaultPriorityBand.FairnessPolicy.TypedName().Name)
 				assert.Equal(t, defaultPriorityBandMaxBytes, cfg.DefaultPriorityBand.MaxBytes,
 					"Dynamic provisioning template should receive the byte-size default")
-				assert.Equal(t, defaultPriorityBandMaxRequests, cfg.DefaultPriorityBand.MaxRequests,
-					"Dynamic provisioning template should receive the request-count default")
+				assert.Zero(t, cfg.DefaultPriorityBand.MaxRequests,
+					"an unset request-count capacity stays zero: it resolves from the live intake capacity at read time")
 			},
 		},
 		{
@@ -417,9 +418,10 @@ func TestNewConfig_DefaultNegativePriorityBand(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.NotNil(t, cfg.DefaultNegativePriorityBand)
-		// Zero capacity values are treated as unset: bands are always bounded, never zero-capacity.
+		// Zero capacity values are treated as unset. Bytes keep their static default; requests
+		// stay zero and resolve from the live intake capacity at read time.
 		assert.Equal(t, defaultPriorityBandMaxBytes, cfg.DefaultNegativePriorityBand.MaxBytes)
-		assert.Equal(t, defaultPriorityBandMaxRequests, cfg.DefaultNegativePriorityBand.MaxRequests)
+		assert.Zero(t, cfg.DefaultNegativePriorityBand.MaxRequests)
 	})
 
 	t.Run("ShouldCloneNegativeBandTemplate", func(t *testing.T) {

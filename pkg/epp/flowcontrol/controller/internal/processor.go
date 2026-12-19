@@ -484,9 +484,10 @@ func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.Flow
 }
 
 // recordPoolCapacity exports the pool's live intake capacity as the flow_control_pool_capacity_requests and
-// flow_control_pool_capacity_tokens gauges, from the saturation detector's per-endpoint capacity breakdown.
-// Only a detector that implements flowcontrol.EndpointCapacityReporter produces series; an empty pool reports
-// zero for every capacity source.
+// flow_control_pool_capacity_tokens gauges, from the saturation detector's per-endpoint capacity breakdown, and
+// publishes the request capacity to the registry for the queue capacity limits left unset. Only a detector that
+// implements flowcontrol.EndpointCapacityReporter produces series and publishes; an empty pool reports zero for
+// every capacity source.
 func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
 	reporter, reportsCapacity := p.saturationDetector.(flowcontrol.EndpointCapacityReporter)
 	if !reportsCapacity {
@@ -501,6 +502,13 @@ func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
 	} {
 		metrics.RecordFlowControlPoolCapacityRequests(p.poolName, string(source), requests[source])
 		metrics.RecordFlowControlPoolCapacityTokens(p.poolName, string(source), tokens[source])
+	}
+	if receiver, receivesCapacity := p.registry.(contracts.DynamicCapacityReceiver); receivesCapacity {
+		var total uint64
+		for _, sum := range requests {
+			total += uint64(sum) //#nosec G115 -- per-endpoint capacities are non-negative sums
+		}
+		receiver.SetLiveRequestCapacity(total)
 	}
 }
 
