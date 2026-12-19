@@ -52,6 +52,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -88,7 +89,7 @@ type lifecycleDirector struct {
 	completed     time.Time
 }
 
-func (d *lifecycleDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *lifecycleDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
 	// A scheduled endpoint arms the abnormal-termination cleanup in Process.
 	reqCtx.TargetPod = &fwkdl.EndpointMetadata{}
@@ -97,7 +98,7 @@ func (d *lifecycleDirector) HandleRequest(_ context.Context, reqCtx *RequestCont
 	return reqCtx, nil
 }
 
-func (d *lifecycleDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *lifecycleDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if !endOfStream {
 		return reqCtx
 	}

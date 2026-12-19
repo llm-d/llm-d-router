@@ -74,6 +74,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -181,16 +182,16 @@ type mockDirector struct {
 	usageRequested bool
 }
 
-func (m *mockDirector) HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (m *mockDirector) HandleResponseBody(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	return reqCtx
 }
-func (m *mockDirector) HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext {
+func (m *mockDirector) HandleResponseHeader(ctx context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	return reqCtx
 }
 func (m *mockDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	return &fwkdl.EndpointMetadata{}
 }
-func (m *mockDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (m *mockDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	if m.stream {
 		reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{Stream: true}}
 	}
@@ -249,8 +250,10 @@ func TestHandleResponseBody(t *testing.T) {
 			reqCtx := test.reqCtx
 			if reqCtx == nil {
 				reqCtx = &RequestContext{
-					Response:          &Response{},
-					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+					RequestContext: requestcontrol.RequestContext{
+						Response:          &requestcontrol.Response{},
+						SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+					},
 				}
 			}
 			server.HandleResponseBody(ctx, reqCtx, test.body, true)
@@ -741,12 +744,14 @@ func TestHandleStreamedResponseBody(t *testing.T) {
 			}
 			server.director = &mockDirector{}
 			reqCtx := &RequestContext{
-				Response: &Response{
-					Headers: map[string]string{
-						"content-type": "text/event-stream; charset=utf-8",
+				RequestContext: requestcontrol.RequestContext{
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{
+							"content-type": "text/event-stream; charset=utf-8",
+						},
 					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 			server.HandleResponseBody(ctx, reqCtx, test.body, true) // Hard coded to true since openAIParser does not endOfStream to switch logic.
 
@@ -769,13 +774,15 @@ func TestHandleResponseBodyWithoutSchedulingRequest(t *testing.T) {
 	server.director = &mockDirector{}
 	timeBaseline := time.Now()
 	reqCtx := &RequestContext{
-		IncomingModelName:         "incoming-model",
-		TargetModelName:           "target-model",
-		Priority:                  3,
-		RequestReceivedTimestamp:  timeBaseline,
-		ResponseCompleteTimestamp: timeBaseline.Add(time.Second),
-		Response: &Response{
-			Headers: map[string]string{},
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName:         "incoming-model",
+			TargetModelName:           "target-model",
+			Priority:                  3,
+			RequestReceivedTimestamp:  timeBaseline,
+			ResponseCompleteTimestamp: timeBaseline.Add(time.Second),
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{},
+			},
 		},
 	}
 
@@ -878,10 +885,13 @@ func TestHandleResponseMetricsByAPISurface(t *testing.T) {
 					openai.NewOpenAIParser(), anthropic.NewAnthropicParser(),
 				}, logr.Discard()), 0)
 				reqCtx := &RequestContext{
-					IncomingModelName: "model", TargetModelName: "model", apiSurface: apiType.Surface(),
-					RequestReceivedTimestamp: time.Now().Add(-time.Second), ModelServerStreaming: streaming,
-					Request:  &Request{Headers: map[string]string{":path": apiType.Path()}},
-					Response: &Response{Headers: map[string]string{reqcommon.HeaderContentType: contentType}},
+					RequestContext: requestcontrol.RequestContext{
+						IncomingModelName: "model", TargetModelName: "model",
+						RequestReceivedTimestamp: time.Now().Add(-time.Second), ModelServerStreaming: streaming,
+						Request:  &requestcontrol.Request{Headers: map[string]string{":path": apiType.Path()}},
+						Response: &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: contentType}},
+					},
+					apiSurface: apiType.Surface(),
 				}
 				ctx := logutil.NewTestLoggerIntoContext(context.Background())
 				size := 0
@@ -1026,12 +1036,14 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response: &Response{
-					Headers: map[string]string{
-						"content-type": "text/event-stream",
+				RequestContext: requestcontrol.RequestContext{
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{
+							"content-type": "text/event-stream",
+						},
 					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 
 			for _, chunk := range tc.chunks {
@@ -1049,7 +1061,7 @@ type recordingDirector struct {
 	bodyCalls []bool
 }
 
-func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *recordingDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	d.bodyCalls = append(d.bodyCalls, endOfStream)
 	return reqCtx
 }
@@ -1060,10 +1072,12 @@ func TestHandleResponseBodyBatchPrefill(t *testing.T) {
 	require.NoError(t, err)
 	server := &StreamingServer{director: &recordingDirector{}}
 	req := &RequestContext{
-		Parser:              parser,
-		Response:            &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest:   &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-		observeBatchPrefill: result.ObserveBatchPrefill,
+		RequestContext: requestcontrol.RequestContext{
+			Parser:              parser,
+			Response:            &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest:   &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			ObserveBatchPrefill: result.ObserveBatchPrefill,
+		},
 	}
 	for _, tc := range []struct {
 		chunk    string
@@ -1077,14 +1091,14 @@ func TestHandleResponseBodyBatchPrefill(t *testing.T) {
 		server.HandleResponseBody(t.Context(), req, []byte(tc.chunk), false)
 		require.Equal(t, tc.progress, req.TakeBatchPrefillProgress(false))
 	}
-	require.Nil(t, req.observeBatchPrefill)
+	require.Nil(t, req.ObserveBatchPrefill)
 	require.EqualValues(t, 4, req.StreamedEvents)
 }
 
 func TestBatchPrefillDisconnect(t *testing.T) {
-	req := &RequestContext{observeBatchPrefill: func([]byte) bool { return false }}
+	req := &RequestContext{RequestContext: requestcontrol.RequestContext{ObserveBatchPrefill: func([]byte) bool { return false }}}
 	require.Equal(t, fwkrh.BatchPrefillDone, req.TakeBatchPrefillProgress(true))
-	require.Nil(t, req.observeBatchPrefill)
+	require.Nil(t, req.ObserveBatchPrefill)
 }
 
 // TestHandleResponseBodySkipsEmptyIntermediateChunks covers body frames that
@@ -1129,8 +1143,10 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 				director:       director,
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			reqCtx.ModelServerStreaming = true
 
@@ -1265,11 +1281,13 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 					director:       &mockDirector{},
 				}
 				reqCtx := &RequestContext{
-					Response: &Response{
-						Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+					RequestContext: requestcontrol.RequestContext{
+						Response: &requestcontrol.Response{
+							Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+						},
+						Request:           &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.APITypeMessages.Path()}},
+						SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 					},
-					Request:           &Request{Headers: map[string]string{":path": reqcommon.APITypeMessages.Path()}},
-					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				}
 
 				chunks := layout.chunks(
@@ -1384,10 +1402,12 @@ func TestHandleResponseBodySGLangParallelSamplingAcrossChunks(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Request:              &Request{Headers: map[string]string{":path": tc.path}},
-				Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
-				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-				ModelServerStreaming: true,
+				RequestContext: requestcontrol.RequestContext{
+					Request:              &requestcontrol.Request{Headers: map[string]string{":path": tc.path}},
+					Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+					SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+					ModelServerStreaming: true,
+				},
 			}
 			for i, chunk := range tc.chunks {
 				server.HandleResponseBody(t.Context(), reqCtx, []byte(chunk), i == len(tc.chunks)-1)
@@ -1415,8 +1435,10 @@ func TestHandleResponseBodyModelStreaming_LargeResponsesCompletedSplit(t *testin
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			for i := 0; i < len(stream); i += chunkSize {
 				end := min(i+chunkSize, len(stream))
@@ -1559,8 +1581,10 @@ func TestDropRequestedUsageFrame(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				StreamUsageRequested: tc.requested,
-				Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+				RequestContext: requestcontrol.RequestContext{
+					StreamUsageRequested: tc.requested,
+					Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
+				},
 			}
 			require.Equal(t, tc.want, string(reqCtx.dropRequestedUsageFrame([]byte(usageStream), true)))
 		})
@@ -1647,20 +1671,23 @@ func TestHandleResponseBodyModelStreaming_AnthropicUsageAccumulation(t *testing.
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		IncomingModelName: "incoming-model",
-		TargetModelName:   "target-model",
-		apiSurface:        reqcommon.APITypeMessages.Surface(),
-		Request: &Request{
-			Headers: map[string]string{
-				":path": "/v1/messages",
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "incoming-model",
+			TargetModelName:   "target-model",
+
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					":path": "/v1/messages",
+				},
 			},
-		},
-		Response: &Response{
-			Headers: map[string]string{
-				"content-type": "text/event-stream",
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"content-type": "text/event-stream",
+				},
 			},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		apiSurface: reqcommon.APITypeMessages.Surface(),
 	}
 
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1718,20 +1745,23 @@ func TestHandleResponseBodyModelStreaming_AnthropicCumulativeUsage(t *testing.T)
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		IncomingModelName: "incoming-model",
-		TargetModelName:   "target-model",
-		apiSurface:        reqcommon.APITypeMessages.Surface(),
-		Request: &Request{
-			Headers: map[string]string{
-				":path": "/v1/messages",
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "incoming-model",
+			TargetModelName:   "target-model",
+
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					":path": "/v1/messages",
+				},
 			},
-		},
-		Response: &Response{
-			Headers: map[string]string{
-				"content-type": "text/event-stream",
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"content-type": "text/event-stream",
+				},
 			},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		apiSurface: reqcommon.APITypeMessages.Surface(),
 	}
 
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1784,19 +1814,21 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		IncomingModelName: "incoming-model",
-		TargetModelName:   "target-model",
-		Request: &Request{
-			Headers: map[string]string{
-				":path": "/v1/messages",
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "incoming-model",
+			TargetModelName:   "target-model",
+			Request: &requestcontrol.Request{
+				Headers: map[string]string{
+					":path": "/v1/messages",
+				},
 			},
-		},
-		Response: &Response{
-			Headers: map[string]string{
-				"content-type": "text/event-stream",
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"content-type": "text/event-stream",
+				},
 			},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 	}
 
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
@@ -1912,12 +1944,14 @@ func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
 				contentType = "text/event-stream"
 			}
 			reqCtx := &RequestContext{
-				RequestReceivedTimestamp: time.Now().Add(-time.Second),
-				ModelServerStreaming:     tc.streaming,
-				Response: &Response{
-					Headers: map[string]string{"content-type": contentType},
+				RequestContext: requestcontrol.RequestContext{
+					RequestReceivedTimestamp: time.Now().Add(-time.Second),
+					ModelServerStreaming:     tc.streaming,
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{"content-type": contentType},
+					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 			for i, chunk := range tc.chunks {
 				server.HandleResponseBody(ctx, reqCtx, []byte(chunk), tc.endStream && i == len(tc.chunks)-1)
@@ -1949,15 +1983,17 @@ func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
 func TestGenerateResponseHeaders_Sanitization(t *testing.T) {
 	server := &StreamingServer{}
 	reqCtx := &RequestContext{
-		Response: &Response{
-			Headers: map[string]string{
-				"x-backend-server":              "vllm-v0.6.3",                 // should passthrough
-				metadata.ObjectiveKey:           "sensitive-objective-id",      // should be stripped
-				metadata.OldObjectiveKey:        "old-sensitive-objective-id",  // should be stripped
-				metadata.DestinationEndpointKey: "10.2.0.5:8080",               // should be stripped
-				"content-length":                "500",                         // should be stripped
-				"x-llm-d-peer-topology":         "host=node12,zone=us-east1-a", // stamped by topology-stamp-handler, must reach the coordinator
-				errcommon.RetryAfterHeaderKey:   "5",                           // upstream model-server Retry-After must pass through unchanged
+		RequestContext: requestcontrol.RequestContext{
+			Response: &requestcontrol.Response{
+				Headers: map[string]string{
+					"x-backend-server":              "vllm-v0.6.3",                 // should passthrough
+					metadata.ObjectiveKey:           "sensitive-objective-id",      // should be stripped
+					metadata.OldObjectiveKey:        "old-sensitive-objective-id",  // should be stripped
+					metadata.DestinationEndpointKey: "10.2.0.5:8080",               // should be stripped
+					"content-length":                "500",                         // should be stripped
+					"x-llm-d-peer-topology":         "host=node12,zone=us-east1-a", // stamped by topology-stamp-handler, must reach the coordinator
+					errcommon.RetryAfterHeaderKey:   "5",                           // upstream model-server Retry-After must pass through unchanged
+				},
 			},
 		},
 	}
@@ -2013,9 +2049,11 @@ func TestGenerateResponseHeaders_FlowQueueDuration(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				FlowControlAdmitted:      tc.admitted,
-				FlowControlQueueDuration: tc.duration,
-				Response:                 &Response{Headers: map[string]string{}},
+				RequestContext: requestcontrol.RequestContext{
+					FlowControlAdmitted:      tc.admitted,
+					FlowControlQueueDuration: tc.duration,
+					Response:                 &requestcontrol.Response{Headers: map[string]string{}},
+				},
 			}
 
 			gotHeaders := make(map[string]string)
@@ -2158,8 +2196,10 @@ func TestRewriteModelName(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				TargetModelName:   tc.targetModel,
-				IncomingModelName: tc.incomingModel,
+				RequestContext: requestcontrol.RequestContext{
+					TargetModelName:   tc.targetModel,
+					IncomingModelName: tc.incomingModel,
+				},
 			}
 			got, mutated := reqCtx.rewriteModelName([]byte(tc.body))
 			assert.Equal(t, tc.want, string(got))
@@ -2170,8 +2210,10 @@ func TestRewriteModelName(t *testing.T) {
 
 func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
 	reqCtx := &RequestContext{
-		TargetModelName:   "vllm-backend-01",
-		IncomingModelName: "gpt-4-proxy",
+		RequestContext: requestcontrol.RequestContext{
+			TargetModelName:   "vllm-backend-01",
+			IncomingModelName: "gpt-4-proxy",
+		},
 	}
 
 	chunks := []struct {
@@ -2266,8 +2308,10 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &RequestContext{
-				TargetModelName:   tc.targetModel,
-				IncomingModelName: tc.incomingModel,
+				RequestContext: requestcontrol.RequestContext{
+					TargetModelName:   tc.targetModel,
+					IncomingModelName: tc.incomingModel,
+				},
 			}
 			work := make([]byte, len(tc.body))
 			copy(work, tc.body)
@@ -2345,7 +2389,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}
+			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}}
 			got := make([]string, len(tc.chunks))
 			for i, chunk := range tc.chunks {
 				got[i] = string(reqCtx.rewriteStreamedModelName([]byte(chunk), i == len(tc.chunks)-1))
@@ -2356,7 +2400,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	t.Run("one-byte chunks", func(t *testing.T) {
 		const body = `{"model":"llama-canary"}`
-		reqCtx := &RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}
+		reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}}
 
 		got := make([]string, 0, len(body))
 		for i := 0; i < len(body); i++ {
@@ -2378,7 +2422,7 @@ type modelRewritingDirector struct {
 	targetModel   string
 }
 
-func (d *modelRewritingDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *modelRewritingDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.IncomingModelName = d.incomingModel
 	reqCtx.TargetModelName = d.targetModel
 	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
@@ -2485,8 +2529,10 @@ func BenchmarkRewriteModelName(b *testing.B) {
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			reqCtx := &RequestContext{
-				TargetModelName:   tc.targetModel,
-				IncomingModelName: tc.incomingModel,
+				RequestContext: requestcontrol.RequestContext{
+					TargetModelName:   tc.targetModel,
+					IncomingModelName: tc.incomingModel,
+				},
 			}
 			work := make([]byte, len(tc.body))
 			copy(work, tc.body)
@@ -2538,10 +2584,12 @@ func TestResponseSizeAccumulation(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response: &Response{
-					Headers: map[string]string{},
+				RequestContext: requestcontrol.RequestContext{
+					Response: &requestcontrol.Response{
+						Headers: map[string]string{},
+					},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 				},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 			}
 			for i, chunk := range tt.chunks {
 				endOfStream := i == len(tt.chunks)-1
@@ -2600,8 +2648,10 @@ func TestStreamedEventAccumulation(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: tt.headers},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: tt.headers},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			for i, chunk := range tt.chunks {
 				server.HandleResponseBody(ctx, reqCtx, chunk, i == len(tt.chunks)-1)
@@ -2781,8 +2831,10 @@ func TestUsageFinalEventWins(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: hdr},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: hdr},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	chunks := []string{
 		usageLine(1) + `data: {"usage":{"prompt_tokens":5,"completion_to`,
@@ -2818,9 +2870,11 @@ func TestRequestContextLifecycleAccessors(t *testing.T) {
 	first := time.Unix(100, 0)
 	complete := time.Unix(105, 0)
 	reqCtx := &RequestContext{
-		FirstTokenTimestamp:       first,
-		ResponseCompleteTimestamp: complete,
-		ModelServerStreaming:      true,
+		RequestContext: requestcontrol.RequestContext{
+			FirstTokenTimestamp:       first,
+			ResponseCompleteTimestamp: complete,
+			ModelServerStreaming:      true,
+		},
 	}
 	assert.Equal(t, first, reqCtx.FirstTokenTimestamp)
 	assert.Equal(t, complete, reqCtx.ResponseCompleteTimestamp)
@@ -2870,10 +2924,12 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 		}
 		combined := append(append([]byte{}, frame1...), frame2...)
 		reqCtx := &RequestContext{
-			Request:              &Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
-			Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType + "+proto"}},
-			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-			ModelServerStreaming: true,
+			RequestContext: requestcontrol.RequestContext{
+				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
+				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType + "+proto"}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				ModelServerStreaming: true,
+			},
 		}
 		// Cut inside the 5-byte header of frame1, then inside frame2's payload, then finish on trailer.
 		cut1 := 3
@@ -2902,10 +2958,12 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 			director:       &mockDirector{},
 		}
 		reqCtx := &RequestContext{
-			Request:              &Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
-			Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
-			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-			ModelServerStreaming: true,
+			RequestContext: requestcontrol.RequestContext{
+				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
+				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				ModelServerStreaming: true,
+			},
 		}
 		oversizedLen := uint32(maxGRPCFrameBytes + 32)
 		headerAndHead := make([]byte, grpcframe.HeaderLen+16)
@@ -2961,10 +3019,12 @@ func TestHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
 	}
 	combined := slices.Concat(startFrame, deltaFrame, endFrame)
 	reqCtx := &RequestContext{
-		Request:              &Request{Headers: map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}},
-		Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
-		SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
-		ModelServerStreaming: true,
+		RequestContext: requestcontrol.RequestContext{
+			Request:              &requestcontrol.Request{Headers: map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}},
+			Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
+			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+			ModelServerStreaming: true,
+		},
 	}
 
 	// Cut inside deltaFrame's header, then inside endFrame's header.
@@ -3005,10 +3065,14 @@ func TestGenerateResponseHeaderResponseStripsFailedStage(t *testing.T) {
 		return "", false
 	}
 
-	withMarker := &RequestContext{Response: &Response{Headers: map[string]string{
-		routing.FailedStageHeader: routing.StagePrefill,
-		"content-type":            "application/json",
-	}}}
+	withMarker := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Response: &requestcontrol.Response{Headers: map[string]string{
+				routing.FailedStageHeader: routing.StagePrefill,
+				"content-type":            "application/json",
+			}},
+		},
+	}
 	mutation := server.generateResponseHeaderResponse(withMarker).
 		GetResponseHeaders().GetResponse().GetHeaderMutation()
 	require.Equal(t, []string{routing.FailedStageHeader}, mutation.GetRemoveHeaders())
@@ -3018,9 +3082,13 @@ func TestGenerateResponseHeaderResponseStripsFailedStage(t *testing.T) {
 	require.True(t, present)
 	assert.Equal(t, "application/json", value)
 
-	withoutMarker := &RequestContext{Response: &Response{Headers: map[string]string{
-		"content-type": "application/json",
-	}}}
+	withoutMarker := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Response: &requestcontrol.Response{Headers: map[string]string{
+				"content-type": "application/json",
+			}},
+		},
+	}
 	mutation = server.generateResponseHeaderResponse(withoutMarker).
 		GetResponseHeaders().GetResponse().GetHeaderMutation()
 	assert.Empty(t, mutation.GetRemoveHeaders())
@@ -3049,8 +3117,10 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:           &Response{},
-				SchedulingRequest:  &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 				responseStatusCode: test.statusCode,
 			}
 			server.HandleResponseBody(ctx, reqCtx, completionBody, test.endOfStream)
@@ -3086,15 +3156,18 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 
 	runStream := func(priority int) {
 		reqCtx := &RequestContext{
-			IncomingModelName:        "meta-llama/Llama-3.1-8B-Instruct",
-			TargetModelName:          "meta-llama/Llama-3.1-8B-Instruct",
-			Priority:                 priority,
-			RequestReceivedTimestamp: received,
-			apiSurface:               reqcommon.APITypeChatCompletions.Surface(),
-			ModelServerStreaming:     true,
-			Request:                  &Request{Headers: reqHeaders},
-			Response:                 &Response{Headers: respHeaders},
-			SchedulingRequest:        schedReq,
+			RequestContext: requestcontrol.RequestContext{
+				IncomingModelName:        "meta-llama/Llama-3.1-8B-Instruct",
+				TargetModelName:          "meta-llama/Llama-3.1-8B-Instruct",
+				Priority:                 priority,
+				RequestReceivedTimestamp: received,
+
+				ModelServerStreaming: true,
+				Request:              &requestcontrol.Request{Headers: reqHeaders},
+				Response:             &requestcontrol.Response{Headers: respHeaders},
+				SchedulingRequest:    schedReq,
+			},
+			apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 		}
 		for range contentChunks {
 			server.HandleResponseBody(ctx, reqCtx, contentChunk, false)
@@ -3170,15 +3243,18 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 
 		received := time.Now().Add(-time.Second)
 		reqCtx := &RequestContext{
-			IncomingModelName:        "model-a",
-			TargetModelName:          "target-a",
-			Priority:                 1000,
-			RequestReceivedTimestamp: received,
-			apiSurface:               reqcommon.APITypeChatCompletions.Surface(),
-			ModelServerStreaming:     true,
-			Request:                  &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
-			Response:                 &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-			SchedulingRequest:        &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+			RequestContext: requestcontrol.RequestContext{
+				IncomingModelName:        "model-a",
+				TargetModelName:          "target-a",
+				Priority:                 1000,
+				RequestReceivedTimestamp: received,
+
+				ModelServerStreaming: true,
+				Request:              &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+				SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+			},
+			apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 		}
 		for i, chunk := range chunks {
 			eos := i == len(chunks)-1
@@ -3222,16 +3298,19 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 	// A single-chunk stream has no inter-token interval and must not create an ITL series.
 	eppmetrics.Reset()
 	singleCtx := &RequestContext{
-		IncomingModelName:         "model-a",
-		TargetModelName:           "target-a",
-		Priority:                  1000,
-		RequestReceivedTimestamp:  time.Now().Add(-time.Second),
-		ResponseCompleteTimestamp: time.Now().Add(time.Millisecond),
-		apiSurface:                reqcommon.APITypeChatCompletions.Surface(),
-		ModelServerStreaming:      true,
-		Request:                   &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
-		Response:                  &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest:         &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName:         "model-a",
+			TargetModelName:           "target-a",
+			Priority:                  1000,
+			RequestReceivedTimestamp:  time.Now().Add(-time.Second),
+			ResponseCompleteTimestamp: time.Now().Add(time.Millisecond),
+
+			ModelServerStreaming: true,
+			Request:              &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+			Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		},
+		apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 	}
 	server.HandleResponseBody(logutil.NewTestLoggerIntoContext(t.Context()), singleCtx, chunks[2], true)
 	require.Nil(t, singleCtx.itlObserver)
@@ -3261,14 +3340,17 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 	}
 	chunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
 	reqCtx := &RequestContext{
-		IncomingModelName:    "meta-llama/Llama-3.1-8B-Instruct",
-		TargetModelName:      "meta-llama/Llama-3.1-8B-Instruct",
-		Priority:             1000,
-		apiSurface:           reqcommon.APITypeChatCompletions.Surface(),
-		ModelServerStreaming: true,
-		Request:              &Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
-		Response:             &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		RequestContext: requestcontrol.RequestContext{
+			IncomingModelName: "meta-llama/Llama-3.1-8B-Instruct",
+			TargetModelName:   "meta-llama/Llama-3.1-8B-Instruct",
+			Priority:          1000,
+
+			ModelServerStreaming: true,
+			Request:              &requestcontrol.Request{Headers: map[string]string{":path": reqcommon.PathChatCompletions}},
+			Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest:    &fwksched.InferenceRequest{FairnessID: "tenant-a"},
+		},
+		apiSurface: reqcommon.APITypeChatCompletions.Surface(),
 	}
 
 	// Warm the first two chunks so parser and per-request metric observers are resolved.
@@ -3291,8 +3373,10 @@ func TestGenerateResponseHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 	ctx := log.IntoContext(t.Context(), logr.Discard())
 	server := &StreamingServer{director: &mockDirector{}}
 	reqCtx := &RequestContext{
-		Request:  &Request{},
-		Response: &Response{},
+		RequestContext: requestcontrol.RequestContext{
+			Request:  &requestcontrol.Request{},
+			Response: &requestcontrol.Response{},
+		},
 	}
 	envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
 		ResponseHeaders: &extProcPb.HttpHeaders{
@@ -3331,8 +3415,10 @@ func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 		ctx := log.IntoContext(t.Context(), logr.Discard())
 		server := &StreamingServer{director: &mockDirector{}}
 		reqCtx := &RequestContext{
-			Request:  &Request{},
-			Response: &Response{},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{},
+				Response: &requestcontrol.Response{},
+			},
 		}
 		envoyResp := &extProcPb.ProcessingRequest_ResponseHeaders{
 			ResponseHeaders: &extProcPb.HttpHeaders{
@@ -3359,7 +3445,7 @@ func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 	})
 
 	t.Run("repopulating clears previous frame headers and first grpc-status wins even when empty", func(t *testing.T) {
-		r := &Response{}
+		r := &requestcontrol.Response{}
 		var in inboundResponse
 		first := &extProcPb.ProcessingRequest_ResponseHeaders{
 			ResponseHeaders: &extProcPb.HttpHeaders{
@@ -3393,8 +3479,10 @@ func TestGenerateResponseHeaderResponse_ConstantAllocsForUnchangedHeaders(t *tes
 	measure := func(count int) float64 {
 		server := &StreamingServer{director: &mockDirector{}}
 		reqCtx := &RequestContext{
-			Request:  &Request{},
-			Response: &Response{},
+			RequestContext: requestcontrol.RequestContext{
+				Request:  &requestcontrol.Request{},
+				Response: &requestcontrol.Response{},
+			},
 		}
 		reqCtx = server.HandleResponseHeaders(ctx, reqCtx, buildBenchEnvoyResponseHeaders(count))
 		return testing.AllocsPerRun(50, func() {

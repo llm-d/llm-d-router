@@ -32,6 +32,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -49,8 +50,10 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
@@ -77,8 +80,10 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	for i := 0; i < len(event); i += 16384 {
 		end := min(i+16384, len(event))
@@ -121,8 +126,10 @@ func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
@@ -142,9 +149,11 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Request:           &Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
-		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	pad := strings.Repeat("x", maxSSELineBytes)
 	chunks := []string{
@@ -192,9 +201,11 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 				director:       &mockDirector{},
 			}
 			reqCtx := &RequestContext{
-				Request:           &Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
-				Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-				SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				RequestContext: requestcontrol.RequestContext{
+					Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
+					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+				},
 			}
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
@@ -214,9 +225,11 @@ func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Request:           &Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
-		Response:          &Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
+			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) +
 		`","meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}}}`
@@ -261,7 +274,7 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}
+			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
 			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
 			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
 		})
@@ -501,8 +514,10 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
@@ -556,8 +571,10 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 		director:       &mockDirector{},
 	}
 	reqCtx := &RequestContext{
-		Response:          &Response{Headers: map[string]string{"content-type": "text/event-stream"}},
-		SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		RequestContext: requestcontrol.RequestContext{
+			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
+			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
+		},
 	}
 	server.HandleResponseBody(context.Background(), reqCtx, []byte(small+big), true)
 

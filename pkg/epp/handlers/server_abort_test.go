@@ -34,6 +34,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 // mockProcessServer implements ExternalProcessor_ProcessServer for testing.
@@ -118,9 +119,11 @@ func TestUpdateStateAndSendIfNeeded_EvictedCarriesRequestID(t *testing.T) {
 	srv := &mockProcessServer{}
 
 	reqCtx := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Request: &requestcontrol.Request{},
+		},
 		requestState: requestEvicted,
 		xRequestID:   "req-1",
-		Request:      &Request{},
 	}
 
 	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
@@ -134,9 +137,11 @@ func TestUpdateStateAndSendIfNeeded_EvictedReplacesInvalidRequestID(t *testing.T
 	srv := &mockProcessServer{}
 
 	reqCtx := &RequestContext{
+		RequestContext: requestcontrol.RequestContext{
+			Request: &requestcontrol.Request{ID: "epp-1"},
+		},
 		requestState: requestEvicted,
 		xRequestID:   "bad id <script>",
-		Request:      &Request{ID: "epp-1"},
 	}
 
 	require.NoError(t, reqCtx.updateStateAndSendIfNeeded(srv, logr.Discard(), nil))
@@ -307,14 +312,14 @@ func TestGRPCStatusFromHeaders(t *testing.T) {
 				}}
 			}
 
-			r := &Response{}
+			r := &requestcontrol.Response{}
 			var in inboundResponse
 			meta := in.populate(r, &extProcPb.ProcessingRequest_ResponseHeaders{
 				ResponseHeaders: headers,
 			}, logr.Discard())
 			assert.Equal(t, tt.want, meta.grpcStatus)
 
-			nilResp := &Response{}
+			nilResp := &requestcontrol.Response{}
 			var nilIn inboundResponse
 			assert.Empty(t, nilIn.populate(nilResp, nil, logr.Discard()).grpcStatus)
 		})

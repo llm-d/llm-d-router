@@ -45,6 +45,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -213,14 +214,14 @@ type answeringDirector struct {
 	causes []fwkrh.TerminationCause
 }
 
-func (d *answeringDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *answeringDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.TargetPod = &fwkdl.EndpointMetadata{Address: "10.0.3.7", Port: "8000"}
 	reqCtx.AnswerStatus = d.answer
 	reqCtx.AnswerReason = d.reason
 	return reqCtx, nil
 }
 
-func (d *answeringDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *answeringDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if endOfStream {
 		d.causes = append(d.causes, reqCtx.TerminationCause)
 	}
@@ -247,7 +248,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 	}{
 		{
 			name:           "answer with a reason",
-			director:       &answeringDirector{answer: http.StatusNoContent, reason: AnswerReasonCacheMiss},
+			director:       &answeringDirector{answer: http.StatusNoContent, reason: requestcontrol.AnswerReasonCacheMiss},
 			wantOutcome:    [2]string{"deferred", "cache_miss"},
 			wantSpanStatus: otelcodes.Unset,
 			wantInfoLogs:   1,
@@ -263,7 +264,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "the reason of an answer lost to a cancelled stream is not recorded",
-			director:       &answeringDirector{answer: http.StatusNoContent, reason: AnswerReasonCacheMiss},
+			director:       &answeringDirector{answer: http.StatusNoContent, reason: requestcontrol.AnswerReasonCacheMiss},
 			sendErr:        errors.New("stream closed"),
 			cancelOnSend:   true,
 			wantOutcome:    [2]string{"cancelled", ""},
@@ -446,7 +447,7 @@ type cancellingDirector struct {
 	cancel context.CancelFunc
 }
 
-func (d *cancellingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *cancellingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.cancel()
 	return reqCtx, nil
 }
@@ -459,7 +460,7 @@ type attributingDirector struct {
 	err        error
 }
 
-func (d *attributingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *attributingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: d.fairnessID}
 	reqCtx.Priority = d.priority
 	return reqCtx, d.err
