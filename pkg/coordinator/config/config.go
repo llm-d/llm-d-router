@@ -239,7 +239,6 @@ func Load(path string) (*Config, error) {
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
 
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
@@ -286,20 +285,27 @@ func Load(path string) (*Config, error) {
 	}
 	// A section with no children ("gateway:") reads as null, which hides the
 	// section's env overrides from Unmarshal. Store an empty map in its place.
-	for _, section := range []string{"server", "gateway", "pipeline"} {
+	// Reject a scalar or list here: Unmarshal can miss it when an env var sets
+	// a key under the section.
+	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline"} {
 		if v.InConfig(section) {
+			if _, ok := v.Get(section).(map[string]any); !ok {
+				return nil, fmt.Errorf("reading config: %s must be a mapping", section)
+			}
 			continue
 		}
-		if err := v.MergeConfigMap(map[string]any{section: map[string]any{}}); err != nil {
+		empty := map[string]any{}
+		if parent, child, nested := strings.Cut(section, "."); nested {
+			empty[parent] = map[string]any{child: map[string]any{}}
+		} else {
+			empty[section] = map[string]any{}
+		}
+		if err := v.MergeConfigMap(empty); err != nil {
 			return nil, fmt.Errorf("reading config: %w", err)
 		}
 	}
-	// Same for the nested section. The map check leaves a scalar "server" to fail in Unmarshal.
-	if _, ok := v.Get("server").(map[string]any); ok && !v.InConfig("server.loopback") {
-		if err := v.MergeConfigMap(map[string]any{"server": map[string]any{"loopback": map[string]any{}}}); err != nil {
-			return nil, fmt.Errorf("reading config: %w", err)
-		}
-	}
+	// Enabled after the section checks, which must see only the file.
+	v.AutomaticEnv()
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {

@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -455,14 +456,29 @@ func TestLoadEnvOverrideEmptySection(t *testing.T) {
 	}
 }
 
-// The empty-section fill must not turn a malformed section into a valid one.
+// Neither the empty-section fill nor an env override may turn a malformed section into a valid one.
 func TestLoadScalarSectionFails(t *testing.T) {
-	for _, body := range []string{"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n"} {
-		t.Run(strings.TrimSpace(body), func(t *testing.T) {
-			if _, err := Load(writeConfig(t, body)); err == nil {
-				t.Fatalf("Load(%q) succeeded, want an error", body)
-			}
-		})
+	for _, env := range []map[string]string{nil, {
+		"COORDINATOR_SERVER_LISTEN_ADDR":     ":9999",
+		"COORDINATOR_SERVER_LOOPBACK_ENGINE": LoopbackEngineVLLM,
+		"COORDINATOR_GATEWAY_ADDRESS":        "http://gateway.test",
+		"COORDINATOR_PIPELINE_KV_CONNECTOR":  "kv-nixl",
+		"COORDINATOR_PIPELINE_WORKER_FORMAT": WorkerFormatTokens,
+	}} {
+		for _, body := range []string{"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n"} {
+			t.Run(fmt.Sprintf("env=%t/%s", env != nil, strings.TrimSpace(body)), func(t *testing.T) {
+				for k, val := range env {
+					t.Setenv(k, val)
+				}
+				path := writeConfig(t, body)
+				// Unmarshal walks viper's keys in map order, so one load can fail by chance.
+				for range 50 {
+					if _, err := Load(path); err == nil {
+						t.Fatalf("Load(%q) succeeded, want an error", body)
+					}
+				}
+			})
+		}
 	}
 }
 
