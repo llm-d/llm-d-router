@@ -143,8 +143,8 @@ func TestConnectors_KVParams(t *testing.T) {
 			name:           None,
 			connector:      None,
 			decodeIncoming: map[string]any{"ignored": "field"},
-			wantPrefill:    map[string]any{},
-			wantDecode:     map[string]any{},
+			wantPrefill:    map[string]any{"do_remote_decode": false, "do_remote_prefill": false},
+			wantDecode:     map[string]any{"do_remote_decode": false, "do_remote_prefill": false},
 		},
 	}
 

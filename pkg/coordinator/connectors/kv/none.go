@@ -19,21 +19,25 @@ package kv
 import (
 	"context"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
 // noneKV is for non-disaggregated deployments, such as steps [render, decode]:
-// no KV moves between pods, so decode carries no remote-prefill flag.
-// The returned maps are non-nil because the steps add prompt_token_ids to
-// them.
+// no KV moves between pods, so both remote flags are false. A fresh map is
+// returned per call because the steps add prompt_token_ids to it.
 type noneKV struct{}
 
 func (noneKV) Name() string { return None }
 
 func (noneKV) PreparePrefillKVParams(context.Context, *pipeline.RequestContext) map[string]any {
-	return map[string]any{}
+	return noRemoteKVParams()
 }
 
 func (noneKV) PrepareDecodeKVParams(context.Context, *pipeline.RequestContext) map[string]any {
-	return map[string]any{}
+	return noRemoteKVParams()
+}
+
+func noRemoteKVParams() map[string]any {
+	return map[string]any{reqcommon.FieldDoRemoteDecode: false, reqcommon.FieldDoRemotePrefill: false}
 }
