@@ -118,7 +118,8 @@ The plugin config supports:
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
-    A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    A selector supports exact matches (`label="value"`, `label='value'`, or an unquoted `label=value`) and exclusions (`label!="value"`, `label!='value'`, or an unquoted `label!=value`).
+    A quoted value may contain `,`, `=`, or `}`. Escape sequences and regex matchers (`=~`, `!~`) are not supported.
     Configuration fails to load if a selector repeats the same label and operator with different values.
     As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.

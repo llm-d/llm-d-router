@@ -101,6 +101,60 @@ func TestStringToMetricSpec(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:  "label with single-quoted value",
+			input: "my_metric{label1='value1'}",
+			want: &Spec{
+				Name: "my_metric",
+				Labels: map[string]string{
+					"label1": "value1",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:  "label with comma inside quoted value",
+			input: "my_metric{label1=\"a,b\"}",
+			want: &Spec{
+				Name: "my_metric",
+				Labels: map[string]string{
+					"label1": "a,b",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:  "label with equals sign inside quoted value",
+			input: "my_metric{label1=\"a=b\"}",
+			want: &Spec{
+				Name: "my_metric",
+				Labels: map[string]string{
+					"label1": "a=b",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:  "label with empty quoted value",
+			input: "my_metric{label1=\"\"}",
+			want: &Spec{
+				Name: "my_metric",
+				Labels: map[string]string{
+					"label1": "",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:  "label with single-quoted negative matcher",
+			input: "my_metric{label1!='value1'}",
+			want: &Spec{
+				Name:      "my_metric",
+				Labels:    map[string]string{},
+				NotLabels: map[string]string{"label1": "value1"},
+			},
+			wantErr: false,
+		},
+		{
 			name:  "label with negative matcher",
 			input: "my_metric{label1!=\"value1\"}",
 			want: &Spec{
@@ -233,6 +287,26 @@ func TestStringToMetricSpec(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:            "unclosed double-quoted value",
+			input:           `my_metric{label1="value1}`,
+			wantErrContains: "invalid label pair",
+		},
+		{
+			name:            "unclosed single-quoted value",
+			input:           "my_metric{label1='value1}",
+			wantErrContains: "invalid label pair",
+		},
+		{
+			name:            "trailing comma after quoted value",
+			input:           `my_metric{label1="v",}`,
+			wantErrContains: "invalid label pair",
+		},
+		{
+			name:            "characters after quoted value",
+			input:           `my_metric{label1="v"x}`,
+			wantErrContains: "invalid label pair",
+		},
+		{
 			name:    "empty metric name",
 			input:   "{label=val}",
 			want:    nil,
@@ -275,6 +349,36 @@ func TestStringToMetricSpec(t *testing.T) {
 					assert.Equal(t, tt.want, got, "expected and actual values don't match")
 				}
 			}
+		})
+	}
+}
+
+// TestParseStringToSpec_PromQLSelectorSemantics checks that valid PromQL
+// selectors parse to the series PromQL selects.
+func TestParseStringToSpec_PromQLSelectorSemantics(t *testing.T) {
+	series := func(kv ...string) []*dto.LabelPair {
+		var out []*dto.LabelPair
+		for i := 0; i < len(kv); i += 2 {
+			out = append(out, &dto.LabelPair{Name: proto.String(kv[i]), Value: proto.String(kv[i+1])})
+		}
+		return out
+	}
+	tests := []struct {
+		name    string
+		spec    string
+		labels  []*dto.LabelPair
+		matches bool
+	}{
+		{name: "double_quoted_value_matches", spec: `vllm:num_requests_waiting{engine="0"}`, labels: series("engine", "0"), matches: true},
+		{name: "single_quoted_value_matches", spec: `vllm:num_requests_waiting{engine='0'}`, labels: series("engine", "0"), matches: true},
+		{name: "comma_inside_quoted_value", spec: `vllm:num_requests_waiting{model_name="a,b"}`, labels: series("model_name", "a,b"), matches: true},
+		{name: "equals_sign_inside_quoted_value", spec: `vllm:num_requests_waiting{model_name="a=b"}`, labels: series("model_name", "a=b"), matches: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := parseStringToSpec(tc.spec)
+			require.NoError(t, err, "valid PromQL selector rejected")
+			require.Equal(t, tc.matches, spec.labelsMatch(tc.labels), "parsed spec: %+v", spec)
 		})
 	}
 }

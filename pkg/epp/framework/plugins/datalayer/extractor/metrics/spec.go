@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,19 +31,6 @@ import (
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 )
 
-// metricSpecRE handles structural parsing: extracts the metric name token and optional label block.
-// Field validation (metric name syntax) is delegated to model.LegacyValidation.IsValidMetricName.
-var metricSpecRE = regexp.MustCompile(`^\s*(\S+?)\s*(?:\{([^}]*)\})?\s*$`)
-
-// labelPairRE handles structural parsing: extracts the key, operator, and
-// value from a key="value" or key!="value" label matcher (after
-// addQuotesToLabelValues normalisation). Field validation (label name syntax)
-// is delegated to model.LegacyValidation.IsValidLabelName.
-var labelPairRE = regexp.MustCompile(`^\s*(\S+?)\s*(!=|=)\s*"([^"]*)"\s*$`)
-
-// addQuotesRE is the compiled form of the pattern used by addQuotesToLabelValues.
-var addQuotesRE = regexp.MustCompile(`(\w+)\s*(!=|=)\s*([^",}\s]+)`)
-
 // Spec represents a single metric's specification.
 type Spec struct {
 	Name      string            // the metric's name
@@ -54,52 +40,192 @@ type Spec struct {
 
 // parseStringToSpec converts a string to a metrics.Spec.
 // Inputs are expected in PromQL Instant Vector Selector syntax:
-// metric_name{label1=value1,label2=value2}, where labels are optional.
+// metric_name{label1="value1",label2="value2"}, where labels are optional.
+// Label values may be single-quoted, or unquoted for inputs that omit the quotes.
+// Escape sequences, regex matchers (=~, !~), and backtick raw strings are not supported.
 func parseStringToSpec(spec string) (*Spec, error) {
 	if spec == "" {
 		// allow empty string to represent the nil Spec
 		return nil, nil //nolint:nilnil
 	}
 
-	// Normalise unquoted label values so {label=value} and {label="value"} both work.
-	quoted := addQuotesToLabelValues(spec)
-	m := metricSpecRE.FindStringSubmatch(quoted)
-	if m == nil || !model.LegacyValidation.IsValidMetricName(m[1]) {
+	s := &specScanner{input: spec}
+	s.skipSpaces()
+
+	nameStart := s.i
+	for s.i < len(spec) && !isSpecSpace(spec[s.i]) && spec[s.i] != '{' {
+		s.i++
+	}
+	name := spec[nameStart:s.i]
+	if !model.LegacyValidation.IsValidMetricName(name) {
 		return nil, fmt.Errorf("not a valid metric specification: %q", spec)
 	}
 
 	metricLabels := make(map[string]string)
 	var metricNotLabels map[string]string
-	if labelBlock := strings.TrimSpace(m[2]); labelBlock != "" {
-		for _, pair := range strings.Split(labelBlock, ",") {
-			lm := labelPairRE.FindStringSubmatch(pair)
-			if lm == nil || !model.LegacyValidation.IsValidLabelName(lm[1]) {
-				return nil, fmt.Errorf("invalid label pair %q in specification: %q", pair, spec)
+
+	s.skipSpaces()
+	if s.i == len(spec) {
+		return &Spec{Name: name, Labels: metricLabels}, nil
+	}
+	if spec[s.i] != '{' {
+		return nil, fmt.Errorf("not a valid metric specification: %q", spec)
+	}
+	s.i++
+
+	s.skipSpaces()
+	if s.i < len(spec) && spec[s.i] == '}' {
+		s.i++
+	} else {
+		for {
+			pairStart := s.i
+			key := s.labelName()
+			if !model.LegacyValidation.IsValidLabelName(key) {
+				return nil, invalidLabelPairError(spec, pairStart)
 			}
-			if lm[2] == "!=" {
+			s.skipSpaces()
+			negated, ok := s.operator()
+			if !ok {
+				return nil, invalidLabelPairError(spec, pairStart)
+			}
+			s.skipSpaces()
+			value, ok := s.value()
+			if !ok {
+				return nil, invalidLabelPairError(spec, pairStart)
+			}
+			if negated {
 				if metricNotLabels == nil {
 					metricNotLabels = make(map[string]string)
 				}
-				if prev, ok := metricNotLabels[lm[1]]; ok && prev != lm[3] {
-					return nil, fmt.Errorf("multiple excluded values for label %q in specification: %q", lm[1], spec)
+				if prev, ok := metricNotLabels[key]; ok && prev != value {
+					return nil, fmt.Errorf("multiple excluded values for label %q in specification: %q", key, spec)
 				}
-				metricNotLabels[lm[1]] = lm[3]
+				metricNotLabels[key] = value
 			} else {
-				if prev, ok := metricLabels[lm[1]]; ok && prev != lm[3] {
-					return nil, fmt.Errorf("multiple required values for label %q in specification: %q", lm[1], spec)
+				if prev, ok := metricLabels[key]; ok && prev != value {
+					return nil, fmt.Errorf("multiple required values for label %q in specification: %q", key, spec)
 				}
-				metricLabels[lm[1]] = lm[3]
+				metricLabels[key] = value
 			}
+			s.skipSpaces()
+			if s.i == len(spec) {
+				return nil, fmt.Errorf("not a valid metric specification: %q", spec)
+			}
+			sep := spec[s.i]
+			s.i++
+			if sep == '}' {
+				break
+			}
+			if sep != ',' {
+				return nil, invalidLabelPairError(spec, pairStart)
+			}
+			s.skipSpaces()
 		}
 	}
 
-	return &Spec{Name: m[1], Labels: metricLabels, NotLabels: metricNotLabels}, nil
+	s.skipSpaces()
+	if s.i != len(spec) {
+		return nil, fmt.Errorf("not a valid metric specification: %q", spec)
+	}
+	return &Spec{Name: name, Labels: metricLabels, NotLabels: metricNotLabels}, nil
 }
 
-// addQuotesToLabelValues wraps label values with quotes, if missing,
-// allowing both {label=value} and {label="value"} inputs.
-func addQuotesToLabelValues(input string) string {
-	return addQuotesRE.ReplaceAllString(input, `$1$2"$3"`)
+// specScanner reads a selector left to right so that commas, equals signs, and
+// braces inside quoted label values stay part of the value.
+type specScanner struct {
+	input string
+	i     int
+}
+
+func (s *specScanner) skipSpaces() {
+	for s.i < len(s.input) && isSpecSpace(s.input[s.i]) {
+		s.i++
+	}
+}
+
+func (s *specScanner) labelName() string {
+	start := s.i
+	for s.i < len(s.input) {
+		switch s.input[s.i] {
+		case '=', '!', ',', '}', '{', '"', '\'':
+			return s.input[start:s.i]
+		}
+		if isSpecSpace(s.input[s.i]) {
+			return s.input[start:s.i]
+		}
+		s.i++
+	}
+	return s.input[start:s.i]
+}
+
+func (s *specScanner) operator() (negated, ok bool) {
+	if s.i < len(s.input) && s.input[s.i] == '=' {
+		s.i++
+		return false, true
+	}
+	if s.i+1 < len(s.input) && s.input[s.i] == '!' && s.input[s.i+1] == '=' {
+		s.i += 2
+		return true, true
+	}
+	return false, false
+}
+
+func (s *specScanner) value() (string, bool) {
+	if s.i >= len(s.input) {
+		return "", false
+	}
+	if q := s.input[s.i]; q == '"' || q == '\'' {
+		s.i++
+		start := s.i
+		for s.i < len(s.input) && s.input[s.i] != q {
+			s.i++
+		}
+		if s.i == len(s.input) {
+			return "", false
+		}
+		value := s.input[start:s.i]
+		s.i++
+		return value, true
+	}
+	start := s.i
+	for s.i < len(s.input) && !isBareValueDelimiter(s.input[s.i]) {
+		s.i++
+	}
+	if s.i == start {
+		return "", false
+	}
+	return s.input[start:s.i], true
+}
+
+func isSpecSpace(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\f', '\r':
+		return true
+	}
+	return false
+}
+
+func isBareValueDelimiter(c byte) bool {
+	return isSpecSpace(c) || c == ',' || c == '}' || c == '"'
+}
+
+func invalidLabelPairError(spec string, start int) error {
+	end, quote := start, byte(0)
+	for end < len(spec) {
+		c := spec[end]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == ',' || c == '}':
+			return fmt.Errorf("invalid label pair %q in specification: %q", spec[start:end], spec)
+		}
+		end++
+	}
+	return fmt.Errorf("invalid label pair %q in specification: %q", spec[start:end], spec)
 }
 
 // extract the metric family is common to standard and LoRA spec's.
