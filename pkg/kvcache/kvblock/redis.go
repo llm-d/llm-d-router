@@ -79,10 +79,12 @@ type RedisIndex struct {
 
 var _ Index = &RedisIndex{}
 
-// redisLookupChunkSize bounds the number of request keys sent in one lookup
-// pipeline. A miss ends the prefix chain, so later chunks should not be sent
-// to Redis once a chunk contains the first miss.
-const redisLookupChunkSize = 256
+// Lookup starts with a bounded pipeline and grows it for warm prefixes. A miss
+// ends the prefix chain, so later chunks should not be sent to Redis.
+const (
+	redisLookupInitialChunkSize = 256
+	redisLookupMaxChunkSize     = 4096
+)
 
 // pruneEngineKeyScript atomically deletes each engine key mapping whose
 // associated request key hashes are all empty. This prevents a TOCTOU race
@@ -130,11 +132,18 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	podsPerKey := make(map[BlockHash][]PodEntry)
 
 	filterPods := len(podIdentifierSet) > 0 // predicate for filtering
+	chunkSize := redisLookupInitialChunkSize
+	var results []*redis.StringSliceCmd
 
-	for chunkStart := 0; chunkStart < len(requestKeys); chunkStart += redisLookupChunkSize {
-		chunkEnd := min(chunkStart+redisLookupChunkSize, len(requestKeys))
+	for chunkStart := 0; chunkStart < len(requestKeys); {
+		chunkEnd := min(chunkStart+chunkSize, len(requestKeys))
 		pipe := r.RedisClient.Pipeline()
-		results := make([]*redis.StringSliceCmd, chunkEnd-chunkStart)
+		chunkLen := chunkEnd - chunkStart
+		if cap(results) < chunkLen {
+			results = make([]*redis.StringSliceCmd, chunkLen)
+		} else {
+			results = results[:chunkLen]
+		}
 
 		// Queue an HKeys command for each key in this chunk. HKeys gets all
 		// field names for one request key.
@@ -182,6 +191,9 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 			podsPerKey[key] = filteredPods
 		}
+
+		chunkStart = chunkEnd
+		chunkSize = min(chunkSize*2, redisLookupMaxChunkSize)
 	}
 
 	return podsPerKey, nil

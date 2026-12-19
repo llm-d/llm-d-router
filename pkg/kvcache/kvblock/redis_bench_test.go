@@ -27,11 +27,11 @@ import (
 )
 
 func BenchmarkRedisLookup(b *testing.B) {
-	b.Run("full_hit_257_keys", func(b *testing.B) {
-		benchmarkRedisLookup(b, 257, 257)
+	b.Run("full_hit_4096_keys", func(b *testing.B) {
+		benchmarkRedisLookup(b, 4096, 4096)
 	})
-	b.Run("early_miss_after_256_keys", func(b *testing.B) {
-		benchmarkRedisLookup(b, 513, 256)
+	b.Run("early_miss_in_first_chunk", func(b *testing.B) {
+		benchmarkRedisLookup(b, 4096, 0)
 	})
 }
 
@@ -39,13 +39,19 @@ func benchmarkRedisLookup(b *testing.B, requestKeyCount, populatedKeyCount int) 
 	server := miniredis.RunT(b)
 	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
 	require.NoError(b, err)
+	redisIndex := index.(*RedisIndex)
+	b.Cleanup(func() {
+		require.NoError(b, redisIndex.RedisClient.Close())
+	})
 
 	keys := make([]BlockHash, requestKeyCount)
 	for i := range keys {
 		keys[i] = BlockHash(i + 1)
 	}
 	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
-	require.NoError(b, index.Add(context.Background(), nil, keys[:populatedKeyCount], []PodEntry{pod}))
+	if populatedKeyCount > 0 {
+		require.NoError(b, index.Add(context.Background(), nil, keys[:populatedKeyCount], []PodEntry{pod}))
+	}
 
 	ctx := context.Background()
 	b.ReportAllocs()
