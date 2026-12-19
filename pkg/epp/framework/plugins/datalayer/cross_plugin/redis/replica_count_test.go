@@ -64,19 +64,30 @@ func TestObserveReplicasUsesLargestRecentCount(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 
-	syncer.observeReplicas("a", map[string]string{"epp-b": ""})
-	syncer.observeReplicas("b", map[string]string{testReplicaID: ""})
+	t0 := time.Unix(1000, 0)
+	syncer.observeReplicasAt("a", map[string]string{"epp-b": ""}, t0)
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0)
 	count, _ := syncer.ActiveReplicas()
 	require.Equal(t, 2, count, "this replica counts itself and the largest hash wins")
 
-	syncer.replicas.mu.Lock()
-	for key, observation := range syncer.replicas.seen {
-		observation.at = observation.at.Add(-2 * testStateTTL)
-		syncer.replicas.seen[key] = observation
-	}
-	syncer.replicas.computed = syncer.replicas.computed.Add(-2 * testStateTTL)
-	syncer.replicas.mu.Unlock()
-	syncer.observeReplicas("b", map[string]string{testReplicaID: ""})
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0.Add(2*testStateTTL))
 	count, _ = syncer.ActiveReplicas()
 	require.Equal(t, 1, count, "an observation older than stateTTL stops counting")
+}
+
+func TestObserveReplicasExpiresSupportingMax(t *testing.T) {
+	server := miniredis.RunT(t)
+	syncer, _ := newTestSyncer(t, server, testReplicaID)
+
+	t0 := time.Unix(1000, 0)
+	syncer.observeReplicasAt("a", map[string]string{testReplicaID: "", "epp-b": ""}, t0)
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0.Add(testStateTTL/2))
+	count, ok := syncer.ActiveReplicas()
+	require.True(t, ok)
+	require.Equal(t, 2, count, "hash a is still within stateTTL")
+
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0.Add(testStateTTL+time.Second))
+	count, ok = syncer.ActiveReplicas()
+	require.True(t, ok)
+	require.Equal(t, 1, count, "hash a expired so the cached maximum must drop to 1")
 }

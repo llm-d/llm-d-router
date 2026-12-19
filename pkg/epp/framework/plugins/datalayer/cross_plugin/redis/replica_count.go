@@ -38,8 +38,8 @@ type replicaCounts struct {
 	mu sync.Mutex
 	// seen is the last observation of each hash, keyed by hash key.
 	seen map[string]replicaObservation
-	// computed is when active was last derived from seen.
-	computed time.Time
+	// maxAt is the newest observation timestamp among the hashes supporting active.
+	maxAt time.Time
 }
 
 // observeReplicas records how many replicas a successful HGETALL of one hash
@@ -54,11 +54,14 @@ type replicaCounts struct {
 // derived, so a hash this replica no longer publishes does not keep its peers
 // counted.
 func (s *RedisSyncer) observeReplicas(hashKey string, raw map[string]string) {
+	s.observeReplicasAt(hashKey, raw, time.Now())
+}
+
+func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, now time.Time) {
 	count := int64(len(raw))
 	if _, ok := raw[s.replicaID]; !ok {
 		count++
 	}
-	now := time.Now()
 
 	s.replicas.mu.Lock()
 	defer s.replicas.mu.Unlock()
@@ -67,20 +70,30 @@ func (s *RedisSyncer) observeReplicas(hashKey string, raw map[string]string) {
 	}
 	previous, seen := s.replicas.seen[hashKey]
 	s.replicas.seen[hashKey] = replicaObservation{count: count, at: now}
-	if seen && previous.count == count && now.Sub(s.replicas.computed) <= s.stateTTL {
+	if seen && previous.count == count && now.Sub(s.replicas.maxAt) <= s.stateTTL {
+		if count == s.replicas.active.Load() && now.After(s.replicas.maxAt) {
+			s.replicas.maxAt = now
+		}
 		// Rescanning every hash on each publication is quadratic in the number of
-		// hashes, so an unchanged count reuses a derivation made within stateTTL.
+		// hashes, so an unchanged count reuses a derivation while an observation
+		// supporting the cached maximum is still within stateTTL.
 		return
 	}
 	live := int64(0)
+	var maxAt time.Time
 	for key, observation := range s.replicas.seen {
 		if now.Sub(observation.at) > s.stateTTL {
 			delete(s.replicas.seen, key)
 			continue
 		}
-		live = max(live, observation.count)
+		if observation.count > live {
+			live = observation.count
+			maxAt = observation.at
+		} else if observation.count == live && observation.at.After(maxAt) {
+			maxAt = observation.at
+		}
 	}
-	s.replicas.computed = now
+	s.replicas.maxAt = maxAt
 	s.replicas.active.Store(live)
 }
 
