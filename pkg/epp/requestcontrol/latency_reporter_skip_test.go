@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -105,7 +106,10 @@ func TestLatencyReporterIgnoresRequestsThatSkipResponseProcessing(t *testing.T) 
 			before := latencyRequestsByOutcome(t, reg)
 			stream := &schedulingMetricsStream{ctx: ctx, requests: tt.reqs}
 			parsers := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
-			server := handlers.NewStreamingServer(nil, director, parsers, 0)
+			server := handlers.NewStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+				Director:       director,
+				ParserRegistry: parsers,
+			}), 0, 0)
 			require.NoError(t, server.Process(stream))
 
 			got := map[string]float64{}
