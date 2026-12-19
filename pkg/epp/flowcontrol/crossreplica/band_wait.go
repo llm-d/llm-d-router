@@ -48,14 +48,16 @@ type waitSample struct {
 }
 
 // bandState is one priority band of a snapshot: the requests held now, the queue time and count of
-// the requests that left the queue in the last types.RecentWaitWindow, and when one was last
-// dispatched (Unix seconds, 0 when never). Fields are exported for gob.
+// the requests that left the queue in the last types.RecentWaitWindow, when one was last
+// dispatched (Unix seconds, 0 when never), and the predicted wait in seconds of a request arriving
+// now from the flow controller's drain estimate (0 when there is none). Fields are exported for gob.
 type bandState struct {
-	Priority     int
-	Requests     uint64
-	WaitSum      float64
-	WaitCount    uint64
-	LastDispatch float64
+	Priority      int
+	Requests      uint64
+	WaitSum       float64
+	WaitCount     uint64
+	LastDispatch  float64
+	PredictedWait float64
 }
 
 // bandSnapshot is every priority band of a replica, sorted by priority so it encodes the same way
@@ -72,6 +74,9 @@ func (s *bandSnapshot) Clone() fwkdl.Cloneable {
 type waitWindows struct {
 	mu     sync.Mutex
 	totals func() map[int]waitTotals
+	// queueWait returns the flow controller's projected wait in seconds of a request arriving now in
+	// a band; nil reads as none.
+	queueWait func(priority int) float64
 	// history is kept for bands that went away too, so a band that comes back diffs against its
 	// last totals instead of counting them as recent.
 	history map[int][]waitSample
@@ -122,6 +127,9 @@ func (w *waitWindows) snapshot(registry bandOccupancy) *bandSnapshot {
 		if c, err := registry.CapacitySnapshot(value.Priority); err == nil {
 			value.Requests = c.Band.Len
 		}
+		if w.queueWait != nil && value.Requests > 0 {
+			value.PredictedWait = w.queueWait(value.Priority)
+		}
 		s.Bands = append(s.Bands, value)
 	}
 	slices.SortFunc(s.Bands, func(a, b bandState) int { return cmp.Compare(a.Priority, b.Priority) })
@@ -131,8 +139,8 @@ func (w *waitWindows) snapshot(registry bandOccupancy) *bandSnapshot {
 // newPriorityBandSnapshotSource shares, under one ID, every priority band of this replica with the
 // requests it holds and the wait of the requests that left its queues in the last types.RecentWaitWindow.
 func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals func() map[int]waitTotals,
-	now func() time.Time) *crossReplicaSource {
-	windows := &waitWindows{totals: totals}
+	queueWait func(priority int) float64, now func() time.Time) *crossReplicaSource {
+	windows := &waitWindows{totals: totals, queueWait: queueWait}
 	return &crossReplicaSource{
 		spec: fwkdl.CrossReplicaSpec{
 			StateKey:  fwkdl.StateKey(priorityBandSnapshotStateKeyPrefix + scope),
@@ -147,6 +155,7 @@ func newPriorityBandSnapshotSource(registry bandOccupancy, scope string, totals 
 }
 
 // aggregateBandSnapshot sums the bands of every replica by priority, keeping the latest dispatch.
+// Each replica drains only its own queues, so the predicted wait is the busiest replica's.
 func aggregateBandSnapshot(values []any) any {
 	byPriority := map[int]bandState{}
 	for _, v := range values {
@@ -161,6 +170,7 @@ func aggregateBandSnapshot(values []any) any {
 			total.WaitSum += b.WaitSum
 			total.WaitCount = saturatingAdd(total.WaitCount, b.WaitCount)
 			total.LastDispatch = max(total.LastDispatch, b.LastDispatch)
+			total.PredictedWait = max(total.PredictedWait, b.PredictedWait)
 			byPriority[b.Priority] = total
 		}
 	}

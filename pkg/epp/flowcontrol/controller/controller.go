@@ -229,6 +229,9 @@ func NewFlowController(
 		publisher := crossreplica.NewPublisher(cr.Syncer, fc.flowRegistry, cr.Scope, poolName,
 			cr.SyncInterval, cr.PublishTimeout, fc.clock)
 		fc.dispatching = publisher.Dispatching()
+		if q, ok := fc.processor.(interface{ QueueWait(priority int) float64 }); ok {
+			publisher.SetQueueWait(q.QueueWait)
+		}
 		consumer, readsPeers := fc.usageLimitPolicy.(flowcontrol.PeerDemandConsumer)
 		if readsPeers {
 			consumer.SetPeerDemand(publisher.PeerDemand())
