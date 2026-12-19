@@ -334,7 +334,7 @@ OOM kills during large or concurrent uploads.
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
+| `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, vertexai-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
 | `router.epp.grpcAllowedMethods` | gRPC methods that a client may call in addition to the methods that a parser claims and the health checks. Each entry is a full method name, such as `/vllm.Control/GetModelInfo`. See [gRPC methods](#grpc-methods). | `[]` |
 | `router.epp.bodyFieldsSanitizationPolicy` | How the EPP handles client copies of router-owned body fields: `strip`, `reject`, or `trustCaller`. Empty keeps the EPP default, `strip`. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
@@ -346,7 +346,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Defaults to `all-active` mode unless an active-passive mode (`leader-elected`, `priorityRouting`, or GKE `preferredBackends`) is configured. | `false` |
 | `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
 | `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
-| `router.epp.crossReplica.publishTimeout` | Timeout shared by contributors for one endpoint publication or deletion with `redis-syncer` (unused by `p2p-syncer`). Must be positive. | `1s` |
+| `router.epp.crossReplica.publishTimeout` | With `redis-syncer`, timeout applied per 100-endpoint batch chunk per contributor during publication, and shared across contributors during endpoint deletion. Ignored by `p2p-syncer` writes and deletes, though endpoint removal still waits this long before logging a slow import cancellation. Must be positive. | `1s` |
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
@@ -355,7 +355,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.redis.stateTTL` | Expiration of each replica's endpoint state in Redis. Must exceed the observed successful per-endpoint refresh interval with margin for Redis latency; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |
 | `router.epp.crossReplica.redis.passwordSecretRef` | Existing Secret reference with `name` and `key`, exposed through the plugin's `passwordEnv`. | `{}` |
-| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for active-active deployments (`haMode: all-active`, `crossReplica.enabled` without an active-passive mode, or autoscaling); otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
+| `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for active-active deployments (`haMode: all-active`, `crossReplica.enabled` without an active-passive mode, autoscaling, or fixed `replicas > 1` with `flags.ha-enable-leader-election: false` and neither `priorityRouting` nor GKE `preferredBackends`); otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
 | `router.epp.minReadySeconds` | `spec.minReadySeconds` for the EPP Deployment: how long a newly Ready pod must stay Ready before it counts as available, which also paces rollouts. Unset leaves the Kubernetes default of `0`. Must be a whole number from `0` to `599`: the Deployment's `progressDeadlineSeconds` (the Kubernetes default of `600`; the chart does not set it) has to exceed it, so the render fails on other values. | `null` |
 | `router.epp.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the EPP Deployment. Requires active-active mode (`router.epp.flags.ha-enable-leader-election` must not be `true`). See [Horizontal Pod Autoscaling (HPA)](../../docs/operations.md#horizontal-pod-autoscaling-hpa). | `false` |
 | `router.epp.autoscaling.minReplicas` | Minimum number of EPP replicas for the HPA. | `1` |
@@ -1095,7 +1095,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
-| `router.proxy.enabled` | Enable the proxy (Envoy or Agentgateway) in front of EPP. | `false` |
+| `router.proxy.enabled` | Enable the proxy (Envoy or Agentgateway) in front of EPP (`routerlib` defaults to `false`). | `true` |
 | `router.proxy.proxyType` | Type of proxy. Options: `[envoy, agentgateway]`. | `envoy` |
 | `router.proxy.mode` | Proxy deployment mode. `sidecar` runs the proxy in the EPP pod; `service` runs it as its own horizontally scalable Deployment and Service reaching EPP over the EPP Service. | `sidecar` |
 | `router.proxy.replicas` | Replica count for the proxy Deployment when `mode=service`. Ignored when `router.proxy.autoscaling.enabled` is `true`. | `2` |
