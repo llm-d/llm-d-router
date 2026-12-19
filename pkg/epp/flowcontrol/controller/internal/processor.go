@@ -483,6 +483,27 @@ func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.Flow
 	return false
 }
 
+// recordPoolCapacity exports the pool's live intake capacity as the flow_control_pool_capacity_requests and
+// flow_control_pool_capacity_tokens gauges, from the saturation detector's per-endpoint capacity breakdown.
+// Only a detector that implements flowcontrol.EndpointCapacityReporter produces series; an empty pool reports
+// zero for every capacity source.
+func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
+	reporter, reportsCapacity := p.saturationDetector.(flowcontrol.EndpointCapacityReporter)
+	if !reportsCapacity {
+		return
+	}
+	requests, tokens := reporter.EndpointCapacity(pool)
+	for _, source := range []flowcontrol.CapacitySource{
+		flowcontrol.CapacitySourceOverride,
+		flowcontrol.CapacitySourceEngine,
+		flowcontrol.CapacitySourceConfig,
+		flowcontrol.CapacitySourceDefault,
+	} {
+		metrics.RecordFlowControlPoolCapacityRequests(p.poolName, string(source), requests[source])
+		metrics.RecordFlowControlPoolCapacityTokens(p.poolName, string(source), tokens[source])
+	}
+}
+
 // recordCapacityUtilization emits occupancy/effective-capacity ratio gauges per priority band (aggregated over every
 // flow in the band, never per flow queue), plus the all-bands rollup in its own metric family when a global capacity
 // is configured. It reads one CapacitySnapshot per configured band; the metric contract (names, labels, semantics)
@@ -631,6 +652,8 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
+
+	p.recordPoolCapacity(pool)
 
 	// Record capacity utilization ratios (the demand-side twin of saturation) from the same periodic sample.
 	p.recordCapacityUtilization()
