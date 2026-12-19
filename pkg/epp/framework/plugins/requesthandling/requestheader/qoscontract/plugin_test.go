@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -821,6 +822,7 @@ func TestSettlementByStreamInterval(t *testing.T) {
 	cases := []struct {
 		name     string
 		stream   bool
+		generate bool
 		payload  fwkrequest.RequestPayload
 		status   string
 		cause    fwkrh.TerminationCause
@@ -834,6 +836,7 @@ func TestSettlementByStreamInterval(t *testing.T) {
 		{name: "interval_zero_charges_events", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(0)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
 		{name: "interval_one_charges_events", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(1)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
 		{name: "interval_four_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_json_number_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: json.Number("4")}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
 		{name: "interval_huge_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(1000000)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
 		{name: "interval_with_usage_charges_usage", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, output: 96, events: 3, want: 292, wantNote: "the reported usage"},
 		{name: "interval_prompt_only_usage_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, events: 3, want: 300, wantNote: "the reservation"},
@@ -847,12 +850,26 @@ func TestSettlementByStreamInterval(t *testing.T) {
 		{name: "interval_massive_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: 1e300}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
 		{name: "non_stream_request_charges_events", payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
 		{name: "non_map_payload_charges_events", stream: true, payload: fwkrequest.RawPayload([]byte(`{}`)), status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_map_json_number_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{streamIntervalField: json.Number("4")}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_raw_message_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"stream_interval":4}`)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_raw_message_interval_one_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"stream_interval":1}`)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_raw_message_malformed_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage("{")}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_interval_one_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{streamIntervalField: json.Number("1")}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_absent_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_without_interval_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{"temperature": 0.5}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_string_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: "batch"}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_slice_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: []any{4}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_null_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: nil}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "non_generate_ignores_nested_sampling_params", stream: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{streamIntervalField: json.Number("4")}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _ := newTestPlugin(t, nil)
 			req := newRequest("team-d", 100, 100)
 			req.Body.Stream = tc.stream
+			if tc.generate {
+				req.Body.Generate = &fwkrequest.GenerateRequest{}
+			}
 			req.Body.Payload = tc.payload
 			require.NoError(t, p.RequestHeader(t.Context(), req))
 			if tc.status != "" {

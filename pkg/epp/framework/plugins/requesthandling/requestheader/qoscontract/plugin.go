@@ -251,6 +251,21 @@ func streamBatchesOutput(request *scheduling.InferenceRequest) bool {
 	if !ok {
 		return false
 	}
+	if fieldBatchesOutput(payload) {
+		return true
+	}
+	if request.Body.Generate != nil {
+		rawSP, hasSP := reqcommon.FieldValue(payload, reqcommon.FieldSamplingParams)
+		if !hasSP {
+			return false
+		}
+		sp, isMap := rawSP.(map[string]any)
+		return !isMap || fieldBatchesOutput(sp)
+	}
+	return false
+}
+
+func fieldBatchesOutput(payload map[string]any) bool {
 	value, set := reqcommon.FieldValue(payload, streamIntervalField)
 	if !set {
 		return false
@@ -443,6 +458,8 @@ type settlement struct {
 
 // settled returns what a dispatched request is charged at end of stream:
 //   - an error status from the model server with no usage is charged nothing;
+//   - a batched stream with no completion usage and at least one streamed event keeps the
+//     reservations, rather than charging its streamed events as output tokens;
 //   - a request with usage or streamed events is charged its prompt (the reported input tokens,
 //     else the estimate) plus its output (the reported output tokens, else the streamed events),
 //     however the stream ended. Usage can be partial: an Anthropic stream reports input tokens in

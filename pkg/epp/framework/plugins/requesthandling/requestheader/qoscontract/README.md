@@ -20,7 +20,7 @@ A request that leaves before it is dispatched (a flow-control rejection, a clien
 | How the request ended | Charge |
 |---|---|
 | Error status (non-2xx) from the model server, no usage | Nothing |
-| Streamed with no completion usage, over a request that batches output (`stream_interval` above 1) | The reservation |
+| Streamed with no completion usage, over a request that batches output (`stream_interval` above 1, top-level or in `sampling_params` of a native generate request) | The reservation |
 | Usage reported or events streamed, however the stream ended | `input + outputTokenWeight * output`: `input` is `promptTokens`, else the prompt estimate; `output` is `completionTokens`, else the streamed events |
 | Stream cut short (`client-disconnect`, `evicted`, `error`), no usage and nothing streamed | Nothing |
 | Natural end, no usage and nothing streamed | The reservation |
