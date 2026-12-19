@@ -228,9 +228,9 @@ revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
 
-With revision gating active and `disableCoordination` and `localCoordination`
-unset, EPP fails at startup when the configured `CrossReplicaSyncer` does not
-support `GetOrSet`, such as `p2p-syncer`.
+With revision gating active and neither `disableCoordination` nor
+`localCoordination` set, EPP fails at startup when the configured
+`CrossReplicaSyncer` does not support `GetOrSet`, such as `p2p-syncer`.
 
 ### Parallel Encode Requests (E/P/D)
 
