@@ -208,6 +208,7 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
 	}
+	extractedBody.TruncatePromptTokens = bodyMap[reqcommon.FieldTruncatePromptTokens] != nil
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
@@ -904,7 +905,15 @@ func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.Pa
 			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 	}
-	if req.Prompt.IsEmpty() && bodyMap["prompt_embeds"] == nil {
+	embeds := bodyMap[reqcommon.FieldPromptEmbeds]
+	req.HasPromptEmbeds = embeds != nil
+	if raw, ok := embeds.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+			req.HasPromptEmbeds = len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+	}
+	if req.Prompt.IsEmpty() && !req.HasPromptEmbeds {
 		return errInvalidCompletionsPrompt
 	}
 	return nil

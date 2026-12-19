@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -728,7 +729,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 }
 
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64) int64 {
-	adjustedInput := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+	adjustedInput := scalePromptTokens(uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK), requestPromptTokenScale(request))
 
 	// Embeddings bypass separate prefill, so even a decode pod processes the input.
 	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
@@ -1070,6 +1071,30 @@ func nonNeg(v int64) int64 {
 		return 0
 	}
 	return v
+}
+
+func requestPromptTokenScale(request *fwksched.InferenceRequest) float64 {
+	if request == nil || request.Body == nil {
+		return 1.0
+	}
+	return request.Body.TokenizedRequest.EffectivePromptTokenScale()
+}
+
+// scalePromptTokens applies a calibrated pseudo-token-to-engine-token scale
+// after prefix-cache subtraction (so cached blocks and prompt length stay in
+// matching units). Returns tokens unchanged when scale is 1.0 or non-positive.
+func scalePromptTokens(tokens int64, scale float64) int64 {
+	if tokens <= 0 || scale == 1.0 || scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+		return tokens
+	}
+	scaled := math.Round(float64(tokens) * scale)
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	if scaled <= 0 {
+		return 0
+	}
+	return int64(scaled)
 }
 
 func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
