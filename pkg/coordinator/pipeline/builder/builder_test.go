@@ -189,8 +189,21 @@ func TestValidatePipeline(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "kv_none_overridden_on_prefill_step_is_accepted",
+			name:    "kv_none_on_decode_after_prefill_override_is_rejected",
 			cfg:     config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "kv_none_override_on_decode_with_prefill_is_rejected",
+			cfg:     config.PipelineConfig{KVConnector: kv.SharedStorage, Steps: []config.StepConfig{{Type: steps.PrefillStepName}, {Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.None}}}},
+			wantErr: true,
+		},
+		{
+			name: "kv_none_overridden_on_prefill_and_decode_is_accepted",
+			cfg: config.PipelineConfig{KVConnector: kv.None, Steps: []config.StepConfig{
+				{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}},
+				{Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}},
+			}},
 			wantErr: false,
 		},
 	}
