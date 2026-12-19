@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -242,6 +243,40 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// ReconcileSubscriberGRPC resolves the publisher rank without blocking Extract.
+func ReconcileSubscriberGRPC(
+	ctx context.Context, sm SubscriberLookup,
+	meta *fwkdl.EndpointMetadata, cfg *events.Config,
+) {
+	key := meta.ID.String()
+	lookupCtx := sm.StartLookup(ctx, key)
+	meta = meta.Clone()
+
+	go func() {
+		pd := cfg.PodDiscoveryConfig
+		rank, publishes, err := retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+		if err != nil && lookupCtx.Err() == nil {
+			log.FromContext(ctx).Error(err, "GetServerInfo failed, retrying", "endpoint", key)
+		}
+		for err != nil {
+			select {
+			case <-lookupCtx.Done():
+				return
+			case <-time.After(time.Second):
+				rank, publishes, err = retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+			}
+		}
+
+		sourceID := PodIdentifier(meta)
+		meta.RankIndex = int(rank)
+		endpoint, snapshot := SubscriberEndpoints(meta, pd)
+		if err := sm.FinishLookup(ctx, lookupCtx, key, sourceID,
+			endpoint, snapshot, cfg.TopicFilter, publishes); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to ensure KV-events subscriber", "endpoint", key)
+		}
+	}()
 }
 
 // PodIdentifier returns the per-endpoint KV-block index key for pod-discovery

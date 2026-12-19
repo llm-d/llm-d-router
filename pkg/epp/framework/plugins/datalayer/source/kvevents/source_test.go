@@ -29,8 +29,11 @@ import (
 	"github.com/go-zeromq/zmq4"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
+	"google.golang.org/grpc"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
@@ -473,4 +476,57 @@ func TestSourceRankEndpointUsesRankOffsetAndRankIdentifier(t *testing.T) {
 	rec.mu.Lock()
 	require.Contains(t, rec.operations, "batch:127.0.0.1:8000/rank-3")
 	rec.mu.Unlock()
+}
+
+type blockingServerInfo struct {
+	apiv1.UnimplementedSglangServiceServer
+	requests chan context.Context
+}
+
+func (s *blockingServerInfo) GetServerInfo(
+	ctx context.Context, _ *apiv1.GetServerInfoRequest,
+) (*apiv1.GetServerInfoResponse, error) {
+	s.requests <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestReconcileSubscriberGRPCDeleteDuringLookup(t *testing.T) {
+	server := &blockingServerInfo{requests: make(chan context.Context, 1)}
+	addr := grpctest.StartGRPCServer(t, func(gs *grpc.Server) {
+		apiv1.RegisterSglangServiceServer(gs, server)
+	})
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	grpcPort, err := strconv.Atoi(port)
+	require.NoError(t, err)
+
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.GrpcBasePort = grpcPort - 1
+	meta := &fwkdl.EndpointMetadata{
+		ID:        types.NamespacedName{Name: "pod-rank-1"},
+		Address:   host,
+		RankIndex: 1,
+	}
+	sm := events.NewSubscriberManager(nil)
+	defer sm.Shutdown(t.Context())
+
+	ReconcileSubscriberGRPC(t.Context(), sm, meta, cfg)
+
+	var requestCtx context.Context
+	select {
+	case requestCtx = <-server.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetServerInfo did not start")
+	}
+	require.NoError(t, requestCtx.Err())
+	sm.RemoveSubscriber(t.Context(), meta.ID.String())
+	select {
+	case <-requestCtx.Done():
+		require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("removing the endpoint did not cancel GetServerInfo")
+	}
+	ids, _ := sm.GetActiveSubscribers()
+	require.Empty(t, ids)
 }
