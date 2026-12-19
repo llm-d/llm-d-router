@@ -23,6 +23,8 @@ package registrationtest
 
 import (
 	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +42,9 @@ import (
 // registered collectors, and a gather from the controller-runtime registry
 // returns the configured edges.
 func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
+	// The registry lives as long as the process, so each run records under a
+	// model name no earlier run used and reads only its own series.
+	model := fmt.Sprintf("m-%d", runs.Add(1))
 	tpotEdges := []float64{0.01, 0.02}
 	itlEdges := []float64{0.005, 0.01}
 
@@ -51,22 +56,24 @@ func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
 	ctx := context.Background()
 	received := time.Now()
 	// (40ms - 10ms) / (3 - 1) = 15ms, which lands in (0.01, 0.02].
-	require.True(t, metrics.RecordRequestTPOT(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", true,
+	require.True(t, metrics.RecordRequestTPOT(ctx, model, "tm", reqcommon.APITypeMessages.Surface(), "f", "p", true,
 		received, received.Add(10*time.Millisecond), received.Add(40*time.Millisecond), 3))
-	require.True(t, metrics.RecordInterTokenLatency(ctx, "m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p", 0.0075))
-	itlObs := metrics.InterTokenLatencyObserver("m", "tm", reqcommon.APITypeMessages.Surface(), "f", "p")
+	require.True(t, metrics.RecordInterTokenLatency(ctx, model, "tm", reqcommon.APITypeMessages.Surface(), "f", "p", 0.0075))
+	itlObs := metrics.InterTokenLatencyObserver(model, "tm", reqcommon.APITypeMessages.Surface(), "f", "p")
 	require.True(t, metrics.ObserveInterTokenLatency(ctx, itlObs, 0.0025))
 
-	tpot := gatherHistogram(t, "llm_d_epp_request_streaming_tpot_seconds")
+	tpot := gatherHistogram(t, "llm_d_epp_request_streaming_tpot_seconds", model)
 	require.Equal(t, tpotEdges, upperBounds(tpot))
 	require.Equal(t, []uint64{0, 1}, cumulativeCounts(tpot))
 
-	itl := gatherHistogram(t, "llm_d_epp_request_streaming_itl_seconds")
+	itl := gatherHistogram(t, "llm_d_epp_request_streaming_itl_seconds", model)
 	require.Equal(t, itlEdges, upperBounds(itl))
 	require.Equal(t, []uint64{1, 2}, cumulativeCounts(itl))
 }
 
-func gatherHistogram(t *testing.T, name string) *dto.Histogram {
+var runs atomic.Int64
+
+func gatherHistogram(t *testing.T, name, model string) *dto.Histogram {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
@@ -74,10 +81,16 @@ func gatherHistogram(t *testing.T, name string) *dto.Histogram {
 		if family.GetName() != name {
 			continue
 		}
-		require.Len(t, family.GetMetric(), 1)
-		histogram := family.GetMetric()[0].GetHistogram()
-		require.NotNil(t, histogram)
-		return histogram
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "model_name" && label.GetValue() == model {
+					histogram := metric.GetHistogram()
+					require.NotNil(t, histogram)
+					return histogram
+				}
+			}
+		}
+		t.Fatalf("metric family %q has no series for model %q", name, model)
 	}
 	t.Fatalf("metric family %q not gathered", name)
 	return nil
