@@ -348,7 +348,37 @@ func TestRedisLookup_StopsBeforeLaterChunksAfterPrefixMiss(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 128)
 	// The first miss is at key 129, so Lookup must not send all request keys.
-	require.Less(t, hkeysCount.Load(), int64(len(keys)))
+	// The miss is discovered in the second chunk, after both chunks have been
+	// sent, and the third chunk must not be started.
+	require.Equal(t, int64(256), hkeysCount.Load())
+}
+
+func TestRedisLookup_ChunkedFullHitPreservesKeys(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 257)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{pod}))
+
+	var hkeysCount atomic.Int64
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "HKEYS" {
+			hkeysCount.Add(1)
+		}
+		return false
+	})
+
+	got, err := index.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(keys))
+	require.Equal(t, []PodEntry{pod}, got[keys[200]])
+	require.Equal(t, int64(len(keys)), hkeysCount.Load())
 }
 
 func TestRedisLookup_SkipsSpeculativeFields(t *testing.T) {
