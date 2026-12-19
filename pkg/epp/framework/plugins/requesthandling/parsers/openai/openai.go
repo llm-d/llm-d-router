@@ -209,6 +209,13 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 		extractedBody.Model = model
 	}
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
+	if apiType == chatCompletionsAPI {
+		if raw, ok := bodyMap[reqcommon.FieldN]; ok {
+			if n, err := reqcommon.NonNegativeInt(raw); err == nil && n > 1 {
+				extractedBody.OutputChoiceCount = n
+			}
+		}
+	}
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
