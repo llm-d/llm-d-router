@@ -457,9 +457,8 @@ func (w *vllmCachedTokensResponseWriter) finish(r *http.Request) {
 		delete(w.dst.Header(), http.TrailerPrefix+canonicalStatus)
 		delete(w.dst.Header(), http.TrailerPrefix+grpcframe.HeaderStatus)
 
-		reqID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 		w.dst.Header().Set(http.TrailerPrefix+canonicalStatus, strconv.Itoa(int(grpccodes.Unavailable)))
-		w.dst.Header().Set(http.TrailerPrefix+http.CanonicalHeaderKey(grpcframe.HeaderMessage), grpcframe.EncodeStatusMessage(reqcommon.InternalErrorMessage(reqID)))
+		w.dst.Header().Set(http.TrailerPrefix+http.CanonicalHeaderKey(grpcframe.HeaderMessage), grpcframe.EncodeStatusMessage(reqcommon.InternalErrorMessage(errorRequestID(r))))
 	}
 }
 
