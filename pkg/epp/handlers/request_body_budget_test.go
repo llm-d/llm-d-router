@@ -39,7 +39,6 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
-	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
@@ -116,20 +115,27 @@ func immediateStatus(responses []*extProcPb.ProcessingResponse) envoyTypePb.Stat
 	return 0
 }
 
-func newBudgetTestServer(t *testing.T, director Director, limit int64) *StreamingServer {
-	t.Helper()
+func newBudgetTestServer(director Director, limit int64) *StreamingServer {
+	return newBudgetTestServerWith(director, limit, 0, 0)
+}
+
+func newBudgetTestServerWith(director Director, limit int64, maxBodySize int, timeout time.Duration) *StreamingServer {
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	server := NewStreamingServer(nil, director, registry, 64<<10)
-	server.SetRequestBodyMemoryLimit(limit)
-	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
-	return server
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			MaxRequestBodySize:     maxBodySize,
+			RequestBodyMemoryLimit: limit,
+		},
+		Director:       director,
+		ParserRegistry: registry,
+	})
+	return newStreamingServerWithEngine(eng, 64<<10, timeout)
 }
 
 func TestRequestBodyBudgetRejectsConcurrentOverflow(t *testing.T) {
 	const body = `{"model":"m","prompt":"hello"}`
 	director := &bodyBudgetDirector{entered: make(chan struct{}), proceed: make(chan struct{})}
-	server := newBudgetTestServer(t, director, int64(len(body)))
-	server.SetMaxRequestBodySize(len(body))
+	server := newBudgetTestServerWith(director, int64(len(body)), len(body), 0)
 
 	unblock := sync.OnceFunc(func() { close(director.proceed) })
 	t.Cleanup(unblock)
@@ -164,7 +170,7 @@ func TestRequestBodyBudgetRejectsConcurrentOverflow(t *testing.T) {
 
 func TestRequestBodyBudgetStalledHeaderOnlyStreamsReserveZero(t *testing.T) {
 	const body = `{"model":"m","prompt":"hello"}`
-	server := newBudgetTestServer(t, &mockDirector{}, int64(len(body)))
+	server := newBudgetTestServer(&mockDirector{}, int64(len(body)))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -205,8 +211,7 @@ func TestRequestBodyBudgetStalledHeaderOnlyStreamsReserveZero(t *testing.T) {
 
 func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 	t.Run("content-length exceeds max body size returns 413 even when budget is full", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetMaxRequestBodySize(1024)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 1024, 0)
 		require.True(t, server.requestBodyBudget.TryReserve(1024))
 		defer server.requestBodyBudget.Release(1024)
 
@@ -225,8 +230,7 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 	})
 
 	t.Run("content-length exceeds remaining budget returns 429", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetMaxRequestBodySize(1024)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 1024, 0)
 		require.True(t, server.requestBodyBudget.TryReserve(600))
 		defer server.requestBodyBudget.Release(600)
 
@@ -245,7 +249,7 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 	})
 
 	t.Run("content-length zero with EndOfStream false passes header check when budget is full", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		require.True(t, server.requestBodyBudget.TryReserve(1024))
 		defer server.requestBodyBudget.Release(1024)
 
@@ -282,7 +286,7 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 	})
 
 	t.Run("bodyless RequestHeaders EndOfStream succeeds when budget is full", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		require.True(t, server.requestBodyBudget.TryReserve(1024))
 		defer server.requestBodyBudget.Release(1024)
 
@@ -300,8 +304,7 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 
 func TestRequestBodyBudgetMidBodyRejectionsRollBackChunks(t *testing.T) {
 	t.Run("mid-body budget overflow returns 429 and rolls back earlier chunks", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 100)
-		server.SetMaxRequestBodySize(100)
+		server := newBudgetTestServerWith(&mockDirector{}, 100, 100, 0)
 		require.True(t, server.requestBodyBudget.TryReserve(90))
 		defer server.requestBodyBudget.Release(90)
 
@@ -327,8 +330,7 @@ func TestRequestBodyBudgetMidBodyRejectionsRollBackChunks(t *testing.T) {
 	})
 
 	t.Run("mid-body max size violation returns 413 and rolls back earlier chunks", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetMaxRequestBodySize(16)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 16, 0)
 
 		stream := &replayProcessServer{
 			ctx: context.Background(),
@@ -354,7 +356,7 @@ func TestRequestBodyBudgetMidBodyRejectionsRollBackChunks(t *testing.T) {
 
 func TestRequestBodyBudgetFinalEmptyChunkSucceedsAtFullBudget(t *testing.T) {
 	const body = `{"model":"m","prompt":"hello"}`
-	server := newBudgetTestServer(t, &mockDirector{}, int64(len(body)))
+	server := newBudgetTestServer(&mockDirector{}, int64(len(body)))
 
 	reqs := requestMessages(reqcommon.PathCompletions, []byte(body), len(body))
 	reqs[len(reqs)-1].GetRequestBody().EndOfStream = false
@@ -373,7 +375,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 	const body = `{"model":"m","prompt":"hello"}`
 
 	t.Run("trailing request body", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		reqs := requestMessages(reqcommon.PathCompletions, []byte(body), len(body))
 		reqs = append(reqs, &extProcPb.ProcessingRequest{
 			Request: &extProcPb.ProcessingRequest_RequestBody{
@@ -387,7 +389,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 	})
 
 	t.Run("trailing request headers", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		reqs := requestMessages(reqcommon.PathCompletions, []byte(body), len(body))
 		reqs = append(reqs, newRequestHeaders(map[string]string{":path": reqcommon.PathCompletions}))
 		stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
@@ -397,7 +399,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 	})
 
 	t.Run("duplicate request headers mid-body releases reserved bytes", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		dupHeaders := newRequestHeaders(map[string]string{":path": reqcommon.PathCompletions})
 		dupHeaders.GetRequestHeaders().EndOfStream = true
 		reqs := []*extProcPb.ProcessingRequest{
@@ -416,7 +418,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 	})
 
 	t.Run("body chunk after bodyless request headers", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		headers := newRequestHeaders(map[string]string{":path": "/v1/models"})
 		headers.GetRequestHeaders().EndOfStream = true
 		reqs := []*extProcPb.ProcessingRequest{
@@ -438,7 +440,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 	const body = `{"model":"m","prompt":"hello"}`
 
 	t.Run("released after forwarding", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		stream := newInFlightProcessServer(requestMessages(reqcommon.PathCompletions, []byte(body), 8))
 		stream.start(t, server)
 		t.Cleanup(func() { require.NoError(t, stream.finish()) })
@@ -446,7 +448,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 	})
 
 	t.Run("released on send error", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
+		server := newBudgetTestServer(&mockDirector{}, 1024)
 		stream := &replayProcessServer{
 			ctx:     context.Background(),
 			reqs:    requestMessages(reqcommon.PathCompletions, []byte(body), 8),
@@ -458,7 +460,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 
 	t.Run("trailers end body", func(t *testing.T) {
 		director := &rejectingDirector{err: errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "no endpoints"}}
-		server := newBudgetTestServer(t, director, 1024)
+		server := newBudgetTestServer(director, 1024)
 		reqs := requestMessages(reqcommon.PathCompletions, []byte(body), 8)
 		reqs[len(reqs)-1].GetRequestBody().EndOfStream = false
 		reqs = append(reqs, &extProcPb.ProcessingRequest{
@@ -473,7 +475,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 
 func TestRequestBodyBudgetReusesBufferPool(t *testing.T) {
 	const body = `{"model":"m","prompt":"hello world from pooled buffer"}`
-	server := newBudgetTestServer(t, &mockDirector{}, 1024)
+	server := newBudgetTestServer(&mockDirector{}, 1024)
 
 	var poolCreates atomic.Int32
 	server.bufferPool.New = func() any {
@@ -498,8 +500,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 	const timeout = 30 * time.Millisecond
 
 	t.Run("stalled upload gets 408 and releases bytes", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetRequestBodyTimeout(timeout)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 0, timeout)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		reqs := requestMessages(reqcommon.PathCompletions, []byte(body), 8)[:2]
@@ -510,8 +511,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 	})
 
 	t.Run("slow-loris trickle gets 408", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetRequestBodyTimeout(timeout)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 0, timeout)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// 1-byte chunks spaced at 10ms exceed the 30ms total deadline even though each gap is shorter.
@@ -526,8 +526,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 	})
 
 	t.Run("time after body completes is not bounded", func(t *testing.T) {
-		server := newBudgetTestServer(t, &slowDirector{delay: 3 * timeout}, 1024)
-		server.SetRequestBodyTimeout(timeout)
+		server := newBudgetTestServerWith(&slowDirector{delay: 3 * timeout}, 1024, 0, timeout)
 		stream := &replayProcessServer{
 			ctx:  context.Background(),
 			reqs: requestMessages(reqcommon.PathCompletions, []byte(body), 8),
@@ -537,8 +536,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 	})
 
 	t.Run("bodyless request response wait is not bounded", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetRequestBodyTimeout(timeout)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 0, timeout)
 		headers := newRequestHeaders(map[string]string{":path": "/v1/models"})
 		headers.GetRequestHeaders().EndOfStream = true
 		ctx, cancel := context.WithTimeout(context.Background(), 3*timeout)
@@ -549,8 +547,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 	})
 
 	t.Run("disabled when zero", func(t *testing.T) {
-		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		server.SetRequestBodyTimeout(0)
+		server := newBudgetTestServerWith(&mockDirector{}, 1024, 0, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*timeout)
 		defer cancel()
 		reqs := requestMessages(reqcommon.PathCompletions, []byte(body), 8)[:2]
@@ -592,7 +589,7 @@ func TestRequestBodyBudgetRetainedAcrossAsyncHolder(t *testing.T) {
 				return context.Canceled
 			},
 		}
-		server := newBudgetTestServer(t, dir, limit)
+		server := newBudgetTestServer(dir, limit)
 
 		stream1 := &replayProcessServer{
 			ctx:  streamCtx,
@@ -702,7 +699,7 @@ func TestRequestBodyBudgetHeldDuringCloseOnEarlyExit(t *testing.T) {
 			releaseCleanup := func() { releaseOnce.Do(func() { close(dir.release) }) }
 			t.Cleanup(releaseCleanup)
 
-			server := newBudgetTestServer(t, dir, limit)
+			server := newBudgetTestServer(dir, limit)
 			stream1 := &replayProcessServer{
 				ctx:  context.Background(),
 				reqs: requestMessages(tc.path, []byte(body), 8),
@@ -786,12 +783,7 @@ func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
 func BenchmarkProcessMultiChunkBody(b *testing.B) {
 	body := chatCompletionsBody(64 << 10)
 	reqs := requestMessages(reqcommon.PathChatCompletions, body, 8<<10)
-	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	server := NewStreamingServer(nil, &mockDirector{}, registry, 64<<10)
-	server.SetRequestBodyMemoryLimit(256 << 20)
-	server.SetMaxRequestBodySize(32 << 20)
-	server.SetRequestBodyTimeout(60 * time.Second)
-	b.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
+	server := newBudgetTestServerWith(&mockDirector{}, 256<<20, 32<<20, 60*time.Second)
 
 	b.ReportAllocs()
 	b.ResetTimer()

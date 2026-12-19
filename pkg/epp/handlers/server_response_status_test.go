@@ -35,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
@@ -99,7 +100,7 @@ func TestProcessRequestMetricsByAPISurface(t *testing.T) {
 			}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			srv := &scriptedProcessServer{ctx: context.Background(), reqs: reqs}
-			require.NoError(t, NewStreamingServer(nil, &apiSurfaceDirector{rewritePath: tt.rewritePath}, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &apiSurfaceDirector{rewritePath: tt.rewritePath}, ParserRegistry: registry}).Process(srv))
 
 			want := map[string]float64{
 				"llm_d_epp_request_total": tt.wantRequests, "llm_d_epp_request_error_total": tt.wantErrors,
@@ -168,7 +169,7 @@ func TestProcessCountsModelServerErrorFromResponseStatus(t *testing.T) {
 			}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
-			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry}).Process(srv))
 
 			require.Equal(t, tt.wantCount, requestErrorCount(t, errcommon.ModelServerError))
 		})
@@ -206,7 +207,7 @@ func TestProcessClassifiesModelServerStatus(t *testing.T) {
 			}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
-			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry}).Process(srv))
 
 			wantOutcome, wantSpanStatus := "completed", otelcodes.Unset
 			if tt.wantCode != "" {
@@ -278,7 +279,7 @@ func TestProcessClassifiesGRPCStatus(t *testing.T) {
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
-			require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry}).Process(srv))
 
 			require.Equal(t, map[[2]string]float64{{tt.wantOutcome, tt.wantCode}: 1}, requestOutcomes(t))
 			for _, code := range []string{errcommon.ModelServerError, errcommon.ModelServerClientError} {
@@ -435,7 +436,7 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
 			director := &streamStatusDirector{}
 
-			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))
 
 			require.Equal(t, map[[2]string]float64{{tt.wantOutcome, tt.wantCode}: 1}, requestOutcomes(t))
 			for _, code := range []string{errcommon.ModelServerError, errcommon.ModelServerClientError} {
@@ -468,8 +469,11 @@ func TestProcessCountsEvictionAsRequestError(t *testing.T) {
 			}},
 		},
 	}}
-	server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
-	server.SetEvictChannelLookup(closedEvictLookup{})
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       &mockDirector{},
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		EvictionLookup: closedEvictLookup{},
+	})
 
 	require.NoError(t, server.Process(srv))
 

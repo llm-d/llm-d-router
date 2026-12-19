@@ -31,6 +31,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -55,7 +56,7 @@ func TestProcessAttachesTraceExemplarToRequestError(t *testing.T) {
 		},
 	}
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
+	require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry}).Process(srv))
 
 	exemplar := modelServerErrorExemplar(t)
 	require.NotNil(t, exemplar, "the error must link to the request's trace")

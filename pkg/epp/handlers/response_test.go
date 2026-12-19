@@ -59,6 +59,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -239,10 +240,10 @@ func TestHandleResponseBody(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-			}
-			server.director = &mockDirector{}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := test.reqCtx
 			if reqCtx == nil {
 				reqCtx = &RequestContext{
@@ -448,11 +449,16 @@ func TestProcessRetainsToolCallingTelemetryOnResponseTermination(t *testing.T) {
 					}})
 				}
 				registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
-				server := NewStreamingServer(nil, &mockDirector{stream: tt.streamRequest}, registry, 0)
-				server.SetToolCallingTelemetryEnabled(!tt.telemetryDisabled)
+				var evictionLookup EvictChannelLookup
 				if tt.evicted {
-					server.SetEvictChannelLookup(responseEvictLookup{srv.evictCh})
+					evictionLookup = responseEvictLookup{srv.evictCh}
 				}
+				server := newTestStreamingServer(engine.Dependencies{
+					Config:         engine.Config{EnableToolCallingTelemetry: !tt.telemetryDisabled},
+					Director:       &mockDirector{stream: tt.streamRequest},
+					ParserRegistry: registry,
+					EvictionLookup: evictionLookup,
+				})
 				err := server.Process(srv)
 				if tt.wantErr {
 					require.Error(t, err)
@@ -549,10 +555,10 @@ func TestHandleStreamedResponseBody(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-			}
-			server.director = &mockDirector{}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response: &requestcontrol.Response{
@@ -578,10 +584,10 @@ func TestHandleResponseBodyWithoutSchedulingRequest(t *testing.T) {
 	eppmetrics.Reset()
 	t.Cleanup(eppmetrics.Reset)
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-	}
-	server.director = &mockDirector{}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	timeBaseline := time.Now()
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
@@ -691,9 +697,12 @@ func TestHandleResponseMetricsByAPISurface(t *testing.T) {
 						}
 					}
 				}
-				server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{
-					openai.NewOpenAIParser(), anthropic.NewAnthropicParser(),
-				}, logr.Discard()), 0)
+				server := newTestStreamingServer(engine.Dependencies{
+					Director: &mockDirector{},
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{
+						openai.NewOpenAIParser(), anthropic.NewAnthropicParser(),
+					}, logr.Discard()),
+				})
 				reqCtx := &RequestContext{
 					RequestContext: requestcontrol.RequestContext{
 						IncomingModelName: "model", TargetModelName: "model",
@@ -840,10 +849,10 @@ func TestHandleResponseBodyModelStreaming_TokenAccumulation(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response: &requestcontrol.Response{
@@ -879,7 +888,7 @@ func TestHandleResponseBodyBatchPrefill(t *testing.T) {
 	parser := openai.NewOpenAIParser()
 	result, err := parser.ParseRequest(t.Context(), []byte(`{"prompt":["x","y"],"stream":true,"n":2}`), map[string]string{":path": "/v1/completions"})
 	require.NoError(t, err)
-	server := &StreamingServer{director: &recordingDirector{}}
+	server := newTestStreamingServer(engine.Dependencies{Director: &recordingDirector{}})
 	req := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Parser:              parser,
@@ -947,10 +956,10 @@ func TestHandleResponseBodySkipsEmptyIntermediateChunks(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			director := &recordingDirector{}
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       director,
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       director,
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
@@ -1085,10 +1094,10 @@ func TestHandleResponseBodyAnthropicCacheReadAcrossChunks(t *testing.T) {
 	for _, tc := range tests {
 		for _, layout := range layouts {
 			t.Run(tc.name+"/"+layout.name, func(t *testing.T) {
-				server := &StreamingServer{
-					parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
-					director:       &mockDirector{},
-				}
+				server := newTestStreamingServer(engine.Dependencies{
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+					Director:       &mockDirector{},
+				})
 				reqCtx := &RequestContext{
 					RequestContext: requestcontrol.RequestContext{
 						Response: &requestcontrol.Response{
@@ -1206,10 +1215,10 @@ func TestHandleResponseBodySGLangParallelSamplingAcrossChunks(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tc.parser}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Request:              &requestcontrol.Request{Headers: map[string]string{":path": tc.path}},
@@ -1239,10 +1248,10 @@ func TestHandleResponseBodyModelStreaming_LargeResponsesCompletedSplit(t *testin
 
 	for _, chunkSize := range []int{len(stream), 65536, 16384, 1000} {
 		t.Run(strconv.Itoa(chunkSize), func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
@@ -1283,10 +1292,10 @@ func TestHandleResponseBodyModelStreaming_AnthropicUsageAccumulation(t *testing.
 		[]byte(`event: message_stop` + "\n" + `data: {"type":"message_stop"}`),
 	}
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			IncomingModelName: "incoming-model",
@@ -1356,10 +1365,10 @@ func TestHandleResponseBodyModelStreaming_AnthropicCumulativeUsage(t *testing.T)
 		[]byte(`event: message_stop` + "\n" + `data: {"type":"message_stop"}`),
 	}
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			IncomingModelName: "incoming-model",
@@ -1424,10 +1433,10 @@ func TestHandleResponseBodyModelStreaming_IncompleteStreamRecordsNoTokens(t *tes
 		[]byte(`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}` + "\n\n"),
 	}
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{anthropic.NewAnthropicParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			IncomingModelName: "incoming-model",
@@ -1550,10 +1559,10 @@ func TestHandleResponseBodyRecordsUsageAndTTFTOnRequestSpan(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
 			ctx, span := provider.Tracer("test").Start(context.Background(), "request")
 
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			contentType := "application/json"
 			if tc.streaming {
 				contentType = "text/event-stream"
@@ -1743,7 +1752,7 @@ func TestProcessRewritesModelNameAcrossChunks(t *testing.T) {
 				targetModel:   tc.targetModel,
 			}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))
 
 			var forwarded []byte
 			for _, sent := range srv.sentResponses {
@@ -1788,10 +1797,10 @@ func TestResponseSizeAccumulation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response: &requestcontrol.Response{
@@ -1852,10 +1861,10 @@ func TestStreamedEventAccumulation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response:          &requestcontrol.Response{Headers: tt.headers},
@@ -1937,10 +1946,10 @@ func TestUsageFinalEventWins(t *testing.T) {
 		return fmt.Sprintf("data: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":%d,\"total_tokens\":%d}}\n", c, 5+c)
 	}
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: hdr},
@@ -2001,10 +2010,10 @@ func TestHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
 		},
 	})
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	combined := slices.Concat(startFrame, deltaFrame, endFrame)
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
@@ -2100,10 +2109,10 @@ func TestHandleResponseBodyCompletion(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &mockDirector{},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Response:          &requestcontrol.Response{},
@@ -2139,10 +2148,10 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 
 	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))
 	ctx := log.IntoContext(context.Background(), logger)
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	reqHeaders := map[string]string{":path": reqcommon.PathChatCompletions}
 	respHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
 	schedReq := &fwksched.InferenceRequest{FairnessID: "tenant-a"}
@@ -2206,10 +2215,10 @@ func TestHandleResponseBody_StreamingMetricsAndReset(t *testing.T) {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
 	t.Cleanup(func() { require.NoError(t, tp.Shutdown(context.Background())) })
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	chunks := [][]byte{
 		[]byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n"),
 		[]byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\" there\"}}],\"usage\":null}\n\n"),
@@ -2324,10 +2333,10 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 	// Use logr.Discard to isolate handler, parser, and metric allocations from
 	// third-party logger implementation details.
 	ctx := log.IntoContext(t.Context(), logr.Discard())
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
-	}
+	server := newTestStreamingServer(engine.Dependencies{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &mockDirector{},
+	})
 	chunk := []byte("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1740002445,\"model\":\"meta-llama/Llama-3.1-8B-Instruct\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"token\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
@@ -2360,7 +2369,7 @@ func TestHandleResponseBody_StreamingChunkAllocs(t *testing.T) {
 
 func TestGenerateResponseHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 	ctx := log.IntoContext(t.Context(), logr.Discard())
-	server := &StreamingServer{director: &mockDirector{}}
+	server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{},
@@ -2402,7 +2411,7 @@ func TestGenerateResponseHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 	t.Run("duplicate inbound response header is re-emitted so Envoy collapses it", func(t *testing.T) {
 		ctx := log.IntoContext(t.Context(), logr.Discard())
-		server := &StreamingServer{director: &mockDirector{}}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				Request:  &requestcontrol.Request{},
@@ -2466,7 +2475,7 @@ func TestGenerateResponseHeaderResponse_DuplicateAndRepopulate(t *testing.T) {
 func TestGenerateResponseHeaderResponse_ConstantAllocsForUnchangedHeaders(t *testing.T) {
 	ctx := log.IntoContext(t.Context(), logr.Discard())
 	measure := func(count int) float64 {
-		server := &StreamingServer{director: &mockDirector{}}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				Request:  &requestcontrol.Request{},

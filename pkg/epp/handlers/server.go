@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -43,10 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
-	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // EvictChannelLookup binds eviction cancellation hooks for in-flight requests.
@@ -55,29 +51,14 @@ type EvictChannelLookup = engine.EvictionLookup
 // Director drives request scheduling and response lifecycle hooks.
 type Director = engine.Director
 
-// Datastore provides read access to the InferencePool and its endpoints.
-type Datastore = engine.Datastore
-
-func NewStreamingServer(datastore Datastore, director Director, parserRegistry *parsing.ParserRegistry, maxPoolBufferSize int) *StreamingServer {
-	return &StreamingServer{
-		director:          director,
-		datastore:         datastore,
-		parserRegistry:    parserRegistry,
-		maxPoolBufferSize: maxPoolBufferSize,
-		bufferPool: sync.Pool{
-			New: func() any {
-				return new(bytes.Buffer)
-			},
-		},
-	}
-}
-
 // NewStreamingServerWithEngine creates an ext_proc server backed by eng.
 // Session dependencies, body size limits, the shared request-body budget, and
-// its metric provider come from eng. Returning ExternalProcessorServer keeps
-// callers from invoking legacy StreamingServer setters that would be ignored
-// or replace the shared budget.
+// its metric provider come from eng.
 func NewStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, requestBodyTimeout time.Duration) extProcPb.ExternalProcessorServer {
+	return newStreamingServerWithEngine(eng, maxPoolBufferSize, requestBodyTimeout)
+}
+
+func newStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, requestBodyTimeout time.Duration) *StreamingServer {
 	s := &StreamingServer{
 		engine:             eng,
 		maxPoolBufferSize:  maxPoolBufferSize,
@@ -95,108 +76,22 @@ func NewStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, req
 	return s
 }
 
-// SetEvictChannelLookup sets the eviction lookup for eviction support.
-func (s *StreamingServer) SetEvictChannelLookup(lookup EvictChannelLookup) {
-	s.evictionLookup = lookup
-}
-
-// SetTraceBaggageKeys sets the W3C Baggage keys whose entries are recorded as
-// attributes on the request span. Empty by default, which records none.
-func (s *StreamingServer) SetTraceBaggageKeys(keys []string) {
-	s.traceBaggageKeys = nil
-	for _, key := range keys {
-		if key = strings.TrimSpace(key); key != "" {
-			s.traceBaggageKeys = append(s.traceBaggageKeys, key)
-		}
-	}
-}
-
-// SetEmitEndpointScores controls whether the per-endpoint scheduler scores are emitted in the
-// request-path dynamic metadata under metadata.DestinationEndpointScoresKey. Off by default.
-func (s *StreamingServer) SetEmitEndpointScores(enabled bool) {
-	s.emitEndpointScores = enabled
-}
-
-// SetToolCallingTelemetryEnabled controls tool-specific request and response observations.
-func (s *StreamingServer) SetToolCallingTelemetryEnabled(enabled bool) {
-	s.toolCallingTelemetryEnabled = enabled
-}
-
-// SetMaxRequestBodySize caps the request body in bytes. A larger body is answered with 413.
-// Zero disables the cap.
-func (s *StreamingServer) SetMaxRequestBodySize(n int) {
-	s.maxRequestBodySize = n
-}
-
-// SetRequestBodyMemoryLimit caps total buffered request body bytes across concurrent streams.
-// Zero disables the shared budget.
-func (s *StreamingServer) SetRequestBodyMemoryLimit(limit int64) {
-	s.requestBodyBudget = engine.NewRequestBodyBudget(limit)
-	if s.requestBodyBudget != nil {
-		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.UsedBytes)
-	} else {
-		metrics.SetRequestBodyBufferedBytesProvider(nil)
-	}
-}
-
-// SetRequestBodyTimeout rejects a request with 408 when the full request body does not arrive
-// within d, releasing any buffered bytes it holds. Zero disables the timeout.
-func (s *StreamingServer) SetRequestBodyTimeout(d time.Duration) {
-	s.requestBodyTimeout = d
-}
-
-// SetResponders sets the plugins that may answer a request instead of routing it. They are
-// asked in the given order.
-func (s *StreamingServer) SetResponders(responders []fwkrh.Responder) {
-	s.responders = responders
-}
-
-// SetForwardInputControlHeaders makes the server forward the client's
-// input-control headers to the chosen endpoint.
-func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
-	s.forwardInputControlHeaders = forward
-}
-
 // StreamingServer implements the Envoy external processing server as a thin
 // adapter over engine.Session.
 type StreamingServer struct {
-	engine                      *engine.Engine
-	datastore                   Datastore
-	director                    Director
-	parserRegistry              *parsing.ParserRegistry
-	evictionLookup              EvictChannelLookup
-	bufferPool                  sync.Pool
-	maxPoolBufferSize           int
-	emitEndpointScores          bool
-	toolCallingTelemetryEnabled bool
-	traceBaggageKeys            []string
-	maxRequestBodySize          int
-	requestBodyBudget           *engine.RequestBodyBudget
-	requestBodyTimeout          time.Duration
-	responders                  []fwkrh.Responder
-	forwardInputControlHeaders  bool
+	engine             *engine.Engine
+	bufferPool         sync.Pool
+	maxPoolBufferSize  int
+	maxRequestBodySize int
+	requestBodyBudget  *engine.RequestBodyBudget
+	requestBodyTimeout time.Duration
 }
 
 func (s *StreamingServer) newSession(ctx context.Context) *engine.Session {
 	if s.engine != nil {
 		return s.engine.NewSession(ctx)
 	}
-	return engine.NewSession(ctx, s.sessionDeps())
-}
-
-func (s *StreamingServer) sessionDeps() engine.SessionDeps {
-	return engine.SessionDeps{
-		Datastore:                   s.datastore,
-		Director:                    s.director,
-		ParserRegistry:              s.parserRegistry,
-		EvictionLookup:              s.evictionLookup,
-		Responders:                  s.responders,
-		TraceBaggageKeys:            s.traceBaggageKeys,
-		SpanKind:                    trace.SpanKindServer,
-		EmitEndpointScores:          s.emitEndpointScores,
-		ToolCallingTelemetryEnabled: s.toolCallingTelemetryEnabled,
-		ForwardInputControlHeaders:  s.forwardInputControlHeaders,
-	}
+	return engine.NewSession(ctx, engine.SessionDeps{SpanKind: trace.SpanKindServer})
 }
 
 // RequestContext holds per-request state for callers invoking HandleRequestHeaders,

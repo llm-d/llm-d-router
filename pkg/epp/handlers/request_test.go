@@ -71,9 +71,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
+func newTestStreamingServer(deps engine.Dependencies) *StreamingServer {
+	return newStreamingServerWithEngine(engine.NewWithDependencies(deps), 0, 0)
+}
+
 func newTraceTestServer() *StreamingServer {
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	return NewStreamingServer(nil, &mockDirector{}, registry, 0)
+	return newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry})
 }
 
 func requestHeadersWithPath(headers []*configPb.HeaderValue) []*configPb.HeaderValue {
@@ -528,8 +532,7 @@ func TestGenerateRequestHeaderResponse_HubForwardsInputControlHeaders(t *testing
 		metadata.InferenceTTLHeaderKey, reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey}
 	mutate := func(forward bool, resolvedTenant string) (map[string]string, []string) {
-		server := &StreamingServer{}
-		server.SetForwardInputControlHeaders(forward)
+		server := newTestStreamingServer(engine.Dependencies{ForwardInputControlHeaders: forward})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				TargetEndpoint:    "1.2.3.4:8080",
@@ -725,8 +728,9 @@ func TestGenerateRequestHeaderResponse_EndpointScores(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server := &StreamingServer{}
-			server.SetEmitEndpointScores(tc.emitEndpointScores)
+			server := newTestStreamingServer(engine.Dependencies{
+				Config: engine.Config{EmitEndpointScores: tc.emitEndpointScores},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					TargetEndpoint:       "1.2.3.4:8080,5.6.7.8:8080",
@@ -805,10 +809,11 @@ func TestProcessPropagatesEmitEndpointScores(t *testing.T) {
 			ctx := log.IntoContext(t.Context(), logr.Discard())
 			director := &emitScoresCapturingDirector{scores: scores}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
-			server := NewStreamingServer(nil, director, registry, 0)
-			if tc.emitEndpointScores {
-				server.SetEmitEndpointScores(true)
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				Config:         engine.Config{EmitEndpointScores: tc.emitEndpointScores},
+				Director:       director,
+				ParserRegistry: registry,
+			})
 
 			srv := &replayProcessServer{
 				ctx: ctx,
@@ -1158,9 +1163,9 @@ func TestFallbackToRandomEndpoint(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server := &StreamingServer{
-				director: &mockDirectorRequest{endpoint: tc.endpoint},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				Director: &mockDirectorRequest{endpoint: tc.endpoint},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Request:  &requestcontrol.Request{Headers: make(map[string]string), RawBody: []byte("test body")},
@@ -1190,7 +1195,7 @@ func TestFallbackToRandomEndpoint(t *testing.T) {
 func TestFallbackToRandomEndpointWithoutEndpoints(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &emptyPoolDirector{}}
+	server := newTestStreamingServer(engine.Dependencies{Director: &emptyPoolDirector{}})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1239,9 +1244,9 @@ func TestFallbackToEndpoint_DataParallelRankHeader(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server := &StreamingServer{
-				director: &mockDirectorRequest{endpoint: tc.endpoint},
-			}
+			server := newTestStreamingServer(engine.Dependencies{
+				Director: &mockDirectorRequest{endpoint: tc.endpoint},
+			})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1343,7 +1348,7 @@ func TestIsWebSocketUpgrade(t *testing.T) {
 func TestHandleRequestHeadersRejectsNonGetWebSocketUpgrade(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &mockDirectorRequest{}}
+	server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1379,7 +1384,7 @@ func TestHandleRequestHeadersAcceptsClientHTTPPaths(t *testing.T) {
 	paths, err := reqcommon.NewHTTPPathAllowlist([]string{"/v1/example"})
 	require.NoError(t, err)
 	registry.SetHTTPPathAllowlist(paths)
-	server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
+	server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: registry})
 	for _, path := range []string{"/provider/v1/messages", "/v1/videos/job/content", "/v1/example?model=m"} {
 		reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{}, Response: &requestcontrol.Response{}}}
 		req := headersFrame(map[string]string{":method": http.MethodPost, ":path": path})
@@ -1406,7 +1411,7 @@ func TestHandleRequestHeadersRejectsDisallowedHTTPPath(t *testing.T) {
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{
 				anthropic.NewAnthropicParser(), passthrough.NewPassthroughParser(),
 			}, logr.Discard())
-			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: registry}
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: registry})
 			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{}, Response: &requestcontrol.Response{}}}
 			headers := map[string]string{":method": http.MethodGet, ":path": tt.path}
 			if tt.upgrade {
@@ -1452,7 +1457,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: grpcTestRegistry(t)})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1478,7 +1483,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 
 	t.Run("duplicate_content_type_lines", func(t *testing.T) {
 		t.Parallel()
-		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: grpcTestRegistry(t)})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1500,7 +1505,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 
 	t.Run("duplicate_te_lines", func(t *testing.T) {
 		t.Parallel()
-		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: grpcTestRegistry(t)})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1523,7 +1528,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 
 	t.Run("te_before_grpc_content_type_on_unqualified_path", func(t *testing.T) {
 		t.Parallel()
-		server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: grpcTestRegistry(t)})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1545,7 +1550,7 @@ func TestHandleRequestHeadersRejectsDisallowedGRPCMethod(t *testing.T) {
 
 	t.Run("nil_parser_registry_fails_closed", func(t *testing.T) {
 		t.Parallel()
-		server := &StreamingServer{director: &mockDirectorRequest{}}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1588,7 +1593,7 @@ func TestHandleRequestHeadersAcceptsAllowedGRPCMethod(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			server := &StreamingServer{director: &mockDirectorRequest{}, parserRegistry: grpcTestRegistry(t)}
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}, ParserRegistry: grpcTestRegistry(t)})
 			reqCtx := &RequestContext{
 				RequestContext: requestcontrol.RequestContext{
 					Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1618,8 +1623,12 @@ func TestHandleRequestHeadersResponderAnswersModelsGetWithTETrailers(t *testing.
 		Headers:    map[string]string{"content-type": "application/json"},
 		Body:       []byte(`{"object":"list"}`),
 	}}
-	server := NewStreamingServer(&responderTestDatastore{}, &mockDirector{}, grpcTestRegistry(t), 0)
-	server.SetResponders([]fwkrh.Responder{responder})
+	server := newTestStreamingServer(engine.Dependencies{
+		Datastore:      &responderTestDatastore{},
+		Director:       &mockDirector{},
+		ParserRegistry: grpcTestRegistry(t),
+		Responders:     []fwkrh.Responder{responder},
+	})
 	reqCtx := newResponderRequestContext()
 	req := headersFrame(map[string]string{
 		":method": http.MethodGet,
@@ -1661,7 +1670,7 @@ func TestProcessEarlyRejectionCarriesRequestID(t *testing.T) {
 				headers[reqcommon.RequestIDHeaderKey] = tt.requestID
 			}
 			srv := &replayProcessServer{ctx: context.Background(), reqs: []*extProcPb.ProcessingRequest{{Request: headersFrame(headers)}}}
-			server := NewStreamingServer(nil, &mockDirectorRequest{}, nil, 0)
+			server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{}})
 
 			require.NoError(t, server.Process(srv))
 
@@ -1742,7 +1751,7 @@ func TestHandleRequestHeaders_WebSocketUpgradeRoutesThroughDirector(t *testing.T
 	t.Parallel()
 
 	director := &schedulingDirector{}
-	server := &StreamingServer{director: director}
+	server := newTestStreamingServer(engine.Dependencies{Director: director})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1768,7 +1777,7 @@ func TestHandleRequestHeaders_WebSocketUpgradeResolvesModelFromPathQuery(t *test
 	t.Parallel()
 
 	director := &schedulingDirector{}
-	server := &StreamingServer{director: director}
+	server := newTestStreamingServer(engine.Dependencies{Director: director})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1793,7 +1802,7 @@ func TestHandleRequestHeaders_WebSocketUpgradeKeepsRewriteTargetOutOfIncomingMod
 	t.Parallel()
 
 	director := &schedulingDirector{}
-	server := &StreamingServer{director: director}
+	server := newTestStreamingServer(engine.Dependencies{Director: director})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1820,7 +1829,7 @@ func TestHandleRequestHeaders_WebSocketUpgradeKeepsRewriteTargetOutOfIncomingMod
 func TestHandleRequestHeaders_WebSocketUpgradeWithoutEndpoints(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &emptyPoolDirector{}}
+	server := newTestStreamingServer(engine.Dependencies{Director: &emptyPoolDirector{}})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1849,7 +1858,7 @@ func TestHandleRequestHeaders_WebSocketUpgradeWithEndOfStreamStillSchedules(t *t
 	t.Parallel()
 
 	director := &schedulingDirector{}
-	server := &StreamingServer{director: director}
+	server := newTestStreamingServer(engine.Dependencies{Director: director})
 	reqCtx := &RequestContext{
 		RequestContext: requestcontrol.RequestContext{
 			Request:  &requestcontrol.Request{Headers: make(map[string]string)},
@@ -1897,7 +1906,7 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 			RequestBody: &extProcPb.HttpBody{Body: []byte{0x81, 0x82, 0, 0, 0, 0, 'h', 'i'}},
 		}},
 	}}}
-	server := NewStreamingServer(nil, &mockDirectorRequest{rank: "5"}, nil, 0)
+	server := newTestStreamingServer(engine.Dependencies{Director: &mockDirectorRequest{rank: "5"}})
 
 	done := make(chan error, 1)
 	go func() { done <- server.Process(stream) }()
@@ -1953,8 +1962,10 @@ func TestProcessWebSocketUpgradeForwardsInputControlHeaders(t *testing.T) {
 			"upgrade":                  "websocket",
 		})},
 	}}}
-	server := NewStreamingServer(nil, &mockDirectorRequest{}, nil, 0)
-	server.SetForwardInputControlHeaders(true)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:                   &mockDirectorRequest{},
+		ForwardInputControlHeaders: true,
+	})
 
 	done := make(chan error, 1)
 	go func() { done <- server.Process(stream) }()
@@ -2169,7 +2180,7 @@ func processGenerate(t *testing.T, body string, extra ...*extProcPb.ProcessingRe
 		reqs: reqs,
 	}
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
-	require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+	require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))
 	return srv, director
 }
 
@@ -2545,8 +2556,11 @@ func TestProcessRequestToolCallingIntegrity(t *testing.T) {
 				parsers = []fwkrh.Parser{tt.parser}
 			}
 			registry := parsing.NewParserRegistry(parsers, logr.Discard())
-			server := NewStreamingServer(nil, director, registry, 0)
-			server.SetToolCallingTelemetryEnabled(!tt.disabled)
+			server := newTestStreamingServer(engine.Dependencies{
+				Config:         engine.Config{EnableToolCallingTelemetry: !tt.disabled},
+				Director:       director,
+				ParserRegistry: registry,
+			})
 			server.bufferPool.New = func() any { return requestBuffer }
 			require.NoError(t, server.Process(srv))
 			require.Zero(t, requestBuffer.Len(), "request buffer must be reset on success and failure")
@@ -2692,8 +2706,7 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 	})
 
 	t.Run("hub mode leaves unchanged input-control headers untouched and emits modified ones", func(t *testing.T) {
-		server := &StreamingServer{}
-		server.SetForwardInputControlHeaders(true)
+		server := newTestStreamingServer(engine.Dependencies{ForwardInputControlHeaders: true})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				TargetEndpoint: "10.0.0.2:8000",
@@ -2738,7 +2751,7 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 	t.Run("generated x-request-id is emitted when client omits it", func(t *testing.T) {
 		ctx := log.IntoContext(t.Context(), logr.Discard())
 		registry := parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard())
-		server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry})
 
 		srv := &replayProcessServer{
 			ctx: ctx,
@@ -2852,8 +2865,10 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				server := &StreamingServer{director: &mockDirectorRequest{}}
-				server.SetForwardInputControlHeaders(tc.forward)
+				server := newTestStreamingServer(engine.Dependencies{
+					Director:                   &mockDirectorRequest{},
+					ForwardInputControlHeaders: tc.forward,
+				})
 				reqCtx := &RequestContext{
 					RequestContext: requestcontrol.RequestContext{
 						Request:  &requestcontrol.Request{},
@@ -2883,7 +2898,7 @@ func TestGenerateRequestHeaderResponse_EmitsOnlyChangedHeaders(t *testing.T) {
 func TestGenerateRequestHeaderResponse_ConstantAllocsForUnchangedHeaders(t *testing.T) {
 	ctx := log.IntoContext(t.Context(), logr.Discard())
 	measure := func(count int) float64 {
-		server := &StreamingServer{director: &mockDirector{}}
+		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
 				TargetEndpoint: "10.0.0.1:8000",
