@@ -123,7 +123,7 @@ plugins:
 | `teams[].maxUncachedTokensPerSec` | `0` | Committed rate of prompt tokens not served from the prefix cache, a bucket like `maxInputTokensPerSec`. Needs the model server to report cached tokens. See [Token Rates](#token-rates). `0` is unlimited. |
 | `teams[].rateWindow` | plugin `rateWindow` | Sliding window for this team's `maxReqsPerSec`, and the burst of its token rates. Setting this field requires `maxReqsPerSec`, `maxInputTokensPerSec` or `maxUncachedTokensPerSec`. A longer window allows larger bursts at the same average rate. |
 
-Configure a flow-control priority band for each class priority, or rely on dynamic band provisioning from the default band templates.
+In `enforce-limits` mode, flow control provisions a priority band for each class priority at startup. A class priority listed in `flowControl.priorityBands` uses that band; any other class priority gets a band built from `defaultPriorityBand`, or from `defaultNegativePriorityBand` when the priority is below zero.
 
 ## Interaction with agent-lineage
 

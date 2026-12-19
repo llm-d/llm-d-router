@@ -378,11 +378,7 @@ func (fr *FlowRegistry) provisionPriorityBandLocked(priority int) {
 
 	fr.logger.V(logging.DEFAULT).Info("Provisioning priority band from control plane", "priority", priority)
 
-	template := fr.config.DefaultPriorityBand
-	if priority < 0 && fr.config.DefaultNegativePriorityBand != nil {
-		template = fr.config.DefaultNegativePriorityBand
-	}
-	newBand := *template
+	newBand := *fr.config.bandTemplate(priority)
 	newBand.Priority = priority
 	fr.config.PriorityBands[priority] = &newBand
 

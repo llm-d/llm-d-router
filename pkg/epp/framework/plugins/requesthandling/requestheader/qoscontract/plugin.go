@@ -80,6 +80,7 @@ var (
 	_ requesthandling.ResponseHeaderProcessor = &Plugin{}
 	_ requesthandling.ResponseBodyProcessor   = &Plugin{}
 	_ requesthandling.RequestAbandoned        = &Plugin{}
+	_ requesthandling.PriorityDeclarer        = &Plugin{}
 	_ plugin.ProducerPlugin                   = &Plugin{}
 )
 
@@ -203,6 +204,19 @@ func newPlugin(name string, params Parameters, now func() time.Time) (*Plugin, e
 
 // TypedName returns the type and name tuple of this plugin instance.
 func (p *Plugin) TypedName() plugin.TypedName { return p.typedName }
+
+// DeclaredPriorities returns the class priorities, so flow control has a band for each. In
+// report-only mode the plugin sets no priority and declares none.
+func (p *Plugin) DeclaredPriorities() []int {
+	if p.reportOnly {
+		return nil
+	}
+	priorities := make([]int, len(p.classes))
+	for i, c := range p.classes {
+		priorities[i] = c.Priority
+	}
+	return priorities
+}
 
 func (p *Plugin) lookupTeam(request *scheduling.InferenceRequest) (string, *teamState) {
 	id, _ := metadata.GetLowerCaseHeaderValue(request.Headers, p.teamHeader)
