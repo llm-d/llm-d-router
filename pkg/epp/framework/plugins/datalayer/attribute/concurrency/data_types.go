@@ -94,3 +94,33 @@ func (u *UncachedRequestTokens) Clone() fwkdl.Cloneable {
 	cp := *u
 	return &cp
 }
+
+// EstimatedTTFTDataKey carries the inflight-load-producer's estimated time to
+// first token for the current request on a specific endpoint. Populated during
+// scheduling when ttftEstimator.publishEstimatedTTFT is true.
+var EstimatedTTFTDataKey = plugin.NewDataKey("EstimatedTTFTDataKey", inflightloadconstants.InFlightLoadProducerType)
+
+// EstimatedTTFT is the estimated time to first token for the current request on
+// an endpoint: the endpoint's remaining prefill time from its prefill ledger
+// (and, when scoreboard is enabled, sequence-slot admission wait, below-cap
+// decode contention, and KV-pressure penalty) plus the request's own prefill
+// cost tau(u, c) given the endpoint's cached prefix.
+type EstimatedTTFT struct {
+	// Seconds is the estimated TTFT in seconds, >= 0.
+	Seconds float64
+	// OwnSeconds is the request's own unloaded prefill cost tau(u, c) on this
+	// endpoint in seconds, >= 0.
+	OwnSeconds float64
+	// Decoding is the number of active decoding requests currently tracked on
+	// this endpoint (0 when sequence-slot tracking is disabled).
+	Decoding int
+}
+
+// Clone returns an independent copy of the EstimatedTTFT.
+func (e *EstimatedTTFT) Clone() fwkdl.Cloneable {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	return &cp
+}
