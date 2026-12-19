@@ -20,12 +20,15 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
@@ -119,7 +122,11 @@ func TestProduce_CancelledContextBeforeSeal(t *testing.T) {
 
 	endpoints := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
 	err = p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), endpoints)
-	require.Error(t, err, "a context cancelled before seal must return an error")
+	require.ErrorIs(t, err, context.Canceled)
+	p.mu.Lock()
+	opened := p.batch != nil
+	p.mu.Unlock()
+	assert.False(t, opened, "a pre-cancelled request must not start a window")
 
 	for _, ep := range endpoints {
 		v, ok := ep.Get(p.dk)
@@ -130,6 +137,72 @@ func TestProduce_CancelledContextBeforeSeal(t *testing.T) {
 		require.True(t, ok)
 		assert.Zero(t, info.MatchBlocks(), "a cancelled request must not produce a non-zero match")
 	}
+}
+
+func TestProduce_CancelledRequestLeavesOpenBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.MaxBatchSize = 3
+		cfg.BlockSizeTokens = 4
+		cfg.MaxPerReplica = unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		enqueue := func(ctx context.Context, tokens []uint32) ([]fwksched.Endpoint, <-chan error) {
+			pods := []fwksched.Endpoint{testEndpoint("pod1")}
+			done := make(chan error, 1)
+			go func() { done <- p.Produce(ctx, tokenizedRequest(tokens), pods) }()
+			synctest.Wait()
+			return pods, done
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		shared := []uint32{1, 2, 3, 4}
+		other := []uint32{5, 6, 7, 8}
+		first, firstDone := enqueue(t.Context(), shared)
+		cancelled, cancelledDone := enqueue(ctx, other)
+		last, lastDone := enqueue(t.Context(), shared)
+		cancel()
+		require.ErrorIs(t, <-cancelledDone, context.Canceled)
+		_, ok := cancelled[0].Get(p.dk)
+		assert.False(t, ok)
+
+		// The replacement fits, but its only matching peer has left the window.
+		replacement := []fwksched.Endpoint{testEndpoint("pod1")}
+		require.NoError(t, p.Produce(t.Context(), tokenizedRequest(other), replacement))
+		require.NoError(t, <-firstDone)
+		require.NoError(t, <-lastDone)
+		assert.Empty(t, p.assignedReplica(t, replacement))
+		assert.Equal(t, "pod1", p.assignedReplica(t, first))
+		assert.Equal(t, "pod1", p.assignedReplica(t, last))
+	})
+}
+
+type cancelOnPutEndpoint struct {
+	fwksched.Endpoint
+	cancel context.CancelFunc
+}
+
+func (e cancelOnPutEndpoint) Put(key plugin.DataKey, value datalayer.Cloneable) {
+	e.Endpoint.Put(key, value)
+	e.cancel()
+}
+
+func TestProduce_CancelledDuringPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, err := newDataProducer(t.Context(), "burst", defaultConfig)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pods := []fwksched.Endpoint{cancelOnPutEndpoint{testEndpoint("pod1"), cancel}, testEndpoint("pod2")}
+		err = p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), pods)
+		require.ErrorIs(t, err, context.Canceled)
+		_, ok := pods[0].Get(p.dk)
+		require.True(t, ok)
+		_, ok = pods[1].Get(p.dk)
+		require.False(t, ok)
+	})
 }
 
 func TestProduce_SecondWindowAfterSeal(t *testing.T) {
