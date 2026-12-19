@@ -608,12 +608,12 @@ type responseHeaderMeta struct {
 	grpcStatus    string
 }
 
-func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
+func (in *inboundResponse) populate(r *Response, resp *extProcPb.ProcessingRequest_ResponseHeaders, traceLogger logr.Logger) responseHeaderMeta {
 	var meta responseHeaderMeta
-	if r.inboundPopulated {
+	if in.populated {
 		return meta
 	}
-	r.inboundPopulated = true
+	in.populated = true
 	var rawHeaders []*configPb.HeaderValue
 	if resp != nil {
 		rawHeaders = resp.ResponseHeaders.GetHeaders().GetHeaders()
@@ -623,8 +623,8 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 	} else {
 		clear(r.Headers)
 	}
-	r.inboundHeaders = make(map[string]string, len(rawHeaders))
-	r.duplicateInbound = nil
+	in.headers = make(map[string]string, len(rawHeaders))
+	in.duplicates = nil
 	traceEnabled := traceLogger.Enabled()
 	var seenGRPCStatus bool
 	for _, header := range rawHeaders {
@@ -635,14 +635,14 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 		if traceEnabled {
 			traceLogger.Info("header", "key", header.Key, "value", val)
 		}
-		prevLen := len(r.inboundHeaders)
+		prevLen := len(in.headers)
 		r.Headers[header.Key] = val
-		r.inboundHeaders[header.Key] = val
-		if len(r.inboundHeaders) == prevLen {
-			if r.duplicateInbound == nil {
-				r.duplicateInbound = sets.New[string]()
+		in.headers[header.Key] = val
+		if len(in.headers) == prevLen {
+			if in.duplicates == nil {
+				in.duplicates = sets.New[string]()
 			}
-			r.duplicateInbound.Insert(header.Key)
+			in.duplicates.Insert(header.Key)
 		}
 		switch header.Key {
 		case reqcommon.PseudoHeaderStatus, reqcommon.HeaderStatus:
@@ -664,8 +664,8 @@ func (r *Response) populateFromEnvoyHeaders(resp *extProcPb.ProcessingRequest_Re
 }
 
 func (s *StreamingServer) HandleResponseHeaders(ctx context.Context, reqCtx *RequestContext, resp *extProcPb.ProcessingRequest_ResponseHeaders) *RequestContext {
-	if !reqCtx.Response.inboundPopulated {
-		reqCtx.Response.populateFromEnvoyHeaders(resp, logr.Discard())
+	if !reqCtx.respInbound.populated {
+		reqCtx.respInbound.populate(reqCtx.Response, resp, logr.Discard())
 	}
 	return s.director.HandleResponseHeader(ctx, reqCtx)
 }
@@ -737,9 +737,9 @@ func (s *StreamingServer) generateResponseHeaders(reqCtx *RequestContext) []*con
 	// Emit only non-system-owned headers added or changed relative to what Envoy
 	// already carries on the response. The failed-stage marker is internal;
 	// generateResponseHeaderResponse removes it.
-	inbound := reqCtx.Response.inboundHeaders
+	inbound := reqCtx.respInbound.headers
 	for key, value := range reqCtx.Response.Headers {
-		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.Response.duplicateInbound.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value && !reqCtx.respInbound.duplicates.Has(key) {
 			continue
 		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
