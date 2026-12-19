@@ -115,6 +115,9 @@ func recentWaitTotals() map[int]waitTotals {
 			w := totals[priority]
 			w.sum += t.Sum
 			w.count += t.Count
+			if outcome == types.QueueOutcomeEvictedContextCancelled {
+				w.cancelledSum, w.cancelledCount = t.Sum, t.Count
+			}
 			totals[priority] = w
 		}
 	}
