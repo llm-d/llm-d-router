@@ -66,7 +66,8 @@ type PodMatch struct {
 	// block to block. Speculative entries end the chain.
 	ConfirmedBlocks int
 	// BlocksByTier is the per-tier chain length: a tier counts a block only
-	// while the pod holds every previous block in that same tier.
+	// while the pod holds every previous block in that same tier, and only in
+	// complete engine-retrieval units (see PodEntry.RetrievalSpan).
 	// Speculative entries count under SpeculativeTier. Never nil.
 	BlocksByTier map[string]int
 }
@@ -205,13 +206,23 @@ func matchMaterialized(ctx context.Context, keys []kvblock.BlockHash,
 		j := 0
 		for ; j < len(entries) && j < len(refs); j++ {
 			e, r := &entries[j], &refs[j].PodEntry
-			if e.PodIdentifier != r.PodIdentifier || e.DeviceTier != r.DeviceTier || e.Speculative != r.Speculative {
+			if e.PodIdentifier != r.PodIdentifier || e.DeviceTier != r.DeviceTier || e.Speculative != r.Speculative || e.RetrievalSpan != r.RetrievalSpan {
 				same = false
 				break
 			}
 		}
-		if same && !acc.hintEnds() {
+		// Identical span-1 keys can share one increment. A multi-span unit has
+		// to visit creditKey on every key, including repeats of the same entries.
+		// A hint boundary also breaks the run: the speculative entry is not in
+		// entries, so the next key is not the same fold.
+		if same && !acc.sawMulti && !podEntriesHaveMultiSpan(entries) && !acc.hintEnds() {
 			acc.repeat()
+			continue
+		}
+		if same {
+			if !acc.key(refs) {
+				break
+			}
 			continue
 		}
 		refs = refs[:j]
@@ -323,6 +334,8 @@ func (t *slotTable) insert(ordinal uint32, slot int32) {
 }
 
 // tierChain tracks one tier's contiguous prefix for a candidate pod.
+// Retrieval-unit progress lives on unitTrack: BlocksByTier stays broken
+// when this tier misses a key, even if a later unit of the same tier completes.
 type tierChain struct {
 	ordinal uint32
 	name    string
@@ -330,6 +343,23 @@ type tierChain struct {
 	// seen is the key stamp of the last key where the pod held this tier.
 	seen  uint32
 	alive bool
+	// seenSpan is the retrieval span observed at the current key.
+	seenSpan int
+}
+
+// unitTrack follows one tier's retrieval units for the whole prefix.
+// A tier that first appears after the opening key, or that starts again
+// after a gap, still completes here. That does not extend BlocksByTier.
+type unitTrack struct {
+	ordinal  uint32
+	seen     uint32
+	seenSpan int
+	pending  int
+	unitSpan int
+	// weight and primary are the tier's scoring weight at the latest key.
+	// An incomplete unit does not fold this weight into the slot.
+	weight  float64
+	primary bool
 }
 
 // tierWeight is one tier's resolved weight, keyed by tier ordinal.
@@ -365,6 +395,20 @@ type matchSlot struct {
 	confirmedAlive bool
 	tiers          []tierChain
 	tiersBuf       [2]tierChain
+	// units tracks retrieval-unit progress for every multi-span tier, including
+	// tiers that are absent from tiers because they were not on the first key.
+	units    []unitTrack
+	unitsBuf [2]unitTrack
+	// credited[i] is the weight already added to score for request key i.
+	// NaN means the key is held only by retrieval units that have not
+	// completed, so it has not been counted yet. A completed tier raises the
+	// stored weight when it is higher and does not count the key again.
+	credited []float64
+	// keyHoldSpan1 / keyHoldMulti record how the pod holds the current key.
+	// MatchedBlocks credits span-1 holds immediately; multi-span-only holds
+	// defer credit until a retrieval unit completes.
+	keyHoldSpan1 bool
+	keyHoldMulti bool
 }
 
 // prefixAccumulator folds an ordered walk over request keys into per-pod
@@ -390,6 +434,9 @@ type prefixAccumulator struct {
 	active   []int32
 	keyStamp uint32
 	first    bool
+	// sawMulti is set once any entry in this accumulation belongs to a
+	// multi-key retrieval unit. Until then endKey keeps the span-1 path.
+	sawMulti bool
 
 	// prev holds the entry signatures of the last fully folded key; pendingRun
 	// counts consecutive matching keys whose slot increments are deferred.
@@ -443,6 +490,7 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 	a.active = a.active[:0]
 	a.keyStamp = 0
 	a.first = true
+	a.sawMulti = false
 	a.weightCache = a.weightCache[:0]
 	a.prev = a.prev[:0]
 	a.pendingRun = 0
@@ -458,6 +506,8 @@ func releaseAccumulator(a *prefixAccumulator) {
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
+		clear(a.slots[i].units)
+		a.slots[i].credited = a.slots[i].credited[:0]
 	}
 	if a.pods != nil {
 		clear(a.pods)
@@ -486,6 +536,7 @@ func (a *prefixAccumulator) tierOrdinal(name string) uint32 {
 }
 
 // flushRun applies deferred increments from consecutive identical keys.
+// Only used on the span-1 path; multi-span keys never enter pendingRun.
 func (a *prefixAccumulator) flushRun() {
 	if a.pendingRun == 0 {
 		return
@@ -512,8 +563,11 @@ func (a *prefixAccumulator) flushRun() {
 // is still alive. entries is borrowed for the duration of the call.
 func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 	// When entries match the previous key, every live slot holds this key in
-	// the same tiers; batch the increments until the run ends.
-	if !a.first && a.samePrev(entries) && !a.hintEnds() {
+	// the same tiers; batch the increments until the run ends. Skip once any
+	// multi-canonical retrieval unit is in play: those keys must go through
+	// creditKey so incomplete spans are not scored. A hint boundary also
+	// breaks the run, because the speculative entry is not in entries.
+	if !a.first && !a.sawMulti && !entriesHaveMultiSpan(entries) && a.samePrev(entries) && !a.hintEnds() {
 		a.repeat()
 		return len(a.active) > 0
 	}
@@ -568,7 +622,7 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 		} else {
 			slot.confirmedSeen = a.keyStamp
 		}
-		a.fold(slot, tier, tierOrdinal)
+		a.fold(slot, tier, tierOrdinal, ref.RetrievalSpan)
 	}
 	if len(a.hints) > 0 {
 		a.foldHints()
@@ -577,31 +631,61 @@ func (a *prefixAccumulator) key(entries []kvblock.EntryRef) bool {
 	return a.endKey()
 }
 
-// fold records one entry of tier for slot at the current key.
-func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32) {
+// fold records one entry of tier for slot at the current key. span is the
+// engine retrieval span of that entry; speculative hints pass 1.
+func (a *prefixAccumulator) fold(slot *matchSlot, tier string, tierOrdinal uint32, span int) {
 	w, primary := a.weightOf(tier, tierOrdinal)
 	if slot.seen != a.keyStamp {
 		slot.seen = a.keyStamp
-		slot.primaryWeight, slot.otherWeight = 0, 0
+		slot.primaryWeight, slot.otherWeight, slot.weight = 0, 0, 0
+		slot.keyHoldSpan1 = false
+		slot.keyHoldMulti = false
 	}
-	switch {
-	case !primary:
-		slot.otherWeight = max(slot.otherWeight, w)
-	case slot.primarySeen != a.keyStamp:
-		slot.primarySeen = a.keyStamp
-		slot.primaryWeight = w
-	default:
-		slot.primaryWeight = max(slot.primaryWeight, w)
+	if span < 1 {
+		span = 1
 	}
-
-	if !a.stampTier(slot, tierOrdinal) && a.first {
-		slot.tiers = append(slot.tiers, tierChain{ordinal: tierOrdinal, name: tier, seen: a.keyStamp, alive: true})
+	// A multi-span tier is not scoreable until its retrieval unit completes.
+	// Folding its weight here would let an incomplete GPU tier outrank a
+	// finished CPU tier, and would let a tail-only tier score on every key.
+	// The primary flag is still recorded so a live primary chain keeps
+	// tail-only tiers quiet.
+	if span > 1 {
+		a.sawMulti = true
+		slot.keyHoldMulti = true
+		a.noteUnit(slot, tierOrdinal, span, w, primary)
+		if primary {
+			slot.primarySeen = a.keyStamp
+		}
+	} else {
+		slot.keyHoldSpan1 = true
+		if w > slot.weight {
+			slot.weight = w
+		}
+		switch {
+		case !primary:
+			slot.otherWeight = max(slot.otherWeight, w)
+		case slot.primarySeen != a.keyStamp:
+			slot.primarySeen = a.keyStamp
+			slot.primaryWeight = w
+		default:
+			slot.primaryWeight = max(slot.primaryWeight, w)
+		}
+	}
+	if !a.stampTier(slot, tierOrdinal, span) && a.first {
+		slot.tiers = append(slot.tiers, tierChain{
+			ordinal:  tierOrdinal,
+			name:     tier,
+			seen:     a.keyStamp,
+			alive:    true,
+			seenSpan: span,
+		})
 	}
 }
 
 // foldHints folds a speculative entry into every hinted pod's slot whose hint
 // covers the current key. At the first key it ties each hinted pod to the
-// slot its entries created, or to a new one.
+// slot its entries created, or to a new one. Hints are span-1: they are not
+// engine retrieval units.
 func (a *prefixAccumulator) foldHints() {
 	if a.first {
 		// Hinted pods are distinct, so only the slots entries created can
@@ -627,7 +711,7 @@ func (a *prefixAccumulator) foldHints() {
 		a.hintLive++
 	}
 	for i := a.hintLive; i < len(a.hintSlots); i++ {
-		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal)
+		a.fold(&a.slots[a.hintSlots[i].slot], SpeculativeTier, speculativeTierOrdinal, 1)
 	}
 }
 
@@ -697,12 +781,48 @@ func (a *prefixAccumulator) samePrev(entries []kvblock.EntryRef) bool {
 	return true
 }
 
-// stampTier marks tier as held at the current key and reports whether the
-// slot tracks that tier.
-func (a *prefixAccumulator) stampTier(slot *matchSlot, tierOrdinal uint32) bool {
+func entriesHaveMultiSpan(entries []kvblock.EntryRef) bool {
+	for i := range entries {
+		if entries[i].RetrievalSpan > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func podEntriesHaveMultiSpan(entries []kvblock.PodEntry) bool {
+	for i := range entries {
+		if entries[i].RetrievalSpan > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// noteUnit records that a multi-span tier is held at the current key.
+// The tier is tracked even when it is not part of the first-key prefix.
+func (a *prefixAccumulator) noteUnit(slot *matchSlot, ordinal uint32, span int, weight float64, primary bool) {
+	for i := range slot.units {
+		if slot.units[i].ordinal == ordinal {
+			slot.units[i].seen = a.keyStamp
+			slot.units[i].seenSpan = span
+			slot.units[i].weight = weight
+			slot.units[i].primary = primary
+			return
+		}
+	}
+	slot.units = append(slot.units, unitTrack{
+		ordinal: ordinal, seen: a.keyStamp, seenSpan: span, weight: weight, primary: primary,
+	})
+}
+
+// stampTier marks tier as held at the current key with the given retrieval
+// span and reports whether the slot tracks that tier.
+func (a *prefixAccumulator) stampTier(slot *matchSlot, tierOrdinal uint32, span int) bool {
 	for i := range slot.tiers {
 		if slot.tiers[i].ordinal == tierOrdinal {
 			slot.tiers[i].seen = a.keyStamp
+			slot.tiers[i].seenSpan = span
 			return true
 		}
 	}
@@ -710,8 +830,58 @@ func (a *prefixAccumulator) stampTier(slot *matchSlot, tierOrdinal uint32) bool 
 }
 
 // endKey closes the current key and reports whether any chain is still
-// alive.
+// alive. Requests whose blocks are all independently retrievable stay on
+// endKeyIndependent; the first multi-key retrieval unit switches the rest of
+// the accumulation onto creditKey.
 func (a *prefixAccumulator) endKey() bool {
+	if !a.sawMulti {
+		return a.endKeyIndependent()
+	}
+	// Same tail-only gate as the span-1 path. A primary chain, including one
+	// held only through an unfinished multi-span tier, keeps storage from
+	// scoring at this key.
+	othersScore := true
+	if a.first {
+		a.first = false
+		if len(a.tailOnly) > 0 {
+			for i := range a.slots {
+				s := &a.slots[i]
+				s.primaryAlive = s.primarySeen == a.keyStamp
+				othersScore = othersScore && !s.primaryAlive
+			}
+		}
+		for i := range a.slots {
+			s := &a.slots[i]
+			s.alive = true
+			a.creditKey(s, true, othersScore)
+			a.active = append(a.active, int32(i))
+		}
+		return len(a.active) > 0
+	}
+
+	if len(a.tailOnly) > 0 {
+		for _, i := range a.active {
+			s := &a.slots[i]
+			s.primaryAlive = s.primaryAlive && s.seen == a.keyStamp && s.primarySeen == a.keyStamp
+			othersScore = othersScore && !s.primaryAlive
+		}
+	}
+	keep := a.active[:0]
+	for _, i := range a.active {
+		s := &a.slots[i]
+		if s.seen != a.keyStamp {
+			s.alive = false
+			continue // the chain ends at the first key the pod does not hold
+		}
+		a.creditKey(s, false, othersScore)
+		keep = append(keep, i)
+	}
+	a.active = keep
+	return len(a.active) > 0
+}
+
+// endKeyIndependent is the span-1 scoring path: every held key counts.
+func (a *prefixAccumulator) endKeyIndependent() bool {
 	if a.first {
 		a.first = false
 		othersScore := true
@@ -796,6 +966,161 @@ func (s *matchSlot) keyWeight(keyStamp uint32, othersScore bool) float64 {
 	return w
 }
 
+// creditKey applies retrieval-span rules for the current key.
+//
+// MatchedBlocks / WeightedScore credit a key when the pod holds it through at
+// least one span-1 entry, or when a multi-key retrieval unit completes.
+// Holding a key only through an incomplete multi-key unit leaves it uncredited.
+// A unit completes even when its tier was missing from the first key or broke
+// on an earlier key. An aborted unit scores nothing. The weight applied is
+// that tier's own weight, and only when the tier is primary or tail-only
+// tiers are allowed to score at this key. A later, heavier unit can raise
+// the score of a key that was already counted.
+//
+// BlocksByTier still requires a contiguous per-tier chain among tiers present
+// on the first key: a tier that missed an earlier key stays broken.
+func (a *prefixAccumulator) creditKey(s *matchSlot, first bool, othersScore bool) {
+	a.creditBlocksByTier(s, first)
+
+	var doneBuf [4]finishedUnit
+	done := doneBuf[:0]
+
+	for u := range s.units {
+		ut := &s.units[u]
+		if ut.seen != a.keyStamp {
+			// The unit aborted. Nothing was scored for it, so dropping the
+			// progress is enough: a later unit of the same tier starts clean.
+			if ut.pending > 0 {
+				ut.pending = 0
+				ut.unitSpan = 0
+			}
+			continue
+		}
+		span := ut.seenSpan
+		if span < 1 {
+			span = 1
+		}
+		if ut.pending == 0 {
+			ut.unitSpan = span
+		}
+		ut.pending++
+		if ut.pending == ut.unitSpan {
+			weight := ut.weight
+			if !ut.primary && !othersScore {
+				weight = 0
+			}
+			done = append(done, finishedUnit{ordinal: ut.ordinal, blocks: ut.unitSpan, weight: weight})
+			ut.pending = 0
+			ut.unitSpan = 0
+		}
+	}
+
+	// ConfirmedBlocks must stay a continuous non-speculative prefix. Update
+	// confirmedAlive for this key before any credit path so a completed
+	// multi-span unit cannot resurrect a chain that already broke.
+	keyConfirmed := s.confirmedSeen == a.keyStamp
+	if first {
+		s.confirmedAlive = keyConfirmed
+	} else if !keyConfirmed {
+		s.confirmedAlive = false
+	}
+
+	// key() increments pos before endKey, so this is the current key index.
+	pos := a.pos - 1
+	if s.keyHoldSpan1 {
+		if s.applyCredit(pos, s.keyWeight(a.keyStamp, othersScore)) && keyConfirmed && s.confirmedAlive {
+			s.confirmed++
+		}
+	}
+	for _, fin := range done {
+		noteTierBlocks(s, fin.ordinal, fin.blocks)
+		start := pos - fin.blocks + 1
+		if start < 0 {
+			start = 0
+		}
+		for p := start; p <= pos; p++ {
+			s.applyCredit(p, fin.weight)
+		}
+		if s.confirmedAlive {
+			s.confirmed = s.matched
+		}
+	}
+}
+
+// applyCredit records weight for request key pos. The first credit counts the
+// key; a later credit only raises the score when weight is higher.
+// It reports whether this call counted a new key.
+func (s *matchSlot) applyCredit(pos int, weight float64) bool {
+	for len(s.credited) <= pos {
+		s.credited = append(s.credited, math.NaN())
+	}
+	prev := s.credited[pos]
+	if math.IsNaN(prev) {
+		s.credited[pos] = weight
+		s.score += weight
+		s.matched++
+		return true
+	}
+	if weight > prev {
+		s.score += weight - prev
+		s.credited[pos] = weight
+	}
+	return false
+}
+
+// creditBlocksByTier updates contiguous per-tier counts. Multi-span counts are
+// added later, and only for a unit that completes while the chain is still alive.
+func (a *prefixAccumulator) creditBlocksByTier(s *matchSlot, first bool) {
+	for t := range s.tiers {
+		tc := &s.tiers[t]
+		heldThisKey := tc.seen == a.keyStamp
+		if !heldThisKey {
+			if !first && tc.alive {
+				tc.alive = false
+			}
+			continue
+		}
+		span := tc.seenSpan
+		if span < 1 {
+			span = 1
+		}
+		if span != 1 {
+			if first {
+				tc.alive = true
+			}
+			continue
+		}
+		if first {
+			tc.count = 1
+			tc.alive = true
+		} else if tc.alive {
+			tc.count++
+		}
+	}
+}
+
+// finishedUnit is one retrieval unit that reached its span on this key.
+type finishedUnit struct {
+	ordinal uint32
+	blocks  int
+	weight  float64
+}
+
+// noteTierBlocks adds a completed unit to BlocksByTier when that tier's
+// contiguous prefix is still alive. Tiers that started late, or that already
+// broke, are left unchanged.
+func noteTierBlocks(s *matchSlot, ordinal uint32, blocks int) {
+	if blocks <= 0 {
+		return
+	}
+	for i := range s.tiers {
+		if s.tiers[i].ordinal == ordinal && s.tiers[i].alive {
+			s.tiers[i].count += blocks
+			return
+		}
+	}
+}
+
 // result materializes the accumulated matches.
 func (a *prefixAccumulator) result() map[string]PodMatch {
 	a.flushRun()
@@ -825,11 +1150,21 @@ func (a *prefixAccumulator) newSlot(pod string) int32 {
 	if cap(s.tiers) > len(s.tiersBuf) {
 		tiers = s.tiers[:0]
 	}
-	*s = matchSlot{pod: pod}
+	var units []unitTrack
+	if cap(s.units) > len(s.unitsBuf) {
+		units = s.units[:0]
+	}
+	credited := s.credited[:0]
+	*s = matchSlot{pod: pod, credited: credited}
 	if tiers != nil {
 		s.tiers = tiers
 	} else {
 		s.tiers = s.tiersBuf[:0]
+	}
+	if units != nil {
+		s.units = units
+	} else {
+		s.units = s.unitsBuf[:0]
 	}
 	// Candidate pods per request stay far below the int32 range; clamp
 	// defensively so a pathological request cannot wrap the index negative.
