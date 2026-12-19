@@ -678,7 +678,8 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		return
 	}
 
-	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &vllmNIXLSerialLeg{
+	// Bidirectional KV transfer is defined for the JSON Chat Completions path only.
+	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, nil, &vllmNIXLSerialLeg{
 		s:       s,
 		scanned: scanned,
 		p2p:     p2p,
