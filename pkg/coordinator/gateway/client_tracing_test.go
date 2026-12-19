@@ -150,3 +150,37 @@ func TestClientSpanNameOmitsPath(t *testing.T) {
 		t.Errorf("span name = %q, want a fixed name without the path", got)
 	}
 }
+
+type recordingRoundTripper struct{ req *http.Request }
+
+func (r *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.req = req
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+}
+
+// The caller's RoundTripper injects trace context itself, so the client must
+// not wrap it in a second otelhttp layer.
+func TestNewWithRoundTripperUsesTransportUnwrapped(t *testing.T) {
+	ctx, _ := tracedContext(t)
+	rt := &recordingRoundTripper{}
+	c := NewWithRoundTripper(rt, "http://epp.local")
+
+	resp, err := c.Post(ctx, "/v1/chat/completions", []byte(`{}`), nil)
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if c.Transport() != rt {
+		t.Errorf("Transport() = %T, want the RoundTripper passed in", c.Transport())
+	}
+	if rt.req == nil {
+		t.Fatal("RoundTripper received no request")
+	}
+	if got := rt.req.URL.String(); got != "http://epp.local/v1/chat/completions" {
+		t.Errorf("URL = %q, want http://epp.local/v1/chat/completions", got)
+	}
+	if got := rt.req.Header.Get("traceparent"); got != "" {
+		t.Errorf("traceparent = %q, want none", got)
+	}
+}

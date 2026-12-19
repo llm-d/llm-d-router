@@ -26,8 +26,10 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 func TestProcessSchedulesRequestWithTrailers(t *testing.T) {
@@ -38,8 +40,8 @@ func TestProcessSchedulesRequestWithTrailers(t *testing.T) {
 		{Request: &extProcPb.ProcessingRequest_RequestTrailers{RequestTrailers: &extProcPb.HttpTrailers{}}},
 	}
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: reqs}
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	require.NoError(t, NewStreamingServer(nil, &mockDirector{}, registry, 0).Process(srv))
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}, ParserRegistry: registry}).Process(srv))
 
 	sent := srv.sentResponses
 	require.Len(t, sent, 3, "header, body, and trailers responses")

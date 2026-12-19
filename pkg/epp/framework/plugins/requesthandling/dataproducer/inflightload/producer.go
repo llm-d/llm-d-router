@@ -25,10 +25,12 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -40,6 +42,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
@@ -86,6 +89,17 @@ type Config struct {
 	// blocks in disaggregated serving, the computing engine otherwise. The
 	// first response byte remains the fallback release.
 	KVEventsSourceRef string `json:"kvEventsSourceRef,omitempty" pluginRef:""`
+	// EngineLoadAttributeKey optionally names a core-metrics-extractor custom
+	// scalar metric carrying engine-reported pending prompt token load. When
+	// set and fresh within EngineLoadMaxAge, InFlightLoad.Tokens on eligible
+	// endpoints is anchored to the gauge plus unreleased local dispatches
+	// stamped after sample.ScrapeTime; otherwise it falls back to
+	// router-tracked tokens. See README.md for role eligibility and
+	// cross-replica semantics.
+	EngineLoadAttributeKey string `json:"engineLoadAttributeKey,omitempty"`
+	// EngineLoadMaxAge is the maximum sample age for EngineLoadAttributeKey
+	// (e.g. "2s"). Defaults to 2s when EngineLoadAttributeKey is set.
+	EngineLoadMaxAge *metav1.Duration `json:"engineLoadMaxAge,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -121,14 +135,44 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	cfg := parsed.(Config)
 
 	var source *srckvevents.Source
+	var kvEventsEngineType string
+	var kvEventsStampSessionID bool
 	if cfg.KVEventsSourceRef != "" {
 		if source, err = fwkplugin.PluginByType[*srckvevents.Source](handle, cfg.KVEventsSourceRef); err != nil {
 			return nil, fmt.Errorf("inflight-load-producer kvEventsSourceRef: %w", err)
 		}
+		kvEventsEngineType = source.EngineType()
+		kvEventsStampSessionID = source.StampSessionID()
 	}
 
 	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
 		return nil, fmt.Errorf("maxEstimatedOutputTokens must be non-negative, got %v", *cfg.MaxEstimatedOutputTokens)
+	}
+
+	if cfg.EngineLoadAttributeKey != "" {
+		trimmed := strings.TrimSpace(cfg.EngineLoadAttributeKey)
+		if trimmed == "" {
+			return nil, errors.New("engineLoadAttributeKey must not be blank")
+		}
+		if trimmed != cfg.EngineLoadAttributeKey {
+			return nil, fmt.Errorf("engineLoadAttributeKey %q must not contain leading or trailing whitespace", cfg.EngineLoadAttributeKey)
+		}
+		if attrmetrics.IsReservedAttributeKey(cfg.EngineLoadAttributeKey) {
+			return nil, fmt.Errorf("engineLoadAttributeKey %q uses a prefix reserved for scalar sample keys", cfg.EngineLoadAttributeKey)
+		}
+	}
+
+	var engineLoadMaxAge time.Duration
+	if cfg.EngineLoadMaxAge != nil {
+		if cfg.EngineLoadAttributeKey == "" {
+			return nil, fmt.Errorf("engineLoadMaxAge (%s) requires engineLoadAttributeKey to be set", cfg.EngineLoadMaxAge.Duration)
+		}
+		if cfg.EngineLoadMaxAge.Duration <= 0 {
+			return nil, fmt.Errorf("engineLoadMaxAge must be positive, got %s", cfg.EngineLoadMaxAge.Duration)
+		}
+		engineLoadMaxAge = cfg.EngineLoadMaxAge.Duration
+	} else if cfg.EngineLoadAttributeKey != "" {
+		engineLoadMaxAge = defaultEngineLoadMaxAge
 	}
 
 	syncCrossReplicaState := true
@@ -140,8 +184,16 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		return nil, err
 	}
 
+	var engineLedger *engineLoadTracker
+	var syncDK fwkplugin.DataKey
+	if cfg.EngineLoadAttributeKey != "" {
+		engineLedger = newEngineLoadTracker()
+		syncDK = fwkplugin.NewDataKey("InFlightLoadSynced", InFlightLoadProducerType).WithNonEmptyProducerName(name)
+	}
+
 	p := &InFlightLoadProducer{
 		typedName:                 fwkplugin.TypedName{Type: InFlightLoadProducerType, Name: name},
+		handle:                    handle,
 		requestTracker:            newConcurrencyTracker(),
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
@@ -149,13 +201,19 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
+		syncDK:                    syncDK,
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
 		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
+		kvEventsEngineType:        kvEventsEngineType,
+		kvEventsStampSessionID:    kvEventsStampSessionID,
 		watch:                     newPrefillWatch(prefillPending.WithLabelValues(name)),
+		engineLoadAttributeKey:    cfg.EngineLoadAttributeKey,
+		engineLoadMaxAge:          engineLoadMaxAge,
+		engineLedger:              engineLedger,
 	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p); err != nil {
@@ -172,12 +230,14 @@ var (
 	_ datalayer.EndpointExtractor       = (*InFlightLoadProducer)(nil)
 	_ datalayer.Registrant              = &InFlightLoadProducer{}
 	_ datalayer.CrossReplicaContributor = (*InFlightLoadProducer)(nil)
+	_ datalayer.LocalInFlightLoadReader = (*InFlightLoadProducer)(nil)
 	_ fwkplugin.ConsumerPlugin          = &InFlightLoadProducer{}
 	_ fwkplugin.StateDumper             = &InFlightLoadProducer{}
 )
 
 type InFlightLoadProducer struct {
 	typedName                fwkplugin.TypedName
+	handle                   fwkplugin.Handle
 	requestTracker           *concurrencyTracker
 	tokenTracker             *concurrencyTracker
 	pendingTracker           *concurrencyTracker
@@ -186,8 +246,12 @@ type InFlightLoadProducer struct {
 	addEstimatedOutputTokens bool
 	PluginState              *fwkplugin.PluginState
 	dk                       fwkplugin.DataKey
-	prefixMatchInfoDK        fwkplugin.DataKey
-	uncachedRequestTokensDk  fwkplugin.DataKey
+	// syncDK holds the cross-replica merged raw load when engine-load
+	// reconciliation is enabled, preventing crossReplicaPublisher from
+	// overwriting p.dk while preserving synced counters and stale fallback.
+	syncDK                  fwkplugin.DataKey
+	prefixMatchInfoDK       fwkplugin.DataKey
+	uncachedRequestTokensDk fwkplugin.DataKey
 	// uncachedRequestTokensSlot pins the UncachedRequestTokens value type
 	// so a future drift surfaces at the assignment boundary, not when a
 	// scorer tries to read it.
@@ -199,7 +263,12 @@ type InFlightLoadProducer struct {
 	// plugin is not configured or is ordered after this producer).
 	outlenBucketMissingWarn sync.Once
 	prefillFromKVEvents     bool
+	kvEventsEngineType      string
+	kvEventsStampSessionID  bool
 	watch                   *prefillWatch
+	engineLoadAttributeKey  string
+	engineLoadMaxAge        time.Duration
+	engineLedger            *engineLoadTracker
 }
 
 // addedTokensEntry tracks a request's contribution to the global token and
@@ -226,6 +295,9 @@ type addedTokensEntry struct {
 	// onRelease drops the request's KV-event watch when the entry is evicted
 	// by any path, so a watch never outlives the load it would release.
 	onRelease func()
+	// postScrape tracks this request in the endpoint's post-scrape engine-load
+	// ledger when engine-load anchoring is enabled; released inside releaseTokens.
+	postScrape *dispatchNode
 	// pending is 1 while the request's tokens are counted, even when they are 0.
 	pending atomic.Int32
 }
@@ -233,9 +305,9 @@ type addedTokensEntry struct {
 var _ fwkplugin.EvictableStateData = (*addedTokensEntry)(nil)
 
 // Clone returns a distinct copy of the entry with the current atomic values. The counter-instance
-// pointers stay shared (the clone releases against the same counters the original incremented), but
-// the cloned state object itself is independent so later mutation or eviction of the clone does not
-// alias the original entry.
+// and postScrape pointers stay shared (the clone releases against the same counters and post-scrape
+// dispatch node the original incremented), but the cloned state object itself is independent so
+// later mutation or eviction of the clone does not alias the original entry.
 func (e *addedTokensEntry) Clone() fwkplugin.StateData {
 	if e == nil {
 		return nil
@@ -247,6 +319,7 @@ func (e *addedTokensEntry) Clone() fwkplugin.StateData {
 		tokenGauge:     e.tokenGauge,
 		requestGauge:   e.requestGauge,
 		onRelease:      e.onRelease,
+		postScrape:     e.postScrape,
 	}
 	clone.tokens.Store(e.tokens.Load())
 	clone.requests.Store(e.requests.Load())
@@ -271,6 +344,7 @@ func (e *addedTokensEntry) releaseTokens() {
 	if t := e.tokens.Swap(0); t != 0 {
 		decrementClamped(e.tokenCounter, t)
 		e.tokenGauge.Sub(float64(t))
+		e.postScrape.release()
 	}
 	if e.pending.Swap(0) != 0 {
 		decrementClamped(e.pendingCounter, 1)
@@ -378,9 +452,13 @@ func (p *InFlightLoadProducer) RegisterDependencies(r datalayer.Registrar) error
 
 // CrossReplicaState declares the cross-EPP state this plugin contributes.
 func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
+	attrKey := p.dk
+	if p.engineLedger != nil && p.syncCrossReplicaState {
+		attrKey = p.syncDK
+	}
 	return datalayer.CrossReplicaSpec{
 		StateKey:     datalayer.StateKey("inflight:" + p.typedName.Name),
-		AttributeKey: p.dk,
+		AttributeKey: attrKey,
 		SyncDisabled: !p.syncCrossReplicaState,
 		Read: func(endpointID string) datalayer.Cloneable {
 			return &attrconcurrency.InFlightLoad{
@@ -435,21 +513,71 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 		p.DeleteEndpoint(id)
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Cleaned up in-flight load for deleted endpoint", "endpoint", id)
 	case datalayer.EventAddOrUpdate:
-		p.registeredEndpoints.Store(id, event.Endpoint)
+		ep := event.Endpoint
+		p.registeredEndpoints.Store(id, ep)
 		window := p.completionTracker.add(id)
-		datalayer.NewSlot[*datalayer.DynamicAttribute](p.dk).Put(event.Endpoint.GetAttributes(), &datalayer.DynamicAttribute{
+		attrs := ep.GetAttributes()
+		var ledger *endpointEngineLoad
+		if p.engineLedger != nil && p.engineLoadEligible(ep) {
+			ledger = p.engineLedger.getOrCreate(id)
+		}
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.dk).Put(attrs, &datalayer.DynamicAttribute{
 			Get: func() datalayer.Cloneable {
+				now := time.Now()
+				var reconciled int64
+				anchored := false
+				if ledger != nil {
+					if m := ep.GetMetrics(); m != nil {
+						if sample, ok := m.CustomScalarSample(p.engineLoadAttributeKey); ok {
+							reconciled, anchored = ledger.reconcile(sample, now, p.engineLoadMaxAge)
+						}
+					}
+				}
+				if p.engineLedger != nil && p.syncerActive() {
+					if raw, ok := peekAttribute(attrs, p.syncDK); ok {
+						if synced, ok := raw.(*attrconcurrency.InFlightLoad); ok && synced != nil {
+							if !anchored {
+								return synced
+							}
+							copyLoad := *synced
+							copyLoad.Tokens = reconciled
+							return &copyLoad
+						}
+					}
+				}
+				tokens := reconciled
+				if !anchored {
+					tokens = p.GetTokens(id)
+				}
 				return &attrconcurrency.InFlightLoad{
-					Tokens:               p.GetTokens(id),
+					Tokens:               tokens,
 					Requests:             p.GetRequests(id),
 					PendingRequests:      p.pendingTracker.get(id),
-					CompletionsPerSecond: window.rate(time.Now()),
+					CompletionsPerSecond: window.rate(now),
 				}
 			},
 		})
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Injected dynamic attribute into endpoint", "key", p.dk.String(), "endpoint", id)
 	}
 	return nil
+}
+
+// syncerActive reports whether cross-replica synchronization is enabled and a
+// CrossReplicaSyncer is wired on the handle. Evaluated per call because the
+// loader sets the syncer on the handle after plugin construction.
+func (p *InFlightLoadProducer) syncerActive() bool {
+	return p.syncCrossReplicaState && p.handle != nil && p.handle.CrossReplicaSyncer() != nil
+}
+
+type attributePeeker interface {
+	Peek(fwkplugin.DataKey) (datalayer.Cloneable, bool)
+}
+
+func peekAttribute(attrs datalayer.AttributeMap, key fwkplugin.DataKey) (datalayer.Cloneable, bool) {
+	if peeker, ok := attrs.(attributePeeker); ok {
+		return peeker.Peek(key)
+	}
+	return attrs.Get(key)
 }
 
 func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
@@ -499,7 +627,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	fairnessID := metricsutil.BoundFairnessID(request.FairnessID)
 	priority := strconv.Itoa(request.Objectives.Priority)
 
-	if request.Body != nil {
+	if request.Body != nil && request.Body.Embeddings == nil {
 		if bucket, ok := fwksched.ReadRequestAttribute[outlenbucket.Bucket](request, outlenbucket.AttributeKey); ok {
 			// -1 signals "no client cap" so the log renders a value, not a pointer.
 			maxOutputTokens := int64(-1)
@@ -522,8 +650,10 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 	var stamp string
 	var ownStamp bool
 	var targets map[string]fwksched.Endpoint
-	if p.prefillFromKVEvents && request.Body != nil && request.Body.TokenizedRequest != nil {
-		if stamp, ownStamp, _ = sessionStamp(request); stamp != "" {
+	// A KV store carries no prompt index. Even distinct final blocks can
+	// occur inside another prompt of the same batch.
+	if p.prefillFromKVEvents && singleKVPrompt(request.Body) {
+		if stamp, ownStamp, _ = sessionStamp(request, p.kvEventsEngineType, p.kvEventsStampSessionID); stamp != "" {
 			targets = make(map[string]fwksched.Endpoint, len(result.ProfileResults))
 		}
 	}
@@ -557,12 +687,18 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		requestGauge.Inc()
 		tokenGauge.Add(float64(tokens))
 
+		var postScrape *dispatchNode
+		if p.engineLedger != nil && tokens > 0 && p.engineLoadEligible(endpoint) {
+			postScrape = p.engineLedger.getOrCreate(eid).add(tokens, p.engineLoadMaxAge)
+		}
+
 		entry := &addedTokensEntry{
 			tokenCounter:   tokenCounter,
 			requestCounter: requestCounter,
 			pendingCounter: pendingCounter,
 			tokenGauge:     tokenGauge,
 			requestGauge:   requestGauge,
+			postScrape:     postScrape,
 		}
 		entry.tokens.Store(tokens)
 		entry.requests.Store(1)
@@ -593,6 +729,11 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64) int64 {
 	adjustedInput := uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK)
+
+	// Embeddings bypass separate prefill, so even a decode pod processes the input.
+	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
+		return adjustedInput
+	}
 
 	// In P/D disaggregation the load is role-specific:
 	//   prefill-only endpoint -> input tokens (it processes the prompt, not the output)
@@ -640,6 +781,26 @@ func endpointHasDecodeOnlyRole(endpoint fwksched.Endpoint) bool {
 	return endpoint.GetMetadata().Labels[bylabel.RoleLabel] == bylabel.RoleDecode
 }
 
+type endpointWithMetadata interface {
+	GetMetadata() *datalayer.EndpointMetadata
+}
+
+// engineLoadEligible reports whether the endpoint's local token charge is
+// uncached prompt input alone, matching a prompt-backlog gauge.
+func (p *InFlightLoadProducer) engineLoadEligible(endpoint endpointWithMetadata) bool {
+	if endpoint == nil || endpoint.GetMetadata() == nil {
+		return false
+	}
+	switch endpoint.GetMetadata().Labels[bylabel.RoleLabel] {
+	case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+		return true
+	case "", bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		return !p.addEstimatedOutputTokens
+	default:
+		return false
+	}
+}
+
 // warnMissingOutlenBucket logs a single warning when AddEstimatedOutputTokens is
 // enabled but no outlen-bucket attribute is present on the request, so every request
 // is estimated as UNKNOWN. This surfaces a missing outlen-bucket plugin without
@@ -650,6 +811,28 @@ func (p *InFlightLoadProducer) warnMissingOutlenBucket(ctx context.Context) {
 			"addEstimatedOutputTokens is enabled but no outlen-bucket attribute is present; " +
 				"every request is estimated as UNKNOWN. Add outlen-bucket to the plugins list in the EndpointPickerConfig to fix this.")
 	})
+}
+
+func singleKVPrompt(body *fwkrequest.InferenceRequestBody) bool {
+	if body == nil || body.TokenizedRequest == nil || len(body.TokenizedRequest.Prompts) != 1 {
+		return false
+	}
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	return payload[reqcommon.FieldPromptEmbeds] == nil
+}
+
+// Use the response snapshot even after the janitor has reclaimed the load.
+func prefillComplete(body *fwkrequest.InferenceRequestBody, resp *fwkrh.Response) bool {
+	if resp.BatchPrefill != fwkrh.BatchPrefillUntracked {
+		return resp.BatchPrefill == fwkrh.BatchPrefillDone
+	}
+	if !resp.StartOfStream && !resp.EndOfStream {
+		return false
+	}
+	if body != nil && body.TokenizedRequest != nil && len(body.TokenizedRequest.Prompts) > 1 {
+		return resp.EndOfStream
+	}
+	return resp.StartOfStream
 }
 
 func (p *InFlightLoadProducer) ResponseBody(
@@ -667,15 +850,8 @@ func (p *InFlightLoadProducer) ResponseBody(
 		return
 	}
 
-	// The first response byte means the prefill worker has finished and handed
-	// off. It is the fallback completion signal; with KVEventsSourceRef
-	// the engine's store events usually report completion before it.
-	// The prefill endpoint finishes its part of the request at the first chunk,
-	// unless another profile of the request also uses it. A route that skips
-	// response processing closes the stream at dispatch, so its request is not
-	// counted as a completion.
 	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
-	if resp.StartOfStream {
+	if prefillComplete(request.Body, resp) {
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrefillProfileName]); observed && ok && !usedByOtherProfile(result, eid) {
 			p.completionTracker.record(eid, time.Now())
 		}
@@ -685,7 +861,7 @@ func (p *InFlightLoadProducer) ResponseBody(
 	// Full cleanup on completion vs. lifetime extension on an intermediate chunk.
 	// PluginState.Delete iterates remaining entries via per-key LoadAndDelete,
 	// firing OnEvicted at most once per entry; entries already released at
-	// StartOfStream are gracefully no-op'd (LoadAndDelete miss / atomic Swap-to-0).
+	// prefill completion cannot be decremented twice.
 	if resp.EndOfStream {
 		if observed {
 			p.recordEndOfStreamCompletions(result)
@@ -707,8 +883,10 @@ func (p *InFlightLoadProducer) ResponseBody(
 		p.PluginState.Delete(request.RequestID)
 	} else {
 		// Refresh access time before unbinding so a concurrent janitor sweep cannot
-		// reap the first chunk when prefill exceeded stalenessThreshold.
+		// reap a request whose prefill exceeded stalenessThreshold.
 		p.PluginState.Touch(request.RequestID)
+		// Once bytes arrive, inactivity bounds the lifetime even if the
+		// parser cannot identify the last prompt (for example, with echo).
 		if resp.StartOfStream {
 			p.PluginState.UnbindLiveness(request.RequestID)
 		}
@@ -749,9 +927,7 @@ func isImageGeneration(request *fwksched.InferenceRequest) bool {
 		fwkrequest.MatchPathSuffix(path, reqcommon.PathImagesEdits)
 }
 
-// recordEndOfStreamCompletions records one completion on each endpoint the
-// request was sent to, except the prefill endpoint, which finishes at the first
-// chunk. An endpoint chosen by several profiles is counted once.
+// recordEndOfStreamCompletions counts each endpoint once across profiles.
 func (p *InFlightLoadProducer) recordEndOfStreamCompletions(result *fwksched.SchedulingResult) {
 	now := time.Now()
 	var buf [4]string
@@ -816,7 +992,7 @@ func (p *InFlightLoadProducer) release(endpoint fwksched.Endpoint, requestID str
 }
 
 // releaseTokensEarly frees only the token portion of a profile's entry
-// (request counter stays held), used at StartOfStream for the
+// (request counter stays held), used at prefill completion for the
 // addEstimatedOutputTokens=false path where prefill completion frees tokens
 // but the request remains in-flight until EndOfStream.
 func (p *InFlightLoadProducer) releaseTokensEarly(endpoint fwksched.Endpoint, requestID string, profileName string) {
@@ -897,10 +1073,14 @@ func nonNeg(v int64) int64 {
 }
 
 func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{
+	out := map[fwkplugin.DataKey]any{
 		p.dk:                      attrconcurrency.InFlightLoad{},
 		p.uncachedRequestTokensDk: attrconcurrency.UncachedRequestTokens{},
 	}
+	if p.engineLedger != nil && p.syncCrossReplicaState {
+		out[p.syncDK] = attrconcurrency.InFlightLoad{}
+	}
+	return out
 }
 
 // Consumes declares TokenizedRequest as required so the data-layer DAG orders a
@@ -910,6 +1090,9 @@ func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
 // prefix from the prefix producer selected by prefixMatchInfoProducerName
 // (approximate by default, or a precise-prefix-cache producer). The outlen
 // bucket is optional too: without it the output estimate falls back to UNKNOWN.
+// When engineLoadAttributeKey is set, the corresponding core-metrics-extractor
+// CustomScalarSample is declared optional so reconciliation degrades cleanly to
+// router-tracked tokens when the metric is not configured or absent.
 func (p *InFlightLoadProducer) Consumes() fwkplugin.DataDependencies {
 	var tokenized any = fwkrequest.TokenizedRequest{}
 	if p.prefillFromKVEvents {
@@ -922,14 +1105,18 @@ func (p *InFlightLoadProducer) Consumes() fwkplugin.DataDependencies {
 			}),
 		}
 	}
+	optional := map[fwkplugin.DataKey]any{
+		p.prefixMatchInfoDK:       attrprefix.PrefixCacheMatchInfo{},
+		outlenbucket.AttributeKey: outlenbucket.Bucket(0),
+	}
+	if p.engineLoadAttributeKey != "" {
+		optional[attrmetrics.CustomScalarSampleDataKey(p.engineLoadAttributeKey)] = datalayer.ScalarSample{}
+	}
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
 			tokenproducer.TokenizedPromptDataKey: tokenized,
 		},
-		Optional: map[fwkplugin.DataKey]any{
-			p.prefixMatchInfoDK:       attrprefix.PrefixCacheMatchInfo{},
-			outlenbucket.AttributeKey: outlenbucket.Bucket(0),
-		},
+		Optional: optional,
 	}
 }
 
@@ -941,6 +1128,9 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	p.tokenTracker.delete(endpointID)
 	p.pendingTracker.delete(endpointID)
 	p.completionTracker.delete(endpointID)
+	if p.engineLedger != nil {
+		p.engineLedger.delete(endpointID)
+	}
 }
 
 func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
@@ -949,6 +1139,11 @@ func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
 
 func (p *InFlightLoadProducer) GetRequests(eid string) int64 {
 	return p.requestTracker.get(eid)
+}
+
+// LocalInFlightLoad implements datalayer.LocalInFlightLoadReader.
+func (p *InFlightLoadProducer) LocalInFlightLoad(endpointID string) (requests, tokens int64) {
+	return p.requestTracker.get(endpointID), p.tokenTracker.get(endpointID)
 }
 
 // concurrencyTracker manages thread-safe counters for inflight requests.

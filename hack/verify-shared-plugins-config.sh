@@ -132,8 +132,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   assert_rejected 'sharedPlugins.shared-tokens must be a map' --set router.epp.sharedPlugins.shared-tokens=invalid
   assert_rejected 'sharedPlugins.shared-tokens.type is required' --set router.epp.sharedPlugins.shared-tokens.parameters.modelName=m
   assert_rejected 'sharedPlugins.shared-tokens.name is not supported' --set router.epp.sharedPlugins.shared-tokens.type=token-producer --set router.epp.sharedPlugins.shared-tokens.name=other
-  # The bundled default config declares queue-scorer without a name.
-  assert_rejected 'sharedPlugins.queue-scorer conflicts with a plugin of the same name' --set router.epp.sharedPlugins.queue-scorer.type=queue-scorer
+  # The bundled default config declares a plugin named queue-scorer.
+  assert_rejected 'sharedPlugins.queue-scorer conflicts with a plugin of the same name' --set router.epp.sharedPlugins.queue-scorer.type=prefix-cache-scorer
   assert_rejected 'already configures redis-syncer' "${sync[@]}" --set router.epp.sharedPlugins.redis-syncer.type=redis-syncer
   assert_rejected 'requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.kind=Other -f "${TEMP_DIR}/shared.yaml"
   assert_rejected 'requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.apiVersion=other/v1 -f "${TEMP_DIR}/shared.yaml"

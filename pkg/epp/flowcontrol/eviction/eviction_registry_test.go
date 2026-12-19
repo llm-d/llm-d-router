@@ -20,6 +20,7 @@ package eviction
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -110,4 +111,78 @@ func TestEvictionRegistry_Concurrency(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestEvictionRegistry_BindCancel_BeforeAndAfterEvict(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		bindFirst bool
+	}{
+		{name: "bind_before_evict", bindFirst: true},
+		{name: "bind_after_evict", bindFirst: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := NewEvictionRegistry()
+			ch := make(chan struct{})
+			r.Register("req-1", ch)
+
+			var calls atomic.Int32
+			var sawReason atomic.Value
+			var sawClosed atomic.Bool
+			cancel := func() {
+				calls.Add(1)
+				sawReason.Store(r.GetReason("req-1"))
+				select {
+				case <-ch:
+					sawClosed.Store(true)
+				default:
+				}
+				// Re-entering the registry from cancel must not deadlock.
+				r.Deregister("req-1")
+			}
+
+			if tc.bindFirst {
+				r.BindCancel("req-1", cancel)
+				assert.Equal(t, int32(0), calls.Load())
+				if fn := r.markEvicted("req-1", errcommon.RequestDroppedReasonEvicted, ch); fn != nil {
+					fn()
+				}
+			} else {
+				fn := r.markEvicted("req-1", errcommon.RequestDroppedReasonEvicted, ch)
+				assert.Nil(t, fn)
+				r.BindCancel("req-1", cancel)
+			}
+
+			assert.Equal(t, int32(1), calls.Load())
+			assert.Equal(t, errcommon.RequestDroppedReasonEvicted, sawReason.Load())
+			assert.True(t, sawClosed.Load())
+		})
+	}
+}
+
+func TestEvictionRegistry_BindCancel_EdgeCases(t *testing.T) {
+	t.Parallel()
+	r := NewEvictionRegistry()
+
+	// Missing entry and nil cancel are no-ops.
+	var missingCalls int
+	r.BindCancel("missing", func() { missingCalls++ })
+	assert.Equal(t, 0, missingCalls)
+
+	openCh := make(chan struct{})
+	r.Register("open", openCh)
+	r.BindCancel("open", nil)
+
+	// Channel closed directly without markEvicted triggers cancel immediately.
+	closedCh := make(chan struct{})
+	close(closedCh)
+	r.Register("closed", closedCh)
+	var closedCalls int
+	r.BindCancel("closed", func() { closedCalls++ })
+	assert.Equal(t, 1, closedCalls)
 }

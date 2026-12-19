@@ -22,10 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
-	"regexp"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/pflag"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -43,7 +45,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -57,9 +58,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/profiling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
-	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fccontroller "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
@@ -68,128 +70,16 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
-	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
-	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
-	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
-	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
-	attrsession "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/session"
-	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/redis"
-	discoveryendpointslice "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/endpointslice"
-	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
-	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
-	labelproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/label"
-	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
-	extmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/models"
-	exttopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/topology"
-	srcdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/dcgm"
-	sourcehealth "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/health"
-	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
-	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
-	srcmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/models"
-	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
-	programaware "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/program-aware"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/edf"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/peerdemand"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/latencyslo"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/prefixcacheaware"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/admitter/probabilisticadmitter"
-	reqdataprodprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/burstprefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/latencyobserver"
-	mmproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/multimodal"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource"
-	preciseproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
-	latencyproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionid"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/sessionstate"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/forwardtokens"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/headerstamp"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestattributereporter"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/qoscontract"
-	respondermodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responder/models"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/headercopy"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/latencyreporter"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/responsereceived/topologystamp"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/endpointpin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/selectivekv"
-	testresponsereceived "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/test/responsereceived"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
-	endpointattributefilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointattribute"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity"
-	rendezvousfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/rendezvous"
-	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sloheadroomtier"
-	topologyaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/topologyaffinity"
-	utilizationfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/utilization"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/random"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/weightedrandom"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/activerequest"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/attributeweight"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/contextlengthaware"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/headerlabelaffinity"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
-	latencyscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/latency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/latencyobservation"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loadaware"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loraaffinity"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/loraresidency"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/mmcacheaffinity"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/nohitlru"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/runningrequests"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/tokenload"
-	topologyaffinityscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/topologyaffinity"
-	testfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/test/filter"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/thunderagent"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
@@ -223,7 +113,7 @@ type Runner struct {
 	requestControlConfig *requestcontrol.Config
 	schedulerConfig      *scheduling.SchedulerConfig
 	customCollectors     []prometheus.Collector
-	parserRegistry       *handlers.ParserRegistry
+	parserRegistry       *parsing.ParserRegistry
 	dlRuntime            *datalayer.Runtime
 	// flowControlSyncer is the syncer set under flowControl.crossReplica, nil when unset or when the
 	// flowControl feature gate is off.
@@ -242,7 +132,7 @@ type Runner struct {
 	decisionRecorder *decisionhistory.Recorder
 	// endpointDiscovery is the Kubernetes discovery plugin setup() builds from
 	// the flags. parseConfigurationPhaseTwo adds it to the plugin handle.
-	endpointDiscovery kubernetesDiscovery
+	endpointDiscovery engine.KubernetesDiscovery
 
 	// Populated by setup(); see runWithGracefulShutdown.
 	serverRunner     *runserver.ExtProcServerRunner
@@ -343,12 +233,12 @@ func (r *Runner) Run(ctx context.Context) error {
 		setupLog.Info("Configuration is valid")
 		return nil
 	}
-	_, mode, err := selectDiscovery(opts, rawConfig)
+	_, mode, err := engine.SelectDiscovery(&opts.Config, rawConfig)
 	if err != nil {
 		setupLog.Error(err, "Failed to validate flags")
 		return err
 	}
-	if mode == runModeNonK8s {
+	if mode == engine.RunModeNonK8s {
 		return r.runFileDiscovery(ctx, opts, rawConfig)
 	}
 
@@ -508,17 +398,17 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	// configuredDiscovery is set when a configured plugin registered with
 	// RegisterKubernetesDiscovery supplies the endpoints. Otherwise the flags
 	// select a built-in Kubernetes discovery plugin.
-	configuredDiscovery := kubernetesDiscoveryPlugin(rawConfig)
+	configuredDiscovery := engine.KubernetesDiscoveryPlugin(rawConfig)
 	var gknn common.GKNN
 	if configuredDiscovery {
-		pluginGKNN, err := pluginDiscoveryGKNN(opts.PoolName, opts.PoolNamespace)
+		pluginGKNN, err := engine.PluginDiscoveryGKNN(opts.PoolName, opts.PoolNamespace)
 		if err != nil {
 			setupLog.Error(err, "Failed to extract GKNN")
 			return nil, nil, err
 		}
 		gknn = *pluginGKNN
 	} else {
-		flagDiscovery, err := newKubernetesDiscovery(opts)
+		flagDiscovery, err := engine.NewKubernetesDiscovery(&opts.Config)
 		if err != nil {
 			setupLog.Error(err, "Failed to extract GKNN")
 			return nil, nil, err
@@ -530,8 +420,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	// The InferenceObjective and InferenceModelRewrite reconcilers target the
 	// InferencePool the discovery plugin serves.
 	startCrdReconcilers := r.endpointDiscovery != nil && r.endpointDiscovery.TypedName().Type == k8sdiscovery.InferencePoolPluginType
-	controllerCfg := runserver.NewControllerConfig(startCrdReconcilers)
-	controllerCfg.PopulateNonLeaderDatastore = r.featureGates[runserver.HAPopulateNonLeaderDatastoreFeatureGate]
+	controllerCfg := controller.NewControllerConfig(startCrdReconcilers)
+	controllerCfg.PopulateNonLeaderDatastore = r.featureGates[controller.HAPopulateNonLeaderDatastoreFeatureGate]
 	if err := controllerCfg.PopulateControllerConfig(cfg); err != nil {
 		setupLog.Error(err, "Failed to populate controller config")
 		return nil, nil, err
@@ -560,7 +450,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	var disc fwkdl.EndpointDiscovery
 	if configuredDiscovery {
-		if disc, err = r.resolveDiscovery(rawConfig); err != nil {
+		if disc, err = engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig); err != nil {
 			setupLog.Error(err, "Failed to resolve discovery plugin")
 			return nil, nil, err
 		}
@@ -579,7 +469,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 	if configuredDiscovery {
-		if err := r.checkKubernetesDiscoveryNotificationSource(disc); err != nil {
+		if err := engine.CheckKubernetesDiscoveryNotificationSource(r.dlRuntime, disc); err != nil {
 			setupLog.Error(err, "Invalid discovery plugin")
 			return nil, nil, err
 		}
@@ -592,7 +482,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	// More info:
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
-	metricsServerOptions := newMetricsServerOptions(opts.MetricsPort, opts.MetricsEndpointAuth)
+	metricsServerOptions := newMetricsServerOptions(opts.MetricsAddr(), opts.MetricsEndpointAuth)
 
 	if err := runserver.ConfigureMetricsTLS(opts, &metricsServerOptions); err != nil {
 		return nil, nil, err
@@ -604,7 +494,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 
 	overrides := append([]func(*ctrl.Options){opts.LeaderElectionOverride(),
 		notificationCacheOverride(r.dlRuntime.NotificationCacheByObject())}, managerOverrides...)
-	mgr, err := runserver.NewDefaultManager(controllerCfg, gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
+	mgr, err := controller.NewDefaultManager(controllerCfg, gknn, cfg, metricsServerOptions, opts.EnableLeaderElection, overrides...)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller manager")
 		return nil, nil, err
@@ -630,26 +520,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 
-	if r.PluginHandle == nil {
-		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
-	} else if err = runserver.SetupPluginStateDebugHandler(mgr, r.PluginHandle); err != nil {
-		setupLog.Error(err, "Failed to setup plugin state debug handler")
-		return nil, nil, err
-	}
-
-	if opts.EnableEndpointsAPI {
-		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, endpointsAPIReady(ds, disc, configuredDiscovery))); err != nil {
-			setupLog.Error(err, "Failed to setup endpoints API handler")
-			return nil, nil, err
-		}
-	}
-
 	if opts.SchedulingDecisionsHistory > 0 {
 		r.decisionRecorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
-		if err = runserver.SetupSchedulingDecisionsDebugHandler(mgr, r.decisionRecorder); err != nil {
-			setupLog.Error(err, "Failed to setup scheduling decisions debug handler")
-			return nil, nil, err
-		}
 	}
 
 	// --- Initialize Core EPP Components ---
@@ -670,7 +542,24 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
+	var engineCheckers []fwkplugin.ReadinessChecker
+	if r.PluginHandle != nil {
+		engineCheckers = pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
+	}
+	engineCheckers = append(engineCheckers, r.dlRuntime)
+	if configuredDiscovery {
+		engineCheckers = append(engineCheckers, engine.DiscoveryReadiness{EndpointDiscovery: disc})
+	}
+	endpointsReady := engine.EndpointsAPIReady(ds, disc, configuredDiscovery)
+	serverRunner, _ := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil, engineCheckers, endpointsReady)
+
+	if r.PluginHandle == nil {
+		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
+	}
+	if err = registerAdminHandlers(mgr, serverRunner.Engine.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+		setupLog.Error(err, "Failed to setup admin handlers")
+		return nil, nil, err
+	}
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -691,11 +580,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.draining = &atomic.Bool{}
 	r.serverRunner = serverRunner
 	r.healthGRPCPort = opts.GRPCHealthPort
-	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
-	readinessCheckers = append(readinessCheckers, r.dlRuntime, extProcReadiness{serverRunner})
-	if configuredDiscovery {
-		readinessCheckers = append(readinessCheckers, discoveryReadiness{disc})
-	}
+	readinessCheckers := append(slices.Clone(engineCheckers), extProcReadiness{serverRunner})
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, r.appProtocolSupporters(), readinessCheckers)
 	if opts.WatchConfigFile {
 		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
@@ -736,32 +621,6 @@ func notificationCacheOverride(byObject map[client.Object]cache.ByObject) func(*
 	}
 }
 
-// endpointsAPIReady returns the readiness gate of the endpoints API in
-// Kubernetes mode. With a configured discovery plugin the pool is set before
-// discovery runs, so the gate follows the plugin's Ready channel, as in
-// file-discovery mode; otherwise it follows the pool sync.
-func endpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, configuredDiscovery bool) func() bool {
-	if !configuredDiscovery {
-		return ds.PoolHasSynced
-	}
-	return func() bool { return discoveryReadiness{disc}.CheckReady() == nil }
-}
-
-// discoveryReadiness reports a discovery plugin ready once its Ready channel
-// is closed, so health checks follow the EndpointDiscovery.Ready contract.
-type discoveryReadiness struct {
-	fwkdl.EndpointDiscovery
-}
-
-func (d discoveryReadiness) CheckReady() error {
-	select {
-	case <-d.Ready():
-		return nil
-	default:
-		return fmt.Errorf("discovery plugin %s is not ready", d.TypedName())
-	}
-}
-
 // registerMetrics registers the EPP metrics, labeled with poolName, and the
 // collectors that report ds.
 func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
@@ -797,25 +656,42 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 // provisioned as flow control priority bands before the server runner is
 // returned.
 func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
-	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg runserver.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
+	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg controller.ControllerConfig,
+	objectivePriorities map[int]struct{}, readinessCheckers []fwkplugin.ReadinessChecker, endpointsReady func() bool) (*runserver.ExtProcServerRunner, contracts.PriorityBandControlPlane) {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
-	provisionObjectiveBands(bandControlPlane, objectivePriorities)
+	engine.ProvisionObjectiveBands(bandControlPlane, objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
+	var evictionLookup engine.EvictionLookup
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
+		if reg := requestEvictor.EvictionRegistry(); reg != nil {
+			evictionLookup = reg
+		}
 	}
 
-	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
-		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
-	serverRunner.Responders = r.requestControlConfig.Responders()
-	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
-	if requestEvictor != nil {
-		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
-	}
-	return serverRunner
+	responders := r.requestControlConfig.Responders()
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config:                     opts.Config,
+		GKNN:                       gknn,
+		Datastore:                  ds,
+		Director:                   director,
+		ParserRegistry:             r.parserRegistry,
+		PriorityBandControlPlane:   bandControlPlane,
+		EvictionLookup:             evictionLookup,
+		Responders:                 responders,
+		PluginHandle:               r.PluginHandle,
+		DecisionRecorder:           r.decisionRecorder,
+		ReadinessCheckers:          readinessCheckers,
+		EndpointsReady:             endpointsReady,
+		SpanKind:                   trace.SpanKindServer,
+		Logger:                     ctrl.Log.WithName("engine"),
+		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
+	})
+
+	return runserver.NewExtProcServerRunner(opts, controllerCfg, eng), bandControlPlane
 }
 
 // appProtocolSupporters returns the configured parsers as the app protocol
@@ -847,9 +723,9 @@ func metricsRegisterOptions(rawConfig *configapiv1.EndpointPickerConfig) metrics
 
 // newMetricsServerOptions configures the EPP metrics server. OpenMetrics is
 // enabled because exemplars only exist in that format.
-func newMetricsServerOptions(port uint16, authEnabled bool) metricsserver.Options {
+func newMetricsServerOptions(addr string, authEnabled bool) metricsserver.Options {
 	opts := metricsserver.Options{
-		BindAddress: fmt.Sprintf(":%d", port),
+		BindAddress: addr,
 		HandlerOpts: []func(*promhttp.HandlerOpts){
 			func(o *promhttp.HandlerOpts) { o.EnableOpenMetrics = true },
 		},
@@ -902,224 +778,6 @@ func setupDatastore(ctx context.Context, epFactory datalayer.EndpointFactory,
 	return datastore.NewDatastore(ctx, epFactory).WithEndpointPool(endpointPool), nil
 }
 
-// registerInTreePlugins registers the factory functions of all known plugins
-func (r *Runner) registerInTreePlugins() {
-	// request control screeners
-	// Alpha
-	fwkplugin.RegisterWithPluginDependencies(disaggregatedsetrollout.PluginType, fwkplugin.StabilityAlpha,
-		disaggregatedsetrollout.Factory, disaggregatedsetrollout.ConfigParser)
-	fwkplugin.Register(endpointpin.PluginType, fwkplugin.StabilityAlpha, endpointpin.Factory)
-
-	// request control pre-request handlers
-	// Alpha
-	fwkplugin.Register(headerstamp.PluginType, fwkplugin.StabilityAlpha, headerstamp.Factory)
-
-	// request control response-received handlers
-	// Alpha
-	fwkplugin.Register(topologystamp.PluginType, fwkplugin.StabilityAlpha, topologystamp.Factory)
-	fwkplugin.Register(latencyreporter.PluginType, fwkplugin.StabilityAlpha, latencyreporter.PluginFactory)
-	fwkplugin.Register(headercopy.PluginType, fwkplugin.StabilityAlpha, headercopy.Factory)
-
-	// bylabel role filters
-	// Stable
-	fwkplugin.Register(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
-	// Beta
-	fwkplugin.Register(bylabel.EncodeRoleType, fwkplugin.StabilityBeta, bylabel.EncodeRoleFactory)
-	fwkplugin.Register(bylabel.DecodeRoleType, fwkplugin.StabilityBeta, bylabel.DecodeRoleFactory)
-	fwkplugin.Register(bylabel.PrefillRoleType, fwkplugin.StabilityBeta, bylabel.PrefillRoleFactory)
-	fwkplugin.Register(endpointattributefilter.EndpointAttributeFilterType, fwkplugin.StabilityBeta, endpointattributefilter.EndpointAttributeFilterFactory)
-	// Alpha
-	fwkplugin.Register(sessionaffinityfilter.SessionAffinityType, fwkplugin.StabilityAlpha, sessionaffinityfilter.Factory)
-	fwkplugin.Register(topologyaffinityfilter.FilterType, fwkplugin.StabilityAlpha, topologyaffinityfilter.Factory)
-	fwkplugin.Register(utilizationfilter.UtilizationFilterType, fwkplugin.StabilityAlpha, utilizationfilter.Factory)
-	fwkplugin.Register(endpointhealth.EndpointHealthFilterType, fwkplugin.StabilityAlpha, endpointhealth.Factory)
-
-	// extra scheduling scorers
-	// Beta
-	fwkplugin.Register(loadaware.LoadAwareType, fwkplugin.StabilityBeta, loadaware.Factory)
-	fwkplugin.Register(contextlengthaware.ContextLengthAwareType, fwkplugin.StabilityBeta, contextlengthaware.Factory)
-	// Alpha
-	fwkplugin.Register(sessionaffinity.SessionAffinityType, fwkplugin.StabilityAlpha, sessionaffinity.Factory)
-	fwkplugin.Register(headerlabelaffinity.PluginType, fwkplugin.StabilityAlpha, headerlabelaffinity.Factory)
-	fwkplugin.Register(attributeweight.EndpointAttributeWeightScorerType, fwkplugin.StabilityAlpha, attributeweight.Factory)
-	fwkplugin.Register(thunderagent.ThunderAgentPluginType, fwkplugin.StabilityAlpha, thunderagent.Factory)
-
-	// data layer models source/extractor
-	// Stable
-	fwkplugin.Register(srcmodels.ModelsDataSourceType, fwkplugin.StabilityStable, srcmodels.ModelDataSourceFactory)
-	fwkplugin.Register(attrmodels.ModelsExtractorType, fwkplugin.StabilityStable, extmodels.ModelServerExtractorFactory)
-	// Alpha
-	fwkplugin.Register(respondermodels.ModelsResponderType, fwkplugin.StabilityAlpha, respondermodels.Factory)
-	fwkplugin.Register(labelproducer.LabelProducerType, fwkplugin.StabilityAlpha, labelproducer.Factory)
-	fwkplugin.Register(attribute.AttributeProducerType, fwkplugin.StabilityAlpha, attribute.Factory)
-	fwkplugin.Register(attrtopology.TopologyExtractorType, fwkplugin.StabilityAlpha, exttopology.Factory)
-
-	// cross-replica syncers
-	// Alpha
-	fwkplugin.Register(redis.RedisSyncerType, fwkplugin.StabilityAlpha, redis.RedisSyncerFactory)
-	fwkplugin.Register(p2p.P2PSyncerType, fwkplugin.StabilityAlpha, p2p.P2PSyncerFactory)
-
-	// data layer DCGM source/extractor
-	// Alpha
-	fwkplugin.Register(srcdcgm.DCGMDataSourceType, fwkplugin.StabilityAlpha, srcdcgm.DCGMDataSourceFactory)
-	fwkplugin.Register(attrgpu.DCGMExtractorType, fwkplugin.StabilityAlpha, extdcgm.DCGMExtractorFactory)
-
-	// scheduling & profile handler plugins
-	// Stable
-	fwkplugin.Register(single.SingleProfileHandlerType, fwkplugin.StabilityStable, single.SingleProfileHandlerFactory)
-	fwkplugin.Register(maxscore.MaxScorePickerType, fwkplugin.StabilityStable, maxscore.MaxScorePickerFactory)
-	fwkplugin.Register(random.RandomPickerType, fwkplugin.StabilityStable, random.RandomPickerFactory)
-	fwkplugin.Register(weightedrandom.WeightedRandomPickerType, fwkplugin.StabilityStable, weightedrandom.WeightedRandomPickerFactory)
-	// Beta
-	fwkplugin.Register(prefix.PrefixCacheScorerPluginType, fwkplugin.StabilityBeta, prefix.PrefixCachePluginFactory)
-	fwkplugin.RegisterWithPluginDependencies(disagg.DisaggProfileHandlerType, fwkplugin.StabilityBeta, disagg.HandlerFactory, disagg.DisaggProfileHandlerConfigParser)
-	fwkplugin.Register(disagg.AlwaysDisaggPDDeciderPluginType, fwkplugin.StabilityBeta, disagg.AlwaysDisaggPDDeciderPluginFactory)
-	fwkplugin.Register(disagg.PrefixBasedPDDeciderPluginType, fwkplugin.StabilityBeta, disagg.PrefixBasedPDDeciderPluginFactory)
-	fwkplugin.RegisterWithPluginDependencies(disagg.KVCompatPDDeciderPluginType, fwkplugin.StabilityAlpha,
-		disagg.KVCompatPDDeciderPluginFactory, disagg.KVCompatPDDeciderConfigParser)
-	fwkplugin.RegisterWithPluginDependencies(disagg.KVCompatFilterPluginType, fwkplugin.StabilityAlpha,
-		disagg.KVCompatFilterPluginFactory, disagg.KVCompatFilterConfigParser)
-	fwkplugin.Register(disagg.AlwaysDisaggMulimodalPluginType, fwkplugin.StabilityBeta, disagg.AlwaysDisaggMulimodalDeciderPluginFactory)
-	fwkplugin.Register(kvcacheutilization.KvCacheUtilizationScorerType, fwkplugin.StabilityBeta, kvcacheutilization.KvCacheUtilizationScorerFactory)
-	fwkplugin.Register(queuedepth.QueueScorerType, fwkplugin.StabilityBeta, queuedepth.QueueScorerFactory)
-	fwkplugin.Register(runningrequests.RunningRequestsSizeScorerType, fwkplugin.StabilityBeta, runningrequests.RunningRequestsSizeScorerFactory)
-	fwkplugin.Register(loraaffinity.LoraAffinityScorerType, fwkplugin.StabilityBeta, loraaffinity.LoraAffinityScorerFactory)
-	fwkplugin.Register(tokenload.TokenLoadScorerType, fwkplugin.StabilityBeta, tokenload.TokenLoadScorerFactory)
-	fwkplugin.Register(nohitlru.NoHitLRUType, fwkplugin.StabilityBeta, nohitlru.Factory)
-	fwkplugin.Register(activerequest.ActiveRequestType, fwkplugin.StabilityBeta, activerequest.Factory)
-	fwkplugin.Register(mmcacheaffinity.Type, fwkplugin.StabilityBeta, mmcacheaffinity.Factory)
-	fwkplugin.RegisterWithPluginDependencies(preciseproducer.PluginType, fwkplugin.StabilityBeta, preciseproducer.PluginFactory, preciseproducer.ConfigParser)
-	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityBeta, endpointattribute.EndpointAttributeScorerFactory)
-	// Alpha
-	fwkplugin.Register(headerprofile.HeaderProfileHandlerType, fwkplugin.StabilityAlpha, headerprofile.HeaderProfileHandlerFactory)
-	fwkplugin.RegisterWithPluginDependencies(disagg.NixlHealthPDDeciderPluginType, fwkplugin.StabilityAlpha, disagg.NixlHealthPDDeciderPluginFactory, disagg.NixlHealthPDDeciderConfigParser)
-	fwkplugin.Register(latencyobservation.ScorerType, fwkplugin.StabilityAlpha, latencyobservation.ScorerFactory)
-	fwkplugin.Register(topologyaffinityscorer.ScorerType, fwkplugin.StabilityAlpha, topologyaffinityscorer.Factory)
-	fwkplugin.Register(burstprefix.PluginType, fwkplugin.StabilityAlpha, burstprefix.Factory)
-	fwkplugin.Register(p2psource.PluginType, fwkplugin.StabilityAlpha, p2psource.PluginFactory)
-	fwkplugin.Register(selectivekv.PluginType, fwkplugin.StabilityAlpha, selectivekv.PluginFactory)
-	fwkplugin.Register(loraresidency.Type, fwkplugin.StabilityAlpha, loraresidency.Factory)
-	fwkplugin.Register(forwardtokens.PluginType, fwkplugin.StabilityAlpha, forwardtokens.PluginFactory)
-	// multicluster variants
-	fwkplugin.Register(sessionaffinityfilter.MultiClusterFilterType, fwkplugin.StabilityAlpha, sessionaffinityfilter.MultiClusterFactory)
-	fwkplugin.RegisterWithPluginDependencies(rendezvousfilter.MultiClusterFilterType, fwkplugin.StabilityAlpha,
-		rendezvousfilter.MultiClusterFactory, rendezvousfilter.ConfigParser)
-	fwkplugin.Register(queuedepth.MultiClusterScorerType, fwkplugin.StabilityAlpha, queuedepth.MultiClusterScorerFactory)
-	fwkplugin.Register(kvcacheutilization.MultiClusterScorerType, fwkplugin.StabilityAlpha, kvcacheutilization.MultiClusterScorerFactory)
-	fwkplugin.Register(prefix.MultiClusterScorerType, fwkplugin.StabilityAlpha, prefix.MultiClusterScorerFactory)
-	fwkplugin.Register(reqdataprodprefix.MultiClusterPluginType, fwkplugin.StabilityAlpha, reqdataprodprefix.MultiClusterFactory)
-
-	// Flow Control plugins
-	// Stable
-	fwkplugin.Register(globalstrict.GlobalStrictFairnessPolicyType, fwkplugin.StabilityStable, globalstrict.GlobalStrictFairnessPolicyFactory)
-	fwkplugin.Register(fcfs.FCFSOrderingPolicyType, fwkplugin.StabilityStable, fcfs.FCFSOrderingPolicyFactory)
-	// Beta
-	fwkplugin.Register(roundrobin.RoundRobinFairnessPolicyType, fwkplugin.StabilityBeta, roundrobin.RoundRobinFairnessPolicyFactory)
-	fwkplugin.Register(programaware.ProgramAwarePluginType, fwkplugin.StabilityBeta, programaware.ProgramAwarePluginFactory)
-	fwkplugin.Register(edf.EDFOrderingPolicyType, fwkplugin.StabilityBeta, edf.EDFOrderingPolicyFactory)
-	fwkplugin.Register(slodeadline.SLODeadlineOrderingPolicyType, fwkplugin.StabilityBeta, slodeadline.SLODeadlineOrderingPolicyFactory)
-	fwkplugin.Register(usagelimits.StaticUsageLimitPolicyType, fwkplugin.StabilityBeta, usagelimits.StaticPolicyFactory)
-	fwkplugin.Register(bandselection.StrictBandSelectionPolicyType, fwkplugin.StabilityBeta, bandselection.StrictPolicyFactory)
-	fwkplugin.Register(priorityholdback.PolicyType, fwkplugin.StabilityBeta, priorityholdback.PolicyFactory)
-	// Alpha
-	fwkplugin.Register(evictfiltering.SheddableFilterType, fwkplugin.StabilityAlpha, evictfiltering.SheddableFilterFactory)
-	fwkplugin.Register(evictordering.PriorityThenTimeOrderingType, fwkplugin.StabilityAlpha, evictordering.PriorityThenTimeOrderingFactory)
-	fwkplugin.Register(weightedfairshare.WeightedFairShareFairnessPolicyType, fwkplugin.StabilityAlpha, weightedfairshare.WeightedFairShareFairnessPolicyFactory)
-	fwkplugin.Register(softreflectiveceiling.PolicyType, fwkplugin.StabilityAlpha, softreflectiveceiling.Factory)
-	fwkplugin.RegisterWithPluginDependencies(peerdemand.PolicyType, fwkplugin.StabilityAlpha,
-		peerdemand.PolicyFactory, peerdemand.PolicyConfigParser)
-
-	// Register Request level data producer plugins as defaults for their respective data keys.
-	// Beta
-	fwkplugin.RegisterAsDefaultProducer(reqdataprodprefix.ApproxPrefixCachePluginType, fwkplugin.StabilityBeta, reqdataprodprefix.ApproxPrefixCacheFactory, attrprefix.PrefixCacheMatchInfoDataKey)
-	fwkplugin.RegisterAsDefaultProducer(inflightload.InFlightLoadProducerType, fwkplugin.StabilityBeta, inflightload.InFlightLoadProducerFactory, attrconcurrency.InFlightLoadDataKey)
-	fwkplugin.RegisterAsDefaultProducer(inflightload.InFlightLoadProducerType, fwkplugin.StabilityBeta, inflightload.InFlightLoadProducerFactory, attrconcurrency.UncachedRequestTokensDataKey)
-	fwkplugin.RegisterWithPluginDependencies(inflightload.InFlightLoadProducerType, fwkplugin.StabilityBeta, inflightload.InFlightLoadProducerFactory, inflightload.ConfigParser)
-	fwkplugin.RegisterAsDefaultProducer(latencyproducer.LatencyDataProviderPluginType, fwkplugin.StabilityBeta, latencyproducer.PredictedLatencyFactory, attrlatency.LatencyPredictionInfoDataKey)
-	fwkplugin.RegisterAsDefaultProducer(mmproducer.ProducerType, fwkplugin.StabilityBeta, mmproducer.Factory, mmproducer.ProducedKey)
-	fwkplugin.RegisterAsDefaultProducer(tokenizer.PluginType, fwkplugin.StabilityBeta, tokenizer.PluginFactory, tokenizer.TokenizedPromptDataKey)
-	fwkplugin.RegisterAsDefaultProducer(sessionid.SessionIDProducerType, fwkplugin.StabilityBeta, sessionid.Factory, attrsession.SessionIDDataKey)
-	// Alpha
-	fwkplugin.RegisterAsDefaultProducer(sessionstate.SessionStateProducerType, fwkplugin.StabilityAlpha, sessionstate.Factory, sessionstate.SessionStateDataKey)
-	fwkplugin.RegisterAsDefaultProducer(latencyobserver.LatencyObserverProducerType, fwkplugin.StabilityAlpha, latencyobserver.LatencyObserverFactory, attrlatency.TTFTPercentilesDataKey)
-
-	// Latency predictor plugins
-	// Beta
-	fwkplugin.Register(latencyslo.LatencyAdmissionPluginType, fwkplugin.StabilityBeta, latencyslo.LatencyAdmissionFactory)
-	fwkplugin.Register(probabilisticadmitter.Type, fwkplugin.StabilityBeta, probabilisticadmitter.Factory)
-	// Alpha
-	fwkplugin.RegisterWithPluginDependencies(prefixcacheaware.PluginType, fwkplugin.StabilityAlpha,
-		prefixcacheaware.Factory, prefixcacheaware.ConfigParser)
-
-	// Latency scoring and filtering plugins
-	// Beta
-	fwkplugin.Register(prefixcacheaffinity.PluginType, fwkplugin.StabilityBeta, prefixcacheaffinity.Factory)
-	fwkplugin.Register(sloheadroomtier.PluginType, fwkplugin.StabilityBeta, sloheadroomtier.Factory)
-	fwkplugin.Register(latencyscorer.LatencyScorerType, fwkplugin.StabilityBeta, latencyscorer.Factory)
-	fwkplugin.Register(bylabel.PrefillRoleType, fwkplugin.StabilityBeta, bylabel.PrefillRoleFactory)
-	fwkplugin.Register(bylabel.DecodeRoleType, fwkplugin.StabilityBeta, bylabel.DecodeRoleFactory)
-
-	// register filter for test purpose only (used in conformance tests)
-	// Beta
-	fwkplugin.Register(testfilter.HeaderBasedTestingFilterType, fwkplugin.StabilityBeta, testfilter.HeaderBasedTestingFilterFactory)
-	fwkplugin.Register(testresponsereceived.DestinationEndpointServedVerifierType, fwkplugin.StabilityBeta, testresponsereceived.DestinationEndpointServedVerifierFactory)
-
-	// register datalayer metrics collection plugins
-	// Beta
-	fwkplugin.Register(sourcemetrics.MetricsDataSourceType, fwkplugin.StabilityBeta, sourcemetrics.MetricsDataSourceFactory)
-	fwkplugin.Register(extractormetrics.MetricsExtractorType, fwkplugin.StabilityBeta, extractormetrics.CoreMetricsExtractorFactory)
-	// multicluster variants: a pool-aggregate metrics source and extractor
-	fwkplugin.Register(sourcemetrics.MultiClusterMetricsDataSourceType, fwkplugin.StabilityAlpha, sourcemetrics.MultiClusterMetricsDataSourceFactory)
-	fwkplugin.Register(extractormetrics.MultiClusterMetricsExtractorType, fwkplugin.StabilityAlpha, extractormetrics.MultiClusterMetricsExtractorFactory)
-
-	// register datalayer health probe source, read by endpoint-health-filter through pollSource
-	// Alpha
-	fwkplugin.Register(sourcehealth.HealthDataSourceType, fwkplugin.StabilityAlpha, sourcehealth.HealthDataSourceFactory)
-
-	// register datalayer notification source plugins
-	// Beta
-	fwkplugin.Register(sourcenotifications.NotificationSourceType, fwkplugin.StabilityBeta, sourcenotifications.NotificationSourceFactory)
-	fwkplugin.Register(sourcenotifications.EndpointNotificationSourceType, fwkplugin.StabilityBeta, sourcenotifications.EndpointSourceFactory)
-	fwkplugin.Register(srckvevents.PluginType, fwkplugin.StabilityAlpha, srckvevents.Factory)
-
-	// register request control plugins
-	// Beta
-	fwkplugin.Register(requestattributereporter.RequestAttributeReporterType, fwkplugin.StabilityBeta, requestattributereporter.RequestAttributeReporterPluginFactory)
-	fwkplugin.Register(openai.OpenAIParserType, fwkplugin.StabilityBeta, openai.OpenAIParserPluginFactory)
-	fwkplugin.RegisterDeprecated(vllmgrpc.VllmGRPCParserType, fwkplugin.StabilityBeta, vllmgrpc.VllmGRPCParserPluginFactory, "v1.1.0", "v1.3.0", vllminference.VllmInferenceParserType) //nolint:staticcheck // deprecated in v1.1.0 (#4800)
-	fwkplugin.Register(vllminference.VllmInferenceParserType, fwkplugin.StabilityBeta, vllminference.VllmInferenceParserPluginFactory)
-	fwkplugin.Register(passthrough.PassthroughParserType, fwkplugin.StabilityBeta, passthrough.PassthroughParserPluginFactory)
-	fwkplugin.Register(anthropic.AnthropicParserType, fwkplugin.StabilityBeta, anthropic.AnthropicParserPluginFactory)
-	fwkplugin.Register(vllmhttp.VllmHTTPParserType, fwkplugin.StabilityBeta, vllmhttp.VllmHTTPParserPluginFactory)
-	fwkplugin.Register(systemone.SystemOneParserType, fwkplugin.StabilityBeta, systemone.SystemOneParserPluginFactory)
-	fwkplugin.Register(sglanggrpc.SGLangGRPCParserType, fwkplugin.StabilityBeta, sglanggrpc.SGLangGRPCParserPluginFactory)
-	fwkplugin.Register(sglanghttp.SGLangHTTPParserType, fwkplugin.StabilityBeta, sglanghttp.SGLangHTTPParserPluginFactory)
-	fwkplugin.Register(vertexai.VertexAIParserType, fwkplugin.StabilityBeta, vertexai.VertexAIParserPluginFactory)
-
-	// register saturation detector plugins
-	// Beta
-	fwkplugin.Register(concurrency.ConcurrencyDetectorType, fwkplugin.StabilityBeta, concurrency.ConcurrencyDetectorFactory)
-	fwkplugin.Register(utilization.UtilizationDetectorType, fwkplugin.StabilityBeta, utilization.UtilizationDetectorFactory)
-	fwkplugin.RegisterWithPluginDependencies(composite.MaxSaturationDetectorType, fwkplugin.StabilityBeta,
-		composite.MaxSaturationDetectorFactory, composite.MaxSaturationDetectorConfigParser)
-
-	// register discovery plugins
-	// Beta
-	fwkplugin.Register(discoveryfile.PluginType, fwkplugin.StabilityBeta, discoveryfile.Factory)
-	// multicluster variant
-	fwkplugin.Register(discoveryfile.MultiClusterPluginType, fwkplugin.StabilityAlpha, discoveryfile.MultiClusterFactory)
-	// Alpha
-	fwkplugin.Register(k8speer.PluginType, fwkplugin.StabilityAlpha, k8speer.Factory)
-	fwkplugin.RegisterKubernetesDiscovery(discoveryendpointslice.PluginType, fwkplugin.StabilityAlpha, discoveryendpointslice.Factory)
-
-	// register request header processor plugins
-	// Alpha
-	fwkplugin.Register(agentidentity.PluginType, fwkplugin.StabilityAlpha, agentidentity.PluginFactory)
-	fwkplugin.Register(agentlineage.PluginType, fwkplugin.StabilityAlpha, agentlineage.PluginFactory)
-	fwkplugin.Register(outlenbucket.PluginType, fwkplugin.StabilityAlpha, outlenbucket.PluginFactory)
-	fwkplugin.Register(qoscontract.PluginType, fwkplugin.StabilityAlpha, qoscontract.PluginFactory)
-}
-
 func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver.Options) (*configapiv1.EndpointPickerConfig, error) {
 	// parseConfigurationPhaseOne is idempotent: Run() calls it to decide
 	// between the K8s and file-discovery paths, and the K8s path's setup()
@@ -1130,140 +788,35 @@ func (r *Runner) parseConfigurationPhaseOne(ctx context.Context, opts *runserver
 		return r.rawConfig, nil
 	}
 
-	logger := log.FromContext(ctx)
-
-	var configBytes []byte
-	if opts.ConfigText != "" {
-		configBytes = []byte(opts.ConfigText)
-	} else if opts.ConfigFile != "" { // if config was specified through a file
-		var err error
-		if opts.WatchConfigFile {
-			configBytes, err = config.ReadWatchedConfigFile(opts.ConfigFile)
-		} else {
-			configBytes, err = os.ReadFile(opts.ConfigFile)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to load config from a file '%s' - %w", opts.ConfigFile, err)
-		}
-	}
-
-	loader.RegisterFeatureGate(flowcontrol.FeatureGate, false)
-	loader.RegisterFeatureGate(runserver.HAPopulateNonLeaderDatastoreFeatureGate, true)
-
-	r.registerInTreePlugins()
-
-	rawConfig, featureGates, err := loader.LoadRawConfig(configBytes, logger, opts.FeatureGates...)
+	loaded, err := engine.LoadRawConfig(ctx, &opts.Config)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse config - %w", err)
+		return nil, err
 	}
-
-	r.featureGates = featureGates
-
+	r.featureGates = loaded.FeatureGates
 	setupLog.Info("Data layer: ENABLED")
-
-	r.rawConfig = rawConfig
-	// Reload comparisons need a copy without the system defaults added during plugin setup.
-	r.startupSourceConfig = rawConfig.DeepCopy()
-	r.startupConfigBytes = append([]byte(nil), configBytes...)
-	return rawConfig, nil
-}
-
-// Return a function that can be used in the EPP Handle to list pod names.
-func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
-	return func() []types.NamespacedName {
-		pods := ds.PodList(datastore.AllPodsPredicate)
-		names := make([]types.NamespacedName, 0, len(pods))
-
-		for _, p := range pods {
-			names = append(names, p.GetMetadata().ID)
-		}
-		return names
-	}
+	r.rawConfig = loaded.RawConfig
+	r.startupSourceConfig = loaded.StartupSourceConfig
+	r.startupConfigBytes = loaded.StartupConfigBytes
+	return r.rawConfig, nil
 }
 
 func (r *Runner) parseConfigurationPhaseTwo(ctx context.Context, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, refreshMetricsInterval time.Duration) (*config.Config, error) {
-	logger := log.FromContext(ctx)
-
-	handle := fwkplugin.NewEppHandle(ctx, makePodListFunc(ds),
-		fwkplugin.WithMetricsRecorder(ctrlmetrics.Registry),
-		fwkplugin.WithRefreshMetricsInterval(refreshMetricsInterval),
-		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)))
-	r.PluginHandle = handle
-	cfg, err := loader.InstantiateAndConfigure(rawConfig, handle, logger)
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to load the configuration - %w", err)
-	}
+	var extra []fwkplugin.Plugin
 	if r.endpointDiscovery != nil {
-		handle.AddPlugin(r.endpointDiscovery.TypedName().Name, r.endpointDiscovery)
+		extra = append(extra, r.endpointDiscovery)
 	}
-
+	cfg, handle, rcCfg, err := engine.InstantiateConfig(ctx, rawConfig, ds, r.dlRuntime, refreshMetricsInterval, r.requestControlConfig, extra...)
+	if err != nil {
+		return nil, err
+	}
+	r.PluginHandle = handle
+	r.requestControlConfig = rcCfg
 	r.schedulerConfig = cfg.SchedulerConfig
 	r.flowControlSyncer = nil
 	if cfg.FlowControlConfig != nil {
 		r.flowControlSyncer = cfg.FlowControlConfig.CrossReplica.Syncer
 	}
-
-	pollStatus := datalayer.NewPollStatusProducer(cfg.DataConfig)
-	handle.AddPlugin(pollStatus.TypedName().Name, pollStatus)
-
-	// Auto-create any DataProducer plugins that are needed by consumers already in
-	// the config but not yet satisfied by an existing producer.
-	if err := datalayer.CreateMissingDataProducers(ctx, fwkplugin.DefaultProducerRegistry, fwkplugin.Registry, handle); err != nil {
-		return nil, fmt.Errorf("failed to create missing data producers - %w", err)
-	}
-
-	// Add requestControl plugins
-	r.requestControlConfig.AddPlugins(handle.GetAllPlugins()...)
-	// Resolve producer phases after auto-created producers are added, so they
-	// follow the screeners and RequestHandling producers that consume their data.
-	producerPhases := datalayer.ResolveDataProducerPhases(handle.GetAllPlugins(), cfg.DataProducerPhases)
-	r.requestControlConfig.ApplyDataProducerPhases(producerPhases)
-	for name, phase := range producerPhases {
-		if phase == fwkrh.DataProducerPhaseRequestHandling {
-			logger.Info("DataProducer runs before screeners", "plugin", name, "phase", phase)
-		}
-	}
-
-	// Let plugins declare their datalayer source/extractor dependencies before Configure().
-	for _, p := range handle.GetAllPlugins() {
-		if registrant, ok := p.(fwkdl.Registrant); ok {
-			if err := registrant.RegisterDependencies(r.dlRuntime); err != nil {
-				return nil, fmt.Errorf("plugin %s RegisterDependencies: %w", p.TypedName(), err)
-			}
-		}
-	}
-
-	// Sort data plugins in DAG order (topological sort). Also check DAG for cycles.
-	// This must run after auto-created producers are added so they are included in the ordering.
-	dag, err := datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins(), datalayer.WithDataProducerPhases(producerPhases))
-	if err != nil {
-		return nil, fmt.Errorf("failed to load the configuration - %w", err)
-	}
-
-	// The plugins will be executed in topologically sorted order to ensure that data is produced before it is consumed.
-	r.requestControlConfig.OrderPlugins(dag)
-
-	// Reject a configuration where two RequestHeaderProcessors would fight over the
-	// same request-override key: the Director applies the declared value after each
-	// processor runs, so a second producer would silently overwrite the first.
-	if err := r.requestControlConfig.Validate(); err != nil {
-		return nil, fmt.Errorf("failed to load the configuration - %w", err)
-	}
-
-	// Derive the scope allowed-key sets while the full plugin set, including
-	// auto-created producers, is known. A plugin missing here has its set
-	// derived from its declarations on first use, with an error log.
-	datalayer.RegisterScopeSpecs(handle.GetAllPlugins())
-
 	r.parserRegistry = cfg.ParserRegistry
-	r.requestControlConfig.WithPropagatePriority(cfg.PropagatePriority)
-	r.requestControlConfig.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
-	r.requestControlConfig.WithRequestStreamUsage(cfg.RequestStreamUsage)
-	r.requestControlConfig.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
-	r.requestControlConfig.WithTrustedCallerAuth(cfg.TrustedCallerAuth)
-	logger.Info("loaded configuration from file/text successfully")
-
 	return cfg, nil
 }
 
@@ -1289,6 +842,25 @@ func (r *Runner) crossReplicaSyncers() []fwkplugin.Plugin {
 		syncers = append(syncers, r.flowControlSyncer)
 	}
 	return syncers
+}
+
+func (r *Runner) newRuntimeScheduler(opts *runserver.Options, initial *scheduling.Scheduler) requestcontrol.Scheduler {
+	sched, reloadable := engine.NewRuntimeScheduler(opts.WatchConfigFile, initial)
+	r.reloadableScheduler = reloadable
+	return sched
+}
+
+func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) error {
+	return engine.RunConfigWatcher(ctx, engine.ConfigReloaderConfig{
+		ConfigFile:          opts.ConfigFile,
+		FeatureGates:        opts.FeatureGates,
+		StartupSourceConfig: r.startupSourceConfig,
+		StartupConfigBytes:  r.startupConfigBytes,
+		Profiles:            r.rawConfig.SchedulingProfiles,
+		PluginHandle:        r.PluginHandle,
+		Scheduler:           r.reloadableScheduler,
+		DecisionRecorder:    r.decisionRecorder,
+	})
 }
 
 func (r *Runner) setupMetricsCollection(opts *runserver.Options) datalayer.EndpointFactory {
@@ -1323,137 +895,11 @@ func pluginReadinessCheckers(plugins []fwkplugin.Plugin) []fwkplugin.ReadinessCh
 	return checkers
 }
 
-// podNameAlphabet is the alphabet of the generated parts of a Deployment Pod
-// name: the pod-template-hash of its ReplicaSet and the Pod's own suffix
-// (k8s.io/apimachinery/pkg/util/rand). It has no vowels and no 0, 1 or 3.
-const podNameAlphabet = "bcdfghjklmnpqrstvwxz2456789"
-
-var (
-	// deploymentPodNameRE matches <deployment>-<pod-template-hash>-<5 chars>.
-	deploymentPodNameRE = regexp.MustCompile(`^(.+)-[` + podNameAlphabet + `]{1,10}-[` + podNameAlphabet + `]{5}$`)
-	// statefulSetPodNameRE matches <statefulset>-<ordinal>.
-	statefulSetPodNameRE = regexp.MustCompile(`^(.+)-(0|[1-9][0-9]*)$`)
-)
-
-// extractWorkloadName returns the name and kind of the Deployment or
-// StatefulSet that owns the Pod named podName. A Deployment name is tried
-// first: its generated suffixes use podNameAlphabet, which a StatefulSet
-// ordinal such as "0" never matches.
-func extractWorkloadName(podName string) (string, schema.GroupKind, error) {
-	if m := deploymentPodNameRE.FindStringSubmatch(podName); m != nil {
-		return m[1], schema.GroupKind{Group: "apps", Kind: "Deployment"}, nil
-	}
-	if m := statefulSetPodNameRE.FindStringSubmatch(podName); m != nil {
-		return m[1], schema.GroupKind{Group: "apps", Kind: "StatefulSet"}, nil
-	}
-	return "", schema.GroupKind{}, fmt.Errorf("failed to parse a Deployment or StatefulSet name from pod name %s", podName)
-}
-
-// validateKubernetesDiscoveryFlags checks the flags the Kubernetes discovery path
-// needs: an InferencePool name or an endpoint selector, but not both.
-func validateKubernetesDiscoveryFlags(opts *runserver.Options) error {
-	if opts.PoolName != "" && opts.EndpointSelector != nil {
-		return errors.New("pool-name and endpoint-selector cannot both be set")
-	}
-	if opts.PoolName == "" && opts.EndpointSelector == nil {
-		return errors.New("either pool-name or endpoint-selector must be set")
-	}
-	if opts.ObjectivesFile != "" {
-		return errObjectivesFileRequiresFileDiscovery
-	}
-	return nil
-}
-
-func extractGKNN(poolName, poolGroup, poolNamespace string, endpointSelector labels.Selector) (*common.GKNN, error) {
-	if poolName != "" {
-		resolvedPoolNamespace := resolvePoolNamespace(poolNamespace)
-		poolNamespacedName := types.NamespacedName{
-			Name:      poolName,
-			Namespace: resolvedPoolNamespace,
-		}
-		poolGroupKind := schema.GroupKind{
-			Group: poolGroup,
-			Kind:  "InferencePool",
-		}
-		return &common.GKNN{
-			NamespacedName: poolNamespacedName,
-			GroupKind:      poolGroupKind,
-		}, nil
-	}
-
-	if endpointSelector != nil {
-		return eppWorkloadGKNN(poolNamespace)
-	}
-	return nil, errors.New("can't construct gknn as both pool-name and endpoint-selector are missing")
-}
-
-// eppWorkloadGKNN identifies the EPP by its own Deployment or StatefulSet,
-// whose name is derived from the POD_NAME environment variable. Discovery that
-// serves no InferencePool uses it, so the leader election lease, metrics and
-// flow control scope use the name of the EPP workload.
-func eppWorkloadGKNN(poolNamespace string) (*common.GKNN, error) {
-	eppPodNameEnv := os.Getenv("POD_NAME")
-	if eppPodNameEnv == "" {
-		return nil, errors.New("failed to get environment variable POD_NAME; set --pool-name to name the EPP")
-	}
-	eppName, kind, err := extractWorkloadName(eppPodNameEnv)
-	if err != nil {
-		return nil, fmt.Errorf("%w; set --pool-name to name the EPP", err)
-	}
-	return &common.GKNN{
-		NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: eppName},
-		GroupKind:      kind,
-	}, nil
-}
-
-// pluginDiscoveryGKNN identifies the EPP when a configured discovery plugin
-// supplies the endpoints. No InferencePool is read: --pool-name, when set, is a
-// logical name, as in file-discovery mode, so that replicas of different
-// workloads (such as a blue-green pair) share one name. Otherwise the name of
-// the EPP's Deployment or StatefulSet is derived from POD_NAME.
-func pluginDiscoveryGKNN(poolName, poolNamespace string) (*common.GKNN, error) {
-	if poolName != "" {
-		return &common.GKNN{
-			NamespacedName: types.NamespacedName{Namespace: resolvePoolNamespace(poolNamespace), Name: poolName},
-		}, nil
-	}
-	return eppWorkloadGKNN(poolNamespace)
-}
-
-func resolvePoolNamespace(poolNamespace string) string {
-	if poolNamespace != "" {
-		return poolNamespace
-	}
-	if nsEnv := os.Getenv("NAMESPACE"); nsEnv != "" {
-		return nsEnv
-	}
-	return runserver.DefaultPoolNamespace
-}
-
-// resolveDiscovery returns the discovery plugin identified by
-// rawConfig.DataLayer.Discovery.Endpoints.PluginRef. The plugin is expected to
-// have already been instantiated and registered in r.PluginHandle by
-// parseConfigurationPhaseTwo; this function only looks it up and verifies its
-// type, so the loader-created instance (with its real Handle wired in) is the
-// one the runner drives.
-func (r *Runner) resolveDiscovery(rawConfig *configapiv1.EndpointPickerConfig) (fwkdl.EndpointDiscovery, error) {
-	ref := rawConfig.DataLayer.Discovery.Endpoints.PluginRef
-	p := r.PluginHandle.Plugin(ref)
-	if p == nil {
-		return nil, fmt.Errorf("discovery: no plugin found with name %q", ref)
-	}
-	disc, ok := p.(fwkdl.EndpointDiscovery)
-	if !ok {
-		return nil, fmt.Errorf("discovery: plugin %q does not implement EndpointDiscovery", ref)
-	}
-	return disc, nil
-}
-
 // setupPeerDiscovery runs the PeerDiscovery plugin referenced by
 // rawConfig.DataLayer.Discovery.Peers, when set, as a manager runnable on
 // every replica. See peerDiscoveryRunner.
 func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string) error {
-	run, err := r.peerDiscoveryRunner(rawConfig, poolNamespace, runModeK8s)
+	run, err := r.peerDiscoveryRunner(rawConfig, poolNamespace, engine.RunModeK8s)
 	if err != nil || run == nil {
 		return err
 	}
@@ -1466,7 +912,7 @@ func (r *Runner) setupPeerDiscovery(mgr ctrl.Manager, rawConfig *configapiv1.End
 // consumes them. A syncer that consumes them fails setup without it, since it
 // would never exchange state. The plugin is expected to have been
 // instantiated and registered in r.PluginHandle by parseConfigurationPhaseTwo.
-func (r *Runner) peerDiscoveryRunner(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, mode runMode) (func(context.Context) error, error) {
+func (r *Runner) peerDiscoveryRunner(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, mode engine.RunMode) (func(context.Context) error, error) {
 	disc, err := r.resolvePeerDiscovery(rawConfig, poolNamespace, mode)
 	if err != nil || disc == nil {
 		return nil, err
@@ -1486,7 +932,7 @@ func (r *Runner) peerDiscoveryRunner(rawConfig *configapiv1.EndpointPickerConfig
 // syncer consumes them, or when the reference names no plugin, a plugin that
 // is not a PeerDiscovery, or a k8s-peer-discovery plugin outside poolNamespace
 // or in file-discovery mode.
-func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, mode runMode) (fwkdl.PeerDiscovery, error) {
+func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, mode engine.RunMode) (fwkdl.PeerDiscovery, error) {
 	dl := rawConfig.DataLayer
 	if dl == nil || dl.Discovery == nil || dl.Discovery.Peers == nil {
 		for _, syncer := range r.crossReplicaSyncers() {
@@ -1508,7 +954,7 @@ func (r *Runner) resolvePeerDiscovery(rawConfig *configapiv1.EndpointPickerConfi
 		return nil, fmt.Errorf("peerDiscovery: plugin %q does not implement PeerDiscovery", ref)
 	}
 	k8sPeers, isK8sPeers := p.(*k8speer.Plugin)
-	if isK8sPeers && mode != runModeK8s {
+	if isK8sPeers && mode != engine.RunModeK8s {
 		// File mode has no controller manager, so the Pod notification source that feeds
 		// k8s-peer-discovery never binds. Blocked until the source can bind in file mode.
 		return nil, fmt.Errorf("peerDiscovery: plugin %q (k8s-peer-discovery) needs the Kubernetes Pod notification source, which file-discovery mode does not run", ref)
@@ -1660,18 +1106,18 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	source, mode, err := selectDiscovery(opts, rawConfig)
+	source, mode, err := engine.SelectDiscovery(&opts.Config, rawConfig)
 	if err != nil {
 		return err
 	}
 
-	namespace := resolvePoolNamespace(opts.PoolNamespace)
+	namespace := engine.ResolvePoolNamespace(opts.PoolNamespace)
 	pool := datalayer.NewEndpointPool(namespace, "epp")
 	ds := datastore.NewDatastore(ctx, r.setupMetricsCollection(opts)).WithEndpointPool(pool)
-	if _, err := loadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
+	if _, err := engine.LoadObjectivesFile(opts.ObjectivesFile, ds); err != nil {
 		return err
 	}
-	if mode == runModeK8s && source != discoverySourceConfig {
+	if mode == engine.RunModeK8s && source != engine.DiscoverySourceConfig {
 		// Without a configured Kubernetes discovery plugin, setup adds the
 		// built-in one to the handle before Configure, where it registers its
 		// notification sources, so validate the data layer with it too. Use a
@@ -1681,19 +1127,19 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 			NamespacedName: types.NamespacedName{Namespace: namespace, Name: "epp"},
 			GroupKind:      schema.GroupKind{Group: opts.PoolGroup, Kind: "InferencePool"},
 		}
-		r.endpointDiscovery = newKubernetesDiscoveryForGKNN(source, gknn)
+		r.endpointDiscovery = engine.NewKubernetesDiscoveryForGKNN(source, gknn)
 	}
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	if err != nil {
 		return err
 	}
 	var configuredDisc fwkdl.EndpointDiscovery
-	if source == discoverySourceConfig {
-		if configuredDisc, err = r.resolveDiscovery(rawConfig); err != nil {
+	if source == engine.DiscoverySourceConfig {
+		if configuredDisc, err = engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig); err != nil {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
 	}
-	if _, err := r.resolvePeerDiscovery(rawConfig, resolvePoolNamespace(opts.PoolNamespace), mode); err != nil {
+	if _, err := r.resolvePeerDiscovery(rawConfig, engine.ResolvePoolNamespace(opts.PoolNamespace), mode); err != nil {
 		return err
 	}
 	if err := fwkplugin.ValidatePluginStability(r.PluginHandle, opts.AllowExperimentalPlugins); err != nil {
@@ -1702,8 +1148,8 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	if err := r.configureDatalayer(eppConfig.DataConfig); err != nil {
 		return fmt.Errorf("failed to configure datalayer: %w", err)
 	}
-	if mode == runModeK8s && configuredDisc != nil {
-		if err := r.checkKubernetesDiscoveryNotificationSource(configuredDisc); err != nil {
+	if mode == engine.RunModeK8s && configuredDisc != nil {
+		if err := engine.CheckKubernetesDiscoveryNotificationSource(r.dlRuntime, configuredDisc); err != nil {
 			return err
 		}
 	}
@@ -1713,19 +1159,7 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 	return nil
 }
 
-// checkKubernetesDiscoveryNotificationSource fails for a configured
-// Kubernetes-backed discovery plugin that registers no notification source,
-// which would otherwise never become ready. It runs after dlRuntime.Configure,
-// in both setup and validateConfig.
-func (r *Runner) checkKubernetesDiscoveryNotificationSource(disc fwkdl.EndpointDiscovery) error {
-	if r.dlRuntime.HasNotificationExtractor(disc.TypedName()) {
-		return nil
-	}
-	return fmt.Errorf("discovery plugin %s is registered as Kubernetes-backed but registers no notification source; "+
-		"it must implement datalayer.Registrant and register a k8s-notification-source extractor", disc.TypedName())
-}
-
-// runWithFileDiscovery runs the EPP in runModeNonK8s: it builds the EPP
+// runWithFileDiscovery runs the EPP in engine.RunModeNonK8s: it builds the EPP
 // server stack without a Kubernetes cluster or controller manager and runs the
 // configured discovery plugin in a runnable group.
 // SIGTERM starts GracefulStop immediately, without a DrainTimeout window or
@@ -1746,14 +1180,14 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	epf := r.setupMetricsCollection(opts)
 
-	namespace := resolvePoolNamespace(opts.PoolNamespace)
+	namespace := engine.ResolvePoolNamespace(opts.PoolNamespace)
 	poolName := opts.PoolName
 	if poolName == "" {
 		poolName = "epp"
 	}
 	pool := datalayer.NewEndpointPool(namespace, poolName)
 	ds := datastore.NewDatastore(r.servingCtx, epf).WithEndpointPool(pool)
-	objectivePriorities, err := loadObjectivesFile(opts.ObjectivesFile, ds)
+	objectivePriorities, err := engine.LoadObjectivesFile(opts.ObjectivesFile, ds)
 	if err != nil {
 		return fmt.Errorf("failed to load objectives file %q: %w", opts.ObjectivesFile, err)
 	}
@@ -1766,9 +1200,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// --pool-namespace explicitly for their environment.
 	if opts.PoolNamespace == "" && os.Getenv("NAMESPACE") == "" {
 		setupLog.Info("file-discovery mode: pool namespace defaulted to "+
-			runserver.DefaultPoolNamespace+"; pass --pool-namespace to label "+
+			engine.DefaultPoolNamespace+"; pass --pool-namespace to label "+
 			"metrics and logs for your environment",
-			"namespace", runserver.DefaultPoolNamespace)
+			"namespace", engine.DefaultPoolNamespace)
 	}
 
 	// File mode runs without a controller manager, so several Kubernetes-only
@@ -1792,11 +1226,11 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return err
 	}
 
-	disc, err := r.resolveDiscovery(rawConfig)
+	disc, err := engine.ResolveEndpointDiscovery(r.PluginHandle, rawConfig)
 	if err != nil {
 		return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 	}
-	runPeerDiscovery, err := r.peerDiscoveryRunner(rawConfig, namespace, runModeNonK8s)
+	runPeerDiscovery, err := r.peerDiscoveryRunner(rawConfig, namespace, engine.RunModeNonK8s)
 	if err != nil {
 		return err
 	}
@@ -1820,8 +1254,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// runner's band control plane is read only by SetupWithManager, which this
 	// mode never calls, and NewControllerConfig(false) starts no
 	// InferenceObjective reconciler, so nothing updates the bands at runtime.
-	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		runserver.NewControllerConfig(false), objectivePriorities)
+	pluginCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
+	engineCheckers := append(slices.Clone(pluginCheckers), engine.DiscoveryReadiness{EndpointDiscovery: disc})
+	serverRunner, _ := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
+		controller.NewControllerConfig(false), objectivePriorities, engineCheckers, engine.EndpointsAPIReady(ds, disc, true))
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
@@ -1844,9 +1280,14 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		isLeader:              isLeader,
 		leaderElectionEnabled: false,
 		supporters:            r.appProtocolSupporters(),
-		readinessCheckers: append(pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
+		readinessCheckers: append(slices.Clone(pluginCheckers),
 			extProcReadiness{serverRunner}),
 	})
+
+	// Before discovery adds endpoints, as dlRuntime.Start does in Kubernetes mode.
+	if err := r.dlRuntime.StartPollingSources(r.servingCtx); err != nil {
+		return err
+	}
 
 	g := newRunnableGroup()
 	if opts.WatchConfigFile {
@@ -1885,16 +1326,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	g.Add("metrics", func(ctx context.Context) error {
 		var endpointsAPI http.Handler
 		if opts.EnableEndpointsAPI {
-			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, func() bool {
-				select {
-				case <-disc.Ready():
-					return true
-				default:
-					return false
-				}
-			})
+			endpointsAPI = serverRunner.Engine.AdminHandlers()[engine.EndpointsAPIPath]
 		}
-		return serveMetrics(ctx, opts.MetricsPort, opts.EnablePprof, r.PluginHandle, endpointsAPI)
+		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
 	// A canceled context is the normal shutdown. Any other error ends the
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
@@ -1915,6 +1349,18 @@ func (r *Runner) runFileDiscovery(ctx context.Context, opts *runserver.Options, 
 	return err
 }
 
+func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers map[string]http.Handler, enableEndpointsAPI bool) error {
+	for _, path := range slices.Sorted(maps.Keys(handlers)) {
+		if path == engine.EndpointsAPIPath && !enableEndpointsAPI {
+			continue
+		}
+		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
+			return fmt.Errorf("register admin handler %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
 // metricsShutdownTimeout bounds graceful shutdown of the metrics server so a
 // scraper holding a connection at process exit cannot block termination.
 const metricsShutdownTimeout = 5 * time.Second
@@ -1925,8 +1371,8 @@ const metricsShutdownTimeout = 5 * time.Second
 // pkg/epp/metrics.Register), not the prometheus default registry. The handler
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
-// endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
-func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
+// endpointsAPI is served at engine.EndpointsAPIPath when non-nil.
+func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	if enablePprof {
@@ -1934,11 +1380,11 @@ func serveMetrics(ctx context.Context, port uint16, enablePprof bool, plugins fw
 			mux.Handle(path, h)
 		}
 	}
-	mux.Handle(runserver.PluginStateDebugPath, runserver.NewPluginStateDebugHandler(plugins))
+	mux.Handle(engine.PluginStateDebugPath, engine.NewPluginStateDebugHandler(plugins))
 	if endpointsAPI != nil {
-		mux.Handle(runserver.EndpointsAPIPath, endpointsAPI)
+		mux.Handle(engine.EndpointsAPIPath, endpointsAPI)
 	}
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsShutdownTimeout)

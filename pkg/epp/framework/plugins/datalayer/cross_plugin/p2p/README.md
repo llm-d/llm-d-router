@@ -156,7 +156,8 @@ This synchronization does not implement an atomic cluster-wide admission quota.
 every replica writes through and so no linearizable request-level value. EPP
 fails at startup when a configured plugin requires `GetOrSet`. For
 `disaggregatedset-rollout-screener` with revision gating active, set
-`disableCoordination: true`.
+`disableCoordination: true` for sequential P/D, or `localCoordination: true`
+when one process handles every request of a logical request.
 
 ## Deployment
 
