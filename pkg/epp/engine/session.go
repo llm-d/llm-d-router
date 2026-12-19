@@ -25,9 +25,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -94,8 +96,29 @@ var (
 			Union(request.OutputInjectionHeaders).
 			Union(request.InternalRoutingHeaders).
 			Union(request.TracePropagationHeaders)
-	eppOwnedHeaderList = sets.List(eppOwnedHeaders)
+	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
+	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
+
+	serverSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	sessionTracerCache  atomic.Pointer[cachedTracer]
 )
+
+type cachedTracer struct {
+	provider trace.TracerProvider
+	tracer   trace.Tracer
+}
+
+func sessionTracer() trace.Tracer {
+	provider := otel.GetTracerProvider()
+	if cached := sessionTracerCache.Load(); cached != nil && cached.provider == provider {
+		return cached.tracer
+	}
+	tracer := tracing.Tracer(tracerScope)
+	if provider != nil && reflect.TypeOf(provider).Comparable() {
+		sessionTracerCache.Store(&cachedTracer{provider: provider, tracer: tracer})
+	}
+	return tracer
+}
 
 // Director drives request scheduling and response lifecycle hooks.
 type Director interface {
@@ -225,12 +248,17 @@ type ResponseHeaderAction struct {
 type Session struct {
 	requestcontrol.RequestContext
 
+	// Inline backing structs keep NewSession to one heap allocation.
+	req  requestcontrol.Request
+	resp requestcontrol.Response
+
 	deps SessionDeps
 
 	ctx         context.Context
 	cancelCause context.CancelCauseFunc
 	baseCtx     context.Context
 	callCtx     context.Context
+	logger      logr.Logger
 	span        trace.Span
 
 	xRequestID string
@@ -305,19 +333,18 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 	if deps.EvictionLookup != nil {
 		sessCtx, cancelCause = context.WithCancelCause(ctx)
 	}
-	return &Session{
+	s := &Session{
 		RequestContext: requestcontrol.RequestContext{
 			EmitEndpointScores: deps.EmitEndpointScores,
-			Request: &requestcontrol.Request{
-				Metadata: make(map[string]any),
-			},
-			Response: &requestcontrol.Response{},
 		},
 		deps:        deps,
 		ctx:         sessCtx,
 		cancelCause: cancelCause,
 		apiSurface:  reqcommon.APISurfaceUnknown,
 	}
+	s.Request = &s.req
+	s.Response = &s.resp
+	return s
 }
 
 // Context returns the session context. The engine cancels it on eviction or Close.
@@ -330,6 +357,15 @@ func (s *Session) Context() context.Context {
 // OnRequestHeaders rather than the eviction-cancellable session context.
 func (s *Session) CallContext() context.Context {
 	return s.callCtx
+}
+
+// Logger returns the request-scoped logger enriched by OnRequestHeaders,
+// or logr.Discard() before headers are processed.
+func (s *Session) Logger() logr.Logger {
+	if s.logger.GetSink() != nil {
+		return s.logger
+	}
+	return logr.Discard()
 }
 
 // APIType classifies the request by its path. A request rejected before its
@@ -418,11 +454,29 @@ func (s *Session) activeContext(ctx context.Context) context.Context {
 }
 
 func (s *Session) sessionLogger(ctx context.Context) logr.Logger {
+	if s.logger.GetSink() != nil {
+		return s.logger
+	}
 	if s.callCtx != nil {
 		return log.FromContext(s.callCtx)
 	}
 	if ctx != nil {
 		return log.FromContext(ctx)
+	}
+	return logr.Discard()
+}
+
+func (s *Session) loggerFor(ctx context.Context) logr.Logger {
+	if s.logger.GetSink() != nil && (ctx == nil || ctx == s.callCtx || ctx == s.baseCtx) {
+		return s.logger
+	}
+	if ctx != nil {
+		logger := log.FromContext(ctx)
+		if s.logger.GetSink() == nil && (s.baseCtx == nil || ctx == s.baseCtx) {
+			s.baseCtx = ctx
+			s.logger = logger
+		}
+		return logger
 	}
 	return logr.Discard()
 }
@@ -483,16 +537,30 @@ func hasTraceHeader(headers map[string]string) bool {
 
 func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 	if s.Request == nil {
-		s.Request = &requestcontrol.Request{Metadata: make(map[string]any)}
+		s.Request = &s.req
 	}
 	if len(s.Request.Headers) == 0 {
-		s.Request.Headers = make(map[string]string, len(in.Headers)+2)
-	}
-	for k, v := range in.Headers {
-		if request.InternalRoutingHeaders.Has(k) {
-			continue
+		if len(in.Headers) > len(internalRoutingHeaderList) {
+			s.Request.Headers = maps.Clone(in.Headers)
+			for _, k := range internalRoutingHeaderList {
+				delete(s.Request.Headers, k)
+			}
+		} else {
+			s.Request.Headers = make(map[string]string, len(in.Headers))
+			for k, v := range in.Headers {
+				if request.InternalRoutingHeaders.Has(k) {
+					continue
+				}
+				s.Request.Headers[k] = v
+			}
 		}
-		s.Request.Headers[k] = v
+	} else {
+		for k, v := range in.Headers {
+			if request.InternalRoutingHeaders.Has(k) {
+				continue
+			}
+			s.Request.Headers[k] = v
+		}
 	}
 	if in.Method != "" && s.Request.Headers[":method"] == "" {
 		s.Request.Headers[":method"] = in.Method
@@ -544,11 +612,11 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	fairnessID, _ := metadata.GetLowerCaseHeaderValue(s.Request.Headers, metadata.FlowFairnessIDKey)
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
 
-	spanKind := s.deps.SpanKind
-	if spanKind == 0 {
-		spanKind = trace.SpanKindServer
+	spanOpts := serverSpanStartOpts
+	if s.deps.SpanKind != 0 && s.deps.SpanKind != trace.SpanKindServer {
+		spanOpts = []trace.SpanStartOption{trace.WithSpanKind(s.deps.SpanKind)}
 	}
-	ctx, span := tracing.Tracer(tracerScope).Start(ctx, "request", trace.WithSpanKind(spanKind))
+	ctx, span := sessionTracer().Start(ctx, "request", spanOpts...)
 	if span.IsRecording() {
 		// Baggage attributes go first so a client cannot replace an attribute the EPP sets.
 		if attrs := baggageAttributes(ctx, s.deps.TraceBaggageKeys); len(attrs) > 0 {
@@ -557,10 +625,13 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 		span.SetAttributes(semconv.LLMDEPPAPISurface(s.apiSurface.String()))
 		tracing.AttributeRequest(ctx, span)
 	}
-	ctx = tracing.LoggerWithSpanContext(ctx, span)
-	logger = log.FromContext(ctx)
+	if enrichedCtx := tracing.LoggerWithSpanContext(ctx, span); enrichedCtx != ctx {
+		ctx = enrichedCtx
+		logger = log.FromContext(ctx)
+	}
 	s.baseCtx = origCtx
 	s.callCtx = ctx
+	s.logger = logger
 	s.span = span
 	logger.V(logutil.DEFAULT).Info("EPP received request")
 
@@ -574,14 +645,6 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 		s.recordRequestProcessing()
 	}
 	return action, nil
-}
-
-// HandleRequestHeadersWithoutSpan validates and routes request headers without
-// initializing a request span or generating an x-request-id.
-func (s *Session) HandleRequestHeadersWithoutSpan(ctx context.Context, in RequestHeadersInput) (HeaderAction, error) {
-	s.RequestReceivedTimestamp = time.Now()
-	s.populateRequestHeaders(in)
-	return s.routeRequestHeaders(ctx, in)
 }
 
 func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInput) (HeaderAction, error) {
@@ -635,7 +698,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 	}
 
 	if !in.HasBody {
-		decision, err := s.FallbackToRandomEndpoint(ctx, 0)
+		decision, err := s.fallbackToRandomEndpoint(ctx)
 		if err != nil {
 			return HeaderAction{}, err
 		}
@@ -700,8 +763,8 @@ func (s *Session) websocketUpgradeModel() string {
 	return parsed.Query().Get("model")
 }
 
-// FallbackToRandomEndpoint selects a random endpoint and builds a routing decision.
-func (s *Session) FallbackToRandomEndpoint(ctx context.Context, requestSize int) (RoutingDecision, error) {
+// fallbackToRandomEndpoint selects a random endpoint and builds a routing decision.
+func (s *Session) fallbackToRandomEndpoint(ctx context.Context) (RoutingDecision, error) {
 	endpoint := s.deps.Director.GetRandomEndpoint()
 	if endpoint == nil {
 		return RoutingDecision{}, errcommon.Error{
@@ -711,7 +774,7 @@ func (s *Session) FallbackToRandomEndpoint(ctx context.Context, requestSize int)
 		}
 	}
 	if s.Request == nil {
-		s.Request = &requestcontrol.Request{}
+		s.Request = &s.req
 	}
 	if endpoint.RankByHeader {
 		if s.Request.Headers == nil {
@@ -720,7 +783,7 @@ func (s *Session) FallbackToRandomEndpoint(ctx context.Context, requestSize int)
 		s.Request.Headers[routing.DataParallelRankHeader] = strconv.Itoa(endpoint.RankIndex)
 	}
 	s.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
-	s.RequestSize = requestSize
+	s.RequestSize = 0
 	decision := s.buildRoutingDecision(s.activeContext(ctx), endpoint, nil, false)
 	s.inboundReqHeaders = nil
 	s.inboundReqDuplicates = nil
@@ -895,10 +958,10 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 		Kind:                   DecisionRoute,
 		Targets:                s.routingTargets(targetPod),
 		EndpointScores:         endpointScores,
-		HeaderMutations:        s.BuildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
+		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
 		SkipResponseProcessing: skipResponse,
-		DynamicMetadata:        s.BuildRequestDynamicMetadata(),
+		DynamicMetadata:        s.buildRequestDynamicMetadata(),
 	}
 }
 
@@ -931,18 +994,16 @@ func (s *Session) routingTargets(targetPod *fwkdl.EndpointMetadata) []EndpointTa
 	return nil
 }
 
-// BuildRequestHeaderMutations computes the request header additions and removals
+// buildRequestHeaderMutations computes the request header additions and removals
 // relative to the given inbound request header snapshot.
-func (s *Session) BuildRequestHeaderMutations(ctx context.Context, inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
+func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
 	set := make(map[string]string, 4)
 	set[metadata.DestinationEndpointKey] = s.TargetEndpoint
 	if s.RequestSize > 0 {
 		set["Content-Length"] = strconv.Itoa(s.RequestSize)
 	}
 
-	traceHeaders := make(map[string]string)
-	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(traceHeaders))
-	maps.Copy(set, traceHeaders)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.MapCarrier(set))
 
 	if id, source, ok := tracing.AttributionHandoff(ctx); ok {
 		set[tracing.FairnessIDHandoffHeader] = id
@@ -969,9 +1030,9 @@ func (s *Session) BuildRequestHeaderMutations(ctx context.Context, inbound map[s
 	}
 }
 
-// BuildRequestDynamicMetadata constructs the envoy.lb dynamic metadata struct
+// buildRequestDynamicMetadata constructs the envoy.lb dynamic metadata struct
 // merged with any Response.DynamicMetadata fields set by request-phase plugins.
-func (s *Session) BuildRequestDynamicMetadata() *structpb.Struct {
+func (s *Session) buildRequestDynamicMetadata() *structpb.Struct {
 	var endpointScores map[string]float64
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
@@ -1091,14 +1152,18 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	}
 
 	if s.Response == nil {
-		s.Response = &requestcontrol.Response{}
+		s.Response = &s.resp
 	}
-	if len(s.Response.Headers) == 0 {
-		s.Response.Headers = make(map[string]string, len(in.Headers)+1)
+	if len(s.Response.Headers) == 0 && len(in.Headers) > 0 {
+		s.Response.Headers = maps.Clone(in.Headers)
 	} else {
-		clear(s.Response.Headers)
+		if s.Response.Headers == nil {
+			s.Response.Headers = make(map[string]string, len(in.Headers))
+		} else {
+			clear(s.Response.Headers)
+		}
+		maps.Copy(s.Response.Headers, in.Headers)
 	}
-	maps.Copy(s.Response.Headers, in.Headers)
 	if in.StatusCode != 0 && s.Response.Headers[reqcommon.PseudoHeaderStatus] == "" {
 		s.Response.Headers[reqcommon.PseudoHeaderStatus] = strconv.Itoa(in.StatusCode)
 	}
@@ -1139,7 +1204,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	}
 
 	s.apply(s.deps.Director.HandleResponseHeader(ctx, &s.RequestContext))
-	mutations := s.BuildResponseHeaderMutations(s.inboundRespHeaders, s.inboundRespDuplicates)
+	mutations := s.buildResponseHeaderMutations(s.inboundRespHeaders, s.inboundRespDuplicates)
 	s.inboundRespHeaders = nil
 	s.inboundRespDuplicates = nil
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
@@ -1161,16 +1226,16 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
 		s.ResponseCompleteTimestamp = respHeadersReceivedAt
-		s.HandleResponseBody(ctx, nil, true)
+		s.handleResponseBodyAt(ctx, nil, true, respHeadersReceivedAt)
 		action.DynamicMetadata = s.Response.DynamicMetadata
 	}
 	s.responseProcessingDuration += time.Since(respHeadersReceivedAt)
 	return action
 }
 
-// BuildResponseHeaderMutations computes response header additions and removals
+// buildResponseHeaderMutations computes response header additions and removals
 // relative to the given inbound response header snapshot.
-func (s *Session) BuildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
+func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
 	set := make(map[string]string, 2)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
@@ -1210,10 +1275,10 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		respBodyStart := time.Now()
 		if endOfStream {
 			s.responseComplete = true
-			s.ResponseCompleteTimestamp = time.Now()
+			s.ResponseCompleteTimestamp = respBodyStart
 		}
 		s.observeToolCallingResponse(upstreamChunk, endOfStream, false)
-		s.HandleResponseBody(ctx, chunk, endOfStream)
+		s.handleResponseBodyAt(ctx, chunk, endOfStream, respBodyStart)
 		out := s.dropRequestedUsageFrame(upstreamChunk, endOfStream)
 		out = s.rewriteStreamedModelName(out, endOfStream)
 		s.responseProcessingDuration += time.Since(respBodyStart)
@@ -1228,7 +1293,7 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		if endOfStream {
 			s.responseComplete = true
 			s.ResponseCompleteTimestamp = respBodyStart
-			s.HandleResponseBody(ctx, nil, true)
+			s.handleResponseBodyAt(ctx, nil, true, respBodyStart)
 		}
 		s.responseProcessingDuration += time.Since(respBodyStart)
 		return chunk, s.Response.DynamicMetadata
@@ -1245,9 +1310,9 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 		}
 		start := time.Now()
 		s.responseComplete = true
-		s.ResponseCompleteTimestamp = time.Now()
+		s.ResponseCompleteTimestamp = start
 		s.observeToolCallingResponse(body, true, false)
-		s.HandleResponseBody(ctx, body, true)
+		s.handleResponseBodyAt(ctx, body, true, start)
 		body, _ = s.rewriteModelName(body)
 		if s.responseHeadersReceivedAt.IsZero() {
 			s.responseProcessingDuration += time.Since(start)
@@ -1268,26 +1333,29 @@ func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]stri
 	}
 }
 
-// HandleResponseBody parses response bytes, merges usage, records response
+// handleResponseBody parses response bytes, merges usage, records response
 // metrics on end-of-stream, and invokes Director.HandleResponseBody.
-func (s *Session) HandleResponseBody(ctx context.Context, responseBytes []byte, endOfStream bool) {
+func (s *Session) handleResponseBody(ctx context.Context, responseBytes []byte, endOfStream bool) {
+	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Now())
+}
+
+func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, now time.Time) {
 	if s.apiSurface == reqcommon.APISurfaceUnknown && !s.headersReceived && s.Request != nil {
 		if path := s.Request.Headers[":path"]; path != "" {
 			s.apiSurface = reqcommon.DetectAPISurface(path)
 		}
 	}
-	logger := log.FromContext(ctx)
+	logger := s.loggerFor(ctx)
 	if debug := logger.V(logutil.DEBUG); debug.Enabled() {
 		debug.Info("HandleResponseBody is triggered", "len(responseBytes)", len(responseBytes), "endOfStream", endOfStream)
 	}
 
 	s.ResponseSize += len(responseBytes)
 	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		s.FirstTokenTimestamp = time.Now()
+		s.FirstTokenTimestamp = now
 	}
 
 	if s.ModelServerStreaming && len(responseBytes) > 0 {
-		now := time.Now()
 		if !s.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
 			if itl >= 0 && s.itlObserver == nil {

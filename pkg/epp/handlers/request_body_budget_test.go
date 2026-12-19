@@ -253,17 +253,10 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		require.True(t, server.requestBodyBudget.TryReserve(1024))
 		defer server.requestBodyBudget.Release(1024)
 
-		reqCtx := &RequestContext{
-			RequestContext: requestcontrol.RequestContext{
-				Request:  &requestcontrol.Request{Headers: make(map[string]string), Metadata: make(map[string]any)},
-				Response: &requestcontrol.Response{Headers: make(map[string]string)},
-			},
-		}
-		headers := newRequestHeaders(map[string]string{
+		require.NoError(t, server.engine.CheckRequestBodyHeaderLimits(map[string]string{
 			":path":          reqcommon.PathCompletions,
 			"content-length": "0",
-		}).Request.(*extProcPb.ProcessingRequest_RequestHeaders)
-		require.NoError(t, server.HandleRequestHeaders(context.Background(), reqCtx, headers))
+		}))
 
 		// A peer that sends non-empty body bytes despite Content-Length: 0 is still rejected at chunk reservation.
 		stream := &replayProcessServer{
