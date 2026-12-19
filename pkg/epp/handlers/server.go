@@ -30,6 +30,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
@@ -76,10 +77,11 @@ type EvictChannelLookup interface {
 
 func NewStreamingServer(datastore Datastore, director Director, parserRegistry *parsing.ParserRegistry, maxPoolBufferSize int) *StreamingServer {
 	return &StreamingServer{
-		director:          director,
-		datastore:         datastore,
-		parserRegistry:    parserRegistry,
-		maxPoolBufferSize: maxPoolBufferSize,
+		director:                director,
+		datastore:               datastore,
+		parserRegistry:          parserRegistry,
+		maxPoolBufferSize:       maxPoolBufferSize,
+		requestIDResponseHeader: true,
 		bufferPool: sync.Pool{
 			New: func() any {
 				return new(bytes.Buffer)
@@ -113,6 +115,18 @@ func (s *StreamingServer) SetEmitEndpointScores(enabled bool) {
 // SetToolCallingTelemetryEnabled controls tool-specific request and response observations.
 func (s *StreamingServer) SetToolCallingTelemetryEnabled(enabled bool) {
 	s.toolCallingTelemetryEnabled = enabled
+}
+
+// SetRequestIDResponseHeader controls whether the response carries the resolved
+// request ID in reqcommon.RequestIDHeaderKey.
+func (s *StreamingServer) SetRequestIDResponseHeader(enabled bool) {
+	s.requestIDResponseHeader = enabled
+}
+
+// SetTraceparentResponseHeader controls whether the response carries the request
+// span's W3C trace context.
+func (s *StreamingServer) SetTraceparentResponseHeader(enabled bool) {
+	s.traceparentResponseHeader = enabled
 }
 
 // SetMaxRequestBodySize caps the request body in bytes. A larger body is answered with 413.
@@ -172,6 +186,12 @@ type StreamingServer struct {
 	// traceBaggageKeys allowlists the W3C Baggage entries recorded on the request
 	// span. Empty unless set via SetTraceBaggageKeys.
 	traceBaggageKeys []string
+	// requestIDResponseHeader returns the resolved request ID to the client, so a
+	// user can quote an ID that the EPP logs and spans also carry. On by default.
+	requestIDResponseHeader bool
+	// traceparentResponseHeader returns the request span's W3C trace context to the
+	// client. Off by default: it exposes trace IDs outside the cluster.
+	traceparentResponseHeader bool
 	// maxRequestBodySize caps the buffered request body in bytes; 0 disables the cap.
 	maxRequestBodySize int
 	requestBodyBudget  *requestBodyBudget
@@ -337,6 +357,13 @@ type RequestContext struct {
 	// RequestContext so metrics.Reset does not leave stale series references.
 	itlObserver                   prometheus.Observer
 	responseParserLatencyObserver prometheus.Observer
+
+	// correlationHeaders carry the request ID and the request span's trace
+	// context back to the client. Resolved once the root span starts, so every
+	// reply quotes the same values, including the ImmediateResponse paths that
+	// never reach generateResponseHeaders. Empty until then, and whenever
+	// neither header is enabled.
+	correlationHeaders []*configPb.HeaderValueOption
 
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
@@ -984,9 +1011,19 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				if attrs := baggageAttributes(ctx, s.traceBaggageKeys); len(attrs) > 0 {
 					span.SetAttributes(attrs...)
 				}
-				span.SetAttributes(semconv.LLMDEPPAPISurface(reqCtx.apiSurface.String()))
+				// The request ID is on the root span, not only the scheduling children,
+				// so searching it in a trace backend reaches the trace. It is the
+				// forwarded header value, which is what the children and the routing
+				// sidecar attribute.
+				span.SetAttributes(
+					semconv.LLMDEPPAPISurface(reqCtx.apiSurface.String()),
+					semconv.GenAIRequestID(requestID),
+				)
 				tracing.AttributeRequest(ctx, span)
 			}
+
+			// Both inputs are settled now, and every reply from here on quotes them.
+			reqCtx.correlationHeaders = s.correlationResponseHeaders(ctx, reqCtx)
 
 			// Tag every log line of this request with the trace it belongs to.
 			ctx = tracing.LoggerWithSpanContext(ctx, span)
@@ -1371,6 +1408,7 @@ func sendRequestError(ctx context.Context, srv extProcPb.ExternalProcessor_Proce
 	if err != nil {
 		return err
 	}
+	appendCorrelationHeaders(reqCtx, resp.GetImmediateResponse())
 	return sendImmediateResponse(ctx, srv, logger, resp)
 }
 
@@ -1597,6 +1635,7 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		if err != nil {
 			return err
 		}
+		appendCorrelationHeaders(r, resp.GetImmediateResponse())
 		return srv.Send(resp)
 	}
 
