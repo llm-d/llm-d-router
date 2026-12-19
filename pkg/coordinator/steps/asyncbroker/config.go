@@ -25,8 +25,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -88,10 +86,17 @@ type asyncRoute struct {
 // asyncMirroringConfig configures one asynchronous shadow traffic mirror target
 // on the async-broker step.
 type asyncMirroringConfig struct {
-	// RedisURL points at the Redis instance holding this shadow pool's
-	// llm-d-async queues. Must not point at the same Redis database as the
-	// primary broker or another mirror.
+	// RedisURL points at the Redis or Valkey instance (redis://, rediss://,
+	// valkey://, valkeys://) holding this shadow pool's llm-d-async queues.
+	// Must not point at the same database as the primary broker or another mirror.
 	RedisURL string `json:"redis_url"`
+	// RedisMode selects the topology: standalone (default), cluster, or sentinel.
+	RedisMode string `json:"redis_mode,omitempty"`
+	// RedisAddrs lists additional cluster seed nodes or sentinel addresses
+	// beyond the host in RedisURL.
+	RedisAddrs []string `json:"redis_addrs,omitempty"`
+	// RedisMasterName is the sentinel-monitored master (required in sentinel mode).
+	RedisMasterName string `json:"redis_master_name,omitempty"`
 	// Models optionally restricts this mirror to requests whose incoming model
 	// name is in this list (enabling multiple independent model A/B pairs behind
 	// one coordinator). Empty matches all models.
@@ -200,7 +205,16 @@ type asyncQuotaConfig struct {
 // asyncBrokerConfig is the async-broker step configuration, decoded from the
 // step's params block.
 type asyncBrokerConfig struct {
+	// RedisURL points at the primary Redis or Valkey broker (redis://,
+	// rediss://, valkey://, valkeys://).
 	RedisURL string `json:"redis_url"`
+	// RedisMode selects the topology: standalone (default), cluster, or sentinel.
+	RedisMode string `json:"redis_mode,omitempty"`
+	// RedisAddrs lists additional cluster seed nodes or sentinel addresses
+	// beyond the host in RedisURL.
+	RedisAddrs []string `json:"redis_addrs,omitempty"`
+	// RedisMasterName is the sentinel-monitored master (required in sentinel mode).
+	RedisMasterName string `json:"redis_master_name,omitempty"`
 
 	// ModeHeader selects the serving mode per request (default x-llm-d-async-mode).
 	ModeHeader string `json:"mode_header,omitempty"`
@@ -345,10 +359,16 @@ func (c *asyncBrokerConfig) validate() error {
 	if c.RedisURL == "" {
 		return errors.New("redis_url is required")
 	}
+	if err := validateRedisTopology("", c.RedisURL, c.RedisMode, c.RedisAddrs, c.RedisMasterName); err != nil {
+		return err
+	}
 	switch c.WakeupMode {
 	case "auto", "notify", "poll":
 	default:
 		return fmt.Errorf("wakeup_mode must be auto, notify, or poll, got %q", c.WakeupMode)
+	}
+	if c.WakeupMode == "notify" && normalizeRedisMode(c.RedisMode) == redisModeCluster {
+		return errors.New("wakeup_mode notify is not supported with redis_mode cluster; use auto or poll")
 	}
 	if c.FetchGraceSeconds != nil && *c.FetchGraceSeconds < 0 {
 		return fmt.Errorf("fetch_grace_seconds must not be negative, got %d", *c.FetchGraceSeconds)
@@ -367,12 +387,24 @@ func (c *asyncBrokerConfig) validate() error {
 			return fmt.Errorf("timeouts.%s: default_seconds %d exceeds max_seconds %d", mode, b.DefaultSeconds, b.MaxSeconds)
 		}
 	}
+	primaryCluster := normalizeRedisMode(c.RedisMode) == redisModeCluster
 	if c.Quota.WindowSeconds < 0 {
 		return fmt.Errorf("quota.window_seconds must not be negative, got %d", c.Quota.WindowSeconds)
 	}
 	for tenant, limit := range c.Quota.Limits {
 		if limit < 0 {
 			return fmt.Errorf("quota.limits.%s must not be negative, got %d", tenant, limit)
+		}
+		if primaryCluster {
+			counterKey := fmt.Sprintf("%s%s:%s", c.Quota.Prefix, c.Quota.Attribute, tenant)
+			if err := validateClusterSlotKey("quota.limits."+tenant, counterKey); err != nil {
+				return err
+			}
+		}
+	}
+	if primaryCluster && len(c.Quota.Limits) == 0 {
+		if err := validateClusterSlotKey("quota", c.Quota.Prefix+c.Quota.Attribute); err != nil {
+			return err
 		}
 	}
 	for _, h := range c.ForwardHeaders {
@@ -392,26 +424,46 @@ func (c *asyncBrokerConfig) validate() error {
 				return err
 			}
 		}
-		primaryEndpoint, err := redisEndpointKey(c.RedisURL)
+		primaryEndpoints, err := redisEndpointKeys(c.RedisURL, c.RedisMode, c.RedisAddrs, c.RedisMasterName)
 		if err != nil {
 			return fmt.Errorf("invalid redis_url: %w", err)
 		}
-		seenRedis := map[string]string{primaryEndpoint: "primary redis_url"}
+		seenRedis := make(map[string]string, len(primaryEndpoints))
+		for _, ep := range primaryEndpoints {
+			seenRedis[ep] = "primary redis_url"
+		}
+		evalCluster := c.evalTransportUsesCluster()
+		if evalCluster {
+			if err := validateClusterSlotKey("eval_queue", c.EvalQueue); err != nil {
+				return err
+			}
+		}
 		seenEvalQueues := map[string]string{c.EvalQueue: "eval_queue"}
+		var seenReadyLists map[string]string
+		if evalCluster {
+			seenReadyLists = map[string]string{evalReadyListKey(c.EvalQueue, true): "eval_queue"}
+		}
 		for i := range c.MirroringConfig {
 			m := &c.MirroringConfig[i]
 			prefix := fmt.Sprintf("mirroring_config[%d]", i)
 			if m.RedisURL == "" {
 				return fmt.Errorf("%s.redis_url is required", prefix)
 			}
-			shadowEndpoint, err := redisEndpointKey(m.RedisURL)
+			if err := validateRedisTopology(prefix+".", m.RedisURL, m.RedisMode, m.RedisAddrs, m.RedisMasterName); err != nil {
+				return err
+			}
+			shadowEndpoints, err := redisEndpointKeys(m.RedisURL, m.RedisMode, m.RedisAddrs, m.RedisMasterName)
 			if err != nil {
 				return fmt.Errorf("%s.redis_url: %w", prefix, err)
 			}
-			if other, dup := seenRedis[shadowEndpoint]; dup {
-				return fmt.Errorf("%s.redis_url must not share the same Redis database as %s (%s)", prefix, other, shadowEndpoint)
+			for _, ep := range shadowEndpoints {
+				if other, dup := seenRedis[ep]; dup {
+					return fmt.Errorf("%s.redis_url must not share the same Redis database as %s (%s)", prefix, other, ep)
+				}
 			}
-			seenRedis[shadowEndpoint] = prefix + ".redis_url"
+			for _, ep := range shadowEndpoints {
+				seenRedis[ep] = prefix + ".redis_url"
+			}
 
 			frac := m.trafficFraction()
 			if frac < 0 || frac > 1 || frac != frac {
@@ -420,10 +472,22 @@ func (c *asyncBrokerConfig) validate() error {
 			if m.TimeoutSeconds < 0 {
 				return fmt.Errorf("%s.timeout_seconds must not be negative, got %d", prefix, m.TimeoutSeconds)
 			}
+			if evalCluster {
+				if err := validateClusterSlotKey(prefix+".eval_queue", m.EvalQueue); err != nil {
+					return err
+				}
+			}
 			if other, dup := seenEvalQueues[m.EvalQueue]; dup {
 				return fmt.Errorf("%s.eval_queue must differ from %s, both are %q", prefix, other, m.EvalQueue)
 			}
 			seenEvalQueues[m.EvalQueue] = prefix + ".eval_queue"
+			if evalCluster {
+				readyKey := evalReadyListKey(m.EvalQueue, true)
+				if other, dup := seenReadyLists[readyKey]; dup {
+					return fmt.Errorf("%s.eval_queue ready list %q collides with %s in Redis cluster mode", prefix, readyKey, other)
+				}
+				seenReadyLists[readyKey] = prefix + ".eval_queue"
+			}
 			for idx, modelName := range m.Models {
 				if strings.TrimSpace(modelName) == "" {
 					return fmt.Errorf("%s.models[%d] must not be empty", prefix, idx)
@@ -439,15 +503,14 @@ func (c *asyncBrokerConfig) validate() error {
 	return nil
 }
 
-// redisEndpointKey normalizes a Redis URL into "<lower-addr>/<db>" so
-// validation can detect when primary and shadow brokers target the same Redis
-// database (where envelope-ID-derived active/cancel keys would collide).
-func redisEndpointKey(rawURL string) (string, error) {
-	opts, err := redis.ParseURL(rawURL)
-	if err != nil {
-		return "", err
+func (c *asyncBrokerConfig) evalTransportUsesCluster() bool {
+	if c.EvalTransport != nil && c.EvalTransport.Params != nil {
+		if rawURL, ok := c.EvalTransport.Params["redis_url"].(string); ok && rawURL != "" {
+			rawMode, _ := c.EvalTransport.Params["redis_mode"].(string)
+			return normalizeRedisMode(rawMode) == redisModeCluster
+		}
 	}
-	return fmt.Sprintf("%s/%d", strings.ToLower(opts.Addr), opts.DB), nil
+	return normalizeRedisMode(c.RedisMode) == redisModeCluster
 }
 
 // fetchGrace resolves the mailbox TTL applied after a delivered fetch, per

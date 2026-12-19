@@ -25,8 +25,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// evalTransportTypeRedis is the built-in Redis evaluation queue transport name.
-const evalTransportTypeRedis = "redis"
+// Built-in evaluation queue transport names. Valkey is wire-compatible with
+// Redis and uses the same transport implementation.
+const (
+	evalTransportTypeRedis  = "redis"
+	evalTransportTypeValkey = "valkey"
+)
 
 // evalTransport is the internal storage/queue transport backing durable
 // evaluation queues (eval:primary and eval:shadow*). Implementations must be
@@ -40,7 +44,7 @@ type evalTransport interface {
 }
 
 type evalTransportDeps struct {
-	primaryRedis *redis.Client
+	primaryRedis redis.UniversalClient
 	logger       logr.Logger
 }
 
@@ -61,10 +65,11 @@ func normalizeEvalTransportType(transportType string) string {
 
 func validateEvalTransportType(transportType string) error {
 	switch normalizeEvalTransportType(transportType) {
-	case evalTransportTypeRedis:
+	case evalTransportTypeRedis, evalTransportTypeValkey:
 		return nil
 	default:
-		return fmt.Errorf("unknown eval_transport.type %q (supported: %s)", transportType, evalTransportTypeRedis)
+		return fmt.Errorf("unknown eval_transport.type %q (supported: %s, %s)",
+			transportType, evalTransportTypeRedis, evalTransportTypeValkey)
 	}
 }
 
@@ -76,9 +81,10 @@ func newEvalTransport(cfg *evalTransportConfig, deps evalTransportDeps) (evalTra
 		params = cfg.Params
 	}
 	switch normalizeEvalTransportType(rawType) {
-	case evalTransportTypeRedis:
+	case evalTransportTypeRedis, evalTransportTypeValkey:
 		return newRedisEvalTransport(params, deps)
 	default:
-		return nil, fmt.Errorf("unknown eval_transport.type %q (supported: %s)", rawType, evalTransportTypeRedis)
+		return nil, fmt.Errorf("unknown eval_transport.type %q (supported: %s, %s)",
+			rawType, evalTransportTypeRedis, evalTransportTypeValkey)
 	}
 }
