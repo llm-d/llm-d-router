@@ -1601,6 +1601,114 @@ func TestHandleInference_StreamedRequestRecordsTTFTAtFirstChunk(t *testing.T) {
 	})
 }
 
+// ntpotStep answers a request after d, reporting outputTokens when it is
+// non-negative. A negative count stands for a response that reported none.
+func ntpotStep(d time.Duration, outputTokens int) stubStep {
+	return stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		time.Sleep(d)
+		if outputTokens >= 0 {
+			n := outputTokens
+			rc.OutputTokens = &n
+		}
+		_, _ = rc.ResponseWriter.Write([]byte(`{"id":"x"}`))
+		return nil
+	}}
+}
+
+func TestHandleInference_RecordsNTPOT(t *testing.T) {
+	tests := []struct {
+		name         string
+		body         string
+		elapsed      time.Duration
+		outputTokens int
+		wantCount    uint64
+		wantSum      float64
+	}{
+		{name: "non_streaming", body: `{"model":"m"}`, elapsed: 10 * time.Second, outputTokens: 5, wantCount: 1, wantSum: 2.0},
+		{name: "streaming", body: `{"model":"m","stream":true}`, elapsed: 10 * time.Second, outputTokens: 5, wantCount: 1, wantSum: 2.0},
+		{name: "one_output_token", body: `{"model":"m"}`, elapsed: 3 * time.Second, outputTokens: 1, wantCount: 1, wantSum: 3.0},
+		{name: "many_output_tokens", body: `{"model":"m"}`, elapsed: 8 * time.Second, outputTokens: 400, wantCount: 1, wantSum: 0.02},
+		// A request that generated nothing has no per-token latency, and a
+		// response that reported no count has nothing to divide by.
+		{name: "zero_output_tokens", body: `{"model":"m"}`, elapsed: 10 * time.Second, outputTokens: 0},
+		{name: "missing_usage", body: `{"model":"m"}`, elapsed: 10 * time.Second, outputTokens: -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step := ntpotStep(tc.elapsed, tc.outputTokens)
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+			require.NoError(t, err)
+
+			synctest.Test(t, func(t *testing.T) {
+				reg := newMetricsRegistry(t)
+				req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tc.body))
+				srv.handleInference(httptest.NewRecorder(), req)
+
+				labels := map[string]string{"model_name": "m"}
+				const name = "llm_d_coordinator_request_ntpot_seconds"
+				if tc.wantCount == 0 {
+					metricstest.RequireHistogramAbsent(t, reg, name, labels)
+					// The request itself is still timed.
+					require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_duration_seconds", labels))
+					return
+				}
+				require.Equal(t, tc.wantCount, histogramCount(t, reg, name, labels))
+				require.InDelta(t, tc.wantSum, histogramSum(t, reg, name, labels), 1e-9)
+				require.Equal(t, 1, seriesCount(t, reg, name), "one series, labelled like request_duration_seconds")
+			})
+		})
+	}
+}
+
+// A step that fails after reporting a count still ends one client request, so
+// the observation is made once and from the client's own elapsed time.
+func TestHandleInference_RecordsNTPOTOnceForAFailedRequest(t *testing.T) {
+	step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+		time.Sleep(4 * time.Second)
+		n := 2
+		rc.OutputTokens = &n
+		return errors.New("decode: connection reset")
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		reg := newMetricsRegistry(t)
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m"}`))
+		srv.handleInference(httptest.NewRecorder(), req)
+
+		labels := map[string]string{"model_name": "m"}
+		require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_ntpot_seconds", labels))
+		require.InDelta(t, 2.0, histogramSum(t, reg, "llm_d_coordinator_request_ntpot_seconds", labels), 1e-9)
+	})
+}
+
+// A client that goes away mid-generation never receives the final usage, so
+// the request is timed but reports no count to normalize by.
+func TestHandleInference_RecordsNoNTPOTWhenTheClientCancels(t *testing.T) {
+	step := stubStep{name: "decode", fn: func(ctx context.Context, _ *pipeline.RequestContext) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(nil, stubGatewayURL))
+	require.NoError(t, err)
+
+	reg := newMetricsRegistry(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m"}`)).WithContext(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleInference(httptest.NewRecorder(), req)
+	}()
+	cancel()
+	<-done
+
+	labels := map[string]string{"model_name": "m"}
+	metricstest.RequireHistogramAbsent(t, reg, "llm_d_coordinator_request_ntpot_seconds", labels)
+	require.Equal(t, uint64(1), histogramCount(t, reg, "llm_d_coordinator_request_duration_seconds", labels))
+}
+
 func TestHandleInference_RecordsNoTTFT(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1668,6 +1776,56 @@ func TestServeGRPC_RecordsTTFTForClientStreams(t *testing.T) {
 			srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
 
 			require.Equal(t, tc.wantSeries, seriesCount(t, reg, "llm_d_coordinator_request_ttft_seconds"))
+		})
+	}
+}
+
+// The gRPC ingress observes the metric on the same boundary as the HTTP one,
+// for both engines and whether or not the client streams.
+func TestServeGRPC_RecordsNTPOT(t *testing.T) {
+	tests := []struct {
+		name         string
+		path         string
+		request      proto.Message
+		outputTokens int
+		wantSeries   int
+	}{
+		{name: "vllm_generate_stream", path: vllmpb.Inference_GenerateStream_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, outputTokens: 4, wantSeries: 1},
+		{name: "vllm_generate_unary", path: vllmpb.Inference_Generate_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, outputTokens: 4, wantSeries: 1},
+		{name: "sglang_generate", path: sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)}, outputTokens: 4, wantSeries: 1},
+		{name: "no_reported_count", path: vllmpb.Inference_GenerateStream_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, outputTokens: -1},
+		{name: "zero_reported_count", path: vllmpb.Inference_GenerateStream_FullMethodName,
+			request: &vllmpb.GenerateRequest{}, outputTokens: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := stubStep{name: "decode", fn: func(_ context.Context, rc *pipeline.RequestContext) error {
+				if tc.outputTokens >= 0 {
+					n := tc.outputTokens
+					rc.OutputTokens = &n
+				}
+				_, _ = rc.ResponseWriter.Write([]byte{0, 0, 0, 0, 0})
+				return nil
+			}}
+			srv, err := New(config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
+			require.NoError(t, err)
+			body, err := grpcframe.MarshalProto(tc.request)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			srv.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			const name = "llm_d_coordinator_request_ntpot_seconds"
+			require.Equal(t, tc.wantSeries, seriesCount(t, reg, name))
+			if tc.wantSeries > 0 {
+				require.Equal(t, uint64(1), histogramCount(t, reg, name, nil), "one observation per client request")
+			}
 		})
 	}
 }

@@ -99,6 +99,7 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `request_error_total` | Counter | Failed requests; adds label `error_code`. |
 | `request_duration_seconds` | Histogram | End-to-end request latency; `GeneralLatencyBuckets` (5 ms to 1 h). |
 | `request_ttft_seconds` | Histogram | Time to first token of a streamed request; `GeneralLatencyBuckets` (5 ms to 1 h). |
+| `request_ntpot_seconds` | Histogram | Request latency per generated token; `NormalizedLatencyBuckets` (1 ms to 10 s). |
 | `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). |
 | `request_input_tokens` | Histogram | Prompt token count, recorded after the render step; `TokenCountBuckets` (1 to ~1 M). |
 | `request_running` | Gauge | Requests in flight. |
@@ -109,6 +110,11 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 *   It is recorded for a request with `stream: true`, a vLLM gRPC `GenerateStream` call, or an SGLang gRPC `Generate` call with `stream: true`, whose response has a 2xx status. SGLang's `Generate` streams its response on the wire for every request, so the request's `stream` field decides. A non-streamed request, an error response, and a stream that ends before its first body byte record no observation, so its count is below `request_total`.
 *   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
 *   It is observed when the request ends, together with `request_duration_seconds`.
+*   `request_ntpot_seconds` divides the same latency as `request_duration_seconds` by the number of tokens the response reported, which makes a long answer and a short one comparable. It shares its buckets with `llm_d_epp_request_ntpot_seconds`. The two cover different spans: the coordinator times the whole client request, the endpoint picker the decode pool's work.
+*   The token count comes from the response the worker sent: the `usage` block of an OpenAI-style response (`completion_tokens`, or `output_tokens` on `/v1/responses`), a vLLM frame's finish info, or an SGLang frame's meta info. The last count a response reports wins, so a stream that repeats its usage in every chunk is measured by its final figure.
+*   A response that carries no token count records no observation, and so does a response reporting zero generated tokens, which has no per-token latency. Both keep the count below `request_total`.
+*   A client that disconnects mid-stream records nothing: the count arrives with the response's final frame.
+*   A non-streamed response above 32 MiB is forwarded to the client in full but is not read for its usage block, so it records no observation.
 
 ### Pipeline step family
 

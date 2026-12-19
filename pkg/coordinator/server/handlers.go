@@ -83,7 +83,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 			coordmetrics.IncRequestErrorTotal(model, coordmetrics.ErrorCodeInternal)
 		}
 		coordmetrics.IncRequestTotal(model)
-		coordmetrics.RecordRequestDuration(model, time.Since(receivedAt))
+		elapsed := time.Since(receivedAt)
+		coordmetrics.RecordRequestDuration(model, elapsed)
 		if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
 			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
 		}
@@ -91,6 +92,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 		stepDuration := time.Duration(0)
 		if reqCtx != nil {
 			stepDuration = reqCtx.StepDuration
+			if reqCtx.OutputTokens != nil {
+				coordmetrics.RecordRequestNTPOT(model, elapsed, *reqCtx.OutputTokens)
+			}
 		}
 		coordmetrics.RecordOrchestrationOverhead(route, time.Since(receivedAt)-parseDuration-stepDuration)
 		coordmetrics.RecordResponseSize(stream, cw.BytesWritten())

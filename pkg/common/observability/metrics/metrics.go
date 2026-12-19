@@ -74,6 +74,16 @@ var GeneralLatencyBuckets = []float64{
 	1800, 2700, 3600,
 }
 
+// NormalizedLatencyBuckets is a per-output-token latency ladder from 1 ms to
+// 10 seconds. Normalized time per output token divides a request's latency by
+// the tokens it generated, so its range sits far below a request duration's
+// and GeneralLatencyBuckets resolves almost none of it. Every llm-d component
+// that emits a normalized-time-per-output-token histogram reuses it, so
+// quantiles taken from two components share bucket edges.
+var NormalizedLatencyBuckets = []float64{
+	0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0,
+}
+
 // RequestSizeBuckets is a request-body-size histogram ladder from 64 bytes
 // to 1 GiB. Every llm-d component that emits a request-size histogram
 // reuses it. Wide enough for multimodal bodies with inlined image data.

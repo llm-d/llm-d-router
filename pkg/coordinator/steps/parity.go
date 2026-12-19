@@ -122,20 +122,20 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 
 // parityResponseWriter returns the writer a leg's response is streamed
 // through, and the function that flushes whatever it buffered. Without a
-// prefill count and without a parity check the client gets the worker's bytes
-// untouched; with only a check the writer is a passthrough that reads usage on
-// the side.
+// prefill count the writer is a passthrough: it forwards the worker's bytes
+// unchanged and reads the usage blocks they carry on the side, for the output
+// token count and for the parity check when one is configured.
 func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
-	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
-		return reqCtx.ResponseWriter, func() error { return nil }
-	}
 	opts := usage.Options{
 		CachedTokens:       reqCtx.PrefillCachedTokens,
 		CreatedCacheTokens: reqCtx.PrefillCreatedCacheTokens,
 		DropUsageOnlyFrame: injected,
-	}
-	if check != nil {
-		opts.OnUsage = check.onUsage
+		OnUsage: func(block map[string]any) {
+			if check != nil {
+				check.onUsage(block)
+			}
+			observeOutputTokens(reqCtx, block)
+		},
 	}
 	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
 }
@@ -153,6 +153,7 @@ func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block
 	if check != nil {
 		check.onUsage(block)
 	}
+	observeOutputTokens(reqCtx, block)
 	if reqCtx.PrefillCachedTokens != nil {
 		usage.SetCachedTokens(block, *reqCtx.PrefillCachedTokens)
 	}
