@@ -90,6 +90,17 @@ func TestValidateConfig(t *testing.T) {
 
 	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
 
+	evictionConfig := func(enableFlowControlGate bool) string {
+		var sb strings.Builder
+		if enableFlowControlGate {
+			sb.WriteString(editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n"))
+		} else {
+			sb.WriteString(validateConfigBase)
+		}
+		sb.WriteString("flowControl:\n  enableEviction: true\n")
+		return sb.String()
+	}
+
 	tests := []struct {
 		name                string
 		configText          string
@@ -178,6 +189,63 @@ func TestValidateConfig(t *testing.T) {
 			configText: k8sDiscoveryConfig,
 			allowAlpha: true,
 		},
+		{
+			name:       "eviction_enabled_without_allow_experimental_plugins",
+			configText: evictionConfig(true),
+			poolName:   "epp",
+			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
+		{
+			name:       "eviction_enabled_with_allow_experimental_plugins",
+			configText: evictionConfig(true),
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name:       "eviction_enabled_with_flow_control_gate_off",
+			configText: evictionConfig(false),
+			poolName:   "epp",
+		},
+		{
+			name: "eviction_enabled_with_colliding_user_plugin_name",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: sheddable-eviction-filter
+  type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: sheddable-eviction-filter
+flowControl:
+  enableEviction: true
+`,
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name: "eviction_enabled_with_colliding_user_plugin_name_without_flag",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: sheddable-eviction-filter
+  type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: sheddable-eviction-filter
+flowControl:
+  enableEviction: true
+`,
+			poolName: "epp",
+			wantErr:  "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
 	}
 
 	for _, tc := range tests {
@@ -256,6 +324,17 @@ func TestRunValidateConfig(t *testing.T) {
 			name:       "endpointslice_discovery_with_leader_election_without_pool_name",
 			configText: kubernetesDiscoveryConfig(t),
 			args:       []string{"--allow-experimental-plugins", "--ha-enable-leader-election"},
+		},
+		{
+			name:       "eviction_enabled_without_allow_experimental_plugins",
+			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
+			args:       []string{"--pool-name=epp"},
+			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
+		{
+			name:       "eviction_enabled_with_allow_experimental_plugins",
+			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
+			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
 		},
 	}
 

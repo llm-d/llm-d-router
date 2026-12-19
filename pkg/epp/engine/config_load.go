@@ -241,6 +241,9 @@ func InstantiateConfig(
 	if err := datalayer.CreateMissingDataProducers(ctx, fwkplugin.DefaultProducerRegistry, fwkplugin.Registry, handle); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create missing data producers - %w", err)
 	}
+	if err := ensureEvictionPlugins(handle, cfg); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to create eviction plugins - %w", err)
+	}
 
 	// Add requestControl plugins.
 	rcCfg.AddPlugins(handle.GetAllPlugins()...)
