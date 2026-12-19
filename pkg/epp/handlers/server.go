@@ -207,8 +207,6 @@ type RequestContext struct {
 	// AnswerReason says why the EPP answers. It is the reason label of the
 	// deferred outcome on llm_d_epp_request_outcome_total.
 	AnswerReason string
-	// answered reports that the AnswerStatus response reached Envoy.
-	answered bool
 
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
@@ -235,19 +233,22 @@ type RequestContext struct {
 	// EmitEndpointScores controls whether the director populates TargetEndpointScores.
 	// StreamingServer copies it from emitEndpointScores. Off by default.
 	EmitEndpointScores bool
-	Request            *Request
-	Response           *Response
-	Parser             fwkrh.Parser
-	SchedulingRequest  *fwksched.InferenceRequest
+	// FlowControlAdmitted reports whether flow control processed this request. It gates emission of the
+	// FlowQueueDuration response header, distinguishing a genuine zero-wait dispatch from flow control
+	// not running.
+	FlowControlAdmitted bool
+	// ModelServerStreaming reports whether the model server answered with an event stream. The
+	// handler sets it.
+	ModelServerStreaming bool
+	Request              *Request
+	Response             *Response
+	Parser               fwkrh.Parser
+	SchedulingRequest    *fwksched.InferenceRequest
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.
 	TerminationCause fwkrh.TerminationCause
 
-	// FlowControlAdmitted reports whether flow control processed this request. It gates emission of the
-	// FlowQueueDuration response header, distinguishing a genuine zero-wait dispatch from flow control
-	// not running.
-	FlowControlAdmitted bool
 	// FlowControlQueueDuration is the wall-clock time the request spent in flow control admission
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
@@ -269,7 +270,6 @@ type RequestContext struct {
 	// ResponseSize is the number of response body bytes received from the model server so far.
 	// The handler sets it.
 	ResponseSize       int
-	responseComplete   bool
 	responseStatusCode string
 	// ResponseGRPCStatus is the grpc-status the response carried, in its
 	// headers for a trailers-only response or in its trailers otherwise. The
@@ -283,8 +283,6 @@ type RequestContext struct {
 	// plugins classify the request as they would a response with that status.
 	ResponseStreamErrorStatus int
 	runningRequestsGauge      prometheus.Gauge
-	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
-	bodyReceived bool
 
 	// disjointInput holds the input token buckets folded from the response chunks
 	// whose parser reports them separately; Usage.PromptTokens is their sum.
@@ -295,8 +293,7 @@ type RequestContext struct {
 	sampleCompletionTokens map[int]int
 
 	// sseLineCarry is the partial last SSE line of the previous response chunk.
-	sseLineCarry      []byte
-	sseLineDiscarding bool
+	sseLineCarry []byte
 	// sseSalvage scans the bytes of the oversized SSE line being dropped for
 	// its usage object, which is merged when the line ends.
 	sseSalvage *usageSalvager
@@ -319,21 +316,14 @@ type RequestContext struct {
 	// grpcFrameCarry holds trailing bytes of an incomplete gRPC frame across response chunks.
 	grpcFrameCarry         []byte
 	grpcFrameSkipRemaining uint64
-	grpcStreamCorrupted    bool
 
 	// modelNameRewriteCarry is the tail of the previous streamed response chunk that
 	// could be the start of a model-name occurrence split across chunks.
 	modelNameRewriteCarry []byte
 
-	toolCallingSurface             reqcommon.APIType
-	toolCallingRequest             bool
-	toolCallingResponseEventStream bool
-	toolCallingUpstreamDetector    *toolcalling.ResponseDetector
-	toolCallingForwardedDetector   *toolcalling.ResponseDetector
-	toolCallingUpstreamPresent     bool
-	toolCallingForwardedPresent    bool
-	toolCallingForwardedComplete   bool
-	toolCallingResponseRecorded    bool
+	toolCallingSurface           reqcommon.APIType
+	toolCallingUpstreamDetector  *toolcalling.ResponseDetector
+	toolCallingForwardedDetector *toolcalling.ResponseDetector
 
 	// responseProcessingDuration is the EPP cost of handling the response. For a
 	// streamed or opaque response it is the sum of the per-chunk handler slices, since the
@@ -351,14 +341,8 @@ type RequestContext struct {
 	// Envoy ext_proc protocol state.
 	requestState         streamRequestState
 	requestDroppedReason errcommon.RequestDroppedReason
-	// ModelServerStreaming reports whether the model server answered with an event stream. The
-	// handler sets it.
-	ModelServerStreaming bool
-	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
-	opaqueResponse bool
 	// Only the stream handler updates the parser's per-request progress.
 	observeBatchPrefill func([]byte) bool
-	batchPrefill        fwkrh.BatchPrefillProgress
 
 	reqHeaderResp *extProcPb.ProcessingResponse
 	reqBodyResp   []*extProcPb.ProcessingResponse
@@ -371,6 +355,24 @@ type RequestContext struct {
 	// reqInbound and respInbound hold the header frames Envoy sent.
 	reqInbound  inboundRequest
 	respInbound inboundResponse
+
+	// Pack 1-byte fields together to keep RequestContext within the 1024-byte allocator size class.
+	// answered reports that the AnswerStatus response reached Envoy.
+	answered         bool
+	responseComplete bool
+	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
+	bodyReceived                   bool
+	sseLineDiscarding              bool
+	grpcStreamCorrupted            bool
+	toolCallingRequest             bool
+	toolCallingResponseEventStream bool
+	toolCallingUpstreamPresent     bool
+	toolCallingForwardedPresent    bool
+	toolCallingForwardedComplete   bool
+	toolCallingResponseRecorded    bool
+	// opaqueResponse is set when the parser declared ParseResult.OpaqueResponse.
+	opaqueResponse bool
+	batchPrefill   fwkrh.BatchPrefillProgress
 }
 
 // logKeyEPPRequestID is the log key for Request.ID.
