@@ -344,3 +344,14 @@ func TestRecordGPUMiss_FullHitRecordsNothing(t *testing.T) {
 
 	assert.Equal(t, 0, testutil.CollectAndCount(gpuMissTokens))
 }
+
+func TestSetBlockSizeMismatchEndpoints(t *testing.T) {
+	blockSizeMismatchEndpoints.Reset()
+	t.Cleanup(blockSizeMismatchEndpoints.Reset)
+
+	SetBlockSizeMismatchEndpoints("precise-a", "precise-prefix-cache-producer", 2)
+	assert.Equal(t, 2.0, testutil.ToFloat64(blockSizeMismatchEndpoints.WithLabelValues("precise-a", "precise-prefix-cache-producer")))
+
+	SetBlockSizeMismatchEndpoints("precise-a", "precise-prefix-cache-producer", 0)
+	assert.Equal(t, 0.0, testutil.ToFloat64(blockSizeMismatchEndpoints.WithLabelValues("precise-a", "precise-prefix-cache-producer")))
+}

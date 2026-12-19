@@ -792,13 +792,14 @@ func TestProduceThenPreRequest_NoScoredCandidates_BothMaximaFallBack(t *testing.
 // extension points, so a prediction can be followed from the candidate match
 // through to the recorded metric.
 func newProducerForProduceAndPreRequest(ctx context.Context, name string, idx kvCacheIndexer) *Producer {
-	return &Producer{
-		typedName:       plugin.TypedName{Type: PluginType, Name: name},
-		kvCacheIndexer:  idx,
-		dk:              attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
-		pluginState:     plugin.NewPluginState(ctx),
-		blockSizeTokens: testBlockSize,
+	p := &Producer{
+		typedName:      plugin.TypedName{Type: PluginType, Name: name},
+		kvCacheIndexer: idx,
+		dk:             attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		pluginState:    plugin.NewPluginState(ctx),
 	}
+	p.blockSizeTokens.Store(testBlockSize)
+	return p
 }
 
 // primaryWithScored selects target and reports scored as the candidates that

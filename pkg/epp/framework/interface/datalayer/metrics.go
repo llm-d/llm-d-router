@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -44,9 +45,10 @@ type Metrics struct {
 	// KvCacheOffloadDetected is true when the model server reports that it has
 	// offloaded KV cache, whether or not it also reports the offload tier's
 	// capacity in KvCacheMaxTokenCapacity.
-	KvCacheOffloadDetected bool
-	CacheBlockSize         int
-	CachePrefixMatchUnit   int
+	KvCacheOffloadDetected  bool
+	CacheBlockSize          int
+	CacheEffectiveBlockSize int
+	CachePrefixMatchUnit    int
 	// Number of GPU blocks in the model server for KV Cache.
 	CacheNumBlocks int
 
@@ -57,6 +59,18 @@ type Metrics struct {
 	// ScalarSamples records when each scalar metric was last observed. Read it
 	// through ScalarSample and CustomScalarSample. Nil means no sample.
 	ScalarSamples *ScalarSamples
+}
+
+// EffectiveCacheBlockSize returns the engine's effective KV block size in
+// tokens, preferring CacheEffectiveBlockSize over CacheBlockSize.
+func (m *Metrics) EffectiveCacheBlockSize() int {
+	if m == nil {
+		return 0
+	}
+	if m.CacheEffectiveBlockSize > 0 {
+		return m.CacheEffectiveBlockSize
+	}
+	return m.CacheBlockSize
 }
 
 // Updated reports whether a scrape has written this snapshot.
@@ -100,6 +114,7 @@ func (m *Metrics) Clone() *Metrics {
 		KvCacheMaxTokenCapacity: m.KvCacheMaxTokenCapacity,
 		KvCacheOffloadDetected:  m.KvCacheOffloadDetected,
 		CacheBlockSize:          m.CacheBlockSize,
+		CacheEffectiveBlockSize: m.CacheEffectiveBlockSize,
 		CachePrefixMatchUnit:    m.CachePrefixMatchUnit,
 		CacheNumBlocks:          m.CacheNumBlocks,
 		UpdateTime:              m.UpdateTime,

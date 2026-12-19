@@ -318,7 +318,7 @@ func (p *Producer) PreRequest(ctx context.Context,
 		}
 		engineBlockSize := 0
 		if metrics := target.GetMetrics(); metrics != nil {
-			engineBlockSize = metrics.CacheBlockSize
+			engineBlockSize = metrics.EffectiveCacheBlockSize()
 		}
 		kept, dropped := 0, 0
 		// Each prompt's keys form their own chain.
