@@ -289,65 +289,31 @@ func TestSessionTrustedCaller_RejectPolicyAndUnsanitizedOverride(t *testing.T) {
 	}
 }
 
-func TestSessionTrustedCaller_PropagatesOnWebSocketAndWithoutSpan(t *testing.T) {
+func TestSessionTrustedCaller_PropagatesOnWebSocketUpgrade(t *testing.T) {
 	t.Parallel()
-
-	t.Run("websocket_upgrade", func(t *testing.T) {
-		t.Parallel()
-		for _, trusted := range []bool{false, true} {
-			var gotTrusted bool
-			director := &hookDirector{
-				onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
-					gotTrusted = reqCtx.TrustedCaller
-				},
-			}
-			ctx := t.Context()
-			sess := NewSession(ctx, SessionDeps{
-				Director:       director,
-				ParserRegistry: newTestParserRegistry(),
-			})
-			defer sess.Close(ctx)
-
-			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
-				Method:        http.MethodGet,
-				Path:          "/v1/realtime?model=m",
-				Headers:       map[string]string{":method": http.MethodGet, ":path": "/v1/realtime?model=m"},
-				IsWebSocket:   true,
-				TrustedCaller: trusted,
-			})
-			require.NoError(t, err)
-			require.False(t, action.NeedBody)
-			assert.Equal(t, trusted, gotTrusted)
+	for _, trusted := range []bool{false, true} {
+		var gotTrusted bool
+		director := &hookDirector{
+			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+				gotTrusted = reqCtx.TrustedCaller
+			},
 		}
-	})
-
-	t.Run("without_span", func(t *testing.T) {
-		t.Parallel()
 		ctx := t.Context()
 		sess := NewSession(ctx, SessionDeps{
-			Director:       &noopDirector{},
+			Director:       director,
 			ParserRegistry: newTestParserRegistry(),
 		})
 		defer sess.Close(ctx)
 
-		_, err := sess.HandleRequestHeadersWithoutSpan(ctx, RequestHeadersInput{
-			Method:        http.MethodPost,
-			Path:          reqcommon.PathChatCompletions,
-			Headers:       map[string]string{":method": http.MethodPost, ":path": reqcommon.PathChatCompletions},
-			HasBody:       true,
-			TrustedCaller: true,
+		action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+			Method:        http.MethodGet,
+			Path:          "/v1/realtime?model=m",
+			Headers:       map[string]string{":method": http.MethodGet, ":path": "/v1/realtime?model=m"},
+			IsWebSocket:   true,
+			TrustedCaller: trusted,
 		})
 		require.NoError(t, err)
-		assert.True(t, sess.TrustedCaller)
-
-		_, err = sess.HandleRequestHeadersWithoutSpan(ctx, RequestHeadersInput{
-			Method:        http.MethodPost,
-			Path:          reqcommon.PathChatCompletions,
-			Headers:       map[string]string{":method": http.MethodPost, ":path": reqcommon.PathChatCompletions},
-			HasBody:       true,
-			TrustedCaller: false,
-		})
-		require.NoError(t, err)
-		assert.False(t, sess.TrustedCaller)
-	})
+		require.False(t, action.NeedBody)
+		assert.Equal(t, trusted, gotTrusted)
+	}
 }

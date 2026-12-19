@@ -1873,10 +1873,11 @@ func TestDirector_CoordinatorSanitizationMisconfigurationWarning(t *testing.T) {
 // nativeGRPCSanitizeCases are the policies under which the EPP removes the
 // client's transfer fields from a native gRPC generate request.
 var nativeGRPCSanitizeCases = []struct {
-	name     string
-	policy   reqcommon.BodyFieldsSanitizationPolicy
-	headers  map[string]string
-	wantDrop bool
+	name          string
+	policy        reqcommon.BodyFieldsSanitizationPolicy
+	trustedCaller bool
+	headers       map[string]string
+	wantDrop      bool
 }{
 	{name: "strip_drops", policy: reqcommon.BodyFieldsSanitizationPolicyStrip, wantDrop: true},
 	{name: "unset_policy_drops", policy: "", wantDrop: true},
@@ -1888,11 +1889,24 @@ var nativeGRPCSanitizeCases = []struct {
 		headers:  map[string]string{reqcommon.UnsanitizedBodyHeaderKey: "true"},
 		wantDrop: true,
 	},
+	{
+		name:          "adapter_trusted_caller_keeps",
+		policy:        reqcommon.BodyFieldsSanitizationPolicyStrip,
+		trustedCaller: true,
+		wantDrop:      false,
+	},
+	{
+		name:          "adapter_trusted_caller_drops_when_marked_unsanitized",
+		policy:        reqcommon.BodyFieldsSanitizationPolicyStrip,
+		trustedCaller: true,
+		headers:       map[string]string{reqcommon.UnsanitizedBodyHeaderKey: "true"},
+		wantDrop:      true,
+	},
 }
 
 // handleNativeGRPCRequest runs one framed generate request through the director
 // and returns the frame that the EPP forwards.
-func handleNativeGRPCRequest(t *testing.T, policy reqcommon.BodyFieldsSanitizationPolicy, parser fwkrh.Parser, path string, extraHeaders map[string]string, frame []byte) (forwarded []byte, mutated bool) {
+func handleNativeGRPCRequest(t *testing.T, policy reqcommon.BodyFieldsSanitizationPolicy, trustedCaller bool, parser fwkrh.Parser, path string, extraHeaders map[string]string, frame []byte) (forwarded []byte, mutated bool) {
 	t.Helper()
 	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
 	dir.requestControlPlugins = *NewConfig().
@@ -1906,8 +1920,9 @@ func handleNativeGRPCRequest(t *testing.T, policy reqcommon.BodyFieldsSanitizati
 	parsed, err := parser.ParseRequest(ctx, frame, headers)
 	require.NoError(t, err)
 	reqCtx := &RequestContext{
-		Request: &Request{ID: "req-grpc", Headers: headers, RawBody: frame},
-		Parser:  parser,
+		TrustedCaller: trustedCaller,
+		Request:       &Request{ID: "req-grpc", Headers: headers, RawBody: frame},
+		Parser:        parser,
 	}
 	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
 	require.NoError(t, err)
@@ -1933,7 +1948,7 @@ func TestDirector_VLLMInferenceDropsClientTransferParams(t *testing.T) {
 
 	for _, tt := range nativeGRPCSanitizeCases {
 		t.Run(tt.name, func(t *testing.T) {
-			forwarded, mutated := handleNativeGRPCRequest(t, tt.policy, vllminference.NewVllmInferenceParser(),
+			forwarded, mutated := handleNativeGRPCRequest(t, tt.policy, tt.trustedCaller, vllminference.NewVllmInferenceParser(),
 				vllmpb.Inference_Generate_FullMethodName, tt.headers, frame)
 
 			want := spoofed
@@ -1974,7 +1989,7 @@ func TestDirector_SGLangGenerateDropsClientBootstrapFields(t *testing.T) {
 
 	for _, tt := range nativeGRPCSanitizeCases {
 		t.Run(tt.name, func(t *testing.T) {
-			forwarded, mutated := handleNativeGRPCRequest(t, tt.policy, sglanggrpc.NewSGLangGRPCParser(),
+			forwarded, mutated := handleNativeGRPCRequest(t, tt.policy, tt.trustedCaller, sglanggrpc.NewSGLangGRPCParser(),
 				sglangapiv1.SglangService_Generate_FullMethodName, tt.headers, frame)
 
 			want := spoofed
@@ -2002,7 +2017,7 @@ func TestDirector_CleanNativeGRPCRequestIsNotMutated(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	forwarded, mutated := handleNativeGRPCRequest(t, reqcommon.BodyFieldsSanitizationPolicyStrip,
+	forwarded, mutated := handleNativeGRPCRequest(t, reqcommon.BodyFieldsSanitizationPolicyStrip, false,
 		vllminference.NewVllmInferenceParser(), vllmpb.Inference_Generate_FullMethodName, nil, frame)
 
 	require.False(t, mutated)
@@ -2466,52 +2481,6 @@ llm_d_epp_body_fields_sanitized_total{action="stripped",component="epp",route="`
 			requireTrustedCallerAuthFailureMetric(t, "")
 			require.NotContains(t, logBuf.String(), "WARNING:")
 		})
-	}
-}
-
-func TestDirector_RequestContextTrustedCallerUnsanitizedDropsNativeGRPC(t *testing.T) {
-	metrics.Register()
-	metrics.Reset()
-
-	transfer, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true})
-	require.NoError(t, err)
-	clean := &vllmpb.GenerateRequest{
-		Model:  "llama-3-8b",
-		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
-		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
-	}
-	spoofed := proto.Clone(clean).(*vllmpb.GenerateRequest)
-	spoofed.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: transfer}
-	frame, err := grpcframe.MarshalProto(spoofed)
-	require.NoError(t, err)
-
-	dir, ctx := newSinglePodDirector(t, newSanitizeScheduleResult())
-	dir.requestControlPlugins = *NewConfig().
-		WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
-		WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyStrip)
-
-	parser := vllminference.NewVllmInferenceParser()
-	headers := map[string]string{
-		":path":                            vllmpb.Inference_Generate_FullMethodName,
-		reqcommon.UnsanitizedBodyHeaderKey: "true",
-	}
-	parsed, err := parser.ParseRequest(ctx, frame, headers)
-	require.NoError(t, err)
-	reqCtx := &RequestContext{
-		TrustedCaller: true,
-		Request:       &Request{ID: "req-trusted-unsanitized-grpc", Headers: headers, RawBody: frame},
-		Parser:        parser,
-	}
-
-	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
-	require.NoError(t, err)
-	require.True(t, parsed.Body.Mutated)
-	payload, err := grpcframe.ParsePayload(reqCtx.Request.RawBody)
-	require.NoError(t, err)
-	var got vllmpb.GenerateRequest
-	require.NoError(t, proto.Unmarshal(payload, &got))
-	if diff := cmp.Diff(clean, &got, protocmp.Transform()); diff != "" {
-		t.Errorf("forwarded request mismatch (-want +got):\n%s", diff)
 	}
 }
 
