@@ -31,17 +31,25 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/llm-d/llm-d-router/pkg/common"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -202,6 +210,17 @@ func TestNewExtProcServerRunnerMapsEachBoolOption(t *testing.T) {
 	}
 }
 
+type refreshingDatastore struct {
+	datastore.Datastore
+	once      sync.Once
+	refreshed chan struct{}
+}
+
+func (d *refreshingDatastore) PoolGet() (*datalayer.EndpointPool, error) {
+	d.once.Do(func() { close(d.refreshed) })
+	return d.Datastore.PoolGet()
+}
+
 func TestExtProcServerRunnerUsesEngine(t *testing.T) {
 	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
 
@@ -209,14 +228,28 @@ func TestExtProcServerRunnerUsesEngine(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = lis.Close() }()
 
+	refreshed := make(chan struct{})
 	eng := engine.NewWithDependencies(engine.Dependencies{
-		Config: engine.Config{RequestBodyMemoryLimit: 128},
+		Config: engine.Config{
+			RequestBodyMemoryLimit:           128,
+			RefreshPrometheusMetricsInterval: 5 * time.Millisecond,
+			MetricsStalenessThreshold:        time.Second,
+		},
+		Datastore: &refreshingDatastore{
+			Datastore: datastore.NewDatastore(t.Context(), nil),
+			refreshed: refreshed,
+		},
 		Logger: logutil.NewTestLogger(),
 	})
+	require.True(t, eng.RequestBodyBudget().TryReserve(128))
+	defer eng.RequestBodyBudget().Release(128)
+
 	r := server.NewDefaultExtProcServerRunner()
 	r.SecureServing = false
 	r.GrpcListener = lis
 	r.ControllerCfg = controller.NewControllerConfig(false)
+	// Fallback construction would reject a 2-byte body with 413 instead of 429 from eng's exhausted budget.
+	r.MaxRequestBodySize = 1
 	r.Engine = eng
 
 	require.NoError(t, r.SetupWithManager(nil))
@@ -229,6 +262,41 @@ func TestExtProcServerRunnerUsesEngine(t *testing.T) {
 	}()
 
 	require.Eventually(t, r.Serving, 5*time.Second, 5*time.Millisecond)
+	select {
+	case <-refreshed:
+	case err := <-done:
+		t.Fatalf("runner exited before starting engine metrics loop: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for engine metrics refresh")
+	}
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	streamCtx, cancelStream := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelStream()
+	stream, err := extProcPb.NewExternalProcessorClient(conn).Process(streamCtx)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{
+						{Key: ":method", RawValue: []byte("POST")},
+						{Key: ":path", RawValue: []byte(reqcommon.PathCompletions)},
+						{Key: "content-length", RawValue: []byte("2")},
+					},
+				},
+				EndOfStream: false,
+			},
+		},
+	}))
+	resp, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
+
+	cancelStream()
 	cancel()
 	require.NoError(t, <-done)
 	require.False(t, r.Serving())

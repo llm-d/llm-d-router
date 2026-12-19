@@ -328,8 +328,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 		if r.GRPCMaxRecvMsgSize > 0 && r.GRPCMaxRecvMsgSize < poolCap {
 			poolCap = r.GRPCMaxRecvMsgSize
 		}
-		extProcServer := handlers.NewStreamingServerWithEngine(eng, poolCap)
-		extProcServer.SetRequestBodyTimeout(r.RequestBodyTimeout)
+		extProcServer := handlers.NewStreamingServerWithEngine(eng, poolCap, r.RequestBodyTimeout)
 		extProcPb.RegisterExternalProcessorServer(srv, extProcServer)
 
 		if r.HealthChecking {

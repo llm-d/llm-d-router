@@ -31,8 +31,11 @@ import (
 )
 
 var (
-	errPoolNotSynced       = errors.New("inference pool has not synced")
-	errProtocolUnsupported = errors.New("parser does not support pool protocol")
+	errPoolNotSynced               = errors.New("inference pool has not synced")
+	errDirectorNotConfigured       = errors.New("director is not configured")
+	errParserRegistryNotConfigured = errors.New("parser registry is not configured")
+	errProtocolUnsupported         = errors.New("parser does not support pool protocol")
+	errDiscoveryNotConfigured      = errors.New("discovery plugin is not configured")
 )
 
 // AppProtocolSupporter declares the application protocols a parser claims.
@@ -93,10 +96,19 @@ type DiscoveryReadiness struct {
 	fwkdl.EndpointDiscovery
 }
 
+// TypedName returns the underlying discovery plugin's TypedName, or a
+// placeholder when no plugin is configured.
+func (d DiscoveryReadiness) TypedName() fwkplugin.TypedName {
+	if d.EndpointDiscovery == nil {
+		return fwkplugin.TypedName{Type: "discovery", Name: "unconfigured"}
+	}
+	return d.EndpointDiscovery.TypedName()
+}
+
 // CheckReady returns nil once the underlying discovery plugin's Ready channel closes.
 func (d DiscoveryReadiness) CheckReady() error {
 	if d.EndpointDiscovery == nil {
-		return errors.New("discovery plugin is not configured")
+		return errDiscoveryNotConfigured
 	}
 	select {
 	case <-d.Ready():
@@ -116,12 +128,19 @@ func EndpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, con
 	return func() bool { return DiscoveryReadiness{EndpointDiscovery: disc}.CheckReady() == nil }
 }
 
-// Ready checks the engine's pool sync, parser protocol compatibility, and
-// registered readiness checkers (plugins, data layer runtime, and discovery).
-// Process-level state such as leadership and drain stays in the binary.
+// Ready checks the engine's pool sync, required request-handling dependencies,
+// parser protocol compatibility, and registered readiness checkers (plugins,
+// data layer runtime, and discovery). Process-level state such as leadership
+// and drain stays in the binary.
 func (e *Engine) Ready() error {
 	if e.datastore == nil || !e.datastore.PoolHasSynced() {
 		return errPoolNotSynced
+	}
+	if e.sessionDeps.Director == nil {
+		return errDirectorNotConfigured
+	}
+	if e.sessionDeps.ParserRegistry == nil {
+		return errParserRegistryNotConfigured
 	}
 	if !CheckProtocolSupport(e.logger, e.datastore, e.protocolSupporters) {
 		return errProtocolUnsupported

@@ -737,24 +737,24 @@ func TestRequestBodyBudgetHeldDuringCloseOnEarlyExit(t *testing.T) {
 }
 
 func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
-	t.Cleanup(func() { metrics.SetRequestBodyBufferedBytesProvider(nil) })
+	dir := &budgetRetainingDirector{}
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	eng := engine.NewWithDependencies(engine.Dependencies{
 		Config: engine.Config{
 			MaxRequestBodySize:     32,
 			RequestBodyMemoryLimit: 64,
 		},
-		Director:       &mockDirector{},
+		Director:       dir,
 		ParserRegistry: registry,
 	})
-	server := NewStreamingServerWithEngine(eng, 64<<10)
-	require.Same(t, eng.RequestBodyBudget(), server.requestBodyBudget)
+	server := NewStreamingServerWithEngine(eng, 64<<10, 0)
+	body := []byte(`{"model":"m","prompt":"hi"}`)
 
 	// Exhaust eng's shared budget externally and verify the server rejects with 429.
 	require.True(t, eng.RequestBodyBudget().TryReserve(64))
 	stream := &replayProcessServer{
-		ctx:  context.Background(),
-		reqs: requestMessages(reqcommon.PathCompletions, []byte(`{"model":"m","prompt":"hi"}`), 8),
+		ctx:  t.Context(),
+		reqs: requestMessages(reqcommon.PathCompletions, body, 8),
 	}
 	require.NoError(t, server.Process(stream))
 	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(stream.sentResponses))
@@ -763,11 +763,23 @@ func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
 	// Exceed eng's per-request MaxRequestBodySize while the budget has headroom.
 	oversized := `{"model":"m","prompt":"` + string(bytes.Repeat([]byte("a"), 32)) + `"}`
 	stream2 := &replayProcessServer{
-		ctx:  context.Background(),
+		ctx:  t.Context(),
 		reqs: requestMessages(reqcommon.PathCompletions, []byte(oversized), 16),
 	}
 	require.NoError(t, server.Process(stream2))
 	require.Equal(t, envoyTypePb.StatusCode_PayloadTooLarge, immediateStatus(stream2.sentResponses))
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+
+	// Route a valid request through eng's director and retain its charge until released.
+	stream3 := &replayProcessServer{
+		ctx:  t.Context(),
+		reqs: requestMessages(reqcommon.PathCompletions, body, 8),
+	}
+	require.NoError(t, server.Process(stream3))
+	require.Zero(t, immediateStatus(stream3.sentResponses))
+	require.Len(t, dir.releases, 1)
+	require.Equal(t, int64(len(body)), eng.RequestBodyBudget().UsedBytes())
+	dir.releases[0]()
 	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
 }
 

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,6 +86,17 @@ func (h stubHandlePlugins) AddPlugin(string, fwkplugin.Plugin)                  
 func (h stubHandlePlugins) GetAllPlugins() []fwkplugin.Plugin                   { return nil }
 func (h stubHandlePlugins) GetAllPluginsWithNames() map[string]fwkplugin.Plugin { return h.plugins }
 
+type recordingDatastore struct {
+	datastore.Datastore
+	once      sync.Once
+	refreshed chan struct{}
+}
+
+func (d *recordingDatastore) PoolGet() (*datalayer.EndpointPool, error) {
+	d.once.Do(func() { close(d.refreshed) })
+	return d.Datastore.PoolGet()
+}
+
 func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 	t.Parallel()
 
@@ -142,23 +154,36 @@ func TestEngine_Ready(t *testing.T) {
 	pool.AppProtocol = v1.AppProtocolH2C
 	synced := datastore.NewDatastore(ctx, nil).WithEndpointPool(pool)
 
+	h2cParser := parsing.NewParserRegistry([]fwkrh.Parser{
+		&stubParser{name: fwkplugin.TypedName{Type: "p", Name: "h2c"}, protocols: []v1.AppProtocol{v1.AppProtocolH2C}},
+	}, logr.Discard())
+	assert.ErrorIs(t, NewWithDependencies(Dependencies{
+		Datastore:      synced,
+		ParserRegistry: h2cParser,
+		Logger:         logr.Discard(),
+	}).Ready(), errDirectorNotConfigured)
+	assert.ErrorIs(t, NewWithDependencies(Dependencies{
+		Datastore: synced,
+		Director:  &hookDirector{},
+		Logger:    logr.Discard(),
+	}).Ready(), errParserRegistryNotConfigured)
+
 	httpOnly := parsing.NewParserRegistry([]fwkrh.Parser{
 		&stubParser{name: fwkplugin.TypedName{Type: "p", Name: "http"}, protocols: []v1.AppProtocol{v1.AppProtocolHTTP}},
 	}, logr.Discard())
 	assert.ErrorIs(t, NewWithDependencies(Dependencies{
 		Datastore:      synced,
+		Director:       &hookDirector{},
 		ParserRegistry: httpOnly,
 		Logger:         logr.Discard(),
 	}).Ready(), errProtocolUnsupported)
 
-	h2cParser := parsing.NewParserRegistry([]fwkrh.Parser{
-		&stubParser{name: fwkplugin.TypedName{Type: "p", Name: "h2c"}, protocols: []v1.AppProtocol{v1.AppProtocolH2C}},
-	}, logr.Discard())
 	disc := &stubDiscovery{name: fwkplugin.TypedName{Type: "file", Name: "d1"}, ready: make(chan struct{})}
 	pluginChecker := &stubReadinessChecker{name: fwkplugin.TypedName{Type: "scorer", Name: "s1"}, err: errors.New("warming")}
 
 	eng := NewWithDependencies(Dependencies{
 		Datastore:         synced,
+		Director:          &hookDirector{},
 		ParserRegistry:    h2cParser,
 		ReadinessCheckers: []fwkplugin.ReadinessChecker{pluginChecker, DiscoveryReadiness{EndpointDiscovery: disc}},
 		Logger:            logr.Discard(),
@@ -171,7 +196,15 @@ func TestEngine_Ready(t *testing.T) {
 	close(disc.ready)
 	assert.NoError(t, eng.Ready())
 
-	assert.Error(t, DiscoveryReadiness{}.CheckReady())
+	assert.ErrorIs(t, DiscoveryReadiness{}.CheckReady(), errDiscoveryNotConfigured)
+	unconfiguredDisc := NewWithDependencies(Dependencies{
+		Datastore:         synced,
+		Director:          &hookDirector{},
+		ParserRegistry:    h2cParser,
+		ReadinessCheckers: []fwkplugin.ReadinessChecker{DiscoveryReadiness{}},
+		Logger:            logr.Discard(),
+	})
+	assert.ErrorIs(t, unconfiguredDisc.Ready(), errDiscoveryNotConfigured)
 }
 
 func TestEngine_AdminHandlers(t *testing.T) {
@@ -230,8 +263,12 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	cancel()
 	require.NoError(t, <-done)
 
-	// Synced datastore with a short refresh interval starts and stops cleanly.
-	ds := datastore.NewDatastore(t.Context(), nil).WithEndpointPool(datalayer.NewEndpointPool("default", "pool"))
+	// Start refreshes pool metrics on the configured interval and blocks until canceled.
+	refreshed := make(chan struct{})
+	ds := &recordingDatastore{
+		Datastore: datastore.NewDatastore(t.Context(), nil).WithEndpointPool(datalayer.NewEndpointPool("default", "pool")),
+		refreshed: refreshed,
+	}
 	engWithMetrics := NewWithDependencies(Dependencies{
 		Config: Config{
 			RefreshPrometheusMetricsInterval: 5 * time.Millisecond,
@@ -240,7 +277,23 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 		Datastore: ds,
 		Logger:    logr.Discard(),
 	})
-	mCtx, mCancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	mCtx, mCancel := context.WithCancel(t.Context())
 	defer mCancel()
-	require.NoError(t, engWithMetrics.Start(mCtx))
+	mDone := make(chan error, 1)
+	go func() { mDone <- engWithMetrics.Start(mCtx) }()
+
+	select {
+	case <-refreshed:
+	case err := <-mDone:
+		t.Fatalf("Start returned before first metrics refresh: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for metrics refresh")
+	}
+	select {
+	case err := <-mDone:
+		t.Fatalf("Start returned before context cancellation: %v", err)
+	default:
+	}
+	mCancel()
+	require.NoError(t, <-mDone)
 }

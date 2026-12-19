@@ -673,15 +673,9 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	if r.PluginHandle == nil {
 		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
 	}
-	adminHandlers := serverRunner.Engine.AdminHandlers()
-	for _, path := range slices.Sorted(maps.Keys(adminHandlers)) {
-		if path == engine.EndpointsAPIPath && !opts.EnableEndpointsAPI {
-			continue
-		}
-		if err = mgr.AddMetricsServerExtraHandler(path, adminHandlers[path]); err != nil {
-			setupLog.Error(err, "Failed to setup admin handler", "path", path)
-			return nil, nil, err
-		}
+	if err = registerAdminHandlers(mgr, serverRunner.Engine.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+		setupLog.Error(err, "Failed to setup admin handlers")
+		return nil, nil, err
 	}
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
@@ -1883,6 +1877,18 @@ func (r *Runner) runFileDiscovery(ctx context.Context, opts *runserver.Options, 
 		setupLog.Error(err, "File discovery mode failed")
 	}
 	return err
+}
+
+func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers map[string]http.Handler, enableEndpointsAPI bool) error {
+	for _, path := range slices.Sorted(maps.Keys(handlers)) {
+		if path == engine.EndpointsAPIPath && !enableEndpointsAPI {
+			continue
+		}
+		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
+			return fmt.Errorf("register admin handler %s: %w", path, err)
+		}
+	}
+	return nil
 }
 
 // metricsShutdownTimeout bounds graceful shutdown of the metrics server so a

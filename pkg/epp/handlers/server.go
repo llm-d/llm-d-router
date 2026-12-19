@@ -72,13 +72,16 @@ func NewStreamingServer(datastore Datastore, director Director, parserRegistry *
 	}
 }
 
-// NewStreamingServerWithEngine creates an ext_proc StreamingServer backed by eng.
-// Session dependencies, body size limits, and the shared request-body budget come
-// from eng; callers still configure transport-only settings such as SetRequestBodyTimeout.
-func NewStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int) *StreamingServer {
+// NewStreamingServerWithEngine creates an ext_proc server backed by eng.
+// Session dependencies, body size limits, the shared request-body budget, and
+// its metric provider come from eng. Returning ExternalProcessorServer keeps
+// callers from invoking legacy StreamingServer setters that would be ignored
+// or replace the shared budget.
+func NewStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, requestBodyTimeout time.Duration) extProcPb.ExternalProcessorServer {
 	s := &StreamingServer{
-		engine:            eng,
-		maxPoolBufferSize: maxPoolBufferSize,
+		engine:             eng,
+		maxPoolBufferSize:  maxPoolBufferSize,
+		requestBodyTimeout: requestBodyTimeout,
 		bufferPool: sync.Pool{
 			New: func() any {
 				return new(bytes.Buffer)
@@ -88,11 +91,6 @@ func NewStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int) *St
 	if eng != nil {
 		s.maxRequestBodySize = eng.MaxRequestBodySize()
 		s.requestBodyBudget = eng.RequestBodyBudget()
-	}
-	if s.requestBodyBudget != nil {
-		metrics.SetRequestBodyBufferedBytesProvider(s.requestBodyBudget.UsedBytes)
-	} else {
-		metrics.SetRequestBodyBufferedBytesProvider(nil)
 	}
 	return s
 }
