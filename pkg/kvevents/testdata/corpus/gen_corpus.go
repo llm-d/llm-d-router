@@ -124,6 +124,24 @@ func vllmBlockRemoved(hashes []uint64) event {
 	}}
 }
 
+// vllmOffloadPlaceholderStored lists the BlockStored fields the offloading
+// connector publishes for one offloaded block when self-describing payloads
+// are disabled: a location-only placeholder naming the block hash with no
+// tokens and block_size 0, group_idx stamped and the kv_cache_spec fields
+// left unset. The medium is a parameter at the emitter, so it is one here.
+func vllmOffloadPlaceholderStored(hash uint64, groupIdx int, medium string) event {
+	return event{tag: "BlockStored", fields: []field{
+		{"block_hashes", []uint64{hash}},
+		{"parent_block_hash", nil},
+		{"token_ids", tokens(0)},
+		{"block_size", 0},
+		{"lora_id", nil},
+		{"medium", medium},
+		{"lora_name", nil},
+		{"group_idx", groupIdx},
+	}}
+}
+
 // sglangBlockStored lists the BlockStored fields SGLang publishes for a dense
 // GPU store with no LoRA, cache salt or session.
 func sglangBlockStored(hashes []int64, numTokens int) event {
@@ -171,6 +189,23 @@ func fixtures() []fixture {
 			name: "vllm_store_then_all_blocks_cleared",
 			events: []event{
 				vllmBlockStored(vllmHashes(2), 2*canonicalBlockSize, "full_attention", nil),
+				allBlocksCleared(),
+			},
+		},
+		{
+			name: "vllm_store_gpu_cpu",
+			events: []event{
+				vllmBlockStored(vllmHashes(2), 2*canonicalBlockSize, "full_attention", nil),
+				vllmOffloadPlaceholderStored(vllmHashes(2)[0], 0, "CPU"),
+				vllmOffloadPlaceholderStored(vllmHashes(2)[1], 0, "CPU"),
+			},
+		},
+		{
+			name: "vllm_store_gpu_cpu_then_all_blocks_cleared",
+			events: []event{
+				vllmBlockStored(vllmHashes(2), 2*canonicalBlockSize, "full_attention", nil),
+				vllmOffloadPlaceholderStored(vllmHashes(2)[0], 0, "CPU"),
+				vllmOffloadPlaceholderStored(vllmHashes(2)[1], 0, "CPU"),
 				allBlocksCleared(),
 			},
 		},
