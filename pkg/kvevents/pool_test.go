@@ -3994,6 +3994,10 @@ func TestIndexConsumer_FutureTimestampRecordsNoFreshness(t *testing.T) {
 // the other reporting. The endpoints differ from the subscriber keys so a
 // series labeled by the endpoint would survive the cleanup that should remove
 // it.
+//
+// These messages carry no metrics registration, so they cover the fallback
+// label. TestSubscriberMetricsLateProcessingLagIgnored covers the registered
+// path a receiver's messages take.
 func TestProcessRawMessage_ProcessingLagCleanupIsPerSubscriber(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(context.Background())
 	pool, _, _ := newTestPool(t, 16)

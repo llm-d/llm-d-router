@@ -368,6 +368,19 @@ func (m *SubscriberMetrics) RecordEventDropped(reason string) {
 	}
 }
 
+// RecordProcessingLag observes a batch's apply lag under the receiver's pod
+// identifier, on the terms RecordEventDropped applies: a batch the worker
+// queue hands over after the receiver exits must not recreate a series that
+// Release already deleted. The registration is read and the observation taken
+// under one lock, so a release cannot land between them.
+func (m *SubscriberMetrics) RecordProcessingLag(engineType string, lag float64) {
+	subscriberMetricRefs.Lock()
+	defer subscriberMetricRefs.Unlock()
+	if !m.released && subscriberMetricRefs.refs[m.podIdentifier] > 0 {
+		EventsProcessingLag.WithLabelValues(engineType, m.podIdentifier).Observe(lag)
+	}
+}
+
 // CleanupSubscriber drops every per-pod kvevents series for podIdentifier so
 // stale time series do not linger after a subscriber is removed. Callers must
 // exclude all receivers using that identifier and wait for their metric writes
