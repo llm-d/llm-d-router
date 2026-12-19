@@ -43,6 +43,7 @@ The DAG order applies to every request-control hook (`PreRequest`, `ResponseBody
 | `burst-prefix-cache-producer` | [`burstprefix`](burstprefix/) | `PrefixCacheMatchInfo` | Batches requests within a time window and co-locates prompt-sharing samples (e.g. RL rollout groups) onto shared replicas; requires `token-producer` upstream. |
 | `inflight-load-producer` | [`inflightload`](inflightload/) | `InFlightLoad` | Tracks real-time in-flight request and token counts per endpoint across the full request lifecycle. |
 | `predicted-latency-producer` | [`predictedlatency`](predictedlatency/) | `LatencyPredictionInfo` | Trains XGBoost models via a sidecar and generates per-endpoint TTFT/TPOT predictions. |
+| `self-calibrating-latency-producer` | [`selfcalibratinglatency`](selfcalibratinglatency/) | `LatencyPredictionInfo` | Analytically predicts per-endpoint TTFT using online-calibrated prefill throughput (`C_max`), request rate (`R_req`), and fixed overhead (`T_prep`). |
 | `latency-observer-producer-hub` | [`latencyobserver`](latencyobserver/) | `TTFTPercentiles` | Measures each request's actual time-to-first-token and publishes per-endpoint percentile anchors for `latency-observation-scorer-hub`. Needs nothing from the endpoint but its response. |
 | `session-id-producer` | [`sessionid`](sessionid/) | `SessionID` | Extracts a session identifier from a request header or cookie and publishes it for affinity-aware plugins. |
 | `session-state-producer` | [`sessionstate`](sessionstate/) | `SessionState` | Tracks per-EPP session history for `agent-identity` sessions and publishes it before flow control for flow-control and scheduling plugins. |
@@ -61,6 +62,7 @@ The framework resolves a DAG from each plugin's `Produces` and `Consumes` declar
 names; set it only to pin a name the result does not carry.
 - `context-length-aware` can require the name-bound `ReusablePrefixTokens` output by setting `reusableTokensProducerName` to the `p2p-source-producer` instance name. See [P2P cache-aware prefill work](../../scheduling/scorer/contextlengthaware/README.md#p2p-cache-aware-prefill-work) for the profile and label requirements.
 - `predicted-latency-producer` **requires** `PrefixCacheMatchInfo` (auto-wiring `approx-prefix-cache-producer` when absent and `prefixMatchInfoProducerName` is unset); set `prefixMatchInfoProducerName` in its config to select a specific prefix producer instance.
+- `self-calibrating-latency-producer` **requires** `TokenizedPrompt` and **optionally** consumes `PrefixCacheMatchInfo` and `InFlightLoad`. Downstream `slo-headroom-tier-filter`, `latency-scorer`, `prefix-cache-affinity-filter`, and `latency-slo-admitter` select it via `latencyPredictionInfoProducerName`.
 - `latency-observer-producer-hub` **requires** `InFlightLoad`, so `inflight-load-producer` is ordered ahead of it and auto-created when absent. It must itself be listed under `dataLayer.sources`; auto-creation from `latency-observation-scorer-hub`'s required data key only wires the attribute, not the periodic tick that publishes it. See the [producer README](latencyobserver/README.md#configuration).
 
 ## Related documentation
@@ -71,6 +73,7 @@ names; set it only to pin a name the result does not carry.
 - [Token Producer](tokenizer/README.md)
 - [In-Flight Load Producer](inflightload/README.md)
 - [Predicted Latency Producer](predictedlatency/README.md)
+- [Self-Calibrating Latency Producer](selfcalibratinglatency/README.md)
 - [Latency Observer Producer](latencyobserver/README.md)
 - [Session ID Producer](sessionid/README.md)
 - [Session State Producer](sessionstate/README.md)
