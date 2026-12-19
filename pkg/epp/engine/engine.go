@@ -18,16 +18,27 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/internal/runnable"
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -89,6 +100,14 @@ type Engine struct {
 	reloadableScheduler              *scheduling.ReloadableScheduler
 	runMode                          RunMode
 	startCrossReplicaPublisher       func()
+	ctx                              context.Context
+	rawConfig                        *configapiv1.EndpointPickerConfig
+	startupSourceConfig              *configapiv1.EndpointPickerConfig
+	startupConfigBytes               []byte
+	configFile                       string
+	featureGates                     []string
+	watchConfigFile                  bool
+	started                          atomic.Bool
 }
 
 // NewWithDependencies wraps already-assembled Endpoint Picker dependencies in an Engine.
@@ -146,13 +165,103 @@ func trimTraceBaggageKeys(keys []string) []string {
 	return trimmed
 }
 
-// SetupWithManager registers the engine's Kubernetes reconcilers on mgr.
+// NotificationCacheOverride returns a manager option override that adds the
+// cache scopes of scoped notification sources. A GVK the manager already
+// scopes, such as Pods in the pool namespace, keeps the manager's scope.
+func (e *Engine) NotificationCacheOverride() func(*ctrl.Options) {
+	if e.dlRuntime == nil {
+		return func(*ctrl.Options) {}
+	}
+	return NotificationCacheOverride(e.dlRuntime.NotificationCacheByObject(), e.logger)
+}
+
+// NotificationCacheOverride returns a manager option override that adds the
+// cache scopes of scoped notification sources (see
+// datalayer.Runtime.NotificationCacheByObject). A GVK the manager already
+// scopes, such as Pods in the pool namespace, keeps the manager's scope.
+func NotificationCacheOverride(byObject map[client.Object]cache.ByObject, logger logr.Logger) func(*ctrl.Options) {
+	return func(o *ctrl.Options) {
+		if len(byObject) == 0 {
+			return
+		}
+		if o.Cache.ByObject == nil {
+			o.Cache.ByObject = make(map[client.Object]cache.ByObject, len(byObject))
+		}
+		scoped := make(map[schema.GroupVersionKind]bool, len(o.Cache.ByObject))
+		for obj := range o.Cache.ByObject {
+			if gvk, err := apiutil.GVKForObject(obj, o.Scheme); err == nil {
+				scoped[gvk] = true
+			}
+		}
+		for obj, scope := range byObject {
+			gvk := obj.GetObjectKind().GroupVersionKind()
+			if scoped[gvk] {
+				logger.Info("Notification source scope ignored: the manager already scopes this kind", "gvk", gvk.String())
+				continue
+			}
+			o.Cache.ByObject[obj] = scope
+		}
+	}
+}
+
+// SetupWithManager binds Kubernetes endpoint discovery, starts the data layer
+// runtime and flow-control cross-replica publisher on the engine's lifetime
+// context, registers discovery, peer discovery, and config-watcher runnables,
+// and registers the Kubernetes reconcilers on mgr.
 func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.ControllerConfig) error {
-	return controllerCfg.SetupWithManager(mgr, e.gknn, e.datastore, e.priorityBandControlPlane)
+	if e.dlRuntime != nil {
+		if mgr == nil {
+			return errors.New("manager must not be nil")
+		}
+		if e.rawConfig != nil && e.PluginHandle() != nil {
+			if err := SetupPeerDiscovery(mgr, e.PluginHandle(), e.rawConfig, e.gknn.Namespace, e.logger); err != nil {
+				return fmt.Errorf("setup peer discovery: %w", err)
+			}
+		}
+		if k8sDisc, ok := e.endpointDiscovery.(KubernetesDiscovery); ok {
+			k8sDisc.Bind(e.datastore, mgr.GetCache())
+		}
+		e.dlRuntime.RunNotificationsOnNonLeaders(controllerCfg.PopulateNonLeaderDatastore)
+		lifeCtx := e.ctx
+		if lifeCtx == nil {
+			lifeCtx = context.Background()
+		}
+		if err := e.dlRuntime.Start(lifeCtx, mgr); err != nil {
+			return fmt.Errorf("initialize data layer: %w", err)
+		}
+		e.startCrossReplica()
+		if e.endpointDiscovery != nil {
+			if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+				return e.endpointDiscovery.Start(ctx, fwkdl.NewDiscoveryNotifier(e.datastore))
+			}))); err != nil {
+				return fmt.Errorf("setup endpoint discovery: %w", err)
+			}
+		}
+	}
+	if err := controllerCfg.SetupWithManager(mgr, e.gknn, e.datastore, e.priorityBandControlPlane); err != nil {
+		return err
+	}
+	if e.watchConfigFile && e.reloadableScheduler != nil {
+		if mgr == nil {
+			return errors.New("manager must not be nil")
+		}
+		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(e.runConfigWatcher))); err != nil {
+			return fmt.Errorf("setup config watcher: %w", err)
+		}
+	}
+	return nil
 }
 
 // Start runs the engine's serving background loops and blocks until ctx ends.
+// In RunModeNonK8s, Start also runs polling sources, endpoint discovery,
+// cross-replica syncing, and the config file watcher when enabled. Subsequent
+// or concurrent calls after the first Start wait until ctx ends without
+// restarting background loops.
 func (e *Engine) Start(ctx context.Context) error {
+	if !e.started.CompareAndSwap(false, true) {
+		<-ctx.Done()
+		return nil
+	}
 	if e.requestBodyBudget != nil {
 		metrics.SetRequestBodyBufferedBytesProvider(e.requestBodyBudget.UsedBytes)
 	} else {
@@ -165,8 +274,84 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 		datalayerlogger.StartMetricsLogger(logCtx, e.datastore, e.refreshPrometheusMetricsInterval, e.metricsStalenessThreshold)
 	}
-	<-ctx.Done()
+	if e.runMode != RunModeNonK8s {
+		<-ctx.Done()
+		return nil
+	}
+	return e.startNonK8s(ctx)
+}
+
+func (e *Engine) startNonK8s(ctx context.Context) error {
+	lifeCtx := e.ctx
+	if lifeCtx == nil {
+		lifeCtx = ctx
+	}
+	// Start polling sources before discovery adds endpoints, matching
+	// dlRuntime.Start in Kubernetes mode.
+	if e.dlRuntime != nil {
+		if err := e.dlRuntime.StartPollingSources(lifeCtx); err != nil {
+			return fmt.Errorf("polling sources: %w", err)
+		}
+	}
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	if e.watchConfigFile && e.reloadableScheduler != nil {
+		eg.Go(func() error {
+			if err := e.runConfigWatcher(egCtx); err != nil {
+				return fmt.Errorf("config-watcher: %w", err)
+			}
+			return nil
+		})
+	}
+	if e.endpointDiscovery != nil {
+		eg.Go(func() error {
+			if err := e.endpointDiscovery.Start(egCtx, fwkdl.NewDiscoveryNotifier(e.datastore)); err != nil {
+				return fmt.Errorf("discovery: %w", err)
+			}
+			return nil
+		})
+	}
+	if e.dlRuntime != nil {
+		eg.Go(func() error {
+			if err := e.dlRuntime.StartCrossReplicaSync(lifeCtx); err != nil {
+				return fmt.Errorf("cross-replica-sync: %w", err)
+			}
+			e.startCrossReplica()
+			<-egCtx.Done()
+			return nil
+		})
+	}
+	eg.Go(func() error {
+		<-egCtx.Done()
+		return nil
+	})
+	if err := eg.Wait(); err != nil && ctx.Err() == nil {
+		return err
+	}
 	return nil
+}
+
+func (e *Engine) startCrossReplica() {
+	if e.startCrossReplicaPublisher != nil {
+		e.startCrossReplicaPublisher()
+	}
+}
+
+func (e *Engine) runConfigWatcher(ctx context.Context) error {
+	var profiles []configapiv1.SchedulingProfile
+	if e.rawConfig != nil {
+		profiles = e.rawConfig.SchedulingProfiles
+	}
+	return RunConfigWatcher(ctx, ConfigReloaderConfig{
+		ConfigFile:          e.configFile,
+		FeatureGates:        e.featureGates,
+		StartupSourceConfig: e.startupSourceConfig,
+		StartupConfigBytes:  e.startupConfigBytes,
+		Profiles:            profiles,
+		PluginHandle:        e.PluginHandle(),
+		Scheduler:           e.reloadableScheduler,
+		DecisionRecorder:    e.decisionRecorder,
+	})
 }
 
 // AdminHandlers returns the transport-neutral HTTP debug and inspection handlers
@@ -220,21 +405,10 @@ func (e *Engine) Datastore() datastore.Datastore {
 	return e.datastore
 }
 
-// DataLayerRuntime returns the data layer runtime built by New, or nil when e
-// was constructed with NewWithDependencies.
-func (e *Engine) DataLayerRuntime() *datalayer.Runtime {
-	return e.dlRuntime
-}
-
 // PluginHandle returns the full plugin handle when e holds one, or nil otherwise.
 func (e *Engine) PluginHandle() fwkplugin.Handle {
 	h, _ := e.pluginHandle.(fwkplugin.Handle)
 	return h
-}
-
-// ParserRegistry returns the parser registry configured on e.
-func (e *Engine) ParserRegistry() *parsing.ParserRegistry {
-	return e.sessionDeps.ParserRegistry
 }
 
 // EndpointDiscovery returns the endpoint discovery plugin resolved by New, or
@@ -249,24 +423,8 @@ func (e *Engine) ReloadableScheduler() *scheduling.ReloadableScheduler {
 	return e.reloadableScheduler
 }
 
-// ReadinessCheckers returns a copy of the readiness checkers evaluated by Ready.
-func (e *Engine) ReadinessCheckers() []fwkplugin.ReadinessChecker {
-	return slices.Clone(e.readinessCheckers)
-}
-
 // RunMode returns the run mode selected by New, or RunModeUnknown when e was
 // constructed with NewWithDependencies.
 func (e *Engine) RunMode() RunMode {
 	return e.runMode
-}
-
-// StartCrossReplicaPublisher starts the flow-control band demand publisher on
-// the engine's lifecycle context. Call it after starting DataLayerRuntime (or
-// DataLayerRuntime().StartCrossReplicaSync) so a shared CrossReplicaStarter
-// finishes Start before the publisher writes to it. Repeated calls and calls
-// when flow-control cross-replica syncing is disabled are no-ops.
-func (e *Engine) StartCrossReplicaPublisher() {
-	if e.startCrossReplicaPublisher != nil {
-		e.startCrossReplicaPublisher()
-	}
 }

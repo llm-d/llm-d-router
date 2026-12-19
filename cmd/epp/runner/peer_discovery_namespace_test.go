@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 )
@@ -52,7 +53,7 @@ func TestSetupPeerDiscovery_K8sPeerInPoolNamespace(t *testing.T) {
 	r := &Runner{PluginHandle: newHandleWithPlugin(t, "peer-disc", newK8sPeerPlugin(t, "pool-ns"))}
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("peer-disc"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("peer-disc"), "pool-ns", setupLog))
 	assert.Len(t, mgr.added, 1)
 }
 
@@ -60,7 +61,7 @@ func TestSetupPeerDiscovery_K8sPeerOutsidePoolNamespace(t *testing.T) {
 	r := &Runner{PluginHandle: newHandleWithPlugin(t, "peer-disc", newK8sPeerPlugin(t, "epp-ns"))}
 	mgr := &addOnlyManager{}
 
-	err := r.setupPeerDiscovery(mgr, peersConfigRef("peer-disc"), "pool-ns")
+	err := engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("peer-disc"), "pool-ns", setupLog)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "peer-disc")
 	assert.ErrorContains(t, err, "epp-ns")
@@ -72,6 +73,6 @@ func TestSetupPeerDiscovery_OtherPluginIgnoresPoolNamespace(t *testing.T) {
 	r := &Runner{PluginHandle: newHandleWithPlugin(t, "peer-disc", newStubPeerDiscovery())}
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("peer-disc"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("peer-disc"), "pool-ns", setupLog))
 	assert.Len(t, mgr.added, 1)
 }

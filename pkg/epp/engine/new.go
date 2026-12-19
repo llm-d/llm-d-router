@@ -20,10 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -262,16 +264,19 @@ func assembleDiscovery(
 
 // New loads and validates configuration, instantiates plugins, configures the
 // data layer, builds admission control and the director, and returns an Engine.
-// New starts no listeners and builds no controller manager. Callers must call
-// StartCrossReplicaPublisher after starting DataLayerRuntime (or
-// DataLayerRuntime().StartCrossReplicaSync) to publish flow-control band demand.
+// New starts no listeners and builds no controller manager. In Kubernetes mode,
+// callers pass NotificationCacheOverride when creating the controller manager
+// and call SetupWithManager before starting it. Call Start to run serving
+// background loops (and, in RunModeNonK8s, discovery, polling, cross-replica
+// syncing, and config reload).
 //
-// ctx controls the lifetime of the datastore, instantiated plugins, and flow
-// controller. Callers must cancel ctx when New returns an error or after
-// serving stops. Callers should start from DefaultConfig. New validates cfg
-// (clamping RefreshMetricsInterval to MinRefreshMetricsInterval when lower) and
-// applies process-wide PluginStateStalenessThreshold and
-// FairnessIDMetricLabelLimit before instantiating plugins.
+// ctx controls the lifetime of the datastore, instantiated plugins, data layer
+// pollers, cross-replica sync, and flow controller. Callers must cancel ctx
+// when New returns an error or after serving stops. Callers should start from
+// DefaultConfig. New validates cfg (clamping RefreshMetricsInterval to
+// MinRefreshMetricsInterval when lower) and applies process-wide
+// PluginStateStalenessThreshold and FairnessIDMetricLabelLimit before
+// instantiating plugins.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -398,10 +403,124 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		Logger:                     logger,
 		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
 	})
+	startupSourceConfig := loaded.StartupSourceConfig
+	if startupSourceConfig == nil && rawConfig != nil {
+		startupSourceConfig = rawConfig.DeepCopy()
+	}
 	eng.dlRuntime = dlRuntime
 	eng.endpointDiscovery = disc
 	eng.reloadableScheduler = reloadable
 	eng.runMode = da.mode
 	eng.startCrossReplicaPublisher = startCrossReplicaPublisher
+	eng.ctx = ctx
+	eng.rawConfig = rawConfig
+	eng.startupSourceConfig = startupSourceConfig
+	eng.startupConfigBytes = slices.Clone(loaded.StartupConfigBytes)
+	eng.configFile = cfg.ConfigFile
+	eng.featureGates = slices.Clone(cfg.FeatureGates)
+	eng.watchConfigFile = cfg.WatchConfigFile
 	return eng, nil
+}
+
+// ValidateConfig runs the configuration checks of a real start against an
+// empty datastore: discovery selection, the objectives file in non-Kubernetes
+// mode, plugin instantiation, endpoint and peer discovery resolution, plugin
+// stability, data layer configuration, and scheduler presence. It requires no
+// Kubernetes cluster, modifies no process-wide settings, and starts no servers
+// or data sources.
+func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
+	if cfg.PluginStateStalenessThreshold < 0 {
+		return fmt.Errorf("plugin-state-staleness-threshold must be positive, got %v", cfg.PluginStateStalenessThreshold)
+	}
+	if cfg.FairnessIDMetricLabelLimit < 0 {
+		return fmt.Errorf("fairness-id-metric-label-limit must be non-negative, got %d", cfg.FairnessIDMetricLabelLimit)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var o newOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	logger := o.logger
+	if logger.GetSink() == nil {
+		logger = log.FromContext(ctx)
+	}
+
+	loaded := o.rawConfig
+	if loaded != nil {
+		if err := ValidateConfigSource(&cfg); err != nil {
+			return err
+		}
+		if loaded.RawConfig == nil {
+			return errors.New("raw configuration must not be nil")
+		}
+	} else {
+		var err error
+		loaded, err = LoadRawConfig(ctx, &cfg)
+		if err != nil {
+			return err
+		}
+	}
+	rawConfig := loaded.RawConfig
+
+	source, mode, err := SelectDiscovery(&cfg, rawConfig)
+	if err != nil {
+		return err
+	}
+
+	namespace := ResolvePoolNamespace(cfg.PoolNamespace)
+	dlRuntime := datalayer.NewRuntime(cfg.RefreshMetricsInterval)
+	pool := datalayer.NewEndpointPool(namespace, defaultPoolName)
+	ds := datastore.NewDatastore(ctx, dlRuntime).WithEndpointPool(pool)
+	if _, err := LoadObjectivesFile(cfg.ObjectivesFile, ds); err != nil {
+		return err
+	}
+
+	var extraDisc fwkdl.EndpointDiscovery
+	if mode == RunModeK8s && source != DiscoverySourceConfig {
+		// Without a configured Kubernetes discovery plugin, setup adds the
+		// built-in one to the handle before Configure, where it registers its
+		// notification sources, so validate the data layer with it too. Use a
+		// synthetic GKNN so offline validation works with EndpointSelector
+		// when PodName is unset.
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: namespace, Name: defaultPoolName},
+			GroupKind:      schema.GroupKind{Group: cfg.PoolGroup, Kind: "InferencePool"},
+		}
+		extraDisc = NewKubernetesDiscoveryForGKNN(source, gknn)
+	}
+
+	eppConfig, handle, _, err := InstantiateConfig(ctx, rawConfig, ds, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, extraDisc)
+	if err != nil {
+		return err
+	}
+	var configuredDisc fwkdl.EndpointDiscovery
+	if source == DiscoverySourceConfig {
+		if configuredDisc, err = ResolveEndpointDiscovery(handle, rawConfig); err != nil {
+			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
+		}
+	}
+	if mode == RunModeK8s {
+		if _, err := ResolvePeerDiscovery(handle, rawConfig, namespace); err != nil {
+			return err
+		}
+	}
+	if err := fwkplugin.ValidatePluginStability(handle, cfg.AllowExperimentalPlugins); err != nil {
+		return err
+	}
+	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
+		return fmt.Errorf("failed to configure datalayer: %w", err)
+	}
+	if mode == RunModeK8s && configuredDisc != nil {
+		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, configuredDisc); err != nil {
+			return err
+		}
+	}
+	if eppConfig.SchedulerConfig == nil {
+		return ErrSchedulerConfigMissing
+	}
+	return nil
 }
