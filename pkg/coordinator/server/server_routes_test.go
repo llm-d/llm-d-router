@@ -164,6 +164,7 @@ func TestServerRouteDispatch(t *testing.T) {
 		{http.MethodGet, "/v1/./models", passthrough, "/v1/models"},
 		{http.MethodGet, "/v1/files/../models", passthrough, "/v1/models"},
 		{http.MethodGet, "/v1/files//file_1", passthrough, "/v1/files/file_1"},
+		{http.MethodGet, "/v1/mod%65ls", passthrough, "/v1/models"},
 
 		{http.MethodGet, "/healthz", local, ""},
 		{http.MethodGet, "/readyz", local, ""},
@@ -527,25 +528,26 @@ func TestServerDrain_HTTP2InformationalResponse(t *testing.T) {
 	}
 }
 
-// With no steps, the inference and gRPC paths reach the passthrough as sent,
-// after path cleaning, and the probes stay local.
+// With no steps, the inference paths reach the passthrough after path
+// cleaning.
 func TestServerNoStepsPassesInferenceThrough(t *testing.T) {
 	tests := []struct {
+		name     string
 		method   string
 		path     string
 		wantPath string
 	}{
-		{http.MethodPost, "/v1/chat/completions", "/v1/chat/completions"},
-		{http.MethodPost, "/v1/completions", "/v1/completions"},
-		{http.MethodPost, "/v1/responses", "/v1/responses"},
-		{http.MethodPost, "/v1/messages", "/v1/messages"},
-		{http.MethodPost, "/inference/v1/generate", "/inference/v1/generate"},
-		{http.MethodPost, "/v1/chat/completions/", "/v1/chat/completions/"},
-		{http.MethodPost, "//v1/chat/completions", "/v1/chat/completions"},
-		{http.MethodGet, "/v1/models", "/v1/models"},
+		{"chat_completions", http.MethodPost, "/v1/chat/completions", "/v1/chat/completions"},
+		{"completions", http.MethodPost, "/v1/completions", "/v1/completions"},
+		{"responses", http.MethodPost, "/v1/responses", "/v1/responses"},
+		{"messages", http.MethodPost, "/v1/messages", "/v1/messages"},
+		{"vllm_generate", http.MethodPost, "/inference/v1/generate", "/inference/v1/generate"},
+		{"trailing_slash_kept", http.MethodPost, "/v1/chat/completions/", "/v1/chat/completions/"},
+		{"repeated_slash_merged", http.MethodPost, "//v1/chat/completions", "/v1/chat/completions"},
+		{"models", http.MethodGet, "/v1/models", "/v1/models"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
 			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
 			if err != nil {
@@ -558,17 +560,67 @@ func TestServerNoStepsPassesInferenceThrough(t *testing.T) {
 			}
 		})
 	}
+}
 
-	for _, probe := range []string{pathHealthz, pathReadyz} {
-		upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
-		srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, probe, nil))
-		if _, got, _, _, _ := cap.get(); rec.Code != http.StatusOK || got != "" {
-			t.Fatalf("%s: got %d, gateway path %q; want 200 served locally", probe, rec.Code, got)
-		}
+// With no steps, a gRPC inference method is not served locally: the
+// passthrough forwards it when server.grpc_allowed_methods lists it and denies
+// it otherwise.
+func TestServerNoStepsPassesGRPCInferenceThrough(t *testing.T) {
+	methods := make([]string, 0, len(grpcRoutes))
+	for _, gr := range grpcRoutes {
+		methods = append(methods, gr.path)
+	}
+	tests := []struct {
+		name    string
+		allowed []string
+	}{
+		{name: "listed_methods_forwarded", allowed: methods},
+		{name: "unlisted_methods_denied"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, receivedPath := newH2CPathRecorder(t)
+			srv, err := New(config.ServerConfig{GRPCAllowedMethods: tt.allowed}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for _, method := range methods {
+				req := httptest.NewRequest(http.MethodPost, method, strings.NewReader("\x00\x00\x00\x00\x00"))
+				req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				rec := doPassthrough(t, srv, req)
+
+				wantPath, wantStatus := method, ""
+				if tt.allowed == nil {
+					wantPath, wantStatus = "", "7"
+				}
+				if got := receivedPath(); got != wantPath || rec.Header().Get(grpcframe.HeaderStatus) != wantStatus {
+					t.Fatalf("%s: gateway path %q, grpc-status %q; want %q, %q", method, got, rec.Header().Get(grpcframe.HeaderStatus), wantPath, wantStatus)
+				}
+			}
+		})
+	}
+}
+
+// With no steps, the probes stay local.
+func TestServerNoStepsServesProbesLocally(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "healthz", path: pathHealthz},
+		{name: "readyz", path: pathReadyz},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
+			srv, err := New(config.ServerConfig{}, pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, tt.path, nil))
+			if _, got, _, _, _ := cap.get(); rec.Code != http.StatusOK || got != "" {
+				t.Fatalf("got %d, gateway path %q; want 200 served locally", rec.Code, got)
+			}
+		})
 	}
 }
 
@@ -580,6 +632,7 @@ func TestServerReadinessChecks(t *testing.T) {
 		want   int
 	}{
 		{name: "no_checks", want: http.StatusOK},
+		{name: "nil_check_ignored", checks: []func() error{nil}, want: http.StatusOK},
 		{name: "passing_check", checks: []func() error{func() error { return nil }}, want: http.StatusOK},
 		{name: "failing_check", checks: []func() error{func() error { return errNotReady }}, want: http.StatusServiceUnavailable},
 		{name: "second_check_fails", checks: []func() error{func() error { return nil }, func() error { return errNotReady }}, want: http.StatusServiceUnavailable},

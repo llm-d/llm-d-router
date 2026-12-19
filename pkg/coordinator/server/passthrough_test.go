@@ -531,12 +531,15 @@ func newH2CPathRecorder(t *testing.T) (*httptest.Server, func() string) {
 
 func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 	tests := []struct {
-		name string
-		path string
+		name     string
+		path     string
+		wantPath string
 	}{
-		{name: "health_check", path: "/grpc.health.v1.Health/Check"},
-		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck"},
-		{name: "configured_method", path: "/vllm.Control/GetModelInfo"},
+		{name: "health_check", path: "/grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
+		{name: "sglang_health_check", path: "/sglang.api.v1.SglangService/HealthCheck", wantPath: "/sglang.api.v1.SglangService/HealthCheck"},
+		{name: "configured_method", path: "/vllm.Control/GetModelInfo", wantPath: "/vllm.Control/GetModelInfo"},
+		{name: "repeated_slash_merged", path: "//grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
+		{name: "dot_segment_resolved", path: "/x/../grpc.health.v1.Health/Check", wantPath: "/grpc.health.v1.Health/Check"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -549,7 +552,7 @@ func TestPassthrough_ForwardsAllowedGRPCMethod(t *testing.T) {
 			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 			doPassthrough(t, srv, req)
 
-			require.Equal(t, tt.path, receivedPath())
+			require.Equal(t, tt.wantPath, receivedPath())
 		})
 	}
 }
@@ -1063,6 +1066,8 @@ func TestPassthrough_RedirectsEncodedSeparators(t *testing.T) {
 		{name: "dot_segments_resolved", path: "/v1/models/..%2F..%2Fadmin", wantLocation: "/admin"},
 		{name: "no_open_redirect", path: "/%2F%2Fevil.example/x", wantLocation: "/evil.example/x"},
 		{name: "trailing_slash_kept", path: "/v1%2Fmodels/", wantLocation: "/v1/models/"},
+		{name: "literal_backslash", path: `/v1\models`, wantLocation: "/v1/models"},
+		{name: "encoded_backslash_no_open_redirect", path: "/%5C%5Cevil.example/x", wantLocation: "/evil.example/x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

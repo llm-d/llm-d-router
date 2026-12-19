@@ -1081,7 +1081,10 @@ order in the file is the execution order; there is no implicit reordering.
 With `steps: []` and no `server.loopback`, the coordinator registers no inference or
 gRPC route. Every request except `/healthz` and `/readyz` goes to the
 [passthrough](api-routing.md#client-http-paths), which applies the client path allowlist and
-the gRPC method allowlist (`server.grpc_allowed_methods`).
+the gRPC method allowlist (`server.grpc_allowed_methods`). The gRPC inference methods
+(`/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream`,
+`/sglang.api.v1.SglangService/Generate`) are not in the default allowlist, so a gRPC
+deployment must list them there.
 
 ### Environment overrides
 

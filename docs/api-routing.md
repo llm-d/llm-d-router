@@ -91,7 +91,8 @@ segments or an encoded slash do not change the outcome. The 405 in the table
 applies to the exact path only. The passthrough merges repeated slashes and
 resolves dot segments in every other request path and keeps a trailing slash,
 as Envoy's `merge_slashes` and `normalize_path` do. It answers an HTTP request
-whose path has an encoded slash or backslash with a 307 redirect to the decoded,
+whose path has an encoded slash, an encoded backslash or a literal backslash
+with a 307 redirect to the decoded,
 cleaned path, as Envoy's `UNESCAPE_AND_REDIRECT` does, so the follow-up request
 passes the client path allowlist like any other. A gRPC request keeps such a
 path, because gRPC clients do not follow redirects.

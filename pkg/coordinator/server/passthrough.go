@@ -106,7 +106,8 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Clean the path as Envoy's merge_slashes, normalize_path and
 	// path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT do, before the
 	// allowlist and EPP see it, so the forwarded path does not depend on a
-	// gateway doing the same. An HTTP path with an encoded separator is never
+	// gateway doing the same. EscapedPath encodes a literal backslash as %5C, so
+	// it counts as an encoded separator. An HTTP path with one is never
 	// forwarded: the client is redirected to the decoded path, which
 	// http.Redirect cleans and the follow-up request takes through the
 	// allowlist. gRPC clients do not follow redirects, so a gRPC path with one
