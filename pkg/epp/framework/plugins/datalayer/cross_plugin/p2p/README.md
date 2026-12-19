@@ -58,6 +58,11 @@ Parameters:
   source address, such as Istio in REDIRECT mode (`127.0.0.6`), or when the
   network masquerades pod traffic. Istio TPROXY mode keeps the pod IP and
   does not need it.
+- `protocolVersion`: Outbound peer sync protocol (`v1` or `v2`). Defaults to
+  `v1`. The listener accepts both `v1` and `v2`. With `v2`, a replica tries the
+  bidirectional protobuf `v2` stream first and falls back to `v1` only when the
+  peer reports `v2` is unsupported. Transport errors retry `v2` without
+  downgrading.
 
 ### Publisher timing
 
