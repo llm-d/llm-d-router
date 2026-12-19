@@ -15,7 +15,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package engine holds transport-neutral configuration for the Endpoint Picker.
+// Package engine holds the transport-neutral Endpoint Picker engine, session
+// lifecycle, and configuration.
 package engine
 
 import (

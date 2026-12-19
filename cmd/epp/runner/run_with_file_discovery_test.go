@@ -44,6 +44,7 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
@@ -610,7 +611,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
 
-	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.PluginStateDebugPath)
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
 	var body []byte
 	require.Eventually(t, func() bool {
@@ -654,7 +655,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 
 			var endpointsAPI http.Handler
 			if tc.enabled {
-				endpointsAPI = runserver.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
+				endpointsAPI = engine.NewEndpointsAPIHandler(datastore.NewDatastore(ctx, nil), func() bool { return true })
 			}
 			port, err := fwknet.GetFreePort()
 			require.NoError(t, err)
@@ -663,7 +664,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
 			}()
 
-			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, runserver.EndpointsAPIPath)
+			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.EndpointsAPIPath)
 			client := &http.Client{Timeout: 2 * time.Second}
 			var status int
 			require.Eventually(t, func() bool {
@@ -1063,4 +1064,107 @@ dataLayer:
 	// The source runs on the serving context, which ends when the runner returns.
 	require.Same(t, r.servingCtx, src.startCtx)
 	require.ErrorIs(t, r.servingCtx.Err(), context.Canceled)
+}
+
+type blockingDiscovery struct {
+	*readyDiscovery
+}
+
+func (d *blockingDiscovery) Start(ctx context.Context, _ fwkdl.DiscoveryNotifier) error {
+	<-ctx.Done()
+	return nil
+}
+
+func startFileDiscoveryForEndpointsAPI(t *testing.T, enableEndpointsAPI bool) (string, *blockingDiscovery, func()) {
+	t.Helper()
+	const discType = "endpoints-api-blocking-discovery"
+	disc := &blockingDiscovery{readyDiscovery: &readyDiscovery{ready: make(chan struct{})}}
+	fwkplugin.Register(discType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return disc, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, discType)
+		delete(fwkplugin.RegistryMetadata, discType)
+	})
+
+	metricsPort, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+	opts := runserver.NewOptions()
+	opts.MetricsBindAddress = "127.0.0.1"
+	opts.MetricsPort = uint16(metricsPort) //#nosec -- port is an OS-assigned ephemeral TCP port, always <= 65535
+	opts.EnableEndpointsAPI = enableEndpointsAPI
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - {name: disc, type: %s}
+  - {name: src, type: metrics-data-source}
+  - {name: extractor, type: core-metrics-extractor}
+dataLayer:
+  injectDefaults: false
+  discovery: {endpoints: {pluginRef: disc}}
+  sources: [{pluginRef: src, extractors: [{pluginRef: extractor}]}]
+`, discType)
+
+	r := NewRunner()
+	r.grpcListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.grpcListener.Close() })
+	r.healthListener, err = fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.healthListener.Close() })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
+	require.NoError(t, err)
+	runErr := make(chan error, 1)
+	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
+
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case err := <-runErr:
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("runWithFileDiscovery returned unexpected error: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("runWithFileDiscovery did not return")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return fmt.Sprintf("http://127.0.0.1:%d%s", metricsPort, engine.EndpointsAPIPath), disc, stop
+}
+
+func TestRunWithFileDiscovery_EndpointsAPI(t *testing.T) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	waitStatus := func(t *testing.T, url string) int {
+		t.Helper()
+		var status int
+		require.Eventually(t, func() bool {
+			resp, err := client.Get(url)
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			status = resp.StatusCode
+			return true
+		}, 5*time.Second, 10*time.Millisecond, "metrics server did not accept connections")
+		return status
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		url, _, stop := startFileDiscoveryForEndpointsAPI(t, false)
+		require.Equal(t, http.StatusNotFound, waitStatus(t, url))
+		stop()
+	})
+
+	t.Run("enabled", func(t *testing.T) {
+		url, disc, stop := startFileDiscoveryForEndpointsAPI(t, true)
+		require.Equal(t, http.StatusServiceUnavailable, waitStatus(t, url))
+		close(disc.ready)
+		require.Equal(t, http.StatusOK, waitStatus(t, url))
+		stop()
+	})
 }

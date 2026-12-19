@@ -155,7 +155,7 @@ func TestNewServerRunnerObjectiveBands(t *testing.T) {
 
 	gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
 	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		controller.NewControllerConfig(false), priorities)
+		controller.NewControllerConfig(false), priorities, nil, nil)
 
 	registry, ok := serverRunner.PriorityBandControlPlane.(*fcregistry.FlowRegistry)
 	require.True(t, ok, "control plane is %T, want the flow registry", serverRunner.PriorityBandControlPlane)

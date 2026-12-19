@@ -22,10 +22,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/pflag"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	healthPb "google.golang.org/grpc/health/grpc_health_v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -61,6 +64,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fccontroller "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/controller"
@@ -633,26 +637,8 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		}
 	}
 
-	if r.PluginHandle == nil {
-		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
-	} else if err = runserver.SetupPluginStateDebugHandler(mgr, r.PluginHandle); err != nil {
-		setupLog.Error(err, "Failed to setup plugin state debug handler")
-		return nil, nil, err
-	}
-
-	if opts.EnableEndpointsAPI {
-		if err = mgr.AddMetricsServerExtraHandler(runserver.EndpointsAPIPath, runserver.NewEndpointsAPIHandler(ds, endpointsAPIReady(ds, disc, configuredDiscovery))); err != nil {
-			setupLog.Error(err, "Failed to setup endpoints API handler")
-			return nil, nil, err
-		}
-	}
-
 	if opts.SchedulingDecisionsHistory > 0 {
 		r.decisionRecorder = decisionhistory.NewRecorder(opts.SchedulingDecisionsHistory, opts.SchedulingDecisionsTopEndpoints)
-		if err = runserver.SetupSchedulingDecisionsDebugHandler(mgr, r.decisionRecorder); err != nil {
-			setupLog.Error(err, "Failed to setup scheduling decisions debug handler")
-			return nil, nil, err
-		}
 	}
 
 	// --- Initialize Core EPP Components ---
@@ -673,7 +659,24 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		return nil, nil, err
 	}
 
-	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil)
+	var engineCheckers []fwkplugin.ReadinessChecker
+	if r.PluginHandle != nil {
+		engineCheckers = pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
+	}
+	engineCheckers = append(engineCheckers, r.dlRuntime)
+	if configuredDiscovery {
+		engineCheckers = append(engineCheckers, engine.DiscoveryReadiness{EndpointDiscovery: disc})
+	}
+	endpointsReady := engine.EndpointsAPIReady(ds, disc, configuredDiscovery)
+	serverRunner := r.newServerRunner(servingCtx, opts, eppConfig, ds, scheduler, gknn, controllerCfg, nil, engineCheckers, endpointsReady)
+
+	if r.PluginHandle == nil {
+		setupLog.Info("Plugin state debug handler not registered: plugin handle unavailable")
+	}
+	if err = registerAdminHandlers(mgr, serverRunner.Engine.AdminHandlers(), opts.EnableEndpointsAPI); err != nil {
+		setupLog.Error(err, "Failed to setup admin handlers")
+		return nil, nil, err
+	}
 
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP controllers")
@@ -694,11 +697,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 	r.draining = &atomic.Bool{}
 	r.serverRunner = serverRunner
 	r.healthGRPCPort = opts.GRPCHealthPort
-	readinessCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
-	readinessCheckers = append(readinessCheckers, r.dlRuntime, extProcReadiness{serverRunner})
-	if configuredDiscovery {
-		readinessCheckers = append(readinessCheckers, discoveryReadiness{disc})
-	}
+	readinessCheckers := append(slices.Clone(engineCheckers), extProcReadiness{serverRunner})
 	r.healthGRPCServer = newHealthGRPCServer(ctrl.Log.WithName("health"), ds, isLeader, r.draining, opts.EnableLeaderElection, r.appProtocolSupporters(), readinessCheckers)
 	if opts.WatchConfigFile {
 		if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
@@ -739,32 +738,6 @@ func notificationCacheOverride(byObject map[client.Object]cache.ByObject) func(*
 	}
 }
 
-// endpointsAPIReady returns the readiness gate of the endpoints API in
-// Kubernetes mode. With a configured discovery plugin the pool is set before
-// discovery runs, so the gate follows the plugin's Ready channel, as in
-// file-discovery mode; otherwise it follows the pool sync.
-func endpointsAPIReady(ds datastore.Datastore, disc fwkdl.EndpointDiscovery, configuredDiscovery bool) func() bool {
-	if !configuredDiscovery {
-		return ds.PoolHasSynced
-	}
-	return func() bool { return discoveryReadiness{disc}.CheckReady() == nil }
-}
-
-// discoveryReadiness reports a discovery plugin ready once its Ready channel
-// is closed, so health checks follow the EndpointDiscovery.Ready contract.
-type discoveryReadiness struct {
-	fwkdl.EndpointDiscovery
-}
-
-func (d discoveryReadiness) CheckReady() error {
-	select {
-	case <-d.Ready():
-		return nil
-	default:
-		return fmt.Errorf("discovery plugin %s is not ready", d.TypedName())
-	}
-}
-
 // registerMetrics registers the EPP metrics, labeled with poolName, and the
 // collectors that report ds.
 func (r *Runner) registerMetrics(opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig, ds datastore.Datastore, poolName string) {
@@ -800,24 +773,47 @@ func (r *Runner) configureServing(opts *runserver.Options, eppConfig *config.Con
 // provisioned as flow control priority bands before the server runner is
 // returned.
 func (r *Runner) newServerRunner(ctx context.Context, opts *runserver.Options, eppConfig *config.Config, ds datastore.Datastore,
-	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg controller.ControllerConfig, objectivePriorities map[int]struct{}) *runserver.ExtProcServerRunner {
+	scheduler requestcontrol.Scheduler, gknn common.GKNN, controllerCfg controller.ControllerConfig,
+	objectivePriorities map[int]struct{}, readinessCheckers []fwkplugin.ReadinessChecker, endpointsReady func() bool) *runserver.ExtProcServerRunner {
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds,
 		requestcontrol.WithDisableEndpointSubsetFilter(opts.DisableEndpointSubsetFilter)))
 	endpointCandidates, admissionController, bandControlPlane, requestEvictor := r.initAdmissionControl(ctx, opts, eppConfig, endpointCandidates, gknn.Name, gknn.NamespacedName.String())
 	provisionObjectiveBands(bandControlPlane, objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(ds, scheduler, admissionController, endpointCandidates, r.requestControlConfig, gknn.Name)
+	var evictionLookup engine.EvictionLookup
 	if requestEvictor != nil {
 		director.SetRequestEvictor(requestEvictor)
+		if reg := requestEvictor.EvictionRegistry(); reg != nil {
+			evictionLookup = reg
+		}
 	}
+
+	responders := r.requestControlConfig.Responders()
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config:                     opts.Config,
+		GKNN:                       gknn,
+		Datastore:                  ds,
+		Director:                   director,
+		ParserRegistry:             r.parserRegistry,
+		PriorityBandControlPlane:   bandControlPlane,
+		EvictionLookup:             evictionLookup,
+		Responders:                 responders,
+		PluginHandle:               r.PluginHandle,
+		DecisionRecorder:           r.decisionRecorder,
+		ReadinessCheckers:          readinessCheckers,
+		EndpointsReady:             endpointsReady,
+		SpanKind:                   trace.SpanKindServer,
+		Logger:                     ctrl.Log.WithName("engine"),
+		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
+	})
 
 	serverRunner := runserver.NewExtProcServerRunner(opts, gknn, controllerCfg, ds, director,
 		r.parserRegistry, eppConfig.SaturationDetector, bandControlPlane)
-	serverRunner.Responders = r.requestControlConfig.Responders()
+	serverRunner.Engine = eng
+	serverRunner.Responders = responders
 	serverRunner.ForwardInputControlHeaders = eppConfig.ForwardInputControlHeaders
-	if requestEvictor != nil {
-		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
-	}
+	serverRunner.EvictChannelLookup = evictionLookup
 	return serverRunner
 }
 
@@ -1784,8 +1780,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// runner's band control plane is read only by SetupWithManager, which this
 	// mode never calls, and NewControllerConfig(false) starts no
 	// InferenceObjective reconciler, so nothing updates the bands at runtime.
+	pluginCheckers := pluginReadinessCheckers(r.PluginHandle.GetAllPlugins())
+	engineCheckers := append(slices.Clone(pluginCheckers), engine.DiscoveryReadiness{EndpointDiscovery: disc})
 	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		controller.NewControllerConfig(false), objectivePriorities)
+		controller.NewControllerConfig(false), objectivePriorities, engineCheckers, engine.EndpointsAPIReady(ds, disc, true))
 	if r.grpcListener != nil {
 		serverRunner.GrpcListener = r.grpcListener
 	}
@@ -1808,7 +1806,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		isLeader:              isLeader,
 		leaderElectionEnabled: false,
 		supporters:            r.appProtocolSupporters(),
-		readinessCheckers: append(pluginReadinessCheckers(r.PluginHandle.GetAllPlugins()),
+		readinessCheckers: append(slices.Clone(pluginCheckers),
 			extProcReadiness{serverRunner}),
 	})
 
@@ -1858,14 +1856,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	g.Add("metrics", func(ctx context.Context) error {
 		var endpointsAPI http.Handler
 		if opts.EnableEndpointsAPI {
-			endpointsAPI = runserver.NewEndpointsAPIHandler(ds, func() bool {
-				select {
-				case <-disc.Ready():
-					return true
-				default:
-					return false
-				}
-			})
+			endpointsAPI = serverRunner.Engine.AdminHandlers()[engine.EndpointsAPIPath]
 		}
 		return serveMetrics(ctx, opts.MetricsAddr(), opts.EnablePprof, r.PluginHandle, endpointsAPI)
 	})
@@ -1888,6 +1879,18 @@ func (r *Runner) runFileDiscovery(ctx context.Context, opts *runserver.Options, 
 	return err
 }
 
+func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers map[string]http.Handler, enableEndpointsAPI bool) error {
+	for _, path := range slices.Sorted(maps.Keys(handlers)) {
+		if path == engine.EndpointsAPIPath && !enableEndpointsAPI {
+			continue
+		}
+		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
+			return fmt.Errorf("register admin handler %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
 // metricsShutdownTimeout bounds graceful shutdown of the metrics server so a
 // scraper holding a connection at process exit cannot block termination.
 const metricsShutdownTimeout = 5 * time.Second
@@ -1898,7 +1901,7 @@ const metricsShutdownTimeout = 5 * time.Second
 // pkg/epp/metrics.Register), not the prometheus default registry. The handler
 // must serve ctrlmetrics.Registry directly; promhttp.Handler() would expose only
 // Go runtime/process metrics and silently omit every EPP metric.
-// endpointsAPI is served at runserver.EndpointsAPIPath when non-nil.
+// endpointsAPI is served at engine.EndpointsAPIPath when non-nil.
 func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fwkplugin.HandlePlugins, endpointsAPI http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
@@ -1907,9 +1910,9 @@ func serveMetrics(ctx context.Context, addr string, enablePprof bool, plugins fw
 			mux.Handle(path, h)
 		}
 	}
-	mux.Handle(runserver.PluginStateDebugPath, runserver.NewPluginStateDebugHandler(plugins))
+	mux.Handle(engine.PluginStateDebugPath, engine.NewPluginStateDebugHandler(plugins))
 	if endpointsAPI != nil {
-		mux.Handle(runserver.EndpointsAPIPath, endpointsAPI)
+		mux.Handle(engine.EndpointsAPIPath, endpointsAPI)
 	}
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

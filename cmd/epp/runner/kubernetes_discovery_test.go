@@ -19,6 +19,8 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,10 +40,12 @@ import (
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	discoveryendpointslice "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/endpointslice"
 	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -222,7 +226,7 @@ func (d *readyDiscovery) Ready() <-chan struct{}                               {
 
 func TestDiscoveryReadiness(t *testing.T) {
 	d := &readyDiscovery{ready: make(chan struct{})}
-	checker := discoveryReadiness{d}
+	checker := engine.DiscoveryReadiness{EndpointDiscovery: d}
 	require.ErrorContains(t, checker.CheckReady(), "test-discovery")
 	close(d.ready)
 	require.NoError(t, checker.CheckReady())
@@ -240,12 +244,68 @@ func TestEndpointsAPIReady(t *testing.T) {
 	require.True(t, ds.PoolHasSynced())
 
 	d := &readyDiscovery{ready: make(chan struct{})}
-	require.True(t, endpointsAPIReady(ds, d, false)(), "without a configured plugin the pool sync gates")
+	require.True(t, engine.EndpointsAPIReady(ds, d, false)(), "without a configured plugin the pool sync gates")
 
-	ready := endpointsAPIReady(ds, d, true)
+	ready := engine.EndpointsAPIReady(ds, d, true)
 	require.False(t, ready(), "a configured plugin gates until its initial sync")
 	close(d.ready)
 	require.True(t, ready())
+}
+
+type muxRegistrar struct {
+	*http.ServeMux
+}
+
+func (m muxRegistrar) AddMetricsServerExtraHandler(path string, handler http.Handler) error {
+	m.Handle(path, handler)
+	return nil
+}
+
+type emptyPluginHandle struct {
+	fwkplugin.HandlePlugins
+}
+
+func (emptyPluginHandle) GetAllPluginsWithNames() map[string]fwkplugin.Plugin {
+	return map[string]fwkplugin.Plugin{}
+}
+
+func TestRegisterAdminHandlers_EndpointsAPI(t *testing.T) {
+	newEngine := func() (*engine.Engine, *readyDiscovery) {
+		ds := datastore.NewDatastore(t.Context(), nil).WithEndpointPool(datalayer.NewEndpointPool("default", "epp"))
+		d := &readyDiscovery{ready: make(chan struct{})}
+		eng := engine.NewWithDependencies(engine.Dependencies{
+			Datastore:        ds,
+			PluginHandle:     emptyPluginHandle{},
+			DecisionRecorder: decisionhistory.NewRecorder(2, 5),
+			EndpointsReady:   engine.EndpointsAPIReady(ds, d, true),
+		})
+		return eng, d
+	}
+	getStatus := func(h http.Handler, path string) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		eng, _ := newEngine()
+		mux := muxRegistrar{ServeMux: http.NewServeMux()}
+		require.NoError(t, registerAdminHandlers(mux, eng.AdminHandlers(), false))
+		require.Equal(t, http.StatusNotFound, getStatus(mux, engine.EndpointsAPIPath))
+		require.Equal(t, http.StatusOK, getStatus(mux, engine.PluginStateDebugPath))
+		require.Equal(t, http.StatusOK, getStatus(mux, engine.SchedulingDecisionsDebugPath))
+	})
+
+	t.Run("enabled", func(t *testing.T) {
+		eng, d := newEngine()
+		mux := muxRegistrar{ServeMux: http.NewServeMux()}
+		require.NoError(t, registerAdminHandlers(mux, eng.AdminHandlers(), true))
+		require.Equal(t, http.StatusServiceUnavailable, getStatus(mux, engine.EndpointsAPIPath))
+		close(d.ready)
+		require.Equal(t, http.StatusOK, getStatus(mux, engine.EndpointsAPIPath))
+		require.Equal(t, http.StatusOK, getStatus(mux, engine.PluginStateDebugPath))
+		require.Equal(t, http.StatusOK, getStatus(mux, engine.SchedulingDecisionsDebugPath))
+	})
 }
 
 // TestSetupRejectsKubernetesDiscoveryWithoutNotificationSource fails startup

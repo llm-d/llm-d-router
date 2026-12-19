@@ -34,6 +34,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -152,11 +153,11 @@ func TestRequestBodyBudgetRejectsConcurrentOverflow(t *testing.T) {
 	second := newStream()
 	require.NoError(t, server.Process(second))
 	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(second.sentResponses))
-	require.EqualValues(t, len(body), server.requestBodyBudget.usedBytes())
+	require.EqualValues(t, len(body), server.requestBodyBudget.UsedBytes())
 
 	unblock()
 	require.NoError(t, <-firstResult)
-	require.Zero(t, server.requestBodyBudget.usedBytes())
+	require.Zero(t, server.requestBodyBudget.UsedBytes())
 	require.NoError(t, server.Process(newStream()))
 	require.EqualValues(t, 2, director.calls.Load())
 }
@@ -188,7 +189,7 @@ func TestRequestBodyBudgetStalledHeaderOnlyStreamsReserveZero(t *testing.T) {
 		}()
 	}
 	ready.Wait()
-	require.Zero(t, server.requestBodyBudget.usedBytes())
+	require.Zero(t, server.requestBodyBudget.UsedBytes())
 
 	normal := &replayProcessServer{
 		ctx:  context.Background(),
@@ -196,7 +197,7 @@ func TestRequestBodyBudgetStalledHeaderOnlyStreamsReserveZero(t *testing.T) {
 	}
 	require.NoError(t, server.Process(normal))
 	require.Zero(t, immediateStatus(normal.sentResponses))
-	require.Zero(t, server.requestBodyBudget.usedBytes())
+	require.Zero(t, server.requestBodyBudget.UsedBytes())
 
 	cancel()
 	wg.Wait()
@@ -206,8 +207,8 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 	t.Run("content-length exceeds max body size returns 413 even when budget is full", func(t *testing.T) {
 		server := newBudgetTestServer(t, &mockDirector{}, 1024)
 		server.SetMaxRequestBodySize(1024)
-		require.True(t, server.requestBodyBudget.tryReserve(1024))
-		defer server.requestBodyBudget.release(1024)
+		require.True(t, server.requestBodyBudget.TryReserve(1024))
+		defer server.requestBodyBudget.Release(1024)
 
 		stream := &replayProcessServer{
 			ctx: context.Background(),
@@ -220,14 +221,14 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_PayloadTooLarge, immediateStatus(stream.sentResponses))
-		require.EqualValues(t, 1024, server.requestBodyBudget.usedBytes())
+		require.EqualValues(t, 1024, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("content-length exceeds remaining budget returns 429", func(t *testing.T) {
 		server := newBudgetTestServer(t, &mockDirector{}, 1024)
 		server.SetMaxRequestBodySize(1024)
-		require.True(t, server.requestBodyBudget.tryReserve(600))
-		defer server.requestBodyBudget.release(600)
+		require.True(t, server.requestBodyBudget.TryReserve(600))
+		defer server.requestBodyBudget.Release(600)
 
 		stream := &replayProcessServer{
 			ctx: context.Background(),
@@ -240,13 +241,13 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(stream.sentResponses))
-		require.EqualValues(t, 600, server.requestBodyBudget.usedBytes())
+		require.EqualValues(t, 600, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("content-length zero with EndOfStream false passes header check when budget is full", func(t *testing.T) {
 		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		require.True(t, server.requestBodyBudget.tryReserve(1024))
-		defer server.requestBodyBudget.release(1024)
+		require.True(t, server.requestBodyBudget.TryReserve(1024))
+		defer server.requestBodyBudget.Release(1024)
 
 		reqCtx := &RequestContext{
 			RequestContext: requestcontrol.RequestContext{
@@ -277,13 +278,13 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(stream.sentResponses))
-		require.EqualValues(t, 1024, server.requestBodyBudget.usedBytes())
+		require.EqualValues(t, 1024, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("bodyless RequestHeaders EndOfStream succeeds when budget is full", func(t *testing.T) {
 		server := newBudgetTestServer(t, &mockDirector{}, 1024)
-		require.True(t, server.requestBodyBudget.tryReserve(1024))
-		defer server.requestBodyBudget.release(1024)
+		require.True(t, server.requestBodyBudget.TryReserve(1024))
+		defer server.requestBodyBudget.Release(1024)
 
 		headers := newRequestHeaders(map[string]string{":path": "/v1/models"})
 		headers.GetRequestHeaders().EndOfStream = true
@@ -293,7 +294,7 @@ func TestRequestBodyBudgetHeaderFastRejects(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Zero(t, immediateStatus(stream.sentResponses))
-		require.EqualValues(t, 1024, server.requestBodyBudget.usedBytes())
+		require.EqualValues(t, 1024, server.requestBodyBudget.UsedBytes())
 	})
 }
 
@@ -301,8 +302,8 @@ func TestRequestBodyBudgetMidBodyRejectionsRollBackChunks(t *testing.T) {
 	t.Run("mid-body budget overflow returns 429 and rolls back earlier chunks", func(t *testing.T) {
 		server := newBudgetTestServer(t, &mockDirector{}, 100)
 		server.SetMaxRequestBodySize(100)
-		require.True(t, server.requestBodyBudget.tryReserve(90))
-		defer server.requestBodyBudget.release(90)
+		require.True(t, server.requestBodyBudget.TryReserve(90))
+		defer server.requestBodyBudget.Release(90)
 
 		stream := &replayProcessServer{
 			ctx: context.Background(),
@@ -322,7 +323,7 @@ func TestRequestBodyBudgetMidBodyRejectionsRollBackChunks(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(stream.sentResponses))
-		require.EqualValues(t, 90, server.requestBodyBudget.usedBytes())
+		require.EqualValues(t, 90, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("mid-body max size violation returns 413 and rolls back earlier chunks", func(t *testing.T) {
@@ -347,7 +348,7 @@ func TestRequestBodyBudgetMidBodyRejectionsRollBackChunks(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_PayloadTooLarge, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 }
 
@@ -365,7 +366,7 @@ func TestRequestBodyBudgetFinalEmptyChunkSucceedsAtFullBudget(t *testing.T) {
 	stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
 	require.NoError(t, server.Process(stream))
 	require.Zero(t, immediateStatus(stream.sentResponses))
-	require.Zero(t, server.requestBodyBudget.usedBytes())
+	require.Zero(t, server.requestBodyBudget.UsedBytes())
 }
 
 func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
@@ -382,7 +383,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 		stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_BadRequest, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("trailing request headers", func(t *testing.T) {
@@ -392,7 +393,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 		stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_BadRequest, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("duplicate request headers mid-body releases reserved bytes", func(t *testing.T) {
@@ -411,7 +412,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 		stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_BadRequest, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("body chunk after bodyless request headers", func(t *testing.T) {
@@ -429,7 +430,7 @@ func TestRequestBodyBudgetRejectsMessagesAfterEndOfBody(t *testing.T) {
 		stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_BadRequest, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 }
 
@@ -441,7 +442,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 		stream := newInFlightProcessServer(requestMessages(reqcommon.PathCompletions, []byte(body), 8))
 		stream.start(t, server)
 		t.Cleanup(func() { require.NoError(t, stream.finish()) })
-		require.Eventually(t, func() bool { return server.requestBodyBudget.usedBytes() == 0 }, time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return server.requestBodyBudget.UsedBytes() == 0 }, time.Second, time.Millisecond)
 	})
 
 	t.Run("released on send error", func(t *testing.T) {
@@ -452,7 +453,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 			sendErr: errors.New("send failed"),
 		}
 		require.ErrorContains(t, server.Process(stream), "send failed")
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("trailers end body", func(t *testing.T) {
@@ -466,7 +467,7 @@ func TestRequestBodyBudgetReleasedAfterForwardingAndOnError(t *testing.T) {
 		stream := &replayProcessServer{ctx: context.Background(), reqs: reqs}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 }
 
@@ -505,7 +506,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 		stream := &stallingProcessServer{replayProcessServer: replayProcessServer{ctx: ctx, reqs: reqs}}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_RequestTimeout, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("slow-loris trickle gets 408", func(t *testing.T) {
@@ -521,7 +522,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream))
 		require.Equal(t, envoyTypePb.StatusCode_RequestTimeout, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("time after body completes is not bounded", func(t *testing.T) {
@@ -556,7 +557,7 @@ func TestRequestBodyTimeout(t *testing.T) {
 		stream := &stallingProcessServer{replayProcessServer: replayProcessServer{ctx: ctx, reqs: reqs}}
 		require.ErrorIs(t, server.Process(stream), context.DeadlineExceeded)
 		require.Zero(t, immediateStatus(stream.sentResponses))
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 }
 
@@ -598,7 +599,7 @@ func TestRequestBodyBudgetRetainedAcrossAsyncHolder(t *testing.T) {
 			reqs: requestMessages(reqcommon.PathCompletions, []byte(body), 16),
 		}
 		require.ErrorIs(t, server.Process(stream1), context.Canceled)
-		require.Equal(t, limit, server.requestBodyBudget.usedBytes(), "budget must stay reserved while async holder still owns the body")
+		require.Equal(t, limit, server.requestBodyBudget.UsedBytes(), "budget must stay reserved while async holder still owns the body")
 
 		// A concurrent request must see the exhausted budget until the async holder releases.
 		stream2 := &replayProcessServer{
@@ -612,7 +613,7 @@ func TestRequestBodyBudgetRetainedAcrossAsyncHolder(t *testing.T) {
 		// Calling release twice must be idempotent and never drive usedBytes negative.
 		dir.releases[0]()
 		dir.releases[0]()
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 
 		// Once released, a subsequent request can reserve the budget again.
 		dir.onHandle = nil
@@ -622,21 +623,21 @@ func TestRequestBodyBudgetRetainedAcrossAsyncHolder(t *testing.T) {
 		}
 		require.NoError(t, server.Process(stream3))
 		require.Zero(t, immediateStatus(stream3.sentResponses))
-		require.Equal(t, limit, server.requestBodyBudget.usedBytes(), "normal completion must still wait for async holder")
+		require.Equal(t, limit, server.requestBodyBudget.UsedBytes(), "normal completion must still wait for async holder")
 		dir.releases[1]()
-		require.Zero(t, server.requestBodyBudget.usedBytes())
+		require.Zero(t, server.requestBodyBudget.UsedBytes())
 	})
 
 	t.Run("retain after release is a no-op", func(t *testing.T) {
-		b := newRequestBodyBudget(64)
-		require.True(t, b.tryReserve(32))
-		res := b.newReservation(32)
-		res.release()
-		require.Zero(t, b.usedBytes())
+		b := engine.NewRequestBodyBudget(64)
+		require.True(t, b.TryReserve(32))
+		res := b.NewReservation(32)
+		res.Release()
+		require.Zero(t, b.UsedBytes())
 
-		lateRelease := res.retain()
+		lateRelease := res.Retain()
 		lateRelease()
-		require.Zero(t, b.usedBytes())
+		require.Zero(t, b.UsedBytes())
 	})
 }
 
@@ -719,7 +720,7 @@ func TestRequestBodyBudgetHeldDuringCloseOnEarlyExit(t *testing.T) {
 				t.Fatal("timed out waiting for cleanup hook")
 			}
 
-			require.Equal(t, limit, server.requestBodyBudget.usedBytes(), "budget must stay reserved while Close runs cleanup hooks")
+			require.Equal(t, limit, server.requestBodyBudget.UsedBytes(), "budget must stay reserved while Close runs cleanup hooks")
 			stream2 := &replayProcessServer{
 				ctx:  context.Background(),
 				reqs: requestMessages(tc.path, []byte(body), 8),
@@ -730,9 +731,56 @@ func TestRequestBodyBudgetHeldDuringCloseOnEarlyExit(t *testing.T) {
 			releaseCleanup()
 			require.NoError(t, <-done)
 			require.Equal(t, tc.wantStatus, immediateStatus(stream1.sentResponses))
-			require.Zero(t, server.requestBodyBudget.usedBytes())
+			require.Zero(t, server.requestBodyBudget.UsedBytes())
 		})
 	}
+}
+
+func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
+	dir := &budgetRetainingDirector{}
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			MaxRequestBodySize:     32,
+			RequestBodyMemoryLimit: 64,
+		},
+		Director:       dir,
+		ParserRegistry: registry,
+	})
+	server := NewStreamingServerWithEngine(eng, 64<<10, 0)
+	body := []byte(`{"model":"m","prompt":"hi"}`)
+
+	// Exhaust eng's shared budget externally and verify the server rejects with 429.
+	require.True(t, eng.RequestBodyBudget().TryReserve(64))
+	stream := &replayProcessServer{
+		ctx:  t.Context(),
+		reqs: requestMessages(reqcommon.PathCompletions, body, 8),
+	}
+	require.NoError(t, server.Process(stream))
+	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, immediateStatus(stream.sentResponses))
+	eng.RequestBodyBudget().Release(64)
+
+	// Exceed eng's per-request MaxRequestBodySize while the budget has headroom.
+	oversized := `{"model":"m","prompt":"` + string(bytes.Repeat([]byte("a"), 32)) + `"}`
+	stream2 := &replayProcessServer{
+		ctx:  t.Context(),
+		reqs: requestMessages(reqcommon.PathCompletions, []byte(oversized), 16),
+	}
+	require.NoError(t, server.Process(stream2))
+	require.Equal(t, envoyTypePb.StatusCode_PayloadTooLarge, immediateStatus(stream2.sentResponses))
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+
+	// Route a valid request through eng's director and retain its charge until released.
+	stream3 := &replayProcessServer{
+		ctx:  t.Context(),
+		reqs: requestMessages(reqcommon.PathCompletions, body, 8),
+	}
+	require.NoError(t, server.Process(stream3))
+	require.Zero(t, immediateStatus(stream3.sentResponses))
+	require.Len(t, dir.releases, 1)
+	require.Equal(t, int64(len(body)), eng.RequestBodyBudget().UsedBytes())
+	dir.releases[0]()
+	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
 }
 
 func BenchmarkProcessMultiChunkBody(b *testing.B) {
