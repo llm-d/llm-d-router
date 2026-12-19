@@ -227,6 +227,12 @@ func TestOpenAIParser_RequestStreamUsage(t *testing.T) {
 			payload: request.PayloadMap{"stream": true},
 			want:    map[string]any{"stream": true},
 		},
+		{
+			name:    "responses_render",
+			path:    "/v1/responses/render",
+			payload: request.PayloadMap{"stream": true},
+			want:    map[string]any{"stream": true},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -572,6 +578,22 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					"model":  "test",
 					"prompt": "render this",
 				},
+			},
+		},
+		{
+			name:    "responses_render_sub_path",
+			headers: map[string]string{":path": "/v1/responses/render"},
+			body: map[string]any{
+				"model": "test",
+				"input": "hi",
+			},
+		},
+		{
+			name:    "responses_render_sub_path_with_trailing_slash",
+			headers: map[string]string{":path": "/v1/responses/render/"},
+			body: map[string]any{
+				"model": "test",
+				"input": "hi",
 			},
 		},
 		{
@@ -2812,6 +2834,7 @@ func TestOpenAIParser_Claims(t *testing.T) {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,
