@@ -279,11 +279,14 @@ Whether the standalone Envoy proxy renders a fallback route to the model
 servers. With fail-open on, ext_proc is skipped when EPP is unreachable, so
 nothing sets the destination header that original_destination_cluster routes
 on; the fallback route sends those requests to the pool through a headless
-Service instead.
+Service instead. That Service selects the model-server pods by label, so the
+route needs router.modelServers.matchLabels: the endpoints a discovery plugin
+reports are not selected by one.
 */}}
 {{- define "llm-d-router.proxy.failOpenFallback.enabled" -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
-{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxy.failOpen" .) "true") -}}
+{{- $modelServers := .Values.router.modelServers | default dict -}}
+{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxy.failOpen" .) "true") $modelServers.matchLabels -}}
 true
 {{- else -}}
 false
@@ -776,6 +779,7 @@ true
 {{- include "llm-d-router.validations.deprecations" . }}
 {{- include "llm-d-router.validations.epp.resources" . }}
 {{- include "llm-d-router.validations.epp.inferenceObjectives" . }}
+{{- include "llm-d-router.validations.epp.endpointDiscovery" . }}
 {{- include "llm-d-router.validations.epp.tokenizer" . }}
 {{- include "llm-d-router.validations.epp.latencyPredictor" . }}
 {{- include "llm-d-router.validations.epp.preferredBackends" . }}

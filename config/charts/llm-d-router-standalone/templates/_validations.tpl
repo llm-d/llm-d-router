@@ -18,9 +18,10 @@ standalone validations
 {{- if not (or (eq $proxyMode "sidecar") (eq $proxyMode "service")) -}}
   {{- fail (printf ".Values.router.proxy.mode must be one of [sidecar, service], got %q" $proxyMode) -}}
 {{- end -}}
-{{- /* Without an InferencePool the EPP --endpoint-selector is rendered from modelServers.matchLabels; an empty selector is rejected by EPP at startup, so require it here. */ -}}
+{{- /* Without an InferencePool the EPP --endpoint-selector is rendered from modelServers.matchLabels; an empty selector is rejected by EPP at startup, so require it here. A Kubernetes-backed discovery plugin renders no selector and reads no labels. */ -}}
 {{- $useInferencePool := ne .Values.router.inferencePool.create false -}}
-{{- if not $useInferencePool -}}
+{{- $k8sDiscovery := include "llm-d-router.epp.endpointDiscovery.kubernetesPlugin" . | fromYaml -}}
+{{- if and (not $useInferencePool) (not $k8sDiscovery.type) -}}
   {{- if or (empty .Values.router.modelServers) (not .Values.router.modelServers.matchLabels) -}}
     {{- fail ".Values.router.modelServers.matchLabels is required when .Values.router.inferencePool.create=false: standalone mode renders the EPP --endpoint-selector from matchLabels and cannot start with an empty selector" -}}
   {{- end -}}
