@@ -532,11 +532,8 @@ func (opts *Options) Validate() error {
 		}
 	}
 
-	if opts.ConfigText != "" && opts.ConfigFile != "" {
-		return fmt.Errorf("both the %q and %q flags cannot be set at the same time", "config-file", "config-text")
-	}
-	if opts.WatchConfigFile && opts.ConfigFile == "" {
-		return fmt.Errorf("flag %q requires %q", "watch-config-file", "config-file")
+	if err := engine.ValidateConfigSource(&opts.Config); err != nil {
+		return err
 	}
 
 	if opts.SchedulingDecisionsHistory < 0 {

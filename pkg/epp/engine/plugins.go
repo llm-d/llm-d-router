@@ -17,6 +17,8 @@ limitations under the License.
 package engine
 
 import (
+	"sync"
+
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
@@ -141,8 +143,16 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/thunderagent"
 )
 
-// RegisterInTreePlugins registers the factory functions of all built-in plugins.
+var registerInTreePluginsOnce = sync.OnceFunc(registerInTreePlugins)
+
+// RegisterInTreePlugins registers the factory functions of all built-in plugins
+// at most once per process. Concurrent callers are safe for built-in plugins.
+// Hosts must finish custom plugin registration before concurrent registry reads.
 func RegisterInTreePlugins() {
+	registerInTreePluginsOnce()
+}
+
+func registerInTreePlugins() {
 	// request control screeners
 	// Alpha
 	fwkplugin.RegisterWithPluginDependencies(disaggregatedsetrollout.PluginType, fwkplugin.StabilityAlpha,

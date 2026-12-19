@@ -63,6 +63,15 @@ type ConfigReloaderConfig struct {
 // RunConfigWatcher watches cfg.ConfigFile and replaces cfg.Scheduler when
 // supported scheduling-profile changes are written, until ctx is canceled.
 func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
+	if cfg.Scheduler == nil {
+		return errors.New("config reloader requires Scheduler")
+	}
+	if cfg.StartupSourceConfig == nil {
+		return errors.New("config reloader requires StartupSourceConfig")
+	}
+	if cfg.PluginHandle == nil {
+		return errors.New("config reloader requires PluginHandle")
+	}
 	if ctx.Err() != nil {
 		return nil
 	}

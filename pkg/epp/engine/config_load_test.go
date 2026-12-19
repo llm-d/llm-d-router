@@ -19,6 +19,8 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,6 +71,45 @@ func TestLoadRawConfig(t *testing.T) {
 
 	_, err = LoadRawConfig(ctx, &Config{ConfigFile: filepath.Join(t.TempDir(), "missing.yaml")})
 	require.ErrorIs(t, err, os.ErrNotExist)
+
+	oversizedPath := filepath.Join(t.TempDir(), "oversized.yaml")
+	oversized := minimalConfigYAML + "#" + strings.Repeat("x", 1<<20)
+	require.NoError(t, os.WriteFile(oversizedPath, []byte(oversized), 0o644))
+	_, err = LoadRawConfig(ctx, &Config{ConfigFile: oversizedPath, WatchConfigFile: true})
+	require.ErrorContains(t, err, "exceeds 1 MiB limit")
+
+	_, err = LoadRawConfig(ctx, &Config{ConfigFile: cfgPath, ConfigText: minimalConfigYAML})
+	require.ErrorContains(t, err, "config-file")
+	require.ErrorContains(t, err, "config-text")
+
+	_, err = LoadRawConfig(ctx, &Config{WatchConfigFile: true})
+	require.ErrorContains(t, err, "watch-config-file")
+
+	_, err = LoadRawConfig(ctx, &Config{ConfigText: minimalConfigYAML, WatchConfigFile: true})
+	require.ErrorContains(t, err, "watch-config-file")
+}
+
+func TestLoadRawConfigConcurrent(t *testing.T) {
+	ctx := t.Context()
+	const workers = 4
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := LoadRawConfig(ctx, &Config{ConfigText: minimalConfigYAML})
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 func TestInstantiateConfig(t *testing.T) {
@@ -79,7 +120,7 @@ func TestInstantiateConfig(t *testing.T) {
 
 	dlRuntime := datalayer.NewRuntime(50 * time.Millisecond)
 	ds := datastore.NewDatastore(ctx, dlRuntime)
-	extra := &notDiscoveryPlugin{}
+	extra := &stubDiscovery{name: fwkplugin.TypedName{Type: "test-discovery", Name: "extra-discovery"}}
 
 	cfg, handle, rcCfg, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, 50*time.Millisecond, nil, extra)
 	require.NoError(t, err)
@@ -100,4 +141,8 @@ func TestInstantiateConfig(t *testing.T) {
 		}
 	}
 	assert.True(t, foundExtra)
+
+	duplicate := &stubDiscovery{name: fwkplugin.TypedName{Type: "test-discovery", Name: "random-picker"}}
+	_, _, _, err = InstantiateConfig(ctx, loaded.RawConfig.DeepCopy(), ds, dlRuntime, 50*time.Millisecond, nil, duplicate)
+	require.ErrorContains(t, err, `duplicate plugin name "random-picker"`)
 }

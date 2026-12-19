@@ -353,6 +353,9 @@ func ResolvePoolNamespace(poolNamespace string) string {
 // ResolveEndpointDiscovery returns the discovery plugin identified by
 // rawConfig.DataLayer.Discovery.Endpoints.PluginRef from handle.
 func ResolveEndpointDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig) (fwkdl.EndpointDiscovery, error) {
+	if !endpointDiscoveryConfigured(rawConfig) {
+		return nil, errors.New("discovery: no endpoint discovery plugin configured")
+	}
 	ref := rawConfig.DataLayer.Discovery.Endpoints.PluginRef
 	p := handle.Plugin(ref)
 	if p == nil {

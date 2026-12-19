@@ -392,6 +392,15 @@ func TestResolveEndpointDiscovery_FileDiscovery(t *testing.T) {
 	assert.Equal(t, "my-disc", disc.TypedName().Name)
 }
 
+func TestResolveEndpointDiscovery_NotConfigured(t *testing.T) {
+	handle := fwkplugin.NewEppHandle(t.Context(), nil)
+	_, err := ResolveEndpointDiscovery(handle, nil)
+	assert.ErrorContains(t, err, "no endpoint discovery plugin configured")
+
+	_, err = ResolveEndpointDiscovery(handle, &configapiv1.EndpointPickerConfig{})
+	assert.ErrorContains(t, err, "no endpoint discovery plugin configured")
+}
+
 func TestResolveEndpointDiscovery_PluginRefNotFound(t *testing.T) {
 	_, err := ResolveEndpointDiscovery(fwkplugin.NewEppHandle(t.Context(), nil), discoveryConfigRef("nonexistent"))
 	assert.ErrorContains(t, err, "nonexistent")
