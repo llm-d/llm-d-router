@@ -31,7 +31,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -59,7 +58,10 @@ type Option func(*newOptions)
 
 // WithEndpointDiscovery injects an EndpointDiscovery plugin instead of
 // selecting one from cfg and the raw configuration. When disc implements
-// KubernetesDiscovery, New selects RunModeK8s and uses disc.PoolGKNN().
+// KubernetesDiscovery, New selects RunModeK8s and uses disc.PoolGKNN(). Plugins
+// registered with fwkplugin.RegisterKubernetesDiscovery must implement
+// KubernetesDiscovery when injected. WithEndpointDiscovery cannot be combined
+// with a configuration that selects a Kubernetes discovery plugin.
 func WithEndpointDiscovery(disc fwkdl.EndpointDiscovery) Option {
 	return func(o *newOptions) { o.endpointDiscovery = disc }
 }
@@ -87,6 +89,20 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 	return func(o *newOptions) { o.decisionRecorder = recorder }
 }
 
+// ValidateEndpointTargetPorts checks that ports has between 1 and 8 entries and
+// that every port is in the valid TCP/UDP range (1 to 65535).
+func ValidateEndpointTargetPorts(ports []int) error {
+	if len(ports) == 0 || len(ports) > 8 {
+		return fmt.Errorf("flag %q should have length from 1 to 8", "endpoint-target-ports")
+	}
+	for _, port := range ports {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("invalid port number %d in %q", port, "endpoint-target-ports")
+		}
+	}
+	return nil
+}
+
 // NewEndpointPoolFromOptions constructs an EndpointPool from standalone selector
 // settings.
 func NewEndpointPoolFromOptions(
@@ -104,8 +120,8 @@ func NewEndpointPoolFromOptions(
 	if endpointSelector == nil {
 		return nil, errors.New("endpoint selector must not be nil")
 	}
-	if len(endpointTargetPorts) == 0 {
-		return nil, errors.New("endpoint target ports must not be empty")
+	if err := ValidateEndpointTargetPorts(endpointTargetPorts); err != nil {
+		return nil, err
 	}
 
 	pool := datalayer.NewEndpointPool(namespace, name)
@@ -209,6 +225,9 @@ func assembleDiscovery(
 		if k8sDisc, ok := injected.(KubernetesDiscovery); ok {
 			return assembleKubernetesFlagDiscovery(ctx, cfg, dlRuntime, k8sDisc)
 		}
+		if fwkplugin.IsKubernetesDiscovery(injected.TypedName().Type) {
+			return discoveryAssembly{}, fmt.Errorf("injected endpoint discovery plugin %q requires KubernetesDiscovery", injected.TypedName())
+		}
 		return assembleNonK8sDiscovery(ctx, cfg, dlRuntime, injected)
 	}
 
@@ -243,7 +262,9 @@ func assembleDiscovery(
 
 // New loads and validates configuration, instantiates plugins, configures the
 // data layer, builds admission control and the director, and returns an Engine.
-// New starts no listeners and builds no controller manager.
+// New starts no listeners and builds no controller manager. Callers must call
+// StartCrossReplicaPublisher after starting DataLayerRuntime (or
+// DataLayerRuntime().StartCrossReplicaSync) to publish flow-control band demand.
 //
 // ctx controls the lifetime of the datastore, instantiated plugins, and flow
 // controller. Callers must cancel ctx when New returns an error or after
@@ -279,6 +300,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	rawConfig := loaded.RawConfig
 	if err := validateKubernetesDiscoveryPluginsSelected(rawConfig); err != nil {
 		return nil, err
+	}
+	if o.endpointDiscovery != nil && KubernetesDiscoveryPlugin(rawConfig) {
+		return nil, errors.New("cannot use WithEndpointDiscovery when the configuration selects a Kubernetes discovery plugin")
 	}
 
 	dlRuntime := datalayer.NewRuntime(cfg.RefreshMetricsInterval)
@@ -324,11 +348,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(da.datastore,
 		requestcontrol.WithDisableEndpointSubsetFilter(cfg.DisableEndpointSubsetFilter)))
-	admissionController, bandControlPlane, requestEvictor := initAdmissionControl(
+	admissionController, bandControlPlane, requestEvictor, startCrossReplicaPublisher := initAdmissionControl(
 		ctx,
 		cfg.RefreshMetricsInterval,
 		cfg.MetricsStalenessThreshold,
-		loaded.FeatureGates[flowcontrol.FeatureGate],
 		eppConfig,
 		endpointCandidates,
 		da.gknn.Name,
@@ -375,5 +398,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	eng.endpointDiscovery = disc
 	eng.reloadableScheduler = reloadable
 	eng.runMode = da.mode
+	eng.startCrossReplicaPublisher = startCrossReplicaPublisher
 	return eng, nil
 }

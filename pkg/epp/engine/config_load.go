@@ -118,8 +118,8 @@ func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
 // InstantiateConfig instantiates plugins, adds an optional extraDiscovery
 // plugin, creates missing data producers, orders the producer DAG, registers
 // datalayer dependencies on dlRuntime, and populates rcCfg (or creates one when
-// nil). It returns an error when extraDiscovery shares a name with an existing
-// plugin on the handle.
+// nil). It returns an error when extraDiscovery or the built-in poll-status
+// producer shares a name with an existing plugin on the handle.
 func InstantiateConfig(
 	ctx context.Context,
 	rawConfig *configapiv1.EndpointPickerConfig,
@@ -142,16 +142,22 @@ func InstantiateConfig(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
 	}
-	if extraDiscovery != nil {
-		name := extraDiscovery.TypedName().Name
+	addUniquePlugin := func(p fwkplugin.Plugin) error {
+		name := p.TypedName().Name
 		if handle.Plugin(name) != nil {
-			return nil, nil, nil, fmt.Errorf("duplicate plugin name %q", name)
+			return fmt.Errorf("duplicate plugin name %q", name)
 		}
-		handle.AddPlugin(name, extraDiscovery)
+		handle.AddPlugin(name, p)
+		return nil
 	}
-
-	pollStatus := datalayer.NewPollStatusProducer(cfg.DataConfig)
-	handle.AddPlugin(pollStatus.TypedName().Name, pollStatus)
+	if extraDiscovery != nil {
+		if err := addUniquePlugin(extraDiscovery); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if err := addUniquePlugin(datalayer.NewPollStatusProducer(cfg.DataConfig)); err != nil {
+		return nil, nil, nil, err
+	}
 
 	// Auto-create any DataProducer plugins that are needed by consumers already in
 	// the config but not yet satisfied by an existing producer.

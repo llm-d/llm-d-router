@@ -88,6 +88,7 @@ type Engine struct {
 	endpointDiscovery                fwkdl.EndpointDiscovery
 	reloadableScheduler              *scheduling.ReloadableScheduler
 	runMode                          RunMode
+	startCrossReplicaPublisher       func()
 }
 
 // NewWithDependencies wraps already-assembled Endpoint Picker dependencies in an Engine.
@@ -257,4 +258,15 @@ func (e *Engine) ReadinessCheckers() []fwkplugin.ReadinessChecker {
 // constructed with NewWithDependencies.
 func (e *Engine) RunMode() RunMode {
 	return e.runMode
+}
+
+// StartCrossReplicaPublisher starts the flow-control band demand publisher on
+// the engine's lifecycle context. Call it after starting DataLayerRuntime (or
+// DataLayerRuntime().StartCrossReplicaSync) so a shared CrossReplicaStarter
+// finishes Start before the publisher writes to it. Repeated calls and calls
+// when flow-control cross-replica syncing is disabled are no-ops.
+func (e *Engine) StartCrossReplicaPublisher() {
+	if e.startCrossReplicaPublisher != nil {
+		e.startCrossReplicaPublisher()
+	}
 }

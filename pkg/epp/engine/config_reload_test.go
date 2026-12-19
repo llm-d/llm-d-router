@@ -111,6 +111,11 @@ schedulingProfiles:
 		want   string
 	}{
 		{
+			name:   "missing_config_file",
+			mutate: func(c *ConfigReloaderConfig) { c.ConfigFile = "" },
+			want:   "ConfigFile",
+		},
+		{
 			name:   "missing_scheduler",
 			mutate: func(c *ConfigReloaderConfig) { c.Scheduler = nil },
 			want:   "Scheduler",

@@ -103,6 +103,19 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	}
 	require.ErrorContains(t, eng.Ready(), "file-disc")
 	assert.NotNil(t, eng.NewSession(ctx))
+
+	engDisabled, err := New(ctx, Config{
+		ConfigText:             fileDiscoveryConfigYAML(endpointsPath),
+		FeatureGates:           []string{"flowControl=false"},
+		ObjectivesFile:         objectivesPath,
+		PoolNamespace:          "models",
+		RefreshMetricsInterval: 50 * time.Millisecond,
+	}, WithLogger(logr.Discard()))
+	require.NoError(t, err)
+	require.Equal(t, int32(10), *engDisabled.Datastore().ObjectiveGet("interactive").Spec.Priority)
+	require.Equal(t, int32(-1), *engDisabled.Datastore().ObjectiveGet("batch").Spec.Priority)
+	assert.Nil(t, engDisabled.priorityBandControlPlane)
+	engDisabled.StartCrossReplicaPublisher()
 }
 
 func TestNew_WithEndpointDiscovery(t *testing.T) {
@@ -264,6 +277,7 @@ func TestNew_WithRawConfigAndDecisionRecorder(t *testing.T) {
 	}
 	loaded, err := LoadRawConfig(ctx, &cfg)
 	require.NoError(t, err)
+	require.NoError(t, os.Remove(cfgPath))
 
 	recorder := decisionhistory.NewRecorder(4, 2)
 	eng, err := New(ctx, cfg,
@@ -384,6 +398,69 @@ schedulingProfiles:
 		_, err := New(ctx, Config{ConfigText: cfgText}, WithEndpointDiscovery(disc))
 		require.ErrorContains(t, err, `plugin "unused"`)
 	})
+
+	t.Run("injected_k8s_discovery_without_interface_rejected", func(t *testing.T) {
+		const k8sType = "test-engine-injected-k8s-no-iface"
+		fwkplugin.RegisterKubernetesDiscovery(k8sType, fwkplugin.StabilityBeta,
+			func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+				return &stubDiscovery{name: fwkplugin.TypedName{Type: k8sType, Name: "k8s-disc"}}, nil
+			})
+		t.Cleanup(func() {
+			delete(fwkplugin.Registry, k8sType)
+			delete(fwkplugin.RegistryMetadata, k8sType)
+		})
+		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: k8sType, Name: "k8s-disc"}}
+		_, err := New(ctx, Config{ConfigText: minimalConfigYAML}, WithEndpointDiscovery(disc))
+		require.ErrorContains(t, err, "requires KubernetesDiscovery")
+	})
+
+	t.Run("injected_discovery_with_selected_k8s_plugin_rejected", func(t *testing.T) {
+		const k8sType = "test-engine-selected-k8s-with-injected"
+		fwkplugin.RegisterKubernetesDiscovery(k8sType, fwkplugin.StabilityBeta,
+			func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+				return &stubDiscovery{name: fwkplugin.TypedName{Type: k8sType, Name: "selected"}}, nil
+			})
+		t.Cleanup(func() {
+			delete(fwkplugin.Registry, k8sType)
+			delete(fwkplugin.RegistryMetadata, k8sType)
+		})
+		cfgText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: selected
+    type: %s
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: selected
+`, k8sType)
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: "test-ns", Name: "pool-a"},
+			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
+		}
+		k8sDisc := NewKubernetesDiscoveryForGKNN(DiscoverySourcePoolName, gknn)
+		_, err := New(ctx, Config{ConfigText: cfgText}, WithEndpointDiscovery(k8sDisc))
+		require.ErrorContains(t, err, "cannot use WithEndpointDiscovery")
+	})
+
+	t.Run("invalid_endpoint_target_port", func(t *testing.T) {
+		t.Setenv("POD_NAME", "test-pool-0")
+		_, err := New(ctx, Config{
+			ConfigText:          minimalConfigYAML,
+			PoolNamespace:       "test-ns",
+			EndpointSelector:    labels.Everything(),
+			EndpointTargetPorts: []int{0},
+		})
+		require.ErrorContains(t, err, "invalid port number 0")
+	})
 }
 
 func TestNewEndpointPoolFromOptions(t *testing.T) {
@@ -395,6 +472,11 @@ func TestNewEndpointPoolFromOptions(t *testing.T) {
 	assert.Equal(t, sel, pool.Selector)
 	assert.Equal(t, []int{8000}, pool.TargetPorts)
 
+	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{1, 65535})
+	require.NoError(t, err)
+	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{1, 2, 3, 4, 5, 6, 7, 8})
+	require.NoError(t, err)
+
 	_, err = NewEndpointPoolFromOptions("", "pool", sel, []int{8000})
 	require.ErrorContains(t, err, "namespace")
 	_, err = NewEndpointPoolFromOptions("ns", "", sel, []int{8000})
@@ -402,5 +484,13 @@ func TestNewEndpointPoolFromOptions(t *testing.T) {
 	_, err = NewEndpointPoolFromOptions("ns", "pool", nil, []int{8000})
 	require.ErrorContains(t, err, "endpoint selector")
 	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, nil)
-	require.ErrorContains(t, err, "endpoint target ports")
+	require.ErrorContains(t, err, "length from 1 to 8")
+	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{1, 2, 3, 4, 5, 6, 7, 8, 9})
+	require.ErrorContains(t, err, "length from 1 to 8")
+	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{-1})
+	require.ErrorContains(t, err, "invalid port number -1")
+	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{0})
+	require.ErrorContains(t, err, "invalid port number 0")
+	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{65536})
+	require.ErrorContains(t, err, "invalid port number 65536")
 }

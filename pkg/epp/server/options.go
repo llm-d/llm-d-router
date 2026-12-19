@@ -522,13 +522,8 @@ func (opts *Options) Validate() error {
 	// pool-name and endpoint-selector are checked on the Kubernetes discovery
 	// path only; file discovery reads neither.
 	if opts.EndpointSelector != nil {
-		if len(opts.EndpointTargetPorts) == 0 || len(opts.EndpointTargetPorts) > 8 {
-			return fmt.Errorf("flag %q should have length from 1 to 8", "endpoint-target-ports")
-		}
-		for _, port := range opts.EndpointTargetPorts { // valid port range
-			if port < 1 || port > 65535 {
-				return fmt.Errorf("invalid port number %d in %q", port, "endpoint-target-ports")
-			}
+		if err := engine.ValidateEndpointTargetPorts(opts.EndpointTargetPorts); err != nil {
+			return err
 		}
 	}
 

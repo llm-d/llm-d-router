@@ -483,6 +483,7 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "failed to initialize data layer")
 		return nil, nil, err
 	}
+	eng.StartCrossReplicaPublisher()
 	if err := mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
 		return disc.Start(ctx, fwkdl.NewDiscoveryNotifier(ds))
 	}))); err != nil {
@@ -965,6 +966,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		if err := r.dlRuntime.StartCrossReplicaSync(r.servingCtx); err != nil {
 			return err
 		}
+		eng.StartCrossReplicaPublisher()
 		<-ctx.Done()
 		return nil
 	})

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -48,38 +47,20 @@ const (
 	evictionLeadingSensorGrace = 10 * time.Millisecond
 )
 
-// InitAdmissionControl builds the request admission controller, gated by
-// flowControlEnabled. When enabled it constructs the FlowRegistry,
-// FlowController, and optional RequestEvictor. Otherwise it returns the legacy
-// saturation-only controller. poolName is the resolved pool name that labels
-// flow control metrics and admission records.
-func InitAdmissionControl(
-	ctx context.Context,
-	cfg *Config,
-	flowControlEnabled bool,
-	eppConfig *config.Config,
-	endpointCandidates contracts.EndpointCandidates,
-	poolName string,
-	crossReplicaScope string,
-) (requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
-	return initAdmissionControl(ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold,
-		flowControlEnabled, eppConfig, endpointCandidates, poolName, crossReplicaScope, log.FromContext(ctx))
-}
-
 func initAdmissionControl(
 	ctx context.Context,
 	refreshMetricsInterval time.Duration,
 	metricsStalenessThreshold time.Duration,
-	flowControlEnabled bool,
 	eppConfig *config.Config,
 	endpointCandidates contracts.EndpointCandidates,
 	poolName string,
 	crossReplicaScope string,
 	logger logr.Logger,
-) (requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor) {
-	if !flowControlEnabled {
+) (requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor, func()) {
+	if eppConfig.FlowControlConfig == nil {
 		logger.Info("Flow Control layer is disabled via the flowControl feature gate, using legacy admission control")
 		return requestcontrol.NewLegacyAdmissionController(eppConfig.SaturationDetector, endpointCandidates),
+			nil,
 			nil,
 			nil
 	}
@@ -87,12 +68,13 @@ func initAdmissionControl(
 	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger)
 
 	deps := fccontroller.Deps{
-		Registry:            registry,
-		SaturationDetector:  eppConfig.SaturationDetector,
-		EndpointCandidates:  endpointCandidates,
-		UsageLimitPolicy:    eppConfig.FlowControlConfig.UsageLimitPolicy,
-		BandSelectionPolicy: eppConfig.FlowControlConfig.BandSelectionPolicy,
-		CrossReplica:        eppConfig.FlowControlConfig.CrossReplica,
+		Registry:               registry,
+		SaturationDetector:     eppConfig.SaturationDetector,
+		EndpointCandidates:     endpointCandidates,
+		UsageLimitPolicy:       eppConfig.FlowControlConfig.UsageLimitPolicy,
+		BandSelectionPolicy:    eppConfig.FlowControlConfig.BandSelectionPolicy,
+		CrossReplica:           eppConfig.FlowControlConfig.CrossReplica,
+		DeferCrossReplicaStart: true,
 	}
 	deps.CrossReplica.Scope = crossReplicaScope
 
@@ -116,7 +98,8 @@ func initAdmissionControl(
 	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
 	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
 		registry,
-		requestEvictor
+		requestEvictor,
+		fc.StartCrossReplicaPublisher
 }
 
 // deriveEvictionConfirmationGrace computes the reclamation pacing grace from the paired saturation
