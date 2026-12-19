@@ -33,11 +33,16 @@ func TestMetricsRegisterOptionsFromConfig(t *testing.T) {
 	tpot := []float64{0.005, 0.01, 0.02}
 	itl := []float64{0.001, 0.002}
 
+	buckets := map[string][]float64{
+		"llm_d_epp_request_duration_seconds": {0.005, 0.05, 0.5, 5},
+	}
+
 	testCases := []struct {
-		name     string
-		config   *configapiv1.EndpointPickerConfig
-		wantTPOT []float64
-		wantITL  []float64
+		name        string
+		config      *configapiv1.EndpointPickerConfig
+		wantTPOT    []float64
+		wantITL     []float64
+		wantBuckets map[string][]float64
 	}{
 		{
 			name:   "nil config keeps the built-in edges",
@@ -74,6 +79,13 @@ func TestMetricsRegisterOptionsFromConfig(t *testing.T) {
 			}},
 			wantITL: itl,
 		},
+		{
+			name: "histogramBuckets passed through unchanged",
+			config: &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+				HistogramBuckets: buckets,
+			}},
+			wantBuckets: buckets,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -81,6 +93,7 @@ func TestMetricsRegisterOptionsFromConfig(t *testing.T) {
 			got := metricsRegisterOptions(tc.config)
 			assert.Equal(t, tc.wantTPOT, got.RequestTPOTBuckets)
 			assert.Equal(t, tc.wantITL, got.RequestITLBuckets)
+			assert.Equal(t, tc.wantBuckets, got.HistogramBuckets)
 		})
 	}
 }

@@ -20,6 +20,8 @@ package loader
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -120,6 +122,26 @@ func validateMetrics(cfg *configapiv1.EndpointPickerConfig) error {
 		if err := eppmetrics.ValidateHistogramBuckets(ladder.edges); err != nil {
 			return fmt.Errorf("metrics.%s: %w", ladder.field, err)
 		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Metrics.HistogramBuckets)) {
+		if !eppmetrics.IsOverridableHistogram(name) {
+			return fmt.Errorf("metrics.histogramBuckets[%q]: unknown histogram; supported histograms are %s",
+				name, strings.Join(eppmetrics.OverridableHistogramNames(), ", "))
+		}
+		edges := cfg.Metrics.HistogramBuckets[name]
+		if err := eppmetrics.ValidateHistogramBuckets(edges); err != nil {
+			return fmt.Errorf("metrics.histogramBuckets[%q]: %w", name, err)
+		}
+	}
+	if _, ok := cfg.Metrics.HistogramBuckets[eppmetrics.RequestTPOTHistogramName]; ok &&
+		cfg.Metrics.RequestTPOTBuckets != nil {
+		return fmt.Errorf("metrics.histogramBuckets[%q] and the deprecated metrics.requestTPOTBuckets both set it; use histogramBuckets",
+			eppmetrics.RequestTPOTHistogramName)
+	}
+	if _, ok := cfg.Metrics.HistogramBuckets[eppmetrics.RequestITLHistogramName]; ok &&
+		cfg.Metrics.RequestITLBuckets != nil {
+		return fmt.Errorf("metrics.histogramBuckets[%q] and the deprecated metrics.requestITLBuckets both set it; use histogramBuckets",
+			eppmetrics.RequestITLHistogramName)
 	}
 	return nil
 }
