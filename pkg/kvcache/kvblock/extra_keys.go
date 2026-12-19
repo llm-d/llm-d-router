@@ -302,7 +302,21 @@ func ComputeBlockExtraFeatures(
 	mmPlaceholders map[string][]PlaceholderRange,
 	blockSize, numTokens int,
 ) []*BlockExtraFeatures {
-	if len(mmHashes) == 0 || blockSize <= 0 || numTokens <= 0 {
+	return ComputeBlockExtraFeaturesWithLookahead(mmHashes, mmPlaceholders, blockSize, numTokens, 0)
+}
+
+// ComputeBlockExtraFeaturesWithLookahead is ComputeBlockExtraFeatures for blocks
+// hashed over their tokens and the lookahead tokens after them, as vLLM does
+// with EAGLE or MTP and prefix caching. Block i lists every item overlapping
+// [i*blockSize, (i+1)*blockSize+lookahead), so an item that starts right at a
+// block boundary also taints the block before it, matching the extra keys vLLM
+// reports for that block. lookahead 0 is the plain per-block window.
+func ComputeBlockExtraFeaturesWithLookahead(
+	mmHashes map[string][]string,
+	mmPlaceholders map[string][]PlaceholderRange,
+	blockSize, numTokens, lookahead int,
+) []*BlockExtraFeatures {
+	if len(mmHashes) == 0 || blockSize <= 0 || numTokens <= 0 || lookahead < 0 {
 		return nil
 	}
 
@@ -340,9 +354,9 @@ func ComputeBlockExtraFeatures(
 
 	for blockIdx := 0; blockIdx < numBlocks; blockIdx++ {
 		blockStart := blockIdx * blockSize
-		blockEnd := blockStart + blockSize
+		windowEnd := blockStart + blockSize + lookahead
 
-		for len(remaining) > 0 && remaining[0].start < blockEnd {
+		for len(remaining) > 0 && remaining[0].start < windowEnd {
 			active = append(active, remaining[0])
 			remaining = remaining[1:]
 		}

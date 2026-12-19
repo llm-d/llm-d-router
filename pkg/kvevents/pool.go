@@ -159,6 +159,9 @@ func coveredEngineKeys(ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 }
 
 func blockStoredEventDigestible(ev *BlockStoredEvent, specKind KVCacheSpecKind, canonicalBlockSize int) (bool, string) {
+	if ev.UnsupportedLookahead {
+		return false, "unsupported_lookahead"
+	}
 	if ev.LookaheadToken != nil {
 		if ev.BlockSize <= 0 {
 			return false, "invalid_block_size"
@@ -1218,6 +1221,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if ev.LookaheadToken != nil {
 				format.Bigram = true
 				format.BlockSize = ev.BlockSize
+				format.LookaheadHashed = ev.LookaheadHashed
 			}
 
 			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
@@ -1275,6 +1279,10 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 						"podIdentifier", podIdentifier)
 					continue
 				}
+				// A lookahead event lists an item that starts at a block boundary on the
+				// block before it as well, since vLLM hashes that block over the next
+				// token. The item is kept there: request-side features for
+				// LookaheadHashed formats cover the same window.
 				dropOffsetsUnlessDense(ev, extraFeatures)
 			}
 
