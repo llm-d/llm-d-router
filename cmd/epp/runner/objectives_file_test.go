@@ -28,6 +28,7 @@ import (
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
@@ -154,7 +155,7 @@ func TestNewServerRunnerObjectiveBands(t *testing.T) {
 
 	gknn := common.GKNN{NamespacedName: types.NamespacedName{Name: testPoolName, Namespace: "default"}}
 	serverRunner := r.newServerRunner(r.servingCtx, opts, eppConfig, ds, scheduler, gknn,
-		runserver.NewControllerConfig(false), priorities)
+		controller.NewControllerConfig(false), priorities)
 
 	registry, ok := serverRunner.PriorityBandControlPlane.(*fcregistry.FlowRegistry)
 	require.True(t, ok, "control plane is %T, want the flow registry", serverRunner.PriorityBandControlPlane)

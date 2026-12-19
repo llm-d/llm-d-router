@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -39,7 +40,7 @@ func TestHAPopulateNonLeaderDatastoreFeatureGate(t *testing.T) {
 		r := NewRunner()
 		_, err := r.parseConfigurationPhaseOne(ctx, runserver.NewOptions())
 		require.NoError(t, err)
-		require.True(t, r.featureGates[runserver.HAPopulateNonLeaderDatastoreFeatureGate])
+		require.True(t, r.featureGates[controller.HAPopulateNonLeaderDatastoreFeatureGate])
 	})
 
 	t.Run("disabled via config", func(t *testing.T) {
@@ -52,7 +53,7 @@ featureGates:
 		r := NewRunner()
 		_, err := r.parseConfigurationPhaseOne(ctx, opts)
 		require.NoError(t, err)
-		require.False(t, r.featureGates[runserver.HAPopulateNonLeaderDatastoreFeatureGate])
+		require.False(t, r.featureGates[controller.HAPopulateNonLeaderDatastoreFeatureGate])
 	})
 }
 

@@ -15,7 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package server
+package controller
 
 import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -63,6 +63,18 @@ type ControllerConfig struct {
 func NewControllerConfig(startCrdReconcilers bool) ControllerConfig {
 	return ControllerConfig{
 		startCrdReconcilers: startCrdReconcilers,
+	}
+}
+
+// NewDefaultControllerConfig returns a ControllerConfig with CRD reconcilers
+// enabled for the v1alpha2 group version.
+func NewDefaultControllerConfig() ControllerConfig {
+	return ControllerConfig{
+		startCrdReconcilers:       true,
+		hasInferenceObjective:     true,
+		hasInferenceModelRewrites: true,
+		InferenceObjectiveGV:      inferenceAPIGV,
+		InferenceModelRewriteGV:   inferenceAPIGV,
 	}
 }
 
