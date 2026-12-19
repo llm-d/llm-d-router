@@ -170,7 +170,7 @@ func NewExtProcServerRunner(
 func NewDefaultExtProcServerRunner() *ExtProcServerRunner {
 	opts := NewOptions()
 	if opts.PoolNamespace == "" {
-		opts.PoolNamespace = DefaultPoolNamespace
+		opts.PoolNamespace = engine.DefaultPoolNamespace
 	}
 
 	gknn := common.GKNN{

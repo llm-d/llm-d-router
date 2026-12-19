@@ -53,7 +53,6 @@ const (
 	DefaultMaxRequestBodySize     = 32 << 20         // 32 MiB per-request body cap
 	defaultRequestBodyMemoryLimit = 256 << 20        // 256 MiB fallback when GOMEMLIMIT is unset
 	DefaultRequestBodyTimeout     = 60 * time.Second // total time allowed to receive a request body
-	DefaultPoolNamespace          = "default"        // default when pool namespace is empty (CLI flag default is empty)
 	DefaultDrainTimeout           = 30 * time.Second // graceful shutdown drain window
 	// Leader election timings; these are the controller-runtime defaults.
 	DefaultLeaseDuration      = 15 * time.Second

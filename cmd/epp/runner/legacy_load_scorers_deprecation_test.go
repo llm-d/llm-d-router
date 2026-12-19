@@ -24,6 +24,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
@@ -33,7 +34,7 @@ import (
 )
 
 func TestLegacyLoadScorersDeprecatedRegistration(t *testing.T) {
-	NewRunner().registerInTreePlugins()
+	engine.RegisterInTreePlugins()
 
 	for _, pluginType := range []string{
 		queuedepth.QueueScorerType,

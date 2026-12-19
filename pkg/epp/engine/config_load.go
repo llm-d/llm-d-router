@@ -1,0 +1,195 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/config"
+	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+)
+
+// RawConfigResult holds the phase-one parsed configuration, its startup copy
+// for reload comparisons, and the resolved feature gates.
+type RawConfigResult struct {
+	RawConfig           *configapiv1.EndpointPickerConfig
+	StartupSourceConfig *configapiv1.EndpointPickerConfig
+	StartupConfigBytes  []byte
+	FeatureGates        map[string]bool
+}
+
+// LoadRawConfig executes phase-one configuration loading: it reads ConfigText
+// or ConfigFile, registers feature gates and built-in plugins, and parses the
+// raw EndpointPickerConfig.
+func LoadRawConfig(ctx context.Context, cfg *Config) (*RawConfigResult, error) {
+	logger := log.FromContext(ctx)
+
+	var configBytes []byte
+	if cfg.ConfigText != "" {
+		configBytes = []byte(cfg.ConfigText)
+	} else if cfg.ConfigFile != "" {
+		var err error
+		if cfg.WatchConfigFile {
+			configBytes, err = config.ReadWatchedConfigFile(cfg.ConfigFile)
+		} else {
+			configBytes, err = os.ReadFile(cfg.ConfigFile)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to load config from a file '%s' - %w", cfg.ConfigFile, err)
+		}
+	}
+
+	loader.RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	loader.RegisterFeatureGate(controller.HAPopulateNonLeaderDatastoreFeatureGate, true)
+
+	RegisterInTreePlugins()
+
+	rawConfig, featureGates, err := loader.LoadRawConfig(configBytes, logger, cfg.FeatureGates...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse config - %w", err)
+	}
+
+	return &RawConfigResult{
+		RawConfig: rawConfig,
+		// Reload comparisons need a copy without the system defaults added during plugin setup.
+		StartupSourceConfig: rawConfig.DeepCopy(),
+		StartupConfigBytes:  append([]byte(nil), configBytes...),
+		FeatureGates:        featureGates,
+	}, nil
+}
+
+func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
+	return func() []types.NamespacedName {
+		pods := ds.PodList(datastore.AllPodsPredicate)
+		names := make([]types.NamespacedName, 0, len(pods))
+
+		for _, p := range pods {
+			names = append(names, p.GetMetadata().ID)
+		}
+		return names
+	}
+}
+
+// InstantiateConfig executes phase-two configuration: it instantiates plugins,
+// adds any extraPlugins (such as a built-in discovery plugin), auto-creates
+// missing data producers, validates and orders the producer DAG, registers
+// datalayer dependencies on dlRuntime, and populates rcCfg (creating one when nil).
+func InstantiateConfig(
+	ctx context.Context,
+	rawConfig *configapiv1.EndpointPickerConfig,
+	ds datastore.Datastore,
+	dlRuntime *datalayer.Runtime,
+	refreshMetricsInterval time.Duration,
+	rcCfg *requestcontrol.Config,
+	extraPlugins ...fwkplugin.Plugin,
+) (*config.Config, fwkplugin.Handle, *requestcontrol.Config, error) {
+	logger := log.FromContext(ctx)
+	if rcCfg == nil {
+		rcCfg = requestcontrol.NewConfig()
+	}
+
+	handle := fwkplugin.NewEppHandle(ctx, makePodListFunc(ds),
+		fwkplugin.WithMetricsRecorder(ctrlmetrics.Registry),
+		fwkplugin.WithRefreshMetricsInterval(refreshMetricsInterval),
+		fwkplugin.WithSchedulingProfileNames(loader.SchedulingProfileNames(rawConfig)))
+	cfg, err := loader.InstantiateAndConfigure(rawConfig, handle, logger)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
+	}
+	for _, extra := range extraPlugins {
+		if extra != nil {
+			handle.AddPlugin(extra.TypedName().Name, extra)
+		}
+	}
+
+	pollStatus := datalayer.NewPollStatusProducer(cfg.DataConfig)
+	handle.AddPlugin(pollStatus.TypedName().Name, pollStatus)
+
+	// Auto-create any DataProducer plugins that are needed by consumers already in
+	// the config but not yet satisfied by an existing producer.
+	if err := datalayer.CreateMissingDataProducers(ctx, fwkplugin.DefaultProducerRegistry, fwkplugin.Registry, handle); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to create missing data producers - %w", err)
+	}
+
+	// Add requestControl plugins.
+	rcCfg.AddPlugins(handle.GetAllPlugins()...)
+	// Resolve producer phases after auto-created producers are added, so they
+	// follow the screeners and RequestHandling producers that consume their data.
+	producerPhases := datalayer.ResolveDataProducerPhases(handle.GetAllPlugins(), cfg.DataProducerPhases)
+	rcCfg.ApplyDataProducerPhases(producerPhases)
+	for name, phase := range producerPhases {
+		if phase == fwkrh.DataProducerPhaseRequestHandling {
+			logger.Info("DataProducer runs before screeners", "plugin", name, "phase", phase)
+		}
+	}
+
+	// Let plugins declare their datalayer source/extractor dependencies before Configure().
+	for _, p := range handle.GetAllPlugins() {
+		if registrant, ok := p.(fwkdl.Registrant); ok {
+			if err := registrant.RegisterDependencies(dlRuntime); err != nil {
+				return nil, nil, nil, fmt.Errorf("plugin %s RegisterDependencies: %w", p.TypedName(), err)
+			}
+		}
+	}
+
+	// Sort data plugins in DAG order (topological sort). Also check DAG for cycles.
+	// This must run after auto-created producers are added so they are included in the ordering.
+	dag, err := datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins(), datalayer.WithDataProducerPhases(producerPhases))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
+	}
+
+	// The plugins will be executed in topologically sorted order to ensure that data is produced before it is consumed.
+	rcCfg.OrderPlugins(dag)
+
+	// Reject a configuration where two RequestHeaderProcessors would fight over the
+	// same request-override key: the Director applies the declared value after each
+	// processor runs, so a second producer would silently overwrite the first.
+	if err := rcCfg.Validate(); err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to load the configuration - %w", err)
+	}
+
+	// Derive the scope allowed-key sets while the full plugin set, including
+	// auto-created producers, is known. A plugin missing here has its set
+	// derived from its declarations on first use, with an error log.
+	datalayer.RegisterScopeSpecs(handle.GetAllPlugins())
+
+	rcCfg.WithPropagatePriority(cfg.PropagatePriority)
+	rcCfg.WithComposeFairnessIDs(cfg.ComposeFairnessIDs)
+	rcCfg.WithRequestStreamUsage(cfg.RequestStreamUsage)
+	rcCfg.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
+	rcCfg.WithTrustedCallerAuth(cfg.TrustedCallerAuth)
+	logger.Info("loaded configuration from file/text successfully")
+
+	return cfg, handle, rcCfg, nil
+}

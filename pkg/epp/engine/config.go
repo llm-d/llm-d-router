@@ -25,6 +25,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
+// DefaultPoolNamespace is used when PoolNamespace and the NAMESPACE env var are empty.
+const DefaultPoolNamespace = "default"
+
 // Config holds the Endpoint Picker configuration fields that do not depend on a
 // transport, listener, or CLI flag parser.
 type Config struct {
