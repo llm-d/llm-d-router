@@ -44,6 +44,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
@@ -79,6 +80,8 @@ func IsDeprecatedMetricFlag(name string) bool {
 
 // Options contains configuration values necessary to create and run the EPP.
 type Options struct {
+	engine.Config
+
 	//
 	// ext_proc configuration.
 	//
@@ -93,89 +96,41 @@ type Options struct {
 	GRPCMaxSendMsgSize        int           // Maximum size of a gRPC message to send (parsed bytes).
 	GRPCMaxRecvMsgSizeStr     string        // Raw string value from CLI flag for receive limit.
 	GRPCMaxSendMsgSizeStr     string        // Raw string value from CLI flag for send limit.
-	MaxRequestBodySize        int           // Maximum request body size in bytes; 0 means unlimited.
 	MaxRequestBodySizeStr     string        // Raw string value from CLI flag for the request body limit.
-	RequestBodyMemoryLimit    int64         // Shared EPP buffered request-body byte limit.
 	RequestBodyMemoryLimitStr string        // Raw string value from CLI flag for the shared body budget.
 	RequestBodyTimeout        time.Duration // Total time allowed to receive the request body; 0 disables it.
 	//
-	// InferencePool.
-	//
-	PoolGroup     string // Kubernetes resource group of the InferencePool this Endpoint Picker is associated with.
-	PoolNamespace string // Namespace of the InferencePool this Endpoint Picker is associated with.
-	PoolName      string // Name of the InferencePool this Endpoint Picker is associated with.
-	//
-	// Endpoints (in lieu of using an InferencePool for service discovery).
-	//
-	EndpointSelector            labels.Selector // Parsed selector to filter model server pods on. Set via --endpoint-selector flag and parsed in Complete().
-	EndpointTargetPorts         []int           // Target ports of model server pods.
-	DataParallelStartRankLabel  string          // Pod label holding the pod's index in a data-parallel group that spans pods.
-	DisableEndpointSubsetFilter bool            // Disables respecting destination endpoint subset metadata in EPP.
-	EmitEndpointScores          bool            // Enables emitting per-endpoint scheduler scores in the request-path dynamic metadata.
-	//
-	// MSP metrics scraping.
-	//
-	RefreshMetricsInterval           time.Duration // Interval to refresh metrics.
-	RefreshPrometheusMetricsInterval time.Duration // Interval to flush Prometheus metrics.
-	MetricsStalenessThreshold        time.Duration // Duration after which metrics are considered stale.
-	TotalQueuedRequestsMetric        string        // Prometheus metric specification for the number of queued requests.
-	TotalRunningRequestsMetric       string        // Prometheus metric specification for the number of running requests.
-	KVCacheUsagePercentageMetric     string        // Prometheus metric specification for the fraction of KV-cache blocks currently in use.
-	LoRAInfoMetric                   string        // Prometheus metric specification for the LoRA info metrics.
-	CacheInfoMetric                  string        // Prometheus metric specification for the cache info metrics.
-	//
-	// Plugin state.
-	//
-	PluginStateStalenessThreshold time.Duration // Inactivity duration after which a request's plugin state is reaped.
-	//
 	// Diagnostics.
 	//
-	logging.LoggingOptions              // Logging configuration.
-	Tracing                    bool     // Enables emitting traces.
-	TraceBaggageKeys           []string // W3C Baggage keys recorded as attributes on the request span.
-	EnableToolCallingTelemetry bool     // Enables tool-calling request and response telemetry.
-	HealthChecking             bool     // Enables health checking.
-	MetricsPort                uint16   // The metrics port exposed by EPP.
-	MetricsBindAddress         string   // IP address the metrics server listens on. Empty listens on all interfaces.
-	GRPCHealthPort             uint16   // The port used for gRPC liveness and readiness probes.
-	EnablePprof                bool     // Enables pprof handlers.
-	EnableEndpointsAPI         bool     // Serves the read-only endpoints API on the metrics server.
-	CertPath                   string   // The path to the certificate for secure serving.
-	EnableCertReload           bool     // Enables certificate reloading of the certificates specified in --cert-path.
-	SecureServing              bool     // Enables secure serving.
-	TLSMinVersion              string   // Minimum TLS version for secure serving (e.g., VersionTLS12, VersionTLS13).
-	TLSCipherSuites            []string // TLS cipher suites (Go crypto/tls names). Only effective for TLS 1.2 and below.
-	tlsMinVersionValue         uint16   // Parsed TLS min version value.
-	tlsCipherSuiteValues       []uint16 // Parsed TLS cipher suite values.
-	MetricsEndpointAuth        bool     // Enables authentication and authorization of the metrics endpoint.
-	MetricsClientCAFile        string   // PEM CA that requires a verified client cert on the metrics endpoint.
-	ClientCAFile               string   // PEM CA that requires a verified client cert on the serving listener.
-	MetricsCertDir             string   // Directory with the metrics server certificates that enables metrics TLS.
-	EnableGRPCStreamMetrics    bool     // Enables ext_proc gRPC stream metrics (in-flight gauge, hold duration, completions counter by code).
+	logging.LoggingOptions           // Logging configuration.
+	Tracing                 bool     // Enables emitting traces.
+	HealthChecking          bool     // Enables health checking.
+	MetricsPort             uint16   // The metrics port exposed by EPP.
+	MetricsBindAddress      string   // IP address the metrics server listens on. Empty listens on all interfaces.
+	GRPCHealthPort          uint16   // The port used for gRPC liveness and readiness probes.
+	EnablePprof             bool     // Enables pprof handlers.
+	EnableEndpointsAPI      bool     // Serves the read-only endpoints API on the metrics server.
+	CertPath                string   // The path to the certificate for secure serving.
+	EnableCertReload        bool     // Enables certificate reloading of the certificates specified in --cert-path.
+	SecureServing           bool     // Enables secure serving.
+	TLSMinVersion           string   // Minimum TLS version for secure serving (e.g., VersionTLS12, VersionTLS13).
+	TLSCipherSuites         []string // TLS cipher suites (Go crypto/tls names). Only effective for TLS 1.2 and below.
+	tlsMinVersionValue      uint16   // Parsed TLS min version value.
+	tlsCipherSuiteValues    []uint16 // Parsed TLS cipher suite values.
+	MetricsEndpointAuth     bool     // Enables authentication and authorization of the metrics endpoint.
+	MetricsClientCAFile     string   // PEM CA that requires a verified client cert on the metrics endpoint.
+	ClientCAFile            string   // PEM CA that requires a verified client cert on the serving listener.
+	MetricsCertDir          string   // Directory with the metrics server certificates that enables metrics TLS.
+	EnableGRPCStreamMetrics bool     // Enables ext_proc gRPC stream metrics (in-flight gauge, hold duration, completions counter by code).
 	// clientCAs is the CA pool parsed from ClientCAFile.
 	clientCAs *x509.CertPool
-	// FairnessIDMetricLabelLimit caps the number of distinct fairness_id label values recorded on metrics; values
-	// beyond the cap collapse to a single overflow series, and 0 collapses all of them. default-flow and
-	// operator-configured fairness IDs do not count against the cap. Bounds metric cardinality in deployments with
-	// many distinct fairness IDs.
-	FairnessIDMetricLabelLimit int
 	// SchedulingDecisionsHistory is the number of recent scheduling decisions retained for
 	// /debug/scheduling/recent. 0 disables the endpoint and decision collection.
 	SchedulingDecisionsHistory int
 	// SchedulingDecisionsTopEndpoints is the number of highest-scoring endpoints recorded per
 	// profile in each retained decision.
 	SchedulingDecisionsTopEndpoints int
-	//
-	// Configuration.
-	//
-	ConfigFile      string   // The path to the configuration file.
-	ConfigText      string   // The configuration specified as text, in lieu of a file.
-	WatchConfigFile bool     // Watches ConfigFile and reloads supported changes.
-	ObjectivesFile  string   // Objectives (name, priority) loaded in file-discovery mode.
-	FeatureGates    []string // Feature gates applied on top of the configuration's featureGates.
-
-	AllowExperimentalPlugins bool // Allows loading of experimental Alpha plugins.
-	ValidateConfig           bool // Validates the configuration and exits without starting the EPP.
+	ValidateConfig                  bool // Validates the configuration and exits without starting the EPP.
 
 	// internal
 	fs                        *pflag.FlagSet // FlagSet used in AddFlags() and consulted in Validate()
@@ -207,38 +162,40 @@ func NewOptions() *Options {
 	bodyLimit := defaultRequestBodyMemoryLimitBytes()
 	maxBody := defaultMaxRequestBodySizeForLimit(bodyLimit)
 	return &Options{ // "zero" values are no explicitly set
-		GRPCPort:                         DefaultGrpcPort,
-		MaxRequestBodySize:               maxBody,
-		defaultMaxRequestBodySize:        maxBody,
-		RequestBodyMemoryLimit:           bodyLimit,
-		RequestBodyTimeout:               DefaultRequestBodyTimeout,
-		DrainTimeout:                     DefaultDrainTimeout,
-		LeaseDuration:                    DefaultLeaseDuration,
-		RenewDeadline:                    DefaultRenewDeadline,
-		RetryPeriod:                      DefaultRetryPeriod,
-		PoolGroup:                        routing.InferencePoolAPIGroup,
-		EndpointTargetPorts:              []int{},
-		DisableEndpointSubsetFilter:      false,
-		EmitEndpointScores:               false,
-		RefreshMetricsInterval:           MinRefreshMetricsInterval,
-		RefreshPrometheusMetricsInterval: 5 * time.Second,
-		MetricsStalenessThreshold:        2 * time.Second,
-		TotalQueuedRequestsMetric:        "vllm:num_requests_waiting",
-		TotalRunningRequestsMetric:       "vllm:num_requests_running",
-		KVCacheUsagePercentageMetric:     "vllm:kv_cache_usage_perc",
-		LoRAInfoMetric:                   "vllm:lora_requests_info",
-		CacheInfoMetric:                  "vllm:cache_config_info",
-		PluginStateStalenessThreshold:    fwkplugin.DefaultStalenessThreshold,
-		LoggingOptions:                   *logging.NewOptions(),
-		Tracing:                          true,
-		MetricsPort:                      9090,
-		FairnessIDMetricLabelLimit:       metricsutil.DefaultFairnessIDLabelLimit,
-		GRPCHealthPort:                   9003,
-		EnablePprof:                      true,
-		SchedulingDecisionsHistory:       0,
-		SchedulingDecisionsTopEndpoints:  5,
-		SecureServing:                    true,
-		MetricsEndpointAuth:              true,
+		Config: engine.Config{
+			PoolGroup:                        routing.InferencePoolAPIGroup,
+			EndpointTargetPorts:              []int{},
+			DisableEndpointSubsetFilter:      false,
+			RefreshMetricsInterval:           MinRefreshMetricsInterval,
+			RefreshPrometheusMetricsInterval: 5 * time.Second,
+			MetricsStalenessThreshold:        2 * time.Second,
+			PluginStateStalenessThreshold:    fwkplugin.DefaultStalenessThreshold,
+			TotalQueuedRequestsMetric:        "vllm:num_requests_waiting",
+			TotalRunningRequestsMetric:       "vllm:num_requests_running",
+			KVCacheUsagePercentageMetric:     "vllm:kv_cache_usage_perc",
+			LoRAInfoMetric:                   "vllm:lora_requests_info",
+			CacheInfoMetric:                  "vllm:cache_config_info",
+			MaxRequestBodySize:               maxBody,
+			RequestBodyMemoryLimit:           bodyLimit,
+			EmitEndpointScores:               false,
+			FairnessIDMetricLabelLimit:       metricsutil.DefaultFairnessIDLabelLimit,
+		},
+		GRPCPort:                        DefaultGrpcPort,
+		defaultMaxRequestBodySize:       maxBody,
+		RequestBodyTimeout:              DefaultRequestBodyTimeout,
+		DrainTimeout:                    DefaultDrainTimeout,
+		LeaseDuration:                   DefaultLeaseDuration,
+		RenewDeadline:                   DefaultRenewDeadline,
+		RetryPeriod:                     DefaultRetryPeriod,
+		LoggingOptions:                  *logging.NewOptions(),
+		Tracing:                         true,
+		MetricsPort:                     9090,
+		GRPCHealthPort:                  9003,
+		EnablePprof:                     true,
+		SchedulingDecisionsHistory:      0,
+		SchedulingDecisionsTopEndpoints: 5,
+		SecureServing:                   true,
+		MetricsEndpointAuth:             true,
 	}
 }
 
