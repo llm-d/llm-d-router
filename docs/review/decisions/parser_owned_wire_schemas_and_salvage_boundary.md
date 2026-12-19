@@ -10,7 +10,7 @@ sources:
 
 # Context
 
-Recovering SGLang token usage (`meta_info`) from dropped oversized SSE lines in `pkg/epp/handlers/usage_salvage.go` raised whether SGLang wire structs (`SGLangMetaInfo`, `SGLangMetaInfoKey`) belong in `pkg/epp/framework/common/request/` or stay private to parser packages.[^pr-4680-r4732719887]
+Recovering SGLang token usage (`meta_info`) from dropped oversized SSE lines in `pkg/epp/engine/usage_salvage.go` raised whether SGLang wire structs (`SGLangMetaInfo`, `SGLangMetaInfoKey`) belong in `pkg/epp/framework/common/request/` or stay private to parser packages.[^pr-4680-r4732719887]
 
 Related rule: [SSE chunk boundaries, usage folding, and ResponseWriter Unwrap](../rules/unencoded_runtime_hazards.md#sse-chunk-boundaries-usage-folding-and-responsewriter-unwrap).
 
@@ -21,6 +21,6 @@ Related rule: [SSE chunk boundaries, usage folding, and ResponseWriter Unwrap](.
 
 # Outcome
 
-Position B. PR #4680 keeps `metaInfo` private to `parsers/sglanghttp/` and defines the optional `SSEUsageSalvager` interface in [parser.go](../../../pkg/epp/framework/interface/requesthandling/parser.go) so [usage_salvage.go](../../../pkg/epp/handlers/usage_salvage.go) delegates field selection and bounded object decoding to the selected response parser without engine-specific branches in shared framework or handler packages.[^pr-4680-r4732719887]
+Position B. PR #4680 keeps `metaInfo` private to `parsers/sglanghttp/` and defines the optional `SSEUsageSalvager` interface in [parser.go](../../../pkg/epp/framework/interface/requesthandling/parser.go) so [usage_salvage.go](../../../pkg/epp/engine/usage_salvage.go) delegates field selection and bounded object decoding to the selected response parser without engine-specific branches in shared framework or handler packages.[^pr-4680-r4732719887]
 
 [^pr-4680-r4732719887]: [#4680](https://github.com/llm-d/llm-d-router/pull/4680#discussion_r4732719887) (human:ahg-g)

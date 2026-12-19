@@ -53,6 +53,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
@@ -279,7 +280,7 @@ func TestProcessRefreshesRequestSpanAfterDirectorResolvesFairness(t *testing.T) 
 // Baggage is client-controlled, so only allowlisted entries reach the request
 // span, and they leave the attributes the EPP sets alone.
 func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
-	longValue := strings.Repeat("v", maxBaggageAttributeValueLen+10)
+	longValue := strings.Repeat("v", engine.MaxBaggageAttributeValueLen+10)
 	clientBaggage := "focus.workload.id=support_bot,focus.task.id=" + longValue + ",other.key=ignored"
 
 	for _, tt := range []struct {
@@ -295,7 +296,7 @@ func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
 			baggage: []string{clientBaggage},
 			want: map[string]string{
 				"focus.workload.id": "support_bot",
-				"focus.task.id":     longValue[:maxBaggageAttributeValueLen],
+				"focus.task.id":     longValue[:engine.MaxBaggageAttributeValueLen],
 			},
 		},
 		{
@@ -319,8 +320,8 @@ func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
 			// The cap falls inside the two-byte rune, which is dropped whole.
 			name:    "value cut on a rune boundary",
 			keys:    []string{"focus.workload.id"},
-			baggage: []string{"focus.workload.id=" + strings.Repeat("v", maxBaggageAttributeValueLen-1) + "%C3%A9"},
-			want:    map[string]string{"focus.workload.id": strings.Repeat("v", maxBaggageAttributeValueLen-1)},
+			baggage: []string{"focus.workload.id=" + strings.Repeat("v", engine.MaxBaggageAttributeValueLen-1) + "%C3%A9"},
+			want:    map[string]string{"focus.workload.id": strings.Repeat("v", engine.MaxBaggageAttributeValueLen-1)},
 		},
 		{
 			name:    "allowlisted EPP attribute names",
@@ -392,7 +393,7 @@ func TestProcessAssignsUniqueEPPRequestID(t *testing.T) {
 
 	require.Contains(t, first, "req-duplicate")
 	require.Contains(t, second, "req-duplicate")
-	firstID, secondID := loggedValue(t, first, logKeyEPPRequestID), loggedValue(t, second, logKeyEPPRequestID)
+	firstID, secondID := loggedValue(t, first, engine.LogKeyEPPRequestID), loggedValue(t, second, engine.LogKeyEPPRequestID)
 	require.NotEmpty(t, firstID)
 	require.NotEqual(t, firstID, secondID)
 }

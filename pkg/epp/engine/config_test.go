@@ -18,6 +18,7 @@ package engine
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"strings"
@@ -25,16 +26,21 @@ import (
 )
 
 func TestTransportNeutralDependencies(t *testing.T) {
-	forbidden := []string{
-		"github.com/spf13/pflag",
+	forbiddenTransitive := []string{
 		"github.com/envoyproxy/go-control-plane",
 		"github.com/llm-d/llm-d-router/pkg/epp/handlers",
 		"github.com/llm-d/llm-d-router/pkg/epp/server",
+	}
+	// pflag and google.golang.org/grpc enter transitively through requestcontrol
+	// (logging, client-go, component-base/metrics, and otel); guard direct imports
+	// and allow only google.golang.org/grpc/codes for status-code values.
+	forbiddenDirect := []string{
+		"github.com/spf13/pflag",
 		"google.golang.org/grpc",
 	}
 
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{join .Deps "\n"}}`, ".")
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-json", ".")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -42,11 +48,28 @@ func TestTransportNeutralDependencies(t *testing.T) {
 		t.Fatalf("go list: %v\n%s", err, stderr.String())
 	}
 
-	for dep := range strings.Lines(string(out)) {
-		dep = strings.TrimSpace(dep)
-		for _, prefix := range forbidden {
+	var pkg struct {
+		Imports []string
+		Deps    []string
+	}
+	if err := json.Unmarshal(out, &pkg); err != nil {
+		t.Fatalf("unmarshal go list: %v", err)
+	}
+
+	for _, dep := range pkg.Deps {
+		for _, prefix := range forbiddenTransitive {
 			if dep == prefix || strings.HasPrefix(dep, prefix+"/") {
-				t.Errorf("pkg/epp/engine depends on forbidden transport or CLI package %q", dep)
+				t.Errorf("pkg/epp/engine transitively depends on forbidden package %q", dep)
+			}
+		}
+	}
+	for _, imp := range pkg.Imports {
+		if imp == "google.golang.org/grpc/codes" {
+			continue
+		}
+		for _, prefix := range forbiddenDirect {
+			if imp == prefix || strings.HasPrefix(imp, prefix+"/") {
+				t.Errorf("pkg/epp/engine directly imports forbidden transport or CLI package %q", imp)
 			}
 		}
 	}
