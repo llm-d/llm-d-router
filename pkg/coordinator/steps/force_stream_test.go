@@ -38,6 +38,7 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -3485,4 +3486,49 @@ func TestForceStream_Responses_SegmentedRawInput(t *testing.T) {
 	})
 	require.Less(t, bytesPerRun, uint64(len(rawInput)/2),
 		"force-stream must not copy the 256 KB raw input field")
+}
+
+func TestForceStream_EncodeDecodeForwardsECTransferParams(t *testing.T) {
+	frames := []string{
+		`{"id":"c1","object":"chat.completion.chunk","created":1,"model":"llama-3","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`,
+	}
+	var captured map[string]any
+	server := sseServer(t, frames, &captured)
+	defer server.Close()
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+
+	step, err := newForcedDecodeStep(t, gateway.New(config.GatewayConfig{Address: server.URL}), "1GiB", "1GiB", map[string]any{
+		ParamKVConnector: kv.None,
+		ParamECConnector: ec.NIXL,
+	})
+	require.NoError(t, err)
+
+	wantEC := map[string]any{
+		"img-hash-1": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+	}
+	rec := httptest.NewRecorder()
+	reqCtx := &pipeline.RequestContext{
+		RequestID:        "req-fs-ed",
+		OriginalPath:     reqcommon.PathChatCompletions,
+		Model:            "llama-3",
+		Stream:           false,
+		ECTransferParams: []map[string]any{wantEC},
+		Body: map[string]any{
+			"model":      "llama-3",
+			"stream":     false,
+			"max_tokens": 8,
+			"messages":   []any{map[string]any{"role": "user", "content": "describe"}},
+		},
+		ResponseWriter: rec,
+	}
+
+	require.NoError(t, step.(*DecodeStep).Execute(t.Context(), reqCtx))
+	require.NotNil(t, captured)
+	require.Equal(t, true, captured[reqcommon.FieldStream])
+	require.Equal(t, wantEC, captured[reqcommon.FieldECTransferParams])
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"content":"ok"`)
 }

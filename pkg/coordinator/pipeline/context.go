@@ -260,6 +260,9 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
+	// PrefillRan reports whether PrefillStep ran on this request,
+	// distinguishing P/D handoff from decode-only or encode->decode.
+	PrefillRan bool
 	// OmniStageInput is the opaque handoff token the previous omni-stage step
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.
@@ -389,9 +392,6 @@ type VLLMGRPCRequest struct {
 	// PreparedPrompt owns the expanded token IDs and media from EncodeStep.
 	// It is nil when encode did not run or either field was empty.
 	PreparedPrompt *vllmwire.PreparedPrompt
-	// PrefillRan reports whether PrefillStep ran on this request,
-	// distinguishing P/D handoff from decode-only or encode->decode.
-	PrefillRan bool
 	// PrefillPromptTokens holds prefill's PromptInfo.num_prompt_tokens when
 	// reported, so DecodeStep can run the prompt_token_parity check.
 	PrefillPromptTokens *uint32

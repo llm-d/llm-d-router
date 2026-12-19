@@ -624,6 +624,7 @@ pipeline:
     - type: decode
       # params:
       #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
       #   worker reports with the expected count. On HTTP worker legs, it
