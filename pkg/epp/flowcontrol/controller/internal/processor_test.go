@@ -3382,9 +3382,14 @@ type liveCapacityRegistry struct {
 
 func (r *liveCapacityRegistry) SetLiveRequestCapacity(capacity uint64) { r.live.Store(capacity) }
 
-// poolCapacityGaugeValue reads one series of the given flow_control_pool_capacity_* gauge for the
-// given inference pool and capacity_source. It returns -1 when the series is absent.
-func poolCapacityGaugeValue(t *testing.T, metric, inferencePool, source string) float64 {
+// poolCapacityTestPoolName is the inference pool the pool-capacity gauge test records under. A
+// unique name isolates the test's series from other tests in the package that run the real
+// concurrency detector under the harness pool name.
+const poolCapacityTestPoolName = "pool-capacity-metrics-test"
+
+// poolCapacityGaugeValue reads one series of the given flow_control_pool_capacity_* gauge for
+// poolCapacityTestPoolName and the given capacity_source. It returns -1 when the series is absent.
+func poolCapacityGaugeValue(t *testing.T, metric, source string) float64 {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
@@ -3397,7 +3402,7 @@ func poolCapacityGaugeValue(t *testing.T, metric, inferencePool, source string) 
 			for _, l := range m.GetLabel() {
 				labels[l.GetName()] = l.GetValue()
 			}
-			if labels["inference_pool"] == inferencePool && labels["capacity_source"] == source {
+			if labels["inference_pool"] == poolCapacityTestPoolName && labels["capacity_source"] == source {
 				return m.GetGauge().GetValue()
 			}
 		}
@@ -3413,13 +3418,9 @@ func TestProcessor_PoolCapacityMetrics(t *testing.T) {
 	t.Parallel()
 	metrics.Register()
 
-	// A unique pool name isolates this test's gauge series from other tests in the package that
-	// run the real concurrency detector under the harness pool name.
-	const poolName = "pool-capacity-metrics-test"
-
 	t.Run("reporting detector produces one series per source", func(t *testing.T) {
 		h := newTestHarness(t, testCleanupTick)
-		h.processor.poolName = poolName
+		h.processor.poolName = poolCapacityTestPoolName
 		h.processor.saturationDetector = &capacityReporterDetector{
 			SaturationDetector: h.saturationDetector,
 			requests: map[flowcontrol.CapacitySource]int64{
@@ -3449,14 +3450,14 @@ func TestProcessor_PoolCapacityMetrics(t *testing.T) {
 				"engine":   512,
 				"config":   20,
 				"default":  100,
-			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", poolName, source),
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", source),
 				"requests gauge for %s", source)
 			require.Equalf(t, map[string]float64{
 				"override": 3000,
 				"engine":   0,
 				"config":   2000,
 				"default":  1000000,
-			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", poolName, source),
+			}[source], poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", source),
 				"tokens gauge for %s", source)
 		}
 	})
@@ -3464,7 +3465,7 @@ func TestProcessor_PoolCapacityMetrics(t *testing.T) {
 	t.Run("detector without capacity reporting produces no series", func(t *testing.T) {
 		metrics.Reset()
 		h := newTestHarness(t, testCleanupTick)
-		h.processor.poolName = poolName
+		h.processor.poolName = poolCapacityTestPoolName
 
 		liveRegistry := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
 		h.processor.registry = liveRegistry
@@ -3472,9 +3473,9 @@ func TestProcessor_PoolCapacityMetrics(t *testing.T) {
 
 		require.Zero(t, liveRegistry.live.Load(),
 			"a detector that does not report capacity publishes nothing")
-		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", poolName, "config"),
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_requests", "config"),
 			"a detector that does not report capacity records no series")
-		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", poolName, "config"),
+		require.Equal(t, -1.0, poolCapacityGaugeValue(t, "llm_d_epp_flow_control_pool_capacity_tokens", "config"),
 			"a detector that does not report capacity records no series")
 	})
 }
