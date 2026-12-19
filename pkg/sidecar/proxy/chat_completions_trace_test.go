@@ -638,7 +638,7 @@ func TestPDToolCallingStageSpans(t *testing.T) {
 					case "p2p":
 						s.handleP2P(rw, r, prefillURL.Host, p2pRouting{prefill: &p2pPeer{host: routing.ExtractHost(prefillURL.Host), port: p2pConnectorPort}}, api)
 					case "mooncake":
-						s.mooncakeEngineIDs.Add(prefillURL.Host, map[string]string{"0": "engine"})
+						s.mooncakeEngineIDs.Add(prefillURL.Host, &mooncakeEngineMap{byRank: map[string]string{"0": "engine"}})
 						s.handleMooncake(rw, r, prefillURL.Host, api)
 					case "sglang":
 						s.handleSGLang(rw, r, prefillURL.Host)
