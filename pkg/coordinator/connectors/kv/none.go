@@ -24,8 +24,8 @@ import (
 
 // noneKV is for non-disaggregated deployments, such as steps [render, decode]:
 // no KV moves between pods, so decode carries no remote-prefill flag.
-// The returned maps are non-nil because the decode step adds
-// prompt_token_ids to them.
+// The returned maps are non-nil because the steps add prompt_token_ids to
+// them.
 type noneKV struct{}
 
 func (noneKV) Name() string { return None }
