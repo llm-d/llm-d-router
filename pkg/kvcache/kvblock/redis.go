@@ -79,6 +79,11 @@ type RedisIndex struct {
 
 var _ Index = &RedisIndex{}
 
+// redisLookupChunkSize bounds the number of request keys sent in one lookup
+// pipeline. A miss ends the prefix chain, so later chunks should not be sent
+// to Redis once a chunk contains the first miss.
+const redisLookupChunkSize = 128
+
 // pruneEngineKeyScript atomically deletes each engine key mapping whose
 // associated request key hashes are all empty. This prevents a TOCTOU race
 // where a concurrent Add could insert into a request key between checking and
@@ -124,57 +129,59 @@ func (r *RedisIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Lookup")
 	podsPerKey := make(map[BlockHash][]PodEntry)
 
-	// pipeline for single RTT
-	pipe := r.RedisClient.Pipeline()
-	results := make([]*redis.StringSliceCmd, len(requestKeys))
-
-	// queue an HKeys command for each key in the pipeline
-	for i, key := range requestKeys {
-		// HKeys gets all field names
-		results[i] = pipe.HKeys(ctx, key.String())
-	}
-
-	_, execErr := pipe.Exec(ctx)
-	if execErr != nil && isPipelineFailure(results) {
-		// At least one command failed with something other than a per-key
-		// type conflict: the pipeline round-trip itself broke (for example
-		// the connection dropped), not just one key. There is no partial
-		// result worth salvaging.
-		return nil, fmt.Errorf("redis pipeline execution failed: %w", execErr)
-	}
-
 	filterPods := len(podIdentifierSet) > 0 // predicate for filtering
 
-	for idx, cmd := range results {
-		key := requestKeys[idx]
+	for chunkStart := 0; chunkStart < len(requestKeys); chunkStart += redisLookupChunkSize {
+		chunkEnd := min(chunkStart+redisLookupChunkSize, len(requestKeys))
+		pipe := r.RedisClient.Pipeline()
+		results := make([]*redis.StringSliceCmd, chunkEnd-chunkStart)
 
-		// cmd.Result() returns the slice of strings (pod IDs) which is the first layer in the mapping
-		pods, cmdErr := cmd.Result()
-		if cmdErr != nil {
-			if !errors.Is(cmdErr, redis.Nil) {
-				logger.Error(cmdErr, "failed to get pods for key", "key", key)
-			}
-
-			return podsPerKey, nil // early stop since prefix-chain breaks here
+		// Queue an HKeys command for each key in this chunk. HKeys gets all
+		// field names for one request key.
+		for i, key := range requestKeys[chunkStart:chunkEnd] {
+			results[i] = pipe.HKeys(ctx, key.String())
 		}
 
-		var filteredPods []PodEntry
-		for _, p := range pods {
-			decoded, ok := decodeRedisPodField(p)
-			if !ok || decoded.Speculative {
-				continue
-			}
-			if !filterPods || podIdentifierSet.Has(decoded.PodIdentifier) {
-				filteredPods = append(filteredPods, decoded.PodEntry)
-			}
+		_, execErr := pipe.Exec(ctx)
+		if execErr != nil && isPipelineFailure(results) {
+			// At least one command failed with something other than a per-key
+			// type conflict: the pipeline round-trip itself broke (for example
+			// the connection dropped), not just one key. There is no partial
+			// result worth salvaging.
+			return nil, fmt.Errorf("redis pipeline execution failed: %w", execErr)
 		}
 
-		if len(filteredPods) == 0 {
-			logger.V(logging.TRACE).Info("no pods found for key, cutting search", "key", key)
-			return podsPerKey, nil // early stop since prefix-chain breaks here
-		}
+		for idx, cmd := range results {
+			key := requestKeys[chunkStart+idx]
 
-		podsPerKey[key] = filteredPods
+			// cmd.Result() returns the slice of strings (pod IDs) which is the first layer in the mapping.
+			pods, cmdErr := cmd.Result()
+			if cmdErr != nil {
+				if !errors.Is(cmdErr, redis.Nil) {
+					logger.Error(cmdErr, "failed to get pods for key", "key", key)
+				}
+
+				return podsPerKey, nil // early stop since prefix-chain breaks here
+			}
+
+			var filteredPods []PodEntry
+			for _, p := range pods {
+				decoded, ok := decodeRedisPodField(p)
+				if !ok || decoded.Speculative {
+					continue
+				}
+				if !filterPods || podIdentifierSet.Has(decoded.PodIdentifier) {
+					filteredPods = append(filteredPods, decoded.PodEntry)
+				}
+			}
+
+			if len(filteredPods) == 0 {
+				logger.V(logging.TRACE).Info("no pods found for key, cutting search", "key", key)
+				return podsPerKey, nil // early stop since prefix-chain breaks here
+			}
+
+			podsPerKey[key] = filteredPods
+		}
 	}
 
 	return podsPerKey, nil

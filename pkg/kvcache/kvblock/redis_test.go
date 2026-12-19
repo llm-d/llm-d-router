@@ -323,6 +323,34 @@ func TestRedisLookup_PrefixEndIsQuietAtDefaultVerbosity(t *testing.T) {
 	require.Empty(t, logged)
 }
 
+func TestRedisLookup_StopsBeforeLaterChunksAfterPrefixMiss(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 257)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys[:128], []PodEntry{pod}))
+
+	var hkeysCount atomic.Int64
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "HKEYS" {
+			hkeysCount.Add(1)
+		}
+		return false
+	})
+
+	got, err := index.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 128)
+	// The first miss is at key 129, so Lookup must not send all request keys.
+	require.Less(t, hkeysCount.Load(), int64(len(keys)))
+}
+
 func TestRedisLookup_SkipsSpeculativeFields(t *testing.T) {
 	const (
 		legacySpecOrphan = `{"PodIdentifier":"orphan:8000","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`
