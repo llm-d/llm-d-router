@@ -83,6 +83,7 @@ const (
 	prefillMaxRetries         = "prefill-max-retries"
 	prefillRetryBackoff       = "prefill-retry-backoff"
 	prefillTimeout            = "prefill-timeout"
+	prefillKeepaliveInterval  = "prefill-keepalive-interval"
 	prefillerPathRewrite      = "prefiller-path-rewrite"
 	decodeChunkSize           = "decode-chunk-size"
 	inlineConfiguration       = "configuration"
@@ -148,6 +149,7 @@ type yamlConfiguration struct {
 	PrefillMaxRetries          *int     `json:"prefill-max-retries,omitempty"`
 	PrefillRetryBackoff        string   `json:"prefill-retry-backoff,omitempty"`
 	PrefillTimeout             string   `json:"prefill-timeout,omitempty"`
+	PrefillKeepaliveInterval   string   `json:"prefill-keepalive-interval,omitempty"`
 	DecodeChunkSize            int      `json:"decode-chunk-size,omitempty"`
 	Tracing                    *bool    `json:"tracing,omitempty"`
 	EnableToolCallingTelemetry *bool    `json:"enable-tool-calling-telemetry,omitempty"`
@@ -387,6 +389,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.PrefillMaxRetries, prefillMaxRetries, opts.PrefillMaxRetries, "max retry attempts when a prefill request fails with a 5xx error; 0 means no retries (default)")
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
+	fs.DurationVar(&opts.PrefillKeepaliveInterval, prefillKeepaliveInterval, opts.PrefillKeepaliveInterval, "interval of the SSE comment lines sent to a streaming HTTP client while prefill runs, for proxies that close a connection idle for longer; the first line commits a 200, so a later failure is sent as an SSE error event; requires --kv-connector=nixlv2 and is not supported with --moriio-parallel-dispatch; 0 sends none (default)")
 	fs.StringArrayVar(&opts.prefillerPathRewrites, prefillerPathRewrite, opts.prefillerPathRewrites,
 		"rewrite the path of prefill requests, as <exact|prefix>:<from>=<to>; repeat for more rules. "+
 			"Rules apply in order and the first match wins, so list specific rules first. "+
@@ -709,6 +712,15 @@ func (opts *Options) Validate() error {
 	if opts.PrefillTimeout < 0 {
 		return fmt.Errorf("--prefill-timeout must be non-negative (0 means no timeout), got %v", opts.PrefillTimeout)
 	}
+	if opts.PrefillKeepaliveInterval < 0 {
+		return fmt.Errorf("--%s must be non-negative (0 sends none), got %v", prefillKeepaliveInterval, opts.PrefillKeepaliveInterval)
+	}
+	if opts.PrefillKeepaliveInterval > 0 && opts.KVConnector != constants.KVConnectorNIXLV2 {
+		return fmt.Errorf("--%s requires --kv-connector=%s (got %q)", prefillKeepaliveInterval, constants.KVConnectorNIXLV2, opts.KVConnector)
+	}
+	if opts.PrefillKeepaliveInterval > 0 && opts.MoRIIOParallelDispatch {
+		return fmt.Errorf("--%s is not supported with --moriio-parallel-dispatch", prefillKeepaliveInterval)
+	}
 	if err := validatePathRewrites(opts.PrefillerPathRewrites); err != nil {
 		return fmt.Errorf("--%s: %w", prefillerPathRewrite, err)
 	}
@@ -951,6 +963,15 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 				prefillTimeout, cfg.PrefillTimeout, err, opts.PrefillTimeout)
 		} else {
 			opts.PrefillTimeout = d
+		}
+	}
+	if cfg.PrefillKeepaliveInterval != "" && !opts.isFlagSet(prefillKeepaliveInterval) {
+		d, err := time.ParseDuration(cfg.PrefillKeepaliveInterval)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
+				prefillKeepaliveInterval, cfg.PrefillKeepaliveInterval, err, opts.PrefillKeepaliveInterval)
+		} else {
+			opts.PrefillKeepaliveInterval = d
 		}
 	}
 	if cfg.DecodeChunkSize != 0 && !opts.isFlagSet(decodeChunkSize) {

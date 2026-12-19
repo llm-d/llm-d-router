@@ -311,6 +311,16 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 		return
 	}
 
+	if streaming, _ := body[reqcommon.FieldStream].(bool); streaming && s.config.PrefillKeepaliveInterval > 0 {
+		keepaliveWriter, finish := startPrefillKeepalive(w, apiType, s.config.PrefillKeepaliveInterval)
+		defer func() {
+			if err := finish(); err != nil {
+				logger.Error(err, "failed to marshal SSE error")
+			}
+		}()
+		w = keepaliveWriter
+	}
+
 	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &httpNIXLSerialLeg{
 		s:          s,
 		body:       body,
