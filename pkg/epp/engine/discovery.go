@@ -292,7 +292,7 @@ func extractGKNN(poolName, poolGroup, poolNamespace, podName string, endpointSel
 		gknn, err := eppWorkloadGKNN(podName, poolNamespace)
 		if err != nil {
 			return nil, fmt.Errorf("%w; with endpoint-selector the EPP is named after its Deployment or StatefulSet: "+
-				"run it as one and set PodName from metadata.name with the Downward API", err)
+				"run it as one and set PodName (or POD_NAME from metadata.name with the Downward API)", err)
 		}
 		return gknn, nil
 	}

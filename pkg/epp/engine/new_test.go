@@ -307,22 +307,25 @@ func TestNew_ValidationErrors(t *testing.T) {
 	t.Run("conflicting_config_sources_with_raw_config", func(t *testing.T) {
 		loaded, err := LoadRawConfig(ctx, &Config{ConfigText: minimalConfigYAML})
 		require.NoError(t, err)
-		_, err = New(ctx, Config{ConfigFile: cfgPath, ConfigText: minimalConfigYAML}, WithRawConfig(loaded))
+		_, err = New(ctx, testConfig(func(c *Config) {
+			c.ConfigFile = cfgPath
+			c.ConfigText = minimalConfigYAML
+		}), WithRawConfig(loaded))
 		require.ErrorContains(t, err, "config-file")
 	})
 
 	t.Run("nil_raw_config", func(t *testing.T) {
-		_, err := New(ctx, Config{PoolName: "epp"}, WithRawConfig(&RawConfigResult{}))
+		_, err := New(ctx, testConfig(func(c *Config) { c.PoolName = "epp" }), WithRawConfig(&RawConfigResult{}))
 		require.ErrorContains(t, err, "raw configuration must not be nil")
 	})
 
 	t.Run("pool_name_and_endpoint_selector", func(t *testing.T) {
-		_, err := New(ctx, Config{
-			ConfigText:          minimalConfigYAML,
-			PoolName:            "epp",
-			EndpointSelector:    labels.Everything(),
-			EndpointTargetPorts: []int{8000},
-		})
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "epp"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{8000}
+		}))
 		require.ErrorContains(t, err, "cannot both be set")
 	})
 
@@ -334,10 +337,10 @@ func TestNew_ValidationErrors(t *testing.T) {
 
 	t.Run("missing_objectives_file", func(t *testing.T) {
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: "stub", Name: "stub-disc"}}
-		_, err := New(ctx, Config{
-			ConfigText:     minimalConfigYAML,
-			ObjectivesFile: filepath.Join(t.TempDir(), "missing.yaml"),
-		}, WithEndpointDiscovery(disc))
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.ObjectivesFile = filepath.Join(t.TempDir(), "missing.yaml")
+		}), WithEndpointDiscovery(disc))
 		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 
@@ -397,7 +400,7 @@ schedulingProfiles:
       - pluginRef: random-picker
 `, k8sType)
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: "stub", Name: "stub-disc"}}
-		_, err := New(ctx, Config{ConfigText: cfgText}, WithEndpointDiscovery(disc))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = cfgText }), WithEndpointDiscovery(disc))
 		require.ErrorContains(t, err, `plugin "unused"`)
 	})
 
@@ -412,7 +415,7 @@ schedulingProfiles:
 			delete(fwkplugin.RegistryMetadata, k8sType)
 		})
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: k8sType, Name: "k8s-disc"}}
-		_, err := New(ctx, Config{ConfigText: minimalConfigYAML}, WithEndpointDiscovery(disc))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = minimalConfigYAML }), WithEndpointDiscovery(disc))
 		require.ErrorContains(t, err, "requires KubernetesDiscovery")
 	})
 
@@ -449,7 +452,7 @@ dataLayer:
 			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
 		}
 		k8sDisc := NewKubernetesDiscoveryForGKNN(DiscoverySourcePoolName, gknn)
-		_, err := New(ctx, Config{ConfigText: cfgText}, WithEndpointDiscovery(k8sDisc))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = cfgText }), WithEndpointDiscovery(k8sDisc))
 		require.ErrorContains(t, err, "cannot use WithEndpointDiscovery")
 	})
 

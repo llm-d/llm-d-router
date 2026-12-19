@@ -268,15 +268,13 @@ func assembleDiscovery(
 //
 // ctx controls the lifetime of the datastore, instantiated plugins, and flow
 // controller. Callers must cancel ctx when New returns an error or after
-// serving stops. Callers should start from DefaultConfig and call cfg.Validate
-// before New. New applies process-wide PluginStateStalenessThreshold (when
-// positive) and FairnessIDMetricLabelLimit before instantiating plugins.
+// serving stops. Callers should start from DefaultConfig. New validates cfg
+// (clamping RefreshMetricsInterval to MinRefreshMetricsInterval when lower) and
+// applies process-wide PluginStateStalenessThreshold and
+// FairnessIDMetricLabelLimit before instantiating plugins.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
-	if cfg.PluginStateStalenessThreshold < 0 {
-		return nil, fmt.Errorf("plugin-state-staleness-threshold must be positive, got %v", cfg.PluginStateStalenessThreshold)
-	}
-	if cfg.FairnessIDMetricLabelLimit < 0 {
-		return nil, fmt.Errorf("fairness-id-metric-label-limit must be non-negative, got %d", cfg.FairnessIDMetricLabelLimit)
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
 	var o newOptions
 	for _, opt := range opts {
@@ -291,9 +289,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	loaded := o.rawConfig
 	if loaded != nil {
-		if err := ValidateConfigSource(&cfg); err != nil {
-			return nil, err
-		}
 		if loaded.RawConfig == nil {
 			return nil, errors.New("raw configuration must not be nil")
 		}

@@ -369,6 +369,7 @@ func TestEndpointSelectorGKNNErrorHint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := extractGKNN("", "", "models", tc.podName, selector)
 			require.ErrorContains(t, err, "Downward API")
+			require.ErrorContains(t, err, "POD_NAME")
 			require.NotContains(t, err.Error(), "pool-name")
 		})
 	}

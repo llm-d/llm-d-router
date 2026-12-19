@@ -180,4 +180,10 @@ func TestNew_AppliesProcessSettings(t *testing.T) {
 	cfgNegStaleness.PluginStateStalenessThreshold = -time.Second
 	_, err = New(ctx, cfgNegStaleness, WithLogger(logr.Discard()))
 	require.ErrorContains(t, err, "plugin-state-staleness-threshold")
+
+	// Partial Config literals without DefaultConfig are rejected before mutating process globals.
+	metricsutil.SetFairnessIDLabelLimit(1)
+	_, err = New(ctx, Config{ConfigText: minimalConfigYAML, PoolName: "epp"}, WithLogger(logr.Discard()))
+	require.Error(t, err)
+	assert.Equal(t, "tenant-a", metricsutil.BoundFairnessID("tenant-a"))
 }
