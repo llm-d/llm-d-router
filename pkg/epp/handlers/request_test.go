@@ -82,7 +82,7 @@ func requestHeadersWithPath(headers []*configPb.HeaderValue) []*configPb.HeaderV
 	return append(all, headers...)
 }
 
-func processRequestHeaders(t *testing.T, ctx context.Context, headers []*configPb.HeaderValue) {
+func processRequestHeaders(ctx context.Context, t *testing.T, headers []*configPb.HeaderValue) {
 	t.Helper()
 	stream := &scriptedProcessServer{
 		ctx: ctx,
@@ -182,7 +182,7 @@ func TestExtractTraceContext(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder.Reset()
-			processRequestHeaders(t, context.Background(), tc.headers)
+			processRequestHeaders(context.Background(), t, tc.headers)
 			ended := recorder.Ended()
 			require.Len(t, ended, 1)
 
@@ -209,7 +209,7 @@ func TestExtractTraceContextPrefersHTTPHeadersOverGRPCMetadata(t *testing.T) {
 		headerTraceparent   = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 	)
 	ctx := grpcmetadata.NewIncomingContext(context.Background(), grpcmetadata.Pairs("traceparent", metadataTraceparent))
-	processRequestHeaders(t, ctx, []*configPb.HeaderValue{{Key: "traceparent", Value: headerTraceparent}})
+	processRequestHeaders(ctx, t, []*configPb.HeaderValue{{Key: "traceparent", Value: headerTraceparent}})
 
 	ended := recorder.Ended()
 	require.Len(t, ended, 1)
@@ -2060,7 +2060,7 @@ func TestRequestAttributionAtIngress(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder.Reset()
-			processRequestHeaders(t, context.Background(), tc.headers)
+			processRequestHeaders(context.Background(), t, tc.headers)
 
 			ended := recorder.Ended()
 			require.Len(t, ended, 1)
