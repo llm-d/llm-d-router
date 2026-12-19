@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -32,8 +33,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
@@ -487,6 +490,64 @@ func TestScreenUsesPerEndpointModelData(t *testing.T) {
 				}
 				assert.Equal(t, want, testutil.ToFloat64(screenDecisions.WithLabelValues(screener.TypedName().Name, model, outcome)), outcome)
 			}
+		})
+	}
+}
+
+type countingPeekEndpoint struct {
+	fwksched.Endpoint
+	peeks, gets int
+}
+
+func (e *countingPeekEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func (e *countingPeekEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	e.peeks++
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if p, ok := e.Endpoint.(peeker); ok {
+		return p.Peek(key)
+	}
+	return e.Endpoint.Get(key)
+}
+
+func TestScreenModelAttributeAccess(t *testing.T) {
+	screener := New().WithName("screen-attribute-access")
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{screener})
+
+	for _, test := range []struct {
+		name                string
+		scoped, getOnly     bool
+		wantPeeks, wantGets int
+	}{
+		{name: "direct", wantPeeks: 1},
+		{name: "scoped", scoped: true, wantPeeks: 1},
+		{name: "get_only", getOnly: true, wantGets: 1},
+	} {
+		adapter := &countingPeekEndpoint{Endpoint: scheduledEndpoint("pod-a", attrmodels.ModelData{ID: "adapter", Parent: "base"})}
+		unlisted := &countingPeekEndpoint{Endpoint: scheduledEndpoint("pod-b")}
+		endpoints := []fwksched.Endpoint{adapter, unlisted}
+		switch {
+		case test.scoped:
+			endpoints, _ = datalayer.Scope(logr.Discard(), fwkrh.ScreenerExtensionPoint, screener, endpoints)
+		case test.getOnly:
+			type getOnlyEndpoint struct{ fwksched.Endpoint }
+			endpoints = []fwksched.Endpoint{&getOnlyEndpoint{adapter}, &getOnlyEndpoint{unlisted}}
+		}
+
+		t.Run(test.name, func(t *testing.T) {
+			request := &fwksched.InferenceRequest{TargetModel: "adapter"}
+			got := screener.Screen(t.Context(), request, endpoints)
+			for _, ep := range []*countingPeekEndpoint{adapter, unlisted} {
+				assert.Equal(t, test.wantPeeks, ep.peeks, "Peek calls for %s", ep.GetMetadata().ID.Name)
+				assert.Equal(t, test.wantGets, ep.gets, "Get calls for %s", ep.GetMetadata().ID.Name)
+			}
+			require.Len(t, got, 1)
+			assert.Same(t, endpoints[0], got[0])
 		})
 	}
 }
