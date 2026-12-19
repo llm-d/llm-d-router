@@ -330,11 +330,11 @@ func TestRedisLookup_StopsBeforeLaterChunksAfterPrefixMiss(t *testing.T) {
 
 	ctx := t.Context()
 	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
-	keys := make([]BlockHash, 257)
+	keys := make([]BlockHash, 513)
 	for i := range keys {
 		keys[i] = BlockHash(i + 1)
 	}
-	require.NoError(t, index.Add(ctx, nil, keys[:128], []PodEntry{pod}))
+	require.NoError(t, index.Add(ctx, nil, keys[:256], []PodEntry{pod}))
 
 	var hkeysCount atomic.Int64
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
@@ -346,11 +346,11 @@ func TestRedisLookup_StopsBeforeLaterChunksAfterPrefixMiss(t *testing.T) {
 
 	got, err := index.Lookup(ctx, keys, nil)
 	require.NoError(t, err)
-	require.Len(t, got, 128)
-	// The first miss is at key 129, so Lookup must not send all request keys.
+	require.Len(t, got, 256)
+	// The first miss is at key 257, so Lookup must not send all request keys.
 	// The miss is discovered in the second chunk, after both chunks have been
 	// sent, and the third chunk must not be started.
-	require.Equal(t, int64(256), hkeysCount.Load())
+	require.Equal(t, int64(512), hkeysCount.Load())
 }
 
 func TestRedisLookup_ChunkedFullHitPreservesKeys(t *testing.T) {

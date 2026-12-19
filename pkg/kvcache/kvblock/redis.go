@@ -82,7 +82,7 @@ var _ Index = &RedisIndex{}
 // redisLookupChunkSize bounds the number of request keys sent in one lookup
 // pipeline. A miss ends the prefix chain, so later chunks should not be sent
 // to Redis once a chunk contains the first miss.
-const redisLookupChunkSize = 128
+const redisLookupChunkSize = 256
 
 // pruneEngineKeyScript atomically deletes each engine key mapping whose
 // associated request key hashes are all empty. This prevents a TOCTOU race
