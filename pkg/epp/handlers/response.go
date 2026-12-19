@@ -158,6 +158,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	}
 	if parsedResp != nil && parsedResp.Usage != nil {
 		mergeUsage(&reqCtx.Usage, *parsedResp.Usage)
+		reqCtx.usageFromEngine = true
 		if parsedResp.DisjointInputTokens != nil {
 			mergeDisjointInput(&reqCtx.Usage, &reqCtx.disjointInput, *parsedResp.DisjointInputTokens)
 		}
@@ -167,6 +168,7 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	// wins, matching the parsers' "last usage event in a chunk wins" rule.
 	if reqCtx.salvagedUsage != nil {
 		mergeUsage(&reqCtx.Usage, *reqCtx.salvagedUsage)
+		reqCtx.usageFromEngine = true
 		reqCtx.salvagedUsage = nil
 	}
 	// Applied last: each sample's final event carries only that sample's count,
@@ -180,6 +182,11 @@ func (s *StreamingServer) HandleResponseBody(ctx context.Context, reqCtx *Reques
 	}
 	if endOfStream && parsedResp != nil && reqCtx.responseStatusCode == "" {
 		reqCtx.Completion = parsedResp.Completion
+	}
+	if endOfStream && reqCtx.responseStatusCode == "" && reqCtx.UsageRecord == nil {
+		reqCtx.UsageRecord = completedUsageRecord(reqCtx.Usage, reqCtx.usageFromEngine, usageRequestID(reqCtx))
+		fairnessID, _ := extractFairnessAndPriority(reqCtx)
+		metrics.RecordUsageRecord(fairnessID, reqCtx.UsageRecord.Outcome, reqCtx.UsageRecord.Complete())
 	}
 	if endOfStream {
 		fairnessID, priority := extractFairnessAndPriority(reqCtx)
