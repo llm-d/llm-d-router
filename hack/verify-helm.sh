@@ -937,6 +937,8 @@ agentgateway_args=(--set router.proxy.proxyType=agentgateway "${standalone_args[
 
 expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' \
   --set router.inferencePool.create=false --set router.modelServers.type=vllm --set 'router.modelServers.targetPorts[0].number=8000'
+# The chart's default values must reach the required-field check instead of a nil pointer in the proxy fallback helper.
+expect_reject llm-d-router-standalone 'Values.router.modelServers.matchLabels is required'
 expect_reject llm-d-router-standalone 'router.proxy.proxyType must be one of' "${standalone_args[@]}" --set router.proxy.proxyType=bogus
 expect_reject llm-d-router-standalone 'router.latencyPredictor.mode must be one of' "${standalone_args[@]}" --set router.latencyPredictor.mode=bogus
 expect_reject llm-d-router-standalone 'router.proxy.agentgateway is no longer supported' \
