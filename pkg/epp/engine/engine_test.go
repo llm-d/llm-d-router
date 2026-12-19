@@ -248,17 +248,38 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
-func gatherGaugeValue(name string) (float64, bool) {
-	families, err := ctrlmetrics.Registry.Gather()
-	if err != nil {
-		return 0, false
+func gatherMetric(t require.TestingT, name string, labels map[string]string) (float64, bool) {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
 	}
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var total float64
+	var found bool
 	for _, family := range families {
-		if family.GetName() == name && len(family.GetMetric()) == 1 {
-			return family.GetMetric()[0].GetGauge().GetValue(), true
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			matched := 0
+			for _, lp := range m.GetLabel() {
+				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
+					matched++
+				}
+			}
+			if matched != len(labels) {
+				continue
+			}
+			found = true
+			switch {
+			case m.GetCounter() != nil:
+				total += m.GetCounter().GetValue()
+			case m.GetGauge() != nil:
+				total += m.GetGauge().GetValue()
+			}
 		}
 	}
-	return 0, false
+	return total, found
 }
 
 func TestEngine_StartAndSetupWithManager(t *testing.T) {
@@ -278,12 +299,13 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	go func() { done <- eng.Start(ctx) }()
 
 	require.True(t, eng.RequestBodyBudget().TryReserve(48))
-	require.Eventually(t, func() bool {
-		val, ok := gatherGaugeValue("llm_d_epp_request_body_buffered_bytes")
-		return ok && val == 48
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		val, ok := gatherMetric(c, "llm_d_epp_request_body_buffered_bytes", nil)
+		assert.True(c, ok)
+		assert.Equal(c, float64(48), val)
 	}, 2*time.Second, 5*time.Millisecond, "buffered-bytes gauge should reflect active engine reservations")
 	eng.RequestBodyBudget().Release(48)
-	val, ok := gatherGaugeValue("llm_d_epp_request_body_buffered_bytes")
+	val, ok := gatherMetric(t, "llm_d_epp_request_body_buffered_bytes", nil)
 	require.True(t, ok)
 	require.Zero(t, val)
 
@@ -319,7 +341,7 @@ func TestEngine_StartAndSetupWithManager(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for metrics refresh")
 	}
-	val, ok = gatherGaugeValue("llm_d_epp_request_body_buffered_bytes")
+	val, ok = gatherMetric(t, "llm_d_epp_request_body_buffered_bytes", nil)
 	require.True(t, ok)
 	require.Zero(t, val)
 	select {

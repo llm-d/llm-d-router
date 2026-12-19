@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -527,26 +526,8 @@ func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
 
 func gatherCounter(t *testing.T, name string, labels map[string]string) float64 {
 	t.Helper()
-	families, err := ctrlmetrics.Registry.Gather()
-	require.NoError(t, err)
-	var total float64
-	for _, family := range families {
-		if family.GetName() != name {
-			continue
-		}
-		for _, m := range family.GetMetric() {
-			matched := 0
-			for _, lp := range m.GetLabel() {
-				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
-					matched++
-				}
-			}
-			if matched == len(labels) {
-				total += m.GetCounter().GetValue()
-			}
-		}
-	}
-	return total
+	val, _ := gatherMetric(t, name, labels)
+	return val
 }
 
 func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {

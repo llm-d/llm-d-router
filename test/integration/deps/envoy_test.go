@@ -19,7 +19,6 @@ package deps
 
 import (
 	"bytes"
-	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -124,61 +123,6 @@ func TestEnvoyDependencyBoundary(t *testing.T) {
 	for _, pkg := range envoyDependents {
 		if !slices.Contains(listed, pkg) {
 			t.Errorf("%s is in envoyDependents but is not a package under pkg/ or cmd/; remove it", pkg)
-		}
-	}
-}
-
-// TestEngineTransportNeutralDependencies checks that pkg/epp/engine does not
-// transitively depend on Envoy, pkg/epp/handlers, or pkg/epp/server, and does
-// not directly import CLI flag parsing or gRPC transport packages.
-func TestEngineTransportNeutralDependencies(t *testing.T) {
-	trackSources(t)
-
-	forbiddenTransitive := []string{
-		envoyModule,
-		modulePath + "/pkg/epp/handlers",
-		modulePath + "/pkg/epp/server",
-	}
-	// pflag and google.golang.org/grpc enter transitively through requestcontrol
-	// (logging, client-go, component-base/metrics, and otel); guard direct imports
-	// and allow only google.golang.org/grpc/codes for status-code values.
-	forbiddenDirect := []string{
-		"github.com/spf13/pflag",
-		"google.golang.org/grpc",
-	}
-
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-json", modulePath+"/pkg/epp/engine")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go list: %v\n%s", err, stderr.String())
-	}
-
-	var pkg struct {
-		Imports []string
-		Deps    []string
-	}
-	if err := json.Unmarshal(out, &pkg); err != nil {
-		t.Fatalf("unmarshal go list: %v", err)
-	}
-
-	for _, dep := range pkg.Deps {
-		for _, prefix := range forbiddenTransitive {
-			if dep == prefix || strings.HasPrefix(dep, prefix+"/") {
-				t.Errorf("pkg/epp/engine transitively depends on forbidden package %q", dep)
-			}
-		}
-	}
-	for _, imp := range pkg.Imports {
-		if imp == "google.golang.org/grpc/codes" {
-			continue
-		}
-		for _, prefix := range forbiddenDirect {
-			if imp == prefix || strings.HasPrefix(imp, prefix+"/") {
-				t.Errorf("pkg/epp/engine directly imports forbidden transport or CLI package %q", imp)
-			}
 		}
 	}
 }

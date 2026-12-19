@@ -778,10 +778,20 @@ func TestNewStreamingServerWithEngineSharesBudgetAndLimits(t *testing.T) {
 	require.Equal(t, int64(len(body)), eng.RequestBodyBudget().UsedBytes())
 	dir.releases[0]()
 	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+}
 
-	// Enforce a non-zero requestBodyTimeout supplied to the exported constructor
-	// and release the partial upload's bytes on 408.
+func TestNewStreamingServerWithEngineEnforcesRequestBodyTimeout(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			MaxRequestBodySize:     32,
+			RequestBodyMemoryLimit: 64,
+		},
+		Director:       &budgetRetainingDirector{},
+		ParserRegistry: registry,
+	})
 	timedServer := NewStreamingServerWithEngine(eng, 64<<10, 30*time.Millisecond)
+	body := []byte(`{"model":"m","prompt":"hi"}`)
 	timeoutCtx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	stalled := &stallingProcessServer{
