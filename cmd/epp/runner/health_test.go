@@ -568,7 +568,6 @@ func TestExtProcReadiness_FollowsServing(t *testing.T) {
 	sr := runserver.NewDefaultExtProcServerRunner()
 	sr.SecureServing = false
 	sr.GrpcListener = lis
-	sr.Datastore = datastore.NewDatastore(t.Context(), nil)
 
 	var isLeader atomic.Bool
 	isLeader.Store(true)
