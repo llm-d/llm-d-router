@@ -118,7 +118,7 @@ func (m *mockSaturationDetector) RequiredStages() []string { return m.RequiredSt
 // testHarness provides a unified, mock-based testing environment for the Processor. It centralizes all mock state
 // and provides helper methods for setting up tests and managing the processor's lifecycle.
 type testHarness struct {
-	t *testing.T
+	t testing.TB
 	*mocks.MockRegistryDataPlane
 
 	// Concurrency and Lifecycle
@@ -165,7 +165,7 @@ func withSaturationDetector(sd flowcontrol.SaturationDetector) harnessOption {
 }
 
 // newTestHarness creates and wires up a complete testing harness.
-func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
+func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...harnessOption) *testHarness {
 	t.Helper()
 	var cfg harnessConfig
 	for _, opt := range opts {
@@ -191,11 +191,22 @@ func newTestHarness(t *testing.T, expiryCleanupInterval time.Duration, opts ...h
 	h.PriorityBandAccessorFunc = h.priorityBandAccessor
 	h.FairnessPolicyFunc = h.fairnessPolicy
 
-	// Provide a default capacity snapshot that is effectively infinite.
-	h.CapacitySnapshotFunc = func(int) (contracts.CapacitySnapshot, error) {
+	// Provide a default capacity snapshot that is effectively infinite but still
+	// reports real queue occupancy, so syncBusy can distinguish idle from queued.
+	h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
+		h.mu.Lock()
+		var bandLen, globalLen uint64
+		for key, q := range h.queues {
+			n := uint64(q.Len()) //#nosec G115 -- test queue length is small
+			globalLen += n
+			if key.Priority == priority {
+				bandLen += n
+			}
+		}
+		h.mu.Unlock()
 		return contracts.CapacitySnapshot{
-			Global: contracts.CapacityDimension{CapacityBytes: 1e9},
-			Band:   contracts.CapacityDimension{CapacityBytes: 1e9},
+			Global: contracts.CapacityDimension{CapacityBytes: 1e9, Len: globalLen},
+			Band:   contracts.CapacityDimension{CapacityBytes: 1e9, Len: bandLen},
 		}, nil
 	}
 
