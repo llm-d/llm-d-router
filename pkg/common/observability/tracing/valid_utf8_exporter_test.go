@@ -38,7 +38,7 @@ import (
 func TestInitTracingExportsBatchHoldingInvalidUTF8(t *testing.T) {
 	clearEnv(t, otlpTransportEnv...)
 	clearEnv(t, otlpProtocolEnv...)
-	clearEnv(t, "OTEL_TRACES_SAMPLER_ARG")
+	clearEnv(t, "OTEL_TRACES_SAMPLER_ARG", "OTEL_TRACES_ENABLED_SCOPES")
 	c, addr := startCollector(t, nil)
 	t.Setenv("OTEL_TRACES_EXPORTER", "otlp")
 	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
