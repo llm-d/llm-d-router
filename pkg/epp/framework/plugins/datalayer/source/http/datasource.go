@@ -579,10 +579,12 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		raw, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
 	} else {
 		results, errs := make([]any, len(paths)), make([]error, len(paths))
+		// Capture copies so the single-path poll keeps its query and timestamp on the stack.
+		extra, now := extraRawQuery, fallbackNow
 		var wg sync.WaitGroup
 		for i, p := range paths {
 			wg.Go(func() {
-				results[i], errs[i] = s.pollPath(ctx, meta, target, p, extraRawQuery, fallbackNow, parse)
+				results[i], errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
 			})
 		}
 		wg.Wait()
