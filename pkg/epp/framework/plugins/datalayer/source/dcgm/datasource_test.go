@@ -35,7 +35,9 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 )
 
 func TestDCGMDataSourceFactory_Defaults(t *testing.T) {
@@ -112,6 +114,51 @@ func TestNewHTTPDCGMDataSource_WithUseNodeAddress(t *testing.T) {
 	}
 	if ds == nil {
 		t.Fatal("expected non-nil data source")
+	}
+}
+
+func TestDCGMSourceParsesFamiliesOfBoundExtractors(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = io.WriteString(w, `# TYPE DCGM_FI_DEV_GPU_UTIL gauge
+DCGM_FI_DEV_GPU_UTIL{pod="worker"} 73
+# TYPE DCGM_FI_DEV_GPU_TEMP gauge
+DCGM_FI_DEV_GPU_TEMP{pod="worker"} 42
+`)
+	}))
+	t.Cleanup(srv.Close)
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	p, err := DCGMDataSourceFactory("dcgm", fwkplugin.StrictDecoder(json.RawMessage(`{"port":`+port+`}`)), nil)
+	require.NoError(t, err)
+	n, err := strconv.Atoi(port)
+	require.NoError(t, err)
+	direct, err := NewHTTPDCGMDataSource("http", "/metrics", n, "direct")
+	require.NoError(t, err)
+
+	type opaqueExtractor struct {
+		fwkdl.PollingExtractor[metrics.PrometheusMetricMap]
+	}
+	for _, src := range []*http.HTTPDataSource[metrics.PrometheusMetricMap]{
+		p.(*http.HTTPDataSource[metrics.PrometheusMetricMap]), direct,
+	} {
+		t.Run(src.TypedName().Name, func(t *testing.T) {
+			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Address: host}, nil)
+			require.NoError(t, src.AppendExtractor(extdcgm.NewDCGMExtractor()))
+			got, err := src.Poll(t.Context(), ep)
+			require.NoError(t, err)
+			assert.NotContains(t, got, "DCGM_FI_DEV_GPU_TEMP")
+			samples := got["DCGM_FI_DEV_GPU_UTIL"].GetMetric()
+			require.Len(t, samples, 1)
+			assert.InDelta(t, 73, samples[0].GetGauge().GetValue(), 0)
+			require.Len(t, samples[0].GetLabel(), 1)
+			assert.Equal(t, "worker", samples[0].GetLabel()[0].GetValue())
+
+			require.NoError(t, src.AppendExtractor(opaqueExtractor{extdcgm.NewDCGMExtractor()}))
+			got, err = src.Poll(t.Context(), ep)
+			require.NoError(t, err)
+			assert.Contains(t, got, "DCGM_FI_DEV_GPU_TEMP")
+			assert.Contains(t, got, "DCGM_FI_DEV_GPU_UTIL")
+		})
 	}
 }
 
@@ -234,4 +281,41 @@ func TestDCGMSourceCapsResponse(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("Poll() = %v, want no families", got)
 	}
+
+	require.NoError(t, src.AppendExtractor(extdcgm.NewDCGMExtractor()))
+	got, err = src.Poll(t.Context(), endpoint)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Empty(t, got)
+}
+
+func BenchmarkDCGMPoll(b *testing.B) {
+	var page strings.Builder
+	for _, field := range []string{
+		"GPU_UTIL", "GPU_TEMP", "POWER_USAGE", "SM_CLOCK", "MEM_CLOCK",
+		"FB_FREE", "FB_USED", "MEM_COPY_UTIL", "ENC_UTIL", "DEC_UTIL",
+	} {
+		fmt.Fprintf(&page, "# TYPE DCGM_FI_DEV_%s gauge\n", field)
+		for gpu := range 8 {
+			fmt.Fprintf(&page, "DCGM_FI_DEV_%s{gpu=\"%d\",pod=\"worker-%d\",namespace=\"default\"} 42\n", field, gpu, gpu)
+		}
+	}
+	body := page.String()
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	b.Cleanup(srv.Close)
+	src, err := NewHTTPDCGMDataSource("http", "/metrics", 0, "dcgm")
+	require.NoError(b, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: srv.Listener.Addr().String()}, nil)
+	poll := func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := src.Poll(b.Context(), ep); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.Run("full", poll)
+	require.NoError(b, src.AppendExtractor(extdcgm.NewDCGMExtractor()))
+	b.Run("filtered", poll)
 }

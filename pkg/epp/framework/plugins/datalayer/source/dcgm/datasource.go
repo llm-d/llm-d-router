@@ -62,9 +62,10 @@ type dcgmDatasourceParams struct {
 // NewHTTPDCGMDataSource constructs a DCGMDataSource with the given parameters.
 // Use this function directly in tests to bypass JSON parameter marshaling.
 func NewHTTPDCGMDataSource(scheme, path string, port int, name string, opts ...http.Option) (*http.HTTPDataSource[metrics.PrometheusMetricMap], error) {
-	opts = append([]http.Option{http.WithPortOverride(port)}, opts...)
+	parser, observer := metrics.NewFilteringParser(parsePrometheus)
+	opts = append([]http.Option{http.WithPortOverride(port), observer}, opts...)
 	return http.NewHTTPDataSource(scheme, path, http.TLSOptions{SkipVerify: defaultDCGMInsecureSkipVerify},
-		DCGMDataSourceType, name, parsePrometheus, opts...)
+		DCGMDataSourceType, name, parser, opts...)
 }
 
 // DCGMDataSourceFactory instantiates a dcgm-data-source plugin from configuration.
@@ -91,10 +92,11 @@ func DCGMDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Handl
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, intervalOpt, sharedOpt)
+	parser, observer := metrics.NewFilteringParser(parsePrometheus)
+	opts = append(opts, intervalOpt, sharedOpt, observer)
 
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path, http.TLSOptions{SkipVerify: cfg.InsecureSkipVerify},
-		DCGMDataSourceType, name, parsePrometheus, opts...)
+		DCGMDataSourceType, name, parser, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create DCGM data source: %w", err)
 	}
