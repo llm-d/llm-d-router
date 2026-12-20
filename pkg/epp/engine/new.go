@@ -385,16 +385,21 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(da.datastore,
 		requestcontrol.WithDisableEndpointSubsetFilter(cfg.DisableEndpointSubsetFilter)))
-	admissionController, bandControlPlane, requestEvictor, startCrossReplicaPublisher := initAdmissionControl(
+	admissionController, bandControlPlane, requestEvictor, startCrossReplicaPublisher, err := initAdmissionControl(
 		ctx,
 		cfg.RefreshMetricsInterval,
 		cfg.MetricsStalenessThreshold,
 		eppConfig,
+		handle,
+		cfg.AllowExperimentalPlugins,
 		endpointCandidates,
 		da.gknn.Name,
 		da.gknn.NamespacedName.String(),
 		logger,
 	)
+	if err != nil {
+		return nil, err
+	}
 	ProvisionObjectiveBands(bandControlPlane, da.objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(da.datastore, scheduler, admissionController, endpointCandidates, rcCfg, da.gknn.Name)
