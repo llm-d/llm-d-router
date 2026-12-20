@@ -556,14 +556,16 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	var fallbackNow time.Time
 	if s.rawQueryProvider != nil {
 		extraRawQuery = s.rawQueryProvider(ep.GetMetadata())
-		if extraRawQuery != "" {
+		if extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil {
 			fallbackNow = time.Now()
 		}
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
-	if s.filterIgnoredParser != nil {
+	// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
+	var filterParse func(io.Reader) (any, error)
+	if s.filterIgnoredParser != nil && s.retryUnfilteredOnEmpty != nil {
 		// The flag travels with the result so endpoints sharing a scrape all see it.
-		parse = func(r io.Reader) (any, error) {
+		filterParse = func(r io.Reader) (any, error) {
 			res, ignored, err := s.filterIgnoredParser(r)
 			if err != nil {
 				return res, err
@@ -584,7 +586,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			var baseURLKey string
 			origRawQuery := u.RawQuery
 			applyFilter := extraRawQuery != ""
-			if applyFilter {
+			if applyFilter && s.retryUnfilteredOnEmpty != nil {
 				baseURLKey = u.String()
 				if s.isFilterFallbackActive(baseURLKey, fallbackNow) {
 					applyFilter = false
@@ -593,9 +595,13 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			if applyFilter {
 				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
 			}
-			fetch := func(reqURL url.URL) (any, bool, error) {
+			fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
 				reqCopy := reqURL
-				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parse) }
+				parseFn := parse
+				if filtered && filterParse != nil {
+					parseFn = filterParse
+				}
+				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parseFn) }
 				var res any
 				var err error
 				if s.shared != nil {
@@ -608,7 +614,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				}
 				return res, false, err
 			}
-			res, ignored, err := fetch(u)
+			res, ignored, err := fetch(u, applyFilter)
 			var status *statusError
 			checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
 			found, complete := 0, true
@@ -619,7 +625,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
 				// A server or proxy refused the query itself; the unfiltered URL may still work.
 				u.RawQuery = origRawQuery
-				res, _, err = fetch(u)
+				res, _, err = fetch(u, false)
 				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
 			case checked && ignored:
 				// The server sent the full response, so an unfiltered retry cannot add a family:
@@ -631,7 +637,7 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				// fall back to an unfiltered scrape and memoize per base scrape URL.
 				u.RawQuery = origRawQuery
 				filtered := res
-				res, _, err = fetch(u)
+				res, _, err = fetch(u, false)
 				switch {
 				case err != nil && ctx.Err() != nil:
 					// The poll itself was cancelled or timed out: surface it. The incomplete filtered

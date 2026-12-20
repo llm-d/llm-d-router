@@ -420,15 +420,15 @@ func newMetricsPipeline(families, pathNames []string, filterByQueryParam bool, t
 	}
 	updateQueryParams()
 
-	parseScrape := func(data io.Reader) (PrometheusMetricMap, bool, error) {
+	parseScrape := func(data io.Reader, checkIgnored bool) (PrometheusMetricMap, bool, error) {
 		data = io.LimitReader(data, maxResponseBytes)
 		if f := filter.Load(); f != nil {
-			return f.parse(data)
+			return f.parse(data, checkIgnored)
 		}
-		return whole.parse(data)
+		return whole.parse(data, checkIgnored)
 	}
 	parser := func(data io.Reader) (PrometheusMetricMap, error) {
-		m, _, err := parseScrape(data)
+		m, _, err := parseScrape(data, false)
 		return m, err
 	}
 	// AppendExtractor serializes the observer calls.
@@ -463,7 +463,7 @@ func newMetricsPipeline(families, pathNames []string, filterByQueryParam bool, t
 	var queryOpts []http.Option
 	if filterByQueryParam {
 		queryOpts = append(queryOpts,
-			http.WithFilterIgnoredParser(func(data io.Reader) (any, bool, error) { return parseScrape(data) }),
+			http.WithFilterIgnoredParser(func(data io.Reader) (any, bool, error) { return parseScrape(data, true) }),
 			http.WithRawQueryProvider(func(meta *fwkdl.EndpointMetadata) string {
 				if q := queries.Load(); q != nil {
 					return q.lookup(meta).encoded
@@ -580,9 +580,9 @@ func newFamilyFilter(families []string) *familyFilter {
 	return f
 }
 
-// parse also reports whether it dropped a line no name[] value asked for, which means the server
-// ignored name[]. The flag is local because parse runs concurrently.
-func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, bool, error) {
+// parse also reports, when checkIgnored is set, whether it dropped a line no name[] value asked
+// for, which means the server ignored name[]. The flag is local because parse runs concurrently.
+func (f *familyFilter) parse(data io.Reader, checkIgnored bool) (PrometheusMetricMap, bool, error) {
 	r := f.readers.Get().(*bufio.Reader)
 	r.Reset(data)
 	defer func() {
@@ -618,7 +618,14 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, bool, error) 
 		if err == io.EOF && capped != nil && capped.N == 0 {
 			return nil, false, fmt.Errorf("metrics response reached the %d-byte cap and may be cut: %w", maxResponseBytes, io.ErrUnexpectedEOF)
 		}
-		if f.all || f.keep(line, &excluded) {
+		keep := f.all
+		var kind lineKind
+		var name []byte
+		if !keep {
+			kind, name, _ = lineHead(line)
+			keep = f.keep(kind, name, &excluded)
+		}
+		if keep {
 			if f.cache != nil {
 				runs.observe(line, kept.Len())
 			}
@@ -627,13 +634,11 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, bool, error) 
 			if !f.all && len(line) > 0 && line[len(line)-1] != '\n' {
 				kept.WriteByte('\n')
 			}
-		} else if !ignored && f.requested != nil {
+		} else if checkIgnored && !ignored && f.requested != nil && kind == lineSample {
 			// Only samples count: prometheus_client keeps the metadata of a requested sample's family.
 			// The request already carries each declared name with every sample suffix.
-			if kind, name, _ := lineHead(line); kind == lineSample {
-				_, requested := f.requested[string(name)]
-				ignored = !requested
-			}
+			_, requested := f.requested[string(name)]
+			ignored = !requested
 		}
 		if err == io.EOF {
 			break
@@ -654,8 +659,7 @@ func (f *familyFilter) parse(data io.Reader) (PrometheusMetricMap, bool, error) 
 
 // keep reports whether a text-format line belongs to a listed family. A declared, unlisted
 // family takes precedence over suffix matching for its samples.
-func (f *familyFilter) keep(line []byte, excluded *map[string]struct{}) bool {
-	kind, name, _ := lineHead(line)
+func (f *familyFilter) keep(kind lineKind, name []byte, excluded *map[string]struct{}) bool {
 	if kind == lineOther {
 		return false
 	}

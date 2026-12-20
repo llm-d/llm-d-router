@@ -34,7 +34,7 @@ func TestParseMetrics_Contract(t *testing.T) {
 func TestFamilyFilter_Contract(t *testing.T) {
 	f := newFamilyFilter([]string{"queue", "foo_total"})
 	parse := func(data io.Reader) (PrometheusMetricMap, error) {
-		m, _, err := f.parse(data)
+		m, _, err := f.parse(data, false)
 		return m, err
 	}
 	httptest.ParserContract(t, parse,

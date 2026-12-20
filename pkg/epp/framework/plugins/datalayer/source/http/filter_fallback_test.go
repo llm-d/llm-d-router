@@ -229,6 +229,11 @@ func TestFilterFallback_IgnoredFilterAnswerStaysWithItsEngine(t *testing.T) {
 				return map[string]int{string(body): 1}, strings.Contains(string(body), "name"), err
 			}),
 		)
+		// Unfiltered fetches use the plain parser, which in production parses alike.
+		ds.parser = func(r io.Reader) (map[string]int, error) {
+			body, err := io.ReadAll(r)
+			return map[string]int{string(body): 1}, err
+		}
 		endpoint := func(name, engine string) fwkdl.Endpoint {
 			return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 				ID:          types.NamespacedName{Namespace: "ns", Name: name},
@@ -260,6 +265,7 @@ func TestFilterFallback_IgnoredFilterAnswerMissingAFamilyIsNotRetried(t *testing
 			return map[string]int{"need": 1}, strings.Contains(string(body), "name"), err
 		}),
 	)
+	ds.parser = func(io.Reader) (map[string]int, error) { return map[string]int{"need": 1}, nil }
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
 	for poll := range 2 {
 		got, err := ds.Poll(t.Context(), ep)
@@ -367,4 +373,43 @@ func TestPollErrorOmitsPathQuery(t *testing.T) {
 	_, err := ds.Poll(t.Context(), ep)
 	require.ErrorContains(t, err, "/metrics/prefill: connection refused")
 	assert.NotContains(t, err.Error(), "s3cret")
+}
+
+// Only a filtered fetch whose answer the retry check reads goes through the ignored-filter parser.
+func TestFilterFallback_IgnoredFilterParserRunsOnlyOnCheckedFilteredFetches(t *testing.T) {
+	tests := []struct {
+		name         string
+		opts         []Option
+		want         []string
+		wantRequests int
+	}{
+		{
+			name:         "without_retry_option_the_plain_parser_runs",
+			wantRequests: 1,
+		},
+		{
+			name:         "unfiltered_retry_uses_the_plain_parser",
+			opts:         []Option{WithRetryUnfilteredOnEmpty(requiredOf("need"))},
+			want:         []string{"http://10.0.0.1:30000/metrics?name%5B%5D=need"},
+			wantRequests: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed []string
+			opts := append([]Option{
+				WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=need" }),
+				WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+					body, err := io.ReadAll(r)
+					parsed = append(parsed, string(body))
+					return map[string]int{}, false, err
+				}),
+			}, tc.opts...)
+			cl := &parsingTestClient{}
+			ds := newFilterTestDS(cl, opts...)
+			_, _ = ds.Poll(t.Context(), fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics()))
+			assert.Equal(t, tc.want, parsed)
+			assert.Len(t, cl.seen, tc.wantRequests)
+		})
+	}
 }
