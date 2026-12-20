@@ -559,134 +559,142 @@ func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval 
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
 	var zero T
-	target := s.getEndpoint(ep.GetMetadata())
-	paths, err := s.endpointPaths(ep.GetMetadata())
+	meta := ep.GetMetadata()
+	target := s.getEndpoint(meta)
+	paths, err := s.endpointPaths(meta)
 	if err != nil {
 		return zero, err
 	}
 	var extraRawQuery string
 	var fallbackNow time.Time
 	if s.rawQueryProvider != nil {
-		extraRawQuery = s.rawQueryProvider(ep.GetMetadata())
+		extraRawQuery = s.rawQueryProvider(meta)
 		if extraRawQuery != "" && s.retryUnfilteredOnEmpty != nil {
 			fallbackNow = time.Now()
 		}
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
-	results, errs := make([]any, len(paths)), make([]error, len(paths))
-	var wg sync.WaitGroup
-	for i, p := range paths {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			u := *target
-			if p != nil {
-				u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
+	var raw any
+	if len(paths) == 1 {
+		raw, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
+	} else {
+		results, errs := make([]any, len(paths)), make([]error, len(paths))
+		var wg sync.WaitGroup
+		for i, p := range paths {
+			wg.Go(func() {
+				results[i], errs[i] = s.pollPath(ctx, meta, target, p, extraRawQuery, fallbackNow, parse)
+			})
+		}
+		wg.Wait()
+		err = errors.Join(errs...)
+		if err == nil {
+			names := make([]string, len(paths))
+			for i, p := range paths {
+				// The escaped path and query: entries that differ only in the query, or in an
+				// escaped "?", are separate pools. A URL-safe path without a query keeps its name.
+				names[i] = p.String()
 			}
-			var baseURLKey string
-			origRawQuery := u.RawQuery
-			applyFilter := extraRawQuery != ""
-			if applyFilter && s.retryUnfilteredOnEmpty != nil {
-				baseURLKey = u.String()
-				if s.isFilterFallbackActive(baseURLKey, fallbackNow) {
-					applyFilter = false
-				}
-			}
-			if applyFilter {
-				u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
-			}
-			fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
-				reqCopy := reqURL
-				parseFn := parse
-				// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
-				if filtered && s.retryUnfilteredOnEmpty != nil && s.filterIgnoredParser != nil {
-					parseFn = s.filterIgnoredParser
-				}
-				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parseFn) }
-				var res any
-				var err error
-				if s.shared != nil {
-					res, err = s.shared.get(ctx, reqCopy.String(), get)
-				} else {
-					res, err = get(ctx)
-				}
-				if r, ok := res.(ignoredFilterResult); ok {
-					return r.res, r.ignored, err
-				}
-				return res, false, err
-			}
-			res, ignored, err := fetch(u, applyFilter)
-			var status *statusError
-			checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
-			found, complete := 0, true
-			if checked {
-				found, complete = s.retryUnfilteredOnEmpty(ep.GetMetadata(), res)
-			}
-			switch {
-			case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
-				// A server or proxy refused the query itself; the unfiltered URL may still work.
-				u.RawQuery = origRawQuery
-				res, _, err = fetch(u, false)
-				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
-			case checked && ignored:
-				// The server sent the full response, so an unfiltered retry cannot add a family:
-				// keep it and skip the filter until the re-probe.
-				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server ignored the filter query")
-			case !complete:
-				// Endpoint returned an empty or incomplete 200 payload for a filtered query
-				// (e.g. multiprocess Prometheus without support_collectors_without_names);
-				// fall back to an unfiltered scrape and memoize per base scrape URL.
-				u.RawQuery = origRawQuery
-				filtered := res
-				res, _, err = fetch(u, false)
-				switch {
-				case err != nil && ctx.Err() != nil:
-					// The poll itself was cancelled or timed out: surface it. The incomplete filtered
-					// answer settles the probe whatever the retry did.
-					s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
-				case err != nil && found > 0:
-					// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
-					res, err = filtered, nil
-				case err != nil:
-					s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
-				default:
-					if retryFound, retryComplete := s.retryUnfilteredOnEmpty(ep.GetMetadata(), res); retryComplete || retryFound >= found {
-						s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
-					} else {
-						// The full response holds fewer required families than the filtered one.
-						res = filtered
-					}
-				}
-			}
-			results[i], errs[i] = res, err
-			if errs[i] != nil && p != nil {
-				errs[i] = fmt.Errorf("%s: %w", p.EscapedPath(), errs[i])
-			}
-		}()
+			raw = s.merge(results, names)
+		}
 	}
-	wg.Wait()
 	// The client's errors name the URL, not the endpoint, because endpoints
 	// that share a scrape also share its error.
-	if err := errors.Join(errs...); err != nil {
-		return zero, fmt.Errorf("%s: %w", ep.GetMetadata().GetID(), err)
-	}
-	raw := results[0]
-	if len(paths) > 1 {
-		names := make([]string, len(paths))
-		for i, p := range paths {
-			// The escaped path and query: entries that differ only in the query, or in an
-			// escaped "?", are separate pools. A URL-safe path without a query keeps its name.
-			names[i] = p.String()
-		}
-		raw = s.merge(results, names)
+	if err != nil {
+		return zero, fmt.Errorf("%s: %w", meta.GetID(), err)
 	}
 	// Defensive: unreachable with the current Client (parser passthrough); remove with Client[T] refactor.
 	typed, ok := raw.(T)
 	if !ok {
-		var zero T
 		return zero, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, raw, zero)
 	}
 	return typed, nil
+}
+
+func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMetadata, target, p *url.URL,
+	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (any, error) {
+	u := *target
+	if p != nil {
+		u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
+	}
+	var baseURLKey string
+	origRawQuery := u.RawQuery
+	applyFilter := extraRawQuery != ""
+	if applyFilter && s.retryUnfilteredOnEmpty != nil {
+		baseURLKey = u.String()
+		if s.isFilterFallbackActive(baseURLKey, fallbackNow) {
+			applyFilter = false
+		}
+	}
+	if applyFilter {
+		u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
+	}
+	fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
+		reqCopy := reqURL
+		parseFn := parse
+		// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
+		if filtered && s.retryUnfilteredOnEmpty != nil && s.filterIgnoredParser != nil {
+			parseFn = s.filterIgnoredParser
+		}
+		get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, meta, parseFn) }
+		var res any
+		var err error
+		if s.shared != nil {
+			res, err = s.shared.get(ctx, reqCopy.String(), get)
+		} else {
+			res, err = get(ctx)
+		}
+		if r, ok := res.(ignoredFilterResult); ok {
+			return r.res, r.ignored, err
+		}
+		return res, false, err
+	}
+	res, ignored, err := fetch(u, applyFilter)
+	var status *statusError
+	checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
+	found, complete := 0, true
+	if checked {
+		found, complete = s.retryUnfilteredOnEmpty(meta, res)
+	}
+	switch {
+	case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
+		// A server or proxy refused the query itself; the unfiltered URL may still work.
+		u.RawQuery = origRawQuery
+		res, _, err = fetch(u, false)
+		s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
+	case checked && ignored:
+		// The server sent the full response, so an unfiltered retry cannot add a family:
+		// keep it and skip the filter until the re-probe.
+		s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server ignored the filter query")
+	case !complete:
+		// Endpoint returned an empty or incomplete 200 payload for a filtered query
+		// (e.g. multiprocess Prometheus without support_collectors_without_names);
+		// fall back to an unfiltered scrape and memoize per base scrape URL.
+		u.RawQuery = origRawQuery
+		filtered := res
+		res, _, err = fetch(u, false)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			// The poll itself was cancelled or timed out: surface it. The incomplete filtered
+			// answer settles the probe whatever the retry did.
+			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
+		case err != nil && found > 0:
+			// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
+			res, err = filtered, nil
+		case err != nil:
+			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
+		default:
+			if retryFound, retryComplete := s.retryUnfilteredOnEmpty(meta, res); retryComplete || retryFound >= found {
+				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
+			} else {
+				// The full response holds fewer required families than the filtered one.
+				res = filtered
+			}
+		}
+	}
+	if err != nil && p != nil {
+		err = fmt.Errorf("%s: %w", p.EscapedPath(), err)
+	}
+	return res, err
 }
 
 // Dispatch polls the endpoint and fans the result out to every bound
