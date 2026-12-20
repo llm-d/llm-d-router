@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -150,6 +151,7 @@ func InitTracing(ctx context.Context, logger logr.Logger, defaultServiceName str
 		opt = append(opt, sdktrace.WithBatcher(validUTF8Exporter{SpanExporter: traceExporter}))
 	}
 
+	enabledScopes.Store(parseEnabledScopes(os.Getenv("OTEL_TRACES_ENABLED_SCOPES")))
 	tracerProvider := sdktrace.NewTracerProvider(opt...)
 	otel.SetTracerProvider(tracerProvider)
 	InitTextMapPropagator()
@@ -439,8 +441,8 @@ const instrumentationName = "llm-d-router"
 // "llm-d-router". Build version and commit SHA are attached so every span in a
 // trace carries consistent scope metadata.
 //
-// When OTEL_TRACES_ENABLED_SCOPES holds a comma-separated list of scope names, a
-// scope not on the list gets a no-op tracer. Its spans record nothing and carry the
+// When OTEL_TRACES_ENABLED_SCOPES, read once by InitTracing, holds a comma-separated
+// list of scope names, a scope not on the list gets a no-op tracer. Its spans record nothing and carry the
 // parent's span context, so spans from enabled scopes still nest under their
 // nearest enabled ancestor. Unset, empty or separator-only enables every scope.
 //
@@ -472,6 +474,10 @@ type excludedTracer struct{ noop.Tracer }
 
 func (t excludedTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	parent := trace.SpanFromContext(ctx)
+	// Nested excluded scope: reuse the wrapper instead of wrapping it again under a remote parent.
+	if _, ok := parent.(providerSpan); ok {
+		return ctx, parent
+	}
 	ctx, span := t.Tracer.Start(ctx, name, opts...)
 	switch {
 	case parent.IsRecording():
@@ -493,23 +499,30 @@ type providerSpan struct {
 
 func (s providerSpan) TracerProvider() trace.TracerProvider { return s.tp }
 
-// scopeEnabled reports whether OTEL_TRACES_ENABLED_SCOPES allows the named scope.
-// A list with no non-empty entries counts as unset.
+// enabledScopes holds the scopes InitTracing parsed from OTEL_TRACES_ENABLED_SCOPES.
+// nil enables every scope.
+var enabledScopes atomic.Pointer[map[string]struct{}]
+
 func scopeEnabled(name string) bool {
-	scopes := os.Getenv("OTEL_TRACES_ENABLED_SCOPES")
-	if scopes == "" {
+	allowed := enabledScopes.Load()
+	if allowed == nil {
 		return true
 	}
-	listed := false
-	for _, entry := range strings.Split(scopes, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
+	_, ok := (*allowed)[name]
+	return ok
+}
+
+// parseEnabledScopes returns the set of non-empty, trimmed entries in a
+// comma-separated list, or nil when there are none.
+func parseEnabledScopes(v string) *map[string]struct{} {
+	scopes := map[string]struct{}{}
+	for _, entry := range strings.Split(v, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			scopes[entry] = struct{}{}
 		}
-		if entry == name {
-			return true
-		}
-		listed = true
 	}
-	return !listed
+	if len(scopes) == 0 {
+		return nil
+	}
+	return &scopes
 }

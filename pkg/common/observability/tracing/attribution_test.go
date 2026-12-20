@@ -39,7 +39,6 @@ const testFairnessID = "team-a"
 // recorder.
 func installAttributionRecorder(t *testing.T) *tracetest.SpanRecorder {
 	t.Helper()
-	clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
 
 	recorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(

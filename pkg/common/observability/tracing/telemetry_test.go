@@ -54,6 +54,8 @@ func TestMain(m *testing.M) {
 	// every test, so a test restoring otel.GetErrorHandler() in cleanup does not
 	// leave errors routed to a completed test's logger.
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { log.Print(err) }))
+	// Tests that call InitTracing would otherwise filter scopes for every later test.
+	os.Unsetenv("OTEL_TRACES_ENABLED_SCOPES")
 	os.Exit(m.Run())
 }
 
@@ -232,8 +234,6 @@ func TestInitTracingDoesNotMutateEnvironment(t *testing.T) {
 }
 
 func TestTracer(t *testing.T) {
-	clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
-
 	const (
 		testBuildRef  = "test-build-ref"
 		testCommitSHA = "test-commit-sha"
@@ -521,7 +521,7 @@ func TestInitTextMapPropagator(t *testing.T) {
 // propagation intact, so instrumented code and context propagation are unaffected
 // by the decision not to export.
 func TestNoneExporterStillCreatesSpans(t *testing.T) {
-	clearEnv(t, "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "OTEL_TRACES_ENABLED_SCOPES")
+	clearEnv(t, "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG")
 	t.Setenv("OTEL_TRACES_EXPORTER", "none")
 	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
 
@@ -713,17 +713,39 @@ func TestTracerEnabledScopes(t *testing.T) {
 	const (
 		scopeA = "llm-d-router/pkg/epp/handlers"
 		scopeB = "llm-d-router/pkg/epp/scheduling"
+		scopeC = "llm-d-router/pkg/kvcache"
 	)
+	clearEnv(t, "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG")
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
 
 	// Subtests share one recorder and mutate process globals; never call t.Parallel here.
 	recorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	origTP := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
+	origTP, origHandler, origProp := otel.GetTracerProvider(), otel.GetErrorHandler(), otel.GetTextMapPropagator()
 	t.Cleanup(func() {
+		enabledScopes.Store(nil)
 		otel.SetTracerProvider(origTP)
+		otel.SetErrorHandler(origHandler)
+		otel.SetTextMapPropagator(origProp)
 		_ = tp.Shutdown(context.Background())
 	})
+
+	// initScopes runs InitTracing with env as OTEL_TRACES_ENABLED_SCOPES (nil unsets
+	// it), then points the global provider at the shared recorder.
+	initScopes := func(t *testing.T, env *string) {
+		t.Helper()
+		clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
+		if env != nil {
+			t.Setenv("OTEL_TRACES_ENABLED_SCOPES", *env)
+		}
+		shutdown, err := InitTracing(t.Context(), testr.New(t), testServiceName)
+		if err != nil {
+			t.Fatalf("InitTracing() error = %v", err)
+		}
+		t.Cleanup(func() { _ = shutdown(context.Background()) })
+		otel.SetTracerProvider(tp)
+		recorder.Reset()
+	}
 
 	tests := []struct {
 		name    string
@@ -735,6 +757,8 @@ func TestTracerEnabledScopes(t *testing.T) {
 		{name: "empty_records_every_scope", env: ptr(""), scope: scopeA, wantRec: true},
 		{name: "listed_scope_records", env: ptr(scopeA), scope: scopeA, wantRec: true},
 		{name: "unlisted_scope_records_nothing", env: ptr(scopeB), scope: scopeA, wantRec: false},
+		{name: "reinit_with_unset_records_every_scope", env: nil, scope: scopeA, wantRec: true},
+		{name: "scope_names_match_case_sensitively", env: ptr(strings.ToUpper(scopeA)), scope: scopeA, wantRec: false},
 		{name: "whitespace_around_entries_is_trimmed", env: ptr(" " + scopeB + " , " + scopeA + " "), scope: scopeA, wantRec: true},
 		{name: "default_scope_is_filtered_like_any_other", env: ptr(scopeA), scope: "", wantRec: false},
 		{name: "default_scope_records_when_listed", env: ptr(instrumentationName), scope: "", wantRec: true},
@@ -744,13 +768,9 @@ func TestTracerEnabledScopes(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			recorder.Reset()
-			clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
-			if tc.env != nil {
-				t.Setenv("OTEL_TRACES_ENABLED_SCOPES", *tc.env)
-			}
+			initScopes(t, tc.env)
 
-			_, span := Tracer(tc.scope).Start(context.Background(), "test-span")
+			_, span := Tracer(tc.scope).Start(t.Context(), "test-span")
 			span.End()
 
 			if got := len(recorder.Ended()) == 1; got != tc.wantRec {
@@ -759,50 +779,85 @@ func TestTracerEnabledScopes(t *testing.T) {
 		})
 	}
 
-	t.Run("enabled_child_attaches_to_nearest_enabled_ancestor", func(t *testing.T) {
-		recorder.Reset()
-		clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
-		t.Setenv("OTEL_TRACES_ENABLED_SCOPES", scopeA)
-
-		ctx, root := Tracer(scopeA).Start(context.Background(), "root")
-		ctx, middle := Tracer(scopeB).Start(ctx, "disabled-middle")
-		if middle.IsRecording() || trace.SpanFromContext(ctx).IsRecording() {
-			t.Fatal("disabled scope exposed a recording span")
-		}
-		_, leaf := Tracer(scopeA).Start(ctx, "leaf")
-		leaf.End()
-		middle.End()
-		root.End()
-
-		ended := recorder.Ended()
-		if len(ended) != 2 {
-			t.Fatalf("recorded %d spans, want 2 (root and leaf)", len(ended))
-		}
-		var rootSC, leafParent trace.SpanContext
-		for _, s := range ended {
-			switch s.Name() {
-			case "root":
-				rootSC = s.SpanContext()
-			case "leaf":
-				leafParent = s.Parent()
-			}
-		}
-		if !rootSC.IsValid() || leafParent.SpanID() != rootSC.SpanID() || leafParent.TraceID() != rootSC.TraceID() {
-			t.Errorf("leaf parent = %s/%s, want root %s/%s",
-				leafParent.TraceID(), leafParent.SpanID(), rootSC.TraceID(), rootSC.SpanID())
-		}
+	remote := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80, 0x31, 0x9c},
+		SpanID:     trace.SpanID{0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31},
+		TraceFlags: trace.FlagsSampled,
+		Remote:     true,
 	})
+	nestedTests := []struct {
+		name     string
+		remote   bool
+		excluded []func() trace.Tracer // started in order between the parent and the leaf
+	}{
+		{name: "one_excluded_scope_under_local_parent", excluded: []func() trace.Tracer{func() trace.Tracer { return Tracer(scopeB) }}},
+		{name: "two_excluded_scopes_under_local_parent", excluded: []func() trace.Tracer{func() trace.Tracer { return Tracer(scopeB) }, func() trace.Tracer { return Tracer(scopeC) }}},
+		{name: "two_excluded_scopes_under_remote_parent", remote: true, excluded: []func() trace.Tracer{func() trace.Tracer { return Tracer(scopeB) }, func() trace.Tracer { return Tracer(scopeC) }}},
+		{name: "zero_arg_tracer_excluded_under_local_parent", excluded: []func() trace.Tracer{func() trace.Tracer { return Tracer() }, func() trace.Tracer { return Tracer(scopeB) }}},
+		{name: "zero_arg_tracer_excluded_under_remote_parent", remote: true, excluded: []func() trace.Tracer{func() trace.Tracer { return Tracer() }, func() trace.Tracer { return Tracer(scopeB) }}},
+	}
+	for _, tc := range nestedTests {
+		t.Run(tc.name, func(t *testing.T) {
+			initScopes(t, ptr(scopeA))
+
+			ctx := trace.ContextWithRemoteSpanContext(t.Context(), remote)
+			wantParent := remote
+			var root trace.Span
+			if !tc.remote {
+				ctx, root = Tracer(scopeA).Start(t.Context(), "root")
+				wantParent = root.SpanContext()
+			}
+			for _, tracer := range tc.excluded {
+				var span trace.Span
+				ctx, span = tracer().Start(ctx, "excluded") //nolint:fatcontext // nesting is what this test checks
+				defer span.End()
+			}
+
+			got := trace.SpanFromContext(ctx)
+			if got.IsRecording() {
+				t.Fatal("excluded scope exposed a recording span")
+			}
+			ps, ok := got.(providerSpan)
+			if !ok {
+				t.Fatalf("context span is %T, want providerSpan so otelhttp children still record", got)
+			}
+			if _, nested := ps.Span.(providerSpan); nested {
+				t.Error("providerSpan wrapped another providerSpan")
+			}
+			if ps.TracerProvider() != trace.TracerProvider(tp) {
+				t.Errorf("context span provider = %T, want the SDK provider", ps.TracerProvider())
+			}
+
+			_, leaf := Tracer(scopeA).Start(ctx, "leaf")
+			leaf.End()
+			if root != nil {
+				root.End()
+			}
+
+			var leafParent trace.SpanContext
+			for _, s := range recorder.Ended() {
+				if s.Name() == "excluded" {
+					t.Error("excluded span was recorded")
+				}
+				if s.Name() == "leaf" {
+					leafParent = s.Parent()
+				}
+			}
+			if leafParent.SpanID() != wantParent.SpanID() || leafParent.TraceID() != wantParent.TraceID() {
+				t.Errorf("leaf parent = %s/%s, want %s/%s",
+					leafParent.TraceID(), leafParent.SpanID(), wantParent.TraceID(), wantParent.SpanID())
+			}
+		})
+	}
 	t.Run("http_client_span_records_under_excluded_scope", func(t *testing.T) {
-		recorder.Reset()
-		clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
-		t.Setenv("OTEL_TRACES_ENABLED_SCOPES", scopeA)
+		initScopes(t, ptr(scopeA))
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
 		t.Cleanup(srv.Close)
 
-		ctx, root := Tracer(scopeA).Start(context.Background(), "root")
+		ctx, root := Tracer(scopeA).Start(t.Context(), "root")
 		ctx, excluded := Tracer(scopeB).Start(ctx, "excluded")
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
@@ -843,22 +898,14 @@ func TestTracerEnabledScopes(t *testing.T) {
 		}
 	})
 	t.Run("http_client_span_records_under_excluded_scope_with_remote_parent", func(t *testing.T) {
-		recorder.Reset()
-		clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
-		t.Setenv("OTEL_TRACES_ENABLED_SCOPES", scopeA)
+		initScopes(t, ptr(scopeA))
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
 		t.Cleanup(srv.Close)
 
-		remote := trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID:    trace.TraceID{0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80, 0x31, 0x9c},
-			SpanID:     trace.SpanID{0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31},
-			TraceFlags: trace.FlagsSampled,
-			Remote:     true,
-		})
-		ctx := trace.ContextWithRemoteSpanContext(context.Background(), remote)
+		ctx := trace.ContextWithRemoteSpanContext(t.Context(), remote)
 		ctx, excluded := Tracer(scopeB).Start(ctx, "excluded")
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)

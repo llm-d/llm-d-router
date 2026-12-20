@@ -42,7 +42,6 @@ func captureLogger(out *[]string) logr.Logger {
 // previous global provider afterwards.
 func useTracerProvider(t *testing.T, tp trace.TracerProvider) {
 	t.Helper()
-	clearEnv(t, "OTEL_TRACES_ENABLED_SCOPES")
 
 	origTP := otel.GetTracerProvider()
 	otel.SetTracerProvider(tp)
