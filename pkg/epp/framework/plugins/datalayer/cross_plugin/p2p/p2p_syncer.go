@@ -63,6 +63,10 @@ const (
 	// keeps one stream open and opens the next when it ends. With maxPeers and
 	// maxMessageBytes it bounds the messages a replica receives at once.
 	maxStreamsPerConnection = 1
+	// maxRetainedStreams bounds the stream records kept after a replica's last
+	// stream closes. A stream that never identifies itself would otherwise keep
+	// one record for every replica that connects after it.
+	maxRetainedStreams = 4 * maxPeers
 	// maintenanceInterval paces peer link reconciliation, heartbeats and
 	// expiry of peer values.
 	maintenanceInterval = 50 * time.Millisecond
@@ -161,9 +165,13 @@ type P2PSyncer struct {
 	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
 	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
-	// peerStreams tracks the highest stream sequence per replica while at least
-	// one stream for that replica remains open, so expiry cannot revive an older stream.
+	// peerStreams tracks the highest stream sequence per replica while any stream
+	// for that replica is open or an older inbound stream has not yet identified
+	// itself, so expiry cannot revive a superseded stream.
 	peerStreams map[string]*replicaStreamState
+	// unidentifiedStreams holds sequences of open inbound streams that have not
+	// yet registered a replica, appended in ascending order under recvMu.
+	unidentifiedStreams []uint64
 	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
 	version uint64
 
@@ -171,7 +179,7 @@ type P2PSyncer struct {
 
 	// lastSend is the UnixNano time of the last message sent to peers.
 	lastSend atomic.Int64
-	// nextStreamSeq orders inbound peer streams so superseded streams are discarded.
+	// nextStreamSeq orders inbound peer streams; beginInboundStream increments it under recvMu.
 	nextStreamSeq atomic.Uint64
 
 	queueFullLog  rate.Sometimes
@@ -204,9 +212,8 @@ type receivedValue struct {
 }
 
 type peerState struct {
-	pod          string
-	heardAt      time.Time
-	activeStream uint64
+	pod     string
+	heardAt time.Time
 }
 
 type replicaStreamState struct {
@@ -725,13 +732,9 @@ func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cl
 // receive applies the messages of one peer's stream until the stream ends. A
 // message that does not decode is skipped and the stream stays open.
 func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
-	streamSeq := s.nextStreamSeq.Add(1)
+	streamSeq := s.beginInboundStream()
 	var trackedReplica string
-	defer func() {
-		if trackedReplica != "" {
-			s.releaseStreamPeer(trackedReplica)
-		}
-	}()
+	defer func() { s.endInboundStream(trackedReplica, streamSeq) }()
 	for {
 		var msg []byte
 		if err := stream.RecvMsg(&msg); err != nil {
@@ -795,9 +798,6 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 		}
 	}
 	peer, ok := s.peers[replica]
-	if ok && streamSeq > 0 && streamSeq < peer.activeStream {
-		return false, false, false
-	}
 	if !ok {
 		if len(s.peers) >= maxPeers {
 			s.peerLimitLog.Do(func() {
@@ -813,7 +813,6 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 		})
 	}
 	if streamSeq > 0 {
-		peer.activeStream = streamSeq
 		st := s.peerStreams[replica]
 		if st == nil && register {
 			st = &replicaStreamState{}
@@ -824,12 +823,51 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 			if register {
 				st.open++
 				registered = true
+				s.removeUnidentifiedLocked(streamSeq)
 			}
 		}
 	}
 	peer.pod = pod
 	peer.heardAt = now
 	return true, true, registered
+}
+
+func (s *P2PSyncer) beginInboundStream() uint64 {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	seq := s.nextStreamSeq.Add(1)
+	s.unidentifiedStreams = append(s.unidentifiedStreams, seq)
+	return seq
+}
+
+func (s *P2PSyncer) endInboundStream(replica string, seq uint64) {
+	if replica != "" {
+		s.releaseStreamPeer(replica)
+		return
+	}
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	s.removeUnidentifiedLocked(seq)
+}
+
+func (s *P2PSyncer) hasOlderUnidentifiedLocked(seq uint64) bool {
+	return len(s.unidentifiedStreams) > 0 && s.unidentifiedStreams[0] < seq
+}
+
+func (s *P2PSyncer) removeUnidentifiedLocked(seq uint64) {
+	idx := slices.Index(s.unidentifiedStreams, seq)
+	if idx < 0 {
+		return
+	}
+	s.unidentifiedStreams = slices.Delete(s.unidentifiedStreams, idx, idx+1)
+	if idx != 0 {
+		return
+	}
+	for replica, st := range s.peerStreams {
+		if st.open <= 0 && !s.hasOlderUnidentifiedLocked(st.active) {
+			delete(s.peerStreams, replica)
+		}
+	}
 }
 
 func (s *P2PSyncer) releaseStreamPeer(replica string) {
@@ -840,7 +878,7 @@ func (s *P2PSyncer) releaseStreamPeer(replica string) {
 		return
 	}
 	st.open--
-	if st.open <= 0 {
+	if st.open <= 0 && (!s.hasOlderUnidentifiedLocked(st.active) || len(s.peerStreams) > maxRetainedStreams) {
 		delete(s.peerStreams, replica)
 	}
 }

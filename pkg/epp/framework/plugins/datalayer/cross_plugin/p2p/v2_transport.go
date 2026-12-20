@@ -116,7 +116,9 @@ func classifyV2Error(err error) error {
 
 func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]) error {
 	s := srv.syncer
-	streamSeq := s.nextStreamSeq.Add(1)
+	streamSeq := s.beginInboundStream()
+	var trackedReplica string
+	defer func() { s.endInboundStream(trackedReplica, streamSeq) }()
 	req, err := recvFirstV2(stream, handshakeTimeout)
 	if err != nil {
 		return err
@@ -136,7 +138,7 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 	if err := s.activateStreamPeer(replicaID, podName, streamSeq, time.Now()); err != nil {
 		return err
 	}
-	defer s.releaseStreamPeer(replicaID)
+	trackedReplica = replicaID
 	if err := stream.Send(&v2pb.SyncResponse{
 		Body: &v2pb.SyncResponse_HelloAck{
 			HelloAck: &v2pb.HelloAck{

@@ -22,6 +22,7 @@ import (
 	"encoding/gob"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -779,6 +780,105 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 
 func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {
 	const peerReplica = "peer-delayed-first-frame"
+	tests := []struct {
+		name              string
+		expireBeforeFrame bool
+		wantLoad          int64
+	}{
+		{name: "before_expiry", wantLoad: 2},
+		{name: "after_expiry", expireBeforeFrame: true, wantLoad: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newV2Replica(t, "b", "127.0.0.1:0")
+			b.publish(t)
+
+			dial := func() *grpc.ClientConn {
+				t.Helper()
+				conn, err := grpc.NewClient(b.address(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = conn.Close() })
+				return conn
+			}
+			encodeLoad := func(n int64) []byte {
+				t.Helper()
+				raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: n})
+				require.NoError(t, err)
+				return raw
+			}
+
+			// Open an older v1 stream without sending its first identifying frame yet.
+			conn1 := dial()
+			older, err := conn1.NewStream(t.Context(), &publishStream, publishMethod, grpc.CallContentSubtype(P2PSyncerType))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return b.syncer.nextStreamSeq.Load() == 1 }, eventually, tick)
+
+			// A newer stream for the same replica publishes load 2 and closes before
+			// the older stream identifies itself.
+			conn2 := dial()
+			newer, err := v2pb.NewPeerSyncClient(conn2).Sync(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, newer.Send(&v2pb.SyncRequest{
+				Body: &v2pb.SyncRequest_Hello{
+					Hello: &v2pb.Hello{
+						ReplicaId:     peerReplica,
+						PodName:       "peer",
+						MaxFrameBytes: uint32(maxV2MessageBytes),
+						Capabilities:  []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS},
+					},
+				},
+			}))
+			_, err = newer.Recv()
+			require.NoError(t, err)
+			require.NoError(t, newer.Send(&v2pb.SyncRequest{
+				Body: &v2pb.SyncRequest_Snapshot{
+					Snapshot: &v2pb.SnapshotBatch{
+						StateKey: string(testStateKey),
+						Values:   []*v2pb.EndpointValue{{EndpointId: testEndpointID, Payload: encodeLoad(2)}},
+					},
+				},
+			}))
+			require.NoError(t, newer.CloseSend())
+			_, err = newer.Recv()
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, int64(2), b.requests(testEndpointID))
+
+			require.Eventually(t, func() bool {
+				b.syncer.recvMu.Lock()
+				defer b.syncer.recvMu.Unlock()
+				st := b.syncer.peerStreams[peerReplica]
+				return st != nil && st.open == 0
+			}, eventually, tick)
+
+			if tt.expireBeforeFrame {
+				b.syncer.expire(time.Now().Add(time.Minute))
+				require.Zero(t, b.requests(testEndpointID))
+			}
+
+			var buf bytes.Buffer
+			require.NoError(t, gob.NewEncoder(&buf).Encode(envelope{
+				Key:     string(testStateKey),
+				Replica: peerReplica,
+				Pod:     "peer",
+				Values:  map[string][]byte{testEndpointID: encodeLoad(99)},
+			}))
+			require.NoError(t, older.SendMsg(buf.Bytes()))
+			require.NoError(t, older.CloseSend())
+			err = older.RecvMsg(new([]byte))
+			require.Equal(t, codes.Aborted, status.Code(err), "delayed first frame on older stream must abort")
+			assert.Equal(t, tt.wantLoad, b.requests(testEndpointID), "delayed first frame must not restore superseded state")
+
+			require.Eventually(t, func() bool {
+				b.syncer.recvMu.Lock()
+				defer b.syncer.recvMu.Unlock()
+				return len(b.syncer.peerStreams) == 0 && len(b.syncer.unidentifiedStreams) == 0
+			}, eventually, tick)
+		})
+	}
+}
+
+func TestClosingUnidentifiedStreamPrunesWatermark(t *testing.T) {
+	const peerReplica = "peer-pruned-watermark"
 	b := newV2Replica(t, "b", "127.0.0.1:0")
 	b.publish(t)
 
@@ -789,23 +889,12 @@ func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {
 		t.Cleanup(func() { _ = conn.Close() })
 		return conn
 	}
-	encodeLoad := func(n int64) []byte {
-		t.Helper()
-		raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: n})
-		require.NoError(t, err)
-		return raw
-	}
 
-	// Open an older v1 stream without sending its first identifying frame yet.
-	conn1 := dial()
-	older, err := conn1.NewStream(t.Context(), &publishStream, publishMethod, grpc.CallContentSubtype(P2PSyncerType))
+	older, err := dial().NewStream(t.Context(), &publishStream, publishMethod, grpc.CallContentSubtype(P2PSyncerType))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return b.syncer.nextStreamSeq.Load() == 1 }, eventually, tick)
 
-	// A newer stream for the same replica publishes load 2 and closes before
-	// the older stream identifies itself.
-	conn2 := dial()
-	newer, err := v2pb.NewPeerSyncClient(conn2).Sync(t.Context())
+	newer, err := v2pb.NewPeerSyncClient(dial()).Sync(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, newer.Send(&v2pb.SyncRequest{
 		Body: &v2pb.SyncRequest_Hello{
@@ -819,38 +908,70 @@ func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {
 	}))
 	_, err = newer.Recv()
 	require.NoError(t, err)
-	require.NoError(t, newer.Send(&v2pb.SyncRequest{
-		Body: &v2pb.SyncRequest_Snapshot{
-			Snapshot: &v2pb.SnapshotBatch{
-				StateKey: string(testStateKey),
-				Values:   []*v2pb.EndpointValue{{EndpointId: testEndpointID, Payload: encodeLoad(2)}},
-			},
-		},
-	}))
 	require.NoError(t, newer.CloseSend())
 	_, err = newer.Recv()
 	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, int64(2), b.requests(testEndpointID))
 
 	require.Eventually(t, func() bool {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		_, exists := b.syncer.peerStreams[peerReplica]
-		return !exists
+		st := b.syncer.peerStreams[peerReplica]
+		return st != nil && st.open == 0
 	}, eventually, tick)
 
-	var buf bytes.Buffer
-	require.NoError(t, gob.NewEncoder(&buf).Encode(envelope{
-		Key:     string(testStateKey),
-		Replica: peerReplica,
-		Pod:     "peer",
-		Values:  map[string][]byte{testEndpointID: encodeLoad(99)},
-	}))
-	require.NoError(t, older.SendMsg(buf.Bytes()))
 	require.NoError(t, older.CloseSend())
-	err = older.RecvMsg(new([]byte))
-	require.Equal(t, codes.Aborted, status.Code(err), "delayed first frame on older stream must abort")
-	assert.Equal(t, int64(2), b.requests(testEndpointID), "delayed first frame must not overwrite newer state")
+	_ = older.RecvMsg(new([]byte))
+	require.Eventually(t, func() bool {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return len(b.syncer.peerStreams) == 0 && len(b.syncer.unidentifiedStreams) == 0
+	}, eventually, tick)
+}
+
+func TestRetainedStreamWatermarksAreBounded(t *testing.T) {
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	dial := func() *grpc.ClientConn {
+		t.Helper()
+		conn, err := grpc.NewClient(b.address(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+
+	// An older stream that never identifies itself keeps later records alive.
+	_, err := dial().NewStream(t.Context(), &publishStream, publishMethod, grpc.CallContentSubtype(P2PSyncerType))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return b.syncer.nextStreamSeq.Load() == 1 }, eventually, tick)
+
+	conn := dial()
+	for i := range maxRetainedStreams + maxPeers {
+		// Free the peer slots so each new replica ID is accepted.
+		if i%maxPeers == 0 {
+			b.syncer.expire(time.Now().Add(time.Minute))
+		}
+		stream, err := v2pb.NewPeerSyncClient(conn).Sync(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&v2pb.SyncRequest{
+			Body: &v2pb.SyncRequest_Hello{
+				Hello: &v2pb.Hello{
+					ReplicaId:    fmt.Sprintf("peer-%d", i),
+					PodName:      "peer",
+					Capabilities: []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS},
+				},
+			},
+		}))
+		_, err = stream.Recv()
+		require.NoError(t, err)
+		require.NoError(t, stream.CloseSend())
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	}
+
+	require.Eventually(t, func() bool {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return len(b.syncer.peerStreams) == maxRetainedStreams
+	}, eventually, tick)
 }
 
 func TestV2AllV1FallbackReportsOversizeUntilItFits(t *testing.T) {
