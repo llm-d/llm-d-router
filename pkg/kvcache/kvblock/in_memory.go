@@ -172,9 +172,6 @@ type PodCache struct {
 	mu sync.Mutex
 	// entries is ordered least recently added first.
 	entries []EntryRef
-	// referenced is the key's clock bit, set by reads and cleared by the
-	// store's eviction scan (lruStore.secondChance).
-	referenced atomic.Bool
 }
 
 // addAll inserts records with LRU semantics: an existing entry refreshes its
@@ -350,7 +347,7 @@ func (m *InMemoryIndex) internRecords(entries []PodEntry) ([]EntryRef, error) {
 // 2. An error if any occurred during the operation.
 //
 // For non-empty requestKeys, Lookup uses WalkKeys' cancellation checkpoints
-// and marks keys referenced as WalkKeys does.
+// and marks keys visited as WalkKeys does.
 // It retains Lookup's empty-input error.
 func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	podIdentifierSet sets.Set[string],
@@ -368,14 +365,13 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		if idx&cancellationCheckMask == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		pods, found := m.data.Peek(requestKey)
+		pods, found := m.data.Get(requestKey)
 		if !found {
 			if traceLogger.Enabled() {
 				traceLogger.Info("no pods found for key, cutting search", "key", requestKey)
 			}
 			break // early stop since prefix-chain breaks here
 		}
-		markReferenced(pods)
 		var filtered []PodEntry
 		if pods != nil {
 			filtered, _ = pods.filteredEntries(podIdentifierSet)
@@ -673,7 +669,7 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
 
 	var emptied []BlockHash
 	for _, requestKey := range m.data.Keys() {
-		// Peek so a clear does not promote LRU recency on keys it scans.
+		// Peek so a clear does not mark the keys it scans visited.
 		podCache, found := m.data.Peek(requestKey)
 		if !found || podCache == nil {
 			continue

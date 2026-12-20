@@ -110,7 +110,7 @@ func replayEviction(tb testing.TB, hotPrefixes int) replayResult {
 // churn-hit-ratio the share of a conversation's keys its second turn found.
 // The trace is deterministic, so one iteration gives the result and timing is
 // not the point.
-// Run the same benchmark on the parent commit for the exact-LRU control:
+// For the exact-LRU control, copy this file onto main and run it there:
 //
 //	go test -run='^$' -bench=EvictionReplay -benchtime=1x ./pkg/kvcache/kvblock/
 func BenchmarkInMemoryIndexEvictionReplay(b *testing.B) {

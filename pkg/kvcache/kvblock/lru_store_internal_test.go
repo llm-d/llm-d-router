@@ -38,10 +38,14 @@ func fullStore(t *testing.T, size int) *lruStore {
 // the keys they read.
 func markKeys(s *lruStore, keys []BlockHash) {
 	for _, k := range keys {
-		if pc, ok := s.Peek(k); ok {
-			markReferenced(pc)
-		}
+		s.Get(k)
 	}
+}
+
+func visited(s *lruStore, k BlockHash) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nodes[k].visited.Load()
 }
 
 // A read leaves the insertion order alone and only sets the bit, so the
@@ -51,29 +55,62 @@ func TestLRUStoreMarkKeepsOrder(t *testing.T) {
 	markKeys(s, []BlockHash{1, 2, 3, 99})
 	assert.Equal(t, []BlockHash{1, 2, 3}, s.Keys())
 	for _, k := range []BlockHash{1, 2, 3} {
-		pc, _ := s.Peek(k)
-		assert.True(t, pc.referenced.Load(), "key %d", k)
+		assert.True(t, visited(s, k), "key %d", k)
 	}
 }
 
-// A referenced key at the tail gets a second chance: its bit is cleared and
-// it moves to the front, and the oldest unreferenced key is evicted instead.
-func TestLRUStoreEvictionSkipsAReferencedKeyOnce(t *testing.T) {
+// Peek and PeekInto do not mark, so a walk marks only the keys it visits.
+func TestLRUStorePeekDoesNotMark(t *testing.T) {
+	s := fullStore(t, 3)
+	s.Peek(1)
+	got := s.PeekInto([]BlockHash{2, 99}, nil)
+	require.Len(t, got, 2)
+	assert.NotNil(t, got[0].pc)
+	assert.Equal(t, peeked{}, got[1], "an absent key peeks as zero")
+	for _, k := range []BlockHash{1, 2, 3} {
+		assert.False(t, visited(s, k), "key %d", k)
+	}
+	got[0].node.markVisited()
+	assert.True(t, visited(s, 2))
+}
+
+// A visited key at the hand keeps its place with its bit cleared, and the
+// first unvisited key is evicted instead.
+// The hand resumes where it stopped, so a kept key is not reconsidered until
+// the hand reaches the head and wraps to the tail.
+func TestLRUStoreEvictionSkipsAVisitedKeyOnce(t *testing.T) {
 	s := fullStore(t, 3)
 	markKeys(s, []BlockHash{1})
 	s.Add(4, &PodCache{})
-	assert.Equal(t, []BlockHash{3, 1, 4}, s.Keys())
-	pc, _ := s.Peek(1)
-	assert.False(t, pc.referenced.Load(), "the second chance clears the bit")
+	assert.Equal(t, []BlockHash{1, 3, 4}, s.Keys(), "key 1 keeps its place at the tail")
+	assert.False(t, visited(s, 1), "the hand clears the bit")
 
-	// Unread since its second chance, key 1 is evicted in its turn.
+	// The hand resumes at key 3, past key 1.
 	s.Add(5, &PodCache{})
+	assert.Equal(t, []BlockHash{1, 4, 5}, s.Keys())
+
+	// The hand passes the read keys 4 and 5 to the head and wraps to key 1,
+	// unread since the hand cleared it.
+	markKeys(s, []BlockHash{4, 5})
 	s.Add(6, &PodCache{})
 	assert.Equal(t, []BlockHash{4, 5, 6}, s.Keys())
 }
 
+// A key read again after the hand cleared it survives the wrap, and a key
+// read only once is evicted there.
+func TestLRUStoreRereadKeySurvivesTheWrap(t *testing.T) {
+	s := fullStore(t, 4)
+	markKeys(s, []BlockHash{1, 2})
+	s.Add(5, &PodCache{}) // clears 1 and 2, evicts 3
+	assert.Equal(t, []BlockHash{1, 2, 4, 5}, s.Keys())
+	markKeys(s, []BlockHash{2, 4, 5})
+	s.Add(6, &PodCache{}) // clears 4 and 5, wraps, evicts 1
+	assert.Equal(t, []BlockHash{2, 4, 5, 6}, s.Keys())
+	assert.True(t, visited(s, 2), "the hand stopped at key 1, short of key 2")
+}
+
 // ContainsOrAdd, the insertion path of InMemoryIndex.Add, gives the same
-// second chance.
+// second chance and does not mark a present key.
 func TestLRUStoreContainsOrAddGivesASecondChance(t *testing.T) {
 	s := fullStore(t, 2)
 	markKeys(s, []BlockHash{1})
@@ -81,21 +118,67 @@ func TestLRUStoreContainsOrAddGivesASecondChance(t *testing.T) {
 	assert.False(t, contains)
 	assert.True(t, evicted)
 	assert.Equal(t, []BlockHash{1, 3}, s.Keys())
+
+	contains, evicted = s.ContainsOrAdd(3, &PodCache{})
+	assert.True(t, contains)
+	assert.False(t, evicted)
+	assert.False(t, visited(s, 3))
 }
 
-// When every key was read, one insertion moves at most maxSecondChances keys
-// and then evicts the oldest regardless of its bit.
-func TestLRUStoreSecondChanceIsBounded(t *testing.T) {
-	size := maxSecondChances + 2
-	s := fullStore(t, size)
-	all := s.Keys()
-	markKeys(s, all)
-	s.Add(BlockHash(size+1), &PodCache{})
-	keys := s.Keys()
-	assert.Len(t, keys, size)
-	assert.NotContains(t, keys, all[maxSecondChances], "the first key past the bound is evicted")
-	assert.Contains(t, keys, all[maxSecondChances+1])
-	assert.Contains(t, keys, all[0])
+// Add on a present key replaces the value in place and marks it.
+func TestLRUStoreAddExistingKeepsPlace(t *testing.T) {
+	s := fullStore(t, 3)
+	pc := &PodCache{}
+	s.Add(1, pc)
+	assert.Equal(t, []BlockHash{1, 2, 3}, s.Keys())
+	got, _ := s.Peek(1)
+	assert.Same(t, pc, got)
+	assert.True(t, visited(s, 1))
+}
+
+// Remove and capacity eviction both run onEvict, and removing the node at
+// the hand moves the hand to the next newer key.
+func TestLRUStoreRemoveAtHand(t *testing.T) {
+	var dropped []*PodCache
+	s, err := newLRUStore(3, func(pc *PodCache) { dropped = append(dropped, pc) })
+	require.NoError(t, err)
+	pcs := map[BlockHash]*PodCache{}
+	for k := BlockHash(1); k <= 3; k++ {
+		pcs[k] = &PodCache{}
+		s.Add(k, pcs[k])
+	}
+	markKeys(s, []BlockHash{1, 2})
+	s.Add(4, &PodCache{}) // evicts 3, the hand moves to 4
+	require.Equal(t, []*PodCache{pcs[3]}, dropped)
+	require.True(t, s.Remove(4))
+	assert.False(t, s.Remove(4))
+	s.Add(5, &PodCache{})
+	s.Add(6, &PodCache{}) // the hand wrapped to 1 (cleared), evicts it
+	assert.Equal(t, []BlockHash{2, 5, 6}, s.Keys())
+	assert.Len(t, dropped, 3)
+	assert.Same(t, pcs[1], dropped[2])
+}
+
+// When every key was read, the hand clears every bit in one pass, wraps, and
+// evicts the oldest key.
+func TestLRUStoreAllVisitedEvictsAfterOnePass(t *testing.T) {
+	s := fullStore(t, 5)
+	markKeys(s, s.Keys())
+	s.Add(6, &PodCache{})
+	assert.Equal(t, []BlockHash{2, 3, 4, 5, 6}, s.Keys())
+	for _, k := range []BlockHash{2, 3, 4, 5} {
+		assert.False(t, visited(s, k), "key %d", k)
+	}
+}
+
+// A one-key store evicts its only key, visited or not.
+func TestLRUStoreSizeOne(t *testing.T) {
+	s := fullStore(t, 1)
+	markKeys(s, []BlockHash{1})
+	s.Add(2, &PodCache{})
+	assert.Equal(t, []BlockHash{2}, s.Keys())
+	_, err := newLRUStore(0, nil)
+	assert.Error(t, err)
 }
 
 // Readers mark keys while a writer inserts and evicts; run with -race.
@@ -107,7 +190,9 @@ func TestLRUStoreConcurrentReadersAndWriter(t *testing.T) {
 		wg.Go(func() {
 			for range 200 {
 				markKeys(s, keys)
-				s.PeekInto(keys, nil)
+				for _, p := range s.PeekInto(keys, nil) {
+					p.node.markVisited()
+				}
 			}
 		})
 	}

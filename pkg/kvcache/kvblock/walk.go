@@ -63,12 +63,12 @@ type EntryRef struct {
 //     after it, and once more when the walk ends, so a cancelled ctx always
 //     yields ctx.Err(); visits may run between the cancellation and the
 //     next poll.
-//   - Each key found is marked referenced as the walk reaches it, before
+//   - Each key found is marked visited as the walk reaches it, before
 //     its visit, so a walk that stops early or is cancelled marks only the
 //     keys it reached.
 //     The mark lands on the generation found, so it is lost if that
 //     generation is evicted meanwhile.
-//     Eviction passes over a referenced key once and clears its mark, so a
+//     Eviction passes over a visited key once and clears its mark, so a
 //     prefix that is read between evictions stays resident under capacity
 //     pressure.
 //     Recency is approximate: the mark does not record when or in which
@@ -91,28 +91,28 @@ const (
 // under that key's own lock after the shared lock is released, since evicting
 // a key holds the store's lock across the key's own: the eviction callback
 // drains the key's cache under the key's lock.
-// Each key found is marked on the cache the batch returned, without taking
+// Each key found is marked on the node the batch returned, without taking
 // the shared lock again.
 func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	var buf [walkBatchMax]*PodCache
+	var buf [walkBatchMax]peeked
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
-		for i, pc := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
+		for i, p := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
 			pos := start + i
 			if pos&cancellationCheckMask == 0 && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if pc == nil {
+			if p.pc == nil {
 				if !visit(pos, false, nil) {
 					return ctx.Err()
 				}
 				continue
 			}
-			markReferenced(pc)
-			if !pc.visitEntries(pos, visit) {
+			p.node.markVisited()
+			if !p.pc.visitEntries(pos, visit) {
 				return ctx.Err()
 			}
 		}
