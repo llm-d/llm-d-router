@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -60,6 +61,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -1402,17 +1404,112 @@ func TestSessionUsageFinalEventWins(t *testing.T) {
 	assert.Equal(t, 8, sess.Usage.TotalTokens)
 }
 
-func TestSessionLifecycleAccessors(t *testing.T) {
+// The session records when the request arrived, when the first response bytes
+// arrived and when the response completed.
+func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 	t.Parallel()
-	first := time.Unix(100, 0)
-	complete := time.Unix(105, 0)
-	sess := NewSession(t.Context(), SessionDeps{})
-	sess.FirstTokenTimestamp = first
-	sess.ResponseCompleteTimestamp = complete
-	sess.ModelServerStreaming = true
-	assert.Equal(t, first, sess.FirstTokenTimestamp)
-	assert.Equal(t, complete, sess.ResponseCompleteTimestamp)
-	assert.True(t, sess.ModelServerStreaming)
+	for _, tt := range []struct {
+		name        string
+		parser      fwkrh.Parser
+		stream      bool
+		contentType string
+		// chunks is the response body. With no chunks the response ends at its
+		// headers.
+		chunks []string
+		// wantFirstChunk is the index of the chunk whose arrival is the first
+		// token time, or -1 when no first token time is recorded.
+		wantFirstChunk int
+	}{
+		{
+			name:           "streamed_response",
+			parser:         openai.NewOpenAIParser(),
+			stream:         true,
+			contentType:    reqcommon.MediaTypeEventStream,
+			chunks:         []string{"", "data: {}\n\n", "data: {}\n\n", "data: [DONE]\n\n"},
+			wantFirstChunk: 1,
+		},
+		{
+			// A buffered response is handled as a whole when its last chunk
+			// arrives, so its first token time is its completion time.
+			name:           "buffered_response",
+			parser:         openai.NewOpenAIParser(),
+			contentType:    "application/json",
+			chunks:         []string{`{"choices":`, `[]`, `}`},
+			wantFirstChunk: 2,
+		},
+		{
+			name:           "opaque_response",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			chunks:         []string{"", "raw", "bytes"},
+			wantFirstChunk: 1,
+		},
+		{
+			name:           "opaque_response_ending_at_headers",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			wantFirstChunk: -1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := logutil.NewTestLoggerIntoContext(t.Context())
+				sess := NewSession(ctx, SessionDeps{
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tt.parser}, logr.Discard()),
+					Director:       &noopDirector{},
+				})
+				defer sess.Close(ctx)
+
+				requestReceived := time.Now()
+				_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+					Method:  http.MethodPost,
+					Path:    reqcommon.PathCompletions,
+					Headers: map[string]string{reqcommon.HeaderContentType: "application/json"},
+					HasBody: true,
+				})
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+				_, err = sess.OnRequestBody(ctx, fmt.Appendf(nil, `{"model":"m","prompt":"hi","stream":%t}`, tt.stream), nil)
+				require.NoError(t, err)
+				time.Sleep(time.Second)
+				wantComplete := time.Now()
+				sess.OnResponseHeaders(ctx, ResponseHeadersInput{
+					StatusCode:  http.StatusOK,
+					Headers:     map[string]string{reqcommon.HeaderContentType: tt.contentType},
+					EndOfStream: len(tt.chunks) == 0,
+				})
+				assert.Equal(t, tt.stream, sess.ModelServerStreaming)
+
+				var wantFirst time.Time
+				for i, chunk := range tt.chunks {
+					time.Sleep(time.Second)
+					if i == tt.wantFirstChunk {
+						wantFirst = time.Now()
+					}
+					last := i == len(tt.chunks)-1
+					if last {
+						wantComplete = time.Now()
+					}
+					sess.OnResponseBodyChunk(ctx, []byte(chunk), last)
+					if i < tt.wantFirstChunk {
+						assert.True(t, sess.FirstTokenTimestamp.IsZero(), "first token time after chunk %d", i)
+					}
+					if !last {
+						assert.True(t, sess.ResponseCompleteTimestamp.IsZero(), "completion time after chunk %d", i)
+					}
+				}
+
+				assert.WithinDuration(t, requestReceived, sess.RequestReceivedTimestamp, 0)
+				if tt.wantFirstChunk < 0 {
+					assert.True(t, sess.FirstTokenTimestamp.IsZero())
+				} else {
+					assert.WithinDuration(t, wantFirst, sess.FirstTokenTimestamp, 0)
+				}
+				assert.WithinDuration(t, wantComplete, sess.ResponseCompleteTimestamp, 0)
+			})
+		})
+	}
 }
 
 func TestSessionHandleResponseBody_VllmInferenceSplitFrames(t *testing.T) {
