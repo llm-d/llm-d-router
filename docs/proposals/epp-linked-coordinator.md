@@ -1,8 +1,8 @@
 # Design Proposal: Linking EPP Directly to the Coordinator Proxy
 
-**Status:** Proposed (open items in Section 11)  
+**Status:** In progress (Phase 1 complete in [#5196](https://github.com/llm-d/llm-d-router/issues/5196), Phases 2 and 3 tracked in [#5559](https://github.com/llm-d/llm-d-router/issues/5559) and [#5621](https://github.com/llm-d/llm-d-router/issues/5621), Phase 4 open items in Section 11)  
 **Repository:** `llm-d/llm-d-router`  
-**Code reference:** `upstream/main` at `c8a015a10` (2026-12-12)  
+**Code reference:** `upstream/main` at `f20cc3351` (2026-12-20)  
 **Scope:** Refactor `pkg/epp` into an embeddable engine and add `cmd/router`, which links `pkg/coordinator` directly to one in-process EPP engine.
 
 ## 1. Summary
@@ -156,16 +156,16 @@ The table compares the architectural pros and cons of the separate-component top
 | Component | Change |
 |---|---|
 | EPP scheduling, flow control, and datalayer | None |
-| EPP plugins | One new parameter on `disaggregatedset-rollout-screener` (Section 7.4). No other change |
+| EPP plugins | Added `localCoordination` on `disaggregatedset-rollout-screener` ([PR #5584](https://github.com/llm-d/llm-d-router/pull/5584), Section 7.4). No other change |
 | `pkg/epp/framework/interface/**` | None in Phases 1 to 3. Phase 4 adds one optional interface in `flowcontrol` (Section 5.5) |
-| `pkg/epp/requestcontrol` | Owns `RequestContext`. Reads caller trust from the `Session`. `ParserRegistry` lives in `pkg/epp/requestcontrol/parsing` ([PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)) |
-| `pkg/epp/handlers` | Becomes the `ext_proc` adapter over the engine |
-| `pkg/common/error` | Already done in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202): dropped its Envoy import and moved `BuildErrResponse` to `pkg/common/envoy` |
-| `cmd/epp` | Same flags and behavior. Engine assembly moves into `pkg/epp/engine`. The manager, the leader lease, the health server, and the drain sequence stay |
-| `pkg/epp/engine` and `pkg/epp/proxy` | New packages |
-| Coordinator pipeline steps | None |
-| `pkg/coordinator/connectors/kv` | A `kv-none` connector for non-disaggregated deployments |
-| `pkg/coordinator/gateway` and `pkg/coordinator/server` | Transport injection, an in-process signer, a readiness check, a passthrough mode with path canonicalization, and a `RealIP` option |
+| `pkg/epp/requestcontrol` | Completed in Phase 1 ([#5196](https://github.com/llm-d/llm-d-router/issues/5196)): owns `RequestContext`, reads caller trust from the `Session`, and holds `ParserRegistry` in `pkg/epp/requestcontrol/parsing` ([PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)) |
+| `pkg/epp/handlers` | Completed in Phase 1 ([#5196](https://github.com/llm-d/llm-d-router/issues/5196)): thin `ext_proc` adapter over `pkg/epp/engine` |
+| `pkg/common/error` | Completed in Phase 1 ([PR #5202](https://github.com/llm-d/llm-d-router/pull/5202)): dropped its Envoy import and moved `BuildErrResponse` to `pkg/common/envoy` |
+| `cmd/epp` | Completed in Phase 1 ([PR #5602](https://github.com/llm-d/llm-d-router/pull/5602), [PR #5610](https://github.com/llm-d/llm-d-router/pull/5610)): same flags and behavior, using `engine.New` while keeping the manager, leader lease, health server, and drain sequence |
+| `pkg/epp/engine` and `pkg/epp/proxy` | `pkg/epp/engine` landed in Phase 1 ([#5196](https://github.com/llm-d/llm-d-router/issues/5196)). `pkg/epp/proxy` is a new package in Phase 2 ([#5559](https://github.com/llm-d/llm-d-router/issues/5559)) |
+| Coordinator pipeline steps | None in Phase 2. Phase 3 attaches optional pre-tokenized prompt metadata on `req.Context()` ([PR #5622](https://github.com/llm-d/llm-d-router/pull/5622)) |
+| `pkg/coordinator/connectors/kv` | Added `kv-none` for non-disaggregated deployments ([PR #5575](https://github.com/llm-d/llm-d-router/pull/5575)) |
+| `pkg/coordinator/gateway` and `pkg/coordinator/server` | Added `NewWithRoundTripper` ([PR #5581](https://github.com/llm-d/llm-d-router/pull/5581)), passthrough mode with path canonicalization, `RealIP`, and `WithReadinessCheck` ([PR #5583](https://github.com/llm-d/llm-d-router/pull/5583)) |
 | `cmd/coordinator` | None |
 | `cmd/router` | New binary with a chart |
 
@@ -175,12 +175,12 @@ The table compares the architectural pros and cons of the separate-component top
 
 The work has four phases. Section 10 gives the steps and the verification for each phase.
 
-| Phase | Content | Contract |
-|---|---|---|
-| 1 | Extract `pkg/epp/engine` | No behavior change in `cmd/epp` |
-| 2 | Add `pkg/epp/proxy`, `cmd/router`, and its chart | Behavior parity with the Coordinator, Envoy, and EPP topology |
-| 3 | Optional in-process fast paths | Same behavior with less duplicate work |
-| 4 | Run-ahead admission gate | New admission behavior for disaggregated requests, and one additive framework interface |
+| Phase | Tracker | Content | Contract |
+|---|---|---|---|
+| 1 | [#5196](https://github.com/llm-d/llm-d-router/issues/5196) (complete) | Extract `pkg/epp/engine` | No behavior change in `cmd/epp` |
+| 2 | [#5559](https://github.com/llm-d/llm-d-router/issues/5559) | Add `pkg/epp/proxy`, `cmd/router`, and its chart | Behavior parity with the Coordinator, Envoy, and EPP topology |
+| 3 | [#5621](https://github.com/llm-d/llm-d-router/issues/5621) | Optional in-process fast paths | Same behavior with less duplicate work |
+| 4 | Open | Run-ahead admission gate | New admission behavior for disaggregated requests, and one additive framework interface |
 
 Section 11 lists the open items. All of them belong to Phase 4. A parallel Active-Active workstream ([RFC #1946](https://github.com/llm-d/llm-d-router/issues/1946)) tracks `p2p-syncer` production readiness and cross-replica plugin sync without stalling `cmd/router`.
 
@@ -189,9 +189,11 @@ Section 11 lists the open items. All of them belong to Phase 4. A parallel Activ
 > [!NOTE]
 > **Detailed Design Reference.** Sections 4 to 11 cover implementation details, API contracts, operational specifics, migration phases, and resolved decisions. Readers who want only the high-level design can stop here.
 
-## 4. Current Coupling Audit
+## 4. Pre-Phase-1 Coupling Audit
 
-The scheduling, flow-control, datalayer, and plugin packages in `pkg/epp` contain no Envoy imports. Coupling to `ext_proc` and a standalone process model lives in five areas.
+Phase 1 ([#5196](https://github.com/llm-d/llm-d-router/issues/5196)) resolved the transport coupling below on `upstream/main` and reduced Envoy-dependent packages from 28 to 5 `ext_proc` transport packages. This section records the baseline coupling that motivated the extraction.
+
+The scheduling, flow-control, datalayer, and plugin packages in `pkg/epp` contain no Envoy imports. Before Phase 1, coupling to `ext_proc` and a standalone process model lived in five areas.
 
 ### 4.1 Merged Lifecycle and `ext_proc` Loop in `pkg/epp/handlers`
 
@@ -252,69 +254,88 @@ The package graph places `pkg/epp/engine` beneath both transport adapters and re
 
 ### 5.1 Transport-Agnostic EPP Engine (`pkg/epp/engine`)
 
-#### Package Moves
+#### Package Moves (Completed in Phase 1, [#5196](https://github.com/llm-d/llm-d-router/issues/5196))
 
-1. Reuse `ParserRegistry` from the leaf package `pkg/epp/requestcontrol/parsing` (moved from `pkg/epp/handlers` in [PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)). That avoids an import cycle and keeps `pkg/epp/config` decoupled from `pkg/epp/requestcontrol`.
-2. Move the transport-neutral fields of `RequestContext`, `Request`, and `Response` from `pkg/epp/handlers/server.go` into `pkg/epp/requestcontrol` (or `pkg/epp/engine`). Remove `*extProcPb.ProcessingResponse` fields and `streamRequestState` from the core struct.
-3. Reuse `errcommon.FormatError` (already split from `pkg/common/envoy.BuildErrResponse` in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202)). `FormatError` returns `errcommon.Response` with `StatusCode`, `GRPCCode`, `Headers`, and `Body`.
-4. Move `controller_config.go` and `controller_manager.go` from `pkg/epp/server` to `pkg/epp/controller`. Neither file imports Envoy or `pkg/epp/handlers`, while `pkg/epp/server` imports both in `runserver.go` and `grpc_stream_metrics.go`. Export the `ControllerConfig` fields that `engine` reads, or add a small helper in `pkg/epp/controller`.
+1. Moved `ParserRegistry` to the leaf package `pkg/epp/requestcontrol/parsing` ([PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)). That avoids an import cycle and keeps `pkg/epp/config` decoupled from `pkg/epp/requestcontrol`.
+2. Moved the transport-neutral fields of `RequestContext`, `Request`, and `Response` from `pkg/epp/handlers` into `pkg/epp/requestcontrol` ([PR #5562](https://github.com/llm-d/llm-d-router/pull/5562)). The `*extProcPb.ProcessingResponse` fields and `streamRequestState` stay in `pkg/epp/handlers`.
+3. Reused `errcommon.FormatError` (split from `pkg/common/envoy.BuildErrResponse` in [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202)) inside `engine.Session`. `FormatError` returns `errcommon.Response` with `StatusCode`, `GRPCCode`, `Headers`, and `Body`.
+4. Moved `controller_config.go` and `controller_manager.go` from `pkg/epp/server` to `pkg/epp/controller` ([PR #5563](https://github.com/llm-d/llm-d-router/pull/5563)) so `pkg/epp/engine` sets up reconcilers with no dependency on Envoy or `pkg/epp/handlers`.
 
 #### Engine Lifecycle API
 
-Move assembly logic from `cmd/epp/runner/runner.go` into `pkg/epp/engine`. The engine reads structured configuration and never calls `pflag.Parse`. `engine.Config` holds the fields of `runserver.Options` that do not depend on a transport. The listing shows the main groups, and the table after it assigns every field.
+Phase 1 moved assembly logic from `cmd/epp/runner/runner.go` into `pkg/epp/engine` ([PR #5595](https://github.com/llm-d/llm-d-router/pull/5595), [PR #5602](https://github.com/llm-d/llm-d-router/pull/5602), [PR #5608](https://github.com/llm-d/llm-d-router/pull/5608), [PR #5610](https://github.com/llm-d/llm-d-router/pull/5610)). The engine reads structured configuration, never calls `pflag.Parse`, and reads no process environment variables directly. `engine.Config` holds the transport-neutral fields of `runserver.Options`. The listing shows the merged API surface, and the table after it assigns every field.
 
 ```go
 package engine
 
 type Config struct {
-	// EndpointPickerConfig source.
+	// Configuration source.
 	ConfigFile               string
 	ConfigText               string
 	WatchConfigFile          bool // reload scheduling profiles when ConfigFile changes
+	ObjectivesFile           string
 	FeatureGates             []string
 	AllowExperimentalPlugins bool
 
 	// InferencePool, or an endpoint selector in lieu of a pool.
-	PoolGroup           string
-	PoolNamespace       string
-	PoolName            string
-	EndpointSelector    labels.Selector
-	EndpointTargetPorts []int
-	ObjectivesFile      string
+	PoolGroup                   string
+	PoolNamespace               string
+	PoolName                    string
+	PodName                     string // running Pod name (for example from POD_NAME)
+	EndpointSelector            labels.Selector
+	EndpointTargetPorts         []int
+	DataParallelStartRankLabel  string
+	DisableEndpointSubsetFilter bool
 
 	// Datalayer and plugin state.
-	RefreshMetricsInterval        time.Duration
-	MetricsStalenessThreshold     time.Duration
-	PluginStateStalenessThreshold time.Duration
+	RefreshMetricsInterval           time.Duration
+	RefreshPrometheusMetricsInterval time.Duration
+	MetricsStalenessThreshold        time.Duration
+	PluginStateStalenessThreshold    time.Duration
 
 	// Request handling.
 	MaxRequestBodySize         int
 	RequestBodyMemoryLimit     int64
 	EmitEndpointScores         bool
 	EnableToolCallingTelemetry bool
+	TraceBaggageKeys           []string
+	FairnessIDMetricLabelLimit int
 }
 
-type Option func(*Engine)
+func DefaultConfig() Config
+func (c *Config) Validate() error
+
+type Option func(*newOptions)
 
 // Optional dependencies injected by the host process.
 func WithEndpointDiscovery(disc fwkdl.EndpointDiscovery) Option
 func WithLogger(logger logr.Logger) Option
+func WithRawConfig(raw *RawConfigResult) Option
+func WithRequestControlConfig(rcCfg *requestcontrol.Config) Option
+func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option
 
 type Engine struct { /* datastore, director, dlRuntime, parserRegistry, evictionLookup, ... */ }
 
 func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error)
+func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error
 
-// SetupWithManager registers the reconcilers, the notification sources, and
-// peer discovery. The binary calls it with Kubernetes discovery only.
+// NotificationCacheOverride returns a ctrl.Options mutator for scoped notification sources.
+func (e *Engine) NotificationCacheOverride() func(*ctrl.Options)
+
+// SetupWithManager binds discovery, starts the data layer and syncers, and registers
+// reconcilers and runnables on mgr. The binary calls it with Kubernetes discovery only.
 func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.ControllerConfig) error
 
 // Start runs the serving components and blocks until ctx ends. It returns the
 // first component error.
 func (e *Engine) Start(ctx context.Context) error
 func (e *Engine) Ready() error
+func (e *Engine) CheckLiveness() error
 
-// AdminHandlers returns /debug/plugins/state and /v1/endpoints, keyed by path.
+// AdminHandlers returns /debug/plugins/state, /v1/endpoints, and /debug/scheduling/recent,
+// keyed by URL path for whichever backing components are configured.
 func (e *Engine) AdminHandlers() map[string]http.Handler
+func (e *Engine) RequestBodyBudget() *RequestBodyBudget
 func (e *Engine) NewSession(ctx context.Context) *Session
 ```
 
@@ -322,10 +343,10 @@ Phase 1 assigns every field of `runserver.Options` and every duty of `ExtProcSer
 
 | Owner | Fields and duties |
 |---|---|
-| `engine.Config` | Configuration source: `ConfigFile`, `ConfigText`, `WatchConfigFile`, `FeatureGates`, `AllowExperimentalPlugins`, `ObjectivesFile`. Pool: `PoolGroup`, `PoolNamespace`, `PoolName`, `EndpointSelector`, `EndpointTargetPorts`, `DataParallelStartRankLabel`, `DisableEndpointSubsetFilter`. Datalayer: `RefreshMetricsInterval`, `RefreshPrometheusMetricsInterval`, `MetricsStalenessThreshold`, `PluginStateStalenessThreshold`, and the model server metric names. Request handling: `MaxRequestBodySize`, `RequestBodyMemoryLimit`, `EmitEndpointScores`, `EnableToolCallingTelemetry`, `TraceBaggageKeys`, `FairnessIDMetricLabelLimit`. |
-| Engine duties | The `InferenceObjective` and `InferenceModelRewrite` reconcilers (`SetupWithManager`). The pool gauges (`StartMetricsLogger`). |
+| `engine.Config` | Configuration source: `ConfigFile`, `ConfigText`, `WatchConfigFile`, `FeatureGates`, `AllowExperimentalPlugins`, `ObjectivesFile`. Pool: `PoolGroup`, `PoolNamespace`, `PoolName`, `PodName`, `EndpointSelector`, `EndpointTargetPorts`, `DataParallelStartRankLabel`, `DisableEndpointSubsetFilter`. Datalayer: `RefreshMetricsInterval`, `RefreshPrometheusMetricsInterval`, `MetricsStalenessThreshold`, `PluginStateStalenessThreshold`. Request handling: `MaxRequestBodySize`, `RequestBodyMemoryLimit`, `EmitEndpointScores`, `EnableToolCallingTelemetry`, `TraceBaggageKeys`, `FairnessIDMetricLabelLimit`. |
+| Engine duties | The `InferenceObjective` and `InferenceModelRewrite` reconcilers (`SetupWithManager`). The pool gauges (`StartMetricsLogger`). Shared request-body size and budget checks (`CheckRequestBodyHeaderLimits`, `CheckRequestBodySize`, `ReserveRequestBodyChunk`). |
 | `cmd/epp` only | The `ext_proc` server: `GRPCPort`, the message size limits, `RequestBodyTimeout`, `EnableGRPCStreamMetrics`. The gRPC health server: `GRPCHealthPort`, `HealthChecking`. Leader election: `EnableLeaderElection` and the lease fields. |
-| Each binary | The manager and `DrainTimeout`. Listener TLS: `SecureServing`, `CertPath`, `EnableCertReload`, `ClientCAFile`, `TLSMinVersion`, `TLSCipherSuites`. The metrics and admin server: `MetricsPort`, `MetricsEndpointAuth`, `MetricsClientCAFile`, `MetricsCertDir`, `EnablePprof`, `EnableEndpointsAPI`. Process setup: `Tracing`, `ValidateConfig`, `POD_NAME`, `NAMESPACE`. |
+| Each binary | The manager and `DrainTimeout`. Listener TLS: `SecureServing`, `CertPath`, `EnableCertReload`, `ClientCAFile`, `TLSMinVersion`, `TLSCipherSuites`. The metrics and admin server: `MetricsPort`, `MetricsEndpointAuth`, `MetricsClientCAFile`, `MetricsCertDir`, `EnablePprof`, `EnableEndpointsAPI`. Process setup: `Tracing`, `ValidateConfig`, reading `POD_NAME` and `NAMESPACE` into config. |
 
 The binary owns the controller manager, the leader lease, and all listeners. With Kubernetes discovery, the binary builds `controller.ControllerConfig` once and passes it to `controller.NewDefaultManager` and `SetupWithManager`. `NewDefaultManager` keeps the Pod cache scope. `SetupWithManager` registers the reconcilers, the notification sources, and peer discovery into that manager. File discovery needs no manager, and the binary skips that call.
 
@@ -335,7 +356,7 @@ The binary owns the controller manager, the leader lease, and all listeners. Wit
 
 `Engine.Ready` reports the state of the engine only. `cmd/epp` adds the leader state and the drain state in its health server.
 
-When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the scheduling profiles through `ReloadableScheduler`. That logic moves from `cmd/epp/runner/config_reload.go` with no change. The engine starts no listener. `AdminHandlers` returns the handlers for `/debug/plugins/state` and `/v1/endpoints`, and the binary mounts them on its metrics and admin server (Section 7.3).
+When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the scheduling profiles through `ReloadableScheduler`. That logic moved from `cmd/epp/runner/config_reload.go` with no change. The engine starts no listener. `AdminHandlers` returns the handlers for `/debug/plugins/state`, `/v1/endpoints`, and `/debug/scheduling/recent`, and the binary mounts the paths it exposes on its metrics and admin server (Section 7.3).
 
 #### Session API
 
@@ -344,11 +365,14 @@ When `WatchConfigFile` is true, the engine watches `ConfigFile` and replaces the
 ```go
 type RequestHeadersInput struct {
 	Method        string
-	Path          string // raw path including query string
+	Path          string            // raw path including query string
 	Headers       map[string]string // lowercase keys, one value for each key
-	Metadata      map[string]any // optional subset filter metadata (e.g. from Envoy)
+	TraceHeaders  http.Header       // optional multi-value traceparent/tracestate/baggage headers
+	Duplicates    sets.Set[string]  // optional lowercased keys that appeared more than once
+	Metadata      map[string]any    // optional subset filter metadata (e.g. from Envoy)
 	HasBody       bool
 	IsWebSocket   bool // takes precedence over HasBody == false
+	IsGRPC        bool // true when the transport detected a gRPC request
 	TrustedCaller bool // the adapter vouches for router-owned body fields
 }
 
@@ -395,6 +419,9 @@ type RoutingDecision struct {
 type ResponseHeadersInput struct {
 	StatusCode     int
 	Headers        map[string]string
+	Duplicates     sets.Set[string] // optional keys that appeared more than once
+	GRPCStatus     string           // first grpc-status header value when HasGRPCStatus is true
+	HasGRPCStatus  bool
 	ServedEndpoint string // actual host:port dialed by the proxy
 	Metadata       map[string]any
 	EndOfStream    bool // the transport reports that no body follows
@@ -409,9 +436,10 @@ const (
 )
 
 type ResponseHeaderAction struct {
-	Mutations     HeaderMutations
-	BodyMode      BodyMode
-	LengthChanges bool // the engine rewrites the body, so Content-Length is stale
+	Mutations       HeaderMutations
+	BodyMode        BodyMode
+	LengthChanges   bool // the engine rewrites the body, so Content-Length is stale
+	DynamicMetadata *structpb.Struct
 }
 
 func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) (HeaderAction, error)
@@ -420,6 +448,11 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfStream bool) (out []byte, dynMeta *structpb.Struct)
 // OnResponseTrailers records the trailers. It does not end the response.
 func (s *Session) OnResponseTrailers(ctx context.Context, trailers map[string]string)
+
+// Outcome and error helpers for adapters that answer or fail before response end.
+func (s *Session) MarkAnswered()
+func (s *Session) MarkRequestSent()
+func (s *Session) RecordError(err error)
 
 // Context returns the session context. The engine cancels it on eviction.
 func (s *Session) Context() context.Context
@@ -494,7 +527,7 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
    - Set `IsWebSocket` for an upgrade request. `httputil.ReverseProxy` sends that request with a nil body.
 3. **Request body phase.** When `action.NeedBody` is true, read `req.Body` and call `sess.OnRequestBody`.
    - Read at most `MaxRequestBodySize + 1` bytes, and reserve those bytes from the shared memory budget for bodies.
-   - When `decision.Kind == DecisionLocalReply`, close the session and return a synthetic `*http.Response` from `decision.LocalReply`. On `application/grpc` calls, return a trailers-only HTTP `200` response with `grpc-status`, `grpc-message`, and `LocalReply.Headers`. That preserves Coordinator `rerunOnUnavailable`, `conditional-decode` `FAILED_PRECONDITION` misses, and passthrough gRPC errors.
+   - When `decision.Kind == DecisionLocalReply`, close the session and return a synthetic `*http.Response` from `decision.LocalReply`. On `application/grpc` calls, return a trailers-only HTTP `200` response with `grpc-status`, `grpc-message`, and `LocalReply.Headers`. That preserves Coordinator `rerunOnUnavailable`, conditional-decode misses (HTTP `204` on a gate miss and HTTP `412` when no gate claims the request, with both mapping to gRPC `FAILED_PRECONDITION`), and passthrough gRPC errors.
 4. **Build outbound pod request.** Select `decision.Targets[0]`. Set `outReq.URL.Scheme` to `cfg.BackendScheme` and `outReq.URL.Host` to `target.HostPort`. Clear `outReq.Host`, so the pod does not receive the synthetic `epp.local` host.
    - Apply `HeaderMutations.Remove` and `HeaderMutations.Set`, and skip HTTP/2 pseudo-headers. Parse any `":path"` rewrite with `url.ParseRequestURI` into `outReq.URL.Path`, `outReq.URL.RawPath`, and `outReq.URL.RawQuery`. Remove `x-gateway-destination-endpoint` because the proxy dials the pod directly.
    - When `decision.MutatedBody != nil`, attach it.
@@ -505,11 +538,11 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
    - When eviction fires before response headers arrive, the transport returns an error. Return `sess.EvictionReply()` as a synthetic `429` `*http.Response` with `x-llm-d-request-dropped-reason`. On `application/grpc` calls, return it as trailers-only `ResourceExhausted`.
    - When eviction fires mid-stream, the context cancel resets the HTTP/2 stream or closes the TCP socket. The model server then frees KV cache immediately, and the next `Read` of the caller returns the error.
 6. **Send the request.** Send `outReq` through `cfg.PodTransport`. `RoundTrip` dials the first target only and never retries.
-   - When `cfg.PodTransport.RoundTrip` returns, release the buffered or mutated body and its reservation. A response stream then holds no body charge.
+   - Tie release of the buffered or mutated body and its reservation to `outReq.Body.Close()`. Over HTTP/2, `cfg.PodTransport.RoundTrip` can return while the transport still reads `outReq.Body`. This rule tracks upload bytes while the transport uses them and frees them when the upload finishes. A long decode stream then holds no body charge.
    - When the transport returns an error with no eviction, close the session with cause `Error`. On HTTP calls or a canceled context, return the error so the Coordinator answers `502`. On live `application/grpc` calls, return a trailers-only `grpc-status: 14` (`UNAVAILABLE`) response so `pipeline.max_step_reruns` and gRPC clients match Envoy.
    - The engine sees no response for that call. The README of `endpoint-health-filter` describes the same result for a connection that a proxy does not open.
    - Poll health in `endpoint-health-filter` removes a pod that refuses connections from the candidates.
-7. **Skip-response fast path.** When `decision.SkipResponseProcessing` is true, call `sess.Close(ctx)` and return `resp` unwrapped. This case covers WebSocket `101` upgrades and parsers that opt out. An unwrapped `resp.Body` preserves the `io.ReadWriteCloser` for WebSocket hijacking in `httputil.ReverseProxy`.
+7. **Skip-response fast path.** When `decision.SkipResponseProcessing` is true, keep the session alive until `io.EOF` or `resp.Body.Close()`. When eviction is enabled, an early `sess.Close(ctx)` cancels `sess.Context()` and aborts active response reads. Wrap `resp.Body` only to close the session on `io.EOF` or `Close`. Preserve `io.ReadWriteCloser` for WebSocket `101` upgrades so `httputil.ReverseProxy` can hijack the connection.
 8. **Response headers phase.** Call `sess.OnResponseHeaders` with `resp.StatusCode`, the lowercase header map of `resp.Header`, and the dialed `host:port` as `ServedEndpoint`. Set `EndOfStream` when the response has no body. Apply `Mutations.Remove` to strip `x-llm-d-failed-stage` from `resp.Header`. Apply `Mutations.Set` to write `x-llm-d-flow-queue-duration-ms`, `x-llm-d-prefiller-host-port`, `x-llm-d-peer-topology`, and `x-llm-d-disagg-revision`.
    - When `action.LengthChanges` is true, set `resp.ContentLength = -1` and delete the `Content-Length` header. The rewrite changes the body length, and the caller reads the headers before the body.
 9. **Wrap response body.** Replace `resp.Body` with `eppResponseBody` (`io.ReadCloser`), which follows `action.BodyMode`, and return `resp`.
@@ -607,7 +640,7 @@ Section 11 lists the open items for Phase 4.
 
 ## 6. End-to-End Request Lifecycle
 
-The diagram below traces a disaggregated request through `cmd/router`. It covers a `conditional-decode` 412 miss, direct prefill and streaming decode calls, and in-flight eviction.
+The diagram below traces a disaggregated request through `cmd/router`. It covers a `conditional-decode` `204` gate miss (`412` when unclaimed), direct prefill and streaming decode calls, and in-flight eviction.
 
 ![End-to-end request lifecycle in cmd/router](./images/epp-linked-coordinator-03-request-lifecycle.svg)
 
@@ -639,7 +672,7 @@ In remote-gateway mode, `gateway.Client` opens connections to one gateway host. 
 
 ### 7.3 Observability
 
-- **Metrics and admin server:** `cmd/router` owns one metrics and admin server and follows the two paths of the EPP runner. With Kubernetes discovery, it uses the metrics server of its manager, and `MetricsEndpointAuth` turns authentication and authorization on by default. With file discovery, it serves `/metrics` on a plain listener without that filter. The server also serves the handlers from `engine.AdminHandlers()`: `/debug/plugins/state` and the optional `GET /v1/endpoints`. The pprof handlers are off by default in `cmd/router`, because `PprofHandlers` sets the mutex and block profile rates to 1 for the full process.
+- **Metrics and admin server:** `cmd/router` owns one metrics and admin server and follows the two paths of the EPP runner. With Kubernetes discovery, it uses the metrics server of its manager, and `MetricsEndpointAuth` turns authentication and authorization on by default. With file discovery, it serves `/metrics` on a plain listener without that filter. The server also serves the handlers from `engine.AdminHandlers()`: `/debug/plugins/state`, `/debug/scheduling/recent` (when configured), and the optional `GET /v1/endpoints`. The pprof handlers are off by default in `cmd/router`, because `PprofHandlers` sets the mutex and block profile rates to 1 for the full process.
 - **Metrics:** Coordinator metrics (`llm_d_coordinator`) and EPP metrics (`llm_d_epp`) register into `sigs.k8s.io/controller-runtime/pkg/metrics.Registry`. That server exposes both metric families with zero name collisions. The Coordinator metrics server does not start in `cmd/router`. Standalone Coordinator serves `/metrics` without authentication, so existing scrapers for `llm_d_coordinator` need a bearer token (or `MetricsEndpointAuth` off) under Kubernetes discovery.
 - **Logging:** Both components share `pkg/common/observability/logging` (`ctrl.Log` with zap). The combined binary initializes logging once at startup.
 - **Tracing:** Both components share `pkg/common/observability/tracing`. In linked mode, `engine.Session` and `Director.HandleRequest` (`request_orchestration`) both start spans with `trace.SpanKindInternal` instead of `trace.SpanKindServer`. Those spans become children of the Coordinator step span. Standalone `ext_proc` mode keeps `trace.SpanKindServer` for Phase 1 parity.
@@ -673,11 +706,11 @@ If future work adds multi-engine support to `cmd/router`, it will require these 
 
 ## 8. Follow-On In-Process Fast Paths (Phase 3)
 
-After `cmd/router` reaches parity on the `http.RoundTripper` boundary, three optional in-process optimizations remove redundant CPU work and keep remote-gateway mode intact:
+After `cmd/router` reaches parity on the `http.RoundTripper` boundary, three optional in-process optimizations (tracked in [#5621](https://github.com/llm-d/llm-d-router/issues/5621)) remove redundant CPU work and keep remote-gateway mode intact:
 
-1. **Share `TokenizedRequest` from `render`.** Coordinator's `render` step already computes `reqCtx.TokenIDs` and `MultimodalEntries` (hashes and placeholder spans). Pass an optional `*fwkrequest.TokenizedRequest` on `req.Context()`. `token-producer` then skips `kv_transfer_params.prompt_token_ids` JSON decoding and avoids a second render call, including for multimodal requests.
-2. **Avoid body copies and duplicate JSON unmarshaling.** The Coordinator installs each call body as segments with `reqcommon.SetSegmentedBody`, and it holds the decoded body in `reqCtx.Body`. An accessor for those segments lets `RoundTrip` skip the body read. An optional `Session.OnParsedRequest` lets EPP skip a second unmarshal of large prompts.
-3. **Skip redundant response-body scans.** Suppose no `ResponseBodyProcessor` plugin is active, the engine rewrites nothing, and the Coordinator already extracts usage. The engine then returns `BodyModeOpaque`, and `eppResponseBody` skips the second SSE line scan. A model rename or a usage frame that the director requested keeps the scan.
+1. **Share rendered tokens from `render` ([PR #5622](https://github.com/llm-d/llm-d-router/pull/5622)).** Coordinator's `render` step computes `reqCtx.TokenIDs` and `MultimodalEntries` (hashes and placeholder spans). `PromptTokens` and `MultiModalFeature` live in `pkg/common/request`, with type aliases in `pkg/epp/framework/common/request`. The Coordinator attaches an immutable `*reqcommon.PromptTokens` with `WithPreTokenizedPrompt` on `req.Context()`, so `cmd/coordinator` adds no `pkg/epp` or `pkg/kvcache` imports. It caches the full prompt on `pipeline.RequestContext.PreTokenized` for `conditional-decode`, `prefill`, and `decode`, and slices tokens per entry for `encode`. `token-producer` reads `PreTokenizedPromptFromContext(ctx)` before `clientPromptTokenIDs` and backend calls. It wraps the read-only `*PromptTokens` in a per-call `TokenizedRequest` and preserves `CacheSaltFromBody`.
+2. **Avoid body copies and duplicate JSON unmarshaling.** The Coordinator installs each call body as segments with `reqcommon.SetSegmentedBody` and keeps the decoded top-level `map[string]any` in `reqCtx.Body`. Large raw fields stay as zero-copy `json.RawMessage` slices. A read-only segment accessor lets `pkg/epp/proxy` pass single-segment bodies with no copy and no duplicate body-budget reservation. That accessor preserves the `bytes.NewReader` HTTP/1.1 combined-write optimization for `cmd/coordinator`. An optional `Session.OnParsedRequest` reuses a shallow-cloned top-level map when `TrustedCaller` is true and a supported built-in JSON parser is active. Passthrough (`steps: []`), custom `Parser` plugins, `ToolCallingTelemetryEnabled`, and plugins that read decoded typed structs (`multimodal`, `outlenbucket`, `forwardtokens`) continue to use `Session.OnRequestBody`.
+3. **Deduplicate SSE response-body scanning (strict metric parity).** Default EPP configurations register `ResponseBodyProcessor` plugins, and normal streaming `decode` does not scan SSE in the Coordinator. When Coordinator already parses SSE (`prompt_token_parity` and `force-stream`), share observed `Usage` and mid-stream error status with `engine.Session`. Normal streaming `decode` keeps EPP response observation. That preserves full parity with `cmd/epp` for token metrics, TPOT, OTel usage attributes, fairness policies, and mid-stream error classification. Coordinate with [#4940](https://github.com/llm-d/llm-d-router/issues/4940) to remove per-stream `responseBodyQueue` goroutines for end-of-stream plugins.
 
 ## 9. Packaging and Configuration (`cmd/router`)
 
@@ -762,28 +795,29 @@ The one-release chart is the baseline alternative, because it needs the least wo
 
 ## 10. Phased Migration Plan and Verification
 
-### Phase 1: Extract `pkg/epp/engine` (No Behavioral Change)
+### Phase 1: Extract `pkg/epp/engine` (Complete in [#5196](https://github.com/llm-d/llm-d-router/issues/5196))
 
-1. Move transport-neutral `RequestContext` out of `pkg/epp/handlers`, and move `controller_config.go` and `controller_manager.go` into `pkg/epp/controller`. `ParserRegistry` already lives in `pkg/epp/requestcontrol/parsing` via [PR #5362](https://github.com/llm-d/llm-d-router/pull/5362).
-2. Reuse `errcommon.FormatError` from [PR #5202](https://github.com/llm-d/llm-d-router/pull/5202) inside `engine.Session` so `pkg/common/error` stays free of `envoyproxy/go-control-plane`.
-3. Extract `engine.Engine` and `engine.Session` from `cmd/epp/runner` and `pkg/epp/handlers/server.go`. Keep the manager, the leader lease, the health server, and `serveWithDrain` in `cmd/epp`.
-4. Rewrite `pkg/epp/handlers.StreamingServer` as a thin `ext_proc` adapter over `engine.Session`.
-5. Land the phase as a series of small pull requests with no behavior change. The cited packages change every day on `upstream/main`, so one large pull request cannot stay current.
-6. **Verification:** Run `make presubmit`, `make test-unit`, `make test-integration-hermetic`, and `make test-e2e`. The handler benchmarks must show no regression, for example `BenchmarkProcessInFlightRetainedHeap` and `BenchmarkHandleResponseBody`. Add a `go list -deps` test for `pkg/epp/engine`, `pkg/epp/requestcontrol`, `pkg/epp/config`, and `pkg/common/error`. Assert that none of them import `github.com/envoyproxy/go-control-plane`.
+All 17 steps in [#5196](https://github.com/llm-d/llm-d-router/issues/5196) merged on `upstream/main` with no behavior change in `cmd/epp`:
 
-### Phase 2: Add `pkg/epp/proxy` and `cmd/router` (Behavior Parity)
+1. Moved `ParserRegistry` to `pkg/epp/requestcontrol/parsing` ([PR #5362](https://github.com/llm-d/llm-d-router/pull/5362)), transport-neutral `RequestContext` to `pkg/epp/requestcontrol` ([PR #5562](https://github.com/llm-d/llm-d-router/pull/5562)), and `controller_config.go` and `controller_manager.go` to `pkg/epp/controller` ([PR #5563](https://github.com/llm-d/llm-d-router/pull/5563)).
+2. Reused `errcommon.FormatError` ([PR #5202](https://github.com/llm-d/llm-d-router/pull/5202)) inside `engine.Session` so `pkg/common/error` stays free of `envoyproxy/go-control-plane`.
+3. Extracted `engine.Engine` and `engine.Session` from `cmd/epp/runner` and `pkg/epp/handlers` ([PR #5577](https://github.com/llm-d/llm-d-router/pull/5577), [PR #5582](https://github.com/llm-d/llm-d-router/pull/5582), [PR #5595](https://github.com/llm-d/llm-d-router/pull/5595), [PR #5602](https://github.com/llm-d/llm-d-router/pull/5602), [PR #5608](https://github.com/llm-d/llm-d-router/pull/5608), [PR #5609](https://github.com/llm-d/llm-d-router/pull/5609), [PR #5610](https://github.com/llm-d/llm-d-router/pull/5610)). The manager, leader lease, health server, and `serveWithDrain` stay in `cmd/epp`.
+4. Rewrote `pkg/epp/handlers.StreamingServer` as a thin `ext_proc` adapter over `engine.Session` ([PR #5588](https://github.com/llm-d/llm-d-router/pull/5588), [PR #5589](https://github.com/llm-d/llm-d-router/pull/5589), [PR #5611](https://github.com/llm-d/llm-d-router/pull/5611)).
+5. **Verification:** `TestEnvoyDependencyBoundary` and `TestEngineTransportNeutralDependencies` enforce the boundary (5 Envoy-dependent packages remain, all in the `ext_proc` transport). Unit, hermetic integration, e2e suites, and handler benchmarks (`BenchmarkProcessInFlightRetainedHeap`, `BenchmarkHandleResponseBody`) show no regression.
+
+### Phase 2: Add `pkg/epp/proxy` and `cmd/router` (Tracked in [#5559](https://github.com/llm-d/llm-d-router/issues/5559))
 
 1. Implement `pkg/epp/proxy.RoundTripper` and `eppResponseBody`. Run these unit tests with the race detector:
-   - Local replies over HTTP and trailers-only gRPC (`GET /v1/models`, `412`/`FAILED_PRECONDITION`, `429`, `503`/`UNAVAILABLE`).
+   - Local replies over HTTP and trailers-only gRPC: `GET /v1/models`, conditional decode `204` (gate miss) and `412` (unclaimed) over HTTP with separate gRPC `FAILED_PRECONDITION` checks, `429`, and `503`/`UNAVAILABLE`.
    - Header conversion, header mutations, chunk-boundary rewrites, the three body modes, and dial errors.
-   - WebSocket `101` pass-through, gRPC trailers, client disconnect cleanup, and caller trust for signed and unsigned calls.
+   - `SkipResponseProcessing` session lifetime until `io.EOF` or body close when eviction is enabled (preserving `io.ReadWriteCloser` for WebSocket `101` upgrades), gRPC trailers, client disconnect cleanup, and caller trust for signed and unsigned calls.
    - Eviction before and after response headers.
-   - No body reservation on a decode stream after the response headers.
+   - Upload body memory reservation tied to `outReq.Body.Close()` over HTTP/2, with no body reservation held on a long decode stream.
    - A JSON call over HTTP/2 that closes before `io.EOF` and still counts as complete.
    - The response header timer with a call that waits in the flow-control queue.
-2. Add `gateway.NewWithRoundTripper` to `pkg/coordinator/gateway` and `kv-none` to `pkg/coordinator/connectors/kv`. Add the `steps: []` passthrough mode, path canonicalization in `passthroughHandler`, the `RealIP` option, and `WithReadinessCheck` to `pkg/coordinator/server`.
-3. Add the local coordination parameter to `disaggregatedset-rollout-screener`.
-4. Build `cmd/router` and its container image. Wire one engine, the manager, the metrics and admin server, `/readyz`, and the drain order for graceful shutdown.
+2. Add `gateway.NewWithRoundTripper` to `pkg/coordinator/gateway` (done in [PR #5581](https://github.com/llm-d/llm-d-router/pull/5581)) and `kv-none` to `pkg/coordinator/connectors/kv` (done in [PR #5575](https://github.com/llm-d/llm-d-router/pull/5575)). Add the `steps: []` passthrough mode, path canonicalization in `passthroughHandler`, the `RealIP` option, and `WithReadinessCheck` to `pkg/coordinator/server` (done in [PR #5583](https://github.com/llm-d/llm-d-router/pull/5583)).
+3. Add the local coordination parameter to `disaggregatedset-rollout-screener` (done in [PR #5584](https://github.com/llm-d/llm-d-router/pull/5584)).
+4. Build `cmd/router` and its container image. Wire one engine (including `trace.SpanKindInternal` on `Session` and `Director` per Section 7.3), the manager, the metrics and admin server, `/readyz`, and the drain order for graceful shutdown.
 5. Add a chart for `cmd/router`. The chart covers the three deployment modes, the `p2p-syncer` values with a NetworkPolicy, and the local coordination parameter.
 6. **Verification:** Run the Coordinator e2e suite (`test/coordinator/e2e/coordinator`) against `cmd/router` with no gateway. The suite selects its topology with `E2E_GATEWAY`, and `cmd/router` becomes a third value next to `envoy` and `agentgateway`. The same suite on the Envoy topology is the parity reference. Add cases for tokenize-once (`[render, decode]` with `kv-none`), pure passthrough (`steps: []`), and `pipeline.max_step_reruns > 0`. Compare p50 and p99 TTFT and ITL with the Envoy topology as a no-regression check.
 7. **Verification (replicas and cost):** Add a case with two replicas, `p2p-syncer`, `localCoordination`, the `flowControl` gate, and a rolling restart. Parity holds against an all-active Envoy deployment with the same replica count. Add a benchmark with large multimodal bodies (`1 MiB`, `16 MiB`, and `64 MiB`) on both topologies. Report TTFT, CPU, and allocations for each request.
@@ -795,11 +829,11 @@ Parity in Phase 2 has four known exceptions:
 - **Gateway observability:** Envoy access logs and Envoy metrics do not exist. The Coordinator and EPP metrics and traces cover the request.
 - **Caller trust:** The engine trusts each call that the in-process pipeline signed, and it verifies no HMAC signature.
 
-### Phase 3: Optional In-Process Fast Paths
+### Phase 3: Optional In-Process Fast Paths (Tracked in [#5621](https://github.com/llm-d/llm-d-router/issues/5621))
 
-1. Add context-carried `TokenizedRequest` sharing between Coordinator `render` and EPP `token-producer`.
-2. Add the body segment accessor and optional parsed-payload reuse (`Session.OnParsedRequest`).
-3. Add an optional response-body scan bypass when no streaming plugin or model rewrite is active.
+1. Add context-carried `*reqcommon.PromptTokens` sharing between Coordinator `render` and EPP `token-producer` ([PR #5622](https://github.com/llm-d/llm-d-router/pull/5622)).
+2. Add the zero-copy body segment accessor and optional parsed-payload reuse (`Session.OnParsedRequest`) with fallback to `Session.OnRequestBody`.
+3. Deduplicate SSE response-body scanning in `prompt_token_parity` and `force-stream` modes while keeping full EPP parity on normal streaming `decode`. Coordinate with [#4940](https://github.com/llm-d/llm-d-router/issues/4940) for end-of-stream plugins.
 
 ### Phase 4: Run-Ahead Admission Gate
 

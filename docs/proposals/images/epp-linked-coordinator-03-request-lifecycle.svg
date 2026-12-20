@@ -77,10 +77,10 @@
   <text x="675" y="232" text-anchor="middle" class="msg-sub">Session: admit + schedule decode</text>
 
   <line x1="795" y1="262" x2="559" y2="262" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-purple)"/>
-  <text x="675" y="256" text-anchor="middle" class="msg-sub">LocalReply{412, headers: [disagg-revision]}</text>
+  <text x="675" y="256" text-anchor="middle" class="msg-sub">LocalReply{204, headers: [disagg-revision]}</text>
 
   <line x1="555" y1="284" x2="319" y2="284" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="5,3" marker-end="url(#s-blue)"/>
-  <text x="435" y="278" text-anchor="middle" class="msg-sub">synthetic *http.Response (412, zero network I/O)</text>
+  <text x="435" y="278" text-anchor="middle" class="msg-sub">synthetic *http.Response (204, zero network I/O)</text>
 
   <!-- ==================== CALLS 2..n: ENCODE + PREFILL ==================== -->
   <rect x="218" y="308" width="896" height="172" rx="8" fill="#f0fdf4" fill-opacity="0.65" stroke="#10b981" stroke-width="1.2"/>
