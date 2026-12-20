@@ -173,8 +173,8 @@ func TestProtocolVersionConfiguration(t *testing.T) {
 }
 
 func TestV2NegotiationSyncDeleteAndHeartbeat(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0", 400*time.Millisecond, 50*time.Millisecond)
-	b := newV2Replica(t, "b", "127.0.0.1:0", 400*time.Millisecond, 50*time.Millisecond)
+	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
 	mesh(a, b)
 
 	a.loads.set(testEndpointID, 4)
@@ -185,7 +185,7 @@ func TestV2NegotiationSyncDeleteAndHeartbeat(t *testing.T) {
 
 	linkAB := a.link("b")
 	require.NotNil(t, linkAB)
-	assert.Equal(t, linkProtocolV2, linkAB.protocol.Load(), "v2 peers must negotiate v2")
+	assert.Equal(t, linkProtocolV2, linkAB.protocol(), "v2 peers must negotiate v2")
 
 	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, testEndpointID))
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 2 }, eventually, tick)
@@ -214,7 +214,7 @@ func TestV2FallsBackToV1OnlyOnUnimplemented(t *testing.T) {
 
 	link := a.link("v1peer")
 	require.NotNil(t, link)
-	assert.Equal(t, linkProtocolV1, link.protocol.Load(), "v1-only peer must trigger explicit v1 fallback")
+	assert.Equal(t, linkProtocolV1, link.protocol(), "v1-only peer must trigger explicit v1 fallback")
 }
 
 type flakyV2Server struct {
@@ -267,7 +267,7 @@ func TestV2DoesNotDowngradeOnTransportError(t *testing.T) {
 	assert.Zero(t, flaky.v1Calls.Load(), "transient transport error must not downgrade to v1")
 	link := a.link("b")
 	require.NotNil(t, link)
-	assert.Equal(t, linkProtocolV2, link.protocol.Load())
+	assert.Equal(t, linkProtocolV2, link.protocol())
 }
 
 func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
@@ -279,14 +279,13 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 	a.peers.set(peerOf("peer", addr))
 	a.loads.set(testEndpointID, 3)
 	publishUntil(t, func() bool { return v1Peer.requests() == 3 }, a)
-	require.Equal(t, linkProtocolV1, a.link("peer").protocol.Load())
+	require.Equal(t, linkProtocolV1, a.link("peer").protocol())
 
-	// Queue a stale v1 frame before upgrade so we verify upgrade drains link.queue.
+	// Retain the pre-upgrade v1 queue reference so we can verify switching to v2
+	// installs a fresh queue and later writes to the old reference never replay.
 	link := a.link("peer")
+	oldV1Queue := link.queue.Load()
 	v1Peer.close()
-	staleV1 := make([]byte, 512)
-	link.queuedBytes.Add(int64(len(staleV1)))
-	link.queue <- staleV1
 
 	// Upgrade peer on the same address to a v2-capable replica; a promotes to v2.
 	upgraded := newV2Replica(t, "peer", addr, 30*time.Second, 10*time.Second)
@@ -294,19 +293,25 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 	require.Eventually(t, func() bool {
 		upgraded.publish(t)
 		a.publish(t)
-		return upgraded.requests(testEndpointID) == 5 && a.link("peer").protocol.Load() == linkProtocolV2
+		return upgraded.requests(testEndpointID) == 5 && a.link("peer").protocol() == linkProtocolV2
 	}, 5*time.Second, tick)
-	assert.Empty(t, link.queue, "upgrading to v2 must drain queued v1 frames")
-	assert.Zero(t, link.queuedBytes.Load(), "upgrading to v2 must reset v1 queued byte accounting")
+	assert.NotSame(t, oldV1Queue, link.queue.Load(), "upgrading to v2 must replace the active link queue")
 
-	// Roll peer back to v1-only on the same address; a falls back to v1 cleanly.
+	// Simulate a delayed publisher writing into the old v1 queue after the switch.
+	staleV1 := make([]byte, 512)
+	oldV1Queue.bytes.Add(int64(len(staleV1)))
+	oldV1Queue.ch <- staleV1
+
+	// Roll peer back to v1-only on the same address; a falls back to v1 cleanly
+	// with a brand-new queue rather than reusing oldV1Queue.
 	upgraded.syncer.close()
 	rolledBack := newV1OnlyPeer(t, addr)
 	a.loads.set(testEndpointID, 7)
 	require.Eventually(t, func() bool {
 		a.publish(t)
-		return rolledBack.requests() == 7 && a.link("peer").protocol.Load() == linkProtocolV1
+		return rolledBack.requests() == 7 && a.link("peer").protocol() == linkProtocolV1
 	}, 5*time.Second, tick)
+	assert.NotSame(t, oldV1Queue, link.queue.Load(), "rolling back to v1 must not reuse the pre-upgrade queue")
 }
 
 func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
@@ -326,8 +331,8 @@ func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
 		linkV1 := a.link("v1peer")
 		return b.requests(testEndpointID) == 1 &&
 			v1Peer.requests() == 1 &&
-			linkB != nil && linkB.protocol.Load() == linkProtocolV2 &&
-			linkV1 != nil && linkV1.protocol.Load() == linkProtocolV1
+			linkB != nil && linkB.protocol() == linkProtocolV2 &&
+			linkV1 != nil && linkV1.protocol() == linkProtocolV1
 	}, 5*time.Second, tick)
 
 	// x/one_mib encodes close to 1 MiB, so it exceeds v1's 1 MiB frame limit
@@ -445,12 +450,17 @@ func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 	sendV2(2)
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 2 }, eventually, tick)
 
+	// Expire the peer entry while stream 1 and stream 2 are both still open;
+	// stream 1 must remain superseded instead of restoring stale load.
+	b.syncer.expire(time.Now().Add(time.Minute))
+	require.Zero(t, b.requests(testEndpointID))
+
 	// Late message on superseded v1 stream 1 must be ignored and abort the stream.
 	require.NoError(t, s1.SendMsg(encodeV1(99)))
 	require.NoError(t, s1.CloseSend())
 	err = s1.RecvMsg(new([]byte))
 	require.Equal(t, codes.Aborted, status.Code(err), "superseded v1 stream must exit with Aborted")
-	assert.Equal(t, int64(2), b.requests(testEndpointID), "superseded v1 stream must not overwrite v2 state")
+	assert.Zero(t, b.requests(testEndpointID), "superseded v1 stream must not restore state after peer expiry")
 
 	// Stream 3 (v1, rollback) supersedes v2 stream 2 and delivers 4.
 	conn3 := dial()
@@ -465,6 +475,16 @@ func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 	_, err = s2.Recv()
 	require.Equal(t, codes.Aborted, status.Code(err), "superseded v2 stream must exit with Aborted")
 	assert.Equal(t, int64(4), b.requests(testEndpointID), "superseded v2 stream must not overwrite rolled-back v1 state")
+
+	// Closing the final stream releases the replica's stream watermark entry.
+	require.NoError(t, s3.CloseSend())
+	_ = s3.RecvMsg(new([]byte))
+	require.Eventually(t, func() bool {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		_, exists := b.syncer.peerStreams[peerReplica]
+		return !exists
+	}, eventually, tick)
 }
 
 func TestV2HandshakeRejectsMalformedAndUnsupportedHello(t *testing.T) {
@@ -496,8 +516,8 @@ func TestV2HandshakeRejectsMalformedAndUnsupportedHello(t *testing.T) {
 
 func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
-	link := &peerLink{v2Queue: make(chan []byte, sendQueueLimit)}
-	link.protocol.Store(linkProtocolV2)
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV2)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 
 	req := &v2pb.SyncRequest{
@@ -514,8 +534,8 @@ func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 	for range maxV2QueuedBytes/int(frameSize) + 2 {
 		a.syncer.enqueueV2(frame)
 	}
-	assert.LessOrEqual(t, link.v2QueuedBytes.Load(), int64(maxV2QueuedBytes))
-	assert.Equal(t, int(maxV2QueuedBytes/frameSize), len(link.v2Queue))
+	assert.LessOrEqual(t, q.bytes.Load(), int64(maxV2QueuedBytes))
+	assert.Equal(t, int(maxV2QueuedBytes/frameSize), len(q.ch))
 
 	// A v2 frame larger than maxV2MessageBytes ends only its own stream.
 	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
@@ -629,10 +649,10 @@ func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
 
 		// Enqueue an oversized frame directly as if queued before HelloAck; the
 		// sender loop must drop it without breaking the stream.
-		link := a.link("peer")
+		q := a.link("peer").queue.Load()
 		oversizedPreQueued := make([]byte, peerLimit+1024)
-		link.v2QueuedBytes.Add(int64(len(oversizedPreQueued)))
-		link.v2Queue <- oversizedPreQueued
+		q.bytes.Add(int64(len(oversizedPreQueued)))
+		q.ch <- oversizedPreQueued
 
 		sizes := map[string]int{
 			"x/fit-1":   1800,
@@ -709,15 +729,15 @@ func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
 		a.loads.set(testEndpointID, 3)
 		publishUntil(t, func() bool {
 			l := a.link("peer")
-			return l != nil && l.protocol.Load() == linkProtocolV1 && custom.v1Received.Load() > 0
+			return l != nil && l.protocol() == linkProtocolV1 && custom.v1Received.Load() > 0
 		}, a)
 	})
 }
 
 func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
-	link := &peerLink{v2Queue: make(chan []byte, sendQueueLimit)}
-	link.protocol.Store(linkProtocolV2)
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV2)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 
 	for _, key := range []fwkdl.StateKey{"", "inflight", "prefix/window/long-key"} {
@@ -734,8 +754,8 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 		require.Empty(t, failures)
 
 		gotEndpoints := map[string]int{}
-		for len(link.v2Queue) > 0 {
-			frame := <-link.v2Queue
+		for len(q.ch) > 0 {
+			frame := <-q.ch
 			assert.LessOrEqual(t, len(frame), limit)
 			var req v2pb.SyncRequest
 			require.NoError(t, proto.Unmarshal(frame, &req))
@@ -751,6 +771,6 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 			assert.Equal(t, len(frame), v2SnapshotFrameSize(snapSize))
 		}
 		assert.Len(t, gotEndpoints, len(values))
-		link.v2QueuedBytes.Store(0)
+		q.bytes.Store(0)
 	}
 }

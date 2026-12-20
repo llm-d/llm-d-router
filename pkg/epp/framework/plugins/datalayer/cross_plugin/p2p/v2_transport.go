@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"slices"
 	"time"
 
@@ -137,6 +136,7 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 	if err := s.activateStreamPeer(replicaID, podName, streamSeq, time.Now()); err != nil {
 		return err
 	}
+	defer s.releaseStreamPeer(replicaID)
 	if err := stream.Send(&v2pb.SyncResponse{
 		Body: &v2pb.SyncResponse_HelloAck{
 			HelloAck: &v2pb.HelloAck{
@@ -156,26 +156,42 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 		}
 		switch body := req.GetBody().(type) {
 		case *v2pb.SyncRequest_Heartbeat:
-			if !s.applyFromStream(heartbeatKey, replicaID, podName, nil, nil, streamSeq, time.Now()) {
+			if !s.applySnapshotV2(heartbeatKey, replicaID, podName, nil, nil, streamSeq, time.Now()) {
 				return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 			}
 		case *v2pb.SyncRequest_Snapshot:
 			snap := body.Snapshot
-			var values iter.Seq2[string, []byte]
-			if rawValues := snap.GetValues(); len(rawValues) > 0 {
-				values = func(yield func(string, []byte) bool) {
-					for _, ev := range rawValues {
-						if !yield(ev.GetEndpointId(), ev.GetPayload()) {
-							return
-						}
-					}
-				}
-			}
-			if !s.applyFromStream(fwkdl.StateKey(snap.GetStateKey()), replicaID, podName, values, snap.GetDeleted(), streamSeq, time.Now()) {
+			if !s.applySnapshotV2(fwkdl.StateKey(snap.GetStateKey()), replicaID, podName, snap.GetValues(), snap.GetDeleted(), streamSeq, time.Now()) {
 				return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 			}
 		}
 	}
+}
+
+func (s *P2PSyncer) applySnapshotV2(
+	key fwkdl.StateKey,
+	replica, pod string,
+	values []*v2pb.EndpointValue,
+	deleted []string,
+	streamSeq uint64,
+	now time.Time,
+) bool {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	accepted, active, _ := s.acceptPeerStreamLocked(replica, pod, streamSeq, false, now)
+	if !accepted || !active {
+		return active
+	}
+	ks := s.specs[key]
+	if ks == nil || (len(values) == 0 && len(deleted) == 0) {
+		return true
+	}
+	byEndpoint := s.ensureReceivedLocked(key)
+	for _, ev := range values {
+		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
+	}
+	s.applyDeletesLocked(key, replica, byEndpoint, deleted)
+	return true
 }
 
 func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse], timeout time.Duration) (*v2pb.SyncRequest, error) {
@@ -201,54 +217,43 @@ func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResp
 }
 
 // activateStreamPeer registers a v2 peer stream as the active stream for
-// replicaID, rejecting peers past maxPeers and closing superseded streams.
+// replicaID, rejecting peers past maxPeers and superseded streams.
 func (s *P2PSyncer) activateStreamPeer(replicaID, pod string, streamSeq uint64, now time.Time) error {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	peer, ok := s.peers[replicaID]
-	if !ok {
-		if len(s.peers) >= maxPeers {
-			s.peerLimitLog.Do(func() {
-				ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("more than %d peer replicas", maxPeers),
-					"p2p-syncer: dropped a message", "pod", pod, "replica", replicaID)
-			})
-			return status.Errorf(codes.ResourceExhausted, "p2p-syncer: more than %d peer replicas", maxPeers)
-		}
-		peer = &peerState{pod: pod}
-		s.peers[replicaID] = peer
-		s.newPeerLog.Do(func() {
-			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: receiving from peer", "pod", pod, "replica", replicaID)
-		})
-	}
-	if streamSeq < peer.activeStream {
+	accepted, active, _ := s.acceptPeerStreamLocked(replicaID, pod, streamSeq, true, now)
+	if !active {
 		return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 	}
-	peer.activeStream = streamSeq
-	peer.pod = pod
-	peer.heardAt = now
+	if !accepted {
+		return status.Errorf(codes.ResourceExhausted, "p2p-syncer: more than %d peer replicas", maxPeers)
+	}
 	return nil
 }
 
 func (s *P2PSyncer) runPeerStream(ctx context.Context, link *peerLink) error {
 	if s.protocolVersion != protocolVersionV2 {
-		link.protocol.Store(linkProtocolV1)
-		return s.stream(ctx, link)
+		q := link.queue.Load()
+		if q == nil || q.protocol != linkProtocolV1 {
+			q = link.setProtocol(linkProtocolV1)
+		}
+		return s.stream(ctx, link, q)
 	}
-	link.protocol.Store(linkProtocolV2)
-	link.drainV1()
-	err := s.streamV2(ctx, link)
+	q := link.queue.Load()
+	if q == nil || q.protocol != linkProtocolV2 {
+		q = link.setProtocol(linkProtocolV2)
+	}
+	err := s.streamV2(ctx, link, q)
 	if !errors.Is(err, errV2Unsupported) {
 		return err
 	}
 	link.v2FallbackLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer does not support v2, falling back to v1", "peer", link.id.String())
 	})
-	link.protocol.Store(linkProtocolV1)
-	link.drainV2()
-	return s.stream(ctx, link)
+	return s.stream(ctx, link, link.setProtocol(linkProtocolV1))
 }
 
-func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
+func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink, q *linkQueue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := v2pb.NewPeerSyncClient(link.conn).Sync(ctx,
@@ -333,8 +338,8 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 			return ctx.Err()
 		case err := <-ended:
 			return fmt.Errorf("v2 stream ended: %w", err)
-		case frame := <-link.v2Queue:
-			link.v2QueuedBytes.Add(-int64(len(frame)))
+		case frame := <-q.ch:
+			q.bytes.Add(-int64(len(frame)))
 			if int64(len(frame)) > negotiated {
 				continue
 			}
@@ -345,54 +350,25 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 	}
 }
 
-func (l *peerLink) drainV1() {
-	if l.queue == nil {
-		return
-	}
-	for {
-		select {
-		case msg := <-l.queue:
-			l.queuedBytes.Add(-int64(len(msg)))
-		default:
-			return
-		}
-	}
-}
-
-func (l *peerLink) drainV2() {
-	if l.v2Queue == nil {
-		return
-	}
-	for {
-		select {
-		case frame := <-l.v2Queue:
-			l.v2QueuedBytes.Add(-int64(len(frame)))
-		default:
-			return
-		}
-	}
-}
-
-func (s *P2PSyncer) hasV1Link() bool {
+func (s *P2PSyncer) linkProtocols() (hasV1, hasV2 bool, v2Limit int) {
+	v2Limit = maxV2MessageBytes
 	for _, link := range *s.linkList.Load() {
-		if link.protocol.Load() == linkProtocolV1 {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *P2PSyncer) v2MaxFrameBytes() int {
-	limit := maxV2MessageBytes
-	for _, link := range *s.linkList.Load() {
-		if link.protocol.Load() != linkProtocolV2 {
+		q := link.queue.Load()
+		if q == nil {
 			continue
 		}
-		if peerLimit := int(link.v2MaxFrame.Load()); peerLimit >= minV2FrameBytes && peerLimit < limit {
-			limit = peerLimit
+		if q.protocol == linkProtocolV1 {
+			hasV1 = true
+			continue
+		}
+		if q.protocol == linkProtocolV2 {
+			hasV2 = true
+			if peerLimit := int(link.v2MaxFrame.Load()); peerLimit >= minV2FrameBytes && peerLimit < v2Limit {
+				v2Limit = peerLimit
+			}
 		}
 	}
-	return limit
+	return hasV1, hasV2, v2Limit
 }
 
 // sendValuesV2 delivers values to v2 peers under the negotiated v2 frame limit,
@@ -400,12 +376,17 @@ func (s *P2PSyncer) v2MaxFrameBytes() int {
 // v2 peers so callers can keep recording v2-valid values even when a v1 peer
 // cannot accept an oversized entry; all v1 errors are still reported in failures.
 func (s *P2PSyncer) sendValuesV2(key fwkdl.StateKey, values map[string][]byte, failures map[string]error) map[string]error {
+	hasV1, hasV2, v2Limit := s.linkProtocols()
 	v2Failures := make(map[string]error)
-	s.packAndEnqueueV2(key, values, s.v2MaxFrameBytes(), v2Failures)
+	if hasV2 {
+		s.packAndEnqueueV2(key, values, v2Limit, v2Failures)
+	} else {
+		validateV2Sizes(key, values, v2Limit, v2Failures)
+	}
 	for endpointID, err := range v2Failures {
 		failures[endpointID] = err
 	}
-	if s.hasV1Link() {
+	if hasV1 {
 		v1Failures := make(map[string]error)
 		s.sendValues(key, values, v1Failures)
 		for endpointID, err := range v1Failures {
@@ -436,6 +417,18 @@ func v2SnapshotFrameSize(snapshotSize int) int {
 
 func v2EndpointEntrySize(ev *v2pb.EndpointValue) int {
 	return protowire.SizeTag(2) + protowire.SizeBytes(proto.Size(ev))
+}
+
+func validateV2Sizes(key fwkdl.StateKey, values map[string][]byte, limit int, failures map[string]error) {
+	baseSize := v2SnapshotBaseSize(string(key))
+	var ev v2pb.EndpointValue
+	for endpointID, data := range values {
+		ev.EndpointId = endpointID
+		ev.Payload = data
+		if singleSize := v2SnapshotFrameSize(baseSize + v2EndpointEntrySize(&ev)); singleSize > limit {
+			failures[endpointID] = fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, singleSize, limit)
+		}
+	}
 }
 
 func (s *P2PSyncer) packAndEnqueueV2(key fwkdl.StateKey, values map[string][]byte, limit int, failures map[string]error) {
@@ -496,42 +489,28 @@ func (s *P2PSyncer) marshalAndEnqueueV2(req *v2pb.SyncRequest) error {
 }
 
 func (s *P2PSyncer) enqueueV2(frame []byte) {
-	s.lastSend.Store(time.Now().UnixNano())
-	size := int64(len(frame))
-	for _, link := range *s.linkList.Load() {
-		if link.protocol.Load() != linkProtocolV2 || link.v2Queue == nil {
-			continue
-		}
-		if link.v2QueuedBytes.Add(size) > maxV2QueuedBytes {
-			link.v2QueuedBytes.Add(-size)
-			s.logQueueFull(link)
-			continue
-		}
-		select {
-		case link.v2Queue <- frame:
-		default:
-			link.v2QueuedBytes.Add(-size)
-			s.logQueueFull(link)
-		}
-	}
+	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, frame)
 }
 
 func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error {
 	if s.protocolVersion != protocolVersionV2 {
 		return s.broadcast(key, envelope{Deleted: []string{endpointID}})
 	}
-	req := &v2pb.SyncRequest{
-		Body: &v2pb.SyncRequest_Snapshot{
-			Snapshot: &v2pb.SnapshotBatch{
-				StateKey: string(key),
-				Deleted:  []string{endpointID},
+	hasV1, hasV2, _ := s.linkProtocols()
+	if hasV2 {
+		req := &v2pb.SyncRequest{
+			Body: &v2pb.SyncRequest_Snapshot{
+				Snapshot: &v2pb.SnapshotBatch{
+					StateKey: string(key),
+					Deleted:  []string{endpointID},
+				},
 			},
-		},
+		}
+		if err := s.marshalAndEnqueueV2(req); err != nil {
+			return err
+		}
 	}
-	if err := s.marshalAndEnqueueV2(req); err != nil {
-		return err
-	}
-	if s.hasV1Link() {
+	if hasV1 {
 		return s.broadcast(key, envelope{Deleted: []string{endpointID}})
 	}
 	return nil
@@ -542,8 +521,11 @@ func (s *P2PSyncer) sendHeartbeat() {
 		_ = s.broadcast(heartbeatKey, envelope{})
 		return
 	}
-	_ = s.marshalAndEnqueueV2(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Heartbeat{Heartbeat: &v2pb.Heartbeat{}}})
-	if s.hasV1Link() {
+	hasV1, hasV2, _ := s.linkProtocols()
+	if hasV2 {
+		_ = s.marshalAndEnqueueV2(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Heartbeat{Heartbeat: &v2pb.Heartbeat{}}})
+	}
+	if hasV1 {
 		_ = s.broadcast(heartbeatKey, envelope{})
 	}
 }
