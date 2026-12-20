@@ -376,6 +376,7 @@ OOM kills during large or concurrent uploads.
 | `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
 | `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
+| `router.callerAuth.secretName` | Existing Secret whose key `secret` holds the shared key for Coordinator calls. Empty mounts no Secret. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.flags` | Map of command-line flags passed directly to the EPP binary. | `{}` |
 | `router.epp.nodeSelector` | Node selector for EPP pods. | `{}` |
 | `router.epp.affinity` | Affinity rules for EPP pods. | `{}` |
@@ -723,7 +724,23 @@ A pool whose only parser is `passthrough-parser` has no claimed method. The char
 
 The Coordinator writes KV transfer fields into the requests that it sends through the gateway. An EPP drops these fields by default, because a client can also send them.
 
-To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
+To keep the fields of Coordinator requests and still sanitize direct clients, create a Secret whose key `secret` holds a shared key, and name it in `router.callerAuth.secretName`:
+
+```sh
+kubectl create secret generic caller-auth --from-literal=secret="$(openssl rand -hex 32)"
+```
+
+```yaml
+router:
+  callerAuth:
+    secretName: caller-auth
+```
+
+The chart mounts the key `secret` of the Secret at `/etc/llm-d/caller-auth/secret` in the EPP and sets `requestHandler.trustedCallerAuth.secretFile` in the built-in EPP configs. The value cannot be combined with `router.epp.bodyFieldsSanitizationPolicy: trustCaller`. Give the Coordinator the same key in `gateway.auth_secret_file` or `gateway.auth_secret_env` of its config. The Coordinator signs each call, and the EPP keeps the fields only on a signed call. On a call without a valid signature, the EPP removes the fields under the default `strip` policy, and the response is still `200`. With `router.epp.bodyFieldsSanitizationPolicy: reject`, the EPP returns `400` when such a call carries the fields. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.trustedCallerAuth.secretFile: /etc/llm-d/caller-auth/secret` in that config.
+
+The Secret value can hold more than one key, one on each line: the Coordinator signs with the first line, and the EPP accepts each line. The EPP and the Coordinator read the Secret at startup, so restart them after a change of the Secret.
+
+When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
 
 ```yaml
 router:
