@@ -73,6 +73,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
 const (
@@ -1061,6 +1062,10 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	if !d.requestControlPlugins.propagatePriority {
 		return nil
 	}
+	// EPP owns priority here. vLLM reads this header ahead of the body field,
+	// so a client copy would override it, including on routes where the parser
+	// leaves the body unchanged.
+	delete(reqCtx.Request.Headers, requtil.VllmPriorityHeader)
 	rewriter, ok := reqCtx.Parser.(fwkrh.PriorityRewriter)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("parser does not implement PriorityRewriter, skipping priority rewrite")
