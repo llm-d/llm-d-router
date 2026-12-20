@@ -38,6 +38,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -57,6 +58,11 @@ const defaultStepTimeout = time.Second
 // unfiltered fallback after returning an empty 200 payload for a filtered
 // query, before re-probing with extra query parameters.
 const filterFallbackReprobeInterval = 5 * time.Minute
+
+// authFailureLogInterval bounds the log of polls rejected with 401 or 403 to
+// one line per interval per source. A rejected credential fails every poll of
+// every endpoint, and the poll error counter carries the per-poll signal.
+const authFailureLogInterval = time.Minute
 
 // HTTPDataSource is a typed polling dispatcher. T is the data type the source
 // produces; bound extractors must implement Extractor[PollInput[T]].
@@ -118,6 +124,8 @@ type HTTPDataSource[T any] struct {
 	// shared, when set, lets endpoints that resolve to the same URL share one
 	// fetch per TTL (see WithSharedScrape).
 	shared *sharedScrape
+
+	authFailureLog rate.Sometimes
 }
 
 // TLSOptions configures the https transport. The zero value verifies the target
@@ -159,6 +167,7 @@ type options struct {
 	pathsLabel             string
 	merge                  func(parts []any, paths []string) any
 	sharedScrapeTTL        time.Duration
+	authorization          string
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -197,6 +206,13 @@ func WithInterval(d time.Duration) Option {
 // dialing directly.
 func WithProxyURL(proxyURL *url.URL) Option {
 	return func(o *options) { o.proxyURL = proxyURL }
+}
+
+// WithAuthorization sends value as the Authorization header of every request,
+// for example "Bearer <token>" for a model server started with --api-key. An
+// empty value sends no header.
+func WithAuthorization(value string) Option {
+	return func(o *options) { o.authorization = value }
 }
 
 // ParseProxyURLOption parses a proxy URL from plugin parameters and returns a
@@ -372,6 +388,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 				return http.ErrUseLastResponse
 			},
 		},
+		authorization: cfg.authorization,
 	}
 	var watcher *certwatcher.CertWatcher
 	if scheme == "https" || cfg.proxyURL != nil {
@@ -416,6 +433,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		pathsLabel:             cfg.pathsLabel,
 		merge:                  cfg.merge,
 		shared:                 newSharedScrapeOrNil(cfg.sharedScrapeTTL),
+		authFailureLog:         rate.Sometimes{Interval: authFailureLogInterval},
 	}, nil
 }
 
@@ -735,6 +753,12 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 	data, scrapeTime, err := s.poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {
+		var status *statusError
+		if errors.As(err, &status) && (status.code == http.StatusUnauthorized || status.code == http.StatusForbidden) {
+			s.authFailureLog.Do(func() {
+				log.FromContext(ctx).Error(err, "endpoint rejected the poll; check the source's credentials", "source", s.typedName)
+			})
+		}
 		return err
 	}
 	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}

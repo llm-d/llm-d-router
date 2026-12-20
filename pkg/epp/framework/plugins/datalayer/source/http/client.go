@@ -77,6 +77,8 @@ var (
 
 type client struct {
 	http.Client
+	// authorization, when non-empty, is sent as the Authorization header.
+	authorization string
 }
 
 func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
@@ -84,6 +86,9 @@ func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
+	}
+	if cl.authorization != "" {
+		req.Header.Set("Authorization", cl.authorization)
 	}
 	resp, err := cl.Do(req) //#nosec -- target URL is constructed from operator endpoint metadata
 	if err != nil {

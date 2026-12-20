@@ -53,6 +53,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -345,7 +346,7 @@ func TestProduce_ChatCompletionsVLLMHTTPUsesRawPayload(t *testing.T) {
 }
 
 func TestProduce_VLLMHTTPForwardsAuthorization(t *testing.T) {
-	t.Setenv(vllmAPIKeyEnvVar, "warmup-secret")
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "warmup-secret")
 	srv, cap := httpFixture(t,
 		[]renderResponse{{TokenIDs: []uint32{1}}}, renderResponse{TokenIDs: []uint32{2}})
 	defer srv.Close()
@@ -424,12 +425,12 @@ func TestRenderBackend_WarmupUsesAPIKeyEnv(t *testing.T) {
 		[]renderResponse{{TokenIDs: []uint32{1}}}, renderResponse{TokenIDs: []uint32{2}})
 	defer srv.Close()
 
-	t.Setenv(vllmAPIKeyEnvVar, "warmup-secret")
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "warmup-secret")
 	r := newHTTPRenderer(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), warmupRetryInterval/2)
 	defer cancel()
-	renderBackend{tk: r, warmupAuth: vllmWarmupAuthHeader()}.warmup(ctx) // wired as in NewPlugin
+	renderBackend{tk: r, warmupAuth: reqcommon.VLLMAPIKeyAuthorization()}.warmup(ctx) // wired as in NewPlugin
 
 	assert.Equal(t, "Bearer warmup-secret", cap.chatAuth)
 	assert.NoError(t, ctx.Err(), "warmup must succeed and return before the retry interval")
