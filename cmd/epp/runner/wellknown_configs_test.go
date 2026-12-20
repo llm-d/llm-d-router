@@ -22,13 +22,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
 // validateConfigText runs the in-process EPP runner config validation path
 // (phase-one parse, plugin instantiation, auto-created producers, dependency
 // ordering, and data-layer wiring) without starting envtest or any network servers.
-func validateConfigText(t *testing.T, configText string) *Runner {
+func validateConfigText(t *testing.T, configText string) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -42,7 +43,6 @@ func validateConfigText(t *testing.T, configText string) *Runner {
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	require.NoError(t, err)
 	require.NoError(t, r.validateConfig(ctx, opts, rawConfig))
-	return r
 }
 
 // wellKnownConfigs are configs in the llm-d well-lit path guides.
@@ -431,12 +431,20 @@ schedulingProfiles:
 func TestWellKnownConfigs(t *testing.T) {
 	for _, tc := range wellKnownConfigs {
 		t.Run(tc.name, func(t *testing.T) {
-			r := validateConfigText(t, tc.yaml)
+			validateConfigText(t, tc.yaml)
 
-			t.Logf("All plugins: %v", r.PluginHandle.GetAllPluginsWithNames())
-			// Validate that the expected plugins exist in r.PluginHandle.
+			opts := runserver.NewOptions()
+			opts.ConfigText = tc.yaml
+			opts.PoolName = "epp"
+			opts.AllowExperimentalPlugins = true
+			eng, err := engine.New(t.Context(), opts.Config)
+			require.NoError(t, err)
+
+			handle := eng.PluginHandle()
+			t.Logf("All plugins: %v", handle.GetAllPluginsWithNames())
+			// Validate that the expected plugins exist in handle.
 			for _, expectedPlugin := range tc.expectedPlugins {
-				p := r.PluginHandle.Plugin(expectedPlugin.Name)
+				p := handle.Plugin(expectedPlugin.Name)
 				if p == nil {
 					t.Errorf("Expected plugin %q of type %q was not instantiated", expectedPlugin.Name, expectedPlugin.Type)
 					continue

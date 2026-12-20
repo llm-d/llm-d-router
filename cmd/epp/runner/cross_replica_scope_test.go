@@ -86,9 +86,17 @@ flowControl:
   - priority: 0
 `, syncerType, syncerType)
 
-	eng, err := engine.New(t.Context(), opts.Config)
+	disc := &readyDiscovery{ready: make(chan struct{})}
+	close(disc.ready)
+	eng, err := engine.New(t.Context(), opts.Config, engine.WithEndpointDiscovery(disc))
 	require.NoError(t, err)
-	eng.StartCrossReplicaPublisher()
+	startCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- eng.Start(startCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
 
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("flowcontrol-priorityband-demand:test-ns/"+testPoolName, "0")

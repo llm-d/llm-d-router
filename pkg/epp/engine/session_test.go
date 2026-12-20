@@ -19,16 +19,22 @@ package engine
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -61,8 +67,9 @@ func (*noopDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata { return nil }
 
 type hookDirector struct {
 	noopDirector
-	onRequest      func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
-	onResponseBody func(reqCtx *requestcontrol.RequestContext, endOfStream bool)
+	onRequest        func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
+	onResponseHeader func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
+	onResponseBody   func(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool)
 }
 
 func (d *hookDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
@@ -74,9 +81,16 @@ func (d *hookDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol
 	return reqCtx, nil
 }
 
-func (d *hookDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+func (d *hookDirector) HandleResponseHeader(ctx context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	if d.onResponseHeader != nil {
+		d.onResponseHeader(ctx, reqCtx)
+	}
+	return reqCtx
+}
+
+func (d *hookDirector) HandleResponseBody(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if d.onResponseBody != nil {
-		d.onResponseBody(reqCtx, endOfStream)
+		d.onResponseBody(ctx, reqCtx, endOfStream)
 	}
 	return reqCtx
 }
@@ -127,7 +141,7 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 						_ = evictor.Evict(ctx, item)
 					}
 				},
-				onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+				onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 					gotCause = reqCtx.TerminationCause
 				},
 			}
@@ -235,6 +249,89 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		assert.Nil(t, sess.EvictionReply())
 		sess.Close(ctx)
 	})
+
+	t.Run("eviction_after_skipped_response_dispatch", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		registry := eviction.NewEvictionRegistry()
+		evictor := eviction.NewImmediateResponseEvictor()
+		evictor.SetRegistry(registry)
+		lookup := &countingEvictionLookup{EvictionLookup: registry}
+
+		var item *fwkfc.EvictionItem
+		var gotCause fwkrh.TerminationCause
+		var sawSkip bool
+		director := &hookDirector{
+			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+				sawSkip = reqCtx.SkipResponseProcessing
+				ch := make(chan struct{})
+				registry.Register(reqCtx.Request.ID, ch)
+				item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
+			},
+			onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
+				gotCause = reqCtx.TerminationCause
+			},
+		}
+		sess := NewSession(ctx, SessionDeps{
+			Director:       director,
+			ParserRegistry: newTestParserRegistry(),
+			EvictionLookup: lookup,
+		})
+		path := reqcommon.PathCompletions + "/render"
+		_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+			Method:  http.MethodPost,
+			Path:    path,
+			HasBody: true,
+		})
+		require.NoError(t, err)
+		decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+		require.NoError(t, err)
+		require.True(t, decision.SkipResponseProcessing)
+		assert.True(t, sawSkip)
+		require.NotNil(t, item)
+		assert.Equal(t, int32(1), lookup.deregisterCalls.Load())
+
+		require.NoError(t, evictor.Evict(ctx, item))
+		// OnRequestBody skips BindCancel, so eviction leaves the session context open.
+		assert.NoError(t, sess.Context().Err())
+		assert.Nil(t, sess.EvictionReply())
+		assert.False(t, sess.evicted)
+		assert.Empty(t, sess.responseStatusCode)
+
+		sess.Close(ctx)
+		assert.Equal(t, fwkrh.TerminationCauseNotObserved, gotCause)
+		assert.Empty(t, sess.responseStatusCode)
+		// Close skips Deregister because evictionBound stays false.
+		assert.Equal(t, int32(1), lookup.deregisterCalls.Load())
+	})
+
+	t.Run("eviction_with_cancelled_context_when_response_skipped", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		var gotCause fwkrh.TerminationCause
+		sess := NewSession(ctx, SessionDeps{
+			Director: &hookDirector{
+				onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
+					gotCause = reqCtx.TerminationCause
+				},
+			},
+			EvictionLookup: eviction.NewEvictionRegistry(),
+		})
+		// No normal session lifecycle combines responseProcessingSkipped with
+		// errEvicted. Set unexported fields to pin the defensive guard in
+		// EvictionReply.
+		sess.TargetPod = &fwkdl.EndpointMetadata{}
+		sess.responseProcessingSkipped = true
+		sess.cancelOnEviction()
+
+		assert.Nil(t, sess.EvictionReply())
+		assert.False(t, sess.evicted)
+		assert.Empty(t, sess.responseStatusCode)
+
+		sess.Close(ctx)
+		assert.Equal(t, fwkrh.TerminationCauseNotObserved, gotCause)
+		assert.Empty(t, sess.responseStatusCode)
+	})
 }
 
 func TestSessionClose_IdempotentAndCancelsContext(t *testing.T) {
@@ -243,7 +340,7 @@ func TestSessionClose_IdempotentAndCancelsContext(t *testing.T) {
 	registry := &countingEvictionLookup{EvictionLookup: eviction.NewEvictionRegistry()}
 	var cleanupCalls atomic.Int32
 	director := &hookDirector{
-		onResponseBody: func(_ *requestcontrol.RequestContext, endOfStream bool) {
+		onResponseBody: func(_ context.Context, _ *requestcontrol.RequestContext, endOfStream bool) {
 			if endOfStream {
 				cleanupCalls.Add(1)
 			}
@@ -442,7 +539,7 @@ func TestSession_SingleChunkLeavesITLObserverNil(t *testing.T) {
 	sess.ModelServerStreaming = true
 	sess.Request.Headers = map[string]string{":path": reqcommon.PathChatCompletions}
 	sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
-	sess.HandleResponseBody(ctx, []byte("data: [DONE]\n\n"), true)
+	sess.handleResponseBody(ctx, []byte("data: [DONE]\n\n"), true)
 	assert.Nil(t, sess.itlObserver)
 }
 
@@ -527,26 +624,8 @@ func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
 
 func gatherCounter(t *testing.T, name string, labels map[string]string) float64 {
 	t.Helper()
-	families, err := ctrlmetrics.Registry.Gather()
-	require.NoError(t, err)
-	var total float64
-	for _, family := range families {
-		if family.GetName() != name {
-			continue
-		}
-		for _, m := range family.GetMetric() {
-			matched := 0
-			for _, lp := range m.GetLabel() {
-				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
-					matched++
-				}
-			}
-			if matched == len(labels) {
-				total += m.GetCounter().GetValue()
-			}
-		}
-	}
-	return total
+	val, _ := gatherMetric(t, name, labels)
+	return val
 }
 
 func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {
@@ -564,7 +643,7 @@ func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {
 			registry.Register(reqCtx.Request.ID, ch)
 			_ = evictor.Evict(ctx, &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch})
 		},
-		onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+		onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 			gotCause = reqCtx.TerminationCause
 		},
 	}
@@ -586,6 +665,8 @@ func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {
 	decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
 	require.NoError(t, err)
 	require.True(t, decision.SkipResponseProcessing)
+	assert.NoError(t, sess.Context().Err())
+	assert.Nil(t, sess.EvictionReply())
 
 	sess.Close(ctx)
 	assert.Equal(t, fwkrh.TerminationCauseNotObserved, gotCause)
@@ -617,7 +698,7 @@ func TestSessionClose_EvictionWithoutReplySetsResourceExhausted(t *testing.T) {
 			registry.Register(reqCtx.Request.ID, ch)
 			item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
 		},
-		onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+		onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 			gotCause = reqCtx.TerminationCause
 		},
 	}
@@ -659,10 +740,205 @@ func TestBuildRequestHeaderMutations_MixedCaseSetHeaderNotRemoved(t *testing.T) 
 		"x-custom": "v1",
 	}
 
-	mut := sess.BuildRequestHeaderMutations(t.Context(), inbound, nil)
+	mut := sess.buildRequestHeaderMutations(t.Context(), inbound, nil)
 	assert.Equal(t, "10.0.0.9:8000", mut.Set["X-Prefiller-Host-Port"])
 	assert.Equal(t, "128", mut.Set["Content-Length"])
 	assert.Equal(t, "v2", mut.Set["X-Custom"])
 	assert.NotContains(t, mut.Remove, "x-prefiller-host-port")
 	assert.NotContains(t, mut.Remove, "x-custom")
+}
+
+type cloningDirector struct{}
+
+func (*cloningDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	cloned := *reqCtx
+	cloned.TargetEndpoint = "10.0.0.42:8000"
+	cloned.TargetModelName = "cloned-model"
+	return &cloned, nil
+}
+
+func (*cloningDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	cloned := *reqCtx
+	headers := make(map[string]string, len(reqCtx.Response.Headers)+1)
+	for k, v := range reqCtx.Response.Headers {
+		headers[k] = v
+	}
+	headers["x-cloned-response"] = "yes"
+	respCopy := *reqCtx.Response
+	respCopy.Headers = headers
+	cloned.Response = &respCopy
+	return &cloned
+}
+
+func (*cloningDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	cloned := *reqCtx
+	if endOfStream {
+		cloned.TargetModelName = "cloned-final-model"
+	}
+	return &cloned
+}
+
+func (*cloningDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata { return nil }
+
+func TestSession_DirectorReturningNewRequestContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &cloningDirector{},
+		ParserRegistry: newTestParserRegistry(),
+	})
+	action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method:  http.MethodPost,
+		Path:    reqcommon.PathCompletions,
+		Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	require.True(t, action.NeedBody)
+
+	decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"orig","prompt":"hi"}`), nil)
+	require.NoError(t, err)
+	require.Len(t, decision.Targets, 1)
+	assert.Equal(t, "10.0.0.42:8000", decision.Targets[0].HostPort)
+	assert.Equal(t, "cloned-model", sess.TargetModelName)
+
+	respAction := sess.OnResponseHeaders(sess.CallContext(), ResponseHeadersInput{
+		StatusCode: http.StatusOK,
+		Headers:    map[string]string{":status": "200", "content-type": "application/json"},
+	})
+	assert.Equal(t, "yes", respAction.Mutations.Set["x-cloned-response"])
+
+	sess.OnResponseBodyChunk(sess.CallContext(), []byte(`{"id":"1"}`), true)
+	assert.Equal(t, "cloned-final-model", sess.TargetModelName)
+}
+
+func TestSessionCallContext_Propagation(t *testing.T) {
+	type markerKey struct{}
+	prevProvider := otel.GetTracerProvider()
+	sessionTracerCache.Store(nil)
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+		otel.SetTracerProvider(prevProvider)
+		sessionTracerCache.Store(nil)
+	})
+
+	type observedContext struct {
+		marker      string
+		spanCtx     trace.SpanContext
+		attrID      string
+		attrSource  string
+		hasAttr     bool
+		loggedReqID bool
+	}
+
+	newCase := func(t *testing.T) (context.Context, context.Context, trace.SpanContext, func(context.Context) []observedContext) {
+		t.Helper()
+		var loggedReqID atomic.Bool
+		baseLogger := funcr.New(func(_, args string) {
+			if strings.Contains(args, "req-ctx-1") {
+				loggedReqID.Store(true)
+			}
+		}, funcr.Options{})
+		origCtx := log.IntoContext(t.Context(), baseLogger)
+
+		var observed []observedContext
+		record := func(ctx context.Context) {
+			marker, _ := ctx.Value(markerKey{}).(string)
+			attrID, attrSource, hasAttr := tracing.RequestAttribution(ctx)
+			loggedReqID.Store(false)
+			log.FromContext(ctx).Info("probe")
+			observed = append(observed, observedContext{
+				marker:      marker,
+				spanCtx:     trace.SpanFromContext(ctx).SpanContext(),
+				attrID:      attrID,
+				attrSource:  attrSource,
+				hasAttr:     hasAttr,
+				loggedReqID: loggedReqID.Load(),
+			})
+		}
+
+		director := &hookDirector{
+			onRequest: func(ctx context.Context, _ *requestcontrol.RequestContext) {
+				tracing.SetRequestAttribution(ctx, "tenant-ctx", tracing.AttributionSourceHeader)
+				record(ctx)
+			},
+			onResponseHeader: func(ctx context.Context, _ *requestcontrol.RequestContext) {
+				record(ctx)
+			},
+			onResponseBody: func(ctx context.Context, _ *requestcontrol.RequestContext, _ bool) {
+				record(ctx)
+			},
+		}
+		sess := NewSession(origCtx, SessionDeps{
+			Director:       director,
+			ParserRegistry: newTestParserRegistry(),
+		})
+		t.Cleanup(func() { sess.Close(origCtx) })
+		assert.Nil(t, sess.CallContext())
+
+		_, err := sess.OnRequestHeaders(origCtx, RequestHeadersInput{
+			Method:  http.MethodPost,
+			Path:    reqcommon.PathCompletions,
+			Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-ctx-1"},
+			HasBody: true,
+		})
+		require.NoError(t, err)
+		callCtx := sess.CallContext()
+		require.NotNil(t, callCtx)
+		sessionSpan := trace.SpanFromContext(callCtx).SpanContext()
+		require.True(t, sessionSpan.IsValid())
+
+		run := func(passCtx context.Context) []observedContext {
+			t.Helper()
+			_, err := sess.OnRequestBody(passCtx, []byte(`{"model":"m","prompt":"hi"}`), nil)
+			require.NoError(t, err)
+			sess.OnResponseHeaders(passCtx, ResponseHeadersInput{StatusCode: http.StatusOK})
+			sess.OnResponseBodyChunk(passCtx, []byte(`{"choices":[]}`), true)
+			require.Len(t, observed, 3)
+			return observed
+		}
+		return origCtx, callCtx, sessionSpan, run
+	}
+
+	assertInherited := func(t *testing.T, observed []observedContext, sessionSpan trace.SpanContext, wantMarker string) {
+		t.Helper()
+		for _, got := range observed {
+			assert.Equal(t, wantMarker, got.marker)
+			assert.True(t, got.spanCtx.Equal(sessionSpan))
+			assert.True(t, got.hasAttr)
+			assert.Equal(t, "tenant-ctx", got.attrID)
+			assert.Equal(t, tracing.AttributionSourceHeader, got.attrSource)
+			assert.True(t, got.loggedReqID)
+		}
+	}
+
+	t.Run("original_context", func(t *testing.T) {
+		origCtx, _, sessionSpan, run := newCase(t)
+		assertInherited(t, run(origCtx), sessionSpan, "")
+	})
+
+	t.Run("nil_context", func(t *testing.T) {
+		_, _, sessionSpan, run := newCase(t)
+		assertInherited(t, run(nil), sessionSpan, "")
+	})
+
+	t.Run("child_of_call_context", func(t *testing.T) {
+		_, callCtx, sessionSpan, run := newCase(t)
+		assertInherited(t, run(context.WithValue(callCtx, markerKey{}, "v")), sessionSpan, "v")
+	})
+
+	t.Run("child_of_original_context", func(t *testing.T) {
+		origCtx, _, sessionSpan, run := newCase(t)
+		for _, got := range run(context.WithValue(origCtx, markerKey{}, "v")) {
+			assert.Equal(t, "v", got.marker)
+			assert.False(t, got.spanCtx.Equal(sessionSpan))
+			assert.False(t, got.hasAttr)
+			assert.Empty(t, got.attrID)
+			assert.Empty(t, got.attrSource)
+			assert.False(t, got.loggedReqID)
+		}
+	})
 }

@@ -242,6 +242,23 @@ func TestProducesPriorityAndTenant(t *testing.T) {
 	assert.Equal(t, map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}, p.Produces())
 }
 
+func TestDeclaredPriorities(t *testing.T) {
+	tests := []struct {
+		name string
+		mode string
+		want []int
+	}{
+		{name: "enforce-limits declares the class priorities", mode: ModeEnforceLimits, want: []int{100, 10, -10}},
+		{name: "report-only declares none", mode: ModeReportOnly, want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newTestPlugin(t, func(params *Parameters) { params.Mode = tc.mode })
+			assert.Equal(t, tc.want, p.DeclaredPriorities())
+		})
+	}
+}
+
 func TestRequestHeader_OverSizeLimitDowngradesOneClass(t *testing.T) {
 	p, _ := newTestPlugin(t, nil)
 

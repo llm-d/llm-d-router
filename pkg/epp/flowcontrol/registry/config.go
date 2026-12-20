@@ -80,7 +80,9 @@ type Config struct {
 
 	// MaxRequests defines an optional, global maximum total request count aggregated across all priority bands.
 	// The `controller.FlowController` enforces this limit in addition to per-band capacity limits.
-	// A value of 0 signifies that this global limit is ignored, and only per-band limits apply.
+	// A value of 0 signifies that this global limit follows the pool's live intake request
+	// capacity reported by the saturation detector; without a published capacity, only per-band
+	// limits apply.
 	// Optional: Defaults to 0.
 	MaxRequests uint64
 
@@ -88,15 +90,16 @@ type Config struct {
 	// It is a map keyed by Priority level, providing O(1) access and ensuring priority uniqueness by definition.
 	PriorityBands map[int]*PriorityBandConfig
 
-	// DefaultPriorityBand serves as a template for dynamically provisioning priority bands when a request arrives with a
-	// priority level that was not explicitly configured.
+	// DefaultPriorityBand is the template for priority bands that are not explicitly configured: bands the control
+	// plane provisions for InferenceObjective priorities, and bands provisioned at startup for priorities that a
+	// plugin declares (WithTemplatePriorityBand). A request at a priority with no band is not provisioned one; it
+	// falls back to priority 0.
 	// If nil, it is automatically populated with system defaults during NewConfig.
 	DefaultPriorityBand *PriorityBandConfig
 
-	// DefaultNegativePriorityBand is an optional template for dynamically provisioning priority bands when a request
-	// arrives with a priority level strictly below zero. This allows setting lower capacity limits for
-	// negative-priority traffic to designate it as sheddable (a value of 0 is treated as unset and receives the
-	// default).
+	// DefaultNegativePriorityBand is an optional template for the same bands when their priority level is strictly
+	// below zero. This allows setting lower capacity limits for negative-priority traffic to designate it as
+	// sheddable (a value of 0 is treated as unset and receives the default).
 	// If nil, negative priorities fall back to DefaultPriorityBand.
 	DefaultNegativePriorityBand *PriorityBandConfig
 
@@ -152,9 +155,11 @@ type PriorityBandConfig struct {
 	MaxBytes uint64
 
 	// MaxRequests defines the maximum total request count for this priority band.
-	// Optional: Defaults to defaultPriorityBandMaxRequests (5000). A value of 0 is treated as unset and receives
-	// the default; per-band limits are always bounded, unlike the optional global limits. To effectively remove
-	// the bound, set an explicit large value.
+	// Optional: A value of 0 is treated as unset and follows the pool's live intake request
+	// capacity reported by the saturation detector, falling back to
+	// defaultPriorityBandMaxRequests (5000) when no live capacity is published; per-band limits
+	// are always bounded, unlike the optional global limits. To effectively remove the bound,
+	// set an explicit large value.
 	MaxRequests uint64
 
 	// MaxBytesPerFlow bounds queued bytes in each flow. Zero disables the limit.
@@ -184,6 +189,8 @@ func (p *PriorityBandConfig) String() string {
 // configBuilder holds the intermediate state during NewConfig.
 type configBuilder struct {
 	config *Config
+	// templatePriorities are built from the default band templates once NewConfig has resolved them.
+	templatePriorities []int
 }
 
 // ConfigOption defines a functional option for configuring the registry.
@@ -241,6 +248,15 @@ func WithPriorityBand(band *PriorityBandConfig) ConfigOption {
 			return fmt.Errorf("duplicate priority level %d", band.Priority)
 		}
 		b.config.PriorityBands[band.Priority] = band
+		return nil
+	}
+}
+
+// WithTemplatePriorityBand provisions a band for priority at startup, built from DefaultPriorityBand or, for a
+// negative priority, DefaultNegativePriorityBand. A band configured through WithPriorityBand takes precedence.
+func WithTemplatePriorityBand(priority int) ConfigOption {
+	return func(b *configBuilder) error {
+		b.templatePriorities = append(b.templatePriorities, priority)
 		return nil
 	}
 }
@@ -383,6 +399,15 @@ func NewConfig(defaults PriorityBandPolicyDefaults, opts ...ConfigOption) (*Conf
 		}
 	}
 
+	for _, priority := range builder.templatePriorities {
+		if _, exists := builder.config.PriorityBands[priority]; exists {
+			continue
+		}
+		band := clonePriorityBandConfig(builder.config.bandTemplate(priority))
+		band.Priority = priority
+		builder.config.PriorityBands[priority] = band
+	}
+
 	// Ensure priority 0 is always provisioned. It is the fallback band for unmatched requests
 	// and the demotion target in withConnectionWithDemotion.
 	if _, exists := builder.config.PriorityBands[0]; !exists {
@@ -435,9 +460,6 @@ func (p *PriorityBandConfig) applyDefaults(defaults PriorityBandPolicyDefaults) 
 	}
 	if p.MaxBytes == 0 {
 		p.MaxBytes = defaultPriorityBandMaxBytes
-	}
-	if p.MaxRequests == 0 {
-		p.MaxRequests = defaultPriorityBandMaxRequests
 	}
 	if p.FairnessPolicy == nil {
 		if defaults.FairnessPolicy == nil {
@@ -497,6 +519,14 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// bandTemplate returns the template for a band at priority that is not explicitly configured.
+func (c *Config) bandTemplate(priority int) *PriorityBandConfig {
+	if priority < 0 && c.DefaultNegativePriorityBand != nil {
+		return c.DefaultNegativePriorityBand
+	}
+	return c.DefaultPriorityBand
 }
 
 // Clone creates a deep copy of the Config.

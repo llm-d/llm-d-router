@@ -121,13 +121,14 @@ featureGates:
 
 			dlRuntime := datalayer.NewRuntime(cfg.RefreshMetricsInterval)
 			ds := datastore.NewDatastore(ctx, dlRuntime)
-			eppConfig, _, _, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, cfg.RefreshMetricsInterval, nil, nil)
+			eppConfig, handle, _, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, cfg.RefreshMetricsInterval, nil, nil)
 			require.NoError(t, err)
 
 			endpointCandidates := contracts.EndpointCandidates(
 				requestcontrol.NewDatastoreEndpointCandidates(ds))
-			admissionController, controlPlane, _, startPublisher := initAdmissionControl(
-				ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, eppConfig, endpointCandidates, "", "", logr.Discard())
+			admissionController, controlPlane, _, startPublisher, err := initAdmissionControl(
+				ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, eppConfig, handle, cfg.AllowExperimentalPlugins, endpointCandidates, "", "", logr.Discard())
+			require.NoError(t, err)
 
 			if wantEnabled {
 				require.IsType(t, &requestcontrol.FlowControlAdmissionController{}, admissionController)

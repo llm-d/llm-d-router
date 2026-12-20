@@ -58,15 +58,38 @@ The plugin config supports:
     the `# TYPE` line: a counter by its `_total` name, a histogram or summary by its base name,
     which keeps its `_bucket`, `_sum` and `_count` samples.
 -   `filterByQueryParam` (bool, default false): Appends repeated Prometheus `name[]` query
-    parameters derived from bound `FamilyReader` extractors (unioned with `families`) to each
-    scrape URL so supporting endpoints serialize only requested metrics. Note that
-    `prometheus_client` filters by sample name (gauges and `_total` counters match directly;
-    histograms/summaries also need their `_bucket`/`_sum`/`_count` sample names in `families`).
-    When an opaque extractor without `FamilyReader` is bound and `families` is empty, query
-    filtering is disabled automatically. If a filtered scrape returns an empty HTTP 200 payload
-    (for example, multiprocess Prometheus servers without `support_collectors_without_names=True`),
-    the source falls back to an unfiltered scrape and remembers that fallback per base scrape URL
-    for 5 minutes before re-probing.
+    parameters to each scrape URL so supporting endpoints serialize only the requested
+    metrics. Each endpoint's request names the families of its own engine, which
+    `core-metrics-extractor` resolves from the endpoint's engine label (`engineLabelKey`). An
+    endpoint whose label is missing, empty or not a configured engine gets the families of
+    `defaultEngine`. The `families` list and the families of other `FamilyReader` extractors
+    are included for every engine. When extractors read different engine label keys, every
+    endpoint gets the union of all declared families instead, and the families an answer must
+    carry come from the engine each reader resolves for that endpoint. Each name is also requested with
+    the `_total`, `_bucket`, `_sum` and `_count` suffixes, and a name ending in `_bucket`,
+    `_sum` or `_count` also requests its parent family with that family's `_bucket`, `_sum` and
+    `_count` samples, because `prometheus_client` filters by
+    sample name and `client_golang` by family name. The expansion creates no aliases: declare
+    a counter by its exposed `_total` name. When the configured path, its own query and the
+    encoded query together exceed 8 KiB less the request-line framing, the query is not sent
+    and that engine is scraped unfiltered, keeping the request line under NGINX's default
+    8 KiB header buffer. With `proxyURL` set, 267 bytes more are reserved for the scheme and
+    authority that an `http` scrape's absolute-form request target carries to the proxy. An
+    `https` scrape tunnels through `CONNECT` and does not need them.
+    When an opaque extractor without `FamilyReader` is bound and `families` is empty,
+    query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
+    example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
+    or, when an engine reader is bound, lacks a family whose absence fails extraction for the
+    endpoint's engine, the source retries unfiltered. Unless the unfiltered answer holds fewer of those
+    families, the source keeps it and scrapes that base URL unfiltered for 5 minutes before
+    re-probing; otherwise it keeps the filtered answer. If the unfiltered scrape fails, a filtered
+    answer holding some of the families is kept, except when the poll was cancelled or reached
+    its deadline, which fails the poll. `client_golang` releases before 1.24 ignore `name[]` and return the full response.
+    Known server limitations, with results still correct in both cases: vLLM builds that
+    ignore `name[]` on `/metrics` return the full payload, so filtering does not shrink their
+    responses ([vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140)). SGLang
+    in multiprocess mode returns an empty filtered response and is scraped unfiltered
+    ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
 
 ### Example Configuration
 

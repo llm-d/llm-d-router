@@ -21,12 +21,16 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
 - **Inflight Requests Impact**: Memory usage increases with the number of concurrent inflight requests and the output (decode) token length.
 - **Flow Control Queues**: With flow control enabled, requests that cannot dispatch
   under saturation are buffered in EPP memory, including their request bodies. The buffered volume
-  is bounded per priority band by `priorityBands[].maxRequests` (default 5000) and `maxBytes`
-  (default 1G), which `defaultPriorityBand` sets as a template for bands you do not list; budget for
-  the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses, on top
-  of the inflight-request sizing above. The global `flowControl.maxRequests` / `maxBytes` caps
-  default to unlimited, so set a global `maxBytes` under the container memory limit: at the per-band
-  default, a handful of bands clears the sizing guidance below before any band cap engages. Lower
+  is bounded per priority band by `priorityBands[].maxRequests` and `maxBytes` (default 1G). An
+  unset `maxRequests` follows the pool's live intake request capacity (scale with replicas and
+  per-pod engine limits), falling back to 5000 when no capacity is reported, and an explicit value
+  is authoritative. `defaultPriorityBand` sets both as a template for bands you do not list; budget
+  for the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses,
+  on top of the inflight-request sizing above. The global `flowControl.maxRequests` follows the same
+  live capacity when unset (unlimited when no capacity is reported), and `flowControl.maxBytes`
+  defaults to unlimited, so set a global `maxBytes` under the container memory limit: at the
+  per-band request default, a handful of bands clears the sizing guidance below before any band
+  cap engages. Lower
   these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding. A
   `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.
@@ -425,7 +429,7 @@ Priority Routing is the recommended Active-Passive configuration in standalone s
 2. **Active Health Probing**: Envoy actively probes each EPP pod's gRPC health port (`router.epp.grpcHealthPort`, 9003 by default) via gRPC health check (`grpc.health.v1.Health`), in plaintext even when ext_proc uses TLS. Unlike the ext_proc port 9002, this port reports `NOT_SERVING` while EPP drains, until its datastore is synced, and until the ext_proc server is serving. The same applies in sidecar mode and in all-active service mode; ClusterIP service mode (single-EPP or leader-elected) keeps probing port 9002 because the EPP Service exposes only that port. There the Kubernetes readiness probe only stops new connections to a draining pod; Envoy's existing HTTP/2 connection stays on it until EPP exits.
 3. **Outlier Detection Failover**: When priority routing is enabled, if a primary pod fails or crashes, Envoy's passive Outlier Detection (`connectTimeout: 0.250s`, `consecutive_local_origin_failure: 1`) detects TCP connection failure and ejects the primary host, shifting traffic to warm Priority 1 standbys in **sub-second time** (`< 1s`, `0.00s-0.08s` fail window in `1P1S` benchmarks) without lease expiration delays.
 4. **Graceful Pod Termination**: EPP pods include a native `lifecycle.preStop.sleep` hook (5 seconds) during planned deletion or rollout on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. EPP starts draining at SIGTERM: its gRPC health port reports `NOT_SERVING` while ext_proc keeps serving for `--drain-timeout`. That drain window is what Envoy uses to detect the drain and move new streams to standby endpoints, which takes up to `healthCheckInterval` x `healthCheckUnhealthyThreshold` (10s by default). Wherever Envoy health-checks the gRPC health port, the chart sets `--drain-timeout=45s` unless `router.epp.flags.drain-timeout` is set; raise it if you raise those health check values. In all-active service mode a terminating pod also leaves the headless discovery Service, and Envoy removes it at the first DNS refresh (1s) that no longer returns it, without waiting for those health checks.
-5. **Safe Failback**: When a replacement primary pod is rescheduled, the health check `healthy_threshold` requires consecutive passing health probes before Envoy restores traffic to Priority 0, ensuring the new EPP pod has finished syncing model server state and inference pools.
+5. **Rolling updates and failback**: With `podManagementPolicy: Parallel`, the [Kubernetes 1.31 controller](https://github.com/kubernetes/kubernetes/blob/v1.31.12/pkg/controller/statefulset/stateful_set_control.go#L621-L650) can replace the primary as soon as the standby is Ready, before it counts as available under `router.epp.minReadySeconds`. Envoy discovers the replacement through DNS and checks its gRPC health independently. If Envoy has no healthy EPP and `router.proxy.failOpen` is false, panic mode can send requests to a draining primary until the standby becomes healthy in Envoy.
 
 #### Helm Configuration
 

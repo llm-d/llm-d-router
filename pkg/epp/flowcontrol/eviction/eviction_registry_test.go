@@ -55,7 +55,7 @@ func TestEvictionRegistry_Deregister(t *testing.T) {
 	r.Deregister("non-existent")
 }
 
-func TestEvictionRegistry_SetAndGetReason(t *testing.T) {
+func TestEvictionRegistry_MarkEvictedAndGetReason(t *testing.T) {
 	t.Parallel()
 	r := NewEvictionRegistry()
 
@@ -64,13 +64,20 @@ func TestEvictionRegistry_SetAndGetReason(t *testing.T) {
 
 	assert.Equal(t, errcommon.RequestDroppedReason(""), r.GetReason("req-1"), "reason should be empty initially")
 
-	r.SetReason("req-1", errcommon.RequestDroppedReasonEvicted)
+	r.markEvicted("req-1", errcommon.RequestDroppedReasonEvicted, ch)
 	assert.Equal(t, errcommon.RequestDroppedReasonEvicted, r.GetReason("req-1"))
+
+	ch2 := make(chan struct{})
+	r.Register("req-2", ch2)
+	r.markEvicted("req-2", errcommon.RequestDroppedReasonEvictedPriority, ch2)
+	assert.Equal(t, errcommon.RequestDroppedReasonEvictedPriority, r.GetReason("req-2"))
 
 	assert.Equal(t, errcommon.RequestDroppedReason(""), r.GetReason("non-existent"), "GetReason for unregistered ID should return empty")
 
-	// SetReason on non-existent should not panic.
-	r.SetReason("non-existent", errcommon.RequestDroppedReasonEvicted)
+	// markEvicted on non-existent closes the channel and does not panic.
+	unregisteredCh := make(chan struct{})
+	assert.Nil(t, r.markEvicted("non-existent", errcommon.RequestDroppedReasonEvicted, unregisteredCh))
+	<-unregisteredCh
 }
 
 func TestEvictionRegistry_Concurrency(t *testing.T) {
@@ -101,7 +108,7 @@ func TestEvictionRegistry_Concurrency(t *testing.T) {
 					r.Get(reqID)
 				case 3:
 					r.Register(reqID, ch)
-					r.SetReason(reqID, errcommon.RequestDroppedReasonEvicted)
+					r.markEvicted(reqID, errcommon.RequestDroppedReasonEvicted, ch)
 					r.GetReason(reqID)
 				case 4:
 					r.GetReason(reqID)
@@ -142,7 +149,10 @@ func TestEvictionRegistry_BindCancel_BeforeAndAfterEvict(t *testing.T) {
 					sawClosed.Store(true)
 				default:
 				}
-				// Re-entering the registry from cancel must not deadlock.
+				// Re-entering the entry mutex from cancel must not deadlock.
+				var nestedCalls atomic.Int32
+				r.BindCancel("req-1", func() { nestedCalls.Add(1) })
+				assert.Equal(t, int32(1), nestedCalls.Load())
 				r.Deregister("req-1")
 			}
 

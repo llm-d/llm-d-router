@@ -21,6 +21,7 @@ import (
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -28,7 +29,6 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
-	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 func TestProcessMissingMessage(t *testing.T) {
@@ -83,8 +83,12 @@ func TestProcessOmittedFields(t *testing.T) {
 }
 
 func TestHandleNilHeaders(t *testing.T) {
-	server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
-	ctx := &RequestContext{RequestContext: requestcontrol.RequestContext{Request: &requestcontrol.Request{}, Response: &requestcontrol.Response{}}}
-	require.NoError(t, server.HandleRequestHeaders(t.Context(), ctx, nil))
-	require.Same(t, ctx, server.HandleResponseHeaders(t.Context(), ctx, nil))
+	var reqIn inboundRequest
+	reqIn.populate(nil)
+	require.Nil(t, reqIn.headers)
+
+	var respIn inboundResponse
+	meta := respIn.populate(nil, logr.Discard())
+	require.Empty(t, respIn.headers)
+	require.Empty(t, meta.grpcStatus)
 }
