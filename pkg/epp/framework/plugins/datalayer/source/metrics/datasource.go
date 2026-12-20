@@ -171,6 +171,12 @@ type FamilyReader interface {
 	MetricFamilies() []string
 }
 
+// NewFilteringParser returns a parser and an HTTP source option that filters
+// scrapes to the metric families declared by the bound extractors.
+func NewFilteringParser() (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
+	return newMetricsParser(nil)
+}
+
 // newMetricsParser returns the source's parser and the option that feeds it the bound
 // extractors. The parser keeps the configured families and those the bound extractors declare.
 // Without configured families, it parses the whole response while any bound extractor is not a
