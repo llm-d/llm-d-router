@@ -292,6 +292,7 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 
 	// Upgrade peer on the same address to a v2-capable replica; a promotes to v2.
 	upgraded := newV2Replica(t, "peer", addr)
+	upgraded.peers.set(peerOf("a", a.address()))
 	a.loads.set(testEndpointID, 5)
 	require.Eventually(t, func() bool {
 		upgraded.publish(t)
@@ -389,6 +390,7 @@ func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
 func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 	const peerReplica = "peer-same-replica-id"
 	b := newV2Replica(t, "b", "127.0.0.1:0")
+	allowLoopbackClient(t, b)
 	b.publish(t)
 
 	encodeLoad := func(n int64) []byte {
@@ -492,6 +494,7 @@ func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 
 func TestV2HandshakeRejectsMalformedAndUnsupportedHello(t *testing.T) {
 	b := newV2Replica(t, "b", "127.0.0.1:0")
+	allowLoopbackClient(t, b)
 	conn, err := grpc.NewClient(b.address(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -542,6 +545,7 @@ func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 
 	// A v2 frame larger than maxV2MessageBytes ends only its own stream.
 	b := newV2Replica(t, "b", "127.0.0.1:0")
+	allowLoopbackClient(t, b)
 	conn, err := grpc.NewClient(b.address(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxV2MessageBytes*2)),
@@ -791,6 +795,7 @@ func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newV2Replica(t, "b", "127.0.0.1:0")
+			allowLoopbackClient(t, b)
 			b.publish(t)
 
 			dial := func() *grpc.ClientConn {
@@ -880,6 +885,7 @@ func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {
 func TestClosingUnidentifiedStreamPrunesWatermark(t *testing.T) {
 	const peerReplica = "peer-pruned-watermark"
 	b := newV2Replica(t, "b", "127.0.0.1:0")
+	allowLoopbackClient(t, b)
 	b.publish(t)
 
 	dial := func() *grpc.ClientConn {
@@ -930,6 +936,7 @@ func TestClosingUnidentifiedStreamPrunesWatermark(t *testing.T) {
 
 func TestRetainedStreamWatermarksAreBounded(t *testing.T) {
 	b := newV2Replica(t, "b", "127.0.0.1:0")
+	allowLoopbackClient(t, b)
 	dial := func() *grpc.ClientConn {
 		t.Helper()
 		conn, err := grpc.NewClient(b.address(), grpc.WithTransportCredentials(insecure.NewCredentials()))
