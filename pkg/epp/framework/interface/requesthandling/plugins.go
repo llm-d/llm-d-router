@@ -151,6 +151,8 @@ type ResponseBodyProcessor interface {
 // EndOfStream callbacks. When every registered ResponseBodyProcessor returns
 // true, the director skips creating the per-request async queue and goroutine
 // on intermediate chunks and invokes plugins synchronously at EndOfStream.
+// The return value is evaluated at plugin registration time and must remain
+// constant for the lifetime of the plugin.
 type ResponseBodyEndOfStreamOnly interface {
 	ResponseBodyEndOfStreamOnly() bool
 }

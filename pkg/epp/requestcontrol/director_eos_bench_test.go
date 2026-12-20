@@ -33,7 +33,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 // eosOnlyLegacyPlugin models an EOS-only ResponseBodyProcessor BEFORE the
@@ -171,22 +170,22 @@ func BenchmarkHandleResponseBody_EOSOnly(b *testing.B) {
 				reqCtx.SchedulingRequest = &fwksched.InferenceRequest{RequestID: "bench-eos-req"}
 
 				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					for c := 0; c < chunks; c++ {
+				var iters int64
+				for b.Loop() {
+					for range chunks {
 						director.HandleResponseBody(ctx, reqCtx, false)
 					}
 					director.HandleResponseBody(ctx, reqCtx, true)
 					reqCtx.ResponseBodyStarted = false
+					iters++
 				}
-				b.StopTimer()
 
 				totalCalls := float64(chunks + 1)
-				nsPerChunk := float64(b.Elapsed().Nanoseconds()) / float64(b.N) / totalCalls
+				nsPerChunk := float64(b.Elapsed().Nanoseconds()) / float64(iters) / totalCalls
 				b.ReportMetric(nsPerChunk, "ns/chunk")
 
-				if plugin != nil && plugin.eosCount() != int64(b.N) {
-					b.Fatalf("expected %d EOS calls, got %d", b.N, plugin.eosCount())
+				if plugin != nil && plugin.eosCount() != iters {
+					b.Fatalf("expected %d EOS calls, got %d", iters, plugin.eosCount())
 				}
 			})
 		}
@@ -209,7 +208,7 @@ func BenchmarkHandleResponseBody_EOSOnlyConcurrentInFlight(b *testing.B) {
 	for _, m := range modes {
 		b.Run(fmt.Sprintf("streams=%d/%s", streams, m.name), func(b *testing.B) {
 			director, _, ctx := newEOSBenchDirector(m.mode)
-			reqCtxs := make([]*handlers.RequestContext, streams)
+			reqCtxs := make([]*RequestContext, streams)
 			for i := range reqCtxs {
 				rc := newStreamingRequestContext(fmt.Sprintf("inflight-%d", i))
 				rc.SchedulingRequest = &fwksched.InferenceRequest{RequestID: rc.Request.ID}
@@ -217,9 +216,9 @@ func BenchmarkHandleResponseBody_EOSOnlyConcurrentInFlight(b *testing.B) {
 			}
 
 			b.ReportAllocs()
-			b.ResetTimer()
 			var totalGoroutinesDelta, totalHeapDelta float64
-			for i := 0; i < b.N; i++ {
+			var iters int64
+			for b.Loop() {
 				b.StopTimer()
 				runtime.GC()
 				runtime.GC()
@@ -253,11 +252,11 @@ func BenchmarkHandleResponseBody_EOSOnlyConcurrentInFlight(b *testing.B) {
 					director.HandleResponseBody(ctx, rc, true)
 					rc.ResponseBodyStarted = false
 				}
+				iters++
 			}
-			b.StopTimer()
 
-			b.ReportMetric(totalGoroutinesDelta/float64(b.N), "goroutines_delta")
-			b.ReportMetric(totalHeapDelta/float64(b.N), "inflight_heap_B")
+			b.ReportMetric(totalGoroutinesDelta/float64(iters), "goroutines_delta")
+			b.ReportMetric(totalHeapDelta/float64(iters), "inflight_heap_B")
 		})
 	}
 }
@@ -330,6 +329,37 @@ func TestDirector_HandleResponseBody_EndOfStreamOnlySemantics(t *testing.T) {
 		}
 		if eosOnly.calls.Load() != 1 || eosOnly.eosCalls.Load() != 1 {
 			t.Fatalf("expected EOS-only plugin to receive exactly 1 call (EOS), got calls=%d eosCalls=%d",
+				eosOnly.calls.Load(), eosOnly.eosCalls.Load())
+		}
+	})
+
+	t.Run("add_plugins_and_order_plugins_recomputes_per_chunk_indices", func(t *testing.T) {
+		perChunk := newTestResponseStreaming("per-chunk-ordered")
+		eosOnly := newEOSOnlyNoopPlugin("eos-only-ordered")
+		datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{perChunk, eosOnly})
+
+		cfg := NewConfig()
+		cfg.AddPlugins(perChunk, eosOnly)
+		// Reverse order so perChunk moves from index 0 to index 1.
+		cfg.OrderPlugins([]string{eosOnly.TypedName().String(), perChunk.TypedName().String()})
+		director := NewDirectorWithConfig(nil, &mockScheduler{}, nil, nil, cfg, "")
+		ctx := newProductionLoggerContext()
+
+		reqCtx := newStreamingRequestContext("ordered-mixed-req")
+		reqCtx.SchedulingRequest = &fwksched.InferenceRequest{RequestID: "ordered-mixed-req"}
+		for range 3 {
+			director.HandleResponseBody(ctx, reqCtx, false)
+		}
+		director.HandleResponseBody(ctx, reqCtx, true)
+
+		perChunk.mu.Lock()
+		gotPerChunk := len(perChunk.respsOnStreaming)
+		perChunk.mu.Unlock()
+		if gotPerChunk != 4 {
+			t.Fatalf("expected per-chunk plugin to receive 4 calls after reorder, got %d", gotPerChunk)
+		}
+		if eosOnly.calls.Load() != 1 || eosOnly.eosCalls.Load() != 1 {
+			t.Fatalf("expected EOS-only plugin to receive 1 call after reorder, got calls=%d eosCalls=%d",
 				eosOnly.calls.Load(), eosOnly.eosCalls.Load())
 		}
 	})

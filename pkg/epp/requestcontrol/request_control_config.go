@@ -54,7 +54,7 @@ type Config struct {
 	preRequestPlugins            []fwkrh.PreRequest
 	responseReceivedPlugins      []fwkrh.ResponseHeaderProcessor
 	responseStreamingPlugins     []fwkrh.ResponseBodyProcessor
-	hasPerChunkResponseStreaming bool
+	perChunkResponseStreamingIdx []int
 
 	// propagatePriority gates whether the director injects the resolved priority
 	// into the outbound request body. Off by default so the body is untouched.
@@ -232,13 +232,12 @@ func isResponseBodyEndOfStreamOnly(p fwkrh.ResponseBodyProcessor) bool {
 }
 
 func (c *Config) refreshResponseStreamingMode() {
-	for _, p := range c.responseStreamingPlugins {
+	c.perChunkResponseStreamingIdx = c.perChunkResponseStreamingIdx[:0]
+	for i, p := range c.responseStreamingPlugins {
 		if !isResponseBodyEndOfStreamOnly(p) {
-			c.hasPerChunkResponseStreaming = true
-			return
+			c.perChunkResponseStreamingIdx = append(c.perChunkResponseStreamingIdx, i)
 		}
 	}
-	c.hasPerChunkResponseStreaming = false
 }
 
 // WithDataProducerPlugins sets the given plugins as the DataProducer plugins
@@ -297,9 +296,10 @@ func (c *Config) AddPlugins(pluginObjects ...plugin.Plugin) {
 			c.responseReceivedPlugins = append(c.responseReceivedPlugins, responseReceivedPlugin)
 		}
 		if responseStreamingPlugin, ok := plugin.(fwkrh.ResponseBodyProcessor); ok {
+			idx := len(c.responseStreamingPlugins)
 			c.responseStreamingPlugins = append(c.responseStreamingPlugins, responseStreamingPlugin)
 			if !isResponseBodyEndOfStreamOnly(responseStreamingPlugin) {
-				c.hasPerChunkResponseStreaming = true
+				c.perChunkResponseStreamingIdx = append(c.perChunkResponseStreamingIdx, idx)
 			}
 		}
 		if dataProducerPlugin, ok := plugin.(fwkrh.DataProducer); ok {
@@ -331,6 +331,7 @@ func (c *Config) OrderPlugins(sortedPluginNames []string) {
 	c.responders = orderByName(c.responders, rank)
 	c.responseReceivedPlugins = orderByName(c.responseReceivedPlugins, rank)
 	c.responseStreamingPlugins = orderByName(c.responseStreamingPlugins, rank)
+	c.refreshResponseStreamingMode()
 }
 
 // orderByName returns the plugins ordered by their rank, followed by the unranked

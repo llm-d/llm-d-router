@@ -1419,7 +1419,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 
 	startOfStream := !reqCtx.ResponseBodyStarted
 	reqCtx.ResponseBodyStarted = true
-	if !endOfStream && !d.requestControlPlugins.hasPerChunkResponseStreaming {
+	if !endOfStream && len(d.requestControlPlugins.perChunkResponseStreamingIdx) == 0 {
 		return reqCtx
 	}
 	response := &fwkrh.Response{
@@ -1444,7 +1444,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 		// Drain the async queue: close the channel and wait for the goroutine to finish
 		// processing all previously queued chunks before running the final chunk synchronously.
 		var plugins []scopedResponseStreamingPlugin
-		if d.requestControlPlugins.hasPerChunkResponseStreaming {
+		if len(d.requestControlPlugins.perChunkResponseStreamingIdx) > 0 {
 			if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
 				q := val.(*responseBodyQueue)
 				q.closeAndWait()
@@ -1821,21 +1821,30 @@ func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *f
 func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedResponseStreamingPlugin, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
 	traceEnabled := loggerTrace.Enabled()
+	if !response.EndOfStream {
+		for _, i := range d.requestControlPlugins.perChunkResponseStreamingIdx {
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], scoped[i], response, targetEndpoint)
+		}
+		return
+	}
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		if !response.EndOfStream && isResponseBodyEndOfStreamOnly(plugin) {
-			continue
-		}
-		var name fwkplugin.TypedName
-		if traceEnabled {
-			name = plugin.TypedName()
-			loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
-		}
-		before := time.Now()
-		plugin.ResponseBody(ctx, scoped[i].request, response, targetEndpoint)
-		scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
-		if traceEnabled {
-			loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
-		}
+		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, scoped[i], response, targetEndpoint)
+	}
+}
+
+func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.Logger, traceEnabled bool,
+	plugin fwkrh.ResponseBodyProcessor, scoped scopedResponseStreamingPlugin,
+	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+	var name fwkplugin.TypedName
+	if traceEnabled {
+		name = plugin.TypedName()
+		loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
+	}
+	before := time.Now()
+	plugin.ResponseBody(ctx, scoped.request, response, targetEndpoint)
+	scoped.latencyObserver.Observe(time.Since(before).Seconds())
+	if traceEnabled {
+		loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
 	}
 }
 
