@@ -5258,6 +5258,31 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		})
 	}
 
+	// The P/D sidecar writes routed_dp_rank into each leg's body itself, and a
+	// sidecar that copies the override onto prefill would send it the decode rank.
+	for _, header := range routing.HeaderNames(routing.PrefillEndpointHeader, routing.EncoderEndpointsHeader) {
+		t.Run("rank endpoint sends no SGLang override with "+header, func(t *testing.T) {
+			dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+				name: "disagg",
+				modifyFn: func(r *fwksched.InferenceRequest) {
+					r.Headers[header] = "10.0.0.9:8000"
+					r.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = "9"
+				},
+			})}
+			headers := map[string]string{}
+			reqCtx := &RequestContext{
+				Request:           &Request{Headers: headers},
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+			}
+
+			got, err := dir.prepareRequest(ctx, reqCtx, result(endpoint("pod1-rank-1", "10.0.0.1", 1, 2)))
+
+			require.NoError(t, err)
+			assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+			assert.NotContains(t, got.Request.Headers, reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
+		})
+	}
+
 	// The header mutation is built from Request.Headers, so the rank must be there
 	// when no header map exists yet, without dropping headers written by PreRequest
 	// plugins onto SchedulingRequest.Headers.

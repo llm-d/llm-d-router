@@ -290,22 +290,17 @@ func TestPrefillDataParallelRank(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := startPrefillRankTestProxy(t, tc.connector, tc.moriWriteParallel, 0)
 			resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
-				routing.PrefillEndpointHeader:                 path.prefillHostPort,
-				routing.KVCachePrefillHeader:                  prefillP2PHostPort(path.prefillHostPort),
-				routing.DataParallelRankHeader:                tc.decodeRank,
-				reqcommon.SGLangOverrideRoutedDPRankHeaderKey: tc.decodeRank,
-				routing.PrefillDataParallelRankHeader:         tc.prefillRankHeader,
+				routing.PrefillEndpointHeader:         path.prefillHostPort,
+				routing.KVCachePrefillHeader:          prefillP2PHostPort(path.prefillHostPort),
+				routing.DataParallelRankHeader:        tc.decodeRank,
+				routing.PrefillDataParallelRankHeader: tc.prefillRankHeader,
 			})
 			defer resp.Body.Close()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 
 			waitForCompletionCount(t, path.prefill, 1)
-			prefillHeaders := path.prefill.GetCompletionHeaders()[0]
-			decodeHeaders := path.decode.GetCompletionHeaders()[0]
-			require.Equal(t, tc.wantPrefillRank, prefillHeaders.Get(routing.DataParallelRankHeader))
-			require.Equal(t, tc.wantPrefillRank, prefillHeaders.Get(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
-			require.Equal(t, tc.decodeRank, decodeHeaders.Get(routing.DataParallelRankHeader))
-			require.Equal(t, tc.decodeRank, decodeHeaders.Get(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+			require.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+			require.Equal(t, tc.decodeRank, path.decode.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
 		})
 	}
 }

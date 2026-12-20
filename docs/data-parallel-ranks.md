@@ -30,7 +30,8 @@ endpoints:
 
 When the scheduler picks a rank endpoint, the EPP:
 
-- sets `x-data-parallel-rank` and `x-override-routed-dp-rank` to the endpoint's data-parallel rank, replacing any value the client or a PreRequest plugin set;
+- sets `x-data-parallel-rank` to the endpoint's data-parallel rank, replacing any value the client or a PreRequest plugin set;
+- sets `x-override-routed-dp-rank`, which SGLang's native `/generate` reads, to the same rank, unless the request goes through the P/D sidecar's prefill or encode stage, where the sidecar writes the rank into each leg's body and the EPP removes the header;
 - sends the request to that endpoint's address only, without fallback destinations, because the header applies to every destination.
 
 Requests to endpoints without ranks keep their headers and their fallbacks without ranks. The EPP drops a rank endpoint from the fallbacks of such a request, because it sets no rank for it.
