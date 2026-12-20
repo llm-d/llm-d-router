@@ -245,7 +245,8 @@ type ResponseHeaderAction struct {
 }
 
 // Session is the transport-neutral state machine for one inference request.
-// Only one goroutine may call methods on a Session at a time.
+// Only one goroutine may call methods on a Session at a time. Create one with
+// Engine.NewSession or NewSession; the zero value is not usable.
 type Session struct {
 	requestcontrol.RequestContext
 
@@ -253,7 +254,8 @@ type Session struct {
 	req  requestcontrol.Request
 	resp requestcontrol.Response
 
-	deps SessionDeps
+	// deps is shared by every Session of an Engine and is never written.
+	deps *SessionDeps
 
 	ctx         context.Context
 	cancelCause context.CancelCauseFunc
@@ -328,7 +330,16 @@ type Session struct {
 // deps.EvictionLookup is non-nil, Context is cancelled on eviction or when
 // Close runs; otherwise Context returns ctx directly to avoid per-stream
 // cancelCtx overhead.
+//
+// NewSession copies deps to the heap. On a request path use
+// Engine.NewSession, which shares the engine's copy.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
+	return newSession(ctx, &deps)
+}
+
+// newSession creates a Session that reads deps in place. The caller must not
+// change deps afterwards.
+func newSession(ctx context.Context, deps *SessionDeps) *Session {
 	sessCtx := ctx
 	var cancelCause context.CancelCauseFunc
 	if deps.EvictionLookup != nil {
