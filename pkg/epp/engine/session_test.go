@@ -289,8 +289,10 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		require.True(t, decision.SkipResponseProcessing)
 		assert.True(t, sawSkip)
 		require.NotNil(t, item)
+		assert.Equal(t, int32(1), lookup.deregisterCalls.Load())
 
 		require.NoError(t, evictor.Evict(ctx, item))
+		// OnRequestBody skips BindCancel, so eviction leaves the session context open.
 		assert.NoError(t, sess.Context().Err())
 		assert.Nil(t, sess.EvictionReply())
 		assert.False(t, sess.evicted)
@@ -299,6 +301,7 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		sess.Close(ctx)
 		assert.Equal(t, fwkrh.TerminationCauseNotObserved, gotCause)
 		assert.Empty(t, sess.responseStatusCode)
+		// Close skips Deregister because evictionBound stays false.
 		assert.Equal(t, int32(1), lookup.deregisterCalls.Load())
 	})
 
@@ -314,6 +317,9 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 			},
 			EvictionLookup: eviction.NewEvictionRegistry(),
 		})
+		// No normal session lifecycle combines responseProcessingSkipped with
+		// errEvicted. Set unexported fields to pin the defensive guard in
+		// EvictionReply.
 		sess.TargetPod = &fwkdl.EndpointMetadata{}
 		sess.responseProcessingSkipped = true
 		sess.cancelOnEviction()
@@ -819,113 +825,120 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 		sessionTracerCache.Store(nil)
 	})
 
-	tests := []struct {
-		name            string
-		mode            string
-		wantMarker      string
-		wantSessionSpan bool
-		wantAttrID      string
-		wantAttrSource  string
-		wantAttribution bool
-		wantLogReqID    bool
-	}{
-		{name: "original_context", mode: "orig", wantSessionSpan: true, wantAttrID: "tenant-ctx", wantAttrSource: tracing.AttributionSourceHeader, wantAttribution: true, wantLogReqID: true},
-		{name: "nil_context", mode: "nil", wantSessionSpan: true, wantAttrID: "tenant-ctx", wantAttrSource: tracing.AttributionSourceHeader, wantAttribution: true, wantLogReqID: true},
-		{name: "child_of_call_context", mode: "child_call", wantMarker: "v", wantSessionSpan: true, wantAttrID: "tenant-ctx", wantAttrSource: tracing.AttributionSourceHeader, wantAttribution: true, wantLogReqID: true},
-		{name: "child_of_original_context", mode: "child_orig", wantMarker: "v"},
+	type observedContext struct {
+		marker      string
+		spanCtx     trace.SpanContext
+		attrID      string
+		attrSource  string
+		hasAttr     bool
+		loggedReqID bool
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var loggedReqID atomic.Bool
-			baseLogger := funcr.New(func(_, args string) {
-				if strings.Contains(args, "req-ctx-1") {
-					loggedReqID.Store(true)
-				}
-			}, funcr.Options{})
-			origCtx := log.IntoContext(t.Context(), baseLogger)
+	newCase := func(t *testing.T) (context.Context, context.Context, trace.SpanContext, func(context.Context) []observedContext) {
+		t.Helper()
+		var loggedReqID atomic.Bool
+		baseLogger := funcr.New(func(_, args string) {
+			if strings.Contains(args, "req-ctx-1") {
+				loggedReqID.Store(true)
+			}
+		}, funcr.Options{})
+		origCtx := log.IntoContext(t.Context(), baseLogger)
 
-			type observedContext struct {
-				marker      string
-				spanCtx     trace.SpanContext
-				attrID      string
-				attrSource  string
-				hasAttr     bool
-				loggedReqID bool
-			}
-			var observed []observedContext
-			record := func(ctx context.Context) {
-				marker, _ := ctx.Value(markerKey{}).(string)
-				attrID, attrSource, hasAttr := tracing.RequestAttribution(ctx)
-				loggedReqID.Store(false)
-				log.FromContext(ctx).Info("probe")
-				observed = append(observed, observedContext{
-					marker:      marker,
-					spanCtx:     trace.SpanFromContext(ctx).SpanContext(),
-					attrID:      attrID,
-					attrSource:  attrSource,
-					hasAttr:     hasAttr,
-					loggedReqID: loggedReqID.Load(),
-				})
-			}
-
-			director := &hookDirector{
-				onRequest: func(ctx context.Context, _ *requestcontrol.RequestContext) {
-					tracing.SetRequestAttribution(ctx, "tenant-ctx", tracing.AttributionSourceHeader)
-					record(ctx)
-				},
-				onResponseHeader: func(ctx context.Context, _ *requestcontrol.RequestContext) {
-					record(ctx)
-				},
-				onResponseBody: func(ctx context.Context, _ *requestcontrol.RequestContext, _ bool) {
-					record(ctx)
-				},
-			}
-			sess := NewSession(origCtx, SessionDeps{
-				Director:       director,
-				ParserRegistry: newTestParserRegistry(),
+		var observed []observedContext
+		record := func(ctx context.Context) {
+			marker, _ := ctx.Value(markerKey{}).(string)
+			attrID, attrSource, hasAttr := tracing.RequestAttribution(ctx)
+			loggedReqID.Store(false)
+			log.FromContext(ctx).Info("probe")
+			observed = append(observed, observedContext{
+				marker:      marker,
+				spanCtx:     trace.SpanFromContext(ctx).SpanContext(),
+				attrID:      attrID,
+				attrSource:  attrSource,
+				hasAttr:     hasAttr,
+				loggedReqID: loggedReqID.Load(),
 			})
-			defer sess.Close(origCtx)
-			assert.Nil(t, sess.CallContext())
+		}
 
-			_, err := sess.OnRequestHeaders(origCtx, RequestHeadersInput{
-				Method:  http.MethodPost,
-				Path:    reqcommon.PathCompletions,
-				Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-ctx-1"},
-				HasBody: true,
-			})
-			require.NoError(t, err)
-			callCtx := sess.CallContext()
-			require.NotNil(t, callCtx)
-			sessionSpan := trace.SpanFromContext(callCtx).SpanContext()
-			require.True(t, sessionSpan.IsValid())
+		director := &hookDirector{
+			onRequest: func(ctx context.Context, _ *requestcontrol.RequestContext) {
+				tracing.SetRequestAttribution(ctx, "tenant-ctx", tracing.AttributionSourceHeader)
+				record(ctx)
+			},
+			onResponseHeader: func(ctx context.Context, _ *requestcontrol.RequestContext) {
+				record(ctx)
+			},
+			onResponseBody: func(ctx context.Context, _ *requestcontrol.RequestContext, _ bool) {
+				record(ctx)
+			},
+		}
+		sess := NewSession(origCtx, SessionDeps{
+			Director:       director,
+			ParserRegistry: newTestParserRegistry(),
+		})
+		t.Cleanup(func() { sess.Close(origCtx) })
+		assert.Nil(t, sess.CallContext())
 
-			var passCtx context.Context
-			switch tc.mode {
-			case "orig":
-				passCtx = origCtx
-			case "nil":
-				passCtx = nil
-			case "child_call":
-				passCtx = context.WithValue(callCtx, markerKey{}, "v")
-			case "child_orig":
-				passCtx = context.WithValue(origCtx, markerKey{}, "v")
-			}
+		_, err := sess.OnRequestHeaders(origCtx, RequestHeadersInput{
+			Method:  http.MethodPost,
+			Path:    reqcommon.PathCompletions,
+			Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-ctx-1"},
+			HasBody: true,
+		})
+		require.NoError(t, err)
+		callCtx := sess.CallContext()
+		require.NotNil(t, callCtx)
+		sessionSpan := trace.SpanFromContext(callCtx).SpanContext()
+		require.True(t, sessionSpan.IsValid())
 
-			_, err = sess.OnRequestBody(passCtx, []byte(`{"model":"m","prompt":"hi"}`), nil)
+		run := func(passCtx context.Context) []observedContext {
+			t.Helper()
+			_, err := sess.OnRequestBody(passCtx, []byte(`{"model":"m","prompt":"hi"}`), nil)
 			require.NoError(t, err)
 			sess.OnResponseHeaders(passCtx, ResponseHeadersInput{StatusCode: http.StatusOK})
 			sess.OnResponseBodyChunk(passCtx, []byte(`{"choices":[]}`), true)
-
 			require.Len(t, observed, 3)
-			for _, got := range observed {
-				assert.Equal(t, tc.wantMarker, got.marker)
-				assert.Equal(t, tc.wantSessionSpan, got.spanCtx.Equal(sessionSpan))
-				assert.Equal(t, tc.wantAttribution, got.hasAttr)
-				assert.Equal(t, tc.wantAttrID, got.attrID)
-				assert.Equal(t, tc.wantAttrSource, got.attrSource)
-				assert.Equal(t, tc.wantLogReqID, got.loggedReqID)
-			}
-		})
+			return observed
+		}
+		return origCtx, callCtx, sessionSpan, run
 	}
+
+	assertInherited := func(t *testing.T, observed []observedContext, sessionSpan trace.SpanContext, wantMarker string) {
+		t.Helper()
+		for _, got := range observed {
+			assert.Equal(t, wantMarker, got.marker)
+			assert.True(t, got.spanCtx.Equal(sessionSpan))
+			assert.True(t, got.hasAttr)
+			assert.Equal(t, "tenant-ctx", got.attrID)
+			assert.Equal(t, tracing.AttributionSourceHeader, got.attrSource)
+			assert.True(t, got.loggedReqID)
+		}
+	}
+
+	t.Run("original_context", func(t *testing.T) {
+		origCtx, _, sessionSpan, run := newCase(t)
+		assertInherited(t, run(origCtx), sessionSpan, "")
+	})
+
+	t.Run("nil_context", func(t *testing.T) {
+		_, _, sessionSpan, run := newCase(t)
+		assertInherited(t, run(nil), sessionSpan, "")
+	})
+
+	t.Run("child_of_call_context", func(t *testing.T) {
+		_, callCtx, sessionSpan, run := newCase(t)
+		assertInherited(t, run(context.WithValue(callCtx, markerKey{}, "v")), sessionSpan, "v")
+	})
+
+	t.Run("child_of_original_context", func(t *testing.T) {
+		origCtx, _, sessionSpan, run := newCase(t)
+		for _, got := range run(context.WithValue(origCtx, markerKey{}, "v")) {
+			assert.Equal(t, "v", got.marker)
+			assert.False(t, got.spanCtx.Equal(sessionSpan))
+			assert.False(t, got.hasAttr)
+			assert.Empty(t, got.attrID)
+			assert.Empty(t, got.attrSource)
+			assert.False(t, got.loggedReqID)
+		}
+	})
 }
