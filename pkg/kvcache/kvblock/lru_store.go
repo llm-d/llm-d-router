@@ -22,13 +22,29 @@ import (
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
-// lruStore is the request-key LRU behind one lock the index owns, so a read
-// path can refresh the recency of every key it visited under a single
-// acquisition instead of one per key.
+// lruStore is the request-key index behind one lock, evicted as a clock over
+// LRU insertion order.
+// A read only sets each visited key's referenced bit under the shared lock,
+// so concurrent readers no longer serialize on moving list elements.
+// Eviction gives a referenced key a second chance: its bit is cleared and it
+// moves to the front, so a key read since it last reached the tail survives
+// one more pass.
+// Recency inside a prefix chain becomes approximate: the bits do not record
+// the order in which a read visited the chain's keys.
 type lruStore struct {
-	mu  sync.RWMutex
-	lru *simplelru.LRU[BlockHash, *PodCache]
+	mu   sync.RWMutex
+	lru  *simplelru.LRU[BlockHash, *PodCache]
+	size int
 }
+
+// maxSecondChances bounds how many referenced keys one insertion may move
+// before it evicts the oldest key regardless of its bit.
+// Each bit a read sets is cleared at most once, so the scan costs a writer no
+// more list moves than the synchronous promotion cost readers, but the bound
+// keeps a single insertion from walking a whole index whose keys were all read.
+// It covers a walk's cancellation checkpoint (256 keys) several times over, so
+// a prompt-sized run of read keys is not evicted by the bound.
+const maxSecondChances = 1024
 
 // newLRUStore builds a store of size keys. onEvict, when set, runs for every
 // entry the LRU drops: capacity eviction and Remove alike, since the
@@ -42,14 +58,27 @@ func newLRUStore(size int, onEvict func(*PodCache)) (*lruStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &lruStore{lru: lru}, nil
+	return &lruStore{lru: lru, size: size}, nil
 }
 
-// Get returns the key's cache and marks it most recently used.
+// Get returns the key's cache and marks it referenced.
 func (s *lruStore) Get(key BlockHash) (*PodCache, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lru.Get(key)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pc, ok := s.lru.Peek(key)
+	if ok {
+		markReferenced(pc)
+	}
+	return pc, ok
+}
+
+// markReferenced sets pc's referenced bit.
+// The load first keeps a hot key's cache line shared among readers once the
+// bit is already set.
+func markReferenced(pc *PodCache) {
+	if pc != nil && !pc.referenced.Load() {
+		pc.referenced.Store(true)
+	}
 }
 
 // Peek returns the key's cache without touching recency.
@@ -72,15 +101,33 @@ func (s *lruStore) PeekInto(keys []BlockHash, out []*PodCache) []*PodCache {
 	return out
 }
 
-// Promote marks keys most recently used in order, so the last key ends up
-// the most recent, under one acquisition. Absent keys are skipped.
+// Promote marks keys referenced under one shared acquisition.
+// Absent keys are skipped.
 func (s *lruStore) Promote(keys []BlockHash) {
 	if len(keys) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, key := range keys {
+		if pc, ok := s.lru.Peek(key); ok {
+			markReferenced(pc)
+		}
+	}
+}
+
+// secondChance moves referenced keys from the tail to the front, clearing
+// their bits, until the oldest key is unreferenced or the bound is reached.
+// It runs before an insertion that will evict, with the write lock held.
+func (s *lruStore) secondChance() {
+	if s.lru.Len() < s.size {
+		return
+	}
+	for range maxSecondChances {
+		key, pc, ok := s.lru.GetOldest()
+		if !ok || pc == nil || !pc.referenced.Swap(false) {
+			return
+		}
 		s.lru.Get(key)
 	}
 }
@@ -88,6 +135,9 @@ func (s *lruStore) Promote(keys []BlockHash) {
 func (s *lruStore) Add(key BlockHash, value *PodCache) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.lru.Contains(key) {
+		s.secondChance()
+	}
 	s.lru.Add(key, value)
 }
 
@@ -99,6 +149,7 @@ func (s *lruStore) ContainsOrAdd(key BlockHash, value *PodCache) (contains, evic
 	if s.lru.Contains(key) {
 		return true, false
 	}
+	s.secondChance()
 	return false, s.lru.Add(key, value)
 }
 

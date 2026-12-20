@@ -172,6 +172,9 @@ type PodCache struct {
 	mu sync.Mutex
 	// entries is ordered least recently added first.
 	entries []EntryRef
+	// referenced is the key's clock bit, set by reads and cleared by the
+	// store's eviction scan (lruStore.secondChance).
+	referenced atomic.Bool
 }
 
 // addAll inserts records with LRU semantics: an existing entry refreshes its

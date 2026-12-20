@@ -42,8 +42,10 @@ type MemoryIndexStats struct {
 // request-key slice in the engine-key map. The estimates size the
 // resident-bytes gauge, which informs capacity sizing; measured heap density,
 // not this gauge, is the memory gate.
+// The PodCache clock bit took the struct from 32 to 40 bytes, which the
+// allocator rounds to its 48-byte class, so a key costs 16 bytes more.
 const (
-	inMemoryBytesPerKey    = 161
+	inMemoryBytesPerKey    = 177
 	inMemoryBytesPerEngine = 140
 )
 
