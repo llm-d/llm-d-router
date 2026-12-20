@@ -733,6 +733,19 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 	}
 }
 
+func TestReadBody_DeclaredLengthOverSizeLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 2 << 20
+	eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: limit}})
+	req := &http.Request{Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), 3<<20))), ContentLength: 3 << 20}
+
+	r := readBody(t.Context(), eng, req)
+	var engineErr errcommon.Error
+	require.ErrorAs(t, r.engineErr, &engineErr)
+	assert.Equal(t, errcommon.PayloadTooLarge, engineErr.Code)
+	assert.Equal(t, limit+1, cap(r.body))
+}
+
 func BenchmarkReadBody(b *testing.B) {
 	for _, tc := range []struct {
 		name          string

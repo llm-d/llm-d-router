@@ -296,7 +296,8 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 	}
 }
 
-// growBody doubles the capacity of b, by at least readChunk and up to maxBuf.
+// growBody doubles the capacity of b, by at least readChunk, and stops at
+// maxBuf while len(b) is below it.
 // slices.Grow would round the doubled size up by the runtime's growth steps.
 func growBody(b []byte, maxBuf int64) []byte {
 	grow := max(readChunk, len(b))
