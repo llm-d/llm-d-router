@@ -84,6 +84,9 @@ omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
 `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
 defaults to rank `bootstrap_room % dp_size`, and its decode reads
 `disagg_prefill_dp_rank` to find the prefill rank.
+The sidecar removes `x-override-routed-dp-rank` from a request with a prefill
+or encode stage, because SGLang applies it ahead of the body and every stage
+request is copied from the client request.
 
 The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
 the client request is the rank of the Decode Worker.
