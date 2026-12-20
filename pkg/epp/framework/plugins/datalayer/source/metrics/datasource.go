@@ -428,7 +428,7 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes 
 	var queryOpts []http.Option
 	if filterByQueryParam {
 		queryOpts = append(queryOpts,
-			http.WithEndpointRawQueryProvider(func(meta *fwkdl.EndpointMetadata) string {
+			http.WithRawQueryProvider(func(meta *fwkdl.EndpointMetadata) string {
 				if q := queries.Load(); q != nil {
 					return q.lookup(meta).encoded
 				}
@@ -436,7 +436,7 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes 
 			}),
 			// An empty answer, or one missing a family the endpoint's engine must report, means
 			// the server ignored name[] or applied it incorrectly; the source then scrapes unfiltered.
-			http.WithEndpointRetryUnfiltered(func(meta *fwkdl.EndpointMetadata, parsed any) (int, bool) {
+			http.WithRetryUnfilteredOnEmpty(func(meta *fwkdl.EndpointMetadata, parsed any) (int, bool) {
 				m, ok := parsed.(PrometheusMetricMap)
 				if !ok {
 					return 0, true

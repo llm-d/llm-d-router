@@ -103,8 +103,8 @@ func TestFilterFallbackRetryFailure(t *testing.T) {
 				cl.cancelPoll = cancel
 			}
 			ds := newFilterTestDS(cl,
-				WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-				WithEndpointRetryUnfiltered(requiredOf("need", "also")),
+				WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+				WithRetryUnfilteredOnEmpty(requiredOf("need", "also")),
 			)
 			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
 			got, err := ds.Poll(ctx, ep)
@@ -122,13 +122,13 @@ func TestFilterFallbackRetryFailure(t *testing.T) {
 	}
 }
 
-// With the legacy empty-payload predicate, an endpoint whose filtered and unfiltered answers
+// With no required families, an endpoint whose filtered and unfiltered answers
 // are both empty is scraped unfiltered once per poll after the first.
 func TestFilterFallbackMemoizedWhenBothAnswersAreEmpty(t *testing.T) {
 	cl := &countedScriptedClient{scriptedClient: scriptedClient{filtered: map[string]int{}, unfiltered: map[string]int{}}}
 	ds := newFilterTestDS(cl,
-		WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-		WithRetryUnfilteredOnEmpty(func(v any) bool { return len(v.(map[string]int)) == 0 }),
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+		WithRetryUnfilteredOnEmpty(requiredOf()),
 	)
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
 	for poll, want := range []int{2, 1} {

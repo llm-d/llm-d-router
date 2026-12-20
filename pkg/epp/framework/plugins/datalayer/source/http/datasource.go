@@ -218,37 +218,20 @@ func WithExtractorObserver(fn func(fwkplugin.Plugin)) Option {
 	return func(o *options) { o.onExtractor = fn }
 }
 
-// WithRawQueryProvider attaches a function returning a pre-encoded extra query
-// string (without leading '?') to append to each scraped URL while preserving
-// any existing path query string verbatim. Returning "" leaves the URL unchanged.
-func WithRawQueryProvider(fn func() string) Option {
-	if fn == nil {
-		return WithEndpointRawQueryProvider(nil)
-	}
-	return WithEndpointRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return fn() })
-}
-
-// WithEndpointRawQueryProvider is WithRawQueryProvider with a query string chosen per
-// endpoint from its metadata.
-func WithEndpointRawQueryProvider(fn func(*fwkdl.EndpointMetadata) string) Option {
+// WithRawQueryProvider attaches a function returning, from an endpoint's metadata, a
+// pre-encoded extra query string (without leading '?') to append to its scraped URLs
+// while preserving any existing path query string verbatim. Returning "" leaves the URL
+// unchanged.
+func WithRawQueryProvider(fn func(*fwkdl.EndpointMetadata) string) Option {
 	return func(o *options) { o.rawQueryProvider = fn }
 }
 
-// WithRetryUnfilteredOnEmpty instructs Poll to retry a scrape once without the
-// extra query string when isEmpty(parsed) reports an empty filtered payload.
-func WithRetryUnfilteredOnEmpty(isEmpty func(any) bool) Option {
-	if isEmpty == nil {
-		return WithEndpointRetryUnfiltered(nil)
-	}
-	return WithEndpointRetryUnfiltered(func(_ *fwkdl.EndpointMetadata, parsed any) (int, bool) { return 0, !isEmpty(parsed) })
-}
-
-// WithEndpointRetryUnfiltered retries a filtered scrape once without the extra query
+// WithRetryUnfilteredOnEmpty retries a filtered scrape once without the extra query
 // string when required reports that the parsed payload lacks a family the endpoint
 // needs. required returns how many of the endpoint's required families the payload
 // holds and whether it holds all of them. Poll keeps the unfiltered answer and memoizes
 // the fallback unless it holds fewer required families than the filtered one.
-func WithEndpointRetryUnfiltered(required func(*fwkdl.EndpointMetadata, any) (found int, complete bool)) Option {
+func WithRetryUnfilteredOnEmpty(required func(*fwkdl.EndpointMetadata, any) (found int, complete bool)) Option {
 	return func(o *options) { o.retryUnfilteredOnEmpty = required }
 }
 

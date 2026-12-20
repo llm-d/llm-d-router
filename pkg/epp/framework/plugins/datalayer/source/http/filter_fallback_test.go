@@ -97,11 +97,8 @@ func TestFilterFallback_ExpiryReprobeAndSweep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{"/metrics": true}}
 		ds := newFilterTestDS(cl,
-			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-			WithRetryUnfilteredOnEmpty(func(v any) bool {
-				m, ok := v.(map[string]int)
-				return ok && len(m) == 0
-			}),
+			WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
 		)
 		ep1 := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 			ID:          types.NamespacedName{Namespace: "ns", Name: "pod-1"},
@@ -167,11 +164,8 @@ func TestFilterFallback_SharedScrapeDPRanks(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{"/metrics": true}}
 		ds := newFilterTestDS(cl,
 			WithSharedScrape(500*time.Millisecond),
-			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-			WithRetryUnfilteredOnEmpty(func(v any) bool {
-				m, ok := v.(map[string]int)
-				return ok && len(m) == 0
-			}),
+			WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
 		)
 
 		ranks := rankEndpoints("10.0.0.1:30000", 8)
@@ -221,11 +215,8 @@ func TestFilterFallback_EndpointPathsIndependent(t *testing.T) {
 		}
 		ds := newFilterTestDS(cl,
 			WithEndpointPaths("metricsPaths", merge),
-			WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-			WithRetryUnfilteredOnEmpty(func(v any) bool {
-				m, ok := v.(map[string]int)
-				return ok && len(m) == 0
-			}),
+			WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
 		)
 
 		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
@@ -271,11 +262,8 @@ func TestFilterFallback_DoesNotTriggerOnFetchError(t *testing.T) {
 		errWhenFiltered: map[string]error{"/metrics": io.ErrUnexpectedEOF},
 	}
 	ds := newFilterTestDS(cl,
-		WithRawQueryProvider(func() string { return "name%5B%5D=m" }),
-		WithRetryUnfilteredOnEmpty(func(v any) bool {
-			m, ok := v.(map[string]int)
-			return ok && len(m) == 0
-		}),
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+		WithRetryUnfilteredOnEmpty(requiredOf()),
 	)
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 		ID:          types.NamespacedName{Namespace: "ns", Name: "err-pod"},
