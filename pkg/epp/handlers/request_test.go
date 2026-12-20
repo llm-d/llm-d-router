@@ -354,7 +354,7 @@ func TestGenerateHeaders_MergesMultipleBaggageHeaders(t *testing.T) {
 
 // Envoy keeps a client header unless the mutation removes it, so a trace header
 // the propagator does not re-inject must be removed.
-func TestGenerateRequestHeaderResponse_RemovesUninjectedTraceHeaders(t *testing.T) {
+func TestRequestHeaderMutation_RemovesUninjectedTraceHeaders(t *testing.T) {
 	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0c9902b7-01"
 
 	tests := []struct {
