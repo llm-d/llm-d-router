@@ -1420,6 +1420,40 @@ for proxy_setting in router.proxy.enabled=false router.proxy.proxyType=agentgate
   fi
 done
 
+echo "Verifying priority routing discovers each standby through its own ClusterIP..."
+standby_output="${TEMP_DIR}/priority-standby.yaml"
+standby_args=(template ha "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace proxy-ns
+  -f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml"
+  --set router.proxy.priorityRouting.primaryReplicas=2,router.proxy.priorityRouting.standbyReplicas=2
+  --set router.epp.flags.grpc-port=9102,router.epp.grpcHealthPort=9103,router.clusterDomain=test.local)
+"${HELM}" "${standby_args[@]}" --set router.proxy.proxyType=agentgateway > "${standby_output}" || exit 1
+if grep -Fq "name: ha-epp-standby-" "${standby_output}"; then
+  echo "Unexpected Envoy standby Service for Agentgateway"
+  exit 1
+fi
+"${HELM}" "${standby_args[@]}" > "${standby_output}" || exit 1
+for ordinal in 0 1; do
+  if grep -Eq "^[[:space:]]*name: ha-epp-standby-${ordinal}$" "${standby_output}"; then
+    echo "Unexpected standby Service for primary ${ordinal}"
+    exit 1
+  fi
+  if ! grep -Fq "address: ha-epp-${ordinal}.ha-epp-headless.proxy-ns.svc.test.local" "${standby_output}"; then
+    echo "Expected direct pod DNS for primary ${ordinal}"
+    exit 1
+  fi
+done
+for ordinal in 2 3; do
+  svc="ha-epp-standby-${ordinal}"
+  if ! "${YQ}" -e "select(.kind == \"Service\" and .metadata.name == \"${svc}\") |
+      .spec.type == \"ClusterIP\" and .spec.clusterIP != \"None\" and
+      .spec.selector.\"statefulset.kubernetes.io/pod-name\" == \"ha-epp-${ordinal}\" and
+      .spec.ports[0].port == 9102 and .spec.ports[1].port == 9103" "${standby_output}" >/dev/null ||
+    ! grep -Fq "address: ${svc}.proxy-ns.svc.test.local" "${standby_output}"; then
+    echo "Missing or incorrect standby Service or Envoy address for ${svc}"
+    exit 1
+  fi
+done
+
 echo "Verifying Envoy health-checks the EPP gRPC health port only where ext_proc resolves to EPP pods..."
 # name | extra helm flags | health_check_config count | health port | plaintext health transport_socket_match_criteria | EPP --drain-timeout value or absent
 while IFS='|' read -r hc_case hc_flags hc_count hc_port hc_tls hc_drain; do

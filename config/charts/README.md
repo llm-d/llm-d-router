@@ -1143,9 +1143,9 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.extraRoutes` | Envoy routes matched before the default route, rendered verbatim. Envoy sends a route's requests to EPP unless the route disables the `envoy.filters.http.ext_proc` filter. Applies to `proxyType=envoy` only. | `[]` |
 | `router.proxy.priorityRouting.enabled` | Enable Envoy Priority Routing for the `ext_proc` cluster (requires `mode=service`). Deploys EPP as a `StatefulSet` with a headless Service and disables leader election. See [Priority Routing](../../docs/operations.md#priority-routing-standalone-service-mode). | `false` |
 | `router.proxy.priorityRouting.primaryReplicas` | Number of active EPP pod ordinals in Priority 0 when `priorityRouting.enabled` is `true`. | `1` |
-| `router.proxy.priorityRouting.standbyReplicas` | Number of standby EPP pod ordinals in Priority 1 when `priorityRouting.enabled` is `true`. | `1` |
+| `router.proxy.priorityRouting.standbyReplicas` | Number of Priority 1 EPP pods. Envoy uses one ClusterIP Service per standby ordinal. | `1` |
 | `router.proxy.priorityRouting.connectTimeout` | Connection timeout for the `ext_proc` cluster when `priorityRouting.enabled` is `true`. | `"0.250s"` |
-| `router.proxy.priorityRouting.dnsRefreshRate` | DNS resolution refresh rate for headless EPP endpoints when `priorityRouting.enabled` is `true`. | `"5s"` |
+| `router.proxy.priorityRouting.dnsRefreshRate` | DNS refresh interval for primary pod names and standby Service names. | `"5s"` |
 | `router.proxy.priorityRouting.healthyPanicThreshold` | Panic threshold percentage during primary ejection. Ignored when `router.proxy.failOpen` is `true`, where the `ext_proc` cluster never enters panic mode. | `10.0` |
 | `router.proxy.dnsRefreshRate` | DNS refresh interval for discovering all-active EPP pods when `mode=service`. | `"1s"` |
 | `router.proxy.healthCheckInterval` | Active gRPC health check probe interval for the Envoy `ext_proc` cluster. | `"5s"` |
