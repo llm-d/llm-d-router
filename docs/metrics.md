@@ -1211,6 +1211,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_peer_queued_requests` | Gauge | `priority`, `inference_pool` | Requests queued per priority band on peer EPP replicas, including dispatched ones not yet on an endpoint, as last read. |
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
+| `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
 | `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. |
 | `llm_d_epp_flow_control_capacity_utilization_requests` | Gauge | `priority`, `inference_pool` | Per-priority-band request capacity use. |
@@ -1295,6 +1296,16 @@ These metrics are owned by the EPP Flow Control layer.
     skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be
     fail-closed stale-metrics or an empty pool rather than genuine overload (which typically reads
     above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
+
+#### `llm_d_epp_utilization_detector_filter_fail_open_total`
+
+*   **Type:** Counter
+*   **Labels:** `detector`
+*   **Description:** Number of `utilization-detector` `Filter` calls in which every candidate endpoint
+    was over its limits or had missing or stale metrics, so the filter returned its input unchanged.
+    It also counts calls from a `prefix-cache-aware` admitter that references the detector. Recorded
+    with flow control on or off; emitted under the `llm_d_epp` prefix only.
+*   **Usage:** A rising value means requests are being routed although no candidate had room.
 
 #### `llm_d_epp_flow_control_stale_endpoints`
 

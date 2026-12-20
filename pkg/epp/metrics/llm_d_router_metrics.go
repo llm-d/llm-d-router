@@ -463,6 +463,19 @@ var (
 		[]string{"inference_pool", "stage"},
 	)
 
+	llmdUtilizationDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "utilization_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the utilization detector's limits and "+
+					"freshness check, so the filter returned its input unchanged. Includes calls made by a "+
+					"prefix-cache-aware admitter that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
 	llmdFlowControlStaleEndpoints = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
