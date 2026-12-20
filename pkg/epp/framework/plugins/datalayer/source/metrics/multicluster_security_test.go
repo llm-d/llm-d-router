@@ -97,7 +97,7 @@ func TestMetricsParserRejectsResponseCutAtCap(t *testing.T) {
 			{name: "filtered_families", families: []string{"vllm:num_requests_waiting"}},
 			{name: "whole_response"},
 		} {
-			t.Run(cut.name+"/"+path.name, func(t *testing.T) {
+			t.Run(cut.name+"_"+path.name, func(t *testing.T) {
 				parse, _ := newMetricsParser(path.families)
 				got, err := parse(strings.NewReader(body))
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF, "parsed %v from a truncated scrape", got["vllm:num_requests_waiting"])
