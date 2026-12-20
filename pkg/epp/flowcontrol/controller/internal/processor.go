@@ -483,6 +483,35 @@ func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.Flow
 	return false
 }
 
+// recordPoolCapacity exports the pool's live intake capacity as the flow_control_pool_capacity_requests and
+// flow_control_pool_capacity_tokens gauges, from the saturation detector's per-endpoint capacity breakdown, and
+// publishes the request capacity to the registry for the queue capacity limits left unset. Only a detector that
+// implements flowcontrol.EndpointCapacityReporter produces series and publishes; an empty pool reports zero for
+// every capacity source.
+func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
+	reporter, reportsCapacity := p.saturationDetector.(flowcontrol.EndpointCapacityReporter)
+	if !reportsCapacity {
+		return
+	}
+	requests, tokens := reporter.EndpointCapacity(pool)
+	for _, source := range []flowcontrol.CapacitySource{
+		flowcontrol.CapacitySourceOverride,
+		flowcontrol.CapacitySourceEngine,
+		flowcontrol.CapacitySourceConfig,
+		flowcontrol.CapacitySourceDefault,
+	} {
+		metrics.RecordFlowControlPoolCapacityRequests(p.poolName, string(source), requests[source])
+		metrics.RecordFlowControlPoolCapacityTokens(p.poolName, string(source), tokens[source])
+	}
+	if receiver, receivesCapacity := p.registry.(contracts.DynamicCapacityReceiver); receivesCapacity {
+		var total uint64
+		for _, sum := range requests {
+			total += uint64(sum) //#nosec G115 -- per-endpoint capacities are non-negative sums
+		}
+		receiver.SetLiveRequestCapacity(total)
+	}
+}
+
 // recordCapacityUtilization emits occupancy/effective-capacity ratio gauges per priority band (aggregated over every
 // flow in the band, never per flow queue), plus the all-bands rollup in its own metric family when a global capacity
 // is configured. It reads one CapacitySnapshot per configured band; the metric contract (names, labels, semantics)
@@ -512,14 +541,20 @@ func (p *Processor) recordCapacityUtilization() {
 		}
 	}
 
-	// All-bands rollup, only when a global capacity is configured.
+	// All-bands rollup, only when a global capacity applies. A limit that goes away (for
+	// example the live intake capacity when the pool scales to zero) must drop its series,
+	// or Prometheus keeps the previous sample indefinitely.
 	if global.CapacityRequests > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationRequests(p.poolName,
 			float64(global.Len)/float64(global.CapacityRequests))
+	} else {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(p.poolName)
 	}
 	if global.CapacityBytes > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationBytes(p.poolName,
 			float64(global.ByteSize)/float64(global.CapacityBytes))
+	} else {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(p.poolName)
 	}
 }
 
@@ -631,6 +666,8 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
+
+	p.recordPoolCapacity(pool)
 
 	// Record capacity utilization ratios (the demand-side twin of saturation) from the same periodic sample.
 	p.recordCapacityUtilization()

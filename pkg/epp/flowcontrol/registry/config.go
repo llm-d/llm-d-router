@@ -80,7 +80,9 @@ type Config struct {
 
 	// MaxRequests defines an optional, global maximum total request count aggregated across all priority bands.
 	// The `controller.FlowController` enforces this limit in addition to per-band capacity limits.
-	// A value of 0 signifies that this global limit is ignored, and only per-band limits apply.
+	// A value of 0 signifies that this global limit follows the pool's live intake request
+	// capacity reported by the saturation detector; without a published capacity, only per-band
+	// limits apply.
 	// Optional: Defaults to 0.
 	MaxRequests uint64
 
@@ -152,9 +154,11 @@ type PriorityBandConfig struct {
 	MaxBytes uint64
 
 	// MaxRequests defines the maximum total request count for this priority band.
-	// Optional: Defaults to defaultPriorityBandMaxRequests (5000). A value of 0 is treated as unset and receives
-	// the default; per-band limits are always bounded, unlike the optional global limits. To effectively remove
-	// the bound, set an explicit large value.
+	// Optional: A value of 0 is treated as unset and follows the pool's live intake request
+	// capacity reported by the saturation detector, falling back to
+	// defaultPriorityBandMaxRequests (5000) when no live capacity is published; per-band limits
+	// are always bounded, unlike the optional global limits. To effectively remove the bound,
+	// set an explicit large value.
 	MaxRequests uint64
 
 	// MaxBytesPerFlow bounds queued bytes in each flow. Zero disables the limit.
@@ -435,9 +439,6 @@ func (p *PriorityBandConfig) applyDefaults(defaults PriorityBandPolicyDefaults) 
 	}
 	if p.MaxBytes == 0 {
 		p.MaxBytes = defaultPriorityBandMaxBytes
-	}
-	if p.MaxRequests == 0 {
-		p.MaxRequests = defaultPriorityBandMaxRequests
 	}
 	if p.FairnessPolicy == nil {
 		if defaults.FairnessPolicy == nil {
