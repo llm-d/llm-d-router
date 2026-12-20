@@ -476,8 +476,8 @@ func populateConcurrentRead(b *testing.B, idx *kvblock.InMemoryIndex) [][]kvbloc
 // scorers read at once, for Lookup and WalkKeys, with and without writers.
 // The writers add and evict their own keys, so the readers' keys stay in
 // the index and every run reads the same amount.
-// Every read takes the store's exclusive lock once to promote the keys it
-// visited, so ns/op stops falling once that lock saturates.
+// A read marks the keys it visited under the store's shared lock, so readers
+// contend only with the writers' exclusive acquisitions.
 // keys-found/op checks that every read found its whole prompt.
 //
 // Run:
