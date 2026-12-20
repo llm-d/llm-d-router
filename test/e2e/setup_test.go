@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/lifecycle"
@@ -153,6 +154,24 @@ func createModelServersDecodeDP(replicas int) []string {
 		"${VLLM_DATA_PARALLEL_SIZE}": "2",
 		"${DECODE_ROLE}":             "decode",
 		"${VLLM_EXTRA_ARGS_D}":       testutils.VLLMExtraArgs("--mode=echo", testutils.VLLMStrictArg),
+	})
+}
+
+// createModelServersDecodeDPSinglePort creates one decode pod whose model
+// server serves two data-parallel ranks on one port, annotated so that the
+// EPP splits it into two rank endpoints.
+func createModelServersDecodeDPSinglePort() []string {
+	return createModelServersFromKustomize("artifacts/components/vllm-decode", map[string]string{
+		"${VLLM_REPLICA_COUNT_D}": "1",
+		"${DECODE_ROLE}":          "decode",
+		"${VLLM_EXTRA_ARGS_D}": testutils.VLLMExtraArgs("--mode=echo", "--data-parallel-size=2",
+			"--data-parallel-single-port", testutils.VLLMStrictArg),
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() != "Deployment" {
+			return
+		}
+		gomega.Expect(unstructured.SetNestedField(obj.Object, "2", "spec", "template", "metadata", "annotations",
+			fwkdl.DataParallelSizeLocalAnnotation)).To(gomega.Succeed())
 	})
 }
 
