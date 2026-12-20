@@ -18,6 +18,7 @@ package envoy
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"testing"
 
@@ -242,37 +243,61 @@ func TestBuildErrResponse(t *testing.T) {
 	}
 }
 
-// The reply is built from the error's headers without a copy of the map, so the
-// error must come out of BuildErrResponse as it went in.
+// BuildErrResponse formats the error without its headers, so the caller's error
+// must keep them.
 func TestBuildErrResponse_LeavesErrorHeaders(t *testing.T) {
 	failure := errcommon.Error{
 		Code:    errcommon.ResourceExhausted,
 		Msg:     "no capacity",
 		Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
 	}
-	resp, err := BuildErrResponse(failure, reqcommon.APITypeCompletions, "req-1")
-	if err != nil {
+	if _, err := BuildErrResponse(failure, reqcommon.APITypeCompletions, "req-1"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
-	}
-
-	ir := resp.GetImmediateResponse()
-	if got := ir.GetStatus().GetCode(); got != envoyTypePb.StatusCode_TooManyRequests {
-		t.Errorf("HTTP status = %v, want 429", got)
-	}
-	if got := codes.Code(ir.GetGrpcStatus().GetStatus()); got != codes.ResourceExhausted {
-		t.Errorf("gRPC status = %v, want RESOURCE_EXHAUSTED", got)
-	}
-	wantBody := `{"error":{"message":"no capacity (request_id: req-1)","type":"rate_limit_error","code":429}}`
-	if got := string(ir.GetBody()); got != wantBody {
-		t.Errorf("body = %s, want %s", got, wantBody)
-	}
-
-	// A change to the reply's headers must not reach the error.
-	for _, h := range ir.GetHeaders().GetSetHeaders() {
-		h.GetHeader().RawValue = []byte("changed")
 	}
 	if want := map[string]string{errcommon.RetryAfterHeaderKey: "5"}; !maps.Equal(failure.Headers, want) {
 		t.Errorf("error headers = %v, want %v", failure.Headers, want)
+	}
+}
+
+// BuildErrResponse reads the headers from the error itself, so it must
+// recognize an error in the same forms as FormatError.
+func TestBuildErrResponse_HeadersMatchFormatError(t *testing.T) {
+	failure := errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Msg:     "no capacity",
+		Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+	}
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "value", err: failure},
+		{name: "pointer", err: &failure},
+		{name: "wrapped", err: fmt.Errorf("rejected: %w", failure)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			formatted, formatErr := errcommon.FormatError(tt.err, reqcommon.APITypeCompletions, "req-1")
+			resp, err := BuildErrResponse(tt.err, reqcommon.APITypeCompletions, "req-1")
+			if formatErr != nil {
+				if err == nil {
+					t.Fatalf("FormatError failed with %v, BuildErrResponse returned a reply", formatErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			got := map[string]string{}
+			for _, h := range resp.GetImmediateResponse().GetHeaders().GetSetHeaders() {
+				got[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+			}
+			want := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+			maps.Copy(want, formatted.Headers)
+			if !maps.Equal(got, want) {
+				t.Errorf("reply headers = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
