@@ -28,7 +28,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -243,24 +242,26 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 // run on its own goroutine.
 func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
 	r := io.Reader(req.Body)
+	// maxBuf bounds buffer growth: the declared length, or one byte past the
+	// size limit, whichever is smaller. A negative value is unbounded.
+	maxBuf := req.ContentLength
 	if limit := eng.MaxRequestBodySize(); limit > 0 {
 		r = io.LimitReader(r, int64(limit)+1)
+		if maxBuf < 0 || maxBuf > int64(limit)+1 {
+			maxBuf = int64(limit) + 1
+		}
 	}
 	out := bodyRead{body: make([]byte, 0, min(max(req.ContentLength, 0), maxPrealloc))}
 	for {
 		dst := out.body[len(out.body):cap(out.body)]
 		if len(dst) == 0 {
-			if int64(len(out.body)) == req.ContentLength {
-				// A reader can return the last byte with a nil error and io.EOF on
-				// the next read, so look for it without growing the buffer.
+			if req.ContentLength < 0 || int64(len(out.body)) == req.ContentLength {
+				// The body may be complete, and a reader can return the last byte
+				// with a nil error and io.EOF on the next read, so look for more
+				// without growing the buffer.
 				dst = make([]byte, 1)
 			} else {
-				// Double the buffer, up to the declared length.
-				grow := max(readChunk, len(out.body))
-				if rem := req.ContentLength - int64(len(out.body)); rem > 0 && int64(grow) > rem {
-					grow = int(rem)
-				}
-				out.body = slices.Grow(out.body, grow)
+				out.body = growBody(out.body, maxBuf)
 				dst = out.body[len(out.body):cap(out.body)]
 			}
 		}
@@ -280,6 +281,9 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 				out.engineErr = reserveErr
 				return out
 			}
+			if len(out.body)+n > cap(out.body) {
+				out.body = growBody(out.body, maxBuf)
+			}
 			out.body = append(out.body, dst[:n]...)
 		}
 		if err == io.EOF {
@@ -290,6 +294,18 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 			return out
 		}
 	}
+}
+
+// growBody doubles the capacity of b, by at least readChunk and up to maxBuf.
+// slices.Grow would round the doubled size up by the runtime's growth steps.
+func growBody(b []byte, maxBuf int64) []byte {
+	grow := max(readChunk, len(b))
+	if rem := maxBuf - int64(len(b)); rem > 0 && int64(grow) > rem {
+		grow = int(rem)
+	}
+	grown := make([]byte, len(b), len(b)+grow)
+	copy(grown, b)
+	return grown
 }
 
 // send forwards the request to the first target and wraps the response.

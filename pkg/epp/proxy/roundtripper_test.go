@@ -701,6 +701,38 @@ func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {
 	}
 }
 
+func TestReadBody_BufferCapacity(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		size          int
+		maxBodySize   int
+		unknownLength bool
+		wantCap       int
+	}{
+		{name: "declared_length", size: 3 << 20, wantCap: 3 << 20},
+		{name: "unknown_length_fills_buffer", size: 2 << 20, unknownLength: true, wantCap: 2 << 20},
+		{name: "unknown_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, unknownLength: true, wantCap: 3<<20 + 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: tc.maxBodySize}})
+			req := &http.Request{Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), tc.size))), ContentLength: int64(tc.size)}
+			if tc.unknownLength {
+				req.ContentLength = -1
+			}
+
+			r := readBody(t.Context(), eng, req)
+			require.NoError(t, r.engineErr)
+			require.NoError(t, r.readErr)
+
+			assert.Len(t, r.body, tc.size)
+			assert.Equal(t, tc.wantCap, cap(r.body))
+		})
+	}
+}
+
 func BenchmarkReadBody(b *testing.B) {
 	for _, tc := range []struct {
 		name          string
