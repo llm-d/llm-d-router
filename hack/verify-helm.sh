@@ -61,20 +61,22 @@ else
 fi
 
 # Checks the caller-auth Secret of the EPP in a rendered epp.yaml: with a Secret name, the EPP mounts it and
-# the built-in config verifies with it; with an empty name, the render has no trace of it.
+# the built-in config verifies with it; with an empty name, the render has no trace of it. The volume projects only
+# the key that the config reads.
 verify_caller_auth() {
   local epp_yaml="$1" secret_name="$2" key="$3"
   local epp='select(.kind == "Deployment" and .metadata.name == "release-name-epp") | .spec.template.spec'
   local volume mount secret_file
-  volume="$("${YQ}" -N "${epp} | .volumes[] | select(.name == \"caller-auth\") | .secret.secretName" "${epp_yaml}")"
+  volume="$("${YQ}" -N "${epp} | .volumes[] | select(.name == \"caller-auth\") | .secret | .secretName + \" \" + (.items | map(.key + \":\" + .path) | join(\",\"))" "${epp_yaml}")"
   mount="$("${YQ}" -N "${epp} | .containers[] | select(.name == \"epp\") | .volumeMounts[] | select(.name == \"caller-auth\") | .mountPath + \" \" + (.readOnly | tostring)" "${epp_yaml}")"
   secret_file="$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}" | "${YQ}" '.requestHandler.trustedCallerAuth.secretFile // ""')"
-  local want_mount="" want_file=""
+  local want_volume="" want_mount="" want_file=""
   if [ -n "${secret_name}" ]; then
+    want_volume="${secret_name} secret:secret"
     want_mount="/etc/llm-d/caller-auth true"
     want_file="/etc/llm-d/caller-auth/secret"
   fi
-  if [ "${volume}" != "${secret_name}" ] || [ "${mount}" != "${want_mount}" ] || [ "${secret_file}" != "${want_file}" ]; then
+  if [ "${volume}" != "${want_volume}" ] || [ "${mount}" != "${want_mount}" ] || [ "${secret_file}" != "${want_file}" ]; then
     echo "Validation failed: caller-auth volume '${volume}', mount '${mount}' or secretFile '${secret_file}' is wrong for test: ${key}"
     exit 1
   fi
@@ -633,19 +635,29 @@ verify_pdb_render llm-d-router-standalone \
 echo "PodDisruptionBudget validation checks passed."
 
 echo "Verifying caller-auth validations..."
-for chart in llm-d-router-gateway llm-d-router-standalone; do
-  # The EPP config loader rejects trustedCallerAuth together with trustCaller, so the chart must not render the two.
-  if output=$("${HELM}" template caller-auth "${SCRIPT_ROOT}/config/charts/${chart}" \
-      --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
-      --set router.callerAuth.secretName=caller-auth --set router.epp.bodyFieldsSanitizationPolicy=trustCaller 2>&1); then
-    echo "${chart}: caller-auth validation failed to reject a Secret together with trustCaller"
-    exit 1
-  fi
-  if ! grep -q "router.callerAuth.secretName" <<<"${output}"; then
-    echo "${chart}: caller-auth validation rejected the values without naming the values path: ${output}"
-    exit 1
-  fi
-done
+verify_caller_auth_validation_failure() {
+  local description="$1"
+  shift
+  local chart output
+  for chart in llm-d-router-gateway llm-d-router-standalone; do
+    if output=$("${HELM}" template caller-auth "${SCRIPT_ROOT}/config/charts/${chart}" \
+        --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+        "$@" 2>&1); then
+      echo "${chart}: caller-auth validation failed to reject ${description}"
+      exit 1
+    fi
+    if ! grep -q "router.callerAuth" <<<"${output}"; then
+      echo "${chart}: caller-auth validation rejected ${description} without naming the values path: ${output}"
+      exit 1
+    fi
+  done
+}
+# The EPP config loader rejects trustedCallerAuth together with trustCaller, so the chart must not render the two.
+verify_caller_auth_validation_failure "a Secret together with trustCaller" \
+  --set router.callerAuth.secretName=caller-auth --set router.epp.bodyFieldsSanitizationPolicy=trustCaller
+verify_caller_auth_validation_failure "a blank Secret name" --set-string "router.callerAuth.secretName=   "
+verify_caller_auth_validation_failure "a Secret name that is not a string" --set router.callerAuth.secretName=123
+verify_caller_auth_validation_failure "a callerAuth value that is not a map" --set router.callerAuth=caller-auth
 echo "Caller-auth validation checks passed."
 
 echo "Verifying leader-election RBAC..."

@@ -805,8 +805,8 @@ true
 {{- end -}}
 
 {{/*
-requestHandler validations: reject a policy or a gRPC method name that the EPP
-rejects at startup. The values edit the built-in configs, so a selected config
+requestHandler validations: reject a policy, a gRPC method name or a caller-auth
+Secret that the EPP rejects at startup. The values edit the built-in configs, so a selected config
 that the chart does not write would ignore them.
 */}}
 {{- define "llm-d-router.validations.epp.requestHandler" -}}
@@ -835,6 +835,20 @@ that the chart does not write would ignore them.
 {{- if not (regexMatch "^/[^/?[:space:]]+/[^/?[:space:]]+$" (toString .)) -}}
 {{- fail (printf ".Values.router.epp.grpcAllowedMethods entries must have the form /package.Service/Method, got %q" (toString .)) -}}
 {{- end -}}
+{{- end -}}
+{{- $callerAuth := .Values.router.callerAuth -}}
+{{- if and (not (kindIs "invalid" $callerAuth)) (not (kindIs "map" $callerAuth)) -}}
+{{- fail (printf "router.callerAuth must be a map, got %s" (kindOf $callerAuth)) -}}
+{{- end -}}
+{{- $secretName := dig "secretName" "" ($callerAuth | default dict) -}}
+{{- if and (not (kindIs "invalid" $secretName)) (not (kindIs "string" $secretName)) -}}
+{{- fail (printf "router.callerAuth.secretName must be a string, got %s" (kindOf $secretName)) -}}
+{{- end -}}
+{{- if and (ne (toString $secretName) "") (eq (trim (toString $secretName)) "") -}}
+{{- fail "router.callerAuth.secretName must not be blank" -}}
+{{- end -}}
+{{- if and (include "llm-d-router.callerAuth.secretName" .) (eq (toString $policy) "trustCaller") -}}
+{{- fail "router.callerAuth.secretName cannot be combined with router.epp.bodyFieldsSanitizationPolicy=trustCaller: the EPP rejects a config that verifies a caller signature and also trusts each caller" -}}
 {{- end -}}
 {{- if or $policySet $methods $paths -}}
 {{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
@@ -943,7 +957,7 @@ Caller auth (router.callerAuth): the Secret that the EPP verifies the signature 
 with, and its mount in the EPP.
 */}}
 {{- define "llm-d-router.callerAuth.secretName" -}}
-{{- dig "secretName" "" (.Values.router.callerAuth | default dict) -}}
+{{- dig "secretName" "" (.Values.router.callerAuth | default dict) | default "" | toString | trim -}}
 {{- end -}}
 
 {{- define "llm-d-router.callerAuth.secretFile" -}}
@@ -963,5 +977,8 @@ with, and its mount in the EPP.
 - name: caller-auth
   secret:
     secretName: {{ . | quote }}
+    items:
+      - key: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
+        path: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
 {{- end -}}
 {{- end -}}
