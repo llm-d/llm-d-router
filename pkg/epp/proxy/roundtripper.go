@@ -55,7 +55,7 @@ var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
 var errBodyReleased = errors.New("request body already released")
 
 const (
-	// readChunk is the growth step of the request body buffer.
+	// readChunk is the smallest growth step of the request body buffer.
 	readChunk = 32 << 10
 	// maxPrealloc caps the buffer allocated from a declared Content-Length.
 	maxPrealloc = 1 << 20
@@ -255,7 +255,12 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 				// the next read, so look for it without growing the buffer.
 				dst = make([]byte, 1)
 			} else {
-				out.body = slices.Grow(out.body, readChunk)
+				// Double the buffer, up to the declared length.
+				grow := max(readChunk, len(out.body))
+				if rem := req.ContentLength - int64(len(out.body)); rem > 0 && int64(grow) > rem {
+					grow = int(rem)
+				}
+				out.body = slices.Grow(out.body, grow)
 				dst = out.body[len(out.body):cap(out.body)]
 			}
 		}

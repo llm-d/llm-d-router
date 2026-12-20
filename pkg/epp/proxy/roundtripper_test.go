@@ -700,3 +700,32 @@ func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkReadBody(b *testing.B) {
+	for _, tc := range []struct {
+		name          string
+		size          int
+		unknownLength bool
+	}{
+		{name: "declared_16mib", size: 16 << 20},
+		{name: "declared_64mib", size: 64 << 20},
+		{name: "unknown_64mib", size: 64 << 20, unknownLength: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: 128 << 20, RequestBodyMemoryLimit: 256 << 20}})
+			data := bytes.Repeat([]byte("x"), tc.size)
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.size)}
+				if tc.unknownLength {
+					req.ContentLength = -1
+				}
+				r := readBody(b.Context(), eng, req)
+				if r.engineErr != nil || r.readErr != nil || len(r.body) != tc.size {
+					b.Fatalf("readBody: %v %v %d", r.engineErr, r.readErr, len(r.body))
+				}
+				eng.RequestBodyBudget().Release(r.reserved)
+			}
+		})
+	}
+}
