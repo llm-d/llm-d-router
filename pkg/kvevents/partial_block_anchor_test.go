@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -86,6 +87,20 @@ func indexedPrefixBlocks(t *testing.T, idx kvblock.Index, tp kvblock.TokenProces
 		indexed++
 	}
 	return indexed, len(keys)
+}
+
+// tierPrefixBlocks returns how many leading canonical blocks of tokens the
+// index holds on tier.
+func tierPrefixBlocks(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, tokens []uint32, tier string) int {
+	t.Helper()
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	for i, key := range keys {
+		if !entryTiers(t, idx, key)[tier] {
+			return i
+		}
+	}
+	return len(keys)
 }
 
 func processStores(t *testing.T, pool *Pool, events ...GenericEvent) {
@@ -308,6 +323,129 @@ func TestSubCanonicalStores_BlockHeldOnAnotherTier(t *testing.T) {
 	)
 	indexed, total := indexedPrefixBlocks(t, idx, tp, conversation, nil)
 	assert.Equal(t, total, indexed)
+}
+
+// A CPU store of blocks the index already maps takes the mapped request keys.
+// A pod sends one without an anchor for those blocks when its GPU removal
+// arrives before the offload store and another pod still holds them. The store
+// anchors its blocks, so the pod's next store chains from the one that ends
+// mid canonical block.
+func TestSubCanonicalStores_MappedTierStoreAnchorsItsBlocks(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	conversation := makeTokens(40)
+	prefix := func() *BlockStoredEvent { return radixNodeStore(conversation, 0, 24, 4, trunkHashBase) }
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{prefix()}}, "pod-b", anchorTestModel)
+
+	offloaded := prefix()
+	offloaded.DeviceTier = "CPU"
+	child := radixNodeStore(conversation, 24, 40, 4, trunkHashBase)
+	child.DeviceTier = "CPU"
+	processStores(t, pool,
+		prefix(),
+		&BlockRemovedEvent{BlockHashes: prefix().BlockHashes},
+		offloaded,
+		child,
+	)
+	// The child completes the block holding tokens 16..31 over tokens 16..23.
+	assert.Equal(t, 2, tierPrefixBlocks(t, idx, tp, conversation, "cpu"))
+}
+
+// A mapped CPU store whose parent ends mid canonical block completes that
+// block, and the tier holds it as it does on the token path.
+func TestSubCanonicalStores_MappedTierStoreCompletesItsParentBlock(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	conversation := makeTokens(48)
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		radixNodeStore(conversation, 0, 48, 4, trunkHashBase),
+	}}, "pod-b", anchorTestModel)
+
+	first := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+	first.DeviceTier = "CPU"
+	second := radixNodeStore(conversation, 24, 48, 4, trunkHashBase)
+	second.DeviceTier = "CPU"
+	processStores(t, pool, first, second)
+	// The second store completes the block holding tokens 16..31.
+	assert.Equal(t, 3, tierPrefixBlocks(t, idx, tp, conversation, "cpu"))
+}
+
+// A mapped CPU store carries no extra keys, so the features of the blocks it
+// leaves mid canonical block are unknown. A child store that completes that
+// block indexes no image-less key and keeps the engine mapping of the image's
+// request key.
+func TestSubCanonicalStores_ChildOfMappedTierStoreKeepsTheImageKey(t *testing.T) {
+	for _, tier := range []string{"CPU", "GPU"} {
+		t.Run(tier, func(t *testing.T) {
+			pool, idx, tp := newTestPool(t, 16)
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			conversation := makeTokens(32)
+			whole := radixNodeStore(conversation, 0, 32, 4, trunkHashBase)
+			whole.ExtraKeys = make([][]any, len(whole.BlockHashes))
+			whole.ExtraKeys[4] = []any{"img-1"}
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{whole}}, "pod-b", anchorTestModel)
+
+			parent := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+			parent.DeviceTier = "CPU"
+			child := radixNodeStore(conversation, 24, 32, 4, trunkHashBase)
+			child.DeviceTier = tier
+			if tier == "GPU" {
+				child.ExtraKeys = make([][]any, len(child.BlockHashes))
+			}
+			processStores(t, pool, parent, child)
+
+			image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+			imageKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel,
+				[]*kvblock.BlockExtraFeatures{nil, image})
+			require.NoError(t, err)
+			imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel, nil)
+			require.NoError(t, err)
+			assert.Empty(t, entryTiers(t, idx, imageless[1]), "the child indexed the image-less key")
+
+			modelSeed := xxhash.Sum64String(anchorTestModel)
+			engineKeys := make([]kvblock.BlockHash, 0, 4)
+			for _, hash := range whole.BlockHashes[4:] {
+				engineKeys = append(engineKeys, namespacedEngineKey(modelSeed, hash))
+			}
+			mapped, err := idx.GetRequestKeys(ctx, engineKeys)
+			require.NoError(t, err)
+			for i, requestKeys := range mapped {
+				assert.Equal(t, imageKeys[1:], requestKeys, "engine block %d", i+4)
+			}
+		})
+	}
+}
+
+// A store that carries extra keys replaces the anchor a mapped store left for
+// the same blocks, so its child completes the image's request key.
+func TestSubCanonicalStores_StoreWithFeaturesReplacesMappedAnchor(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 16)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	conversation := makeTokens(32)
+	whole := radixNodeStore(conversation, 0, 32, 4, trunkHashBase)
+	whole.ExtraKeys = make([][]any, len(whole.BlockHashes))
+	whole.ExtraKeys[4] = []any{"img-1"}
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{whole}}, "pod-b", anchorTestModel)
+
+	offloaded := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+	offloaded.DeviceTier = "CPU"
+	recomputed := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+	recomputed.ExtraKeys = whole.ExtraKeys[:6]
+	child := radixNodeStore(conversation, 24, 32, 4, trunkHashBase)
+	child.ExtraKeys = make([][]any, len(child.BlockHashes))
+	processStores(t, pool, offloaded, recomputed, child)
+
+	image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel,
+		[]*kvblock.BlockExtraFeatures{nil, image})
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	for i, key := range keys {
+		assert.True(t, slices.ContainsFunc(result[key], func(e kvblock.PodEntry) bool {
+			return e.PodIdentifier == "pod-a" && e.DeviceTier == "gpu"
+		}), "canonical block %d", i)
+	}
 }
 
 // A device-tier update announces blocks without tokens. It holds their anchors
