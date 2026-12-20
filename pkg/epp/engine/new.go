@@ -222,7 +222,14 @@ func assembleDiscovery(
 	rawConfig *configapiv1.EndpointPickerConfig,
 	dlRuntime *datalayer.Runtime,
 	injected fwkdl.EndpointDiscovery,
+	offline bool,
 ) (discoveryAssembly, error) {
+	if err := validateKubernetesDiscoveryPluginsSelected(rawConfig); err != nil {
+		return discoveryAssembly{}, err
+	}
+	if injected != nil && KubernetesDiscoveryPlugin(rawConfig) {
+		return discoveryAssembly{}, errors.New("cannot use WithEndpointDiscovery when the configuration selects a Kubernetes discovery plugin")
+	}
 	if injected != nil {
 		if k8sDisc, ok := injected.(KubernetesDiscovery); ok {
 			return assembleKubernetesFlagDiscovery(ctx, cfg, dlRuntime, k8sDisc)
@@ -241,23 +248,46 @@ func assembleDiscovery(
 		return assembleNonK8sDiscovery(ctx, cfg, dlRuntime, nil)
 	}
 	if source == DiscoverySourceConfig {
-		gknn, err := PluginDiscoveryGKNN(cfg.PoolName, cfg.PoolNamespace, cfg.PodName)
-		if err != nil {
-			return discoveryAssembly{}, err
+		var gknn common.GKNN
+		if offline {
+			gknn = defaultPoolGKNN(cfg.PoolNamespace, cfg.PoolName)
+		} else {
+			resolved, err := PluginDiscoveryGKNN(cfg.PoolName, cfg.PoolNamespace, cfg.PodName)
+			if err != nil {
+				return discoveryAssembly{}, err
+			}
+			gknn = *resolved
 		}
 		ds := datastore.NewDatastore(ctx, dlRuntime).WithEndpointPool(datalayer.NewEndpointPool(gknn.Namespace, gknn.Name))
 		ds.WithDataParallelStartRankLabel(cfg.DataParallelStartRankLabel)
 		return discoveryAssembly{
 			mode:                RunModeK8s,
-			gknn:                *gknn,
+			gknn:                gknn,
 			datastore:           ds,
 			configuredDiscovery: true,
 		}, nil
 	}
 
-	k8sDisc, err := NewKubernetesDiscovery(cfg)
-	if err != nil {
-		return discoveryAssembly{}, err
+	var k8sDisc KubernetesDiscovery
+	if offline {
+		// Without a configured Kubernetes discovery plugin, setup adds the
+		// built-in one to the handle before Configure, where it registers its
+		// notification sources, so validate the data layer with it too. Use a
+		// synthetic GKNN so offline validation works with EndpointSelector
+		// when PodName is unset.
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{
+				Namespace: ResolvePoolNamespace(cfg.PoolNamespace),
+				Name:      defaultPoolName,
+			},
+			GroupKind: schema.GroupKind{Group: cfg.PoolGroup, Kind: "InferencePool"},
+		}
+		k8sDisc = NewKubernetesDiscoveryForGKNN(source, gknn)
+	} else {
+		k8sDisc, err = NewKubernetesDiscovery(cfg)
+		if err != nil {
+			return discoveryAssembly{}, err
+		}
 	}
 	return assembleKubernetesFlagDiscovery(ctx, cfg, dlRuntime, k8sDisc)
 }
@@ -310,15 +340,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		}
 	}
 	rawConfig := loaded.RawConfig
-	if err := validateKubernetesDiscoveryPluginsSelected(rawConfig); err != nil {
-		return nil, err
-	}
-	if o.endpointDiscovery != nil && KubernetesDiscoveryPlugin(rawConfig) {
-		return nil, errors.New("cannot use WithEndpointDiscovery when the configuration selects a Kubernetes discovery plugin")
-	}
-
 	dlRuntime := datalayer.NewRuntime(cfg.RefreshMetricsInterval)
-	da, err := assembleDiscovery(ctx, &cfg, rawConfig, dlRuntime, o.endpointDiscovery)
+	da, err := assembleDiscovery(ctx, &cfg, rawConfig, dlRuntime, o.endpointDiscovery, false)
 	if err != nil {
 		return nil, err
 	}
@@ -470,50 +493,29 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 		}
 	}
 	rawConfig := loaded.RawConfig
-
-	source, mode, err := SelectDiscovery(&cfg, rawConfig)
-	if err != nil {
-		return err
-	}
-
-	namespace := ResolvePoolNamespace(cfg.PoolNamespace)
 	dlRuntime := datalayer.NewRuntime(cfg.RefreshMetricsInterval)
-	pool := datalayer.NewEndpointPool(namespace, defaultPoolName)
-	ds := datastore.NewDatastore(ctx, dlRuntime).WithEndpointPool(pool)
-	if _, err := LoadObjectivesFile(cfg.ObjectivesFile, ds); err != nil {
-		return err
-	}
-
-	var extraDisc fwkdl.EndpointDiscovery
-	if mode == RunModeK8s && source != DiscoverySourceConfig {
-		// Without a configured Kubernetes discovery plugin, setup adds the
-		// built-in one to the handle before Configure, where it registers its
-		// notification sources, so validate the data layer with it too. Use a
-		// synthetic GKNN so offline validation works with EndpointSelector
-		// when PodName is unset.
-		gknn := common.GKNN{
-			NamespacedName: types.NamespacedName{Namespace: namespace, Name: defaultPoolName},
-			GroupKind:      schema.GroupKind{Group: cfg.PoolGroup, Kind: "InferencePool"},
-		}
-		extraDisc = NewKubernetesDiscoveryForGKNN(source, gknn)
-	}
-
-	eppConfig, handle, _, err := InstantiateConfig(ctx, rawConfig, ds, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, extraDisc)
+	da, err := assembleDiscovery(ctx, &cfg, rawConfig, dlRuntime, o.endpointDiscovery, true)
 	if err != nil {
 		return err
 	}
-	var configuredDisc fwkdl.EndpointDiscovery
-	if source == DiscoverySourceConfig {
-		if configuredDisc, err = ResolveEndpointDiscovery(handle, rawConfig); err != nil {
+
+	eppConfig, handle, _, err := InstantiateConfig(ctx, rawConfig, da.datastore, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, da.extraDiscovery)
+	if err != nil {
+		return err
+	}
+	disc := o.endpointDiscovery
+	if disc == nil && da.configuredDiscovery {
+		disc, err = ResolveEndpointDiscovery(handle, rawConfig)
+		if err != nil {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
 	}
-	if mode == RunModeK8s {
+	if da.mode == RunModeK8s {
 		var fcSyncer fwkplugin.Plugin
 		if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, namespace, fcSyncer); err != nil {
+		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
 			return err
 		}
 	}
@@ -523,8 +525,8 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 	if err := dlRuntime.Configure(eppConfig.DataConfig, logger); err != nil {
 		return fmt.Errorf("failed to configure datalayer: %w", err)
 	}
-	if mode == RunModeK8s && configuredDisc != nil {
-		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, configuredDisc); err != nil {
+	if da.mode == RunModeK8s && da.configuredDiscovery && o.endpointDiscovery == nil {
+		if err := CheckKubernetesDiscoveryNotificationSource(dlRuntime, disc); err != nil {
 			return err
 		}
 	}

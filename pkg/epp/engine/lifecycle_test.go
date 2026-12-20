@@ -748,4 +748,82 @@ func TestValidateConfig(t *testing.T) {
 		})
 		require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())), "fairness-id-metric-label-limit")
 	})
+
+	t.Run("zero_request_body_memory_limit_rejected", func(t *testing.T) {
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "epp"
+			c.RequestBodyMemoryLimit = 0
+		})
+		require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())), "request-body-memory-limit must be positive")
+	})
+
+	t.Run("injected_non_k8s_discovery_without_pool_or_selector", func(t *testing.T) {
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "injected-disc", Name: "injected-disc"},
+			ready: make(chan struct{}),
+		}
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+		})
+		require.NoError(t, ValidateConfig(t.Context(), cfg, WithEndpointDiscovery(disc), WithLogger(logr.Discard())))
+	})
+
+	t.Run("injected_k8s_discovery_validates_with_pool_namespace", func(t *testing.T) {
+		gknn := common.GKNN{
+			NamespacedName: types.NamespacedName{Namespace: "prod", Name: "pool-a"},
+			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
+		}
+		k8sDisc := &recordingK8sDiscovery{
+			countingDiscovery: countingDiscovery{
+				name:  fwkplugin.TypedName{Type: k8sdiscovery.InferencePoolPluginType, Name: "injected-k8s"},
+				ready: make(chan struct{}),
+			},
+			gknn: gknn,
+		}
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+		})
+		require.NoError(t, ValidateConfig(t.Context(), cfg, WithEndpointDiscovery(k8sDisc), WithLogger(logr.Discard())))
+	})
+
+	t.Run("injected_discovery_rejected_when_config_selects_k8s_discovery", func(t *testing.T) {
+		const k8sType = "test-validate-selected-k8s-with-injected"
+		fwkplugin.RegisterKubernetesDiscovery(k8sType, fwkplugin.StabilityBeta,
+			func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+				return &stubDiscovery{name: fwkplugin.TypedName{Type: k8sType, Name: "k8s-disc"}}, nil
+			})
+		t.Cleanup(func() {
+			delete(fwkplugin.Registry, k8sType)
+			delete(fwkplugin.RegistryMetadata, k8sType)
+		})
+
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "injected-disc", Name: "injected-disc"},
+			ready: make(chan struct{}),
+		}
+		k8sCfg := fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: k8s-disc
+    type: %s
+  - name: random-picker
+    type: random-picker
+  - name: single-profile-handler
+    type: single-profile-handler
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: random-picker
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: k8s-disc
+`, k8sType)
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = k8sCfg
+		})
+		require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithEndpointDiscovery(disc), WithLogger(logr.Discard())),
+			"cannot use WithEndpointDiscovery when the configuration selects a Kubernetes discovery plugin")
+	})
 }

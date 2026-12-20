@@ -46,7 +46,8 @@ Callers embed `Engine` with this sequence:
    - Call `eng.NewSession(reqCtx)` for each request and always defer
      `sess.Close(reqCtx)`.
    - Drive the session with `OnRequestHeaders`, `OnRequestBody`,
-     `OnResponseHeaders`, and `OnResponseBody`.
+     `OnResponseHeaders`, `OnResponseBodyChunk`, and `OnResponseTrailers` (for
+     transports that deliver response trailers).
 
 ## Offline Configuration Validation
 
