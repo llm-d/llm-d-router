@@ -179,6 +179,22 @@ func SaturationStageFromContext(ctx context.Context) string {
 	return stage
 }
 
+type dispatchEvaluationKey struct{}
+
+// WithDispatchEvaluation returns a context marking the SaturationDetector.Saturation calls made
+// with it as evaluations by the flow control dispatch loop. Admission plugins evaluate the
+// endpoints kept for one request under the same stage names, and the mark lets a detector tell
+// the two callers apart.
+func WithDispatchEvaluation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dispatchEvaluationKey{}, true)
+}
+
+// IsDispatchEvaluation reports whether ctx carries the mark set by WithDispatchEvaluation.
+func IsDispatchEvaluation(ctx context.Context) bool {
+	marked, _ := ctx.Value(dispatchEvaluationKey{}).(bool)
+	return marked
+}
+
 // DispatchReservationTracker closes the observation gap between flow-control dispatch and the
 // request lifecycle hooks that publish in-flight load. A reservation is created immediately
 // before a request is released from the flow-control queue and removed after PreRequest hooks

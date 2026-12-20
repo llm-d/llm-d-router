@@ -278,6 +278,10 @@ func (p *Processor) Run(ctx context.Context) {
 	p.wg.Add(1)
 	go p.runCleanupSweep(ctx)
 
+	// The mark lets a saturation detector tell the evaluations of this loop from those of
+	// admission plugins. Setting it once here adds no allocation to a dispatch cycle.
+	ctx = flowcontrol.WithDispatchEvaluation(ctx)
+
 	// A reset timer avoids waking the Run goroutine 1,000 times a second for an idle pool. While the
 	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
 	// 100 endpoints that is 6.8 KB and 25 allocs per cycle (BenchmarkDispatchCycleIdle). A new item

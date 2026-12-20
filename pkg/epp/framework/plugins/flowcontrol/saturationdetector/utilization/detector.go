@@ -99,6 +99,13 @@ type Detector struct {
 	// lastKVCapacityWarnNanos is the wall-clock time (UnixNano) of the most recent log about a
 	// projected KV cache growth that is not applied.
 	lastKVCapacityWarnNanos atomic.Int64
+
+	// lastTermLogNanos is the wall-clock time (UnixNano) of the most recent log of the terms of a
+	// saturation at or above 1.0, for the unpartitioned pool, the prefill stage and the decode
+	// stage, each kept apart for the dispatch loop and for other callers. An admission plugin
+	// evaluates the endpoints kept for one request under the stage name the dispatch loop uses,
+	// so one interval for both would let that evaluation suppress the line for the whole stage.
+	lastTermLogNanos [3][2]atomic.Int64
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -264,8 +271,8 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		return 1.0
 	}
 
-	var totalScore float64
-	staleCount := 0
+	var totalScore, queueScore, kvScore, projectedScore, staleScore float64
+	var staleCount, atQueueThreshold, atKVThreshold, atProjectedCapacity int
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
@@ -277,6 +284,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 				// exist so operators can tell that stall apart from genuine overload (which
 				// typically scores above 1.0).
 				totalScore += 1.0
+				staleScore += 1.0
 			}
 			staleCount++
 			continue
@@ -286,9 +294,27 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		load := d.inFlightLoad(attrs)
 		qRatio := queueDepth(podMetrics, attrs, load) / float64(d.config.QueueDepthThreshold)
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
+		projected := d.projectedKVCacheUsage(podMetrics, load)
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
-		totalScore += max(qRatio, kvRatio, d.projectedKVCacheUsage(podMetrics, load))
+		totalScore += max(qRatio, kvRatio, projected)
+		switch {
+		case qRatio >= kvRatio && qRatio >= projected:
+			queueScore += qRatio
+		case kvRatio >= projected:
+			kvScore += kvRatio
+		default:
+			projectedScore += projected
+		}
+		if qRatio >= 1.0 {
+			atQueueThreshold++
+		}
+		if kvRatio >= 1.0 {
+			atKVThreshold++
+		}
+		if projected >= 1.0 {
+			atProjectedCapacity++
+		}
 	}
 
 	metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, staleCount)
@@ -296,17 +322,56 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		d.maybeLogStaleEndpoints(staleCount, len(candidates))
 	}
 
+	scored := float64(len(candidates))
 	// Under ignore, stale endpoints are out of the average; if every candidate is stale the pool
 	// scores 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
 	if d.config.StalenessPolicy == StalenessIgnore {
-		fresh := len(candidates) - staleCount
-		if fresh == 0 {
+		scored -= float64(staleCount)
+		if scored == 0 {
 			return 0.0
 		}
-		return totalScore / float64(fresh)
 	}
 
-	return totalScore / float64(len(candidates))
+	saturation := totalScore / scored
+	if saturation >= 1.0 {
+		if dispatch := flowcontrol.IsDispatchEvaluation(ctx); d.termLogDue(stage, dispatch) {
+			// queueDepth, kvCache, projectedKVCache and staleMetrics add up to the saturation.
+			// Two pools can log the same four values with different terms at their limits, which
+			// the three counts tell apart.
+			d.logger.V(logutil.DEFAULT).Info("Saturation is at or above 1.0",
+				"stage", stage,
+				"dispatch", dispatch,
+				"endpoints", len(candidates),
+				"saturation", saturation,
+				"queueDepth", queueScore/scored,
+				"kvCache", kvScore/scored,
+				"projectedKVCache", projectedScore/scored,
+				"staleMetrics", staleScore/scored,
+				"endpointsAtQueueDepthThreshold", atQueueThreshold,
+				"endpointsAtKVCacheThreshold", atKVThreshold,
+				"endpointsAtProjectedKVCacheCapacity", atProjectedCapacity)
+		}
+	}
+	return saturation
+}
+
+// termLogDue reports whether staleWarnInterval has passed since the last log of saturation terms
+// for the stage and caller, and records the current time when it has.
+func (d *Detector) termLogDue(stage string, dispatch bool) bool {
+	byCaller := &d.lastTermLogNanos[0]
+	switch stage {
+	case flowcontrol.SaturationStagePrefill:
+		byCaller = &d.lastTermLogNanos[1]
+	case flowcontrol.SaturationStageDecode:
+		byCaller = &d.lastTermLogNanos[2]
+	}
+	last := &byCaller[0]
+	if dispatch {
+		last = &byCaller[1]
+	}
+	now := time.Now().UnixNano()
+	prev := last.Load()
+	return now-prev >= int64(staleWarnInterval) && last.CompareAndSwap(prev, now)
 }
 
 // maybeLogStaleEndpoints logs the stale-metrics condition at most once per staleWarnInterval.
