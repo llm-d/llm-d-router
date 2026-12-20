@@ -1182,6 +1182,18 @@ var exactCaseOptions = jsonv2.JoinOptions(
 	jsontext.AllowInvalidUTF8(true),
 )
 
+// exactCaseV1Options keep encoding/json semantics and error types but match
+// object keys with exact case.
+var exactCaseV1Options = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false))
+
+// UnmarshalExactCase decodes data into v as encoding/json does, with the same
+// error types and fields, except that object keys match struct fields with
+// exact case, as vLLM reads them. With encoding/json a case-variant key such
+// as "Messages" after "messages" would replace the value vLLM serves.
+func UnmarshalExactCase(data []byte, v any) error {
+	return jsonv2.Unmarshal(data, v, exactCaseV1Options)
+}
+
 // UnmarshalJSON reads the keys of a part with exact case, as vLLM does.
 // encoding/json matches keys case-insensitively, so a part with both "type"
 // and "Type" would otherwise be read as a different part than vLLM serves.
@@ -1350,7 +1362,7 @@ type AnthropicContent struct {
 func (ac *AnthropicContent) UnmarshalJSON(data []byte) error {
 	if trimmed := bytes.TrimLeft(data, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
 		var blocks []AnthropicContentBlock
-		if err := json.Unmarshal(data, &blocks); err != nil {
+		if err := UnmarshalExactCase(data, &blocks); err != nil {
 			return err
 		}
 		ac.Structured = blocks
@@ -1429,7 +1441,7 @@ func (b AnthropicContentBlock) ImageSource() *AnthropicImageSource {
 		return nil
 	}
 	var src *AnthropicImageSource
-	if err := json.Unmarshal(b.Source, &src); err != nil {
+	if err := UnmarshalExactCase(b.Source, &src); err != nil {
 		return nil
 	}
 	return src

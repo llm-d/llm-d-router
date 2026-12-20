@@ -610,7 +610,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	case chatCompletionsAPI:
 		validationErr := errors.New("invalid chat completions request: must have valid messages field")
 		var chatCompletions request.ChatCompletionsRequest
-		if err := json.Unmarshal(rawBody, &chatCompletions); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &chatCompletions); err != nil {
 			return nil, requestBodyDecodeError(err, "chat completions", validationErr)
 		}
 		if err := validateChatCompletionsMessages(chatCompletions.Messages); err != nil {
@@ -626,7 +626,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			CacheSalt string          `json:"cache_salt,omitempty"`
 			Echo      json.RawMessage `json:"echo,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &completions); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &completions); err != nil {
 			return nil, requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 		return &request.InferenceRequestBody{
