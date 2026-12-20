@@ -406,6 +406,9 @@ type bestMatchPeer struct {
 	// waitingQueue is the source's waiting-queue depth at Produce time, read
 	// by the cost model in PreRequest.
 	waitingQueue int
+	// endpoint is the pull tracker's endpoint under id at Produce time. Nil
+	// without TrackInFlightPulls.
+	endpoint fwkdl.Endpoint
 }
 
 // attrKey returns the request-attribute key carrying the best-match peer,
@@ -524,6 +527,9 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 				cachedTokens: candidates[chosen].cached,
 				hasTierData:  candidates[chosen].hasTierData,
 				waitingQueue: waitingQueueSize(candidates[chosen].ep),
+			}
+			if p.pulls != nil {
+				best.endpoint = p.pulls.endpoint(md.ID)
 			}
 		}
 	}
@@ -719,7 +725,7 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 		kv = append(kv, "p2pPort", best.p2pPort)
 	}
 	if p.pulls != nil {
-		p.pulls.acquire(ctx, request.RequestID, best.id, delta)
+		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, delta)
 	}
 	return nil
 }

@@ -455,6 +455,48 @@ func TestInFlightPulls_StaleDeleteIgnored(t *testing.T) {
 	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete}))
 }
 
+// A pull whose source is deleted or replaced between Produce and PreRequest
+// is not counted: the deleted source gets no series back, and the
+// replacement's load is not touched.
+func TestInFlightPulls_LateAcquireNotCounted(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	p := newTrackingProducer(t, "test")
+	computing := endpoint(p.Producer, "pod-a", "10.0.0.1", 1)
+	produce := func(requestID string) *scheduling.InferenceRequest {
+		req := &scheduling.InferenceRequest{RequestID: requestID, Headers: map[string]string{}, Body: bodyWith(map[string]any{})}
+		require.NoError(t, p.Produce(ctx, req, []scheduling.Endpoint{computing, endpoint(p.Producer, "pod-b", "10.0.0.2", 3)}))
+		return req
+	}
+	preRequest := func(req *scheduling.InferenceRequest) {
+		require.NoError(t, p.PreRequest(ctx, req, decodeOnly(computing)))
+		assertSource(t, req, "10.0.0.2", defaultP2PConnectorPort)
+	}
+
+	deleted := sourceEndpoint()
+	extract(t, p, fwkdl.EventAddOrUpdate, deleted)
+	late := produce("req-deleted")
+	extract(t, p, fwkdl.EventDelete, deleted)
+	preRequest(late)
+	requireNoSeries(t)
+	p.ResponseBody(ctx, late, chunk(true, false), nil)
+	requireNoSeries(t)
+
+	replaced := sourceEndpoint()
+	extract(t, p, fwkdl.EventAddOrUpdate, replaced)
+	late = produce("req-replaced")
+	extract(t, p, fwkdl.EventAddOrUpdate, sourceEndpoint())
+	preRequest(late)
+	requireNoSeries(t)
+
+	live := produce("req-live")
+	preRequest(live)
+	requirePulls(t, "test", 1)
+	p.ResponseBody(ctx, late, chunk(true, false), nil)
+	requirePulls(t, "test", 1)
+	p.ResponseBody(ctx, live, chunk(true, false), nil)
+	requirePulls(t, "test", 0)
+}
+
 // Both gauges are registered, and a second registration is not an error.
 func TestRegisterPullMetrics(t *testing.T) {
 	registry := prometheus.NewRegistry()

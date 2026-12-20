@@ -105,14 +105,21 @@ func newPullTracker(ctx context.Context, producerName string) *pullTracker {
 }
 
 // acquire counts a pull from source for the request and adds its tokens to
-// the source's load. A second acquire for the same request is ignored. ctx
-// keeps the janitor from releasing the pull while the request is alive.
-func (t *pullTracker) acquire(ctx context.Context, requestID string, source fwkdl.ID, tokens int) {
+// the source's load. selected is the endpoint the tracker held under source
+// when Produce chose it; if that endpoint has been deleted or replaced since,
+// the pull is not counted, so it neither brings back a deleted source's series
+// nor lands on a replacement's load. A second acquire for the same request is
+// ignored. ctx keeps the janitor from releasing the pull while the request is
+// alive.
+func (t *pullTracker) acquire(ctx context.Context, requestID string, source fwkdl.ID, selected fwkdl.Endpoint, tokens int) {
 	if requestID == "" {
 		return
 	}
 	// Count before the entry is stored, so a release can't run before the count.
-	load := t.add(source, tokens)
+	load := t.add(source, selected, tokens)
+	if load == nil {
+		return
+	}
 	if _, existed := t.state.ReadOrWrite(requestID, pullStateKey, &pullEntry{tracker: t, source: source, load: load, tokens: tokens}); existed {
 		t.remove(source, load, tokens)
 		return
@@ -128,11 +135,23 @@ func (t *pullTracker) release(requestID string) {
 	t.state.Delete(requestID)
 }
 
-// add counts a pull of tokens against source and returns the load it was
-// counted in, for the pull's release.
-func (t *pullTracker) add(source fwkdl.ID, tokens int) *pullLoad {
+// endpoint returns the endpoint the tracker holds under id, or nil when it
+// holds none.
+func (t *pullTracker) endpoint(id fwkdl.ID) fwkdl.Endpoint {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.endpoints[id]
+}
+
+// add counts a pull of tokens against source and returns the load it was
+// counted in, for the pull's release, or nil without counting when selected
+// is no longer the endpoint under source.
+func (t *pullTracker) add(source fwkdl.ID, selected fwkdl.Endpoint, tokens int) *pullLoad {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.endpoints[source] != selected {
+		return nil
+	}
 	load := t.loads[source]
 	if load == nil {
 		load = &pullLoad{}
