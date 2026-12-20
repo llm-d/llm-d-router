@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"net"
 	"net/netip"
@@ -229,7 +230,7 @@ type peerLink struct {
 	queue   chan []byte
 	// queuedBytes is the size of the messages in queue.
 	queuedBytes   atomic.Int64
-	v2Queue       chan *v2pb.SyncRequest
+	v2Queue       chan []byte
 	v2QueuedBytes atomic.Int64
 	protocol      atomic.Int32
 	v2MaxFrame    atomic.Int64
@@ -704,7 +705,13 @@ func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
 			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode message failed") })
 			continue
 		}
-		s.applyFromStream(fwkdl.StateKey(env.Key), env, streamSeq, time.Now())
+		var values iter.Seq2[string, []byte]
+		if len(env.Values) > 0 {
+			values = maps.All(env.Values)
+		}
+		if !s.applyFromStream(fwkdl.StateKey(env.Key), env.Replica, env.Pod, values, env.Deleted, streamSeq, time.Now()) {
+			return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
+		}
 	}
 }
 
@@ -713,82 +720,99 @@ func (s *P2PSyncer) receive(stream grpc.ServerStream) error {
 // and from at most maxPeers replicas at once. A dropped value is resent
 // within refreshInterval.
 func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
-	s.applyFromStream(key, env, 0, now)
+	var values iter.Seq2[string, []byte]
+	if len(env.Values) > 0 {
+		values = maps.All(env.Values)
+	}
+	s.applyFromStream(key, env.Replica, env.Pod, values, env.Deleted, 0, now)
 }
 
-func (s *P2PSyncer) applyFromStream(key fwkdl.StateKey, env envelope, streamSeq uint64, now time.Time) {
-	if env.Replica == s.replicaID {
-		return
+// applyFromStream stores a peer's values and refreshes the aggregates they
+// feed. It returns false when streamSeq has been superseded by a newer stream
+// from the same replica.
+func (s *P2PSyncer) applyFromStream(
+	key fwkdl.StateKey,
+	replica, pod string,
+	values iter.Seq2[string, []byte],
+	deleted []string,
+	streamSeq uint64,
+	now time.Time,
+) bool {
+	if replica == s.replicaID {
+		return true
 	}
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	peer, ok := s.peers[env.Replica]
+	peer, ok := s.peers[replica]
 	if !ok {
 		if len(s.peers) >= maxPeers {
 			s.peerLimitLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Error(fmt.Errorf("more than %d peer replicas", maxPeers),
-					"p2p-syncer: dropped a message", "pod", env.Pod, "replica", env.Replica)
+					"p2p-syncer: dropped a message", "pod", pod, "replica", replica)
 			})
-			return
+			return true
 		}
-		peer = &peerState{pod: env.Pod}
-		s.peers[env.Replica] = peer
+		peer = &peerState{pod: pod}
+		s.peers[replica] = peer
 		s.newPeerLog.Do(func() {
-			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: receiving from peer", "pod", env.Pod, "replica", env.Replica)
+			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: receiving from peer", "pod", pod, "replica", replica)
 		})
 	}
 	if streamSeq > 0 {
 		if streamSeq < peer.activeStream {
-			return
+			return false
 		}
 		peer.activeStream = streamSeq
 	}
 	peer.heardAt = now
 	ks := s.specs[key]
-	if ks == nil || (len(env.Values) == 0 && len(env.Deleted) == 0) {
-		return
+	if ks == nil || (values == nil && len(deleted) == 0) {
+		return true
 	}
 	byEndpoint := s.received[key]
 	if byEndpoint == nil {
 		byEndpoint = make(map[string]map[string]*receivedValue)
 		s.received[key] = byEndpoint
 	}
-	for endpointID, raw := range env.Values {
-		// recordSent creates even an empty snapshot. Delete removes it under
-		// recvMu, so this check stays valid until we finish the update.
-		if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
-			continue
-		}
-		byReplica := byEndpoint[endpointID]
-		rawHash := xxhash.Sum64(raw)
-		if existing := byReplica[env.Replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
-			existing.receivedAt = now
-			continue
-		}
-		value, err := crossreplica.DecodeValue(raw, ks.prototype)
-		if err != nil {
-			s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
-			continue
-		}
-		if byReplica == nil {
-			byReplica = make(map[string]*receivedValue)
-			byEndpoint[endpointID] = byReplica
-		}
-		byReplica[env.Replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
-		s.refreshAggregateLocked(key, endpointID)
-	}
-	for _, endpointID := range env.Deleted {
-		if byReplica, ok := byEndpoint[endpointID]; ok {
-			if _, had := byReplica[env.Replica]; !had {
+	if values != nil {
+		for endpointID, raw := range values {
+			// recordSent creates even an empty snapshot. Delete removes it under
+			// recvMu, so this check stays valid until we finish the update.
+			if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
 				continue
 			}
-			delete(byReplica, env.Replica)
+			byReplica := byEndpoint[endpointID]
+			rawHash := xxhash.Sum64(raw)
+			if existing := byReplica[replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+				existing.receivedAt = now
+				continue
+			}
+			value, err := crossreplica.DecodeValue(raw, ks.prototype)
+			if err != nil {
+				s.decodeLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: decode value failed", "key", string(key)) })
+				continue
+			}
+			if byReplica == nil {
+				byReplica = make(map[string]*receivedValue)
+				byEndpoint[endpointID] = byReplica
+			}
+			byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
+			s.refreshAggregateLocked(key, endpointID)
+		}
+	}
+	for _, endpointID := range deleted {
+		if byReplica, ok := byEndpoint[endpointID]; ok {
+			if _, had := byReplica[replica]; !had {
+				continue
+			}
+			delete(byReplica, replica)
 			if len(byReplica) == 0 {
 				delete(byEndpoint, endpointID)
 			}
 			s.refreshAggregateLocked(key, endpointID)
 		}
 	}
+	return true
 }
 
 // refreshAggregateLocked recomputes the peer aggregate for one endpoint from
@@ -988,7 +1012,7 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 		address:       address,
 		conn:          conn,
 		queue:         make(chan []byte, sendQueueLimit),
-		v2Queue:       make(chan *v2pb.SyncRequest, sendQueueLimit),
+		v2Queue:       make(chan []byte, sendQueueLimit),
 		v2FallbackLog: rate.Sometimes{Interval: errorLogPeriod},
 		cancel:        cancel,
 	}

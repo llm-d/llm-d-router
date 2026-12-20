@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
@@ -189,13 +190,17 @@ func TestV2NegotiationSyncDeleteAndHeartbeat(t *testing.T) {
 	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, testEndpointID))
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 2 }, eventually, tick)
 
-	// Heartbeats keep peer liveness on b after a stops publishing values.
+	// Heartbeats advance peer liveness on b after a stops publishing values.
+	b.syncer.recvMu.Lock()
+	before := b.syncer.peers[a.syncer.replicaID].heardAt
+	b.syncer.recvMu.Unlock()
+
 	a.syncer.sendHeartbeat()
 	require.Eventually(t, func() bool {
 		b.syncer.recvMu.Lock()
 		defer b.syncer.recvMu.Unlock()
-		_, ok := b.syncer.peers[a.syncer.replicaID]
-		return ok
+		peer, ok := b.syncer.peers[a.syncer.replicaID]
+		return ok && peer.heardAt.After(before)
 	}, eventually, tick)
 }
 
@@ -276,8 +281,14 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 	publishUntil(t, func() bool { return v1Peer.requests() == 3 }, a)
 	require.Equal(t, linkProtocolV1, a.link("peer").protocol.Load())
 
-	// Upgrade peer on the same address to a v2-capable replica; a promotes to v2.
+	// Queue a stale v1 frame before upgrade so we verify upgrade drains link.queue.
+	link := a.link("peer")
 	v1Peer.close()
+	staleV1 := make([]byte, 512)
+	link.queuedBytes.Add(int64(len(staleV1)))
+	link.queue <- staleV1
+
+	// Upgrade peer on the same address to a v2-capable replica; a promotes to v2.
 	upgraded := newV2Replica(t, "peer", addr, 30*time.Second, 10*time.Second)
 	a.loads.set(testEndpointID, 5)
 	require.Eventually(t, func() bool {
@@ -285,6 +296,8 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 		a.publish(t)
 		return upgraded.requests(testEndpointID) == 5 && a.link("peer").protocol.Load() == linkProtocolV2
 	}, 5*time.Second, tick)
+	assert.Empty(t, link.queue, "upgrading to v2 must drain queued v1 frames")
+	assert.Zero(t, link.queuedBytes.Load(), "upgrading to v2 must reset v1 queued byte accounting")
 
 	// Roll peer back to v1-only on the same address; a falls back to v1 cleanly.
 	upgraded.syncer.close()
@@ -432,11 +445,11 @@ func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 	sendV2(2)
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 2 }, eventually, tick)
 
-	// Late message on superseded v1 stream 1 must be ignored. Closing the send
-	// side and waiting for EOF ensures b has processed the frame before asserting.
+	// Late message on superseded v1 stream 1 must be ignored and abort the stream.
 	require.NoError(t, s1.SendMsg(encodeV1(99)))
 	require.NoError(t, s1.CloseSend())
-	_ = s1.RecvMsg(new([]byte))
+	err = s1.RecvMsg(new([]byte))
+	require.Equal(t, codes.Aborted, status.Code(err), "superseded v1 stream must exit with Aborted")
 	assert.Equal(t, int64(2), b.requests(testEndpointID), "superseded v1 stream must not overwrite v2 state")
 
 	// Stream 3 (v1, rollback) supersedes v2 stream 2 and delivers 4.
@@ -446,10 +459,11 @@ func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 	require.NoError(t, s3.SendMsg(encodeV1(4)))
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 4 }, eventually, tick)
 
-	// Late message on superseded v2 stream 2 must be ignored.
+	// Late message on superseded v2 stream 2 must be ignored and abort the stream.
 	sendV2(88)
 	require.NoError(t, s2.CloseSend())
-	_, _ = s2.Recv()
+	_, err = s2.Recv()
+	require.Equal(t, codes.Aborted, status.Code(err), "superseded v2 stream must exit with Aborted")
 	assert.Equal(t, int64(4), b.requests(testEndpointID), "superseded v2 stream must not overwrite rolled-back v1 state")
 }
 
@@ -482,7 +496,7 @@ func TestV2HandshakeRejectsMalformedAndUnsupportedHello(t *testing.T) {
 
 func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
-	link := &peerLink{v2Queue: make(chan *v2pb.SyncRequest, sendQueueLimit)}
+	link := &peerLink{v2Queue: make(chan []byte, sendQueueLimit)}
 	link.protocol.Store(linkProtocolV2)
 	a.syncer.linkList.Store(&[]*peerLink{link})
 
@@ -494,9 +508,11 @@ func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 			},
 		},
 	}
-	frameSize := int64(len(req.GetSnapshot().GetValues()[0].GetPayload()))
-	for range maxV2QueuedBytes/maxMessageBytes + 2 {
-		a.syncer.enqueueV2(req, frameSize)
+	frame, err := proto.Marshal(req)
+	require.NoError(t, err)
+	frameSize := int64(len(frame))
+	for range maxV2QueuedBytes/int(frameSize) + 2 {
+		a.syncer.enqueueV2(frame)
 	}
 	assert.LessOrEqual(t, link.v2QueuedBytes.Load(), int64(maxV2QueuedBytes))
 	assert.Equal(t, int(maxV2QueuedBytes/frameSize), len(link.v2Queue))
@@ -537,4 +553,204 @@ func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 	mesh(a, b)
 	a.loads.set(testEndpointID, 6)
 	publishUntil(t, func() bool { return b.requests(testEndpointID) == 6 }, a, b)
+}
+
+type customMaxFrameV2Server struct {
+	v2pb.UnimplementedPeerSyncServer
+	maxFrameBytes uint32
+
+	mu           sync.Mutex
+	maxSeenBytes int
+	received     map[string][]byte
+	v2Streams    atomic.Int64
+	v1Received   atomic.Int64
+}
+
+func (c *customMaxFrameV2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]) error {
+	c.v2Streams.Add(1)
+	req, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if req.GetHello() == nil {
+		return status.Error(codes.InvalidArgument, "missing hello")
+	}
+	if err := stream.Send(&v2pb.SyncResponse{
+		Body: &v2pb.SyncResponse_HelloAck{
+			HelloAck: &v2pb.HelloAck{
+				ReplicaId:     "custom-frame-peer",
+				PodName:       "custom-frame-peer",
+				MaxFrameBytes: c.maxFrameBytes,
+				Capabilities:  []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		size := proto.Size(req)
+		c.mu.Lock()
+		if size > c.maxSeenBytes {
+			c.maxSeenBytes = size
+		}
+		if snap := req.GetSnapshot(); snap != nil {
+			for _, ev := range snap.GetValues() {
+				c.received[ev.GetEndpointId()] = append([]byte(nil), ev.GetPayload()...)
+			}
+		}
+		c.mu.Unlock()
+	}
+}
+
+func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
+	t.Run("smaller_frame_limit_and_prequeued_drop", func(t *testing.T) {
+		const peerLimit = 4096
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		custom := &customMaxFrameV2Server{
+			maxFrameBytes: peerLimit,
+			received:      map[string][]byte{},
+		}
+		srv := grpc.NewServer(grpc.MaxRecvMsgSize(peerLimit))
+		v2pb.RegisterPeerSyncServer(srv, custom)
+		go func() { _ = srv.Serve(listener) }()
+		t.Cleanup(srv.Stop)
+
+		a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+		a.peers.set(peerOf("peer", listener.Addr().String()))
+		require.Eventually(t, func() bool {
+			l := a.link("peer")
+			return l != nil && l.downSince.Load() == 0 && l.v2MaxFrame.Load() == peerLimit
+		}, eventually, tick)
+
+		// Enqueue an oversized frame directly as if queued before HelloAck; the
+		// sender loop must drop it without breaking the stream.
+		link := a.link("peer")
+		oversizedPreQueued := make([]byte, peerLimit+1024)
+		link.v2QueuedBytes.Add(int64(len(oversizedPreQueued)))
+		link.v2Queue <- oversizedPreQueued
+
+		sizes := map[string]int{
+			"x/fit-1":   1800,
+			"x/fit-2":   1800,
+			"x/fit-3":   1800,
+			"x/too-big": peerLimit,
+		}
+		spec := fwkdl.CrossReplicaSpec{
+			StateKey: "blob",
+			Read: func(endpointID string) fwkdl.Cloneable {
+				return &blob{Data: make([]byte, sizes[endpointID])}
+			},
+			Aggregate: func(values []any) any {
+				if len(values) == 0 {
+					return &blob{}
+				}
+				return values[0]
+			},
+		}
+		endpoints := []string{"x/fit-1", "x/fit-2", "x/fit-3", "x/too-big"}
+		failures := a.syncer.SetBatch(t.Context(), spec, endpoints, time.Second)
+		require.ErrorIs(t, failures["x/too-big"], errMessageTooLarge)
+		assert.Len(t, failures, 1)
+
+		require.Eventually(t, func() bool {
+			custom.mu.Lock()
+			defer custom.mu.Unlock()
+			_, ok1 := custom.received["x/fit-1"]
+			_, ok2 := custom.received["x/fit-2"]
+			_, ok3 := custom.received["x/fit-3"]
+			return ok1 && ok2 && ok3
+		}, eventually, tick)
+
+		custom.mu.Lock()
+		maxSeen := custom.maxSeenBytes
+		_, gotTooBig := custom.received["x/too-big"]
+		custom.mu.Unlock()
+		assert.LessOrEqual(t, maxSeen, peerLimit)
+		assert.False(t, gotTooBig)
+		assert.Equal(t, int64(1), custom.v2Streams.Load(), "oversized pre-queued frame must be dropped without breaking the stream")
+	})
+
+	t.Run("below_min_falls_back_to_v1", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		custom := &customMaxFrameV2Server{
+			maxFrameBytes: minV2FrameBytes - 1,
+			received:      map[string][]byte{},
+		}
+		srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxV2MessageBytes))
+		srv.RegisterService(&grpc.ServiceDesc{
+			ServiceName: serviceName,
+			HandlerType: (*any)(nil),
+			Streams: []grpc.StreamDesc{{
+				StreamName: publishStream.StreamName,
+				Handler: func(_ any, stream grpc.ServerStream) error {
+					for {
+						var msg []byte
+						if err := stream.RecvMsg(&msg); err != nil {
+							return nil
+						}
+						custom.v1Received.Add(1)
+					}
+				},
+				ClientStreams: true,
+			}},
+		}, custom)
+		v2pb.RegisterPeerSyncServer(srv, custom)
+		go func() { _ = srv.Serve(listener) }()
+		t.Cleanup(srv.Stop)
+
+		a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+		a.peers.set(peerOf("peer", listener.Addr().String()))
+		a.loads.set(testEndpointID, 3)
+		publishUntil(t, func() bool {
+			l := a.link("peer")
+			return l != nil && l.protocol.Load() == linkProtocolV1 && custom.v1Received.Load() > 0
+		}, a)
+	})
+}
+
+func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	link := &peerLink{v2Queue: make(chan []byte, sendQueueLimit)}
+	link.protocol.Store(linkProtocolV2)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+
+	for _, key := range []fwkdl.StateKey{"", "inflight", "prefix/window/long-key"} {
+		values := map[string][]byte{
+			"x/zero":  {},
+			"x/small": make([]byte, 127),
+			"x/var1":  make([]byte, 128),
+			"x/var2":  make([]byte, 16384),
+			"x/fit":   make([]byte, 2000),
+		}
+		const limit = 20000
+		failures := map[string]error{}
+		a.syncer.packAndEnqueueV2(key, values, limit, failures)
+		require.Empty(t, failures)
+
+		gotEndpoints := map[string]int{}
+		for len(link.v2Queue) > 0 {
+			frame := <-link.v2Queue
+			assert.LessOrEqual(t, len(frame), limit)
+			var req v2pb.SyncRequest
+			require.NoError(t, proto.Unmarshal(frame, &req))
+			assert.Equal(t, len(frame), proto.Size(&req))
+			snap := req.GetSnapshot()
+			require.NotNil(t, snap)
+			assert.Equal(t, string(key), snap.GetStateKey())
+			snapSize := v2SnapshotBaseSize(snap.GetStateKey())
+			for _, ev := range snap.GetValues() {
+				snapSize += v2EndpointEntrySize(ev)
+				gotEndpoints[ev.GetEndpointId()] = len(ev.GetPayload())
+			}
+			assert.Equal(t, len(frame), v2SnapshotFrameSize(snapSize))
+		}
+		assert.Len(t, gotEndpoints, len(values))
+		link.v2QueuedBytes.Store(0)
+	}
 }
