@@ -414,19 +414,32 @@ func TestFilterFallback_IgnoredFilterParserRunsOnlyOnCheckedFilteredFetches(t *t
 	}
 }
 
-// Wiring the ignored-filter parser must not add allocations to a poll that sends no filter.
-func TestPollUnfilteredAllocsIgnoreFilterParser(t *testing.T) {
+// Wiring the ignored-filter parser must not add allocations to a poll that sends no filter
+// or whose filter the server honors.
+func TestPollAllocsIgnoreFilterParser(t *testing.T) {
 	parsed := map[string]int{"/metrics": 1}
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
-	allocs := func(opts ...Option) float64 {
-		ds := newFilterTestDS(&fakeClient{}, opts...)
-		ds.parser = func(io.Reader) (map[string]int, error) { return parsed, nil }
-		return testing.AllocsPerRun(100, func() { _, _ = ds.Poll(t.Context(), ep) })
+	tests := []struct {
+		name    string
+		query   string
+		ignored bool
+	}{
+		{name: "unfiltered_poll", ignored: true},
+		{name: "filtered_poll_server_honors_filter", query: "name%5B%5D=m"},
 	}
-	plain := allocs(WithRetryUnfilteredOnEmpty(requiredOf()))
-	wired := allocs(
-		WithRetryUnfilteredOnEmpty(requiredOf()),
-		WithFilterIgnoredParser(func(io.Reader) (any, bool, error) { return parsed, true, nil }),
-	)
-	assert.Equal(t, plain, wired)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := func(opts ...Option) float64 {
+				opts = append(opts,
+					WithRetryUnfilteredOnEmpty(requiredOf()),
+					WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return tc.query }))
+				ds := newFilterTestDS(&fakeClient{}, opts...)
+				ds.parser = func(io.Reader) (map[string]int, error) { return parsed, nil }
+				return testing.AllocsPerRun(100, func() { _, _ = ds.Poll(t.Context(), ep) })
+			}
+			plain := allocs()
+			wired := allocs(WithFilterIgnoredParser(func(io.Reader) (any, bool, error) { return parsed, tc.ignored, nil }))
+			assert.Equal(t, plain, wired)
+		})
+	}
 }

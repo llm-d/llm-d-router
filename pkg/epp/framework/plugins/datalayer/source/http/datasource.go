@@ -249,13 +249,14 @@ func WithFilterIgnoredParser(parse func(io.Reader) (any, bool, error)) Option {
 	if parse == nil {
 		return func(o *options) { o.filterIgnoredParser = nil }
 	}
-	// The flag travels with the result so endpoints sharing a scrape all see it.
+	// The flag travels with the result so endpoints sharing a scrape all see it. Only an
+	// ignored filter is boxed; Poll reads an unwrapped result as honored.
 	wrapped := func(r io.Reader) (any, error) {
 		res, ignored, err := parse(r)
-		if err != nil {
+		if err != nil || !ignored {
 			return res, err
 		}
-		return ignoredFilterResult{res: res, ignored: ignored}, nil
+		return ignoredFilterResult{res: res, ignored: true}, nil
 	}
 	return func(o *options) { o.filterIgnoredParser = wrapped }
 }
