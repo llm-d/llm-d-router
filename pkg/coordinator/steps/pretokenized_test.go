@@ -1,0 +1,418 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package steps
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+)
+
+type recordedPreTokenizedCall struct {
+	phase  string
+	path   string
+	prompt *reqcommon.PreTokenizedPrompt
+}
+
+type preTokenizedCaptureTransport struct {
+	mu      sync.Mutex
+	calls   []recordedPreTokenizedCall
+	respond func(*http.Request) *http.Response
+}
+
+func (c *preTokenizedCaptureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	}
+	c.mu.Lock()
+	c.calls = append(c.calls, recordedPreTokenizedCall{
+		phase:  req.Header.Get(reqcommon.EPPProfileHeaderKey),
+		path:   req.URL.Path,
+		prompt: reqcommon.PreTokenizedPromptFromContext(req.Context()),
+	})
+	c.mu.Unlock()
+	return c.respond(req), nil
+}
+
+func jsonHTTPResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{reqcommon.ContentTypeJSON}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func sseHTTPResponse(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestPreTokenizedPrompt_BuilderEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_or_empty_token_ids", func(t *testing.T) {
+		t.Parallel()
+		assert.Nil(t, preTokenizedPrompt(nil))
+		assert.Nil(t, preTokenizedPrompt(&pipeline.RequestContext{}))
+	})
+
+	t.Run("sorts_multimodal_features_and_skips_invalid_spans", func(t *testing.T) {
+		t.Parallel()
+		reqCtx := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathChatCompletions,
+			TokenIDs:     []uint32{1, 10, 10, 20, 30, 30, 30},
+			MultimodalEntries: []pipeline.MultimodalEntry{
+				{
+					Modality:    reqcommon.ModalityAudio,
+					Hash:        "hash-audio",
+					Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3},
+				},
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "hash-zero-len",
+					Placeholder: pipeline.PlaceholderRange{Offset: 3, Length: 0},
+				},
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "hash-neg",
+					Placeholder: pipeline.PlaceholderRange{Offset: -1, Length: 2},
+				},
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "hash-img",
+					Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2},
+				},
+			},
+		}
+		got := preTokenizedPrompt(reqCtx)
+		require.NotNil(t, got)
+		assert.Equal(t, reqCtx.TokenIDs, got.TokenIDs)
+		assert.Equal(t, []reqcommon.PreTokenizedFeature{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-img", Offset: 1, Length: 2},
+			{Modality: reqcommon.ModalityAudio, Hash: "hash-audio", Offset: 4, Length: 3},
+		}, got.MultiModalFeatures)
+	})
+
+	t.Run("completions_with_truncate_prompt_tokens_returns_nil", func(t *testing.T) {
+		t.Parallel()
+		withTruncate := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathCompletions,
+			TokenIDs:     []uint32{1, 2, 3, 4},
+			Body: map[string]any{
+				"model":                             testModelName,
+				reqcommon.FieldTruncatePromptTokens: float64(2),
+			},
+		}
+		assert.Nil(t, preTokenizedPrompt(withTruncate))
+
+		withoutTruncate := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathCompletions,
+			TokenIDs:     []uint32{1, 2, 3, 4},
+			Body:         map[string]any{"model": testModelName},
+		}
+		got := preTokenizedPrompt(withoutTruncate)
+		require.NotNil(t, got)
+		assert.Equal(t, []uint32{1, 2, 3, 4}, got.TokenIDs)
+		assert.Nil(t, got.MultiModalFeatures)
+	})
+}
+
+func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
+	t.Parallel()
+
+	fullTokens := []uint32{1, 100, 100, 100, 50, 200, 200, 99}
+	entries := []pipeline.MultimodalEntry{
+		{
+			Modality:    reqcommon.ModalityImage,
+			Hash:        "img-hash-1",
+			KwargsData:  "kw-1",
+			Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3},
+		},
+		{
+			Modality:    reqcommon.ModalityImage,
+			Hash:        "img-hash-2",
+			KwargsData:  "kw-2",
+			Placeholder: pipeline.PlaceholderRange{Offset: 5, Length: 2},
+		},
+	}
+	wantFull := &reqcommon.PreTokenizedPrompt{
+		TokenIDs: fullTokens,
+		MultiModalFeatures: []reqcommon.PreTokenizedFeature{
+			{Modality: reqcommon.ModalityImage, Hash: "img-hash-1", Offset: 1, Length: 3},
+			{Modality: reqcommon.ModalityImage, Hash: "img-hash-2", Offset: 5, Length: 2},
+		},
+	}
+
+	t.Run("prefill_attaches_full_prompt_even_without_forward_prompt_token_ids", func(t *testing.T) {
+		t.Parallel()
+		rt := &preTokenizedCaptureTransport{
+			respond: func(*http.Request) *http.Response {
+				return jsonHTTPResponse(http.StatusOK, `{"kv_transfer_params":{"remote_block_ids":[1]}}`)
+			},
+		}
+		gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+		step, err := NewPrefillStep(gwClient, map[string]any{
+			ParamKVConnector: "kv-shared-storage",
+			ParamECConnector: "ec-shared-storage",
+		})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:         "req-prefill",
+			OriginalPath:      reqcommon.PathChatCompletions,
+			Model:             testModelName,
+			Body:              map[string]any{"model": testModelName, "messages": []any{}},
+			TokenIDs:          fullTokens,
+			MultimodalEntries: entries,
+		}
+		require.NoError(t, step.Execute(context.Background(), reqCtx))
+		require.Len(t, rt.calls, 1)
+		assert.Equal(t, gateway.PhasePrefill, rt.calls[0].phase)
+		assert.Equal(t, wantFull, rt.calls[0].prompt)
+	})
+
+	t.Run("conditional_decode_passthrough_and_force_stream", func(t *testing.T) {
+		t.Parallel()
+		for _, forceStream := range []bool{false, true} {
+			name := "passthrough"
+			if forceStream {
+				name = "force_stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				rt := &preTokenizedCaptureTransport{
+					respond: func(*http.Request) *http.Response {
+						if forceStream {
+							return sseHTTPResponse("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+						}
+						return jsonHTTPResponse(http.StatusNoContent, "")
+					},
+				}
+				gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+				rawStep, err := NewConditionalDecodeStep(gwClient, nil)
+				require.NoError(t, err)
+				step := rawStep.(*ConditionalDecodeStep)
+				if forceStream {
+					budget, bErr := parseForceStreamBudget("1MiB", "256KiB")
+					require.NoError(t, bErr)
+					step.enableForceStream(budget, forceStreamDeliveryBuffered)
+				}
+
+				reqCtx := &pipeline.RequestContext{
+					RequestID:         "req-cond",
+					OriginalPath:      reqcommon.PathChatCompletions,
+					Model:             testModelName,
+					Stream:            false,
+					Body:              map[string]any{"model": testModelName, "stream": false, "messages": []any{}},
+					TokenIDs:          fullTokens,
+					MultimodalEntries: entries,
+					ResponseWriter:    httptest.NewRecorder(),
+				}
+				err = step.Execute(context.Background(), reqCtx)
+				if forceStream {
+					require.ErrorIs(t, err, pipeline.ErrPipelineDone)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Len(t, rt.calls, 1)
+				assert.Equal(t, gateway.PhaseDecode, rt.calls[0].phase)
+				assert.Equal(t, wantFull, rt.calls[0].prompt)
+			})
+		}
+	})
+
+	t.Run("decode_passthrough_and_force_stream", func(t *testing.T) {
+		t.Parallel()
+		for _, forceStream := range []bool{false, true} {
+			name := "passthrough"
+			if forceStream {
+				name = "force_stream"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				rt := &preTokenizedCaptureTransport{
+					respond: func(*http.Request) *http.Response {
+						if forceStream {
+							return sseHTTPResponse("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+						}
+						return jsonHTTPResponse(http.StatusOK, `{"choices":[]}`)
+					},
+				}
+				gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+				rawStep, err := NewDecodeStep(gwClient, map[string]any{
+					ParamKVConnector: "kv-none",
+					ParamECConnector: "ec-shared-storage",
+				})
+				require.NoError(t, err)
+				step := rawStep.(*DecodeStep)
+				if forceStream {
+					budget, bErr := parseForceStreamBudget("1MiB", "256KiB")
+					require.NoError(t, bErr)
+					step.enableForceStream(budget, forceStreamDeliveryBuffered)
+				}
+
+				reqCtx := &pipeline.RequestContext{
+					RequestID:         "req-decode",
+					OriginalPath:      reqcommon.PathChatCompletions,
+					Model:             testModelName,
+					Stream:            false,
+					Body:              map[string]any{"model": testModelName, "stream": false, "messages": []any{}},
+					TokenIDs:          fullTokens,
+					MultimodalEntries: entries,
+					ResponseWriter:    httptest.NewRecorder(),
+				}
+				require.NoError(t, step.Execute(context.Background(), reqCtx))
+				require.Len(t, rt.calls, 1)
+				assert.Equal(t, gateway.PhaseDecode, rt.calls[0].phase)
+				assert.Equal(t, wantFull, rt.calls[0].prompt)
+			})
+		}
+	})
+
+	t.Run("encode_attaches_per_entry_sliced_prompt_not_full_prompt", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name         string
+			workerFormat string
+			mmPayload    string
+		}{
+			{name: "tokens_kwargs", workerFormat: config.WorkerFormatTokens, mmPayload: ""},
+			{name: "tokens_content_parts", workerFormat: config.WorkerFormatTokens, mmPayload: "none"},
+			{name: "passthrough", workerFormat: config.WorkerFormatPassthrough, mmPayload: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				rt := &preTokenizedCaptureTransport{
+					respond: func(*http.Request) *http.Response {
+						return jsonHTTPResponse(http.StatusOK, `{"ec_transfer_params":{}}`)
+					},
+				}
+				gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+				step, err := NewEncodeStep(gwClient, map[string]any{
+					config.ParamWorkerFormat: tc.workerFormat,
+					ParamECConnector:         "ec-shared-storage",
+				})
+				require.NoError(t, err)
+
+				reqCtx := &pipeline.RequestContext{
+					RequestID:    "req-encode",
+					OriginalPath: reqcommon.PathChatCompletions,
+					Model:        testModelName,
+					MMPayload:    tc.mmPayload,
+					Body: map[string]any{
+						"model": testModelName,
+						"messages": []any{
+							map[string]any{
+								"role": "user",
+								"content": []any{
+									map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64,AAAA"}},
+									map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64,BBBB"}},
+								},
+							},
+						},
+					},
+					TokenIDs:          fullTokens,
+					MultimodalEntries: entries,
+				}
+				require.NoError(t, step.Execute(context.Background(), reqCtx))
+				require.Len(t, rt.calls, 2)
+
+				byHash := make(map[string]*reqcommon.PreTokenizedPrompt, 2)
+				for _, c := range rt.calls {
+					assert.Equal(t, gateway.PhaseEncode, c.phase)
+					require.NotNil(t, c.prompt)
+					require.Len(t, c.prompt.MultiModalFeatures, 1)
+					byHash[c.prompt.MultiModalFeatures[0].Hash] = c.prompt
+				}
+
+				assert.Equal(t, &reqcommon.PreTokenizedPrompt{
+					TokenIDs: []uint32{1, 100, 100, 100},
+					MultiModalFeatures: []reqcommon.PreTokenizedFeature{{
+						Modality: reqcommon.ModalityImage,
+						Hash:     "img-hash-1",
+						Offset:   1,
+						Length:   3,
+					}},
+				}, byHash["img-hash-1"])
+
+				assert.Equal(t, &reqcommon.PreTokenizedPrompt{
+					TokenIDs: []uint32{1, 200, 200},
+					MultiModalFeatures: []reqcommon.PreTokenizedFeature{{
+						Modality: reqcommon.ModalityImage,
+						Hash:     "img-hash-2",
+						Offset:   1,
+						Length:   2,
+					}},
+				}, byHash["img-hash-2"])
+			})
+		}
+	})
+
+	t.Run("encode_without_render_clears_inherited_prompt", func(t *testing.T) {
+		t.Parallel()
+		rt := &preTokenizedCaptureTransport{
+			respond: func(*http.Request) *http.Response {
+				return jsonHTTPResponse(http.StatusOK, `{"ec_transfer_params":{}}`)
+			},
+		}
+		gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+		step, err := NewEncodeStep(gwClient, map[string]any{
+			config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+			ParamECConnector:         "ec-shared-storage",
+		})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:    "req-encode-no-render",
+			OriginalPath: reqcommon.PathChatCompletions,
+			Model:        testModelName,
+			Body: map[string]any{
+				"model": testModelName,
+				"messages": []any{
+					map[string]any{
+						"role": "user",
+						"content": []any{
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64,AAAA"}},
+						},
+					},
+				},
+			},
+			MultimodalEntries: []pipeline.MultimodalEntry{{Modality: reqcommon.ModalityImage}},
+		}
+		// Even if an outer context somehow carried a prompt, encode must clear it.
+		outerCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), wantFull)
+		require.NoError(t, step.Execute(outerCtx, reqCtx))
+		require.Len(t, rt.calls, 1)
+		assert.Nil(t, rt.calls[0].prompt)
+	})
+}

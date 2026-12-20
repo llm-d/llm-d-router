@@ -538,9 +538,11 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 }
 
 // Produce derives the request's TokenizedRequest via the configured backend and
-// stores it on the body. Skips when one is already present or the request
-// carries prompt token IDs of its own (see clientPromptTokenIDs); errors
-// propagate to the Director, which logs and continues.
+// stores it on the body. Skips when one is already present, when the context
+// carries an in-process PreTokenizedPrompt (for example from the Coordinator
+// render step), or when the request carries prompt token IDs of its own (see
+// clientPromptTokenIDs); errors propagate to the Director, which logs and
+// continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
@@ -557,6 +559,14 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		if request.Body.TokenizedRequest.CacheSalt == "" {
 			request.Body.TokenizedRequest.CacheSalt = CacheSaltFromBody(request.Body)
 		}
+		return nil
+	}
+	if preTokenized := reqcommon.PreTokenizedPromptFromContext(ctx); preTokenized != nil {
+		tp := preTokenizedToFramework(preTokenized)
+		tp.CacheSalt = CacheSaltFromBody(request.Body)
+		request.Body.TokenizedRequest = tp
+		log.FromContext(ctx).V(logging.DEBUG).Info("using context-carried pre-tokenized prompt",
+			"tokenCount", tp.TokenCount(), "mmFeatures", len(tp.Prompts[0].MultiModalFeatures))
 		return nil
 	}
 	arrays, ignored := clientPromptTokenIDs(request.Body)
@@ -627,6 +637,30 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		)...)
 	}
 	return nil
+}
+
+// preTokenizedToFramework converts an immutable context-carried
+// PreTokenizedPrompt into a per-call TokenizedRequest sharing TokenIDs without
+// copying.
+func preTokenizedToFramework(pt *reqcommon.PreTokenizedPrompt) *fwkrequest.TokenizedRequest {
+	var features []fwkrequest.MultiModalFeature
+	if len(pt.MultiModalFeatures) > 0 {
+		features = make([]fwkrequest.MultiModalFeature, len(pt.MultiModalFeatures))
+		for i, f := range pt.MultiModalFeatures {
+			features[i] = fwkrequest.MultiModalFeature{
+				Modality: f.Modality,
+				Hash:     f.Hash,
+				Offset:   f.Offset,
+				Length:   f.Length,
+			}
+		}
+	}
+	return &fwkrequest.TokenizedRequest{
+		Prompts: []fwkrequest.PromptTokens{{
+			TokenIDs:           pt.TokenIDs,
+			MultiModalFeatures: features,
+		}},
+	}
 }
 
 // convertMMFeaturesToUpstream flattens the kv-cache map-shaped multimodal
