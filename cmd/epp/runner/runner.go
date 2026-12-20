@@ -465,6 +465,10 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
 		setupLog.Error(err, "Failed to setup admin handlers")
 		return nil, nil, err
 	}
+	if err = registerLogLevelHandler(mgr, opts.MetricsEndpointAuth); err != nil {
+		setupLog.Error(err, "Failed to setup log-level handler")
+		return nil, nil, err
+	}
 	if err := serverRunner.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to setup EPP engine")
 		return nil, nil, err
@@ -798,6 +802,20 @@ func registerAdminHandlers(registrar engine.MetricsHandlerRegistrar, handlers ma
 		if err := registrar.AddMetricsServerExtraHandler(path, handlers[path]); err != nil {
 			return fmt.Errorf("register admin handler %s: %w", path, err)
 		}
+	}
+	return nil
+}
+
+func registerLogLevelHandler(registrar engine.MetricsHandlerRegistrar, authEnabled bool) error {
+	if !authEnabled {
+		setupLog.Info("Dynamic log-level endpoint disabled: metrics-endpoint-auth is disabled", "path", logutil.LogLevelDebugPath)
+		return nil
+	}
+	if err := registrar.AddMetricsServerExtraHandler(
+		logutil.LogLevelDebugPath,
+		logutil.NewLogLevelHandler(logutil.AtomicLevel(), ctrl.Log.WithName("logging")),
+	); err != nil {
+		return fmt.Errorf("register log-level handler %s: %w", logutil.LogLevelDebugPath, err)
 	}
 	return nil
 }
