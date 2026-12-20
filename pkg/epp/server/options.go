@@ -27,7 +27,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -42,23 +41,19 @@ import (
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
-	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 const (
-	DefaultGrpcPort               = 9002
-	DefaultMaxRequestBodySize     = 32 << 20         // 32 MiB per-request body cap
-	defaultRequestBodyMemoryLimit = 256 << 20        // 256 MiB fallback when GOMEMLIMIT is unset
-	DefaultRequestBodyTimeout     = 60 * time.Second // total time allowed to receive a request body
-	DefaultDrainTimeout           = 30 * time.Second // graceful shutdown drain window
+	DefaultGrpcPort           = 9002
+	DefaultMaxRequestBodySize = engine.DefaultMaxRequestBodySize
+	DefaultRequestBodyTimeout = 60 * time.Second // total time allowed to receive a request body
+	DefaultDrainTimeout       = 30 * time.Second // graceful shutdown drain window
 	// Leader election timings; these are the controller-runtime defaults.
 	DefaultLeaseDuration      = 15 * time.Second
 	DefaultRenewDeadline      = 10 * time.Second
 	DefaultRetryPeriod        = 2 * time.Second
-	MinRefreshMetricsInterval = 50 * time.Millisecond
+	MinRefreshMetricsInterval = engine.MinRefreshMetricsInterval
 )
 
 // deprecatedMetricFlags lists metric flags that are superseded by engineConfigs
@@ -131,56 +126,26 @@ type Options struct {
 	SchedulingDecisionsTopEndpoints int
 	ValidateConfig                  bool // Validates the configuration and exits without starting the EPP.
 
+	// Deprecated CLI metric-name flags rejected by Validate if explicitly set.
+	TotalQueuedRequestsMetric    string
+	TotalRunningRequestsMetric   string
+	KVCacheUsagePercentageMetric string
+	LoRAInfoMetric               string
+	CacheInfoMetric              string
+
 	// internal
 	fs                        *pflag.FlagSet // FlagSet used in AddFlags() and consulted in Validate()
 	endpointSelectorStr       string         // Raw string from --endpoint-selector flag, parsed to EndpointSelector in Complete()
 	defaultMaxRequestBodySize int            // Default MaxRequestBodySize chosen by NewOptions() so Complete() can adjust it when only request-body-memory-limit changes.
 }
 
-func defaultRequestBodyMemoryLimitBytes() int64 {
-	if limit := debug.SetMemoryLimit(-1); limit > 0 && limit < math.MaxInt64 {
-		if derived := limit / 16; derived > 0 {
-			return derived
-		}
-		return 1
-	}
-	return defaultRequestBodyMemoryLimit
-}
-
-func defaultMaxRequestBodySizeForLimit(bodyLimit int64) int {
-	if bodyLimit > 0 {
-		if half := max(bodyLimit/2, 1); half < int64(DefaultMaxRequestBodySize) {
-			return int(half)
-		}
-	}
-	return DefaultMaxRequestBodySize
-}
-
 // NewOptions returns a new Options struct initialized with the default values.
 func NewOptions() *Options {
-	bodyLimit := defaultRequestBodyMemoryLimitBytes()
-	maxBody := defaultMaxRequestBodySizeForLimit(bodyLimit)
+	cfg := engine.DefaultConfig()
 	return &Options{ // "zero" values are no explicitly set
-		Config: engine.Config{
-			PoolGroup:                        routing.InferencePoolAPIGroup,
-			EndpointTargetPorts:              []int{},
-			DisableEndpointSubsetFilter:      false,
-			RefreshMetricsInterval:           MinRefreshMetricsInterval,
-			RefreshPrometheusMetricsInterval: 5 * time.Second,
-			MetricsStalenessThreshold:        2 * time.Second,
-			PluginStateStalenessThreshold:    fwkplugin.DefaultStalenessThreshold,
-			TotalQueuedRequestsMetric:        "vllm:num_requests_waiting",
-			TotalRunningRequestsMetric:       "vllm:num_requests_running",
-			KVCacheUsagePercentageMetric:     "vllm:kv_cache_usage_perc",
-			LoRAInfoMetric:                   "vllm:lora_requests_info",
-			CacheInfoMetric:                  "vllm:cache_config_info",
-			MaxRequestBodySize:               maxBody,
-			RequestBodyMemoryLimit:           bodyLimit,
-			EmitEndpointScores:               false,
-			FairnessIDMetricLabelLimit:       metricsutil.DefaultFairnessIDLabelLimit,
-		},
+		Config:                          cfg,
 		GRPCPort:                        DefaultGrpcPort,
-		defaultMaxRequestBodySize:       maxBody,
+		defaultMaxRequestBodySize:       cfg.MaxRequestBodySize,
 		RequestBodyTimeout:              DefaultRequestBodyTimeout,
 		DrainTimeout:                    DefaultDrainTimeout,
 		LeaseDuration:                   DefaultLeaseDuration,
@@ -195,6 +160,11 @@ func NewOptions() *Options {
 		SchedulingDecisionsTopEndpoints: 5,
 		SecureServing:                   true,
 		MetricsEndpointAuth:             true,
+		TotalQueuedRequestsMetric:       "vllm:num_requests_waiting",
+		TotalRunningRequestsMetric:      "vllm:num_requests_running",
+		KVCacheUsagePercentageMetric:    "vllm:kv_cache_usage_perc",
+		LoRAInfoMetric:                  "vllm:lora_requests_info",
+		CacheInfoMetric:                 "vllm:cache_config_info",
 	}
 }
 
@@ -423,7 +393,7 @@ func (opts *Options) Complete() error {
 		opts.RequestBodyMemoryLimit = val
 	}
 	if opts.MaxRequestBodySizeStr == "" && opts.MaxRequestBodySize == opts.defaultMaxRequestBodySize {
-		opts.MaxRequestBodySize = defaultMaxRequestBodySizeForLimit(opts.RequestBodyMemoryLimit)
+		opts.MaxRequestBodySize = engine.DefaultMaxRequestBodySizeForLimit(opts.RequestBodyMemoryLimit)
 	}
 
 	if opts.MetricsClientCAFile != "" {
@@ -519,15 +489,7 @@ func (opts *Options) Validate() error {
 			return fmt.Errorf("invalid metrics-bind-address %q: must be an IP address without a port; set the port with --metrics-port", opts.MetricsBindAddress)
 		}
 	}
-	// pool-name and endpoint-selector are checked on the Kubernetes discovery
-	// path only; file discovery reads neither.
-	if opts.EndpointSelector != nil {
-		if err := engine.ValidateEndpointTargetPorts(opts.EndpointTargetPorts); err != nil {
-			return err
-		}
-	}
-
-	if err := engine.ValidateConfigSource(&opts.Config); err != nil {
+	if err := opts.Config.Validate(); err != nil {
 		return err
 	}
 
@@ -548,11 +510,6 @@ func (opts *Options) Validate() error {
 		return errClientCARequiresSecureServing
 	}
 
-	if opts.RefreshMetricsInterval < MinRefreshMetricsInterval {
-		ctrl.Log.WithName("options").Info("Warning: refresh-metrics-interval below minimum, clamped",
-			"requested", opts.RefreshMetricsInterval, "effective", MinRefreshMetricsInterval)
-		opts.RefreshMetricsInterval = MinRefreshMetricsInterval
-	}
 	// client-go's leader elector rejects these at startup; report them as flag errors instead.
 	if opts.EnableLeaderElection {
 		if opts.RetryPeriod <= 0 {
@@ -567,40 +524,14 @@ func (opts *Options) Validate() error {
 				opts.LeaseDuration, opts.RenewDeadline)
 		}
 	}
-	if opts.RefreshPrometheusMetricsInterval <= 0 {
-		return fmt.Errorf("refresh-prometheus-metrics-interval must be positive, got %v", opts.RefreshPrometheusMetricsInterval)
-	}
 	if opts.GRPCMaxRecvMsgSize < 0 {
 		return fmt.Errorf("grpc-max-recv-msg-size must be non-negative, got %d", opts.GRPCMaxRecvMsgSize)
 	}
 	if opts.GRPCMaxSendMsgSize < 0 {
 		return fmt.Errorf("grpc-max-send-msg-size must be non-negative, got %d", opts.GRPCMaxSendMsgSize)
 	}
-	if opts.MaxRequestBodySize < 0 {
-		return fmt.Errorf("max-request-body-size must be non-negative, got %d", opts.MaxRequestBodySize)
-	}
-	if opts.RequestBodyMemoryLimit <= 0 {
-		return errors.New("request-body-memory-limit must be positive")
-	}
-	if opts.MaxRequestBodySize > 0 && int64(opts.MaxRequestBodySize) > opts.RequestBodyMemoryLimit {
-		return fmt.Errorf("max-request-body-size (%d) must not exceed request-body-memory-limit (%d)",
-			opts.MaxRequestBodySize, opts.RequestBodyMemoryLimit)
-	}
 	if opts.RequestBodyTimeout < 0 {
 		return fmt.Errorf("request-body-timeout must be non-negative, got %s", opts.RequestBodyTimeout)
-	}
-	if opts.FairnessIDMetricLabelLimit < 0 {
-		return fmt.Errorf("fairness-id-metric-label-limit must be non-negative, got %d", opts.FairnessIDMetricLabelLimit)
-	}
-
-	if opts.PluginStateStalenessThreshold <= 0 {
-		return fmt.Errorf("plugin-state-staleness-threshold must be positive, got %v", opts.PluginStateStalenessThreshold)
-	}
-	if opts.PoolGroup != routing.InferencePoolAPIGroup {
-		return fmt.Errorf("pool-group must be %q, got %q", routing.InferencePoolAPIGroup, opts.PoolGroup)
-	}
-	if opts.MetricsStalenessThreshold <= 0 {
-		return fmt.Errorf("metrics-staleness-threshold must be positive, got %v", opts.MetricsStalenessThreshold)
 	}
 
 	// Validate deprecated metric flags are not explicitly set

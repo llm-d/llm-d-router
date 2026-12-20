@@ -24,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -67,18 +66,25 @@ dataLayer:
 `, endpointsPath)
 }
 
+func testConfig(mutate func(*Config)) Config {
+	cfg := DefaultConfig()
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	return cfg
+}
+
 func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	ctx := t.Context()
 	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
 	objectivesPath := writeObjectivesFile(t, "objectives:\n  - name: interactive\n    priority: 10\n  - name: batch\n    priority: -1\n")
 
-	eng, err := New(ctx, Config{
-		ConfigText:             fileDiscoveryConfigYAML(endpointsPath),
-		ObjectivesFile:         objectivesPath,
-		PoolNamespace:          "models",
-		RefreshMetricsInterval: 50 * time.Millisecond,
-	}, nil, WithLogger(logr.Discard()))
+	eng, err := New(ctx, testConfig(func(c *Config) {
+		c.ConfigText = fileDiscoveryConfigYAML(endpointsPath)
+		c.ObjectivesFile = objectivesPath
+		c.PoolNamespace = "models"
+	}), nil, WithLogger(logr.Discard()))
 	require.NoError(t, err)
 	require.Equal(t, RunModeNonK8s, eng.RunMode())
 	assert.Equal(t, types.NamespacedName{Namespace: "models", Name: "epp"}, eng.GKNN().NamespacedName)
@@ -104,13 +110,12 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	require.ErrorContains(t, eng.Ready(), "file-disc")
 	assert.NotNil(t, eng.NewSession(ctx))
 
-	engDisabled, err := New(ctx, Config{
-		ConfigText:             fileDiscoveryConfigYAML(endpointsPath),
-		FeatureGates:           []string{"flowControl=false"},
-		ObjectivesFile:         objectivesPath,
-		PoolNamespace:          "models",
-		RefreshMetricsInterval: 50 * time.Millisecond,
-	}, WithLogger(logr.Discard()))
+	engDisabled, err := New(ctx, testConfig(func(c *Config) {
+		c.ConfigText = fileDiscoveryConfigYAML(endpointsPath)
+		c.FeatureGates = []string{"flowControl=false"}
+		c.ObjectivesFile = objectivesPath
+		c.PoolNamespace = "models"
+	}), WithLogger(logr.Discard()))
 	require.NoError(t, err)
 	require.Equal(t, int32(10), *engDisabled.Datastore().ObjectiveGet("interactive").Spec.Priority)
 	require.Equal(t, int32(-1), *engDisabled.Datastore().ObjectiveGet("batch").Spec.Priority)
@@ -125,14 +130,13 @@ func TestNew_WithEndpointDiscovery(t *testing.T) {
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: "stub", Name: "stub-disc"}, ready: ready}
 		objectivesPath := writeObjectivesFile(t, "objectives:\n  - name: hi\n    priority: 5\n")
 
-		eng, err := New(ctx, Config{
-			ConfigText:             minimalConfigYAML,
-			FeatureGates:           []string{"flowControl"},
-			ObjectivesFile:         objectivesPath,
-			PoolNamespace:          "ns",
-			PoolName:               "my-pool",
-			RefreshMetricsInterval: 50 * time.Millisecond,
-		}, WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.FeatureGates = []string{"flowControl"}
+			c.ObjectivesFile = objectivesPath
+			c.PoolNamespace = "ns"
+			c.PoolName = "my-pool"
+		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
 		require.NoError(t, err)
 		assert.Equal(t, RunModeNonK8s, eng.RunMode())
 		assert.Same(t, disc, eng.EndpointDiscovery())
@@ -155,13 +159,12 @@ func TestNew_WithEndpointDiscovery(t *testing.T) {
 			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
 		}
 		k8sDisc := NewKubernetesDiscoveryForGKNN(DiscoverySourceEndpointSelector, gknn)
-		eng, err := New(ctx, Config{
-			ConfigText:             minimalConfigYAML,
-			PoolName:               "pool-a",
-			EndpointSelector:       labels.Everything(),
-			EndpointTargetPorts:    []int{8000},
-			RefreshMetricsInterval: 50 * time.Millisecond,
-		}, WithEndpointDiscovery(k8sDisc), WithLogger(logr.Discard()))
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "pool-a"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{8000}
+		}), WithEndpointDiscovery(k8sDisc), WithLogger(logr.Discard()))
 		require.NoError(t, err)
 		assert.Equal(t, RunModeK8s, eng.RunMode())
 		assert.Equal(t, gknn, eng.GKNN())
@@ -186,12 +189,11 @@ func TestNew_WithEndpointDiscovery(t *testing.T) {
 func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
 	t.Run("pool_name", func(t *testing.T) {
 		ctx := t.Context()
-		eng, err := New(ctx, Config{
-			ConfigText:             minimalConfigYAML,
-			PoolName:               "vllm",
-			PoolNamespace:          "prod",
-			RefreshMetricsInterval: 50 * time.Millisecond,
-		}, WithLogger(logr.Discard()))
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "vllm"
+			c.PoolNamespace = "prod"
+		}), WithLogger(logr.Discard()))
 		require.NoError(t, err)
 		assert.Equal(t, RunModeK8s, eng.RunMode())
 		assert.Equal(t, types.NamespacedName{Namespace: "prod", Name: "vllm"}, eng.GKNN().NamespacedName)
@@ -199,15 +201,14 @@ func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
 	})
 
 	t.Run("endpoint_selector", func(t *testing.T) {
-		t.Setenv("POD_NAME", "epp-7d9f8b6c5-x2k4p")
 		ctx := t.Context()
-		eng, err := New(ctx, Config{
-			ConfigText:             minimalConfigYAML,
-			PoolNamespace:          "prod",
-			EndpointSelector:       labels.SelectorFromSet(labels.Set{"app": "vllm"}),
-			EndpointTargetPorts:    []int{8000},
-			RefreshMetricsInterval: 50 * time.Millisecond,
-		}, WithLogger(logr.Discard()))
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolNamespace = "prod"
+			c.PodName = "epp-7d9f8b6c5-x2k4p"
+			c.EndpointSelector = labels.SelectorFromSet(labels.Set{"app": "vllm"})
+			c.EndpointTargetPorts = []int{8000}
+		}), WithLogger(logr.Discard()))
 		require.NoError(t, err)
 		assert.Equal(t, RunModeK8s, eng.RunMode())
 		assert.Equal(t, types.NamespacedName{Namespace: "prod", Name: "epp"}, eng.GKNN().NamespacedName)
@@ -252,12 +253,11 @@ dataLayer:
     endpoints:
       pluginRef: disc
 `, pluginType)
-		_, err := New(t.Context(), Config{
-			ConfigText:               cfgText,
-			PoolName:                 "epp",
-			AllowExperimentalPlugins: true,
-			RefreshMetricsInterval:   50 * time.Millisecond,
-		}, WithLogger(logr.Discard()))
+		_, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = cfgText
+			c.PoolName = "epp"
+			c.AllowExperimentalPlugins = true
+		}), WithLogger(logr.Discard()))
 		require.ErrorContains(t, err, "registers no notification source")
 	})
 }
@@ -269,12 +269,11 @@ func TestNew_WithRawConfigAndDecisionRecorder(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(cfgPath, []byte(fileDiscoveryConfigYAML(endpointsPath)), 0o600))
 
-	cfg := Config{
-		ConfigFile:             cfgPath,
-		WatchConfigFile:        true,
-		PoolNamespace:          "models",
-		RefreshMetricsInterval: 50 * time.Millisecond,
-	}
+	cfg := testConfig(func(c *Config) {
+		c.ConfigFile = cfgPath
+		c.WatchConfigFile = true
+		c.PoolNamespace = "models"
+	})
 	loaded, err := LoadRawConfig(ctx, &cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(cfgPath))
@@ -308,37 +307,40 @@ func TestNew_ValidationErrors(t *testing.T) {
 	t.Run("conflicting_config_sources_with_raw_config", func(t *testing.T) {
 		loaded, err := LoadRawConfig(ctx, &Config{ConfigText: minimalConfigYAML})
 		require.NoError(t, err)
-		_, err = New(ctx, Config{ConfigFile: cfgPath, ConfigText: minimalConfigYAML}, WithRawConfig(loaded))
+		_, err = New(ctx, testConfig(func(c *Config) {
+			c.ConfigFile = cfgPath
+			c.ConfigText = minimalConfigYAML
+		}), WithRawConfig(loaded))
 		require.ErrorContains(t, err, "config-file")
 	})
 
 	t.Run("nil_raw_config", func(t *testing.T) {
-		_, err := New(ctx, Config{PoolName: "epp"}, WithRawConfig(&RawConfigResult{}))
+		_, err := New(ctx, testConfig(func(c *Config) { c.PoolName = "epp" }), WithRawConfig(&RawConfigResult{}))
 		require.ErrorContains(t, err, "raw configuration must not be nil")
 	})
 
 	t.Run("pool_name_and_endpoint_selector", func(t *testing.T) {
-		_, err := New(ctx, Config{
-			ConfigText:          minimalConfigYAML,
-			PoolName:            "epp",
-			EndpointSelector:    labels.Everything(),
-			EndpointTargetPorts: []int{8000},
-		})
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "epp"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{8000}
+		}))
 		require.ErrorContains(t, err, "cannot both be set")
 	})
 
 	t.Run("duplicate_injected_discovery_name", func(t *testing.T) {
 		dup := &stubDiscovery{name: fwkplugin.TypedName{Type: "stub", Name: "random-picker"}}
-		_, err := New(ctx, Config{ConfigText: minimalConfigYAML}, WithEndpointDiscovery(dup))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = minimalConfigYAML }), WithEndpointDiscovery(dup))
 		require.ErrorContains(t, err, `duplicate plugin name "random-picker"`)
 	})
 
 	t.Run("missing_objectives_file", func(t *testing.T) {
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: "stub", Name: "stub-disc"}}
-		_, err := New(ctx, Config{
-			ConfigText:     minimalConfigYAML,
-			ObjectivesFile: filepath.Join(t.TempDir(), "missing.yaml"),
-		}, WithEndpointDiscovery(disc))
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.ObjectivesFile = filepath.Join(t.TempDir(), "missing.yaml")
+		}), WithEndpointDiscovery(disc))
 		require.ErrorIs(t, err, os.ErrNotExist)
 	})
 
@@ -366,7 +368,10 @@ schedulingProfiles:
     plugins:
       - pluginRef: random-picker
 `, alphaType)
-		_, err := New(ctx, Config{ConfigText: cfgText, PoolName: "epp"})
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = cfgText
+			c.PoolName = "epp"
+		}))
 		require.ErrorContains(t, err, "plugin stability validation failed")
 	})
 
@@ -395,7 +400,7 @@ schedulingProfiles:
       - pluginRef: random-picker
 `, k8sType)
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: "stub", Name: "stub-disc"}}
-		_, err := New(ctx, Config{ConfigText: cfgText}, WithEndpointDiscovery(disc))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = cfgText }), WithEndpointDiscovery(disc))
 		require.ErrorContains(t, err, `plugin "unused"`)
 	})
 
@@ -410,7 +415,7 @@ schedulingProfiles:
 			delete(fwkplugin.RegistryMetadata, k8sType)
 		})
 		disc := &stubDiscovery{name: fwkplugin.TypedName{Type: k8sType, Name: "k8s-disc"}}
-		_, err := New(ctx, Config{ConfigText: minimalConfigYAML}, WithEndpointDiscovery(disc))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = minimalConfigYAML }), WithEndpointDiscovery(disc))
 		require.ErrorContains(t, err, "requires KubernetesDiscovery")
 	})
 
@@ -447,18 +452,18 @@ dataLayer:
 			GroupKind:      schema.GroupKind{Group: "inference.networking.k8s.io", Kind: "InferencePool"},
 		}
 		k8sDisc := NewKubernetesDiscoveryForGKNN(DiscoverySourcePoolName, gknn)
-		_, err := New(ctx, Config{ConfigText: cfgText}, WithEndpointDiscovery(k8sDisc))
+		_, err := New(ctx, testConfig(func(c *Config) { c.ConfigText = cfgText }), WithEndpointDiscovery(k8sDisc))
 		require.ErrorContains(t, err, "cannot use WithEndpointDiscovery")
 	})
 
 	t.Run("invalid_endpoint_target_port", func(t *testing.T) {
-		t.Setenv("POD_NAME", "test-pool-0")
-		_, err := New(ctx, Config{
-			ConfigText:          minimalConfigYAML,
-			PoolNamespace:       "test-ns",
-			EndpointSelector:    labels.Everything(),
-			EndpointTargetPorts: []int{0},
-		})
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolNamespace = "test-ns"
+			c.PodName = "test-pool-0"
+			c.EndpointSelector = labels.Everything()
+			c.EndpointTargetPorts = []int{0}
+		}))
 		require.ErrorContains(t, err, "invalid port number 0")
 	})
 }

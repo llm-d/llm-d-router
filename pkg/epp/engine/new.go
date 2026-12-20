@@ -93,11 +93,11 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 // that every port is in the valid TCP/UDP range (1 to 65535).
 func ValidateEndpointTargetPorts(ports []int) error {
 	if len(ports) == 0 || len(ports) > 8 {
-		return fmt.Errorf("flag %q should have length from 1 to 8", "endpoint-target-ports")
+		return errors.New("endpoint-target-ports must have length from 1 to 8")
 	}
 	for _, port := range ports {
 		if port < 1 || port > 65535 {
-			return fmt.Errorf("invalid port number %d in %q", port, "endpoint-target-ports")
+			return fmt.Errorf("invalid port number %d in endpoint-target-ports", port)
 		}
 	}
 	return nil
@@ -239,7 +239,7 @@ func assembleDiscovery(
 		return assembleNonK8sDiscovery(ctx, cfg, dlRuntime, nil)
 	}
 	if source == DiscoverySourceConfig {
-		gknn, err := PluginDiscoveryGKNN(cfg.PoolName, cfg.PoolNamespace)
+		gknn, err := PluginDiscoveryGKNN(cfg.PoolName, cfg.PoolNamespace, cfg.PodName)
 		if err != nil {
 			return discoveryAssembly{}, err
 		}
@@ -268,9 +268,14 @@ func assembleDiscovery(
 //
 // ctx controls the lifetime of the datastore, instantiated plugins, and flow
 // controller. Callers must cancel ctx when New returns an error or after
-// serving stops. Callers that override the default plugin-state staleness
-// threshold must call fwkplugin.SetDefaultStalenessThreshold before calling New.
+// serving stops. Callers should start from DefaultConfig. New validates cfg
+// (clamping RefreshMetricsInterval to MinRefreshMetricsInterval when lower) and
+// applies process-wide PluginStateStalenessThreshold and
+// FairnessIDMetricLabelLimit before instantiating plugins.
 func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	var o newOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -284,9 +289,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 
 	loaded := o.rawConfig
 	if loaded != nil {
-		if err := ValidateConfigSource(&cfg); err != nil {
-			return nil, err
-		}
 		if loaded.RawConfig == nil {
 			return nil, errors.New("raw configuration must not be nil")
 		}
@@ -310,6 +312,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	cfg.ApplyProcessSettings()
 
 	eppConfig, handle, rcCfg, err := InstantiateConfig(ctx, rawConfig, da.datastore, dlRuntime, cfg.RefreshMetricsInterval, o.requestControlConfig, da.extraDiscovery)
 	if err != nil {
