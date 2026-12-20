@@ -1602,32 +1602,45 @@ func TestSessionBuildRequestHeaderMutations_EmitsOnlyChangedHeaders(t *testing.T
 			}, inbound)
 		})
 
-		t.Run("rewritten_path_emitted", func(t *testing.T) {
+		t.Run("rewritten_pseudo_headers_emitted", func(t *testing.T) {
 			t.Parallel()
-			ctx := t.Context()
-			director := &hookDirector{
-				onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
-					reqCtx.Request.Headers[":path"] = reqcommon.PathChatCompletions
-				},
+			for _, tc := range []struct {
+				name       string
+				rewriteKey string
+				rewriteVal string
+				absentKey  string
+			}{
+				{name: "path", rewriteKey: ":path", rewriteVal: reqcommon.PathChatCompletions, absentKey: ":method"},
+				{name: "method", rewriteKey: ":method", rewriteVal: http.MethodPut, absentKey: ":path"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					ctx := t.Context()
+					director := &hookDirector{
+						onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+							reqCtx.Request.Headers[tc.rewriteKey] = tc.rewriteVal
+						},
+					}
+					sess := NewSession(ctx, SessionDeps{
+						Director:       director,
+						ParserRegistry: newTestParserRegistry(),
+					})
+					defer sess.Close(ctx)
+
+					_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+						Method:  http.MethodPost,
+						Path:    reqcommon.PathCompletions,
+						Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-rewrite"},
+						HasBody: true,
+					})
+					require.NoError(t, err)
+
+					decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+					require.NoError(t, err)
+					assert.Equal(t, tc.rewriteVal, decision.HeaderMutations.Set[tc.rewriteKey])
+					assert.NotContains(t, decision.HeaderMutations.Set, tc.absentKey)
+				})
 			}
-			sess := NewSession(ctx, SessionDeps{
-				Director:       director,
-				ParserRegistry: newTestParserRegistry(),
-			})
-			defer sess.Close(ctx)
-
-			_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
-				Method:  http.MethodPost,
-				Path:    reqcommon.PathCompletions,
-				Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-rewrite"},
-				HasBody: true,
-			})
-			require.NoError(t, err)
-
-			decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
-			require.NoError(t, err)
-			assert.Equal(t, reqcommon.PathChatCompletions, decision.HeaderMutations.Set[":path"])
-			assert.NotContains(t, decision.HeaderMutations.Set, ":method")
 		})
 
 		t.Run("bodyless_and_websocket", func(t *testing.T) {
@@ -1916,7 +1929,7 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 				reqCtx.AnswerStatus = http.StatusPreconditionFailed
 				reqCtx.AnswerReason = "cache_miss"
 			},
-			onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+			onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 				gotCause = reqCtx.TerminationCause
 			},
 		}

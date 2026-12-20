@@ -48,6 +48,7 @@ Callers embed `Engine` with this sequence:
    - Call `sess.OnRequestHeaders(reqCtx, in)` first. When `sess.CallContext()`
      is non-nil, use it for later session calls. Derive any child contexts from
      `sess.CallContext()` to keep the request span, attribution, and logger.
+     Keep the `OnRequestBody` context active until the request ends.
    - Drive the session with `OnRequestBody`, `OnResponseHeaders`,
      `OnResponseBodyChunk`, and `OnResponseTrailers` (for transports that
      deliver response trailers).

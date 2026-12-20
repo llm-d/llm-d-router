@@ -67,10 +67,9 @@ func (*noopDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata { return nil }
 
 type hookDirector struct {
 	noopDirector
-	onRequest         func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
-	onResponseHeader  func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
-	onResponseBody    func(reqCtx *requestcontrol.RequestContext, endOfStream bool)
-	onResponseBodyCtx func(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool)
+	onRequest        func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
+	onResponseHeader func(ctx context.Context, reqCtx *requestcontrol.RequestContext)
+	onResponseBody   func(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool)
 }
 
 func (d *hookDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
@@ -91,10 +90,7 @@ func (d *hookDirector) HandleResponseHeader(ctx context.Context, reqCtx *request
 
 func (d *hookDirector) HandleResponseBody(ctx context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if d.onResponseBody != nil {
-		d.onResponseBody(reqCtx, endOfStream)
-	}
-	if d.onResponseBodyCtx != nil {
-		d.onResponseBodyCtx(ctx, reqCtx, endOfStream)
+		d.onResponseBody(ctx, reqCtx, endOfStream)
 	}
 	return reqCtx
 }
@@ -145,7 +141,7 @@ func TestSessionEviction_BindBeforeAndAfterEvict(t *testing.T) {
 						_ = evictor.Evict(ctx, item)
 					}
 				},
-				onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+				onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 					gotCause = reqCtx.TerminationCause
 				},
 			}
@@ -264,13 +260,15 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 
 		var item *fwkfc.EvictionItem
 		var gotCause fwkrh.TerminationCause
+		var sawSkip bool
 		director := &hookDirector{
 			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+				sawSkip = reqCtx.SkipResponseProcessing
 				ch := make(chan struct{})
 				registry.Register(reqCtx.Request.ID, ch)
 				item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
 			},
-			onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+			onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 				gotCause = reqCtx.TerminationCause
 			},
 		}
@@ -289,6 +287,7 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
 		require.NoError(t, err)
 		require.True(t, decision.SkipResponseProcessing)
+		assert.True(t, sawSkip)
 		require.NotNil(t, item)
 
 		require.NoError(t, evictor.Evict(ctx, item))
@@ -309,7 +308,7 @@ func TestSessionEvictionReply_NilWhenNotEvictedOrComplete(t *testing.T) {
 		var gotCause fwkrh.TerminationCause
 		sess := NewSession(ctx, SessionDeps{
 			Director: &hookDirector{
-				onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+				onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 					gotCause = reqCtx.TerminationCause
 				},
 			},
@@ -335,7 +334,7 @@ func TestSessionClose_IdempotentAndCancelsContext(t *testing.T) {
 	registry := &countingEvictionLookup{EvictionLookup: eviction.NewEvictionRegistry()}
 	var cleanupCalls atomic.Int32
 	director := &hookDirector{
-		onResponseBody: func(_ *requestcontrol.RequestContext, endOfStream bool) {
+		onResponseBody: func(_ context.Context, _ *requestcontrol.RequestContext, endOfStream bool) {
 			if endOfStream {
 				cleanupCalls.Add(1)
 			}
@@ -638,7 +637,7 @@ func TestSessionClose_EvictionSkippedResponseRemainsNotObserved(t *testing.T) {
 			registry.Register(reqCtx.Request.ID, ch)
 			_ = evictor.Evict(ctx, &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch})
 		},
-		onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+		onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 			gotCause = reqCtx.TerminationCause
 		},
 	}
@@ -693,7 +692,7 @@ func TestSessionClose_EvictionWithoutReplySetsResourceExhausted(t *testing.T) {
 			registry.Register(reqCtx.Request.ID, ch)
 			item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
 		},
-		onResponseBody: func(reqCtx *requestcontrol.RequestContext, _ bool) {
+		onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 			gotCause = reqCtx.TerminationCause
 		},
 	}
@@ -825,12 +824,14 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 		mode            string
 		wantMarker      string
 		wantSessionSpan bool
+		wantAttrID      string
+		wantAttrSource  string
 		wantAttribution bool
 		wantLogReqID    bool
 	}{
-		{name: "original_context", mode: "orig", wantSessionSpan: true, wantAttribution: true, wantLogReqID: true},
-		{name: "nil_context", mode: "nil", wantSessionSpan: true, wantAttribution: true, wantLogReqID: true},
-		{name: "child_of_call_context", mode: "child_call", wantMarker: "v", wantSessionSpan: true, wantAttribution: true, wantLogReqID: true},
+		{name: "original_context", mode: "orig", wantSessionSpan: true, wantAttrID: "tenant-ctx", wantAttrSource: tracing.AttributionSourceHeader, wantAttribution: true, wantLogReqID: true},
+		{name: "nil_context", mode: "nil", wantSessionSpan: true, wantAttrID: "tenant-ctx", wantAttrSource: tracing.AttributionSourceHeader, wantAttribution: true, wantLogReqID: true},
+		{name: "child_of_call_context", mode: "child_call", wantMarker: "v", wantSessionSpan: true, wantAttrID: "tenant-ctx", wantAttrSource: tracing.AttributionSourceHeader, wantAttribution: true, wantLogReqID: true},
 		{name: "child_of_original_context", mode: "child_orig", wantMarker: "v"},
 	}
 
@@ -847,18 +848,22 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 			type observedContext struct {
 				marker      string
 				spanCtx     trace.SpanContext
+				attrID      string
+				attrSource  string
 				hasAttr     bool
 				loggedReqID bool
 			}
 			var observed []observedContext
 			record := func(ctx context.Context) {
 				marker, _ := ctx.Value(markerKey{}).(string)
-				_, _, hasAttr := tracing.AttributionHandoff(ctx)
+				attrID, attrSource, hasAttr := tracing.RequestAttribution(ctx)
 				loggedReqID.Store(false)
 				log.FromContext(ctx).Info("probe")
 				observed = append(observed, observedContext{
 					marker:      marker,
 					spanCtx:     trace.SpanFromContext(ctx).SpanContext(),
+					attrID:      attrID,
+					attrSource:  attrSource,
 					hasAttr:     hasAttr,
 					loggedReqID: loggedReqID.Load(),
 				})
@@ -872,7 +877,7 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 				onResponseHeader: func(ctx context.Context, _ *requestcontrol.RequestContext) {
 					record(ctx)
 				},
-				onResponseBodyCtx: func(ctx context.Context, _ *requestcontrol.RequestContext, _ bool) {
+				onResponseBody: func(ctx context.Context, _ *requestcontrol.RequestContext, _ bool) {
 					record(ctx)
 				},
 			}
@@ -917,6 +922,8 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 				assert.Equal(t, tc.wantMarker, got.marker)
 				assert.Equal(t, tc.wantSessionSpan, got.spanCtx.Equal(sessionSpan))
 				assert.Equal(t, tc.wantAttribution, got.hasAttr)
+				assert.Equal(t, tc.wantAttrID, got.attrID)
+				assert.Equal(t, tc.wantAttrSource, got.attrSource)
 				assert.Equal(t, tc.wantLogReqID, got.loggedReqID)
 			}
 		})

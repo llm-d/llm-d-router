@@ -295,12 +295,10 @@ type Session struct {
 	itlObserver                   prometheus.Observer
 	responseParserLatencyObserver prometheus.Observer
 
-	inboundReqHeaders     map[string]string
-	inboundReqDuplicates  sets.Set[string]
-	inboundRespHeaders    map[string]string
-	inboundRespDuplicates sets.Set[string]
-	synthesizedReqMethod  string
-	synthesizedReqPath    string
+	inboundReqHeaders    map[string]string
+	inboundReqDuplicates sets.Set[string]
+	synthesizedReqMethod string
+	synthesizedReqPath   string
 
 	// Pack 1-byte fields together to keep Session compact.
 	headersReceived                bool
@@ -350,19 +348,23 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 	return s
 }
 
-// Context returns the session context. The engine cancels it on eviction when
-// response processing is active, or when Close runs.
+// Context returns the session context. When EvictionLookup is non-nil, the
+// engine cancels it on eviction while response processing is active, or when
+// Close runs. Otherwise Context returns the parent context passed to NewSession.
 func (s *Session) Context() context.Context {
 	return s.ctx
 }
 
 // CallContext returns the context enriched by OnRequestHeaders with the request
-// span, attribution, and logger, or nil before OnRequestHeaders enriches a
-// context. It derives from the caller context passed to OnRequestHeaders,
-// independent of the eviction-cancellable Session.Context. Later session calls
-// reuse CallContext when given nil or that exact original context. Pass
-// CallContext, or a child derived from it, to add deadlines or values without
-// dropping the request span, attribution, and logger.
+// span, attribution, and logger. It returns nil before OnRequestHeaders enriches
+// a context. It derives from the caller context passed to OnRequestHeaders,
+// independent of Session.Context.
+//
+// Subsequent request-body and response calls reuse CallContext when given nil or
+// that exact original context. Pass the request context to Close so it records
+// caller cancellation. Derive child contexts from CallContext to keep the span,
+// attribution, and logger. Keep the OnRequestBody context active for the full
+// request lifetime, because eviction tracking attaches cleanup to it.
 func (s *Session) CallContext() context.Context {
 	return s.callCtx
 }
@@ -570,8 +572,6 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 			s.Request.Headers[k] = v
 		}
 	}
-	s.synthesizedReqMethod = ""
-	s.synthesizedReqPath = ""
 	if in.Method != "" && s.Request.Headers[":method"] == "" {
 		s.Request.Headers[":method"] = in.Method
 		s.synthesizedReqMethod = in.Method
@@ -696,6 +696,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 		s.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(s.Request.Headers, metadata.ObjectiveKey)
 		s.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(s.Request.Headers, metadata.ModelNameRewriteKey)
 		body := &fwkrequest.InferenceRequestBody{Model: s.websocketUpgradeModel()}
+		s.SkipResponseProcessing = true
 		updated, directorErr := s.deps.Director.HandleRequest(ctx, &s.RequestContext, body)
 		s.apply(updated)
 		if directorErr != nil {
@@ -890,6 +891,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		s.hasInboundToolSnapshot = true
 		directorCtx = toolcalling.WithRequestSnapshot(directorCtx, inboundBody, inboundToolSnapshot)
 	}
+	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)
 	s.apply(updated)
 	tracing.AttributeRequest(ctx, s.span)
@@ -928,8 +930,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 
 	if s.deps.EvictionLookup != nil && s.Request.ID != "" {
 		if parseResult.SkipResponseProcessing {
-			// Skipped responses leave the engine without an eviction reply, so
-			// deregister instead of cancelling s.ctx during an active transport call.
+			// The default Director skips RequestEvictor tracking when
+			// SkipResponseProcessing is true. Deregister defensively in case a
+			// custom Director registered an entry anyway, without binding cancel.
 			s.deps.EvictionLookup.Deregister(s.Request.ID)
 		} else {
 			s.evictionBound = true
@@ -1200,8 +1203,6 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 		synthesizedStatus = strconv.Itoa(in.StatusCode)
 		s.Response.Headers[reqcommon.PseudoHeaderStatus] = synthesizedStatus
 	}
-	s.inboundRespHeaders = in.Headers
-	s.inboundRespDuplicates = in.Duplicates
 
 	if val, ok := s.Response.Headers[reqcommon.PseudoHeaderStatus]; ok {
 		if code := errcommon.ModelServerStatusCode(val); code != "" {
@@ -1237,9 +1238,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	}
 
 	s.apply(s.deps.Director.HandleResponseHeader(ctx, &s.RequestContext))
-	mutations := s.buildResponseHeaderMutations(s.inboundRespHeaders, s.inboundRespDuplicates, synthesizedStatus)
-	s.inboundRespHeaders = nil
-	s.inboundRespDuplicates = nil
+	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus)
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
 
 	action := ResponseHeaderAction{
