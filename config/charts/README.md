@@ -1164,7 +1164,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.args` | Sidecar container arguments. | `[]` |
 | `router.proxy.env` | Sidecar container environment variables. | `[]` |
 | `router.proxy.ports` | Sidecar container ports. | `[]` |
-| `router.proxy.livenessProbe` | Sidecar container liveness probe. | `{}` |
+| `router.proxy.livenessProbe` | Liveness probe in sidecar and service modes. Omit or set to `null` to use the preset's probe. Supply a complete Kubernetes probe to replace it, or `{}` to disable it. If your Envoy configuration removes the health check listener, override or disable this probe and update `router.proxy.readinessProbe` as well. | Envoy uses HTTP GET `/ready` on port `19001` every 10s after a 10s initial delay, with a 2s timeout. Three consecutive failures trigger a restart. Agentgateway has no default liveness probe. |
 | `router.proxy.readinessProbe` | Sidecar container readiness probe. | `{}` |
 | `router.proxy.resources` | Sidecar container resource requests and limits. | `{}` |
 | `router.proxy.volumeMounts` | Sidecar container volume mounts. | `[]` |
