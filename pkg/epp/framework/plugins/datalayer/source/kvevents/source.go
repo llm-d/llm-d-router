@@ -310,17 +310,27 @@ func ReconcileSubscriberGRPC(
 	meta = meta.Clone()
 
 	go func() {
+		const maxRankRetryDelay = 30 * time.Second
+		delay := time.Second
+		logger := log.FromContext(ctx)
 		pd := cfg.PodDiscoveryConfig
 		rank, publishes, err := retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
-		if err != nil && lookupCtx.Err() == nil {
-			log.FromContext(ctx).Error(err, "GetServerInfo failed, retrying", "endpoint", key)
-		}
 		for err != nil {
+			if lookupCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errMissingDPRank) {
+				logger.Error(err, "Stopping KV-events rank lookup", "endpoint", key)
+				return
+			}
+			logger.Error(err, "GetServerInfo failed, retrying", "endpoint", key, "retryIn", delay)
+
 			select {
 			case <-lookupCtx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(delay):
 				rank, publishes, err = retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+				delay = min(2*delay, maxRankRetryDelay)
 			}
 		}
 
@@ -329,7 +339,7 @@ func ReconcileSubscriberGRPC(
 		endpoint, snapshot := SubscriberEndpoints(meta, pd)
 		if err := sm.FinishLookup(ctx, lookupCtx, key, sourceID,
 			endpoint, snapshot, cfg.TopicFilter, publishes); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to ensure KV-events subscriber", "endpoint", key)
+			logger.Error(err, "Failed to ensure KV-events subscriber", "endpoint", key)
 		}
 	}()
 }

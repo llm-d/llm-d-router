@@ -33,6 +33,8 @@ import (
 
 const rankQueryTimeout = 2 * time.Second
 
+var errMissingDPRank = errors.New("server info without deployment dp rank")
+
 // The local rank selects the gRPC listener. The engine reports the global DP rank.
 func retrievePublisherRank(
 	ctx context.Context, meta *fwkdl.EndpointMetadata, grpcBasePort int,
@@ -56,7 +58,7 @@ func readServerInfo(ctx context.Context, client apiv1.SglangServiceClient) (dpRa
 	}
 	di := resp.GetDeploymentInfo()
 	if di == nil || di.DpRank == nil {
-		return 0, false, errors.New("server info without deployment dp rank")
+		return 0, false, errMissingDPRank
 	}
 	for _, src := range di.GetKvEventSources() {
 		if src.GetDpRank() == di.GetDpRank() {

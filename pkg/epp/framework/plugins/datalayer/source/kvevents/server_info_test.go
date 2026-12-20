@@ -38,10 +38,12 @@ import (
 
 type fakeServerInfo struct {
 	apiv1.UnimplementedSglangServiceServer
-	resp *apiv1.GetServerInfoResponse
+	resp     *apiv1.GetServerInfoResponse
+	attempts atomic.Int32
 }
 
 func (f *fakeServerInfo) GetServerInfo(context.Context, *apiv1.GetServerInfoRequest) (*apiv1.GetServerInfoResponse, error) {
+	f.attempts.Add(1)
 	return f.resp, nil
 }
 
@@ -272,6 +274,30 @@ func (s *blockingRetryServer) waitForRetry(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("gRPC retry did not start")
 	}
+}
+
+func TestReconcileSubscriberGRPCStopsOnMissingRank(t *testing.T) {
+	info := &fakeServerInfo{resp: &apiv1.GetServerInfoResponse{
+		DeploymentInfo: &apiv1.DeploymentInfo{
+			KvEventSources: []*apiv1.KvEventSource{{DpRank: 0}},
+		},
+	}}
+	cfg, recorder := newLookupRecorder(t, serverInfoPort(t, info))
+	ReconcileSubscriberGRPC(t.Context(), recorder, lookupMetadata(), cfg)
+
+	require.Eventually(t, func() bool {
+		return info.attempts.Load() > 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Allow the first retry delay to elapse.
+	select {
+	case <-recorder.finished:
+		t.Fatal("missing dp_rank reached FinishLookup")
+	case <-time.After(2 * time.Second):
+	}
+	require.Equal(t, int32(1), info.attempts.Load())
+	ids, _ := recorder.GetActiveSubscribers()
+	require.Empty(t, ids)
 }
 
 func TestReconcileSubscriberGRPCRetryUpdatesSubscriber(t *testing.T) {
