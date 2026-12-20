@@ -115,10 +115,7 @@ type FlowRegistry struct {
 	// Key: int (priority), Value: *priorityBand
 	priorityBands sync.Map
 
-	// liveRequestCapacity carries the pool's live intake request capacity, published by the
-	// Processor each dispatch cycle (contracts.DynamicCapacityReceiver). Capacity limits left
-	// unset in the configuration follow this value instead of their static defaults. Zero
-	// means no capacity is published, so unset limits keep their static defaults.
+	// liveRequestCapacity holds the latest sample published through contracts.DynamicCapacityReceiver.
 	liveRequestCapacity atomic.Uint64
 
 	// orderedPriorityLevels is a sorted list of active priority levels, published copy-on-write.

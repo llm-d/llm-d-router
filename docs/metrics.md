@@ -1214,8 +1214,8 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
 | `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. |
-| `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, from the most recent dispatch cycle: the sum of each endpoint's resolved request capacity, bucketed by the source it resolved from. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
-| `llm_d_epp_flow_control_pool_capacity_tokens` | Gauge | `inference_pool`, `capacity_source` | Live intake token capacity of the pool, from the most recent dispatch cycle: the sum of each endpoint's resolved token capacity, bucketed by `capacity_source`: `override` is a matched `endpointOverrides` entry, `engine` is the serving engine's own limit (`--max-num-seqs`, request unit only, so always zero here), `config` is the detector's explicitly configured pool-level value, and `default` is the detector's built-in default. A nonzero `config` or `default` series means some endpoints resolved without engine data. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
+| `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
+| `llm_d_epp_flow_control_pool_capacity_tokens` | Gauge | `inference_pool`, `capacity_source` | Live intake token capacity of the pool, summed across endpoints and grouped by `capacity_source`. `override` is a matched `endpointOverrides` entry, `engine` is the serving engine's own limit (`--max-num-seqs`, request unit only, so always zero here), `config` is the detector's explicitly configured pool-level value, and `default` is the detector's built-in default. A nonzero `config` or `default` series means some endpoints resolved without engine data. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
 | `llm_d_epp_flow_control_capacity_utilization_requests` | Gauge | `priority`, `inference_pool` | Per-priority-band request capacity use. |
 | `llm_d_epp_flow_control_capacity_utilization_bytes` | Gauge | `priority`, `inference_pool` | Per-priority-band byte capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
@@ -1327,8 +1327,8 @@ These metrics are owned by the EPP Flow Control layer.
 
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`, `capacity_source`
-*   **Description:** Live intake request capacity of the pool, as of the most recent dispatch
-    cycle: the sum of each endpoint's resolved request capacity, bucketed by the
+*   **Description:** Live intake request capacity of the pool, sampled at startup and on each dispatch
+    tick. Each series sums endpoint request capacities by the
     `capacity_source` label. `override` is a matched `endpointOverrides` entry, `engine` is the
     serving engine's own limit (`--max-num-seqs`), `config` is the detector's explicitly
     configured pool-level value, and `default` is the detector's built-in default. An empty
@@ -1344,8 +1344,8 @@ These metrics are owned by the EPP Flow Control layer.
 
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`, `capacity_source`
-*   **Description:** Live intake token capacity of the pool, as of the most recent dispatch
-    cycle: the sum of each endpoint's resolved token capacity, bucketed by the
+*   **Description:** Live intake token capacity of the pool, sampled at startup and on each dispatch
+    tick. Each series sums endpoint token capacities by the
     `capacity_source` label, with the same source values as
     `llm_d_epp_flow_control_pool_capacity_requests`. The token limit does not resolve from the
     engine, so the `engine` series is always zero. An empty pool reports zero for every source.

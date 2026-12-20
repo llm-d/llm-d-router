@@ -528,8 +528,8 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_pool_capacity_requests",
 			Help: metricsutil.HelpMsgWithStability(
-				"Live intake request capacity of the pool, as of the most recent dispatch cycle: the sum of each "+
-					"endpoint's resolved request capacity, bucketed by the capacity_source label. 'override' is a "+
+				"Live intake request capacity of the pool, sampled at startup and on each dispatch tick. Each "+
+					"series sums endpoint request capacities by capacity_source. 'override' is a "+
 					"matched endpointOverrides entry, 'engine' is the serving engine's own limit (--max-num-seqs), "+
 					"'config' is the detector's explicitly configured pool-level value, and 'default' is the "+
 					"detector's built-in default. A nonzero 'config' or 'default' series means some endpoints "+
@@ -545,8 +545,8 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_pool_capacity_tokens",
 			Help: metricsutil.HelpMsgWithStability(
-				"Live intake token capacity of the pool, as of the most recent dispatch cycle: the sum of each "+
-					"endpoint's resolved token capacity, bucketed by the capacity_source label. 'override' is a "+
+				"Live intake token capacity of the pool, sampled at startup and on each dispatch tick. Each "+
+					"series sums endpoint token capacities by capacity_source. 'override' is a "+
 					"matched endpointOverrides entry, 'config' is the detector's explicitly configured pool-level "+
 					"value, and 'default' is the detector's built-in default. The token limit never resolves from "+
 					"the engine, so the 'engine' series is always zero. A nonzero 'config' or 'default' series "+
