@@ -762,21 +762,25 @@ func (s *HTTPDataSource[T]) recordFilterFallback(ctx context.Context, key string
 	if key == "" {
 		return
 	}
-	log.FromContext(ctx).V(logging.DEFAULT).Info("filtered scrape empty or incomplete, scraping unfiltered",
-		"url", redactScrapeURL(key), "reprobeAfter", filterFallbackReprobeInterval)
 	s.filterFallbackMu.Lock()
-	defer s.filterFallbackMu.Unlock()
 	if s.filterFallbackUntil == nil {
 		s.filterFallbackUntil = make(map[string]time.Time)
 	}
+	alreadyActive := now.Before(s.filterFallbackUntil[key])
 	s.filterFallbackUntil[key] = now.Add(filterFallbackReprobeInterval)
-	if now.Before(s.filterFallbackSweepAt) {
-		return
+	if !now.Before(s.filterFallbackSweepAt) {
+		for k, exp := range s.filterFallbackUntil {
+			if !now.Before(exp) {
+				delete(s.filterFallbackUntil, k)
+			}
+		}
+		s.filterFallbackSweepAt = now.Add(filterFallbackReprobeInterval)
 	}
-	for k, exp := range s.filterFallbackUntil {
-		if !now.Before(exp) {
-			delete(s.filterFallbackUntil, k)
+	s.filterFallbackMu.Unlock()
+	if !alreadyActive {
+		if v := log.FromContext(ctx).V(logging.DEFAULT); v.Enabled() {
+			v.Info("filtered scrape empty or incomplete, scraping unfiltered",
+				"url", redactScrapeURL(key), "reprobeAfter", filterFallbackReprobeInterval)
 		}
 	}
-	s.filterFallbackSweepAt = now.Add(filterFallbackReprobeInterval)
 }
