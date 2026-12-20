@@ -42,10 +42,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
-func newV2Replica(t testing.TB, name, listenAddress string, stateTTL, refreshInterval time.Duration) *replica {
+func newV2Replica(t testing.TB, name, listenAddress string) *replica {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	syncer := newP2PSyncer(ctx, "p2p", name, listenAddress, "", stateTTL, refreshInterval)
+	syncer := newP2PSyncer(ctx, "p2p", name, listenAddress, "", 30*time.Second, 10*time.Second)
 	syncer.protocolVersion = protocolVersionV2
 	require.NoError(t, syncer.Start(ctx))
 	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
@@ -173,8 +173,8 @@ func TestProtocolVersionConfiguration(t *testing.T) {
 }
 
 func TestV2NegotiationSyncDeleteAndHeartbeat(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
-	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
 	mesh(a, b)
 
 	a.loads.set(testEndpointID, 4)
@@ -206,7 +206,7 @@ func TestV2NegotiationSyncDeleteAndHeartbeat(t *testing.T) {
 
 func TestV2FallsBackToV1OnlyOnUnimplemented(t *testing.T) {
 	v1Peer := newV1OnlyPeer(t, "127.0.0.1:0")
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
 	a.peers.set(peerOf("v1peer", v1Peer.address()))
 
 	a.loads.set(testEndpointID, 7)
@@ -232,7 +232,7 @@ func (f *flakyV2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v
 }
 
 func TestV2DoesNotDowngradeOnTransportError(t *testing.T) {
-	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newV2Replica(t, "b", "127.0.0.1:0")
 	b.publish(t)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -255,7 +255,7 @@ func TestV2DoesNotDowngradeOnTransportError(t *testing.T) {
 	go func() { _ = srv.Serve(listener) }()
 	t.Cleanup(srv.Stop)
 
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
 	a.peers.set(peerOf("b", listener.Addr().String()))
 	a.loads.set(testEndpointID, 9)
 	require.Eventually(t, func() bool {
@@ -271,7 +271,7 @@ func TestV2DoesNotDowngradeOnTransportError(t *testing.T) {
 }
 
 func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
 
 	// Start peer on v1 only; a negotiates fallback to v1.
 	v1Peer := newV1OnlyPeer(t, "127.0.0.1:0")
@@ -288,7 +288,7 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 	v1Peer.close()
 
 	// Upgrade peer on the same address to a v2-capable replica; a promotes to v2.
-	upgraded := newV2Replica(t, "peer", addr, 30*time.Second, 10*time.Second)
+	upgraded := newV2Replica(t, "peer", addr)
 	a.loads.set(testEndpointID, 5)
 	require.Eventually(t, func() bool {
 		upgraded.publish(t)
@@ -315,8 +315,8 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 }
 
 func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
-	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
 	v1Peer := newV1OnlyPeer(t, "127.0.0.1:0")
 
 	a.peers.set(peerOf("b", b.address()), peerOf("v1peer", v1Peer.address()))
@@ -385,7 +385,7 @@ func TestMixedRolloutOversizedV1ValueStillReachesV2Peer(t *testing.T) {
 
 func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 	const peerReplica = "peer-same-replica-id"
-	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newV2Replica(t, "b", "127.0.0.1:0")
 	b.publish(t)
 
 	encodeLoad := func(n int64) []byte {
@@ -488,7 +488,7 @@ func TestSupersededStreamMessagesAreDiscarded(t *testing.T) {
 }
 
 func TestV2HandshakeRejectsMalformedAndUnsupportedHello(t *testing.T) {
-	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newV2Replica(t, "b", "127.0.0.1:0")
 	conn, err := grpc.NewClient(b.address(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -515,7 +515,7 @@ func TestV2HandshakeRejectsMalformedAndUnsupportedHello(t *testing.T) {
 }
 
 func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
 	link := &peerLink{}
 	q := link.setProtocol(linkProtocolV2)
 	a.syncer.linkList.Store(&[]*peerLink{link})
@@ -538,7 +538,7 @@ func TestV2QueueBoundsAndOversizedInboundFrame(t *testing.T) {
 	assert.Equal(t, int(maxV2QueuedBytes/frameSize), len(q.ch))
 
 	// A v2 frame larger than maxV2MessageBytes ends only its own stream.
-	b := newV2Replica(t, "b", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newV2Replica(t, "b", "127.0.0.1:0")
 	conn, err := grpc.NewClient(b.address(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxV2MessageBytes*2)),
@@ -640,7 +640,7 @@ func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
 		go func() { _ = srv.Serve(listener) }()
 		t.Cleanup(srv.Stop)
 
-		a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+		a := newV2Replica(t, "a", "127.0.0.1:0")
 		a.peers.set(peerOf("peer", listener.Addr().String()))
 		require.Eventually(t, func() bool {
 			l := a.link("peer")
@@ -724,7 +724,7 @@ func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
 		go func() { _ = srv.Serve(listener) }()
 		t.Cleanup(srv.Stop)
 
-		a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+		a := newV2Replica(t, "a", "127.0.0.1:0")
 		a.peers.set(peerOf("peer", listener.Addr().String()))
 		a.loads.set(testEndpointID, 3)
 		publishUntil(t, func() bool {
@@ -735,7 +735,7 @@ func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
 }
 
 func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
-	a := newV2Replica(t, "a", "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	a := newV2Replica(t, "a", "127.0.0.1:0")
 	link := &peerLink{}
 	q := link.setProtocol(linkProtocolV2)
 	a.syncer.linkList.Store(&[]*peerLink{link})
