@@ -413,3 +413,20 @@ func TestFilterFallback_IgnoredFilterParserRunsOnlyOnCheckedFilteredFetches(t *t
 		})
 	}
 }
+
+// Wiring the ignored-filter parser must not add allocations to a poll that sends no filter.
+func TestPollUnfilteredAllocsIgnoreFilterParser(t *testing.T) {
+	parsed := map[string]int{"/metrics": 1}
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+	allocs := func(opts ...Option) float64 {
+		ds := newFilterTestDS(&fakeClient{}, opts...)
+		ds.parser = func(io.Reader) (map[string]int, error) { return parsed, nil }
+		return testing.AllocsPerRun(100, func() { _, _ = ds.Poll(t.Context(), ep) })
+	}
+	plain := allocs(WithRetryUnfilteredOnEmpty(requiredOf()))
+	wired := allocs(
+		WithRetryUnfilteredOnEmpty(requiredOf()),
+		WithFilterIgnoredParser(func(io.Reader) (any, bool, error) { return parsed, true, nil }),
+	)
+	assert.Equal(t, plain, wired)
+}

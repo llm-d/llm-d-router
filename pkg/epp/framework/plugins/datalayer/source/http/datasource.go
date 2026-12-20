@@ -96,9 +96,9 @@ type HTTPDataSource[T any] struct {
 	// ticks do not double-fetch. It returns how many required families the response
 	// holds and whether it holds all of them.
 	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) (int, bool)
-	// filterIgnoredParser, when set, replaces parser and also reports whether a response
-	// carried families the filter did not ask for (see WithFilterIgnoredParser).
-	filterIgnoredParser   func(io.Reader) (any, bool, error)
+	// filterIgnoredParser, when set, replaces parser for filtered requests and wraps the
+	// result in ignoredFilterResult (see WithFilterIgnoredParser).
+	filterIgnoredParser   func(io.Reader) (any, error)
 	filterFallbackMu      sync.RWMutex
 	filterFallbackUntil   map[string]time.Time
 	filterFallbackSweepAt time.Time
@@ -155,7 +155,7 @@ type options struct {
 	onExtractor            func(fwkplugin.Plugin)
 	rawQueryProvider       func(*fwkdl.EndpointMetadata) string
 	retryUnfilteredOnEmpty func(*fwkdl.EndpointMetadata, any) (int, bool)
-	filterIgnoredParser    func(io.Reader) (any, bool, error)
+	filterIgnoredParser    func(io.Reader) (any, error)
 	pathsLabel             string
 	merge                  func(parts []any, paths []string) any
 	sharedScrapeTTL        time.Duration
@@ -246,7 +246,18 @@ func WithRetryUnfilteredOnEmpty(required func(*fwkdl.EndpointMetadata, any) (fou
 // WithRetryUnfilteredOnEmpty set, Poll keeps such a response instead of fetching it
 // again unfiltered, and memoizes the fallback per base scrape URL.
 func WithFilterIgnoredParser(parse func(io.Reader) (any, bool, error)) Option {
-	return func(o *options) { o.filterIgnoredParser = parse }
+	if parse == nil {
+		return func(o *options) { o.filterIgnoredParser = nil }
+	}
+	// The flag travels with the result so endpoints sharing a scrape all see it.
+	wrapped := func(r io.Reader) (any, error) {
+		res, ignored, err := parse(r)
+		if err != nil {
+			return res, err
+		}
+		return ignoredFilterResult{res: res, ignored: ignored}, nil
+	}
+	return func(o *options) { o.filterIgnoredParser = wrapped }
 }
 
 // WithEndpointPaths scrapes the comma-separated paths in an endpoint's label instead of path, merging the payloads.
@@ -561,18 +572,6 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		}
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
-	// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
-	var filterParse func(io.Reader) (any, error)
-	if s.filterIgnoredParser != nil && s.retryUnfilteredOnEmpty != nil {
-		// The flag travels with the result so endpoints sharing a scrape all see it.
-		filterParse = func(r io.Reader) (any, error) {
-			res, ignored, err := s.filterIgnoredParser(r)
-			if err != nil {
-				return res, err
-			}
-			return ignoredFilterResult{res: res, ignored: ignored}, nil
-		}
-	}
 	results, errs := make([]any, len(paths)), make([]error, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
@@ -598,8 +597,9 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 			fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
 				reqCopy := reqURL
 				parseFn := parse
-				if filtered && filterParse != nil {
-					parseFn = filterParse
+				// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
+				if filtered && s.retryUnfilteredOnEmpty != nil && s.filterIgnoredParser != nil {
+					parseFn = s.filterIgnoredParser
 				}
 				get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, ep.GetMetadata(), parseFn) }
 				var res any
