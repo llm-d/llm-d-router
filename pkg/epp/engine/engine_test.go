@@ -133,9 +133,11 @@ func (d *agingDatastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.En
 
 // The engine refreshes pool metrics every RefreshPrometheusMetricsInterval and
 // counts an endpoint as fresh for MetricsStalenessThreshold. The two values
-// differ, so the test fails if the engine swaps them.
+// differ, so the test fails if the engine swaps them. The threshold falls
+// between two refreshes, so the test does not depend on whether it is inclusive.
+//
+// Start sets process-wide metric state, so the test is not parallel.
 func TestEngineStart_RefreshIntervalAndStalenessThreshold(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		endpointMetrics := fwkdl.NewMetrics()
