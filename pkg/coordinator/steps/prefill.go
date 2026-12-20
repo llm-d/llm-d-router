@@ -317,10 +317,10 @@ func copyCompletionsPromptFields(dst, src map[string]any) {
 	}
 }
 
-// copyGeneratePromptFields copies the client's generate prompt for a pipeline
-// without a render step, which is the only step that sets
-// RequestContext.TokenIDs and MultimodalEntries for generate. Decode forwards
-// the client body, so prefill sends the same prompt fields for its KV to match.
+// copyGeneratePromptFields copies the client's generate prompt fields. Render
+// is the only step that sets RequestContext.TokenIDs and MultimodalEntries for
+// generate; without it, prefill sends the prompt fields decode forwards so its
+// KV matches.
 func copyGeneratePromptFields(dst, src map[string]any) {
 	for _, field := range []string{"token_ids", "features", "content_parts"} {
 		if v, ok := src[field]; ok {

@@ -1607,8 +1607,14 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 			for _, field := range []string{"token_ids", "features", "content_parts"} {
 				got, inPrefill := prefillBody[field]
 				want, inDecode := decodeCtx.Body[field]
-				gotJSON, _ := json.Marshal(got)
-				wantJSON, _ := json.Marshal(want)
+				gotJSON, err := json.Marshal(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantJSON, err := json.Marshal(want)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if inPrefill != inDecode || string(gotJSON) != string(wantJSON) {
 					t.Errorf("%s: prefill has %s (present=%v), decode has %s (present=%v)", field, gotJSON, inPrefill, wantJSON, inDecode)
 				}
