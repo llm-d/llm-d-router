@@ -146,6 +146,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
+		metrics.Registry.MustRegister(llmdUtilizationDetectorFilterFailOpenTotal)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
@@ -238,6 +239,7 @@ func Reset() {
 	llmdFlowControlPoolSaturation.Reset()
 	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
+	llmdUtilizationDetectorFilterFailOpenTotal.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
@@ -888,6 +890,12 @@ func DeleteFlowControlPoolSaturation(inferencePool, stage string) {
 // given pipeline stage (empty when unpartitioned).
 func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 	llmdFlowControlStaleEndpoints.WithLabelValues(detector, stage).Set(float64(count))
+}
+
+// RecordUtilizationDetectorFilterFailOpen counts a utilization detector Filter call that returned
+// its input unchanged because no candidate endpoint passed.
+func RecordUtilizationDetectorFilterFailOpen(detector string) {
+	llmdUtilizationDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
 }
 
 // DeleteFlowControlStaleEndpointsStage removes the stale-endpoints gauge series of every
