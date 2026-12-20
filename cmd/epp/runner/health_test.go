@@ -20,6 +20,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,69 @@ import (
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
+
+// A failed engine-backed check logs the check that failed, once.
+func TestHealthServer_WithEngine_LogsFailedCheck(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		service               string
+		leaderElectionEnabled bool
+		notSynced             bool
+		protocol              v1.AppProtocol
+		pluginErr             error
+		transportErr          error
+		wantError             string
+	}{
+		{name: "readiness_pool_not_synced", service: ReadinessCheckService, leaderElectionEnabled: true, notSynced: true, wantError: "inference pool has not synced"},
+		{name: "readiness_protocol_mismatch", service: ReadinessCheckService, leaderElectionEnabled: true, protocol: "unsupported", wantError: "parser does not support pool protocol"},
+		{name: "readiness_plugin_not_ready", service: ReadinessCheckService, leaderElectionEnabled: true, pluginErr: errors.New("warming"), wantError: "plugin plugin/mock is not ready: warming"},
+		{name: "readiness_transport_not_ready", service: ReadinessCheckService, leaderElectionEnabled: true, transportErr: errors.New("not serving"), wantError: "plugin ext-proc/mock is not ready: not serving"},
+		{name: "liveness_pool_not_synced", service: LivenessCheckService, notSynced: true, wantError: "inference pool has not synced"},
+		{name: "liveness_protocol_mismatch", service: LivenessCheckService, protocol: "unsupported", wantError: "parser does not support pool protocol"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var healthLines []string
+			capture := funcr.New(func(prefix, args string) {
+				if strings.Contains(args, "check not serving") {
+					healthLines = append(healthLines, prefix+" "+args)
+				}
+			}, funcr.Options{})
+
+			pool := datalayer.NewEndpointPool("default", "pool")
+			pool.AppProtocol = v1.AppProtocolHTTP
+			if tt.protocol != "" {
+				pool.AppProtocol = tt.protocol
+			}
+			ds := &mockDatastore{hasSynced: !tt.notSynced, pool: pool}
+			eng := engine.NewWithDependencies(engine.Dependencies{
+				Datastore:         ds,
+				Director:          requestcontrol.NewDirectorWithConfig(ds, nil, nil, nil, requestcontrol.NewConfig(), "pool"),
+				ParserRegistry:    parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logutil.NewTestLogger()),
+				ReadinessCheckers: []fwkplugin.ReadinessChecker{&mockReadinessChecker{name: "plugin", err: tt.pluginErr}},
+				Logger:            logutil.NewTestLogger(),
+			})
+			var isLeader, draining atomic.Bool
+			isLeader.Store(true)
+			s := &healthServer{
+				logger:                capture,
+				engine:                eng,
+				isLeader:              &isLeader,
+				leaderElectionEnabled: tt.leaderElectionEnabled,
+				readinessCheckers:     []fwkplugin.ReadinessChecker{&mockReadinessChecker{name: "ext-proc", err: tt.transportErr}},
+				draining:              &draining,
+			}
+
+			resp, err := s.Check(t.Context(), &healthPb.HealthCheckRequest{Service: tt.service})
+			require.NoError(t, err)
+			assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
+			require.Len(t, healthLines, 1)
+			assert.Contains(t, healthLines[0], fmt.Sprintf("%q=%q", "error", tt.wantError))
+			for _, field := range []string{"isLive", "protocolMatches", "pluginsReady"} {
+				assert.NotContains(t, healthLines[0], field)
+			}
+		})
+	}
+}
 
 // Mock Datastore
 type mockDatastore struct {
