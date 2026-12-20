@@ -128,7 +128,7 @@ type PeerConsumer interface {
 }
 ```
 
-When `dataLayer.discovery.peers` is configured, the runner creates the store in
+When `dataLayer.discovery.peers` is configured, the EPP creates the store in
 both Kubernetes and file-discovery mode, hands it to each syncer set under
 `dataLayer.crossReplica` or `flowControl.crossReplica` that implements
 `PeerConsumer`, and starts discovery against the same store. A syncer holds the

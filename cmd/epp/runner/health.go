@@ -38,6 +38,7 @@ type appProtocolSupporter = engine.AppProtocolSupporter
 
 type healthServer struct {
 	logger                logr.Logger
+	engine                *engine.Engine
 	datastore             datastore.Datastore
 	isLeader              *atomic.Bool
 	leaderElectionEnabled bool
@@ -52,9 +53,16 @@ const (
 )
 
 func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckRequest) (*healthPb.HealthCheckResponse, error) {
-	isLive := s.datastore.PoolHasSynced()
-	protocolMatches := s.checkProtocolSupport(isLive)
-	pluginReadinessErr := s.checkPluginReadiness(in.Service)
+	if s.leaderElectionEnabled && in.Service == LivenessCheckService {
+		// Any pod that is running and can respond to this gRPC check is considered "live".
+		// The datastore sync status should not affect liveness, only readiness.
+		// This is to prevent the non-leader node from continuous restarts.
+		// Liveness stays SERVING while draining so we are not restarted mid-drain.
+		s.logger.V(logutil.TRACE).Info("gRPC liveness check serving", "service", in.Service)
+		return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_SERVING}, nil
+	}
+
+	isLive, protocolMatches, pluginReadinessErr := s.evaluateHealth(in.Service)
 	pluginsReady := pluginReadinessErr == nil
 	// While draining (graceful shutdown), every non-liveness check reports
 	// NOT_SERVING so Kubernetes removes the EPP from the Service endpoints, while
@@ -88,13 +96,6 @@ func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckReques
 		// The overall health for a load balancer should reflect readiness to accept traffic,
 		// which is true only for the leader pod that has synced its data.
 		isPassing = isLive && isLeader && protocolMatches && pluginsReady && !draining
-	case LivenessCheckService:
-		checkName = "liveness"
-		// Any pod that is running and can respond to this gRPC check is considered "live".
-		// The datastore sync status should not affect liveness, only readiness.
-		// This is to prevent the non-leader node from continuous restarts.
-		// Liveness stays SERVING while draining so we are not restarted mid-drain.
-		isPassing = true
 	case extProcPb.ExternalProcessor_ServiceDesc.ServiceName:
 		// The main service is considered ready only on the leader.
 		checkName = "ext_proc"
@@ -117,8 +118,32 @@ func (s *healthServer) Check(ctx context.Context, in *healthPb.HealthCheckReques
 	return &healthPb.HealthCheckResponse{Status: healthPb.HealthCheckResponse_SERVING}, nil
 }
 
+func isReadinessService(service string) bool {
+	return service == "" || service == ReadinessCheckService || service == extProcPb.ExternalProcessor_ServiceDesc.ServiceName
+}
+
+func (s *healthServer) evaluateHealth(service string) (isLive, protocolMatches bool, readinessErr error) {
+	if s.engine != nil {
+		if isReadinessService(service) {
+			readinessErr = s.engine.Ready()
+			if readinessErr == nil {
+				readinessErr = engine.CheckPluginReadiness(s.readinessCheckers)
+			}
+			return true, true, readinessErr
+		}
+		if err := s.engine.CheckLiveness(); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	isLive = s.datastore.PoolHasSynced()
+	protocolMatches = s.checkProtocolSupport(isLive)
+	readinessErr = s.checkPluginReadiness(service)
+	return isLive, protocolMatches, readinessErr
+}
+
 func (s *healthServer) checkPluginReadiness(service string) error {
-	if service != "" && service != ReadinessCheckService && service != extProcPb.ExternalProcessor_ServiceDesc.ServiceName {
+	if !isReadinessService(service) {
 		return nil
 	}
 	return engine.CheckPluginReadiness(s.readinessCheckers)

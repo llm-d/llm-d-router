@@ -311,8 +311,6 @@ func TestStartCrossReplicaSync_StartsSyncer(t *testing.T) {
 	pub := testCrossReplicaPublisher(syncer)
 	pub.interval = time.Hour
 	r := &Runtime{crossReplicaPub: pub}
-	r.RegisterCrossReplicaSyncer(syncer)
-	r.RegisterCrossReplicaSyncer(syncer)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -322,11 +320,23 @@ func TestStartCrossReplicaSync_StartsSyncer(t *testing.T) {
 
 func TestStartCrossReplicaSync_ReturnsStartError(t *testing.T) {
 	syncer := &startingSyncer{startErr: errors.New("address already in use")}
-	r := &Runtime{}
-	r.RegisterCrossReplicaSyncer(syncer)
+	r := &Runtime{crossReplicaPub: testCrossReplicaPublisher(syncer)}
 
 	err := r.StartCrossReplicaSync(context.Background())
 	require.ErrorContains(t, err, "address already in use")
+}
+
+func TestStartCrossReplicaSync_StartsSyncerWithoutContributors(t *testing.T) {
+	syncer := &startingSyncer{}
+	r := &Runtime{crossReplicaSyncer: syncer}
+	require.Nil(t, r.crossReplicaPub)
+
+	require.NoError(t, r.StartCrossReplicaSync(t.Context()))
+	assert.Equal(t, 1, syncer.started)
+
+	failing := &startingSyncer{startErr: errors.New("address already in use")}
+	rFail := &Runtime{crossReplicaSyncer: failing}
+	require.ErrorContains(t, rFail.StartCrossReplicaSync(t.Context()), "address already in use")
 }
 
 func TestCrossReplicaPublisher_PublishesForEndpoint(t *testing.T) {

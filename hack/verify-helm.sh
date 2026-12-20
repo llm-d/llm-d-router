@@ -60,6 +60,28 @@ else
   echo "🔹 MODE: CI/CD (Strict) - Using 'helm dependency build'"
 fi
 
+# Checks the caller-auth Secret of the EPP in a rendered epp.yaml: with a Secret name, the EPP mounts it and
+# the built-in config verifies with it; with an empty name, the render has no trace of it. The volume projects only
+# the key that the config reads.
+verify_caller_auth() {
+  local epp_yaml="$1" secret_name="$2" key="$3"
+  local epp='select(.kind == "Deployment" and .metadata.name == "release-name-epp") | .spec.template.spec'
+  local volume mount secret_file
+  volume="$("${YQ}" -N "${epp} | .volumes[] | select(.name == \"caller-auth\") | .secret | .secretName + \" \" + (.items | map(.key + \":\" + .path) | join(\",\"))" "${epp_yaml}")"
+  mount="$("${YQ}" -N "${epp} | .containers[] | select(.name == \"epp\") | .volumeMounts[] | select(.name == \"caller-auth\") | .mountPath + \" \" + (.readOnly | tostring)" "${epp_yaml}")"
+  secret_file="$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}" | "${YQ}" '.requestHandler.trustedCallerAuth.secretFile // ""')"
+  local want_volume="" want_mount="" want_file=""
+  if [ -n "${secret_name}" ]; then
+    want_volume="${secret_name} secret:secret"
+    want_mount="/etc/llm-d/caller-auth true"
+    want_file="/etc/llm-d/caller-auth/secret"
+  fi
+  if [ "${volume}" != "${want_volume}" ] || [ "${mount}" != "${want_mount}" ] || [ "${secret_file}" != "${want_file}" ]; then
+    echo "Validation failed: caller-auth volume '${volume}', mount '${mount}' or secretFile '${secret_file}' is wrong for test: ${key}"
+    exit 1
+  fi
+}
+
 declare -A test_cases_llm_d_router_gateway
 
 # llm_d_router_gateway Helm Chart test cases
@@ -80,6 +102,7 @@ test_cases_llm_d_router_gateway["latency-predictor-service"]="--set router.laten
 test_cases_llm_d_router_gateway["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 test_cases_llm_d_router_gateway["image-digest"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model --set router.tokenizer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.enabled=true --set router.latencyPredictor.trainingServer.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --set router.latencyPredictor.predictionServers.image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+test_cases_llm_d_router_gateway["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.callerAuth.secretName=caller-auth"
 
 # Run the install command in case this script runs from a different bash
 # source (such as in the verify-all script)
@@ -110,6 +133,14 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ $? -ne 0 ]; then
     echo "Kubectl validation failed for test: ${key}"
     exit 1
+  fi
+
+  if [ "${key}" == "caller-auth" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-gateway/templates/epp.yaml" caller-auth "${key}"
+  fi
+
+  if [ "${key}" == "basic" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-gateway/templates/epp.yaml" "" "${key}"
   fi
 
   if [ "${key}" == "vllm-grpc-gke" ]; then
@@ -345,6 +376,7 @@ declare -A test_cases_llm_d_router_standalone
 
 # llm_d_router_standalone Helm Chart test cases
 test_cases_llm_d_router_standalone["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
+test_cases_llm_d_router_standalone["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.callerAuth.secretName=caller-auth"
 test_cases_llm_d_router_standalone["pdb"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
 test_cases_llm_d_router_standalone["pdb-proxy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.podDisruptionBudget.enabled=true --set router.proxy.podDisruptionBudget.maxUnavailable=1"
 test_cases_llm_d_router_standalone["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
@@ -397,6 +429,12 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ $? -ne 0 ]; then
     echo "Kubectl validation failed for test: ${key}"
     exit 1
+  fi
+  if [ "${key}" == "caller-auth" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" caller-auth "${key}"
+  fi
+  if [ "${key}" == "basic" ]; then
+    verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
   fi
   if [ "${key}" == "tokenizer-rust" ]; then
     if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
@@ -595,6 +633,32 @@ verify_pdb_render llm-d-router-gateway \
 verify_pdb_render llm-d-router-standalone \
   --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true
 echo "PodDisruptionBudget validation checks passed."
+
+echo "Verifying caller-auth validations..."
+verify_caller_auth_validation_failure() {
+  local description="$1"
+  shift
+  local chart output
+  for chart in llm-d-router-gateway llm-d-router-standalone; do
+    if output=$("${HELM}" template caller-auth "${SCRIPT_ROOT}/config/charts/${chart}" \
+        --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+        "$@" 2>&1); then
+      echo "${chart}: caller-auth validation failed to reject ${description}"
+      exit 1
+    fi
+    if ! grep -q "router.callerAuth" <<<"${output}"; then
+      echo "${chart}: caller-auth validation rejected ${description} without naming the values path: ${output}"
+      exit 1
+    fi
+  done
+}
+# The EPP config loader rejects trustedCallerAuth together with trustCaller, so the chart must not render the two.
+verify_caller_auth_validation_failure "a Secret together with trustCaller" \
+  --set router.callerAuth.secretName=caller-auth --set router.epp.bodyFieldsSanitizationPolicy=trustCaller
+verify_caller_auth_validation_failure "a blank Secret name" --set-string "router.callerAuth.secretName=   "
+verify_caller_auth_validation_failure "a Secret name that is not a string" --set router.callerAuth.secretName=123
+verify_caller_auth_validation_failure "a callerAuth value that is not a map" --set router.callerAuth=caller-auth
+echo "Caller-auth validation checks passed."
 
 echo "Verifying leader-election RBAC..."
 verify_leader_election_rbac() {
@@ -1478,6 +1542,44 @@ service-priority-plaintext|--set router.proxy.mode=service --set router.proxy.pr
 service-priority-drain-override|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.flags.drain-timeout=60s|2|9003|present|60s
 EOF_HC_CASES
 
+echo "Verifying EPP StatefulSet rollout settings..."
+while read -r chart setting expected; do
+  if [[ "${chart}" == standalone ]]; then
+    args=(-f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml")
+  else
+    args=(--set router.modelServers.matchLabels.app=vllm --set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+  fi
+  if [[ "${setting}" == file ]]; then
+    # Helm can format a large number from a values file in scientific notation.
+    echo 'router: {epp: {minReadySeconds: 1000000}}' > "${TEMP_DIR}/rollout.yaml"
+    args+=(-f "${TEMP_DIR}/rollout.yaml")
+  elif [[ "${setting}" != unset ]]; then
+    args+=(--set "router.epp.minReadySeconds=${setting}")
+  fi
+  if ! output=$("${HELM}" template rollout "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" "${args[@]}" 2>&1); then
+    if [[ "${expected}" == reject && "${output}" == *"router.epp.minReadySeconds must be a non-negative int32"* ]]; then
+      continue
+    fi
+    echo "${chart} render failed with minReadySeconds=${setting}: ${output}"
+    exit 1
+  fi
+  # JSON preserves the distinction between a number and a quoted string.
+  actual=$("${YQ}" -o=json 'select(.kind == "StatefulSet") | .spec.minReadySeconds' <<<"${output}")
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "${chart} StatefulSet with minReadySeconds=${setting}: expected ${expected}, got ${actual}"
+    exit 1
+  fi
+done <<'EOF_ROLLOUT'
+standalone unset 10
+standalone null 10
+standalone 0 0
+standalone 23 23
+gateway unset null
+gateway 0 0
+gateway file 1000000
+gateway 2147483648 reject
+EOF_ROLLOUT
+
 echo "Verifying llm-d-router-standalone fail-open fallback follows router.proxy.failOpen and targetPorts..."
 fail_closed_render_output="${TEMP_DIR}/llm-d-router-standalone-proxy-fail-closed-render.yaml"
 ${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false > "${fail_closed_render_output}"
@@ -1822,6 +1924,46 @@ for c in "sidecar:${envoy_default_output}:--concurrency:8:1" "sidecar-cpuset:${e
   fi
 done
 
+echo "Verifying standalone proxy probes..."
+expect_container_probe() {
+  local file=$1 container=$2 query=$3 want=$4 got
+  want=$("${YQ}" -o=json -I=0 'sort_keys(..)' <<< "${want}") || exit 1
+  got=$("${YQ}" -N -o=json -I=0 "select(.kind == \"Deployment\") | .spec.template.spec.containers[]
+    | select(.name == \"${container}\") | ${query} | sort_keys(..)" "${file}") || exit 1
+  if [ "${got}" != "${want}" ]; then
+    echo "${file}: expected ${container} ${query}=${want}, got ${got}"
+    exit 1
+  fi
+}
+envoy_liveness='{"failureThreshold":3,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"initialDelaySeconds":10,"periodSeconds":10,"successThreshold":1,"timeoutSeconds":2}'
+for file in "${envoy_default_output}" "${proxy_service_render_output}"; do
+  expect_container_probe "${file}" envoy-proxy .livenessProbe "${envoy_liveness}"
+  expect_container_probe "${file}" envoy-proxy .readinessProbe \
+    '{"failureThreshold":1,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"periodSeconds":5,"successThreshold":1,"timeoutSeconds":1}'
+  expect_container_probe "${file}" epp .livenessProbe '{"grpc":{"port":9003,"service":"liveness"},"periodSeconds":10}'
+done
+for file in "${agentgateway_render_output}" "${agentgateway_service_mode_output}"; do
+  expect_container_probe "${file}" agentgateway-proxy 'has("livenessProbe")' false
+  expect_container_probe "${file}" agentgateway-proxy .readinessProbe \
+    '{"failureThreshold":1,"httpGet":{"path":"/healthz/ready","port":15021,"scheme":"HTTP"},"periodSeconds":5,"successThreshold":1,"timeoutSeconds":1}'
+  expect_container_probe "${file}" agentgateway-proxy .startupProbe \
+    '{"failureThreshold":60,"httpGet":{"path":"/healthz/ready","port":15021,"scheme":"HTTP"},"periodSeconds":1,"successThreshold":1,"timeoutSeconds":2}'
+done
+
+probe_output="${TEMP_DIR}/envoy-probe-override.yaml"
+for probe in '{"tcpSocket":{"port":8081}}' \
+             '{"periodSeconds":15,"httpGet":{"port":8080,"path":"/live"}}' \
+             '{"exec":{"command":["/check"]}}' \
+             '{"grpc":{"port":9000}}' '{}' null; do
+  "${HELM}" template "${client_standalone_chart}" "${client_standalone_args[@]}" \
+    --set-json "router.proxy.livenessProbe=${probe}" > "${probe_output}" || exit 1
+  case "${probe}" in
+    '{}') expect_container_probe "${probe_output}" envoy-proxy 'has("livenessProbe")' false ;;
+    null) expect_container_probe "${probe_output}" envoy-proxy .livenessProbe "${envoy_liveness}" ;;
+    *) expect_container_probe "${probe_output}" envoy-proxy .livenessProbe "${probe}" ;;
+  esac
+done
+
 echo "Verifying llm-d-router-standalone Envoy ext_proc HTTP/2 keepalive..."
 # #4203: without PING keepalive a killed EPP hangs in-flight streamed responses until message_timeout.
 for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_output}"; do
@@ -2045,13 +2187,28 @@ reload_config='{
     {"name": "default", "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 1}]}
   ]
 }'
-reload_config_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml" | from_yaml'
+reload_file_expr='select(.kind == "ConfigMap" and .metadata.name == "reload-epp") | .data."default-plugins.yaml"'
+reload_config_expr="${reload_file_expr} | from_yaml"
 reload_pod_template() {
   "${YQ}" -e -N '
     select(.metadata.name == "reload-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
     | .spec.template
     | select((.metadata.annotations."checksum/config" // "") != "")
   ' "$1" || { echo "$1: expected an EPP pod template with a config checksum" >&2; return 1; }
+}
+
+reload_startup_revision() {
+  local manifest=$1 revision header
+  revision=$(reload_pod_template "$manifest" | "${YQ}" -er '
+    .spec.containers[] | select(.name == "epp") | .env[]
+    | select(.name == "EPP_STARTUP_CONFIG_REVISION") | .value
+  ') || return 1
+  header=$("${YQ}" -er "${reload_file_expr}"' | split("\n") | .[0]' "$manifest") || return 1
+  if [[ ! "$revision" =~ ^[0-9a-f]{64}$ || "$header" != "# llm-d-startup-config-revision: $revision" ]]; then
+    echo "$manifest: expected the mounted config to carry the pod's startup revision" >&2
+    return 1
+  fi
+  printf '%s\n' "$revision"
 }
 
 for chart in llm-d-router-gateway llm-d-router-standalone; do
@@ -2070,7 +2227,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "${reload_weight_arg}" > "${reload_weight}" || exit 1
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
   reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
-  if grep -q -- '--watch-config-file' <<< "${reload_template}" ||
+  if grep -Eq -- '--watch-config-file|EPP_STARTUP_CONFIG_REVISION' <<< "${reload_template}" ||
      [ "${reload_template}" = "${reload_weight_template}" ]; then
     echo "${chart}: config reload must be disabled by default and profile edits must roll EPP"
     exit 1
@@ -2086,18 +2243,23 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
 
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
   reload_weight_template=$(reload_pod_template "${reload_weight}") || exit 1
+  reload_revision=$(reload_startup_revision "${reload_base}") || exit 1
+  reload_weight_revision=$(reload_startup_revision "${reload_weight}") || exit 1
   if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
     echo "${chart}: the reload value must enable the EPP watcher"
     exit 1
   fi
   if [ "${reload_template}" != "${reload_weight_template}" ] ||
+     [ "${reload_revision}" != "${reload_weight_revision}" ] ||
      ! "${YQ}" -e "${reload_config_expr}"' | .schedulingProfiles[0].plugins[0].weight == 2' "${reload_weight}" >/dev/null; then
     echo "${chart}: a profile edit must update the mounted config without changing the EPP pod template"
     exit 1
   fi
   for changed_config in "${reload_static}" "${reload_name}"; do
     changed_template=$(reload_pod_template "${changed_config}") || exit 1
-    if [ "${reload_template}" = "${changed_template}" ]; then
+    changed_revision=$(reload_startup_revision "${changed_config}") || exit 1
+    if [ "${reload_template}" = "${changed_template}" ] ||
+       [ "${reload_revision}" = "${changed_revision}" ]; then
       echo "${chart}: startup-only changes must roll EPP"
       exit 1
     fi
@@ -2108,6 +2270,18 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 
+  reload_rewritten="${TEMP_DIR}/${chart}-reload-rewritten.yaml"
+  "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" \
+    --set router.epp.sharedPlugins.shared-filter.type=label-selector-filter \
+    --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis \
+    --set router.epp.crossReplica.redis.address=redis.example:6379 > "${reload_rewritten}" || exit 1
+  reload_startup_revision "${reload_rewritten}" >/dev/null || exit 1
+  if ! "${YQ}" -e "${reload_config_expr}"' | .plugins[] | select(.name == "shared-filter")' "${reload_rewritten}" >/dev/null ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .dataLayer.crossReplica.syncerPluginRef == "redis-syncer"' "${reload_rewritten}" >/dev/null; then
+    echo "${chart}: the pinned config must include shared plugins and cross-replica settings"
+    exit 1
+  fi
+
   for override in config-file=/config/other.yaml config-text=inline watch-config-file=false; do
     if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" --set "router.epp.flags.${override}" >/dev/null 2>&1; then
       echo "${chart}: watchConfigFile must reject the conflicting EPP flag ${override}"
@@ -2115,9 +2289,33 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     fi
   done
 
+  for env_source in epp latency-predictor latency-predictor-padded-name; do
+    case "${env_source}" in
+      epp)
+        revision_override=(--set-json 'router.epp.env=[{"name":"EPP_STARTUP_CONFIG_REVISION","value":"override"}]')
+        ;;
+      latency-predictor)
+        revision_override=(--set router.latencyPredictor.enabled=true
+          --set-string router.latencyPredictor.eppEnv.EPP_STARTUP_CONFIG_REVISION=override)
+        ;;
+      latency-predictor-padded-name)
+        revision_override=(--set router.latencyPredictor.enabled=true
+          --set-json 'router.latencyPredictor.eppEnv={"EPP_STARTUP_CONFIG_REVISION ":"override"}')
+        ;;
+    esac
+    revision_error="${TEMP_DIR}/${chart}-reload-revision-error.log"
+    if "${HELM}" template reload "${reload_chart}" "${reload_args[@]}" "${revision_override[@]}" >/dev/null 2>"${revision_error}" ||
+       ! grep -Fq 'EPP_STARTUP_CONFIG_REVISION is reserved' "${revision_error}"; then
+      echo "${chart}: watchConfigFile must reject an overridden startup revision from ${env_source}"
+      cat "${revision_error}" >&2
+      exit 1
+    fi
+  done
+
   "${HELM}" template reload "${reload_chart}" --set router.modelServers.matchLabels.app=test-app \
     --set router.epp.watchConfigFile=true > "${reload_base}" || exit 1
   reload_template=$(reload_pod_template "${reload_base}") || exit 1
+  reload_startup_revision "${reload_base}" >/dev/null || exit 1
   if ! grep -q -- '--watch-config-file=true' <<< "${reload_template}"; then
     echo "${chart}: watchConfigFile must support the bundled config"
     exit 1
@@ -2129,6 +2327,27 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 done
+
+reload_chart="${SCRIPT_ROOT}/config/charts/llm-d-router-standalone"
+reload_proxy_args=(--set router.modelServers.matchLabels.app=test-app --set router.epp.watchConfigFile=true)
+reload_proxy_before="${TEMP_DIR}/standalone-reload-proxy-before.yaml"
+reload_proxy_after="${TEMP_DIR}/standalone-reload-proxy-after.yaml"
+"${HELM}" template reload "${reload_chart}" "${reload_proxy_args[@]}" \
+  --set-string router.proxy.configMap.data.test-value=before > "${reload_proxy_before}" || exit 1
+"${HELM}" template reload "${reload_chart}" "${reload_proxy_args[@]}" \
+  --set-string router.proxy.configMap.data.test-value=after > "${reload_proxy_after}" || exit 1
+reload_proxy_revision_before=$(reload_startup_revision "${reload_proxy_before}") || exit 1
+reload_proxy_revision_after=$(reload_startup_revision "${reload_proxy_after}") || exit 1
+if [ "${reload_proxy_revision_before}" != "${reload_proxy_revision_after}" ]; then
+  echo "llm-d-router-standalone: a proxy ConfigMap edit must preserve the EPP startup revision"
+  exit 1
+fi
+reload_checksum_before=$(reload_pod_template "${reload_proxy_before}" | "${YQ}" -er '.metadata.annotations."checksum/config"') || exit 1
+reload_checksum_after=$(reload_pod_template "${reload_proxy_after}" | "${YQ}" -er '.metadata.annotations."checksum/config"') || exit 1
+if [ "${reload_checksum_before}" = "${reload_checksum_after}" ]; then
+  echo "llm-d-router-standalone: a proxy ConfigMap edit must still change the pod rollout checksum"
+  exit 1
+fi
 
 echo "Verifying HA reference recipes in config/charts/examples/ha..."
 ha_recipes_dir="${SCRIPT_ROOT}/config/charts/examples/ha"

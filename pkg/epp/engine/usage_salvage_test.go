@@ -58,7 +58,7 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
-		reqCtx.HandleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
+		reqCtx.handleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
 	}
 
 	assert.Equal(t, 2901, reqCtx.Usage.PromptTokens, "usage must be salvaged from the dropped line")
@@ -89,7 +89,7 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 	}
 	for i := 0; i < len(event); i += 16384 {
 		end := min(i+16384, len(event))
-		reqCtx.HandleResponseBody(context.Background(), []byte(event[i:end]), end == len(event))
+		reqCtx.handleResponseBody(context.Background(), []byte(event[i:end]), end == len(event))
 	}
 
 	assert.Equal(t, 38617, reqCtx.Usage.PromptTokens, "input_tokens must be salvaged from the dropped response.completed")
@@ -136,7 +136,7 @@ func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
 			}
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
-				reqCtx.HandleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
+				reqCtx.handleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
 			}
 
 			assert.Equal(t, fwkrequest.Usage{PromptTokens: 35, CompletionTokens: 2, TotalTokens: 37}, reqCtx.Usage)
@@ -167,7 +167,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 		"data: [DONE]\n\n",
 	}
 	for i, chunk := range chunks {
-		reqCtx.HandleResponseBody(t.Context(), []byte(chunk), i == len(chunks)-1)
+		reqCtx.handleResponseBody(t.Context(), []byte(chunk), i == len(chunks)-1)
 	}
 
 	assert.Equal(t, fwkrequest.Usage{
@@ -214,7 +214,7 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 			}
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
-				reqCtx.HandleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
+				reqCtx.handleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
 			}
 			assert.Equal(t, 8, reqCtx.Usage.CompletionTokens, "the salvaged sample must add to the indexed one")
 			assert.Equal(t, 18, reqCtx.Usage.TotalTokens)
@@ -239,7 +239,7 @@ func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 	}
 	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) +
 		`","meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}}}`
-	reqCtx.HandleResponseBody(t.Context(), []byte(line), true)
+	reqCtx.handleResponseBody(t.Context(), []byte(line), true)
 
 	assert.Equal(t, fwkrequest.Usage{}, reqCtx.Usage)
 }
@@ -528,7 +528,7 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
-		reqCtx.HandleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
+		reqCtx.handleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
 	}
 
 	assert.Equal(t, 42, reqCtx.Usage.PromptTokens, "usage must be salvaged even though the dropped line never ends with a newline")
@@ -584,7 +584,7 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
 	}
-	reqCtx.HandleResponseBody(context.Background(), []byte(small+big), true)
+	reqCtx.handleResponseBody(context.Background(), []byte(small+big), true)
 
 	assert.Equal(t, 999, reqCtx.Usage.PromptTokens, "the dropped oversized line is the last usage event and must win")
 	assert.Equal(t, 999, reqCtx.Usage.CompletionTokens)

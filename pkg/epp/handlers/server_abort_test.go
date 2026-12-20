@@ -31,7 +31,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
-	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 // mockProcessServer implements ExternalProcessor_ProcessServer for testing.
@@ -62,12 +61,10 @@ func TestUpdateStateAndSendIfNeeded_NotEvicted(t *testing.T) {
 	srv := &mockProcessServer{}
 	logger := logr.Discard()
 
-	// Normal state — no responses queued, nothing should be sent.
-	reqCtx := &RequestContext{
-		requestState: requestReceived,
-	}
+	// Normal state: no responses queued, nothing should be sent.
+	st := streamState{requestState: requestReceived}
 
-	err := reqCtx.updateStateAndSendIfNeeded(srv, logger, nil)
+	err := st.sendIfNeeded(srv, nil, logger)
 	require.NoError(t, err)
 	assert.Empty(t, srv.sentResponses, "Should not send any response for normal state without queued responses")
 }
@@ -163,16 +160,14 @@ func TestGRPCStatusFromHeaders(t *testing.T) {
 				}}
 			}
 
-			r := &requestcontrol.Response{}
 			var in inboundResponse
-			meta := in.populate(r, &extProcPb.ProcessingRequest_ResponseHeaders{
+			meta := in.populate(&extProcPb.ProcessingRequest_ResponseHeaders{
 				ResponseHeaders: headers,
 			}, logr.Discard())
 			assert.Equal(t, tt.want, meta.grpcStatus)
 
-			nilResp := &requestcontrol.Response{}
 			var nilIn inboundResponse
-			assert.Empty(t, nilIn.populate(nilResp, nil, logr.Discard()).grpcStatus)
+			assert.Empty(t, nilIn.populate(nil, logr.Discard()).grpcStatus)
 		})
 	}
 }

@@ -5187,6 +5187,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		result       *fwksched.SchedulingResult
 		wantEndpoint string
 		wantRank     string
+		wantOverride string
 		// wantTargets lists the endpoints that the result holds for the PreRequest plugins.
 		wantTargets []string
 	}{
@@ -5195,6 +5196,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 			result:       result(endpoint("pod1-rank-1", "10.0.0.1", 3, 2), endpoint("pod1-rank-0", "10.0.0.1", 2, 2), endpoint("pod2", "10.0.0.2", 0, 0)),
 			wantEndpoint: "10.0.0.1:8000",
 			wantRank:     "3",
+			wantOverride: "3",
 			wantTargets:  []string{"pod1-rank-1"},
 		},
 		{
@@ -5222,6 +5224,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantEndpoint, got.TargetEndpoint)
 			assert.Equal(t, tt.wantRank, got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
+			assert.Equal(t, tt.wantOverride, got.SchedulingRequest.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
 			var targets []string
 			for _, target := range tt.result.ProfileResults["decode"].TargetEndpoints {
 				targets = append(targets, target.GetMetadata().ID.Name)
@@ -5235,6 +5238,9 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 	for name, modify := range map[string]func(*fwksched.InferenceRequest){
 		"a plugin that replaces the header": func(r *fwksched.InferenceRequest) { r.Headers[routing.DataParallelRankHeader] = "9" },
 		"a plugin that deletes the header":  func(r *fwksched.InferenceRequest) { delete(r.Headers, routing.DataParallelRankHeader) },
+		"a plugin that replaces the SGLang override": func(r *fwksched.InferenceRequest) {
+			r.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = "9"
+		},
 	} {
 		t.Run("rank endpoint keeps its rank after "+name, func(t *testing.T) {
 			dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{name: "stamper", modifyFn: modify})}
@@ -5248,6 +5254,32 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+			assert.Equal(t, "1", got.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
+		})
+	}
+
+	// The P/D sidecar writes routed_dp_rank into each leg's body itself, and a
+	// sidecar that copies the override onto prefill would send it the decode rank.
+	for _, header := range routing.HeaderNames(routing.PrefillEndpointHeader, routing.EncoderEndpointsHeader) {
+		t.Run("rank endpoint sends no SGLang override with "+header, func(t *testing.T) {
+			dir := &Director{requestControlPlugins: *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
+				name: "disagg",
+				modifyFn: func(r *fwksched.InferenceRequest) {
+					r.Headers[header] = "10.0.0.9:8000"
+					r.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = "9"
+				},
+			})}
+			headers := map[string]string{}
+			reqCtx := &RequestContext{
+				Request:           &Request{Headers: headers},
+				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+			}
+
+			got, err := dir.prepareRequest(ctx, reqCtx, result(endpoint("pod1-rank-1", "10.0.0.1", 1, 2)))
+
+			require.NoError(t, err)
+			assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
+			assert.NotContains(t, got.Request.Headers, reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
 		})
 	}
 
@@ -5271,6 +5303,7 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "1", got.Request.Headers[routing.DataParallelRankHeader])
 		assert.Equal(t, "1", got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
+		assert.Equal(t, "1", got.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])
 		assert.Equal(t, "kept", got.Request.Headers["x-plugin-header"])
 	})
 

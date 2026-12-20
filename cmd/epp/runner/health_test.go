@@ -51,6 +51,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
@@ -511,7 +514,8 @@ func TestHealthServerKeepsIdleConnectionAtEnvoyKeepaliveInterval(t *testing.T) {
 		lis := bufconn.Listen(1 << 16)
 		var isLeader atomic.Bool
 		isLeader.Store(true)
-		srv := newHealthGRPCServer(testr.New(t), &mockDatastore{}, &isLeader, nil, false, nil, nil)
+		eng := engine.NewWithDependencies(engine.Dependencies{Datastore: &mockDatastore{}})
+		srv := newHealthGRPCServer(testr.New(t), eng, &isLeader, nil, false)
 		serveDone := make(chan struct{})
 		go func() {
 			defer close(serveDone)
@@ -645,7 +649,7 @@ func TestSetup_ReadinessWaitsForExtProc(t *testing.T) {
 		<-mgrDone
 	})
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.NoError(c, r.dlRuntime.CheckReady())
+		assert.NoError(c, r.serverRunner.Engine.Ready())
 	}, 10*time.Second, 20*time.Millisecond, "notification sources never completed their initial sync")
 
 	healthListener, err := fwknet.ReserveListener()
@@ -676,4 +680,92 @@ func TestSetup_ReadinessWaitsForExtProc(t *testing.T) {
 		assert.NoError(c, err)
 		assert.Equal(c, healthPb.HealthCheckResponse_SERVING, got)
 	}, 10*time.Second, 20*time.Millisecond, "readiness never became SERVING once ext_proc served")
+}
+
+func TestHealthServer_WithEngine(t *testing.T) {
+	t.Parallel()
+
+	pluginErr := errors.New("warming")
+	pluginChecker := &mockReadinessChecker{
+		name: "s1",
+		err:  pluginErr,
+	}
+	transportChecker := &mockReadinessChecker{
+		name: "ext-proc",
+		err:  errors.New("not serving"),
+	}
+	pool := datalayer.NewEndpointPool("default", "pool")
+	pool.AppProtocol = v1.AppProtocolHTTP
+	ds := &mockDatastore{hasSynced: true, pool: pool}
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Datastore:         ds,
+		Director:          requestcontrol.NewDirectorWithConfig(ds, nil, nil, nil, requestcontrol.NewConfig(), "pool"),
+		ParserRegistry:    parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logutil.NewTestLogger()),
+		ReadinessCheckers: []fwkplugin.ReadinessChecker{pluginChecker},
+		Logger:            logutil.NewTestLogger(),
+	})
+
+	isLeader := &atomic.Bool{}
+	draining := &atomic.Bool{}
+	check := func(s *healthServer, service string) healthPb.HealthCheckResponse_ServingStatus {
+		resp, err := s.Check(t.Context(), &healthPb.HealthCheckRequest{Service: service})
+		require.NoError(t, err)
+		return resp.GetStatus()
+	}
+
+	// Leader election disabled: liveness delegates to CheckLiveness (ignores plugins & transport),
+	// readiness delegates to Ready + transport checkers.
+	noLE := &healthServer{
+		logger:                logutil.NewTestLogger(),
+		engine:                eng,
+		isLeader:              isLeader,
+		leaderElectionEnabled: false,
+		readinessCheckers:     []fwkplugin.ReadinessChecker{transportChecker},
+		draining:              draining,
+	}
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(noLE, LivenessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, ReadinessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, ""))
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, extProcPb.ExternalProcessor_ServiceDesc.ServiceName))
+
+	// Plugin becomes ready, transport checker still not ready.
+	pluginChecker.err = nil
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, ReadinessCheckService))
+
+	// Both ready.
+	transportChecker.err = nil
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(noLE, ReadinessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(noLE, ""))
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(noLE, extProcPb.ExternalProcessor_ServiceDesc.ServiceName))
+
+	// Draining marks readiness NOT_SERVING while liveness stays SERVING.
+	draining.Store(true)
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, ReadinessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(noLE, LivenessCheckService))
+	draining.Store(false)
+
+	// Protocol mismatch fails both CheckLiveness and Ready when leader election is disabled.
+	pool.AppProtocol = v1.AppProtocol("unsupported")
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, LivenessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(noLE, ReadinessCheckService))
+	pool.AppProtocol = v1.AppProtocolHTTP
+
+	// Leader election enabled: liveness stays SERVING even when unsynced; readiness gates on leader & engine.
+	withLE := &healthServer{
+		logger:                logutil.NewTestLogger(),
+		engine:                eng,
+		isLeader:              isLeader,
+		leaderElectionEnabled: true,
+		readinessCheckers:     []fwkplugin.ReadinessChecker{transportChecker},
+		draining:              draining,
+	}
+	ds.hasSynced = false
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(withLE, LivenessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(withLE, ReadinessCheckService))
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVICE_UNKNOWN, check(withLE, "unknown"))
+
+	ds.hasSynced = true
+	assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, check(withLE, ReadinessCheckService))
+	isLeader.Store(true)
+	assert.Equal(t, healthPb.HealthCheckResponse_SERVING, check(withLE, ReadinessCheckService))
 }

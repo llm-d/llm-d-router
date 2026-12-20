@@ -94,6 +94,10 @@ a pod's identity from the event topic, and all ranks of a pod share one score.
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
 data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
 
+For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
+When using `kvEventsSourceRef`, configure it on the referenced source instead.
+See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events).
+
 A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
 the event sequence loads the snapshot, then follows live events after the
 snapshot's sequence number. A restart shows as a sequence that moves backwards

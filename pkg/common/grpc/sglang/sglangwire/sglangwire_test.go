@@ -557,6 +557,41 @@ func TestDropBootstrap(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRewriteRoutedDPRank(t *testing.T) {
+	// testRequest carries routed_dp_rank 7; a second copy must go as well.
+	payload := mustMarshal(t, testRequest())
+	payload = protowire.AppendVarint(protowire.AppendTag(payload, reqRoutedDPRank, protowire.VarintType), 4)
+	frame, err := grpcframe.FramePayload(payload)
+	require.NoError(t, err)
+
+	for _, rank := range []int64{0, 3, 63} {
+		framed, err := RewriteRoutedDPRank(frame, rank)
+		require.NoError(t, err)
+		body, err := grpcframe.ParsePayload(framed)
+		require.NoError(t, err)
+		require.Len(t, framed, grpcframe.HeaderLen+len(body))
+		var got sglangapiv1.GenerateRequest
+		require.NoError(t, proto.Unmarshal(body, &got))
+		// Every other field, bootstrap_* and disagg_prefill_dp_rank included, is kept.
+		want := testRequest()
+		want.RoutedDpRank = proto.Int64(rank)
+		if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+			t.Fatalf("rank %d mismatch (-want +got):\n%s", rank, diff)
+		}
+		require.Equal(t, 1, bytes.Count(body, protowire.AppendTag(nil, reqRoutedDPRank, protowire.VarintType)))
+	}
+
+	// Rank 0 is a real rank, so a request without the field gets it.
+	noRank, err := grpcframe.FramePayload(mustMarshal(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)}))
+	require.NoError(t, err)
+	framed, err := RewriteRoutedDPRank(noRank, 0)
+	require.NoError(t, err)
+	var out sglangapiv1.GenerateRequest
+	require.NoError(t, proto.Unmarshal(framed[grpcframe.HeaderLen:], &out))
+	require.NotNil(t, out.RoutedDpRank)
+	require.Zero(t, out.GetRoutedDpRank())
+}
+
 func TestRewritePriority(t *testing.T) {
 	clientPrio := int64(99)
 	req := &sglangapiv1.GenerateRequest{

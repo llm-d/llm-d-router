@@ -61,7 +61,9 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
   `maxTTFTPenaltyMs`, break stickiness and keep sticky plus eligible non-sticky endpoints
   (0 = always stick). When `maxColdKVCacheUsage > 0` (default `0.85`), non-sticky endpoints
   with KV cache usage at or above `maxColdKVCacheUsage` are excluded from spillover; if no
-  non-sticky endpoint remains below it, stickiness is kept. The
+  non-sticky endpoint remains below it, stickiness is kept, and the outcome is
+  `cold_target_guard` instead of `sticky` when best sticky TTFT exceeds best non-sticky by
+  more than `maxTTFTPenaltyMs`. The
   per-endpoint TTFT is estimated from in-flight tokens as
   `(inFlightTokens + uncachedRequestTokens) / peakPrefillThroughput * 1000` (ms) when
   `ttftSource` is `prefillThroughput` (default) and `ttftEstimate` is `full` (default);

@@ -476,7 +476,7 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	}
 
 	reqCtx.KVTransferParams = res.kvParams
-	vllmReq.PrefillRan = true
+	reqCtx.PrefillRan = true
 	// A re-run of this step must not keep the counts of the earlier attempt.
 	vllmReq.PrefillPromptTokens = nil
 	reqCtx.PrefillCachedTokens = nil
@@ -507,7 +507,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	}
 
 	opts := vllmwire.LegOptions{Media: vllmwire.MediaAll}
-	if vllmReq.PrefillRan {
+	if reqCtx.PrefillRan {
 		// Do not attach ec_transfer_params: kv-offloading uses remote_prefiller
 		// rather than do_remote_prefill and would otherwise also run EC lookup.
 		// Decode computes the prompt tokens the KV does not cover, which can

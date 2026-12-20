@@ -45,6 +45,9 @@ const (
 	// evictionLeadingSensorGrace covers scheduling jitter for sensors whose gauge updates in the
 	// same event chain as the confirmation (a few dispatch ticks).
 	evictionLeadingSensorGrace = 10 * time.Millisecond
+
+	evictionOrderingInterfaceName = "flowcontrol.EvictionOrderingPolicy"
+	evictionFilterInterfaceName   = "flowcontrol.EvictionFilterPolicy"
 )
 
 func initAdmissionControl(
@@ -52,14 +55,17 @@ func initAdmissionControl(
 	refreshMetricsInterval time.Duration,
 	metricsStalenessThreshold time.Duration,
 	eppConfig *config.Config,
+	handle fwkplugin.Handle,
+	allowExperimentalPlugins bool,
 	endpointCandidates contracts.EndpointCandidates,
 	poolName string,
 	crossReplicaScope string,
 	logger logr.Logger,
-) (requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor, func()) {
+) (requestcontrol.AdmissionController, contracts.PriorityBandControlPlane, *fceviction.RequestEvictor, func(), error) {
 	if eppConfig.FlowControlConfig == nil {
 		logger.Info("Flow Control layer is disabled via the flowControl feature gate, using legacy admission control")
 		return requestcontrol.NewLegacyAdmissionController(eppConfig.SaturationDetector, endpointCandidates),
+			nil,
 			nil,
 			nil,
 			nil
@@ -81,25 +87,25 @@ func initAdmissionControl(
 	var requestEvictor *fceviction.RequestEvictor
 	if eppConfig.FlowControlConfig.Controller.EnableEviction {
 		var err error
-		requestEvictor, err = buildRequestEvictor()
+		requestEvictor, err = buildRequestEvictor(handle, allowExperimentalPlugins)
 		if err != nil {
-			logger.Error(err, "Failed to build eviction plumbing; in-flight eviction disabled")
-		} else {
-			deps.InFlightEvictor = requestEvictor
-			grace := deriveEvictionConfirmationGrace(eppConfig.SaturationDetector, refreshMetricsInterval, metricsStalenessThreshold)
-			eppConfig.FlowControlConfig.Controller.EvictionConfirmationGrace = grace
-			logger.Info("In-flight eviction plumbing initialized",
-				"filter", evictfiltering.SheddableFilterType,
-				"ordering", evictordering.PriorityThenTimeOrderingType,
-				"confirmationGrace", grace)
+			return nil, nil, nil, nil, fmt.Errorf("failed to build eviction plumbing: %w", err)
 		}
+		deps.InFlightEvictor = requestEvictor
+		grace := deriveEvictionConfirmationGrace(eppConfig.SaturationDetector, refreshMetricsInterval, metricsStalenessThreshold)
+		eppConfig.FlowControlConfig.Controller.EvictionConfirmationGrace = grace
+		logger.Info("In-flight eviction plumbing initialized",
+			"filter", evictfiltering.SheddableFilterType,
+			"ordering", evictordering.PriorityThenTimeOrderingType,
+			"confirmationGrace", grace)
 	}
 
 	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
 	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
 		registry,
 		requestEvictor,
-		fc.StartCrossReplicaPublisher
+		fc.StartCrossReplicaPublisher,
+		nil
 }
 
 // deriveEvictionConfirmationGrace computes the reclamation pacing grace from the paired saturation
@@ -124,21 +130,107 @@ func deriveEvictionConfirmationGrace(detector fwkfc.SaturationDetector, refreshM
 	return refreshMetricsInterval + staleness + evictionEngineReclaimBudget
 }
 
+// ensureEvictionPlugins registers the default eviction policy plugins on handle
+// when in-flight eviction is enabled, so ValidatePluginStability covers them
+// for every engine caller and --validate-config.
+func ensureEvictionPlugins(handle fwkplugin.Handle, cfg *config.Config) error {
+	if cfg.FlowControlConfig == nil || cfg.FlowControlConfig.Controller == nil || !cfg.FlowControlConfig.Controller.EnableEviction {
+		return nil
+	}
+	if _, err := resolveEvictionPlugin[fwkfc.EvictionOrderingPolicy](
+		handle, evictordering.PriorityThenTimeOrderingType, evictionOrderingInterfaceName, true,
+	); err != nil {
+		return err
+	}
+	_, err := resolveEvictionPlugin[fwkfc.EvictionFilterPolicy](
+		handle, evictfiltering.SheddableFilterType, evictionFilterInterfaceName, true,
+	)
+	return err
+}
+
+// resolveEvictionPlugin returns an existing plugin in handle whose
+// TypedName().Type matches pluginType, or instantiates one from
+// fwkplugin.Registry. When addToHandle is true and handle is non-nil, a newly
+// instantiated plugin is added under a collision-free name so
+// ValidatePluginStability enforces --allow-experimental-plugins without
+// overwriting an unrelated user plugin sharing pluginType as its name.
+func resolveEvictionPlugin[T fwkplugin.Plugin](handle fwkplugin.Handle, pluginType, ifaceName string, addToHandle bool) (T, error) {
+	var zero T
+	var p fwkplugin.Plugin
+	if handle != nil {
+		if exact := handle.Plugin(pluginType); exact != nil && exact.TypedName().Type == pluginType {
+			p = exact
+		} else {
+			for _, candidate := range handle.GetAllPlugins() {
+				if candidate.TypedName().Type == pluginType && (p == nil || candidate.TypedName().Name < p.TypedName().Name) {
+					p = candidate
+				}
+			}
+		}
+	}
+
+	var name string
+	created := false
+	if p == nil {
+		factory, ok := fwkplugin.Registry[pluginType]
+		if !ok {
+			return zero, fmt.Errorf("eviction plugin type %q is not registered", pluginType)
+		}
+		name = pluginType
+		if handle != nil && handle.Plugin(name) != nil {
+			for i := 1; ; i++ {
+				candidate := fmt.Sprintf("%s-default-%d", pluginType, i)
+				if handle.Plugin(candidate) == nil {
+					name = candidate
+					break
+				}
+			}
+		}
+		var err error
+		p, err = factory(name, fwkplugin.StrictDecoder(nil), handle)
+		if err != nil {
+			return zero, fmt.Errorf("failed to create eviction plugin %q: %w", pluginType, err)
+		}
+		created = true
+	} else {
+		name = p.TypedName().Name
+	}
+
+	typed, ok := p.(T)
+	if !ok {
+		return zero, fmt.Errorf("eviction plugin %q (type %q) does not implement %s (actual type: %T)", name, pluginType, ifaceName, p)
+	}
+	if created && addToHandle && handle != nil {
+		handle.AddPlugin(name, typed)
+	}
+	return typed, nil
+}
+
 // buildRequestEvictor assembles the in-flight eviction plumbing: the victim filter and ordering
 // policies, the ImmediateResponse eviction mechanism, and the tracking queue that ties them
 // together. See docs/flow-control-eviction.md.
-func buildRequestEvictor() (*fceviction.RequestEvictor, error) {
-	orderingPlugin, err := evictordering.PriorityThenTimeOrderingFactory(evictordering.PriorityThenTimeOrderingType, fwkplugin.StrictDecoder(nil), nil)
+func buildRequestEvictor(handle fwkplugin.Handle, allowExperimentalPlugins bool) (*fceviction.RequestEvictor, error) {
+	orderingPlugin, err := resolveEvictionPlugin[fwkfc.EvictionOrderingPolicy](
+		handle, evictordering.PriorityThenTimeOrderingType, evictionOrderingInterfaceName, false,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction ordering policy: %w", err)
 	}
-	filterPlugin, err := evictfiltering.SheddableFilterFactory(evictfiltering.SheddableFilterType, fwkplugin.StrictDecoder(nil), nil)
+	filterPlugin, err := resolveEvictionPlugin[fwkfc.EvictionFilterPolicy](
+		handle, evictfiltering.SheddableFilterType, evictionFilterInterfaceName, false,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create eviction filter policy: %w", err)
 	}
+	evictHandle := fwkplugin.NewEppHandle(context.Background(), nil)
+	evictHandle.AddPlugin(evictordering.PriorityThenTimeOrderingType, orderingPlugin)
+	evictHandle.AddPlugin(evictfiltering.SheddableFilterType, filterPlugin)
+	if err := fwkplugin.ValidatePluginStability(evictHandle, allowExperimentalPlugins); err != nil {
+		return nil, err
+	}
 	return fceviction.NewRequestEvictor(
-		orderingPlugin.(fwkfc.EvictionOrderingPolicy),
-		filterPlugin.(fwkfc.EvictionFilterPolicy),
+		orderingPlugin,
+		filterPlugin,
 		fceviction.NewImmediateResponseEvictor(),
 	), nil
 }

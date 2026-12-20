@@ -73,6 +73,7 @@ var (
 	_ fwksched.Filter                        = &detector{}
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ flowcontrol.EndpointCapacityReporter   = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
@@ -411,6 +412,35 @@ func (d *detector) recordCapacity(stage string, reqCapacity, tokCapacity int64) 
 	}
 	if d.config.mode != modeRequests {
 		metrics.RecordFlowControlDetectorCapacity(d.typedName.Name, stage, "tokens", tokCapacity)
+	}
+}
+
+// EndpointCapacity implements flowcontrol.EndpointCapacityReporter: the sum of the resolved
+// request and token capacity of the given endpoints, bucketed by the source each limit
+// resolved from. Every source is present in the returned maps, so consumers can record a
+// zero for a source no endpoint resolved from. The engine source can only be nonzero for the
+// request unit: the token limit never resolves from the engine.
+func (d *detector) EndpointCapacity(endpoints []datalayer.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	requests := newCapacityBySource()
+	tokens := newCapacityBySource()
+	for _, e := range endpoints {
+		if e == nil {
+			continue
+		}
+		reqCap, tokCap, reqSource, tokSource := d.capacityFor(e.GetMetadata(), e.GetAttributes())
+		requests[reqSource] += reqCap
+		tokens[tokSource] += tokCap
+	}
+	return requests, tokens
+}
+
+// newCapacityBySource returns a map with every capacity source present at zero.
+func newCapacityBySource() map[flowcontrol.CapacitySource]int64 {
+	return map[flowcontrol.CapacitySource]int64{
+		flowcontrol.CapacitySourceOverride: 0,
+		flowcontrol.CapacitySourceEngine:   0,
+		flowcontrol.CapacitySourceConfig:   0,
+		flowcontrol.CapacitySourceDefault:  0,
 	}
 }
 
