@@ -424,48 +424,113 @@ func TestMergeRemoteHashesNoopWithoutSyncer(t *testing.T) {
 		"merge must not run when no CrossReplicaSyncer is configured")
 }
 
-func TestCrossReplicaAggregateUnionsReplicas(t *testing.T) {
-	syncOn := true
-	cfg := defaultConfig
-	cfg.SyncCrossReplicaState = &syncOn
-	cfg.AutoTune = false
-	cfg.LRUCapacityPerServer = 100
-	cfg.BlockSizeTokens = 64
-	cfg.MaxSyncedTokens = 3 * 64 // 3 hashes
-	producer, err := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
-	require.NoError(t, err)
-
-	spec := producer.CrossReplicaState()
-	a := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{1, 2, 3}}}
-	b := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{3, 4}}}
-	got := spec.Aggregate([]any{a, b}).(*attrprefix.PrefixHashSet)
-	require.Equal(t, [][]uint64{{1, 2, 3}, {3, 4}}, got.Prompts,
-		"union keeps each replica's already-capped window without re-trimming")
-
-	// Get with only local (no peer cache) still returns the local window.
-	producer.recent.record("ns/decode-0", []blockHash{9, 8})
-	onlyLocal := spec.Aggregate([]any{spec.Read("ns/decode-0")}).(*attrprefix.PrefixHashSet)
-	require.Equal(t, [][]uint64{{9, 8}}, onlyLocal.Prompts)
+func TestCrossReplicaAggregate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		budget   int
+		replicas [][][]uint64
+		want     [][]uint64
+	}{
+		{
+			name:   "empty",
+			budget: 1,
+		},
+		{
+			name:     "one_hash_across_three_replicas",
+			budget:   1,
+			replicas: [][][]uint64{{{1}}, {{2}}, {{3}}},
+			want:     [][]uint64{{1}},
+		},
+		{
+			name:   "newest_first_round_robin_oldest_first_import",
+			budget: 5,
+			replicas: [][][]uint64{
+				{{1}, {2}, {3}},
+				{{4}, {5}, {6}},
+				{{7}, {8}, {9}},
+			},
+			want: [][]uint64{{5}, {2}, {9}, {6}, {3}},
+		},
+		{
+			name:   "oversized_prompt_stops_only_its_replica",
+			budget: 4,
+			replicas: [][][]uint64{
+				{{1}, {2, 3}, {4}},
+				{{5}, {6, 7}},
+			},
+			want: [][]uint64{{5}, {6, 7}, {4}},
+		},
+		{
+			name:   "duplicate_consumes_no_budget",
+			budget: 5,
+			replicas: [][][]uint64{
+				{{1}, {2, 3}},
+				{{4, 5}, {2, 3}},
+			},
+			want: [][]uint64{{4, 5}, {1}, {2, 3}},
+		},
+		{
+			name:     "overlapping_prompts_fit",
+			budget:   6,
+			replicas: [][][]uint64{nil, {{1, 2, 3}}, {{3, 4}}},
+			want:     [][]uint64{{3, 4}, {1, 2, 3}},
+		},
+		{
+			name:     "empty_prompt_does_not_cost_a_turn",
+			budget:   1,
+			replicas: [][][]uint64{{{1}, nil}, {{2}}},
+			want:     [][]uint64{{1}},
+		},
+		{
+			name:   "oversized_duplicate_stops_before_older_prompts",
+			budget: 3,
+			replicas: [][][]uint64{
+				{{1, 2}},
+				{{3}, {1, 2}},
+			},
+			want: [][]uint64{{1, 2}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig
+			cfg.AutoTune = false
+			cfg.BlockSizeTokens = 128
+			cfg.MaxSyncedTokens = tc.budget * cfg.BlockSizeTokens
+			producer, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
+			require.NoError(t, err)
+			values := make([]any, len(tc.replicas))
+			for i, prompts := range tc.replicas {
+				values[i] = &attrprefix.PrefixHashSet{Prompts: prompts}
+			}
+			got := producer.CrossReplicaState().Aggregate(values).(*attrprefix.PrefixHashSet)
+			require.Equal(t, tc.want, got.Prompts)
+		})
+	}
 }
 
-func TestCrossReplicaAggregateKeepsAllReplicas(t *testing.T) {
-	syncOn := true
+func TestCrossReplicaAggregateLocalAndPeers(t *testing.T) {
 	cfg := defaultConfig
-	cfg.SyncCrossReplicaState = &syncOn
 	cfg.AutoTune = false
 	cfg.BlockSizeTokens = 64
-	cfg.MaxSyncedTokens = 64 // 1 hash
-	producer, err := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
+	cfg.MaxSyncedTokens = 3 * cfg.BlockSizeTokens
+	producer, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
 	require.NoError(t, err)
 
 	spec := producer.CrossReplicaState()
-	// Three replicas each publish a full one-hash window. A global cap of 1
-	// would keep only the last replica ID's prompt under redis-syncer's sort.
-	a := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{1}}}
-	b := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{2}}}
-	c := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{3}}}
-	got := spec.Aggregate([]any{a, b, c}).(*attrprefix.PrefixHashSet)
-	require.Equal(t, [][]uint64{{1}, {2}, {3}}, got.Prompts)
+	producer.recent.record("ns/decode-0", []blockHash{9, 8})
+	local := spec.Read("ns/decode-0")
+	onlyLocal := spec.Aggregate([]any{nil, (*attrprefix.PrefixHashSet)(nil), local}).(*attrprefix.PrefixHashSet)
+	require.Equal(t, [][]uint64{{9, 8}}, onlyLocal.Prompts)
+	onlyLocal.Prompts[0][0] = 0
+
+	peers := spec.Aggregate([]any{
+		&attrprefix.PrefixHashSet{Prompts: [][]uint64{{1}, {2}}},
+		&attrprefix.PrefixHashSet{Prompts: [][]uint64{{3}}},
+	}).(*attrprefix.PrefixHashSet)
+	got := spec.Aggregate([]any{local, peers}).(*attrprefix.PrefixHashSet)
+	require.Equal(t, [][]uint64{{2}, {9, 8}}, got.Prompts)
+	got.Prompts[0][0] = 0
+	require.Equal(t, [][]uint64{{1}, {3}, {2}}, peers.Prompts)
 }
 
 func TestCrossReplicaDeclaresSyncHashKey(t *testing.T) {

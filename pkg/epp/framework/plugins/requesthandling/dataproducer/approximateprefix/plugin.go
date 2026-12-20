@@ -877,34 +877,55 @@ func (p *dataProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		Read: func(endpointID string) datalayer.Cloneable {
 			return p.recent.sequenced(endpointID)
 		},
-		Aggregate: func(values []any) any {
-			// Each input is already capped by the publishing replica's
-			// maxSyncedTokens. Do not re-trim the union: redis-syncer orders
-			// peer fields by replica ID, so a global cap would drop whole
-			// replicas rather than oldest prompts.
-			seen := make(map[string]struct{})
-			var out [][]blockHash
-			for _, v := range values {
-				set, ok := v.(*attrprefix.PrefixHashSet)
-				if !ok || set == nil {
-					continue
-				}
-				for _, prompt := range set.Prompts {
-					if len(prompt) == 0 {
-						continue
-					}
-					hashes := uint64sToBlockHashes(prompt)
-					key := promptKey(hashes)
-					if _, ok := seen[key]; ok {
-						continue
-					}
-					seen[key] = struct{}{}
-					out = append(out, hashes)
-				}
-			}
-			return &attrprefix.PrefixHashSet{Prompts: promptsToUint64(out)}
-		},
+		Aggregate: p.aggregatePrompts,
 	}
+}
+
+func (p *dataProducer) aggregatePrompts(values []any) any {
+	windows := make([][][]uint64, 0, len(values))
+	for _, v := range values {
+		if set, ok := v.(*attrprefix.PrefixHashSet); ok && set != nil && len(set.Prompts) > 0 {
+			windows = append(windows, set.Prompts)
+		}
+	}
+
+	remaining := syncedHashBudget(p.config)
+	seen := make(map[string]struct{})
+	var scratch []byte
+	var out [][]uint64
+	// Walk each window newest first. A prompt that cannot fit ends that
+	// replica's turn for all remaining rounds, even if it is a duplicate.
+	for len(windows) > 0 && remaining > 0 {
+		next := windows[:0]
+		for _, window := range windows {
+			last := len(window) - 1
+			for last >= 0 && len(window[last]) == 0 {
+				last--
+			}
+			if last < 0 || len(window[last]) > remaining {
+				continue
+			}
+			if last > 0 {
+				next = append(next, window[:last])
+			}
+			prompt := window[last]
+			scratch = appendPromptKeyUint64(scratch[:0], prompt)
+			if _, ok := seen[string(scratch)]; ok {
+				continue
+			}
+			seen[string(scratch)] = struct{}{}
+			out = append(out, slices.Clone(prompt))
+			remaining -= len(prompt)
+			if remaining == 0 {
+				break
+			}
+		}
+		windows = next
+	}
+
+	// The importer inserts prompts into the LRU in slice order.
+	slices.Reverse(out)
+	return &attrprefix.PrefixHashSet{Prompts: out}
 }
 
 // Extract installs a local placeholder for the sync attribute. The cross-replica

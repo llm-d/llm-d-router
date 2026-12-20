@@ -314,21 +314,6 @@ func withdrawnSlot(slot windowSlot) bool {
 	return slot.drop || len(slot.hashes) == 0
 }
 
-func promptsToUint64(prompts [][]blockHash) [][]uint64 {
-	if len(prompts) == 0 {
-		return nil
-	}
-	out := make([][]uint64, len(prompts))
-	for i, p := range prompts {
-		cp := make([]uint64, len(p))
-		for j, h := range p {
-			cp[j] = uint64(h)
-		}
-		out[i] = cp
-	}
-	return out
-}
-
 func uint64sToBlockHashes(prompt []uint64) []blockHash {
 	out := make([]blockHash, len(prompt))
 	for i, h := range prompt {
