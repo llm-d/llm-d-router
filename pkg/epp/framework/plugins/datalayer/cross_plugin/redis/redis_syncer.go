@@ -487,6 +487,9 @@ func (s *RedisSyncer) Get(ctx context.Context, spec fwkdl.CrossReplicaSpec, endp
 func (s *RedisSyncer) delete(ctx context.Context, key fwkdl.StateKey, endpointID string) error {
 	hashKey := s.hashKey(key, endpointID)
 	s.cache.Delete(hashKey)
+	if s.draining.Load() {
+		return s.client.HDel(ctx, hashKey, s.replicaID, drainingPrefix+s.replicaID).Err()
+	}
 	return s.client.HDel(ctx, hashKey, s.replicaID).Err()
 }
 

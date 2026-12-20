@@ -843,3 +843,26 @@ func requireDrainTestMetricsStopped(t *testing.T, r *Runner, scrapes *atomic.Int
 		return time.Since(unchangedSince) >= 3*interval
 	}, time.Second, interval, "metrics polling outlived server shutdown")
 }
+
+type fakeDrainerPlugin struct {
+	drained atomic.Bool
+}
+
+func (*fakeDrainerPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "fake-drainer", Name: "fake-drainer"}
+}
+
+func (p *fakeDrainerPlugin) StartDrain() { p.drained.Store(true) }
+
+func TestDrainPlugins(t *testing.T) {
+	t.Parallel()
+
+	// Nil handle is a no-op.
+	(&Runner{}).drainPlugins()
+
+	drainer := &fakeDrainerPlugin{}
+	handle := fwkplugin.NewEppHandle(t.Context(), nil)
+	handle.AddPlugin("fake-drainer", drainer)
+	(&Runner{PluginHandle: handle}).drainPlugins()
+	require.True(t, drainer.drained.Load(), "drainPlugins must call StartDrain on fwkdl.Drainer plugins")
+}

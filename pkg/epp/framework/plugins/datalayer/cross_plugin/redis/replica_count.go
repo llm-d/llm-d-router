@@ -101,23 +101,31 @@ func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, n
 // unconditionally: it is live by definition, and if its own field were missed
 // the count would come up one short and the budget would divide by too few.
 func (s *RedisSyncer) liveReplicas(raw map[string]string) int {
-	draining := map[string]struct{}{}
-	for field := range raw {
-		if id, ok := strings.CutPrefix(field, drainingPrefix); ok && id != s.replicaID {
-			draining[id] = struct{}{}
-		}
-	}
-	ids := map[string]struct{}{s.replicaID: {}}
+	hasDraining := false
 	for field := range raw {
 		if strings.HasPrefix(field, drainingPrefix) {
-			continue
+			hasDraining = true
+			break
 		}
-		if _, out := draining[field]; out {
-			continue
-		}
-		ids[field] = struct{}{}
 	}
-	return len(ids)
+	if !hasDraining {
+		count := len(raw)
+		if _, ok := raw[s.replicaID]; !ok {
+			count++
+		}
+		return count
+	}
+	count := 1
+	for field := range raw {
+		if field == s.replicaID || strings.HasPrefix(field, drainingPrefix) {
+			continue
+		}
+		if _, draining := raw[drainingPrefix+field]; draining {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // ActiveReplicas implements fwkdl.ReplicaCounter.

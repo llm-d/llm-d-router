@@ -113,4 +113,12 @@ func TestActiveReplicasExcludesDrainingPeer(t *testing.T) {
 
 	drainingCount, _ := peer.ActiveReplicas()
 	require.Equal(t, 2, drainingCount, "the draining replica's own view is unchanged")
+
+	// Verify SetBatch also publishes the draining marker and excludes the draining peer.
+	batchPeer, _ := newTestSyncer(t, server, "epp-c")
+	batchPeer.StartDrain()
+	require.Empty(t, batchPeer.SetBatch(ctx, batchIntSpec(), []string{testEndpointID}, time.Second))
+	require.Empty(t, syncer.SetBatch(ctx, batchIntSpec(), []string{testEndpointID}, time.Second))
+	count, _ = syncer.ActiveReplicas()
+	require.Equal(t, 1, count, "a peer draining via SetBatch is also excluded")
 }

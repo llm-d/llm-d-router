@@ -243,7 +243,8 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	if leaderElection {
 		elected = r.isLeader
 	}
-	context.AfterFunc(ctx, r.drainPlugins)
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
 }
 
