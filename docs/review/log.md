@@ -10,6 +10,7 @@
 
 ## 2026-12-20
 
+* **Update**: Recorded single-pool multi-role disaggregation for one homogeneous base model as an accepted exception under [Homogeneous base model and role per InferencePool](rules/settled_architectural_boundaries.md#homogeneous-base-model-and-role-per-inferencepool) (`#5098`), added [Single-pool multi-role disaggregation for one homogeneous base model](decisions/single_pool_multi_role_disaggregation.md), updated [rules/index.md](rules/index.md), [decisions/index.md](decisions/index.md), [index.md](index.md), and [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md).
 * **Update**: Routed `pkg/epp/proxy/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/handlers/**` when adding the in-process proxy adapter over `engine.Session` (`#5559`).
 
 ## 2026-12-19
