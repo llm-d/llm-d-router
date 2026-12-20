@@ -112,7 +112,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		return nil
 	}
 
-	callCtx := withPreTokenizedPrompt(ctx, reqCtx)
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
 
 	// A non-streaming request the worker serves is force-streamed as decode
 	// would serve it. A decline or a fallback re-sends body through the probe

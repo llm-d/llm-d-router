@@ -22,6 +22,7 @@ import (
 	"slices"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -75,32 +76,54 @@ func compareMultiModalFeatureOffset(a, b reqcommon.MultiModalFeature) int {
 	return cmp.Compare(a.Offset, b.Offset)
 }
 
-func withPreTokenizedPrompt(ctx context.Context, reqCtx *pipeline.RequestContext) context.Context {
+func withPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCtx *pipeline.RequestContext) context.Context {
+	if !gwClient.IsInProcess() {
+		return ctx
+	}
 	return reqcommon.WithPreTokenizedPrompt(ctx, preTokenizedPrompt(reqCtx))
 }
 
-// encodePreTokenizedPrompt builds the per-entry sliced PromptTokens for an
-// encode sub-request (BOS plus the entry's placeholder span, with one
-// multimodal feature starting at offset 1). It returns nil when render has not
-// populated full token IDs, index is out of range, or the entry has no valid
-// placeholder span.
-func (s *EncodeStep) encodePreTokenizedPrompt(reqCtx *pipeline.RequestContext, index int, body map[string]any) *reqcommon.PromptTokens {
-	if reqCtx == nil || len(reqCtx.TokenIDs) == 0 || index < 0 || index >= len(reqCtx.MultimodalEntries) {
+// withPrefillPreTokenizedPrompt attaches the full rendered prompt for in-process
+// prefill calls unless the wire body fell back to content_parts (collapsed
+// placeholders without features), where attaching expanded tokens would diverge
+// from remote-gateway routing.
+func withPrefillPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCtx *pipeline.RequestContext, body map[string]any) context.Context {
+	if !gwClient.IsInProcess() {
+		return ctx
+	}
+	if body["content_parts"] != nil {
+		return reqcommon.WithPreTokenizedPrompt(ctx, nil)
+	}
+	return reqcommon.WithPreTokenizedPrompt(ctx, preTokenizedPrompt(reqCtx))
+}
+
+func withEncodePreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCtx *pipeline.RequestContext, index int, body map[string]any) context.Context {
+	if !gwClient.IsInProcess() {
+		return ctx
+	}
+	return reqcommon.WithPreTokenizedPrompt(ctx, encodePreTokenizedPrompt(reqCtx, index, body))
+}
+
+// encodePreTokenizedPrompt returns the per-entry PromptTokens for an encode
+// sub-request when the wire body carries matching expanded token_ids and
+// features (worker_format=tokens with kwargs_data). It returns nil for
+// passthrough bodies (which EPP renders through the chat template) and
+// content_parts bodies (which carry collapsed placeholders and no features),
+// preserving routing parity with remote-gateway mode without extra slicing.
+func encodePreTokenizedPrompt(reqCtx *pipeline.RequestContext, index int, body map[string]any) *reqcommon.PromptTokens {
+	if reqCtx == nil || index < 0 || index >= len(reqCtx.MultimodalEntries) {
+		return nil
+	}
+	if body["features"] == nil {
 		return nil
 	}
 	entry := reqCtx.MultimodalEntries[index]
 	if entry.Placeholder.Offset < 0 || entry.Placeholder.Length <= 0 {
 		return nil
 	}
-	var tokenIDs []uint32
-	if bodyIDs, ok := body["token_ids"].([]uint32); ok && len(bodyIDs) == 1+entry.Placeholder.Length {
-		tokenIDs = bodyIDs
-	} else {
-		var err error
-		tokenIDs, err = s.buildEncodeTokenIDs(reqCtx.TokenIDs, entry)
-		if err != nil || len(tokenIDs) == 0 {
-			return nil
-		}
+	tokenIDs, ok := body["token_ids"].([]uint32)
+	if !ok || len(tokenIDs) != 1+entry.Placeholder.Length {
+		return nil
 	}
 	return &reqcommon.PromptTokens{
 		TokenIDs: tokenIDs,

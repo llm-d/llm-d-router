@@ -221,6 +221,7 @@ func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.Reque
 		return err
 	}
 	reqCtx.TokenIDs = tokenIDs
+	reqCtx.PreTokenized = nil
 
 	if rawSampling := reqCtx.Body["sampling_params"]; rawSampling != nil {
 		if _, ok := rawSampling.(map[string]any); !ok {
@@ -291,6 +292,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		}
 		tokenIDs := renderResp[0].TokenIDs
 		reqCtx.TokenIDs = tokenIDs
+		reqCtx.PreTokenized = nil
 		if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 			return err
 		}
@@ -305,6 +307,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		// because RequestContext.TokenIDs holds one sequence.
 		if len(p) == 0 {
 			reqCtx.TokenIDs = []uint32{}
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is empty array, skipping render", "token_ids_len", 0)
 			return nil
 		}
@@ -324,6 +327,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 				return fmt.Errorf("render: %w", err)
 			}
 			reqCtx.TokenIDs = tokenIDs
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
 			return nil
 		case string:
@@ -397,6 +401,7 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
 	reqCtx.TokenIDs = renderResp.TokenIDs
+	reqCtx.PreTokenized = nil
 	if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 		return err
 	}

@@ -102,7 +102,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	}
 	parity, injectedUsage := setupParity(DecodeStepName, s.promptTokenParity, logger, reqCtx, reqCtx.Body)
 
-	callCtx := withPreTokenizedPrompt(ctx, reqCtx)
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
 
 	// Force-streaming applies only to a non-streaming request. A request whose
 	// reply may carry fields the reassembler drops (tool calls, logprobs,

@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -345,16 +346,17 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 		}
 	})
 
-	t.Run("encode_attaches_per_entry_sliced_prompt_not_full_prompt", func(t *testing.T) {
+	t.Run("encode_shares_only_when_wire_body_carries_matching_features", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
 			name         string
 			workerFormat string
 			mmPayload    string
+			wantShared   bool
 		}{
-			{name: "tokens_kwargs", workerFormat: config.WorkerFormatTokens, mmPayload: ""},
-			{name: "tokens_content_parts", workerFormat: config.WorkerFormatTokens, mmPayload: "none"},
-			{name: "passthrough", workerFormat: config.WorkerFormatPassthrough, mmPayload: ""},
+			{name: "tokens_kwargs", workerFormat: config.WorkerFormatTokens, mmPayload: "", wantShared: true},
+			{name: "tokens_content_parts", workerFormat: config.WorkerFormatTokens, mmPayload: "none", wantShared: false},
+			{name: "passthrough", workerFormat: config.WorkerFormatPassthrough, mmPayload: "", wantShared: false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -390,8 +392,18 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 					TokenIDs:          fullTokens,
 					MultimodalEntries: entries,
 				}
-				require.NoError(t, step.Execute(context.Background(), reqCtx))
+				// Pass a pre-populated outer context to verify non-sharing modes clear it.
+				outerCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), wantFull)
+				require.NoError(t, step.Execute(outerCtx, reqCtx))
 				require.Len(t, rt.calls, 2)
+
+				if !tc.wantShared {
+					for _, c := range rt.calls {
+						assert.Equal(t, gateway.PhaseEncode, c.phase)
+						assert.Nil(t, c.prompt)
+					}
+					return
+				}
 
 				byHash := make(map[string]*reqcommon.PromptTokens, 2)
 				for _, c := range rt.calls {
@@ -422,6 +434,248 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 				}, byHash["img-hash-2"])
 			})
 		}
+	})
+
+	t.Run("prefill_mm_payload_none_skips_content_parts_and_shares_features", func(t *testing.T) {
+		t.Parallel()
+		chatBody := func() map[string]any {
+			return map[string]any{
+				"model": testModelName,
+				"messages": []any{
+					map[string]any{
+						"role": "user",
+						"content": []any{
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64,AAAA"}},
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64,BBBB"}},
+						},
+					},
+				},
+			}
+		}
+
+		t.Run("content_parts_fallback_skips_prompt", func(t *testing.T) {
+			t.Parallel()
+			rt := &preTokenizedCaptureTransport{
+				respond: func(*http.Request) *http.Response {
+					return jsonHTTPResponse(http.StatusOK, `{"kv_transfer_params":{"remote_block_ids":[1]}}`)
+				},
+			}
+			gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+			step, err := NewPrefillStep(gwClient, map[string]any{
+				config.ParamWorkerFormat: config.WorkerFormatTokens,
+				ParamKVConnector:         "kv-shared-storage",
+				ParamECConnector:         "ec-shared-storage",
+			})
+			require.NoError(t, err)
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID:         "req-prefill-cp",
+				OriginalPath:      reqcommon.PathChatCompletions,
+				Model:             testModelName,
+				MMPayload:         mmPayloadNone,
+				Body:              chatBody(),
+				TokenIDs:          fullTokens,
+				MultimodalEntries: entries,
+			}
+			outerCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), wantFull)
+			require.NoError(t, step.Execute(outerCtx, reqCtx))
+			require.Len(t, rt.calls, 1)
+			assert.Equal(t, gateway.PhasePrefill, rt.calls[0].phase)
+			assert.Nil(t, rt.calls[0].prompt)
+		})
+
+		t.Run("mm_metadata_features_attaches_full_prompt", func(t *testing.T) {
+			t.Parallel()
+			rt := &preTokenizedCaptureTransport{
+				respond: func(*http.Request) *http.Response {
+					return jsonHTTPResponse(http.StatusOK, `{"kv_transfer_params":{"remote_block_ids":[1]}}`)
+				},
+			}
+			gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+			step, err := NewPrefillStep(gwClient, map[string]any{
+				config.ParamWorkerFormat: config.WorkerFormatTokens,
+				ParamKVConnector:         "kv-shared-storage",
+				ParamECConnector:         "ec-nixl",
+			})
+			require.NoError(t, err)
+
+			entriesWithMeta := []pipeline.MultimodalEntry{
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "img-hash-1",
+					MMMetadata:  "meta-1",
+					Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3},
+				},
+				{
+					Modality:    reqcommon.ModalityImage,
+					Hash:        "img-hash-2",
+					MMMetadata:  "meta-2",
+					Placeholder: pipeline.PlaceholderRange{Offset: 5, Length: 2},
+				},
+			}
+			reqCtx := &pipeline.RequestContext{
+				RequestID:         "req-prefill-meta",
+				OriginalPath:      reqcommon.PathChatCompletions,
+				Model:             testModelName,
+				MMPayload:         mmPayloadNone,
+				Body:              chatBody(),
+				TokenIDs:          fullTokens,
+				MultimodalEntries: entriesWithMeta,
+				ECTransferParams: []map[string]any{
+					{"img-hash-1": map[string]any{"addr": "ec-1"}},
+					{"img-hash-2": map[string]any{"addr": "ec-2"}},
+				},
+			}
+			require.NoError(t, step.Execute(context.Background(), reqCtx))
+			require.Len(t, rt.calls, 1)
+			assert.Equal(t, gateway.PhasePrefill, rt.calls[0].phase)
+			assert.Equal(t, wantFull, rt.calls[0].prompt)
+		})
+	})
+
+	t.Run("remote_gateway_skips_prompt_sharing", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", reqcommon.ContentTypeJSON)
+			switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+			case gateway.PhaseEncode:
+				_, _ = w.Write([]byte(`{"ec_transfer_params":{}}`))
+			case gateway.PhasePrefill:
+				_, _ = w.Write([]byte(`{"kv_transfer_params":{"remote_block_ids":[1]}}`))
+			case gateway.PhaseDecode:
+				if r.Header.Get("Prefer") != "" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				_, _ = w.Write([]byte(`{"choices":[]}`))
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		gwClient := gateway.NewWithTransport(&http.Transport{}, srv.URL)
+		require.False(t, gwClient.IsInProcess())
+
+		condStep, err := NewConditionalDecodeStep(gwClient, nil)
+		require.NoError(t, err)
+		encStep, err := NewEncodeStep(gwClient, map[string]any{
+			config.ParamWorkerFormat: config.WorkerFormatTokens,
+			ParamECConnector:         "ec-shared-storage",
+		})
+		require.NoError(t, err)
+		prefillStep, err := NewPrefillStep(gwClient, map[string]any{
+			ParamKVConnector: "kv-shared-storage",
+			ParamECConnector: "ec-shared-storage",
+		})
+		require.NoError(t, err)
+		decodeStep, err := NewDecodeStep(gwClient, map[string]any{
+			ParamKVConnector: "kv-shared-storage",
+			ParamECConnector: "ec-shared-storage",
+		})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:         "req-remote",
+			OriginalPath:      reqcommon.PathChatCompletions,
+			Model:             testModelName,
+			Body:              map[string]any{"model": testModelName, "messages": []any{}},
+			TokenIDs:          fullTokens,
+			MultimodalEntries: entries,
+			ResponseWriter:    httptest.NewRecorder(),
+		}
+		require.NoError(t, condStep.Execute(context.Background(), reqCtx))
+		assert.Nil(t, reqCtx.PreTokenized, "remote conditional-decode must not build or cache PromptTokens")
+		require.NoError(t, encStep.Execute(context.Background(), reqCtx))
+		assert.Nil(t, reqCtx.PreTokenized)
+		require.NoError(t, prefillStep.Execute(context.Background(), reqCtx))
+		assert.Nil(t, reqCtx.PreTokenized, "remote prefill must not build or cache PromptTokens")
+		require.NoError(t, decodeStep.Execute(context.Background(), reqCtx))
+		assert.Nil(t, reqCtx.PreTokenized, "remote decode must not build or cache PromptTokens")
+	})
+
+	t.Run("subsequent_render_invalidates_cached_pretokenized_prompt", func(t *testing.T) {
+		t.Parallel()
+		var renderCalls atomic.Int32
+		renderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", reqcommon.ContentTypeJSON)
+			if renderCalls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"token_ids":[1,10,20]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"token_ids":[1,30,40,50]}`))
+		}))
+		defer renderSrv.Close()
+
+		rt := &preTokenizedCaptureTransport{
+			respond: func(req *http.Request) *http.Response {
+				if req.Header.Get("Prefer") != "" {
+					return jsonHTTPResponse(http.StatusNoContent, "")
+				}
+				return jsonHTTPResponse(http.StatusOK, `{"choices":[]}`)
+			},
+		}
+		gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+		renderStep, err := NewRenderStep(gwClient, map[string]any{"address": renderSrv.URL})
+		require.NoError(t, err)
+		condStep, err := NewConditionalDecodeStep(gwClient, nil)
+		require.NoError(t, err)
+		decodeStep, err := NewDecodeStep(gwClient, map[string]any{
+			ParamKVConnector: "kv-none",
+			ParamECConnector: "ec-shared-storage",
+		})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:    "req-rerender",
+			OriginalPath: reqcommon.PathChatCompletions,
+			Model:        testModelName,
+			Body: map[string]any{
+				"model":    testModelName,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			ResponseWriter: httptest.NewRecorder(),
+		}
+
+		// [render, conditional-decode (204 miss), render, decode]
+		require.NoError(t, renderStep.Execute(context.Background(), reqCtx))
+		require.NoError(t, condStep.Execute(context.Background(), reqCtx))
+		require.NotNil(t, reqCtx.PreTokenized)
+		require.NoError(t, renderStep.Execute(context.Background(), reqCtx))
+		assert.Nil(t, reqCtx.PreTokenized, "second render must invalidate cached PreTokenized")
+		require.NoError(t, decodeStep.Execute(context.Background(), reqCtx))
+
+		require.Len(t, rt.calls, 2)
+		require.NotNil(t, rt.calls[0].prompt)
+		assert.Equal(t, []uint32{1, 10, 20}, rt.calls[0].prompt.TokenIDs)
+		require.NotNil(t, rt.calls[1].prompt)
+		assert.Equal(t, []uint32{1, 30, 40, 50}, rt.calls[1].prompt.TokenIDs)
+	})
+
+	t.Run("render_generate_and_completions_invalidate_cached_pretokenized", func(t *testing.T) {
+		t.Parallel()
+		renderStep, err := NewRenderStep(nil, map[string]any{"address": "http://127.0.0.1:1"})
+		require.NoError(t, err)
+
+		stale := &reqcommon.PromptTokens{TokenIDs: []uint32{9, 9}}
+
+		genCtx := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathVLLMGenerate,
+			Body:         map[string]any{"model": testModelName, "token_ids": []any{float64(1), float64(2), float64(3)}},
+			PreTokenized: stale,
+		}
+		require.NoError(t, renderStep.Execute(context.Background(), genCtx))
+		assert.Nil(t, genCtx.PreTokenized)
+		assert.Equal(t, []uint32{1, 2, 3}, preTokenizedPrompt(genCtx).TokenIDs)
+
+		compCtx := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathCompletions,
+			Body:         map[string]any{"model": testModelName, "prompt": []any{float64(4), float64(5)}},
+			PreTokenized: stale,
+		}
+		require.NoError(t, renderStep.Execute(context.Background(), compCtx))
+		assert.Nil(t, compCtx.PreTokenized)
+		assert.Equal(t, []uint32{4, 5}, preTokenizedPrompt(compCtx).TokenIDs)
 	})
 
 	t.Run("encode_without_render_clears_inherited_prompt", func(t *testing.T) {
