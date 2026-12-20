@@ -429,6 +429,16 @@ metadata:
     {{- include "llm-d-router.modeLabels" . | nindent 4 }}
 spec:
   replicas: {{ $stsReplicas | int }}
+  {{- $eppMinReadySeconds := .Values.router.epp.minReadySeconds }}
+  {{- if not (kindIs "invalid" $eppMinReadySeconds) }}
+  {{- $seconds := toJson $eppMinReadySeconds | trimAll `"` }}
+  {{- if or (not (regexMatch "^(0|[1-9][0-9]{0,9})$" $seconds)) (gt (int64 $seconds) 2147483647) }}
+  {{- fail "router.epp.minReadySeconds must be a non-negative int32 for a StatefulSet" }}
+  {{- end }}
+  minReadySeconds: {{ $seconds }}
+  {{- else if $isPriorityRouting }}
+  minReadySeconds: 10
+  {{- end }}
   serviceName: {{ if $isPriorityRouting }}{{ printf "%s-headless" (include "llm-d-router.name" .) }}{{ else }}{{ include "llm-d-router.name" . }}{{ end }}
   podManagementPolicy: Parallel
   selector:

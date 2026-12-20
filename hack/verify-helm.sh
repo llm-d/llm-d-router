@@ -1478,6 +1478,44 @@ service-priority-plaintext|--set router.proxy.mode=service --set router.proxy.pr
 service-priority-drain-override|--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.flags.drain-timeout=60s|2|9003|present|60s
 EOF_HC_CASES
 
+echo "Verifying EPP StatefulSet rollout settings..."
+while read -r chart setting expected; do
+  if [[ "${chart}" == standalone ]]; then
+    args=(-f "${SCRIPT_ROOT}/config/charts/examples/ha/mode1-hot-standby-priority-routing.yaml")
+  else
+    args=(--set router.modelServers.matchLabels.app=vllm --set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+  fi
+  if [[ "${setting}" == file ]]; then
+    # Helm can format a large number from a values file in scientific notation.
+    echo 'router: {epp: {minReadySeconds: 1000000}}' > "${TEMP_DIR}/rollout.yaml"
+    args+=(-f "${TEMP_DIR}/rollout.yaml")
+  elif [[ "${setting}" != unset ]]; then
+    args+=(--set "router.epp.minReadySeconds=${setting}")
+  fi
+  if ! output=$("${HELM}" template rollout "${SCRIPT_ROOT}/config/charts/llm-d-router-${chart}" "${args[@]}" 2>&1); then
+    if [[ "${expected}" == reject && "${output}" == *"router.epp.minReadySeconds must be a non-negative int32"* ]]; then
+      continue
+    fi
+    echo "${chart} render failed with minReadySeconds=${setting}: ${output}"
+    exit 1
+  fi
+  # JSON preserves the distinction between a number and a quoted string.
+  actual=$("${YQ}" -o=json 'select(.kind == "StatefulSet") | .spec.minReadySeconds' <<<"${output}")
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "${chart} StatefulSet with minReadySeconds=${setting}: expected ${expected}, got ${actual}"
+    exit 1
+  fi
+done <<'EOF_ROLLOUT'
+standalone unset 10
+standalone null 10
+standalone 0 0
+standalone 23 23
+gateway unset null
+gateway 0 0
+gateway file 1000000
+gateway 2147483648 reject
+EOF_ROLLOUT
+
 echo "Verifying llm-d-router-standalone fail-open fallback follows router.proxy.failOpen and targetPorts..."
 fail_closed_render_output="${TEMP_DIR}/llm-d-router-standalone-proxy-fail-closed-render.yaml"
 ${HELM} template proxy-svc ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone --namespace proxy-ns --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false > "${fail_closed_render_output}"
