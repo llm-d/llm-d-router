@@ -329,7 +329,7 @@ func TestMetricsDataSourceScopesNameQueryToEndpointEngine(t *testing.T) {
 		},
 		{
 			name:            "filter_by_query_param_false_sends_no_names",
-			sourceParams:    `{}`,
+			sourceParams:    `{"filterByQueryParam":false}`,
 			labels:          map[string]string{metrics.DefaultEngineTypeLabelKey: "vllm"},
 			wantNoNameQuery: true,
 		},
