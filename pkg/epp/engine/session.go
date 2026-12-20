@@ -299,6 +299,8 @@ type Session struct {
 	inboundReqDuplicates  sets.Set[string]
 	inboundRespHeaders    map[string]string
 	inboundRespDuplicates sets.Set[string]
+	synthesizedReqMethod  string
+	synthesizedReqPath    string
 
 	// Pack 1-byte fields together to keep Session compact.
 	headersReceived                bool
@@ -348,14 +350,19 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 	return s
 }
 
-// Context returns the session context. The engine cancels it on eviction or Close.
+// Context returns the session context. The engine cancels it on eviction when
+// response processing is active, or when Close runs.
 func (s *Session) Context() context.Context {
 	return s.ctx
 }
 
 // CallContext returns the context enriched by OnRequestHeaders with the request
-// span, attribution, and logger. It derives from the caller context passed to
-// OnRequestHeaders rather than the eviction-cancellable session context.
+// span, attribution, and logger, or nil before OnRequestHeaders enriches a
+// context. It derives from the caller context passed to OnRequestHeaders,
+// independent of the eviction-cancellable Session.Context. Later session calls
+// reuse CallContext when given nil or that exact original context. Pass
+// CallContext, or a child derived from it, to add deadlines or values without
+// dropping the request span, attribution, and logger.
 func (s *Session) CallContext() context.Context {
 	return s.callCtx
 }
@@ -563,11 +570,15 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 			s.Request.Headers[k] = v
 		}
 	}
+	s.synthesizedReqMethod = ""
+	s.synthesizedReqPath = ""
 	if in.Method != "" && s.Request.Headers[":method"] == "" {
 		s.Request.Headers[":method"] = in.Method
+		s.synthesizedReqMethod = in.Method
 	}
 	if in.Path != "" && s.Request.Headers[":path"] == "" {
 		s.Request.Headers[":path"] = in.Path
+		s.synthesizedReqPath = in.Path
 	}
 	s.TrustedCaller = in.TrustedCaller
 	s.inboundReqHeaders = in.Headers
@@ -691,8 +702,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 			return HeaderAction{}, directorErr
 		}
 		decision := s.buildRoutingDecision(ctx, s.TargetPod, nil, true)
-		s.inboundReqHeaders = nil
-		s.inboundReqDuplicates = nil
+		s.clearInboundRequestHeaders()
 		fairnessID, _ := s.extractFairnessAndPriority()
 		metrics.RecordRequestCounter(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, s.Priority)
 		s.responseProcessingSkipped = true
@@ -787,8 +797,7 @@ func (s *Session) fallbackToRandomEndpoint(ctx context.Context) (RoutingDecision
 	s.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
 	s.RequestSize = 0
 	decision := s.buildRoutingDecision(s.activeContext(ctx), endpoint, nil, false)
-	s.inboundReqHeaders = nil
-	s.inboundReqDuplicates = nil
+	s.clearInboundRequestHeaders()
 	return decision, nil
 }
 
@@ -918,8 +927,14 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	}
 
 	if s.deps.EvictionLookup != nil && s.Request.ID != "" {
-		s.evictionBound = true
-		s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
+		if parseResult.SkipResponseProcessing {
+			// Skipped responses leave the engine without an eviction reply, so
+			// deregister instead of cancelling s.ctx during an active transport call.
+			s.deps.EvictionLookup.Deregister(s.Request.ID)
+		} else {
+			s.evictionBound = true
+			s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
+		}
 	}
 
 	if s.SchedulingRequest != nil && s.SchedulingRequest.Body != nil {
@@ -933,8 +948,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		mutatedBody = s.Request.RawBody
 	}
 	decision := s.buildRoutingDecision(ctx, s.TargetPod, mutatedBody, parseResult.SkipResponseProcessing)
-	s.inboundReqHeaders = nil
-	s.inboundReqDuplicates = nil
+	s.clearInboundRequestHeaders()
 
 	fairnessID, priority := s.extractFairnessAndPriority()
 	metrics.RecordRequestCounter(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, s.Priority)
@@ -996,6 +1010,18 @@ func (s *Session) routingTargets(targetPod *fwkdl.EndpointMetadata) []EndpointTa
 	return nil
 }
 
+func (s *Session) clearInboundRequestHeaders() {
+	s.inboundReqHeaders = nil
+	s.inboundReqDuplicates = nil
+	s.synthesizedReqMethod = ""
+	s.synthesizedReqPath = ""
+}
+
+func (s *Session) isSynthesizedRequestHeader(key, value string) bool {
+	return (key == ":method" && s.synthesizedReqMethod != "" && value == s.synthesizedReqMethod) ||
+		(key == ":path" && s.synthesizedReqPath != "" && value == s.synthesizedReqPath)
+}
+
 // buildRequestHeaderMutations computes the request header additions and removals
 // relative to the given inbound request header snapshot.
 func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
@@ -1018,6 +1044,9 @@ func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[s
 	}
 	for key, value := range reqHeaders {
 		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+			continue
+		}
+		if s.isSynthesizedRequestHeader(key, value) && !duplicates.Has(key) {
 			continue
 		}
 		forwarded := s.deps.ForwardInputControlHeaders && request.InputControlHeaders.Has(key)
@@ -1166,8 +1195,10 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 		}
 		maps.Copy(s.Response.Headers, in.Headers)
 	}
+	var synthesizedStatus string
 	if in.StatusCode != 0 && s.Response.Headers[reqcommon.PseudoHeaderStatus] == "" {
-		s.Response.Headers[reqcommon.PseudoHeaderStatus] = strconv.Itoa(in.StatusCode)
+		synthesizedStatus = strconv.Itoa(in.StatusCode)
+		s.Response.Headers[reqcommon.PseudoHeaderStatus] = synthesizedStatus
 	}
 	s.inboundRespHeaders = in.Headers
 	s.inboundRespDuplicates = in.Duplicates
@@ -1206,7 +1237,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	}
 
 	s.apply(s.deps.Director.HandleResponseHeader(ctx, &s.RequestContext))
-	mutations := s.buildResponseHeaderMutations(s.inboundRespHeaders, s.inboundRespDuplicates)
+	mutations := s.buildResponseHeaderMutations(s.inboundRespHeaders, s.inboundRespDuplicates, synthesizedStatus)
 	s.inboundRespHeaders = nil
 	s.inboundRespDuplicates = nil
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
@@ -1237,7 +1268,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 
 // buildResponseHeaderMutations computes response header additions and removals
 // relative to the given inbound response header snapshot.
-func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
+func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
 	set := make(map[string]string, 2)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
@@ -1249,6 +1280,9 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 	}
 	for key, value := range respHeaders {
 		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+			continue
+		}
+		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {
 			continue
 		}
 		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
@@ -1472,16 +1506,20 @@ func recordUsageOnSpan(span trace.Span, s *Session, ttftRecorded bool) {
 }
 
 // EvictionReply returns the LocalReply for an evicted session, or nil when the
-// session was not evicted or its response is already complete.
+// session was not evicted, skips response processing, or already completed its
+// response.
 func (s *Session) EvictionReply() *LocalReply {
 	if !s.evicted && context.Cause(s.ctx) != errEvicted {
 		return nil
 	}
-	if s.responseComplete {
+	if s.responseComplete || s.responseProcessingSkipped {
 		if !s.evictionIgnoredLogged {
 			s.evictionIgnoredLogged = true
-			s.sessionLogger(s.callCtx).V(logutil.DEBUG).Info("Eviction signal received but response already complete, ignoring",
-				"requestID", s.RequestID())
+			msg := "Eviction signal received but response already complete, ignoring"
+			if !s.responseComplete {
+				msg = "Eviction signal received but response processing is skipped, ignoring"
+			}
+			s.sessionLogger(s.callCtx).V(logutil.DEBUG).Info(msg, "requestID", s.RequestID())
 		}
 		return nil
 	}

@@ -1564,6 +1564,102 @@ func TestSessionBuildRequestHeaderMutations_EmitsOnlyChangedHeaders(t *testing.T
 		assert.NotContains(t, mut.Set, "x-unique")
 	})
 
+	t.Run("synthesized_pseudo_headers_not_emitted_unless_rewritten", func(t *testing.T) {
+		t.Parallel()
+		t.Run("unchanged_with_body", func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:       &hookDirector{},
+				ParserRegistry: newTestParserRegistry(),
+			})
+			defer sess.Close(ctx)
+
+			inbound := map[string]string{
+				reqcommon.HeaderContentType:  reqcommon.ContentTypeJSON,
+				reqcommon.RequestIDHeaderKey: "req-synth",
+			}
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:  http.MethodPost,
+				Path:    reqcommon.PathCompletions,
+				Headers: inbound,
+				HasBody: true,
+			})
+			require.NoError(t, err)
+			require.True(t, action.NeedBody)
+			assert.Equal(t, http.MethodPost, sess.Request.Headers[":method"])
+			assert.Equal(t, reqcommon.PathCompletions, sess.Request.Headers[":path"])
+
+			decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+			require.NoError(t, err)
+			assert.NotContains(t, decision.HeaderMutations.Set, ":method")
+			assert.NotContains(t, decision.HeaderMutations.Set, ":path")
+			assert.NotContains(t, decision.HeaderMutations.Remove, ":method")
+			assert.NotContains(t, decision.HeaderMutations.Remove, ":path")
+			assert.Equal(t, map[string]string{
+				reqcommon.HeaderContentType:  reqcommon.ContentTypeJSON,
+				reqcommon.RequestIDHeaderKey: "req-synth",
+			}, inbound)
+		})
+
+		t.Run("rewritten_path_emitted", func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			director := &hookDirector{
+				onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
+					reqCtx.Request.Headers[":path"] = reqcommon.PathChatCompletions
+				},
+			}
+			sess := NewSession(ctx, SessionDeps{
+				Director:       director,
+				ParserRegistry: newTestParserRegistry(),
+			})
+			defer sess.Close(ctx)
+
+			_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:  http.MethodPost,
+				Path:    reqcommon.PathCompletions,
+				Headers: map[string]string{reqcommon.RequestIDHeaderKey: "req-rewrite"},
+				HasBody: true,
+			})
+			require.NoError(t, err)
+
+			decision, err := sess.OnRequestBody(sess.CallContext(), []byte(`{"model":"m","prompt":"hi"}`), nil)
+			require.NoError(t, err)
+			assert.Equal(t, reqcommon.PathChatCompletions, decision.HeaderMutations.Set[":path"])
+			assert.NotContains(t, decision.HeaderMutations.Set, ":method")
+		})
+
+		t.Run("bodyless_and_websocket", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name        string
+				path        string
+				isWebSocket bool
+			}{
+				{name: "bodyless_nil_headers", path: reqcommon.PathModels},
+				{name: "websocket_upgrade", path: "/v1/realtime?model=m", isWebSocket: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					ctx := t.Context()
+					sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}})
+					defer sess.Close(ctx)
+
+					action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+						Method:      http.MethodGet,
+						Path:        tc.path,
+						IsWebSocket: tc.isWebSocket,
+					})
+					require.NoError(t, err)
+					require.NotNil(t, action.Decision)
+					assert.NotContains(t, action.Decision.HeaderMutations.Set, ":method")
+					assert.NotContains(t, action.Decision.HeaderMutations.Set, ":path")
+				})
+			}
+		})
+	})
+
 	t.Run("hub_mode_bodyless_and_websocket_clears_inbound_snapshot", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {

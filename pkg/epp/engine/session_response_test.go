@@ -1223,7 +1223,7 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 			errcommon.RetryAfterHeaderKey:   "5",
 		}
 
-		mut := sess.buildResponseHeaderMutations(nil, nil)
+		mut := sess.buildResponseHeaderMutations(nil, nil, "")
 		assert.Contains(t, mut.Set, "x-backend-server")
 		assert.Contains(t, mut.Set, "x-went-into-resp-headers")
 		assert.NotContains(t, mut.Set, metadata.ObjectiveKey)
@@ -1255,7 +1255,7 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 				sess.FlowControlQueueDuration = tc.duration
 				sess.Response.Headers = map[string]string{}
 
-				mut := sess.buildResponseHeaderMutations(nil, nil)
+				mut := sess.buildResponseHeaderMutations(nil, nil, "")
 				if tc.wantEmit {
 					assert.Equal(t, tc.wantValue, mut.Set[metadata.FlowQueueDurationHeaderKey])
 				} else {
@@ -1272,14 +1272,14 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 			routing.FailedStageHeader: routing.StagePrefill,
 			"content-type":            "application/json",
 		}
-		mut := withMarker.buildResponseHeaderMutations(nil, nil)
+		mut := withMarker.buildResponseHeaderMutations(nil, nil, "")
 		require.Equal(t, []string{routing.FailedStageHeader}, mut.Remove)
 		assert.NotContains(t, mut.Set, routing.FailedStageHeader)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 
 		withoutMarker := NewSession(t.Context(), SessionDeps{})
 		withoutMarker.Response.Headers = map[string]string{"content-type": "application/json"}
-		mut = withoutMarker.buildResponseHeaderMutations(nil, nil)
+		mut = withoutMarker.buildResponseHeaderMutations(nil, nil, "")
 		assert.Empty(t, mut.Remove)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 	})
@@ -1533,6 +1533,43 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 			"x-llm-d-peer-topology":    "host=node12",
 		}, action.Mutations.Set)
 		assert.Equal(t, []string{routing.FailedStageHeader}, action.Mutations.Remove)
+	})
+
+	t.Run("synthesized_status_not_emitted_unless_rewritten", func(t *testing.T) {
+		t.Parallel()
+		inbound := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+		sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
+		action := sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
+			StatusCode: http.StatusOK,
+			Headers:    inbound,
+		})
+		assert.Equal(t, "200", sess.Response.Headers[reqcommon.PseudoHeaderStatus])
+		assert.NotContains(t, action.Mutations.Set, reqcommon.PseudoHeaderStatus)
+		assert.Equal(t, map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}, inbound)
+
+		rewritingDirector := &responseMutatingDirector{
+			mutate: func(headers map[string]string) {
+				headers[reqcommon.PseudoHeaderStatus] = "201"
+			},
+		}
+		rewritingSess := NewSession(t.Context(), SessionDeps{Director: rewritingDirector})
+		rewritten := rewritingSess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
+			StatusCode: http.StatusOK,
+		})
+		assert.Equal(t, "201", rewritten.Mutations.Set[reqcommon.PseudoHeaderStatus])
+
+		// A prior frame's synthesized status must not suppress an explicit write on the next frame.
+		secondDirector := &responseMutatingDirector{}
+		multiSess := NewSession(t.Context(), SessionDeps{Director: secondDirector})
+		first := multiSess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
+			StatusCode: http.StatusContinue,
+		})
+		assert.NotContains(t, first.Mutations.Set, reqcommon.PseudoHeaderStatus)
+		secondDirector.mutate = func(headers map[string]string) {
+			headers[reqcommon.PseudoHeaderStatus] = "100"
+		}
+		second := multiSess.OnResponseHeaders(t.Context(), ResponseHeadersInput{})
+		assert.Equal(t, "100", second.Mutations.Set[reqcommon.PseudoHeaderStatus])
 	})
 
 	t.Run("duplicate_inbound_header_reemitted_and_repopulate_clears_stale", func(t *testing.T) {
@@ -1879,7 +1916,7 @@ func TestSessionBuildResponseHeaderMutations_ConstantAllocsForUnchangedHeaders(t
 		headers := buildBenchSessionResponseHeaders(count)
 		sess.Response.Headers = headers
 		return testing.AllocsPerRun(50, func() {
-			_ = sess.buildResponseHeaderMutations(headers, nil)
+			_ = sess.buildResponseHeaderMutations(headers, nil, "")
 		})
 	}
 
