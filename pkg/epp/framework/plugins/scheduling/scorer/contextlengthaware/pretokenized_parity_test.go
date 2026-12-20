@@ -212,7 +212,7 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 		testEndpoint("large-pod", "10.0.0.3", "2051-8192"),
 	}
 
-	routeCall := func(t *testing.T, ctx context.Context, call capturedWireCall) ([]string, *scheduling.InferenceRequest, int32) {
+	routeCallWith := func(t *testing.T, tok *tokenproducer.Plugin, ctx context.Context, call capturedWireCall) ([]string, *scheduling.InferenceRequest, int32) {
 		t.Helper()
 		before := renderCalls.Load()
 		parsed := parseWireRequest(t, call.path, call.body)
@@ -222,9 +222,13 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 			Headers:     map[string]string{":path": call.path},
 			Body:        parsed.Body,
 		}
-		require.NoError(t, tokPlugin.Produce(ctx, req, endpoints))
+		require.NoError(t, tok.Produce(ctx, req, endpoints))
 		filtered := ctxFilter.Filter(ctx, req, endpoints)
 		return endpointNames(filtered), req, renderCalls.Load() - before
+	}
+	routeCall := func(t *testing.T, ctx context.Context, call capturedWireCall) ([]string, *scheduling.InferenceRequest, int32) {
+		t.Helper()
+		return routeCallWith(t, tokPlugin, ctx, call)
 	}
 
 	imageChatBody := func(withText bool) map[string]any {
@@ -479,5 +483,86 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 		assert.Equal(t, remoteReq.Body.TokenizedRequest, linkedReq.Body.TokenizedRequest)
 		assert.Zero(t, linkedRenders, "linked decode must skip /render")
 		assert.Equal(t, int32(1), remoteRenders, "remote decode must call /render")
+	})
+
+	t.Run("estimate_and_passthrough_backends_match_remote_across_steps", func(t *testing.T) {
+		estRaw, err := tokenproducer.PluginFactory(
+			"tok-est",
+			json.NewDecoder(strings.NewReader(`{"backend":"estimate"}`)),
+			handle,
+		)
+		require.NoError(t, err)
+		ptRaw, err := tokenproducer.PluginFactory(
+			"tok-pt",
+			json.NewDecoder(strings.NewReader(`{"backend":"passthrough"}`)),
+			handle,
+		)
+		require.NoError(t, err)
+
+		// Capture a real conditional-decode, prefill (passthrough), and decode call
+		// whose context carries the 4097-token rendered multimodal prompt.
+		rt := &wireCaptureRT{respond: func(req *http.Request) *http.Response {
+			switch {
+			case req.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill:
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {reqcommon.ContentTypeJSON}}, Body: io.NopCloser(strings.NewReader(`{"kv_transfer_params":{"remote_block_ids":[1]}}`))}
+			case req.Header.Get("Prefer") != "":
+				return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody}
+			default:
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {reqcommon.ContentTypeJSON}}, Body: io.NopCloser(strings.NewReader(`{"choices":[]}`))}
+			}
+		}}
+		gwClient := gateway.NewWithRoundTripper(rt, "http://epp.local")
+		condStep, err := steps.NewConditionalDecodeStep(gwClient, nil)
+		require.NoError(t, err)
+		prefillStep, err := steps.NewPrefillStep(gwClient, map[string]any{
+			config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+			steps.ParamKVConnector:   "kv-shared-storage",
+			steps.ParamECConnector:   "ec-shared-storage",
+		})
+		require.NoError(t, err)
+		decodeStep, err := steps.NewDecodeStep(gwClient, map[string]any{
+			steps.ParamKVConnector: "kv-shared-storage",
+			steps.ParamECConnector: "ec-shared-storage",
+		})
+		require.NoError(t, err)
+
+		reqCtx := &pipeline.RequestContext{
+			RequestID:      "mm-backends",
+			OriginalPath:   reqcommon.PathChatCompletions,
+			Model:          modelName,
+			Body:           imageChatBody(true),
+			TokenIDs:       makePromptTokens(largeSpanLen),
+			ResponseWriter: httptest.NewRecorder(),
+			MultimodalEntries: []pipeline.MultimodalEntry{{
+				Modality:    reqcommon.ModalityImage,
+				Hash:        imgHash,
+				KwargsData:  "kw-1",
+				Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: largeSpanLen},
+			}},
+		}
+		require.NoError(t, condStep.Execute(context.Background(), reqCtx))
+		require.NoError(t, prefillStep.Execute(context.Background(), reqCtx))
+		require.NoError(t, decodeStep.Execute(context.Background(), reqCtx))
+		require.Len(t, rt.calls, 3)
+
+		phaseNames := []string{"conditional-decode", "prefill", "decode"}
+		for _, backend := range []struct {
+			name     string
+			plugin   *tokenproducer.Plugin
+			wantPods []string
+		}{
+			{name: tokenproducer.BackendEstimate, plugin: estRaw.(*tokenproducer.Plugin), wantPods: []string{"mid-pod"}},
+			{name: tokenproducer.BackendPassthrough, plugin: ptRaw.(*tokenproducer.Plugin), wantPods: []string{"tiny-pod"}},
+		} {
+			for i, call := range rt.calls {
+				require.NotNil(t, call.prompt, phaseNames[i])
+				linkedCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), call.prompt)
+				linkedPods, linkedReq, _ := routeCallWith(t, backend.plugin, linkedCtx, call)
+				remotePods, remoteReq, _ := routeCallWith(t, backend.plugin, context.Background(), call)
+				assert.Equal(t, backend.wantPods, linkedPods, "%s/%s", backend.name, phaseNames[i])
+				assert.Equal(t, remotePods, linkedPods, "%s/%s", backend.name, phaseNames[i])
+				assert.Equal(t, remoteReq.Body.TokenizedRequest, linkedReq.Body.TokenizedRequest, "%s/%s", backend.name, phaseNames[i])
+			}
+		}
 	})
 }

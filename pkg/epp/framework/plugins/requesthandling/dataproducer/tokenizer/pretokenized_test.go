@@ -58,50 +58,85 @@ func TestProduce_PreTokenizedPromptFromContext(t *testing.T) {
 
 	t.Run("skips_backend_client_json_decode_and_tokenize_span", func(t *testing.T) {
 		recorder := setupSpanRecorder(t)
-		plugins := []*Plugin{
-			newTestPlugin(failingTok),
-			{typedName: plugin.TypedName{Type: PluginType, Name: "est"}, backend: estimateBackend{}, backendName: BackendEstimate},
-			{typedName: plugin.TypedName{Type: PluginType, Name: "pt"}, backend: passthroughBackend{}, backendName: BackendPassthrough},
+		p := newTestPlugin(failingTok)
+
+		req := chatRequest()
+		req.Body.ChatCompletions.CacheSalt = "tenant-a"
+		// Put different prompt_token_ids in kv_transfer_params to prove
+		// context-carried tokens win before clientPromptTokenIDs JSON decoding.
+		req.Body.Payload = fwkrequest.PayloadMap{
+			reqcommon.FieldKVTransferParams: json.RawMessage(
+				`{"prompt_token_ids":[999,998]}`,
+			),
 		}
+		ctx := reqcommon.WithPreTokenizedPrompt(context.Background(), shared)
+		require.NoError(t, p.Produce(ctx, req, nil))
 
-		for _, p := range plugins {
-			req := chatRequest()
-			req.Body.ChatCompletions.CacheSalt = "tenant-a"
-			// Put different prompt_token_ids in kv_transfer_params to prove
-			// context-carried tokens win before clientPromptTokenIDs JSON decoding.
-			req.Body.Payload = fwkrequest.PayloadMap{
-				reqcommon.FieldKVTransferParams: json.RawMessage(
-					`{"prompt_token_ids":[999,998]}`,
-				),
-			}
-			ctx := reqcommon.WithPreTokenizedPrompt(context.Background(), shared)
-			require.NoError(t, p.Produce(ctx, req, nil))
+		tp := req.Body.TokenizedRequest
+		require.NotNil(t, tp)
+		assert.Equal(t, "tenant-a", tp.CacheSalt)
+		require.Len(t, tp.Prompts, 1)
+		assert.Equal(t, shared.TokenIDs, tp.Prompts[0].TokenIDs)
+		assert.Same(t, &shared.TokenIDs[0], &tp.Prompts[0].TokenIDs[0], "TokenIDs backing array should be shared without copying")
+		assert.Equal(t, []fwkrequest.MultiModalFeature{
+			{Modality: reqcommon.ModalityImage, Hash: "img-hash", Offset: 1, Length: 2},
+			{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", Offset: 4, Length: 3},
+		}, tp.Prompts[0].MultiModalFeatures)
+		assert.Same(t, &shared.MultiModalFeatures[0], &tp.Prompts[0].MultiModalFeatures[0], "MultiModalFeatures backing array should be shared without copying")
 
-			tp := req.Body.TokenizedRequest
-			require.NotNil(t, tp)
-			assert.Equal(t, "tenant-a", tp.CacheSalt)
-			require.Len(t, tp.Prompts, 1)
-			assert.Equal(t, shared.TokenIDs, tp.Prompts[0].TokenIDs)
-			assert.Same(t, &shared.TokenIDs[0], &tp.Prompts[0].TokenIDs[0], "TokenIDs backing array should be shared without copying")
-			assert.Equal(t, []fwkrequest.MultiModalFeature{
-				{Modality: reqcommon.ModalityImage, Hash: "img-hash", Offset: 1, Length: 2},
-				{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", Offset: 4, Length: 3},
-			}, tp.Prompts[0].MultiModalFeatures)
-			assert.Same(t, &shared.MultiModalFeatures[0], &tp.Prompts[0].MultiModalFeatures[0], "MultiModalFeatures backing array should be shared without copying")
-
-			hashes, ranges := ConvertMMFeaturesFromUpstream(tp.Prompts[0].MultiModalFeatures)
-			assert.Equal(t, map[string][]string{
-				string(reqcommon.ModalityImage): {"img-hash"},
-				string(reqcommon.ModalityAudio): {"aud-hash"},
-			}, hashes)
-			assert.Equal(t, map[string][]kvblock.PlaceholderRange{
-				string(reqcommon.ModalityImage): {{Offset: 1, Length: 2}},
-				string(reqcommon.ModalityAudio): {{Offset: 4, Length: 3}},
-			}, ranges)
-		}
+		hashes, ranges := ConvertMMFeaturesFromUpstream(tp.Prompts[0].MultiModalFeatures)
+		assert.Equal(t, map[string][]string{
+			string(reqcommon.ModalityImage): {"img-hash"},
+			string(reqcommon.ModalityAudio): {"aud-hash"},
+		}, hashes)
+		assert.Equal(t, map[string][]kvblock.PlaceholderRange{
+			string(reqcommon.ModalityImage): {{Offset: 1, Length: 2}},
+			string(reqcommon.ModalityAudio): {{Offset: 4, Length: 3}},
+		}, ranges)
 
 		for _, s := range recorder.Ended() {
 			assert.NotEqual(t, "tokenize", s.Name(), "skip path must not open a tokenize span")
+		}
+	})
+
+	t.Run("estimate_and_passthrough_ignore_context_prompt", func(t *testing.T) {
+		ctx := reqcommon.WithPreTokenizedPrompt(context.Background(), shared)
+		for _, tc := range []struct {
+			name   string
+			plugin *Plugin
+		}{
+			{
+				name:   BackendEstimate,
+				plugin: &Plugin{typedName: plugin.TypedName{Type: PluginType, Name: "est"}, backend: estimateBackend{}, backendName: BackendEstimate},
+			},
+			{
+				name:   BackendPassthrough,
+				plugin: &Plugin{typedName: plugin.TypedName{Type: PluginType, Name: "pt"}, backend: passthroughBackend{}, backendName: BackendPassthrough},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Without wire prompt_token_ids, both match remote-gateway behavior.
+				linkedReq := chatRequest()
+				remoteReq := chatRequest()
+				require.NoError(t, tc.plugin.Produce(ctx, linkedReq, nil))
+				require.NoError(t, tc.plugin.Produce(context.Background(), remoteReq, nil))
+				assert.Equal(t, remoteReq.Body.TokenizedRequest, linkedReq.Body.TokenizedRequest)
+				if tc.name == BackendPassthrough {
+					assert.Nil(t, linkedReq.Body.TokenizedRequest)
+				} else {
+					require.NotNil(t, linkedReq.Body.TokenizedRequest)
+					assert.NotEqual(t, shared.TokenIDs, linkedReq.Body.TokenizedRequest.Prompts[0].TokenIDs)
+				}
+
+				// With wire kv_transfer_params.prompt_token_ids, clientPromptTokenIDs still applies.
+				wireReq := chatRequest()
+				wireReq.Body.Payload = fwkrequest.PayloadMap{
+					reqcommon.FieldKVTransferParams: json.RawMessage(`{"prompt_token_ids":[999,998]}`),
+				}
+				require.NoError(t, tc.plugin.Produce(ctx, wireReq, nil))
+				require.NotNil(t, wireReq.Body.TokenizedRequest)
+				assert.Equal(t, []uint32{999, 998}, wireReq.Body.TokenizedRequest.Prompts[0].TokenIDs)
+			})
 		}
 	})
 
