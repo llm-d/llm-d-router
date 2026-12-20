@@ -436,7 +436,9 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 	}
 
 	// Store requestKey -> PodCache mappings for all request keys.
-
+	// keep holds eviction off the keys this call inserts, so the chain it
+	// writes is not cut before it is complete.
+	keep := m.data.Batch()
 	for _, requestKey := range requestKeys {
 		podCache, found := m.data.Get(requestKey)
 		if !found {
@@ -445,11 +447,11 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 			// Try to add, but use existing if another thread added it first
 			// This is a bounded retry (1) - not perfectly safe but for practical use-cases and scenarios
 			// this should be sufficient
-			contains, _ := m.data.ContainsOrAdd(requestKey, newPodCache)
+			contains, _ := m.data.ContainsOrAdd(requestKey, newPodCache, keep)
 			if contains {
 				podCache, found = m.data.Get(requestKey)
 				if !found { // Extremely irregular workload pattern - key evicted
-					m.data.Add(requestKey, newPodCache)
+					m.data.Add(requestKey, newPodCache, keep)
 					podCache = newPodCache
 				}
 			} else {

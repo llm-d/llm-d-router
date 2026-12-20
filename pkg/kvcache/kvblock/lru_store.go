@@ -38,18 +38,21 @@ type lruStore struct {
 	head    *sieveNode // newest
 	tail    *sieveNode // oldest
 	hand    *sieveNode // next eviction candidate; nil starts at tail
+	seq     uint64     // sequence number of the next inserted node
 	size    int
 	onEvict func(*PodCache)
 }
 
 // sieveNode is one key's list element.
 // prev points toward head and next toward tail.
-// key, value, and the links change only under the store's write lock.
+// key, value, seq, and the links change only under the store's write lock.
 // visited is set by readers under the shared lock and cleared by the hand.
+// seq orders nodes by insertion, so it rises from tail to head.
 type sieveNode struct {
 	key        BlockHash
 	value      *PodCache
 	prev, next *sieveNode
+	seq        uint64
 	visited    atomic.Bool
 }
 
@@ -71,9 +74,9 @@ type peeked struct {
 	node *sieveNode
 }
 
-// newLRUStore builds a store of size keys. onEvict, when set, runs for every
-// entry the store drops, capacity eviction and Remove alike, with the write
-// lock held.
+// newLRUStore builds a store of size keys.
+// onEvict, when set, runs for every entry the store drops, capacity eviction
+// and Remove alike, with the write lock held.
 func newLRUStore(size int, onEvict func(*PodCache)) (*lruStore, error) {
 	if size <= 0 {
 		return nil, errors.New("must provide a positive size")
@@ -120,10 +123,24 @@ func (s *lruStore) PeekInto(keys []BlockHash, out []peeked) []peeked {
 	return out
 }
 
+// Batch returns the sequence number the next inserted node takes.
+// Passing it as keep to the insertions of one batch keeps the eviction hand
+// off the nodes that batch inserts.
+// Otherwise a hand just behind the head could evict the first key of a
+// prefix chain while the batch inserts the next one, and a lookup stops at
+// the first missing key.
+func (s *lruStore) Batch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.seq
+}
+
 // Add inserts key at the head, evicting first when the store is full.
+// Eviction does not pick a node whose seq is at least keep while an older
+// node remains.
 // An existing key keeps its place, takes value, and is marked visited, as a
 // read would mark it.
-func (s *lruStore) Add(key BlockHash, value *PodCache) {
+func (s *lruStore) Add(key BlockHash, value *PodCache, keep uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n, ok := s.nodes[key]; ok {
@@ -131,18 +148,19 @@ func (s *lruStore) Add(key BlockHash, value *PodCache) {
 		n.markVisited()
 		return
 	}
-	s.insert(key, value)
+	s.insert(key, value, keep)
 }
 
 // ContainsOrAdd reports whether key is present and, when it is not, adds
-// value. A present key is not marked.
-func (s *lruStore) ContainsOrAdd(key BlockHash, value *PodCache) (contains, evicted bool) {
+// value as Add does.
+// A present key is not marked.
+func (s *lruStore) ContainsOrAdd(key BlockHash, value *PodCache, keep uint64) (contains, evicted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.nodes[key]; ok {
 		return true, false
 	}
-	return false, s.insert(key, value)
+	return false, s.insert(key, value, keep)
 }
 
 func (s *lruStore) Remove(key BlockHash) bool {
@@ -175,13 +193,14 @@ func (s *lruStore) Len() int {
 
 // insert links a new node at the head and reports whether it evicted.
 // The caller holds the write lock and has checked that key is absent.
-func (s *lruStore) insert(key BlockHash, value *PodCache) bool {
+func (s *lruStore) insert(key BlockHash, value *PodCache, keep uint64) bool {
 	evicted := false
 	if len(s.nodes) >= s.size {
-		s.evict()
+		s.evict(keep)
 		evicted = true
 	}
-	n := &sieveNode{key: key, value: value, next: s.head}
+	n := &sieveNode{key: key, value: value, next: s.head, seq: s.seq}
+	s.seq++
 	if s.head != nil {
 		s.head.prev = n
 	} else {
@@ -192,24 +211,35 @@ func (s *lruStore) insert(key BlockHash, value *PodCache) bool {
 	return evicted
 }
 
-// evict moves the hand toward the head, clearing visited bits, and drops the
-// first unvisited node.
-// The hand wraps from the head back to the tail, so the scan ends within one
-// pass: every bit it passes is cleared.
-// The scan is not bounded below a full pass.
-// A bound would leave the hand near the head after a forced eviction, where it
-// drops newly inserted keys before their second read.
+// maxSecondChances bounds how many visited bits one eviction may clear before
+// it drops the node at the hand regardless of its bit.
 // Each bit a read sets is cleared at most once, so the scan costs writers no
 // more steps in total than readers set bits.
-func (s *lruStore) evict() {
+// The bound keeps a single insertion from walking a whole index whose keys
+// were all read while it holds the write lock.
+// It covers a walk's cancellation checkpoint (256 keys) several times over, so
+// a prompt-sized run of read keys is not evicted by the bound.
+const maxSecondChances = 1024
+
+// evict moves the hand toward the head, clearing visited bits, and drops the
+// first unvisited node, or the node at the hand once maxSecondChances bits
+// were cleared.
+// Nodes with seq at least keep form a run at the head; the hand skips it by
+// wrapping to the tail, and drops the tail when the whole store is that run.
+func (s *lruStore) evict(keep uint64) {
 	n := s.hand
-	if n == nil {
+	if n == nil || n.seq >= keep {
 		n = s.tail
 	}
-	for n.visited.Swap(false) {
-		n = n.prev
-		if n == nil {
-			n = s.tail
+	if n.seq < keep {
+		for range maxSecondChances {
+			if !n.visited.Swap(false) {
+				break
+			}
+			n = n.prev
+			if n == nil || n.seq >= keep {
+				n = s.tail
+			}
 		}
 	}
 	// drop moves the hand off n to the next newer node, where the next
