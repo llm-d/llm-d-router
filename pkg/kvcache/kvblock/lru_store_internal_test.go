@@ -34,11 +34,21 @@ func fullStore(t *testing.T, size int) *lruStore {
 	return s
 }
 
+// markKeys sets the bit of each present key, as Lookup and WalkKeys do for
+// the keys they read.
+func markKeys(s *lruStore, keys []BlockHash) {
+	for _, k := range keys {
+		if pc, ok := s.Peek(k); ok {
+			markReferenced(pc)
+		}
+	}
+}
+
 // A read leaves the insertion order alone and only sets the bit, so the
 // order is changed by eviction, not by readers.
-func TestLRUStorePromoteKeepsOrder(t *testing.T) {
+func TestLRUStoreMarkKeepsOrder(t *testing.T) {
 	s := fullStore(t, 3)
-	s.Promote([]BlockHash{1, 2, 3, 99})
+	markKeys(s, []BlockHash{1, 2, 3, 99})
 	assert.Equal(t, []BlockHash{1, 2, 3}, s.Keys())
 	for _, k := range []BlockHash{1, 2, 3} {
 		pc, _ := s.Peek(k)
@@ -50,7 +60,7 @@ func TestLRUStorePromoteKeepsOrder(t *testing.T) {
 // it moves to the front, and the oldest unreferenced key is evicted instead.
 func TestLRUStoreEvictionSkipsAReferencedKeyOnce(t *testing.T) {
 	s := fullStore(t, 3)
-	s.Promote([]BlockHash{1})
+	markKeys(s, []BlockHash{1})
 	s.Add(4, &PodCache{})
 	assert.Equal(t, []BlockHash{3, 1, 4}, s.Keys())
 	pc, _ := s.Peek(1)
@@ -66,7 +76,7 @@ func TestLRUStoreEvictionSkipsAReferencedKeyOnce(t *testing.T) {
 // second chance.
 func TestLRUStoreContainsOrAddGivesASecondChance(t *testing.T) {
 	s := fullStore(t, 2)
-	s.Promote([]BlockHash{1})
+	markKeys(s, []BlockHash{1})
 	contains, evicted := s.ContainsOrAdd(3, &PodCache{})
 	assert.False(t, contains)
 	assert.True(t, evicted)
@@ -79,7 +89,7 @@ func TestLRUStoreSecondChanceIsBounded(t *testing.T) {
 	size := maxSecondChances + 2
 	s := fullStore(t, size)
 	all := s.Keys()
-	s.Promote(all)
+	markKeys(s, all)
 	s.Add(BlockHash(size+1), &PodCache{})
 	keys := s.Keys()
 	assert.Len(t, keys, size)
@@ -96,7 +106,7 @@ func TestLRUStoreConcurrentReadersAndWriter(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				s.Promote(keys)
+				markKeys(s, keys)
 				s.PeekInto(keys, nil)
 			}
 		})

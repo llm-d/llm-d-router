@@ -89,9 +89,6 @@ const (
 func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	visited := 0
-	// Every exit, cancellation included, refreshes what was read.
-	defer func() { m.data.Promote(requestKeys[:visited]) }()
 	var buf [walkBatchMax]*PodCache
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
@@ -107,7 +104,7 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 				}
 				continue
 			}
-			visited = pos + 1
+			markReferenced(pc)
 			if !pc.visitEntries(pos, visit) {
 				return ctx.Err()
 			}

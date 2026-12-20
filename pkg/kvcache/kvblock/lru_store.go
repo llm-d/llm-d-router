@@ -24,7 +24,7 @@ import (
 
 // lruStore is the request-key index behind one lock, evicted as a clock over
 // LRU insertion order.
-// A read only sets each visited key's referenced bit under the shared lock,
+// A read only sets the referenced bit on each cache it already holds,
 // so concurrent readers no longer serialize on moving list elements.
 // Eviction gives a referenced key a second chance: its bit is cleared and it
 // moves to the front, so a key read since it last reached the tail survives
@@ -99,21 +99,6 @@ func (s *lruStore) PeekInto(keys []BlockHash, out []*PodCache) []*PodCache {
 		out = append(out, pc)
 	}
 	return out
-}
-
-// Promote marks keys referenced under one shared acquisition.
-// Absent keys are skipped.
-func (s *lruStore) Promote(keys []BlockHash) {
-	if len(keys) == 0 {
-		return
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, key := range keys {
-		if pc, ok := s.lru.Peek(key); ok {
-			markReferenced(pc)
-		}
-	}
 }
 
 // secondChance moves referenced keys from the tail to the front, clearing

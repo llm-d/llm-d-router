@@ -362,9 +362,6 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 
 	podsPerKey := make(map[BlockHash][]PodEntry)
 	highestHitIdx := 0
-	visited := 0
-	// Every exit, cancellation included, refreshes what was read.
-	defer func() { m.data.Promote(requestKeys[:visited]) }()
 
 	for idx, requestKey := range requestKeys {
 		if idx&cancellationCheckMask == 0 && ctx.Err() != nil {
@@ -377,11 +374,11 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 			}
 			break // early stop since prefix-chain breaks here
 		}
+		markReferenced(pods)
 		var filtered []PodEntry
 		if pods != nil {
 			filtered, _ = pods.filteredEntries(podIdentifierSet)
 		}
-		visited = idx + 1
 		if len(filtered) == 0 {
 			if traceLogger.Enabled() {
 				traceLogger.Info("no pods found for key, cutting search", "key", requestKey)
