@@ -933,15 +933,13 @@ func DeleteFlowControlDetectorCapacityStage(stage string) {
 }
 
 // RecordFlowControlPoolCapacityRequests sets the pool's live intake request capacity, summed
-// over the endpoints whose resolved capacity came from the given source, as of the most recent
-// dispatch cycle.
+// over the endpoints whose resolved capacity came from the given source.
 func RecordFlowControlPoolCapacityRequests(inferencePool, source string, capacity int64) {
 	llmdFlowControlPoolCapacityRequests.WithLabelValues(inferencePool, source).Set(float64(capacity))
 }
 
 // RecordFlowControlPoolCapacityTokens sets the pool's live intake token capacity, summed over
-// the endpoints whose resolved capacity came from the given source, as of the most recent
-// dispatch cycle.
+// the endpoints whose resolved capacity came from the given source.
 func RecordFlowControlPoolCapacityTokens(inferencePool, source string, capacity int64) {
 	llmdFlowControlPoolCapacityTokens.WithLabelValues(inferencePool, source).Set(float64(capacity))
 }

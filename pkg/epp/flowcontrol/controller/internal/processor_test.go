@@ -3177,8 +3177,8 @@ func TestProcessor_BurstDrain(t *testing.T) {
 		}
 		h.processor.enqueueChan <- h.newTestItem("req-arriving", testFlow, testTTL)
 
-		h.processor.drainBurst(t.Context())
-		assert.Equal(t, 9, q.Len(), "drainBurst must yield after one dispatch when enqueueChan is non-empty")
+		h.processor.dispatchTick(t.Context())
+		assert.Equal(t, 9, q.Len(), "a burst must yield after one dispatch when enqueueChan is non-empty")
 	})
 
 	t.Run("stops_immediately_when_context_is_canceled", func(t *testing.T) {
@@ -3195,8 +3195,8 @@ func TestProcessor_BurstDrain(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		h.processor.drainBurst(ctx)
-		assert.Equal(t, 5, q.Len(), "drainBurst must not dispatch when context is already canceled")
+		h.processor.dispatchTick(ctx)
+		assert.Equal(t, 5, q.Len(), "a burst must not dispatch when context is already canceled")
 	})
 
 	t.Run("stops_mid_burst_when_context_is_canceled", func(t *testing.T) {
@@ -3220,8 +3220,8 @@ func TestProcessor_BurstDrain(t *testing.T) {
 			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
 		}
 
-		h.processor.drainBurst(ctx)
-		assert.Equal(t, 7, q.Len(), "drainBurst must stop after context cancellation mid-burst")
+		h.processor.dispatchTick(ctx)
+		assert.Equal(t, 7, q.Len(), "a burst must stop after context cancellation mid-burst")
 	})
 }
 
@@ -3257,9 +3257,9 @@ func TestProcessor_BurstDrain_TimeBudget(t *testing.T) {
 				require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
 			}
 
-			h.processor.drainBurst(t.Context())
+			h.processor.dispatchTick(t.Context())
 			assert.Equal(t, total-tc.wantDispatched, q.Len(),
-				"drainBurst must stop at the dispatch cap or after the step that spends the time budget")
+				"a burst must stop at the dispatch cap or after the step that spends the time budget")
 		})
 	}
 }
@@ -3388,10 +3388,50 @@ func (m *capacityReporterDetector) EndpointCapacity([]fwkdl.Endpoint) (map[flowc
 // processor publishes.
 type liveCapacityRegistry struct {
 	*mocks.MockRegistryDataPlane
-	live atomic.Uint64
+	live    atomic.Uint64
+	updates atomic.Int64
 }
 
-func (r *liveCapacityRegistry) SetLiveRequestCapacity(capacity uint64) { r.live.Store(capacity) }
+func (r *liveCapacityRegistry) SetLiveRequestCapacity(capacity uint64) {
+	r.live.Store(capacity)
+	r.updates.Add(1)
+}
+
+func TestProcessor_PoolCapacitySampling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sd := newConcurrencyDetectorForTest(t, "capacity-sampling", `{"concurrencyMode":"requests","maxConcurrency":10}`)
+		h := newTestHarness(t, time.Hour, withSaturationDetector(sd))
+		h.endpointCandidates.Candidates = []fwkdl.Endpoint{newFreshEndpointForTest()}
+		reg := &liveCapacityRegistry{MockRegistryDataPlane: h.MockRegistryDataPlane}
+		h.processor.registry = reg
+		q := h.addQueue(testFlow)
+		for i := range 4 {
+			require.NoError(t, q.Add(h.newTestItem(fmt.Sprintf("req-%d", i), testFlow, testTTL)))
+		}
+
+		h.Start()
+		defer h.Stop()
+		h.Go()
+		synctest.Wait()
+		assert.EqualValues(t, 10, reg.live.Load(), "capacity must be available before the first arrival")
+
+		require.NoError(t, h.processor.Submit(h.newTestItem("arrival", testFlow, testTTL)))
+		synctest.Wait()
+		require.Equal(t, 4, q.Len())
+		assert.EqualValues(t, 1, reg.updates.Load(), "arrival must reuse the startup sample")
+
+		h.clock.Step(time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, q.Len())
+		assert.EqualValues(t, 2, reg.updates.Load(), "the entire burst needs one sample")
+
+		h.endpointCandidates.Candidates = nil
+		h.clock.Step(idleDispatchInterval)
+		synctest.Wait()
+		assert.Zero(t, reg.live.Load(), "idle ticks must clear capacity when the pool scales to zero")
+		assert.EqualValues(t, 3, reg.updates.Load())
+	})
+}
 
 // poolCapacityTestPoolName is the inference pool the pool-capacity gauge test records under. A
 // unique name isolates the test's series from other tests in the package that run the real
@@ -3548,4 +3588,15 @@ func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
 		"the request utilization series is deleted when the global request capacity goes away")
 	require.Equal(t, -1.0, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"),
 		"the byte utilization series is deleted when the global byte capacity goes away")
+
+	// Reinserting the series makes a second delete observable while both limits remain unset.
+	metrics.RecordFlowControlGlobalCapacityUtilizationRequests(globalUtilizationTestPoolName, 0.25)
+	metrics.RecordFlowControlGlobalCapacityUtilizationBytes(globalUtilizationTestPoolName, 0.5)
+	t.Cleanup(func() {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(globalUtilizationTestPoolName)
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(globalUtilizationTestPoolName)
+	})
+	h.processor.recordCapacityUtilization()
+	assert.Equal(t, 0.25, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
+	assert.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
 }
