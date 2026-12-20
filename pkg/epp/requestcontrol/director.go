@@ -533,6 +533,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	if err := d.dataParallelRankRewriteIfNeeded(reqCtx, inferenceRequestBody); err != nil {
+		return reqCtx, err
+	}
 	if err := d.repackage(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
@@ -1078,6 +1081,33 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	if mutated {
 		// Store the result back so repackage serializes the mutated payload.
 		inferenceRequestBody.Payload = mutatedPayload
+		inferenceRequestBody.Mutated = true
+	}
+	return nil
+}
+
+// dataParallelRankRewriteIfNeeded writes the rank of a data-parallel rank
+// endpoint into a body whose model server reads the rank only from the body.
+// The P/D sidecar sets the rank on each leg itself, so a request through its
+// prefill or encode stage is not rewritten.
+func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+	if reqCtx.TargetPod == nil || !reqCtx.TargetPod.RankByHeader || sidecarRouted(reqCtx.Request.Headers) {
+		return nil
+	}
+	rewriter, ok := reqCtx.Parser.(fwkrh.DataParallelRankRewriter)
+	if !ok {
+		return nil
+	}
+	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		return nil
+	}
+	rewritten, mutated, err := rewriter.RewriteDataParallelRank(payload, reqCtx.TargetPod.RankIndex)
+	if err != nil {
+		return err
+	}
+	if mutated {
+		inferenceRequestBody.Payload = rewritten
 		inferenceRequestBody.Mutated = true
 	}
 	return nil
