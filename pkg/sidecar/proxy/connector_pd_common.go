@@ -149,14 +149,16 @@ func (s *Server) runConcurrentPD(
 	// when it reported none. The prefill goroutine sets it before prefillDone
 	// closes, so a reader must first observe prefillDone.
 	var prefillCached *int
-	flushUsage := func(finish func() error) {
-		if err := finish(); err != nil {
+	flushUsage := func(finish func() error) error {
+		err := finish()
+		if err != nil {
 			log.FromContext(r.Context()).Error(err, "failed to flush cached token response writer", "connector", connector)
 		}
+		return err
 	}
 	if deferred != nil {
 		defer func() {
-			flushUsage(deferred.finishCommitted)
+			_ = flushUsage(deferred.finishCommitted)
 		}()
 	}
 
@@ -328,8 +330,11 @@ func (s *Server) runConcurrentPD(
 		default:
 		}
 		usageHold.commit(dst)
-		if finish != nil {
-			flushUsage(finish)
+		if usageHold.writeFailed {
+			decodeStatus.writeFailed = true
+		}
+		if finish != nil && flushUsage(finish) != nil {
+			decodeStatus.writeFailed = true
 		}
 	}
 	if streaming {

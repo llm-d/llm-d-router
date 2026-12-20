@@ -27,10 +27,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
@@ -566,6 +568,66 @@ func TestRunConcurrentPDRejectsOversizedHTTPError(t *testing.T) {
 			require.NoError(t, ctx.Err())
 			require.Equal(t, http.StatusBadGateway, rec.Code)
 			require.NotContains(t, rec.Body.String(), "upstream")
+		})
+	}
+}
+
+func TestConcurrentPDNonStreamingUsageHoldWriteFailure(t *testing.T) {
+	const (
+		prefillHost  = "prefill:8000"
+		decodeBody   = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
+		prefillUsage = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+	)
+
+	for _, tc := range []struct {
+		name            string
+		prefillResponse string
+	}{
+		{name: "without_prefill_usage", prefillResponse: `{}`},
+		{name: "with_prefill_cached_tokens", prefillResponse: prefillUsage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := recordSpans(t)
+			before := snapshotStageMetrics(t)
+
+			var summary *requestSummary
+			synctest.Test(t, func(t *testing.T) {
+				ctx, sSummary := withRequestSummary(t.Context())
+				summary = sSummary
+				prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
+
+				s := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Host: "decode:8000"}})
+				s.logger = log.Log
+				s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-prefillReady
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, tc.prefillResponse)
+				}))
+				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					<-decodeReady
+					w.Header().Set("Content-Type", "application/json")
+					_, err := io.WriteString(w, decodeBody)
+					require.NoError(t, err)
+				})
+
+				req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil).WithContext(ctx)
+				body := []byte(`{"model":"m"}`)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.runConcurrentPD(errWriter{}, req, body, body, prefillHost, constants.KVConnectorMooncake, false, nil, nil, true)
+				}()
+
+				close(prefillReady)
+				synctest.Wait()
+				close(decodeReady)
+				<-done
+			})
+
+			require.Equal(t, routing.StageDecode, summary.failedStageMarker())
+			require.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+			decodeSpan := newSpanTree(t, spans.Ended()).span(t, "decode")
+			require.Equal(t, otelcodes.Error, decodeSpan.Status().Code)
 		})
 	}
 }
