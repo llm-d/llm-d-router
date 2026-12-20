@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -773,4 +775,159 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 		assert.Len(t, gotEndpoints, len(values))
 		q.bytes.Store(0)
 	}
+}
+
+func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {
+	const peerReplica = "peer-delayed-first-frame"
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	b.publish(t)
+
+	dial := func() *grpc.ClientConn {
+		t.Helper()
+		conn, err := grpc.NewClient(b.address(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	encodeLoad := func(n int64) []byte {
+		t.Helper()
+		raw, err := crossreplica.EncodeValue(&attrconcurrency.InFlightLoad{Requests: n})
+		require.NoError(t, err)
+		return raw
+	}
+
+	// Open an older v1 stream without sending its first identifying frame yet.
+	conn1 := dial()
+	older, err := conn1.NewStream(t.Context(), &publishStream, publishMethod, grpc.CallContentSubtype(P2PSyncerType))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return b.syncer.nextStreamSeq.Load() == 1 }, eventually, tick)
+
+	// A newer stream for the same replica publishes load 2 and closes before
+	// the older stream identifies itself.
+	conn2 := dial()
+	newer, err := v2pb.NewPeerSyncClient(conn2).Sync(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, newer.Send(&v2pb.SyncRequest{
+		Body: &v2pb.SyncRequest_Hello{
+			Hello: &v2pb.Hello{
+				ReplicaId:     peerReplica,
+				PodName:       "peer",
+				MaxFrameBytes: uint32(maxV2MessageBytes),
+				Capabilities:  []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS},
+			},
+		},
+	}))
+	_, err = newer.Recv()
+	require.NoError(t, err)
+	require.NoError(t, newer.Send(&v2pb.SyncRequest{
+		Body: &v2pb.SyncRequest_Snapshot{
+			Snapshot: &v2pb.SnapshotBatch{
+				StateKey: string(testStateKey),
+				Values:   []*v2pb.EndpointValue{{EndpointId: testEndpointID, Payload: encodeLoad(2)}},
+			},
+		},
+	}))
+	require.NoError(t, newer.CloseSend())
+	_, err = newer.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, int64(2), b.requests(testEndpointID))
+
+	require.Eventually(t, func() bool {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		_, exists := b.syncer.peerStreams[peerReplica]
+		return !exists
+	}, eventually, tick)
+
+	var buf bytes.Buffer
+	require.NoError(t, gob.NewEncoder(&buf).Encode(envelope{
+		Key:     string(testStateKey),
+		Replica: peerReplica,
+		Pod:     "peer",
+		Values:  map[string][]byte{testEndpointID: encodeLoad(99)},
+	}))
+	require.NoError(t, older.SendMsg(buf.Bytes()))
+	require.NoError(t, older.CloseSend())
+	err = older.RecvMsg(new([]byte))
+	require.Equal(t, codes.Aborted, status.Code(err), "delayed first frame on older stream must abort")
+	assert.Equal(t, int64(2), b.requests(testEndpointID), "delayed first frame must not overwrite newer state")
+}
+
+func TestV2AllV1FallbackReportsOversizeUntilItFits(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	legacy := newV1OnlyPeer(t, "127.0.0.1:0")
+	a.peers.set(peerOf("legacy", legacy.address()))
+	a.loads.set(testEndpointID, 7)
+	publishUntil(t, func() bool { return legacy.requests() == 7 }, a)
+	require.Equal(t, linkProtocolV1, a.link("legacy").protocol())
+
+	const (
+		blobKey = fwkdl.StateKey("blob")
+		gobOver = "x/gob-over"
+		rawOver = "x/raw-over"
+	)
+	sizes := map[string]int{
+		gobOver: maxMessageBytes - 64,
+		rawOver: maxMessageBytes + 1024,
+	}
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey:  blobKey,
+		Read:      func(endpointID string) fwkdl.Cloneable { return &blob{Data: make([]byte, sizes[endpointID])} },
+		Aggregate: func([]any) any { return &blob{} },
+	}
+	endpoints := []string{gobOver, rawOver}
+	for range 2 {
+		failures := a.syncer.SetBatch(t.Context(), spec, endpoints, time.Second)
+		for _, id := range endpoints {
+			require.ErrorIs(t, failures[id], errMessageTooLarge)
+			_, _, registered := a.syncer.PeerSnapshot(spec, id)
+			assert.False(t, registered)
+			_, got := legacy.rawValue(blobKey, id)
+			assert.False(t, got)
+		}
+	}
+
+	sizes[gobOver] = 1
+	sizes[rawOver] = 1
+	assert.Empty(t, a.syncer.SetBatch(t.Context(), spec, endpoints, time.Second))
+	require.Eventually(t, func() bool {
+		_, gotGob := legacy.rawValue(blobKey, gobOver)
+		_, gotRaw := legacy.rawValue(blobKey, rawOver)
+		return gotGob && gotRaw
+	}, eventually, tick)
+}
+
+func TestFilterV1ValuesSkipsV2FailuresAndOversizedPayloads(t *testing.T) {
+	allFit := map[string][]byte{
+		"x/small": make([]byte, 16),
+		"x/exact": make([]byte, maxMessageBytes),
+	}
+	v1Failures := map[string]error{}
+	got := filterV1Values(allFit, map[string]error{}, v1Failures)
+	assert.Empty(t, v1Failures)
+	assert.Len(t, got, 2)
+	got["x/alias"] = nil
+	assert.Contains(t, allFit, "x/alias", "fast path must return input map without copying")
+
+	mixed := map[string][]byte{
+		"x/ok":     make([]byte, 16),
+		"x/v2fail": make([]byte, 16),
+		"x/big":    make([]byte, maxMessageBytes+1),
+	}
+	v2Failures := map[string]error{"x/v2fail": errors.New("rejected by v2")}
+	v1Failures = map[string]error{}
+	got = filterV1Values(mixed, v2Failures, v1Failures)
+	assert.Equal(t, map[string][]byte{"x/ok": mixed["x/ok"]}, got)
+	require.Len(t, v1Failures, 1)
+	require.ErrorIs(t, v1Failures["x/big"], errMessageTooLarge)
+
+	allSkipped := map[string][]byte{
+		"x/v2fail": make([]byte, maxV2MessageBytes+1),
+		"x/big":    make([]byte, maxMessageBytes+1),
+	}
+	v1Failures = map[string]error{}
+	got = filterV1Values(allSkipped, v2Failures, v1Failures)
+	assert.Nil(t, got)
+	require.Len(t, v1Failures, 1)
+	require.ErrorIs(t, v1Failures["x/big"], errMessageTooLarge)
 }

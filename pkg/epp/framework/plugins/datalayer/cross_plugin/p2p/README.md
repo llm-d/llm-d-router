@@ -119,17 +119,19 @@ drops messages from other peers. A silent peer releases its slot after
 ## Connections
 
 Each EPP serves one gRPC listener on `port` and keeps one client connection
-and one stream per discovered peer, on which it sends its messages; the peer
-never replies. A peer that stops reading its stream blocks only the link to
-that peer. The link queues at most 256 messages or 8 MiB and drops new ones
-beyond that; each value is resent within `refreshInterval` of the link
+and one stream per discovered peer. On `v1`, the peer never replies. On `v2`,
+the peer replies with `HelloAck` to negotiate capabilities and frame size. A
+peer that stops reading its stream blocks only the link to that peer. The link
+queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
+ones beyond that; each value is resent within `refreshInterval` of the link
 draining.
 
-A message is at most 1 MiB. `SetBatch` splits the values it sends across
-messages that fit; a value whose encoding does not fit in one message is not
-sent, and its endpoint reports an error. A received message over 1 MiB ends its
-stream, and a received message that does not decode is skipped while its stream
-stays open. Each incoming connection is set up on its own with a 5 s limit, so
+A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
+64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends
+across messages that fit; a value whose encoding does not fit in one message is
+not sent, and its endpoint reports an error. A received message over its
+protocol limit ends its stream, and a received message that does not decode is
+skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
 messages at once.

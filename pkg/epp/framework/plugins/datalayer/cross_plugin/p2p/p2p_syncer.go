@@ -204,8 +204,9 @@ type receivedValue struct {
 }
 
 type peerState struct {
-	pod     string
-	heardAt time.Time
+	pod          string
+	heardAt      time.Time
+	activeStream uint64
 }
 
 type replicaStreamState struct {
@@ -794,6 +795,9 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 		}
 	}
 	peer, ok := s.peers[replica]
+	if ok && streamSeq > 0 && streamSeq < peer.activeStream {
+		return false, false, false
+	}
 	if !ok {
 		if len(s.peers) >= maxPeers {
 			s.peerLimitLog.Do(func() {
@@ -809,6 +813,7 @@ func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64
 		})
 	}
 	if streamSeq > 0 {
+		peer.activeStream = streamSeq
 		st := s.peerStreams[replica]
 		if st == nil && register {
 			st = &replicaStreamState{}

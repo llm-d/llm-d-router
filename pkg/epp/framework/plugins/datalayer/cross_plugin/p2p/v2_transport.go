@@ -45,10 +45,10 @@ const (
 	linkProtocolV1 int32 = 0
 	linkProtocolV2 int32 = 1
 
-	// v2FrameHeadroom reserves framing space above a 1 MiB payload so one
-	// maximum-size element plus protobuf headers fits in a single v2 frame.
+	// v2FrameHeadroom reserves framing space above the maximum element payload
+	// so one maximum-size element plus protobuf headers fits in one v2 frame.
 	v2FrameHeadroom   = 64 << 10
-	maxV2MessageBytes = maxMessageBytes + v2FrameHeadroom
+	maxV2MessageBytes = max(maxMessageBytes, fwkdl.MaxSequencedElementBytes) + v2FrameHeadroom
 	maxV2QueuedBytes  = 8 * maxV2MessageBytes
 	minV2FrameBytes   = 1024
 )
@@ -350,6 +350,9 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink, q *linkQueue) 
 	}
 }
 
+// linkProtocols inspects active link protocols and returns the minimum
+// negotiated v2 frame limit. All v2 servers advertise maxV2MessageBytes;
+// per-limit fan-out is needed only if distinct v2 limits are introduced.
 func (s *P2PSyncer) linkProtocols() (hasV1, hasV2 bool, v2Limit int) {
 	v2Limit = maxV2MessageBytes
 	for _, link := range *s.linkList.Load() {
@@ -372,9 +375,10 @@ func (s *P2PSyncer) linkProtocols() (hasV1, hasV2 bool, v2Limit int) {
 }
 
 // sendValuesV2 delivers values to v2 peers under the negotiated v2 frame limit,
-// and also sends v1 frames to any mixed-rollout v1 peers. Returns failures for
-// v2 peers so callers can keep recording v2-valid values even when a v1 peer
-// cannot accept an oversized entry; all v1 errors are still reported in failures.
+// and sends v1 frames to mixed-rollout v1 peers. It returns the failures that
+// keep recordSent from marking an endpoint as sent: v2 failures when v2 or no
+// peers exist, and combined failures when every connected peer uses v1. All v1
+// errors remain reported in failures.
 func (s *P2PSyncer) sendValuesV2(key fwkdl.StateKey, values map[string][]byte, failures map[string]error) map[string]error {
 	hasV1, hasV2, v2Limit := s.linkProtocols()
 	v2Failures := make(map[string]error)
@@ -388,9 +392,14 @@ func (s *P2PSyncer) sendValuesV2(key fwkdl.StateKey, values map[string][]byte, f
 	}
 	if hasV1 {
 		v1Failures := make(map[string]error)
-		s.sendValues(key, values, v1Failures)
+		v1Values := filterV1Values(values, v2Failures, v1Failures)
+		if len(v1Values) > 0 {
+			s.sendValues(key, v1Values, v1Failures)
+		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
+				// TODO(#5662): mark v1-only failures as partial when hasV2 so
+				// crossReplicaPublisher still imports fresh v2 PeerSnapshots.
 				failures[endpointID] = err
 			}
 			if errors.Is(err, errMessageTooLarge) {
@@ -400,8 +409,41 @@ func (s *P2PSyncer) sendValuesV2(key fwkdl.StateKey, values map[string][]byte, f
 				})
 			}
 		}
+		if !hasV2 {
+			return failures
+		}
 	}
 	return v2Failures
+}
+
+// filterV1Values drops entries already rejected for v2 or larger than
+// maxMessageBytes before gob encoding, returning values unchanged when all fit.
+func filterV1Values(values map[string][]byte, v2Failures, v1Failures map[string]error) map[string][]byte {
+	skip := false
+	for endpointID, data := range values {
+		if _, failed := v2Failures[endpointID]; failed || len(data) > maxMessageBytes {
+			skip = true
+			break
+		}
+	}
+	if !skip {
+		return values
+	}
+	var filtered map[string][]byte
+	for endpointID, data := range values {
+		if _, failed := v2Failures[endpointID]; failed {
+			continue
+		}
+		if len(data) > maxMessageBytes {
+			v1Failures[endpointID] = fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, len(data), maxMessageBytes)
+			continue
+		}
+		if filtered == nil {
+			filtered = make(map[string][]byte, len(values)-1)
+		}
+		filtered[endpointID] = data
+	}
+	return filtered
 }
 
 func v2SnapshotBaseSize(stateKey string) int {
