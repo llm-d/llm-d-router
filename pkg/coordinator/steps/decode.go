@@ -102,6 +102,8 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	}
 	parity, injectedUsage := setupParity(DecodeStepName, s.promptTokenParity, logger, reqCtx, reqCtx.Body)
 
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
+
 	// Force-streaming applies only to a non-streaming request. A request whose
 	// reply may carry fields the reassembler drops (tool calls, logprobs,
 	// reasoning), or that the engine would not serve as a stream, takes the
@@ -120,7 +122,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode}
 				var sent bool
 				var err error
-				result, sent, err = tryForceStream(ctx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, reqCtx.Body, shape, parity)
+				result, sent, err = tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, reqCtx.Body, shape, parity)
 				if result == "" {
 					abortCommitted(err)
 					return err
@@ -152,7 +154,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath, "stream", reqCtx.Stream)
 
-	proxyReq, err := newDecodeProxyRequest(ctx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
+	proxyReq, err := newDecodeProxyRequest(callCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
 	if err != nil {
 		return err
 	}

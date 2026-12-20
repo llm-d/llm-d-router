@@ -112,6 +112,8 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		return nil
 	}
 
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
+
 	// A non-streaming request the worker serves is force-streamed as decode
 	// would serve it. A decline or a fallback re-sends body through the probe
 	// below; the probe body names no KV handoff, so the re-send is safe. Its
@@ -131,7 +133,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 					return deferOnCacheMiss(reqCtx, resp)
 				},
 			}
-			result, _, err := tryForceStream(ctx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, body, shape, parity)
+			result, _, err := tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, body, shape, parity)
 			if errors.Is(err, errCacheMiss) {
 				logCacheMiss(logger, forcedStatus)
 				return nil
@@ -153,7 +155,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath)
 
-	proxyReq, err := newDecodeProxyRequest(ctx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
+	proxyReq, err := newDecodeProxyRequest(callCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}

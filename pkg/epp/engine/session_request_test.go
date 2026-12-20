@@ -1962,6 +1962,48 @@ func TestSessionTracer_DynamicUncomparableProvider(t *testing.T) {
 	})
 }
 
+func TestSession_PropagatesPreTokenizedPromptToDirector(t *testing.T) {
+	t.Parallel()
+	want := &reqcommon.PromptTokens{
+		TokenIDs: []uint32{1, 10, 20},
+		MultiModalFeatures: []reqcommon.MultiModalFeature{{
+			Modality: reqcommon.ModalityImage,
+			Hash:     "img-1",
+			Offset:   1,
+			Length:   1,
+		}},
+	}
+	var got *reqcommon.PromptTokens
+	dir := &hookDirector{
+		onRequest: func(ctx context.Context, _ *requestcontrol.RequestContext) {
+			got = reqcommon.PreTokenizedPromptFromContext(ctx)
+		},
+	}
+
+	ctx := reqcommon.WithPreTokenizedPrompt(t.Context(), want)
+	sess := NewSession(ctx, SessionDeps{
+		Director:       dir,
+		ParserRegistry: newTestParserRegistry(),
+	})
+	defer sess.Close(ctx)
+
+	action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method: http.MethodPost,
+		Path:   reqcommon.PathChatCompletions,
+		Headers: map[string]string{
+			":method": http.MethodPost,
+			":path":   reqcommon.PathChatCompletions,
+		},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	require.True(t, action.NeedBody)
+
+	_, err = sess.OnRequestBody(ctx, []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), nil)
+	require.NoError(t, err)
+	assert.Same(t, want, got)
+}
+
 func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {
 	ctx := log.IntoContext(context.Background(), logr.Discard())
 	for _, count := range []int{20, 50} {
