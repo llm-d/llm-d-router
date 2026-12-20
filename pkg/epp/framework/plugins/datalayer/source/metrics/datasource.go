@@ -268,20 +268,41 @@ type engineQueries struct {
 	unionReaders []engineReader
 }
 
-// requiredFor returns the families an answer for the endpoint must carry.
-func (q *engineQueries) requiredFor(meta *fwkdl.EndpointMetadata) []string {
+// requiredFound returns how many distinct families the endpoint's answer must carry and how
+// many of them m holds.
+func (q *engineQueries) requiredFound(meta *fwkdl.EndpointMetadata, m PrometheusMetricMap) (found, total int) {
 	if q.unionReaders == nil {
-		return q.lookup(meta).required
-	}
-	var required []string
-	for _, r := range q.unionReaders {
-		engine := ""
-		if meta != nil {
-			engine = meta.Labels[r.labelKey]
+		required := q.lookup(meta).required
+		for _, name := range required {
+			if _, ok := m[name]; ok {
+				found++
+			}
 		}
-		required = append(required, r.required(engine)...)
+		return found, len(required)
 	}
-	return required
+	engine := func(r engineReader) string {
+		if meta == nil {
+			return ""
+		}
+		return meta.Labels[r.labelKey]
+	}
+	for i, r := range q.unionReaders {
+		required := r.required(engine(r))
+		for j, name := range required {
+			seen := slices.Contains(required[:j], name)
+			for _, prev := range q.unionReaders[:i] {
+				seen = seen || slices.Contains(prev.required(engine(prev)), name)
+			}
+			if seen {
+				continue
+			}
+			total++
+			if _, ok := m[name]; ok {
+				found++
+			}
+		}
+	}
+	return found, total
 }
 
 // lookup resolves an endpoint's query as Extract resolves its engine: a non-empty label naming
@@ -346,7 +367,8 @@ func buildEngineQueries(declared, extras []string, readers []engineReader, targe
 			names = append(names, r.families(engine)...)
 			required = append(required, r.required(engine)...)
 		}
-		return engineQuery{encoded: encodeNameQuery(engine, names, targetBytes), required: required}
+		slices.Sort(required)
+		return engineQuery{encoded: encodeNameQuery(engine, names, targetBytes), required: slices.Compact(required)}
 	}
 	q := &engineQueries{labelKey: readers[0].labelKey, defaults: build("")}
 	q.byEngine = make(map[string]engineQuery, len(engines))
@@ -441,17 +463,11 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, targetBytes 
 				if !ok {
 					return 0, true
 				}
-				var required []string
+				var found, total int
 				if q := queries.Load(); q != nil {
-					required = q.requiredFor(meta)
+					found, total = q.requiredFound(meta, m)
 				}
-				found := 0
-				for _, name := range required {
-					if _, ok := m[name]; ok {
-						found++
-					}
-				}
-				return found, len(m) > 0 && found == len(required)
+				return found, len(m) > 0 && found == total
 			}),
 		)
 	}

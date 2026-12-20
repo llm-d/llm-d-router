@@ -145,3 +145,43 @@ func pollNameQueryPresence(t *testing.T, labels map[string]string, served, full 
 	defer mu.Unlock()
 	return slices.Clone(filtered)
 }
+
+// A family required more than once, by one reader or by several, counts once, and counting
+// allocates nothing.
+func TestRequiredFamiliesCountedOnce(t *testing.T) {
+	reader := func(labelKey string, required ...string) engineReader {
+		return engineReader{labelKey: labelKey, all: []string{"x", "y"}, requiredDefaults: required}
+	}
+	tests := []struct {
+		name      string
+		readers   []engineReader
+		labels    map[string]string
+		served    []string
+		wantFound int
+		wantTotal int
+	}{
+		{name: "repeated_within_reader", readers: []engineReader{reader("k", "x", "x", "x", "y", "y")}, served: []string{"x"}, wantFound: 1, wantTotal: 2},
+		{name: "repeated_across_readers", readers: []engineReader{reader("k", "x"), reader("k", "x")}, served: []string{"x"}, wantFound: 1, wantTotal: 1},
+		{name: "union_repeated_across_readers", readers: []engineReader{reader("a", "x", "y"), reader("b", "x")}, served: []string{"x"}, wantFound: 1, wantTotal: 2},
+		{name: "union_repeated_across_engines", readers: []engineReader{
+			{labelKey: "a", requiredByEngine: map[string][]string{"vllm": {"x"}}},
+			{labelKey: "b", requiredByEngine: map[string][]string{"sglang": {"x"}}},
+		}, labels: map[string]string{"a": "vllm", "b": "sglang"}, served: []string{"x"}, wantFound: 1, wantTotal: 1},
+		{name: "union_repeated_within_reader", readers: []engineReader{reader("a", "x", "x"), reader("b", "y")}, served: []string{"x", "y"}, wantFound: 2, wantTotal: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			q := buildEngineQueries([]string{"x", "y"}, nil, tc.readers, 0)
+			require.NotNil(t, q)
+			m := PrometheusMetricMap{}
+			for _, name := range tc.served {
+				m[name] = nil
+			}
+			meta := &fwkdl.EndpointMetadata{Labels: tc.labels}
+			found, total := q.requiredFound(meta, m)
+			assert.Equal(t, tc.wantFound, found, "found")
+			assert.Equal(t, tc.wantTotal, total, "total")
+			assert.Zero(t, testing.AllocsPerRun(10, func() { q.requiredFound(meta, m) }), "allocations per count")
+		})
+	}
+}

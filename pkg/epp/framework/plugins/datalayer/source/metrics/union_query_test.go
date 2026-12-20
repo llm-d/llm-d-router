@@ -64,7 +64,13 @@ func TestBuildEngineQueriesUnionModeQueryAndRequiredFamilies(t *testing.T) {
 				assert.Equal(t, unionEnc, got.encoded, "labels %v", labels)
 				assert.Nil(t, got.required, "labels %v", labels)
 				meta := &fwkdl.EndpointMetadata{Labels: labels}
-				assert.Equal(t, tc.wantRequired, q.requiredFor(meta), "labels %v", labels)
+				served := PrometheusMetricMap{}
+				for _, name := range tc.wantRequired {
+					served[name] = nil
+				}
+				found, total := q.requiredFound(meta, served)
+				assert.Equal(t, len(tc.wantRequired), total, "labels %v", labels)
+				assert.Equal(t, total, found, "labels %v", labels)
 			}
 		})
 	}
