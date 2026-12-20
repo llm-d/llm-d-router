@@ -154,6 +154,11 @@ dataLayer:
 	require.NoError(t, err)
 	require.NotNil(t, rawConfig.Metrics, "the metrics section has to survive parsing to reach registration")
 
+	// The engine creates these series before serving starts, so a registration
+	// path that replaces the collector after they exist drops them from the
+	// scrape. Create one first and read it back below.
+	eppmetrics.InitCrossReplicaPublishMetrics("startup-test")
+
 	runErr := make(chan error, 1)
 	go func() { runErr <- r.runWithFileDiscovery(ctx, opts, rawConfig) }()
 
@@ -194,6 +199,10 @@ dataLayer:
 	assert.Equal(t, configuredDispatchCycleEdges, gatheredBucketEdges(t, "llm_d_epp_flow_control_dispatch_cycle_duration_seconds"))
 	assert.NotEqual(t, eppmetrics.DefaultRequestTPOTBuckets, gatheredBucketEdges(t, "llm_d_epp_request_streaming_tpot_seconds"))
 
+	crossReplica := gatheredHistogram(t, "llm_d_epp_cross_replica_publish_cycle_duration_seconds")
+	assert.Zero(t, crossReplica.GetSampleCount(), "the series created before registration must survive with zero observations")
+	assert.NotEmpty(t, crossReplica.GetBucket())
+
 	cancel()
 	select {
 	case err := <-runErr:
@@ -212,6 +221,19 @@ dataLayer:
 func gatheredBucketEdges(t *testing.T, name string) []float64 {
 	t.Helper()
 
+	histogram := gatheredHistogram(t, name)
+	edges := make([]float64, 0, len(histogram.GetBucket()))
+	for _, bucket := range histogram.GetBucket() {
+		edges = append(edges, bucket.GetUpperBound())
+	}
+	return edges
+}
+
+// gatheredHistogram returns the first metric of the named histogram family in
+// the registry the runner registers into.
+func gatheredHistogram(t *testing.T, name string) *dto.Histogram {
+	t.Helper()
+
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
 
@@ -227,10 +249,5 @@ func gatheredBucketEdges(t *testing.T, name string) []float64 {
 
 	histogram := family.GetMetric()[0].GetHistogram()
 	require.NotNil(t, histogram)
-
-	edges := make([]float64, 0, len(histogram.GetBucket()))
-	for _, bucket := range histogram.GetBucket() {
-		edges = append(edges, bucket.GetUpperBound())
-	}
-	return edges
+	return histogram
 }
