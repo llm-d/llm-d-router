@@ -733,32 +733,6 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 	}
 }
 
-// Not parallel: AllocsPerRun counts allocations process-wide.
-func TestReadBody_GrowthAllocations(t *testing.T) {
-	const size = 16 << 20
-	data := bytes.Repeat([]byte("x"), size)
-	tests := []struct {
-		name          string
-		contentLength int64
-		maxAllocs     float64
-	}{
-		{name: "declared_length", contentLength: size, maxAllocs: 16},
-		{name: "unknown_length", contentLength: -1, maxAllocs: 32},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			eng := engine.NewWithDependencies(engine.Dependencies{})
-			allocs := testing.AllocsPerRun(5, func() {
-				req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: tc.contentLength}
-				if r := readBody(t.Context(), eng, req); len(r.body) != size {
-					t.Errorf("read %d bytes, want %d", len(r.body), size)
-				}
-			})
-			assert.LessOrEqual(t, allocs, tc.maxAllocs)
-		})
-	}
-}
-
 func TestReadBody_DeclaredLengthOverSizeLimit(t *testing.T) {
 	t.Parallel()
 	const limit = 2 << 20

@@ -252,6 +252,7 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 		}
 	}
 	out := bodyRead{body: make([]byte, 0, min(max(req.ContentLength, 0), maxPrealloc))}
+	var probe [1]byte
 	for {
 		dst := out.body[len(out.body):cap(out.body)]
 		if len(dst) == 0 {
@@ -259,7 +260,7 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 				// The body may be complete, and a reader can return the last byte
 				// with a nil error and io.EOF on the next read, so look for more
 				// without growing the buffer.
-				dst = make([]byte, 1)
+				dst = probe[:]
 			} else {
 				out.body = growBody(out.body, maxBuf)
 				dst = out.body[len(out.body):cap(out.body)]
