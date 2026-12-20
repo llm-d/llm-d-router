@@ -33,6 +33,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -173,7 +174,7 @@ func TestProcessResponseTrailersDynamicMetadata(t *testing.T) {
 				mockDirector: mockDirector{stream: tc.stream, usageRequested: tc.usageRequested},
 				meta:         wantMeta,
 			}
-			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))
 
 			var bodyMeta, trailerMeta *structpb.Struct
 			bodyMetaCount, trailerMetaCount := 0, 0

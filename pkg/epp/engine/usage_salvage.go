@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package handlers
+package engine
 
 import (
 	"context"
@@ -37,35 +37,33 @@ const maxSalvageObjectBytes = 64 << 10
 // salvageDroppedSSELine feeds the bytes of an SSE line dropped for exceeding
 // maxSSELineBytes. A dropped line can carry the request's only usage event.
 // lineDone marks the end of the dropped line, flushing the collected usage.
-// The scan starts at the head of the dropped line, so string parsing stays in
-// phase and usage keys echoed inside a string value never match.
-func salvageDroppedSSELine(ctx context.Context, reqCtx *RequestContext, dropped []byte, lineDone bool) {
-	if reqCtx.sseSalvage == nil {
+// The scan starts at the beginning of the dropped line, so string parsing stays
+// in phase and usage keys echoed inside a string value never match.
+func salvageDroppedSSELine(ctx context.Context, s *Session, dropped []byte, lineDone bool) {
+	if s.sseSalvage == nil {
 		if len(dropped) == 0 {
 			return
 		}
-		reqCtx.sseSalvage = newUsageSalvager(reqCtx.Parser)
+		s.sseSalvage = newUsageSalvager(s.Parser)
 	}
-	reqCtx.sseSalvage.feed(dropped)
+	s.sseSalvage.feed(dropped)
 	if !lineDone {
 		return
 	}
-	usage := reqCtx.sseSalvage.finish()
-	reqCtx.sseSalvage = nil
+	usage := s.sseSalvage.finish()
+	s.sseSalvage = nil
 	if usage != nil {
-		// Fold into a pending bucket that is merged after the parser runs (see
-		// HandleResponseBody).
-		if reqCtx.salvagedUsage == nil {
-			reqCtx.salvagedUsage = &fwkrequest.Usage{}
+		// Fold into a pending bucket that is merged after the parser runs.
+		if s.salvagedUsage == nil {
+			s.salvagedUsage = &fwkrequest.Usage{}
 		}
-		mergeUsage(reqCtx.salvagedUsage, *usage)
-		reqCtx.salvagedCompletionTokens += usage.CompletionTokens
+		mergeUsage(s.salvagedUsage, *usage)
+		s.salvagedCompletionTokens += usage.CompletionTokens
 		// A salvaged event of a parser that reports per-sample counts is one
-		// sample's final event. Start the per-sample sum here, so it also
-		// applies when every sample's final event was dropped and no chunk
-		// lists a sample; otherwise the last-wins merge keeps one sample.
-		if _, ok := reqCtx.Parser.(fwkrh.SSEUsageSalvager); ok && reqCtx.sampleCompletionTokens == nil {
-			reqCtx.sampleCompletionTokens = map[int]int{}
+		// sample's final event. Start the per-sample sum here so it also applies
+		// when every sample's final event was dropped and no chunk lists a sample.
+		if _, ok := s.Parser.(fwkrh.SSEUsageSalvager); ok && s.sampleCompletionTokens == nil {
+			s.sampleCompletionTokens = map[int]int{}
 		}
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("salvaged usage from a dropped oversized SSE line",
 			"limit", maxSSELineBytes)
@@ -84,18 +82,17 @@ func scanDroppedSSEUsage(data []byte) *fwkrequest.Usage {
 // collecting JSON objects under the selected usage field. It retains a partial
 // key candidate and the usage object being collected. A usage value over
 // maxSalvageObjectBytes is discarded and skipped to its closing brace.
-// Everything else is processed byte by byte, so the memory overhead stays flat.
 type usageSalvager struct {
 	field       string
 	wrappers    []string
 	decode      func([]byte) *fwkrequest.Usage
-	state       int  // one of the states below
-	depth       int  // enclosing JSON objects and arrays
-	wrapped     bool // the depth-2 value being scanned is under one of wrappers
+	state       int
+	depth       int
+	wrapped     bool
 	escape      bool
-	keyBytes    int    // the length of the longest key matched
-	str         []byte // a string being read, truncated just past keyBytes
-	obj         []byte // the usage object being collected
+	keyBytes    int
+	str         []byte
+	obj         []byte
 	objInString bool
 	objEscape   bool
 	objDepth    int
@@ -107,8 +104,8 @@ func newUsageSalvager(parser fwkrh.Parser) *usageSalvager {
 		field, decode := parser.SSEUsageSalvage()
 		return &usageSalvager{field: field, keyBytes: len(field), decode: decode}
 	}
-	// A usage key under any other object can be request data the server
-	// echoes, such as Responses metadata.
+	// A usage key under any other object can be request data the server echoes,
+	// such as Responses metadata.
 	s := &usageSalvager{field: reqcommon.FieldUsage, wrappers: usagepkg.WrapperFields, keyBytes: len(reqcommon.FieldUsage), decode: parseSalvagedUsage}
 	for _, wrapper := range s.wrappers {
 		s.keyBytes = max(s.keyBytes, len(wrapper))
@@ -117,12 +114,12 @@ func newUsageSalvager(parser fwkrh.Parser) *usageSalvager {
 }
 
 const (
-	scanOutsideString = iota // outside a JSON string
-	scanInString             // inside a string, accumulating it
-	scanAfterUsageKey        // a usage key just closed, expecting ':'
-	scanAfterColon           // the colon was seen, expecting '{' or a non-object value
-	scanCollect              // inside the usage object
-	scanSkipObject           // usage value exceeded the cap; skip to its closing brace
+	scanOutsideString = iota
+	scanInString
+	scanAfterUsageKey
+	scanAfterColon
+	scanCollect
+	scanSkipObject
 )
 
 // feed advances the scan by the given bytes of the dropped line.
@@ -143,7 +140,6 @@ func (s *usageSalvager) step(c byte) {
 		case '{', '[':
 			s.depth++
 			if s.depth == 2 {
-				// In an event object, the last string read at the top level is this value's key.
 				s.wrapped = slices.Contains(s.wrappers, string(s.str))
 			}
 		case '}', ']':
@@ -165,8 +161,7 @@ func (s *usageSalvager) step(c byte) {
 				s.state = scanOutsideString
 			}
 		default:
-			// Longer strings match no key, but keep one extra byte so an
-			// overlong string never equals one.
+			// Keep one extra byte past keyBytes so an overlong string never matches.
 			if len(s.str) <= s.keyBytes {
 				s.str = append(s.str, c)
 			}
@@ -186,15 +181,11 @@ func (s *usageSalvager) step(c byte) {
 			s.objInString, s.objEscape, s.objDepth = false, false, 1
 			s.state = scanCollect
 		case '"':
-			// A string-valued field cannot carry the token block. Enter the
-			// string so its closing quote stays in phase; otherwise that quote
-			// is read as the start of the next string and the real usage object
-			// later in the line is missed.
+			// Enter the string so its closing quote stays in phase.
 			s.str = s.str[:0]
 			s.escape = false
 			s.state = scanInString
 		case ' ', '\t', '\n', '\r':
-			// keep waiting for the object
 		default:
 			s.state = scanOutsideString
 			s.step(c)
@@ -208,9 +199,7 @@ func (s *usageSalvager) step(c byte) {
 			}
 			s.state = scanOutsideString
 		} else if len(s.obj) > maxSalvageObjectBytes {
-			// Not a token block. Drop the buffer and skip the rest of this
-			// value with string and depth tracking still in phase, so a later
-			// usage object on the same line can still match.
+			// Skip the rest of this value with string and depth tracking in phase.
 			s.obj = nil
 			s.state = scanSkipObject
 		}
@@ -224,8 +213,6 @@ func (s *usageSalvager) step(c byte) {
 	}
 }
 
-// trackUsageValue updates string and brace depth for one byte inside a usage
-// value. The caller owns when the value ends.
 func (s *usageSalvager) trackUsageValue(c byte) {
 	switch {
 	case s.objEscape:
@@ -241,19 +228,13 @@ func (s *usageSalvager) trackUsageValue(c byte) {
 	}
 }
 
-// finish closes the dropped line and returns the last usage object found.
 func (s *usageSalvager) finish() *fwkrequest.Usage {
-	// A usage object cut short by the end of the line cannot be parsed.
 	return s.last
 }
 
 // parseSalvagedUsage decodes a usage object covering the OpenAI chat
-// (prompt_tokens/completion_tokens), Responses and Anthropic
-// (input_tokens/output_tokens) field namings. The prompt count reuses
-// usagepkg.PromptTokens, which reads prompt_tokens as already including the
-// cache buckets, and only sums the cache read/creation counts into
-// input_tokens, so a block carrying both prompt_tokens and cache buckets is
-// not double counted.
+// (prompt_tokens/completion_tokens), Responses, and Anthropic
+// (input_tokens/output_tokens) field namings.
 func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 	var fields map[string]any
 	if err := json.Unmarshal(obj, &fields); err != nil {
@@ -268,7 +249,6 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 		}
 	}
 	if prompt == 0 && completion == 0 {
-		// An object with none of the token fields is not a usage block.
 		return nil
 	}
 	usage := &fwkrequest.Usage{
@@ -285,8 +265,6 @@ func parseSalvagedUsage(obj []byte) *fwkrequest.Usage {
 		usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: cached}
 	}
 	// Anthropic reports the cache read at the root of the usage object.
-	// CachedTokens counts that read inside PromptTokens, matching the
-	// parser's inputTokens.apply sum.
 	if usage.PromptTokenDetails == nil {
 		if f, ok := fields[reqcommon.FieldCacheReadInputTokens].(float64); ok && int(f) != 0 {
 			usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: int(f)}

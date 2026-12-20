@@ -672,6 +672,7 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-sglang` | `sglang` | SGLang bootstrap: `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, and optional `disagg_prefill_dp_rank`. |
 | `kv-shared-storage` | `shared-storage` | Shared filesystem / object store: prefill writes KV, decode reads it; no transfer descriptor on the wire. |
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
+| `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods defaults to 8998 and can be
 overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. Under
@@ -1077,6 +1078,14 @@ pipeline:             # connector defaults, force-stream settings + ordered step
 `pipeline.steps` is an ordered list. Steps run top to bottom, exactly as written. The
 order in the file is the execution order; there is no implicit reordering.
 
+With `steps: []` and no `server.loopback`, the coordinator registers no inference or
+gRPC route. Every request except `/healthz` and `/readyz` goes to the
+[passthrough](api-routing.md#client-http-paths), which applies the client path allowlist and
+the gRPC method allowlist (`server.grpc_allowed_methods`). The gRPC inference methods
+(`/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream`,
+`/sglang.api.v1.SglangService/Generate`) are not in the default allowlist, so a gRPC
+deployment must list them there.
+
 ### Environment overrides
 
 Any key can be overridden by an environment variable prefixed `COORDINATOR_`, with `.`
@@ -1092,7 +1101,7 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 | Key | Values | Default |
 | :---- | :---- | :---- |
-| `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading` | `kv-shared-storage` |
+| `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading`, `kv-none` | `kv-shared-storage` |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A

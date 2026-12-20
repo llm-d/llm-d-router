@@ -312,6 +312,9 @@ func (d *Detector) Filter(
 		}
 	}
 	if len(filtered) == 0 {
+		if len(endpoints) > 0 {
+			metrics.RecordUtilizationDetectorFilterFailOpen(d.typedName.Name)
+		}
 		return endpoints
 	}
 	return filtered

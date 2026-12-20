@@ -443,6 +443,14 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("draining"))
 		return
 	}
+	for _, check := range s.readinessChecks {
+		if err := check(); err != nil {
+			log.FromContext(r.Context()).V(logutil.DEFAULT).Info("not ready", "error", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("not ready"))
+			return
+		}
+	}
 	s.handleHealth(w, r)
 }
 

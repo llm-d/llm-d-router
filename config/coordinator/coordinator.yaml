@@ -200,6 +200,7 @@ pipeline:
   #   kv-shared-storage - shared filesystem / object store (default)
   #   kv-sglang         - SGLang-style KV bootstrap
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
+  #   kv-none           - no KV transfer (non-disaggregated, e.g. [render, decode])
   kv_connector: kv-shared-storage
 
   # ec_connector picks the protocol used to ship encoded multimodal embedding

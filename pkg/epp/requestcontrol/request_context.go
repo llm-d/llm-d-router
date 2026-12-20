@@ -78,11 +78,16 @@ type RequestContext struct {
 	// ModelServerStreaming reports whether the model server answered with an event stream. The
 	// handler sets it.
 	ModelServerStreaming bool
-	batchPrefill         fwkrh.BatchPrefillProgress
-	Request              *Request
-	Response             *Response
-	Parser               fwkrh.Parser
-	SchedulingRequest    *fwksched.InferenceRequest
+	// TrustedCaller reports that the transport adapter vouches for caller trust
+	// on this request. The director then keeps router-owned body fields and
+	// protected routing headers without HMAC verification, unless
+	// x-llm-d-unsanitized-body is true.
+	TrustedCaller     bool
+	batchPrefill      fwkrh.BatchPrefillProgress
+	Request           *Request
+	Response          *Response
+	Parser            fwkrh.Parser
+	SchedulingRequest *fwksched.InferenceRequest
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.

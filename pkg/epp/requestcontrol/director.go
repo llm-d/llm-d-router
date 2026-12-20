@@ -539,15 +539,27 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	return reqCtx, nil
 }
 
+// callerTrusted reports whether the request bypasses body-field and protected
+// routing-header sanitization without HMAC verification. Requests marked with
+// x-llm-d-unsanitized-body: true are never trusted.
+func (d *Director) callerTrusted(reqCtx *RequestContext) bool {
+	if !reqCtx.TrustedCaller &&
+		d.requestControlPlugins.BodyFieldsSanitizationPolicy() != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		return false
+	}
+	return !hasUnsanitizedBodyHeader(reqCtx.Request.Headers)
+}
+
 // sanitizeClientFields removes request fields that only a trusted caller may
 // set, before token-producer or PreRequest plugins run. An EPP behind a
-// Coordinator preserves Coordinator-written fields when
-// requestHandler.trustedCallerAuth verifies x-llm-d-trusted-caller-auth, while
-// keeping sanitization active for direct clients. Alternatively,
+// Coordinator preserves Coordinator-written fields when the transport adapter
+// sets RequestContext.TrustedCaller or when requestHandler.trustedCallerAuth
+// verifies x-llm-d-trusted-caller-auth, while keeping sanitization active for
+// untrusted callers. Alternatively,
 // requestHandler.bodyFieldsSanitizationPolicy: trustCaller disables
-// sanitization globally when clients cannot reach the EPP directly. Under both
-// modes, requests marked with x-llm-d-unsanitized-body: true (passthrough) are
-// always sanitized.
+// sanitization globally when clients cannot reach the EPP directly. Under all
+// three modes, requests marked with x-llm-d-unsanitized-body: true (passthrough)
+// are always sanitized.
 //
 // On external text routes it strips the client-supplied prompt-token,
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
@@ -561,11 +573,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
 func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
-	headers := reqCtx.Request.Headers
-	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
-	if policy == reqcommon.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
+	if d.callerTrusted(reqCtx) {
 		return nil
 	}
+	headers := reqCtx.Request.Headers
+	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	route, ok := externalTextRouteName(body)
 	if !ok {
 		return d.dropTransferParams(ctx, reqCtx, body)
@@ -596,11 +608,11 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 }
 
 func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext) {
-	headers := reqCtx.Request.Headers
-	unsanitized := hasUnsanitizedBodyHeader(headers)
-	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+	if d.callerTrusted(reqCtx) {
 		return
 	}
+	headers := reqCtx.Request.Headers
+	unsanitized := hasUnsanitizedBodyHeader(headers)
 
 	var verified url.Values
 	auth := d.requestControlPlugins.TrustedCallerAuth()

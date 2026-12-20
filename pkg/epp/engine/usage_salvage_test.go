@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package handlers
+package engine
 
 import (
 	"context"
@@ -45,11 +45,12 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 	stream := `data: {"id":"c","choices":[{"delta":{"content":"` + pad + `"}}],"usage":{"prompt_tokens":2901,"completion_tokens":42,"total_tokens":2943}}` + "\n" +
 		"data: [DONE]"
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &noopDirector{},
 	}
-	reqCtx := &RequestContext{
+	reqCtx := &Session{
+		deps: deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -57,7 +58,7 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
-		server.HandleResponseBody(context.Background(), reqCtx, []byte(stream[i:end]), end == len(stream))
+		reqCtx.handleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
 	}
 
 	assert.Equal(t, 2901, reqCtx.Usage.PromptTokens, "usage must be salvaged from the dropped line")
@@ -75,11 +76,12 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 		`","usage":{"input_tokens":38617,"output_tokens":80,"total_tokens":38697,"input_tokens_details":{"cached_tokens":775}}}}` + "\n\n" +
 		"data: [DONE]"
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &noopDirector{},
 	}
-	reqCtx := &RequestContext{
+	reqCtx := &Session{
+		deps: deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -87,7 +89,7 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 	}
 	for i := 0; i < len(event); i += 16384 {
 		end := min(i+16384, len(event))
-		server.HandleResponseBody(context.Background(), reqCtx, []byte(event[i:end]), end == len(event))
+		reqCtx.handleResponseBody(context.Background(), []byte(event[i:end]), end == len(event))
 	}
 
 	assert.Equal(t, 38617, reqCtx.Usage.PromptTokens, "input_tokens must be salvaged from the dropped response.completed")
@@ -121,11 +123,12 @@ func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
 				strings.Repeat("x", tc.padBytes) + `"}]}],` + tc.members + `}}` + "\n\n" +
 				"data: [DONE]"
 
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-				director:       &mockDirector{},
+			deps := SessionDeps{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				Director:       &noopDirector{},
 			}
-			reqCtx := &RequestContext{
+			reqCtx := &Session{
+				deps: deps,
 				RequestContext: requestcontrol.RequestContext{
 					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
 					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -133,7 +136,7 @@ func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
 			}
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
-				server.HandleResponseBody(t.Context(), reqCtx, []byte(stream[i:end]), end == len(stream))
+				reqCtx.handleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
 			}
 
 			assert.Equal(t, fwkrequest.Usage{PromptTokens: 35, CompletionTokens: 2, TotalTokens: 37}, reqCtx.Usage)
@@ -144,11 +147,12 @@ func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
 func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
-		director:       &mockDirector{},
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+		Director:       &noopDirector{},
 	}
-	reqCtx := &RequestContext{
+	reqCtx := &Session{
+		deps: deps,
 		RequestContext: requestcontrol.RequestContext{
 			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
 			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
@@ -163,7 +167,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 		"data: [DONE]\n\n",
 	}
 	for i, chunk := range chunks {
-		server.HandleResponseBody(t.Context(), reqCtx, []byte(chunk), i == len(chunks)-1)
+		reqCtx.handleResponseBody(t.Context(), []byte(chunk), i == len(chunks)-1)
 	}
 
 	assert.Equal(t, fwkrequest.Usage{
@@ -196,11 +200,12 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			server := &StreamingServer{
-				parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
-				director:       &mockDirector{},
+			deps := SessionDeps{
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanghttp.NewSGLangHTTPParser()}, logr.Discard()),
+				Director:       &noopDirector{},
 			}
-			reqCtx := &RequestContext{
+			reqCtx := &Session{
+				deps: deps,
 				RequestContext: requestcontrol.RequestContext{
 					Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
 					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
@@ -209,7 +214,7 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 			}
 			for i := 0; i < len(stream); i += 65536 {
 				end := min(i+65536, len(stream))
-				server.HandleResponseBody(t.Context(), reqCtx, []byte(stream[i:end]), end == len(stream))
+				reqCtx.handleResponseBody(t.Context(), []byte(stream[i:end]), end == len(stream))
 			}
 			assert.Equal(t, 8, reqCtx.Usage.CompletionTokens, "the salvaged sample must add to the indexed one")
 			assert.Equal(t, 18, reqCtx.Usage.TotalTokens)
@@ -220,11 +225,12 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
-		director:       &mockDirector{},
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{passthrough.NewPassthroughParser()}, logr.Discard()),
+		Director:       &noopDirector{},
 	}
-	reqCtx := &RequestContext{
+	reqCtx := &Session{
+		deps: deps,
 		RequestContext: requestcontrol.RequestContext{
 			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
 			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
@@ -233,7 +239,7 @@ func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 	}
 	line := `data: {"text":"` + strings.Repeat("x", maxSSELineBytes) +
 		`","meta_info":{"prompt_tokens":37,"completion_tokens":8,"finish_reason":{"type":"stop"}}}`
-	server.HandleResponseBody(t.Context(), reqCtx, []byte(line), true)
+	reqCtx.handleResponseBody(t.Context(), []byte(line), true)
 
 	assert.Equal(t, fwkrequest.Usage{}, reqCtx.Usage)
 }
@@ -274,7 +280,7 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &RequestContext{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
+			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
 			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
 			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
 		})
@@ -290,7 +296,7 @@ func TestSalvageIgnoresUsageInsideStrings(t *testing.T) {
 		`"instructions":"say ` + `\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":1}` + ` now",` +
 		`"output":[],"usage":{"prompt_tokens":77,"completion_tokens":8,"total_tokens":85}}`
 
-	reqCtx := &RequestContext{}
+	reqCtx := &Session{}
 	salvageDroppedSSELine(context.Background(), reqCtx, []byte(stream), true)
 
 	require.NotNil(t, reqCtx.salvagedUsage, "the real usage object must win over the one embedded in a string")
@@ -487,7 +493,7 @@ func TestOverflowChunkKeepsFollowingEventOutOfSalvage(t *testing.T) {
 	second := strings.Repeat("y", 8) + `","usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}` + "\n" +
 		`data: {"usage":{"output_tokens":7}}` + "\n"
 
-	reqCtx := &RequestContext{}
+	reqCtx := &Session{}
 	ctx := context.Background()
 	require.Nil(t, completeSSELines(ctx, reqCtx, []byte(first), false))
 	assert.Nil(t, reqCtx.salvagedUsage, "the dropped line has not ended yet, so nothing is salvaged")
@@ -509,11 +515,12 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 	stream := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
 		`"}}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &noopDirector{},
 	}
-	reqCtx := &RequestContext{
+	reqCtx := &Session{
+		deps: deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -521,7 +528,7 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 	}
 	for i := 0; i < len(stream); i += 65536 {
 		end := min(i+65536, len(stream))
-		server.HandleResponseBody(context.Background(), reqCtx, []byte(stream[i:end]), end == len(stream))
+		reqCtx.handleResponseBody(context.Background(), []byte(stream[i:end]), end == len(stream))
 	}
 
 	assert.Equal(t, 42, reqCtx.Usage.PromptTokens, "usage must be salvaged even though the dropped line never ends with a newline")
@@ -540,7 +547,7 @@ func TestOversizedTailAndDataLineSalvagedSeparately(t *testing.T) {
 	pad := strings.Repeat("x", maxSSELineBytes)
 	first := pad + dataLine + `data: {"usage":{"prompt_tokens":200,"completion_tokens":70,"total_tokens":270}}` + pad
 
-	reqCtx := &RequestContext{}
+	reqCtx := &Session{}
 	ctx := context.Background()
 	require.Nil(t, completeSSELines(ctx, reqCtx, []byte(first), false))
 	// The data line's usage is salvaged by dropOversizedLines before the tail
@@ -566,17 +573,18 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 	big := `data: {"choices":[{"delta":{"content":"` + strings.Repeat("x", maxSSELineBytes) +
 		`"}}],"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998}}` + "\n"
 
-	server := &StreamingServer{
-		parserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		director:       &mockDirector{},
+	deps := SessionDeps{
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		Director:       &noopDirector{},
 	}
-	reqCtx := &RequestContext{
+	reqCtx := &Session{
+		deps: deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
 		},
 	}
-	server.HandleResponseBody(context.Background(), reqCtx, []byte(small+big), true)
+	reqCtx.handleResponseBody(context.Background(), []byte(small+big), true)
 
 	assert.Equal(t, 999, reqCtx.Usage.PromptTokens, "the dropped oversized line is the last usage event and must win")
 	assert.Equal(t, 999, reqCtx.Usage.CompletionTokens)

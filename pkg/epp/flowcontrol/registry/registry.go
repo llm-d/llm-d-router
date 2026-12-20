@@ -115,6 +115,12 @@ type FlowRegistry struct {
 	// Key: int (priority), Value: *priorityBand
 	priorityBands sync.Map
 
+	// liveRequestCapacity carries the pool's live intake request capacity, published by the
+	// Processor each dispatch cycle (contracts.DynamicCapacityReceiver). Capacity limits left
+	// unset in the configuration follow this value instead of their static defaults. Zero
+	// means no capacity is published, so unset limits keep their static defaults.
+	liveRequestCapacity atomic.Uint64
+
 	// orderedPriorityLevels is a sorted list of active priority levels, published copy-on-write.
 	// Writers (band provisioning and removal, serialized by fr.mu) build a fresh slice and swap the
 	// pointer; a published slice is never mutated. Readers load the pointer and iterate the shared
@@ -142,7 +148,26 @@ var (
 	_ contracts.FlowRegistry             = &FlowRegistry{}
 	_ contracts.PriorityBandControlPlane = &FlowRegistry{}
 	_ contracts.FlowRegistryBackground   = &FlowRegistry{}
+	_ contracts.DynamicCapacityReceiver  = &FlowRegistry{}
 )
+
+// SetLiveRequestCapacity implements contracts.DynamicCapacityReceiver: it publishes the pool's
+// live intake request capacity for the capacity limits left unset in the configuration.
+func (fr *FlowRegistry) SetLiveRequestCapacity(capacity uint64) {
+	fr.liveRequestCapacity.Store(capacity)
+}
+
+// resolveCapacityRequests resolves the global request-count capacity limit: the configured value
+// when set, else the published live intake capacity, else the configured value (zero, unlimited).
+func (fr *FlowRegistry) resolveCapacityRequests(configured uint64) uint64 {
+	if configured > 0 {
+		return configured
+	}
+	if live := fr.liveRequestCapacity.Load(); live > 0 {
+		return live
+	}
+	return configured
+}
 
 // RegistryOption allows configuring the `FlowRegistry` during initialization.
 type RegistryOption func(*FlowRegistry)
@@ -434,7 +459,7 @@ func (fr *FlowRegistry) CapacitySnapshot(priority int) (contracts.CapacitySnapsh
 	}
 	band := val.(*priorityBand)
 	return contracts.CapacitySnapshot{
-		Band:               band.capacityDimension(),
+		Band:               band.capacityDimension(fr.liveRequestCapacity.Load()),
 		Global:             fr.globalCapacityDimension(),
 		MaxBytesPerFlow:    band.config.MaxBytesPerFlow,
 		MaxRequestsPerFlow: band.config.MaxRequestsPerFlow,
@@ -446,7 +471,7 @@ func (fr *FlowRegistry) globalCapacityDimension() contracts.CapacityDimension {
 	return contracts.CapacityDimension{
 		Len:              clamp.Uint64(fr.totals.len.Load()),
 		ByteSize:         clamp.Uint64(fr.totals.byteSize.Load()),
-		CapacityRequests: fr.config.MaxRequests,
+		CapacityRequests: fr.resolveCapacityRequests(fr.config.MaxRequests),
 		CapacityBytes:    fr.config.MaxBytes,
 	}
 }
@@ -466,7 +491,7 @@ func (fr *FlowRegistry) Stats() AggregateStats {
 		PerPriorityBand: make(map[int]contracts.CapacityDimension),
 	}
 	fr.priorityBands.Range(func(key, value any) bool {
-		stats.PerPriorityBand[key.(int)] = value.(*priorityBand).capacityDimension()
+		stats.PerPriorityBand[key.(int)] = value.(*priorityBand).capacityDimension(fr.liveRequestCapacity.Load())
 		return true
 	})
 	return stats
