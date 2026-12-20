@@ -62,10 +62,10 @@ func TestNotificationCacheOverride(t *testing.T) {
 		Scheme: scheme,
 		Cache:  cache.Options{ByObject: map[client.Object]cache.ByObject{&corev1.Pod{}: managerPodScope}},
 	}
-	notificationCacheOverride(map[client.Object]cache.ByObject{
+	engine.NotificationCacheOverride(map[client.Object]cache.ByObject{
 		unstructuredOf(sliceGVK): {Namespaces: map[string]cache.Config{"models": {LabelSelector: sel}}},
 		unstructuredOf(podGVK):   {Label: sel},
-	})(opts)
+	}, setupLog)(opts)
 
 	byGVK := map[schema.GroupVersionKind][]cache.ByObject{}
 	for obj, scope := range opts.Cache.ByObject {
@@ -80,7 +80,7 @@ func TestNotificationCacheOverride(t *testing.T) {
 	require.Equal(t, []cache.ByObject{managerPodScope}, byGVK[podGVK], "the manager's Pod scope is kept")
 
 	empty := &ctrl.Options{}
-	notificationCacheOverride(nil)(empty)
+	engine.NotificationCacheOverride(nil, setupLog)(empty)
 	require.Nil(t, empty.Cache.ByObject)
 }
 

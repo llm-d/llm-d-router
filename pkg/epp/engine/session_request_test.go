@@ -24,6 +24,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -1903,6 +1905,61 @@ func TestSessionRequestOutcome(t *testing.T) {
 			assert.Equal(t, tc.wantReason, reason)
 		})
 	}
+}
+
+type dynamicUncomparableTracerProvider struct {
+	trace.TracerProvider
+	extra any
+}
+
+func TestSessionTracer_DynamicUncomparableProvider(t *testing.T) {
+	prevProvider := otel.GetTracerProvider()
+	sessionTracerCache.Store(nil)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevProvider)
+		sessionTracerCache.Store(nil)
+	})
+
+	uncomparable := dynamicUncomparableTracerProvider{
+		TracerProvider: noop.NewTracerProvider(),
+		extra:          []int{1, 2},
+	}
+	// Static type is comparable, while the dynamic value is not.
+	require.True(t, reflect.TypeOf(uncomparable).Comparable())
+	require.False(t, reflect.ValueOf(uncomparable).Comparable())
+
+	otel.SetTracerProvider(uncomparable)
+
+	// First request against a dynamically uncomparable provider must not panic or cache.
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}})
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method: http.MethodPost,
+		Path:   reqcommon.PathCompletions,
+		Headers: map[string]string{
+			":method": http.MethodPost,
+			":path":   reqcommon.PathCompletions,
+		},
+		HasBody: true,
+	})
+	require.NoError(t, err)
+	sess.Close(ctx)
+	assert.Nil(t, sessionTracerCache.Load(), "dynamically uncomparable provider must not be cached")
+
+	// Switching from a cached comparable instance of the same wrapper type to
+	// an uncomparable instance must also not panic.
+	comparable := dynamicUncomparableTracerProvider{
+		TracerProvider: noop.NewTracerProvider(),
+		extra:          1,
+	}
+	otel.SetTracerProvider(comparable)
+	require.NotNil(t, sessionTracer())
+	require.NotNil(t, sessionTracerCache.Load())
+
+	otel.SetTracerProvider(uncomparable)
+	assert.NotPanics(t, func() {
+		require.NotNil(t, sessionTracer())
+	})
 }
 
 func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {

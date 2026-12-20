@@ -89,10 +89,10 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	require.Equal(t, RunModeNonK8s, eng.RunMode())
 	assert.Equal(t, types.NamespacedName{Namespace: "models", Name: "epp"}, eng.GKNN().NamespacedName)
 	require.NotNil(t, eng.Datastore())
-	require.NotNil(t, eng.DataLayerRuntime())
+	require.NotNil(t, eng.dlRuntime)
 	require.NotNil(t, eng.PluginHandle())
 	require.Same(t, ctx, eng.PluginHandle().Context())
-	require.NotNil(t, eng.ParserRegistry())
+	require.NotNil(t, eng.sessionDeps.ParserRegistry)
 	require.NotNil(t, eng.EndpointDiscovery())
 	assert.Nil(t, eng.ReloadableScheduler())
 
@@ -104,8 +104,8 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	require.Subset(t, registry.AllOrderedPriorityLevels(), []int{10, -1})
 
 	// Non-K8s readiness excludes the datalayer runtime and gates on discovery.
-	for _, checker := range eng.ReadinessCheckers() {
-		assert.False(t, checker == eng.DataLayerRuntime())
+	for _, checker := range eng.readinessCheckers {
+		assert.False(t, checker == eng.dlRuntime)
 	}
 	require.ErrorContains(t, eng.Ready(), "file-disc")
 	assert.NotNil(t, eng.NewSession(ctx))
@@ -120,7 +120,7 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	require.Equal(t, int32(10), *engDisabled.Datastore().ObjectiveGet("interactive").Spec.Priority)
 	require.Equal(t, int32(-1), *engDisabled.Datastore().ObjectiveGet("batch").Spec.Priority)
 	assert.Nil(t, engDisabled.priorityBandControlPlane)
-	engDisabled.StartCrossReplicaPublisher()
+	engDisabled.startCrossReplica()
 }
 
 func TestNew_WithEndpointDiscovery(t *testing.T) {
@@ -171,18 +171,13 @@ func TestNew_WithEndpointDiscovery(t *testing.T) {
 		assert.True(t, eng.Datastore().PoolHasSynced())
 
 		var hasRuntimeChecker bool
-		for _, checker := range eng.ReadinessCheckers() {
-			if checker == eng.DataLayerRuntime() {
+		for _, checker := range eng.readinessCheckers {
+			if checker == eng.dlRuntime {
 				hasRuntimeChecker = true
 				break
 			}
 		}
 		assert.True(t, hasRuntimeChecker)
-
-		// ReadinessCheckers returns a clone so caller edits do not affect Engine.
-		checkers := eng.ReadinessCheckers()
-		checkers[0] = nil
-		assert.NotNil(t, eng.ReadinessCheckers()[0])
 	})
 }
 
