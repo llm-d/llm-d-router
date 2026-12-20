@@ -2245,3 +2245,43 @@ func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkSessionBuildRequestDynamicMetadata(b *testing.B) {
+	ctx := log.IntoContext(context.Background(), logr.Discard())
+	for _, bm := range []struct {
+		name   string
+		scores int
+		// responseFields is the number of dynamic metadata fields a
+		// request-phase plugin set, which are merged into the result.
+		responseFields int
+	}{
+		{name: "0scores"},
+		{name: "4scores", scores: 4},
+		{name: "16scores", scores: 16},
+		{name: "0scores_4responseFields", responseFields: 4},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}, EmitEndpointScores: true})
+			defer sess.Close(ctx)
+			sess.TargetEndpoint = "10.0.0.1:8000"
+			if bm.scores > 0 {
+				sess.TargetEndpointScores = make(map[string]float64, bm.scores)
+				for i := range bm.scores {
+					sess.TargetEndpointScores[fmt.Sprintf("10.0.0.%d:8000", i+1)] = float64(i) / float64(bm.scores)
+				}
+			}
+			if bm.responseFields > 0 {
+				fields := make(map[string]*structpb.Value, bm.responseFields)
+				for i := range bm.responseFields {
+					fields[fmt.Sprintf("plugin.namespace.%d", i)] = structpb.NewStringValue("value")
+				}
+				sess.Response.DynamicMetadata = &structpb.Struct{Fields: fields}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = sess.buildRequestDynamicMetadata()
+			}
+		})
+	}
+}
