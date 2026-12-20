@@ -214,7 +214,11 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
 	}
 	extractedBody.Stream = stream
-	return &fwkrh.ParseResult{Body: extractedBody, JSONValidated: true, SkipResponseProcessing: false}, nil
+	result := &fwkrh.ParseResult{Body: extractedBody, JSONValidated: true}
+	if stream && apiType == completionsAPI {
+		result.ObserveBatchPrefill = batchObserver(extractedBody.Completions, bodyMap)
+	}
+	return result, nil
 }
 
 // envelopeRawFields lists the APIs whose payload map holds only the routing

@@ -154,6 +154,7 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 		// total == 0 means there was no multimodal input to encode, so no
 		// encoder was invoked and the duration is not sampled.
 		if total > 0 {
+			p2p.encodeRan = true
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 			// All-missing degrades silently to primer-mode; warn so the
 			// operator sees the regression.

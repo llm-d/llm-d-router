@@ -80,15 +80,13 @@ epp:
   #     maxUnavailable: 1
   #     maxSurge: 0
 
-  # minReadySeconds for the EPP Deployment: how long a newly Ready pod must stay
-  # Ready before it counts as available. Unset leaves the Kubernetes default of
-  # 0. Paces rollouts: with a RollingUpdate strategy, a pod holds its share of
-  # the maxSurge/maxUnavailable budget until the window passes, so the rollout
-  # cannot run ahead of it (maxSurge > 1 still starts several replacements
-  # together). Must be a whole number from 0 to 599: the Deployment's
-  # progressDeadlineSeconds (the Kubernetes default of 600; the chart does not
-  # set it) has to exceed it, and the API server rejects anything else, so the
-  # render fails fast on out-of-range values.
+  # Seconds an EPP pod must stay Ready before it counts as available.
+  # Priority routing defaults to 10. GKE preferred backends and Deployments
+  # default to 0. Explicit 0 counts a Ready pod as available immediately.
+  # With Parallel pod management on Kubernetes 1.31, this affects StatefulSet
+  # status without delaying the next pod replacement during a rolling update.
+  # For Deployments, this paces rolling updates and must be less than
+  # progressDeadlineSeconds (600).
   # minReadySeconds: 30
 
   # PodDisruptionBudget for EPP pods. Disabled while unset; enabling it without a
@@ -261,9 +259,8 @@ proxy:
   #     maxUnavailable: 0
   #     maxSurge: 1
 
-  # minReadySeconds for the proxy Deployment when mode=service, same semantics
-  # and progressDeadlineSeconds limit as router.epp.minReadySeconds. Unset
-  # leaves the Kubernetes default of 0.
+  # minReadySeconds for the proxy Deployment when mode=service (0 to 599).
+  # Unset leaves the Kubernetes default of 0.
   # minReadySeconds: 10
 
 # Tokenizer sidecar. Runs vLLM's `vllm launch render <modelName>` (Python) or

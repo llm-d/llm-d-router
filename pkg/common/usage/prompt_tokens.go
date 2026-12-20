@@ -34,6 +34,11 @@ func Count(value any) (int, bool) {
 	return n, err == nil
 }
 
+// WrapperFields name the top-level objects whose "usage" member is the usage
+// block: "response" in Responses stream events and "message" in the Messages
+// message_start event.
+var WrapperFields = []string{reqcommon.FieldResponse, reqcommon.FieldMessage}
+
 // UsageBlock returns the usage object a decoded response or stream event
 // carries. It is the top-level "usage" for chat, completions, generate, and
 // the final Responses and Messages objects; "response.usage" for Responses
@@ -44,7 +49,7 @@ func UsageBlock(response map[string]any) (map[string]any, bool) {
 	if block, ok := response[reqcommon.FieldUsage].(map[string]any); ok {
 		return block, true
 	}
-	for _, wrapper := range []string{reqcommon.FieldResponse, reqcommon.FieldMessage} {
+	for _, wrapper := range WrapperFields {
 		inner, ok := response[wrapper].(map[string]any)
 		if !ok {
 			continue

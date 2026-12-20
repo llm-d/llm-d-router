@@ -34,9 +34,11 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -47,7 +49,7 @@ type rejectingDirector struct {
 	cancel context.CancelFunc
 }
 
-func (d *rejectingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *rejectingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	if d.cancel != nil {
 		d.cancel()
 	}
@@ -149,7 +151,7 @@ func TestProcessLogsRequestErrorOnce(t *testing.T) {
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			director := &rejectingDirector{err: tt.directorErr}
 
-			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))
 
 			require.Len(t, srv.sentResponses, 1)
 			require.Equal(t, tt.wantStatus, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
@@ -235,7 +237,7 @@ func TestProcessCancelledRequest(t *testing.T) {
 			}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 
-			err := NewStreamingServer(nil, director, registry, 0).Process(srv)
+			err := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv)
 			if tt.wantCode == codes.Canceled {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {
@@ -275,7 +277,7 @@ func TestProcessRequestErrorOmitsBody(t *testing.T) {
 				Msg:  "no endpoints available for the given request",
 			}}
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			require.NoError(t, NewStreamingServer(nil, director, registry, 0).Process(srv))
+			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))
 			require.Len(t, srv.sentResponses, 1)
 			require.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, srv.sentResponses[0].GetImmediateResponse().GetStatus().GetCode())
 

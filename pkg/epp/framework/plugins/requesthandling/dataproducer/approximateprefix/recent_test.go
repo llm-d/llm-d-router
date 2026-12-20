@@ -17,6 +17,7 @@ limitations under the License.
 package approximateprefix
 
 import (
+	"encoding/binary"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -24,6 +25,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
 func TestRecentWindowOwnsHashesAndSnapshots(t *testing.T) {
@@ -67,11 +71,182 @@ func TestRecentWindowRemoveDuplicatesAndContinue(t *testing.T) {
 	require.Equal(t, [][]blockHash{{10, 11, 12, 13, 14, 15}}, w.snapshot("ep"))
 }
 
+func TestRecentWindowReplaceAppendsNewestSlot(t *testing.T) {
+	w := newRecentWindow(10)
+	first := w.record("ep", []blockHash{1, 2})
+	w.record("ep", []blockHash{3, 4})
+	w.replace("ep", first, []blockHash{1, 2, 9})
+
+	require.Equal(t, [][]blockHash{{3, 4}, {1, 2, 9}}, w.snapshot("ep"))
+	set := w.sequenced("ep")
+	require.Equal(t, uint64(1), set.SequenceBase(), "withdrawn oldest slot is trimmed")
+	require.Equal(t, uint64(3), set.SequenceTip(), "replacing leading slot omits redundant retraction")
+	require.Equal(t, 24, set.ElementSize(2), "one content slot for the replacement")
+
+	// Replacing a non-leading slot keeps earlier generations and emits a retraction targeting it.
+	w2 := newRecentWindow(10)
+	w2.record("ep", []blockHash{1})
+	mid := w2.record("ep", []blockHash{2})
+	w2.record("ep", []blockHash{3})
+	w2.replace("ep", mid, []blockHash{2, 9})
+	set2 := w2.sequenced("ep")
+	require.Equal(t, uint64(0), set2.SequenceBase())
+	require.Equal(t, uint64(5), set2.SequenceTip())
+	retract := set2.AppendElement(nil, 3)
+	require.Len(t, retract, set2.ElementSize(3))
+	require.Len(t, retract, 9)
+	require.Equal(t, byte(0), retract[0])
+	require.Equal(t, uint64(1), binary.LittleEndian.Uint64(retract[1:]))
+
+	// Replacing the leading slot under a tight cap does not evict the remaining live slot.
+	tight := newRecentWindow(2)
+	lead := tight.record("ep", []blockHash{1})
+	tight.record("ep", []blockHash{2})
+	tight.replace("ep", lead, []blockHash{3})
+	require.Equal(t, [][]blockHash{{2}, {3}}, tight.snapshot("ep"))
+}
+
+func TestRecentWindowReplaceIgnoresStaleEntries(t *testing.T) {
+	w := newRecentWindow(10)
+	w.record("ep", []blockHash{1, 2})
+	other := w.record("ep", []blockHash{1, 2})
+
+	// An equal prompt recorded since is a different entry.
+	w.replace("ep", other, []blockHash{7})
+	require.Equal(t, [][]blockHash{{1, 2}, {7}}, w.snapshot("ep"))
+	w.replace("ep", other, []blockHash{8})
+	require.Equal(t, [][]blockHash{{1, 2}, {7}}, w.snapshot("ep"), "a replaced entry is not replaced twice")
+
+	// An entry withdrawn by removePrompt is not replaced.
+	kept := w.record("ep", []blockHash{6})
+	w.removePrompt("ep", []blockHash{6})
+	w.replace("ep", kept, []blockHash{10})
+	w.replace("ep", nil, []blockHash{10})
+	w.replace("ep", other, nil)
+	w.replace("unknown", other, []blockHash{10})
+	require.Equal(t, [][]blockHash{{1, 2}, {7}}, w.snapshot("ep"))
+
+	// An entry trimmed out of the window is not resurrected.
+	small := newRecentWindow(3)
+	old := small.record("ep", []blockHash{1, 2})
+	small.record("ep", []blockHash{3, 4})
+	small.replace("ep", old, []blockHash{9})
+	require.Equal(t, [][]blockHash{{3, 4}}, small.snapshot("ep"))
+}
+
+func TestRecentWindowReplaceKeepsHandleAcrossCompaction(t *testing.T) {
+	w := newRecentWindow(64)
+	entries := make([][]uint64, 0, 200)
+	for i := range 200 {
+		entries = append(entries, w.record("ep", []blockHash{blockHash(i)}))
+	}
+	last := entries[len(entries)-1]
+	w.replace("ep", last, []blockHash{1000})
+	snap := w.snapshot("ep")
+	require.Equal(t, []blockHash{1000}, snap[len(snap)-1])
+	require.NotContains(t, snap, []blockHash{199}, "the replaced prompt is withdrawn")
+}
+
+func advancePeer(t *testing.T, peer fwkdl.SequencedValue, set *attrprefix.PrefixHashSet) fwkdl.SequencedValue {
+	t.Helper()
+	from := set.SequenceBase()
+	if peer != nil {
+		from = max(from, peer.SequenceTip())
+	}
+	var elems [][]byte
+	for gen := from; gen < set.SequenceTip(); gen++ {
+		elem := set.AppendElement(nil, gen)
+		require.Len(t, elem, set.ElementSize(gen), "ElementSize disagrees with AppendElement at gen %d", gen)
+		elems = append(elems, elem)
+	}
+	var err error
+	if peer == nil {
+		peer, err = (&attrprefix.PrefixHashSet{}).NewSequence(set.SequenceBase(), elems)
+	} else {
+		peer, err = peer.Advance(set.SequenceBase(), elems)
+	}
+	require.NoError(t, err)
+	return peer
+}
+
+func peerVisible(peer fwkdl.SequencedValue) [][]blockHash {
+	var got [][]blockHash
+	for _, prompt := range peer.(*attrprefix.PrefixHashSet).Prompts {
+		if len(prompt) > 0 {
+			got = append(got, uint64sToBlockHashes(prompt))
+		}
+	}
+	return got
+}
+
+func TestRecentWindowReplaceStreamMatchesSnapshot(t *testing.T) {
+	w := newRecentWindow(8)
+	entries := make([][]uint64, 0, 40)
+	var peer fwkdl.SequencedValue
+	for i := range 40 {
+		entries = append(entries, w.record("ep", []blockHash{blockHash(i), blockHash(i + 100)}))
+		peer = advancePeer(t, peer, w.sequenced("ep"))
+		require.Equal(t, w.snapshot("ep"), peerVisible(peer), "step %d after record", i)
+
+		if i%3 == 0 {
+			w.replace("ep", entries[i], []blockHash{blockHash(i), blockHash(i + 100), blockHash(i + 200)})
+			peer = advancePeer(t, peer, w.sequenced("ep"))
+			require.Equal(t, w.snapshot("ep"), peerVisible(peer), "step %d after replace", i)
+		}
+		if i%5 == 0 {
+			w.removePrompt("ep", []blockHash{blockHash(i), blockHash(i + 100)})
+			peer = advancePeer(t, peer, w.sequenced("ep"))
+			require.Equal(t, w.snapshot("ep"), peerVisible(peer), "step %d after remove", i)
+		}
+	}
+
+	// Verify retraction target generation when buf.base > 0 and buf.start > 0.
+	w2 := newRecentWindow(6)
+	w2.record("ep", []blockHash{1})
+	w2.record("ep", []blockHash{2})
+	e3 := w2.record("ep", []blockHash{3})
+	w2.record("ep", []blockHash{4})
+	w2.removePrompt("ep", []blockHash{1}) // advances base=1, start=1 (below compaction threshold)
+	buf := w2.pending["ep"]
+	require.Greater(t, buf.base, uint64(0))
+	require.Greater(t, buf.start, 0)
+
+	peer2 := advancePeer(t, nil, w2.sequenced("ep"))
+	require.Equal(t, w2.snapshot("ep"), peerVisible(peer2))
+
+	// e3 sits at gen 2; replacing it must retract gen 2 specifically.
+	w2.replace("ep", e3, []blockHash{30})
+	set2 := w2.sequenced("ep")
+	retractGen := set2.SequenceTip() - 2
+	retractElem := set2.AppendElement(nil, retractGen)
+	require.Len(t, retractElem, set2.ElementSize(retractGen))
+	require.Len(t, retractElem, 9)
+	require.Equal(t, byte(0), retractElem[0])
+	require.Equal(t, uint64(2), binary.LittleEndian.Uint64(retractElem[1:]))
+	peer2 = advancePeer(t, peer2, set2)
+	require.Equal(t, w2.snapshot("ep"), peerVisible(peer2))
+
+	// Removing {4} (gen 3) must retract gen 3 specifically.
+	w2.removePrompt("ep", []blockHash{4})
+	set3 := w2.sequenced("ep")
+	rmRetract := set3.AppendElement(nil, set3.SequenceTip()-1)
+	require.Len(t, rmRetract, 9)
+	require.Equal(t, byte(0), rmRetract[0])
+	require.Equal(t, uint64(3), binary.LittleEndian.Uint64(rmRetract[1:]))
+	peer2 = advancePeer(t, peer2, set3)
+	require.Equal(t, w2.snapshot("ep"), peerVisible(peer2))
+}
+
 func TestRecentWindowMatchesReference(t *testing.T) {
 	for _, budget := range []int{1, 2, 3, 7, 32} {
 		t.Run(strconv.Itoa(budget), func(t *testing.T) {
 			w := newRecentWindow(budget)
-			want := make(map[string][][]blockHash)
+			want := make(map[string]*referenceWindow)
+			type handle struct {
+				entry []uint64
+				id    int
+			}
+			handles := make(map[string][]handle)
 			rng := rand.New(rand.NewPCG(1, uint64(budget)))
 			endpoints := []string{"ep-a", "ep-b", "ep-c"}
 			for step := range 4000 {
@@ -84,26 +259,35 @@ func TestRecentWindowMatchesReference(t *testing.T) {
 				case 0:
 					w.forget(id)
 					delete(want, id)
+					delete(handles, id)
+				case 4, 5:
+					// Replace a random earlier entry, which may be trimmed or withdrawn by now.
+					if hs := handles[id]; len(hs) > 0 {
+						h := hs[rng.IntN(len(hs))]
+						w.replace(id, h.entry, hashes)
+						referenceOf(want, id).replace(h.id, hashes, budget)
+					}
 				case 1, 2, 3:
 					// Also withdraw known records, including duplicate sequences.
-					if len(want[id]) > 0 && rng.IntN(2) == 0 {
-						hashes = slices.Clone(want[id][rng.IntN(len(want[id]))])
+					if visible := want[id].visible(); len(visible) > 0 && rng.IntN(2) == 0 {
+						hashes = slices.Clone(visible[rng.IntN(len(visible))])
 					}
 					w.removePrompt(id, hashes)
-					prompt := hashes[:min(len(hashes), budget)]
-					want[id] = slices.DeleteFunc(want[id], func(p []blockHash) bool {
-						return slices.Equal(p, prompt)
-					})
+					referenceOf(want, id).remove(hashes, budget)
 				default:
-					w.record(id, hashes)
-					want[id] = referenceRecentRecord(want[id], hashes, budget)
+					entry := w.record(id, hashes)
+					refID := referenceOf(want, id).record(hashes, budget)
+					if len(entry) > 0 {
+						handles[id] = append(handles[id], handle{entry: entry, id: refID})
+					}
 				}
 				for _, endpoint := range endpoints {
 					got := w.snapshot(endpoint)
-					if len(want[endpoint]) == 0 {
+					expected := want[endpoint].visible()
+					if len(expected) == 0 {
 						require.Nil(t, got, "step %d endpoint %s", step, endpoint)
 					} else {
-						require.Equal(t, want[endpoint], got, "step %d endpoint %s", step, endpoint)
+						require.Equal(t, expected, got, "step %d endpoint %s", step, endpoint)
 					}
 				}
 			}
@@ -111,21 +295,143 @@ func TestRecentWindowMatchesReference(t *testing.T) {
 	}
 }
 
-// referenceRecentRecord recomputes the budget from all records on every append.
-func referenceRecentRecord(prompts [][]blockHash, hashes []blockHash, budget int) [][]blockHash {
+// referenceSlot is one element in referenceWindow. A drop slot is a retraction.
+// Empty hashes are a withdrawn prompt.
+type referenceSlot struct {
+	hashes []blockHash
+	drop   bool
+	id     int
+}
+
+// referenceWindow models recentWindow independently: the same integer is the
+// hash budget and the slot budget. A withdrawal keeps its slot and appends a
+// retraction, and both count toward the slot budget.
+type referenceWindow struct {
+	slots  []referenceSlot
+	total  int
+	nextID int
+}
+
+func referenceOf(windows map[string]*referenceWindow, id string) *referenceWindow {
+	w := windows[id]
+	if w == nil {
+		w = &referenceWindow{}
+		windows[id] = w
+	}
+	return w
+}
+
+func (w *referenceWindow) visible() [][]blockHash {
+	if w == nil {
+		return nil
+	}
+	var out [][]blockHash
+	for _, slot := range w.slots {
+		if slot.drop || len(slot.hashes) == 0 {
+			continue
+		}
+		out = append(out, slot.hashes)
+	}
+	return out
+}
+
+// record returns the id of the appended slot, or 0 for an empty prompt.
+func (w *referenceWindow) record(hashes []blockHash, budget int) int {
 	if len(hashes) == 0 {
-		return prompts
+		return 0
 	}
-	prompts = append(prompts, slices.Clone(hashes[:min(len(hashes), budget)]))
-	total := 0
-	for _, p := range prompts {
-		total += len(p)
+	prompt := hashes
+	if len(prompt) > budget {
+		prompt = prompt[:budget]
 	}
-	for total > budget {
-		total -= len(prompts[0])
-		prompts = prompts[1:]
+	cp := slices.Clone(prompt)
+	w.nextID++
+	id := w.nextID
+	w.slots = append(w.slots, referenceSlot{hashes: cp, id: id})
+	w.total += len(cp)
+	w.trim(budget)
+	return id
+}
+
+// replace withdraws the slot with the given id and appends a retraction and
+// the new prompt. It is a no-op when the slot is gone or already withdrawn.
+func (w *referenceWindow) replace(id int, hashes []blockHash, budget int) {
+	if id == 0 || len(hashes) == 0 {
+		return
 	}
-	return slices.Clone(prompts)
+	for i := range w.slots {
+		slot := &w.slots[i]
+		if slot.drop || slot.id != id || len(slot.hashes) == 0 {
+			continue
+		}
+		prompt := hashes
+		if len(prompt) > budget {
+			prompt = prompt[:budget]
+		}
+		cp := slices.Clone(prompt)
+		w.total -= len(slot.hashes)
+		slot.hashes = nil
+		w.nextID++
+		if i > 0 {
+			w.slots = append(w.slots, referenceSlot{drop: true})
+		}
+		w.slots = append(w.slots, referenceSlot{hashes: cp, id: w.nextID})
+		w.total += len(cp)
+		w.trim(budget)
+		return
+	}
+}
+
+func (w *referenceWindow) remove(hashes []blockHash, budget int) {
+	if len(hashes) == 0 {
+		return
+	}
+	prompt := hashes
+	if len(prompt) > budget {
+		prompt = prompt[:budget]
+	}
+	matched := false
+	leading := true
+	n := len(w.slots)
+	for i := 0; i < n; i++ {
+		slot := &w.slots[i]
+		if slot.drop || len(slot.hashes) == 0 {
+			continue
+		}
+		if !slices.Equal(slot.hashes, prompt) {
+			leading = false
+			continue
+		}
+		w.total -= len(slot.hashes)
+		slot.hashes = nil
+		if !leading {
+			w.slots = append(w.slots, referenceSlot{drop: true})
+		}
+		matched = true
+	}
+	if !matched {
+		return
+	}
+	w.trim(budget)
+}
+
+func (w *referenceWindow) trim(budget int) {
+	for w.total > budget && len(w.slots) > 1 {
+		w.dropFront()
+	}
+	for len(w.slots) > budget {
+		w.dropFront()
+	}
+	for len(w.slots) > 0 && (w.slots[0].drop || len(w.slots[0].hashes) == 0) {
+		w.dropFront()
+	}
+}
+
+func (w *referenceWindow) dropFront() {
+	if !w.slots[0].drop {
+		w.total -= len(w.slots[0].hashes)
+	}
+	w.slots = w.slots[1:]
 }
 
 func TestRecentWindowConcurrentAccess(t *testing.T) {
@@ -139,6 +445,7 @@ func TestRecentWindowConcurrentAccess(t *testing.T) {
 				w.record(id, hashes)
 				w.record("shared", hashes)
 				w.snapshot("shared")
+				w.sequenced("shared")
 				w.removePrompt("shared", hashes)
 				if i%7 == 0 {
 					w.forget("shared")
@@ -179,6 +486,28 @@ func BenchmarkRecentWindowRecord(b *testing.B) {
 	}
 }
 
+// BenchmarkRecentWindowRecordThenReplace measures a request that is recorded at
+// admission and replaced at completion, with a full window behind it.
+func BenchmarkRecentWindowRecordThenReplace(b *testing.B) {
+	for _, promptHashes := range []int{1, 64} {
+		b.Run("hashes="+strconv.Itoa(promptHashes), func(b *testing.B) {
+			w := newRecentWindow(defaultLRUCapacityPerServer)
+			hashes := make([]blockHash, promptHashes)
+			for i := range hashes {
+				hashes[i] = blockHash(i)
+			}
+			for range defaultLRUCapacityPerServer / promptHashes {
+				w.record("ep", hashes)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				w.replace("ep", w.record("ep", hashes), hashes)
+			}
+		})
+	}
+}
+
 func BenchmarkRecentWindowRecordAndSnapshot(b *testing.B) {
 	for _, budget := range []int{256, 4096} {
 		b.Run(strconv.Itoa(budget), func(b *testing.B) {
@@ -205,14 +534,53 @@ func keySetOf(w *recentWindow, endpointID string) map[string]struct{} {
 	return keys
 }
 
+// snapshot returns a deep copy of pending prompts for endpointID without clearing.
+func (w *recentWindow) snapshot(endpointID string) [][]blockHash {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	buf := w.pending[endpointID]
+	if buf == nil {
+		return nil
+	}
+	live := make([][]blockHash, 0, len(buf.slots)-buf.start)
+	for _, slot := range buf.slots[buf.start:] {
+		if !withdrawnSlot(slot) {
+			live = append(live, uint64sToBlockHashes(slot.hashes))
+		}
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	return live
+}
+
+func copyPromptHashes(prompts [][]uint64) [][]uint64 {
+	if len(prompts) == 0 {
+		return nil
+	}
+	out := make([][]uint64, len(prompts))
+	for i, p := range prompts {
+		cp := make([]uint64, len(p))
+		copy(cp, p)
+		out[i] = cp
+	}
+	return out
+}
+
 // Guards the stored-prompt invariant documented on recentWindow.
 func TestRecentWindowNeverModifiesStoredPrompts(t *testing.T) {
 	w := newRecentWindow(12)
-	entries := make([][]blockHash, 6)
+	entries := make([][]uint64, 6)
 	for i := range entries {
 		entries[i] = w.record("ep", []blockHash{blockHash(10 * i), blockHash(10*i + 1)})
 	}
-	held := slices.Clone(w.pending["ep"].prompts[w.pending["ep"].start:])
+	buf := w.pending["ep"]
+	held := make([][]uint64, 0, len(buf.slots)-buf.start)
+	for _, slot := range buf.slots[buf.start:] {
+		if !slot.drop {
+			held = append(held, slot.hashes)
+		}
+	}
 	want := copyPromptHashes(held)
 
 	w.replace("ep", entries[2], []blockHash{70, 71, 72})

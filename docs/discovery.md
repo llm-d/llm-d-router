@@ -471,11 +471,18 @@ dataLayer:
         - pluginRef: precise-prefix-cache-producer
 ```
 
-The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
-socket is on another port sets `zmqPort`, which is used as the exact port.
-`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
-entry runs without snapshot and indexes live events only. `podLabelSelector`
+By default, the producer dials `tcp://<address>:<socketPort + rankIndex>`
+and adds `rankIndex` to `snapshotSocketPort` if configured. `podLabelSelector`
 filters endpoints by their `labels`.
+
+In multi-node SGLang deployments, rank numbering can restart on each node
+while KV-event publishers use global data-parallel ranks. Set
+`podDiscoveryConfig.grpcBasePort` to query `GetServerInfo` at
+`grpcBasePort + rankIndex` and use the reported global rank to offset the
+KV-event and snapshot ports. The default (`0`) disables gRPC discovery.
+
+An explicit `zmqPort` skips gRPC discovery and uses that exact port for
+live events only, without snapshots.
 
 ```yaml
 endpoints:
@@ -670,7 +677,15 @@ plugins:
       watchFile: true
 
   - name: kv-cache-scorer
-    type: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
 
   - name: random-picker
     type: random-picker

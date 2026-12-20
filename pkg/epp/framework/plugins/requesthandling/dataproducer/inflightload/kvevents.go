@@ -55,7 +55,7 @@ var _ kvevents.EventConsumer = (*InFlightLoadProducer)(nil)
 
 // pendingPrefill is a dispatched request whose prefill completion the producer
 // awaits from the KV events of the engines that decode it. It references the
-// request's prompt token slices and scheduling result and nothing else of the
+// request's prompt token slice and scheduling result and nothing else of the
 // request.
 type pendingPrefill struct {
 	requestID string
@@ -75,86 +75,38 @@ type pendingPrefill struct {
 	// blockSize == 1 cannot disambiguate repeated tokens or bigrams.
 	disaggregated bool
 
-	mu      sync.Mutex
-	prompts [][]uint32
-	done    []bool
+	prompt []uint32
 }
 
-// markStored records a store event for the request and reports whether its
-// prefill is complete: every prompt with at least one full block has had its
-// last full block stored, or, under the producer's own stamp, the engine
-// stored a block that belongs to no prompt. Such a block holds the prompt's
-// tail and generated tokens, which the engine produces only once it has read
-// the prompt; it is the signal for a prompt the engine already held in full
-// and stored nothing new for. A client-chosen stamp may be shared with other
-// requests, whose blocks must not complete this one. Prompts shorter than
-// the engine block store no prompt block; a request made only of such
-// prompts never completes from events. With a lookahead token (SGLang bigram
-// events), a block of blockSize cached positions spans blockSize+1 tokens
-// ending at *lookahead. Single-engine requests ignore events at blockSize 1 and
-// complete at StartOfStream, since per-chunk stores carry no token offset to
-// disambiguate repeated single-token or bigram pages.
+// markStored matches the final full block or, for a private stamp, a block
+// containing generated tokens. Bigram events include one lookahead token.
 func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *uint32) bool {
-	if blockSize <= 0 || len(tokens) < blockSize {
+	if blockSize <= 0 || len(tokens) < blockSize || (blockSize == 1 && !p.disaggregated) {
 		return false
 	}
-	if blockSize == 1 && !p.disaggregated {
-		return false
-	}
-	tail := tokens[len(tokens)-blockSize:]
-	minTokens := blockSize
+	end := len(p.prompt)
 	if lookahead != nil {
-		minTokens = blockSize + 1
+		end--
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	complete, hasFullBlock := true, false
-	for i, prompt := range p.prompts {
-		if len(prompt) < minTokens {
-			continue
-		}
-		hasFullBlock = true
-		if !p.done[i] {
-			if lookahead != nil {
-				end := (len(prompt) - 1) / blockSize * blockSize
-				p.done[i] = slices.Equal(prompt[end-blockSize:end], tail) && prompt[end] == *lookahead
-			} else {
-				end := len(prompt) / blockSize * blockSize
-				p.done[i] = slices.Equal(prompt[end-blockSize:end], tail)
-			}
-		}
-		if !p.done[i] {
-			complete = false
-		}
-	}
-	if !hasFullBlock {
+	if end < blockSize {
 		return false
 	}
-	if complete || !p.ownStamp {
-		return complete
+	end = end / blockSize * blockSize
+	tail := tokens[len(tokens)-blockSize:]
+	if slices.Equal(p.prompt[end-blockSize:end], tail) && (lookahead == nil || p.prompt[end] == *lookahead) {
+		return true
 	}
-	return !p.promptBlock(tail, blockSize, lookahead)
-}
-
-// promptBlock reports whether tail (and lookahead, when set) is one of the
-// prompts' full blocks.
-func (p *pendingPrefill) promptBlock(tail []uint32, blockSize int, lookahead *uint32) bool {
-	for _, prompt := range p.prompts {
-		if lookahead != nil {
-			for start := 0; start+blockSize < len(prompt); start += blockSize {
-				if slices.Equal(prompt[start:start+blockSize], tail) && prompt[start+blockSize] == *lookahead {
-					return true
-				}
-			}
-			continue
-		}
-		for start := 0; start+blockSize <= len(prompt); start += blockSize {
-			if slices.Equal(prompt[start:start+blockSize], tail) {
-				return true
-			}
+	if !p.ownStamp {
+		return false
+	}
+	// A client-supplied stamp may refer to other requests. Only a private
+	// stamp can identify generation from a block outside this prompt.
+	for start := 0; start < end; start += blockSize {
+		if slices.Equal(p.prompt[start:start+blockSize], tail) && (lookahead == nil || p.prompt[start+blockSize] == *lookahead) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // prefillWatch indexes pending requests by event endpoint and stamp, and by
@@ -337,19 +289,12 @@ func eventEndpoint(endpoint fwksched.Endpoint) string {
 func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksched.InferenceRequest,
 	result *fwksched.SchedulingResult, stamp string, ownStamp bool, targets map[string]fwksched.Endpoint,
 ) {
-	tokenized := request.Body.TokenizedRequest
-	if tokenized == nil {
-		return
-	}
 	pending := &pendingPrefill{
 		requestID: request.RequestID,
 		result:    result,
 		stamp:     stamp,
 		ownStamp:  ownStamp,
-		done:      make([]bool, len(tokenized.Prompts)),
-	}
-	for _, prompt := range tokenized.Prompts {
-		pending.prompts = append(pending.prompts, prompt.TokenIDs)
+		prompt:    request.Body.TokenizedRequest.Prompts[0].TokenIDs,
 	}
 	prefillProfile := result.PrefillProfileName
 	var prefillAddr string
@@ -383,7 +328,7 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 // ProcessEvents implements kvevents.EventConsumer. A store event stamped with
 // a watched request's session id on one of its endpoints completes the
 // request's prefill when it carries the prompt's last full block or, under
-// the producer's own stamp, a block beyond the prompt.
+// the producer's own stamp for a single prompt, a block beyond the prompt.
 func (p *InFlightLoadProducer) ProcessEvents(ctx context.Context, source kvevents.EventSource, batch kvevents.EventBatch) error {
 	for _, event := range batch.Events {
 		stored, ok := event.(*kvevents.BlockStoredEvent)

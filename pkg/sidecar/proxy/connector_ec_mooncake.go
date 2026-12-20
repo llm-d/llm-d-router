@@ -407,6 +407,7 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		}
 		// No items means there was no multimodal input, so no encoder ran.
 		if len(items) > 0 {
+			p2p.encodeRan = true
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 			rewritten, transfers, err := applyECMooncakeItems(body, items, apiType)
 			if err != nil {

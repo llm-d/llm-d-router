@@ -317,7 +317,7 @@ steps read and mutate. The load-bearing fields:
 | `RevisionDecisionID` | pipeline | EPP revision coordination across parallel and sequential phase requests |
 | `TokenIDs` | `render` | `conditional-decode`, `encode`, `prefill`, `decode` |
 | `MultimodalEntries` | `replace-media-urls` (seeded), `render` (enriched) | `encode`, `prefill`, `decode` |
-| `ECTransferParams` | `encode` (via the EC connector) | `prefill` |
+| `ECTransferParams` | `encode` (via the EC connector) | `prefill`, `decode` (when no prefill step runs) |
 | `KVTransferParams` | `prefill` (via the KV connector) | `decode` |
 | `PrefillCachedTokens` | `prefill` (from the prefill response `usage` block) | `decode` |
 | Downstream headers | `render`, `encode`, and `prefill` responses | later upstream requests |
@@ -348,6 +348,9 @@ that carries `remote_prefiller` as a decode request.
 A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
 `kv_cache_report_mode` from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`, so the coordinator drops those copies too.
+On native `vllm.Inference` gRPC routes, the coordinator also drops client-supplied
+`kv_hints` alongside `kv.kv_transfer_params`, `kv.ec_transfer_params`,
+`kv.kv_transfer_params_json`, and `kv.ec_transfer_params_json`.
 On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
 `/v1/responses`) the coordinator also drops `prompt_token_ids`,
 `prompt_render_fingerprint`, `render_fingerprint`, and `input_ids`, because a worker uses
@@ -407,8 +410,8 @@ on `vllm.Inference`, and as `bootstrap_host`, `bootstrap_port`, `bootstrap_room`
 `routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`. With
 `forward_prompt_token_ids`, a request also carries
 `kv_transfer_params.prompt_token_ids`. By default, an EPP treats each caller as
-an external client and drops these fields (along with `kv.kv_transfer_params_json`
-and `kv.ec_transfer_params_json` on `vllm.Inference`).
+an external client and drops these fields (along with `kv.kv_transfer_params_json`,
+`kv.ec_transfer_params_json`, and `kv_hints` on `vllm.Inference`).
 
 Configure a shared HMAC-SHA256 secret on both components so the EPP preserves
 Coordinator-written fields while continuing to sanitize direct client requests
@@ -669,6 +672,7 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-sglang` | `sglang` | SGLang bootstrap: `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, and optional `disagg_prefill_dp_rank`. |
 | `kv-shared-storage` | `shared-storage` | Shared filesystem / object store: prefill writes KV, decode reads it; no transfer descriptor on the wire. |
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
+| `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods defaults to 8998 and can be
 overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. Under
@@ -740,11 +744,11 @@ decode request. See the
 and the [header copy README](../pkg/epp/framework/plugins/requesthandling/responsereceived/headercopy/README.md).
 
 EC connector protocols ([pkg/coordinator/connectors/ec/](../pkg/coordinator/connectors/ec/)) ship encoder
-embeddings from encode pods to the prefill pod:
+embeddings from encode pods to the prefill pod (or decode pod when no prefill step runs):
 
 | Connector | llm-d-router sidecar equivalent | Protocol |
 | :---- | :---- | :---- |
-| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request. |
+| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. |
 | `ec-shared-storage` | `ec-example` | Encoder writes embeddings to shared storage keyed by `mm_hash`; the prefill pod reads them back; no descriptor on the wire. |
 
 The KV and EC selections are independent. The exact request and response bodies for each
@@ -754,14 +758,35 @@ On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-st
 `kv-offloading`, `ec-nixl`, and `ec-shared-storage`. Wire helpers in
 [pkg/common/grpc/vllm/vllmwire](../pkg/common/grpc/vllm/vllmwire) drop client
 `kv_transfer_params` and `ec_transfer_params` and preserve `cache_salt` and
-`bypass_prefix_cache`. The coordinator sends full `media` items (`MediaAll`) on `encode`,
-on `conditional-decode` probes, and on `prefill` and `decode` when `encode` does not run.
-It sends metadata-only `media` items (`MediaMetadataOnly`) on `prefill` after `encode` and
-strips all `media` items (`MediaNone`) on `decode` when both `encode` and `prefill` ran. Both
-`encode` and `prefill` call unary `Generate` with `max_new_tokens=1` and
-`min_new_tokens=0` and read transfer descriptors from `FinishInfo`. When prefill reports
-cached tokens, the coordinator overwrites `FinishInfo.num_cached_tokens` on the terminal
-decode frame.
+`bypass_prefix_cache`. Both `encode` and `prefill` call unary `Generate` with
+`max_new_tokens=1` and `min_new_tokens=0` and read transfer descriptors from
+`FinishInfo`. When prefill reports cached tokens, the coordinator overwrites
+`FinishInfo.num_cached_tokens` on the terminal decode frame.
+
+`encode` receives the client prompt and full media and requests the prepared
+prompt: expanded `PromptInfo.token_ids` and `PromptInfo.media` with CPU-only
+kwargs. When the encoder returns both, `prefill` and `decode` receive them
+without `media_io_kwargs`, except as listed below. Otherwise they receive the
+client prompt and full media. Each fallback logs at `V(DEFAULT)`.
+
+- The leg that loads the encoder cache (`prefill`, or `decode` without
+  prefill) falls back with `ec-nixl` when a media item has no descriptor under
+  its `features.identifier`, and still sends the descriptors it has.
+- After prefill, `decode` loads KV and never receives `ec_transfer_params`.
+  With `kv-shared-storage` and `kv-offloading`, which transfer whole blocks
+  only and leave the prompt tail for decode to compute, it receives the client
+  prompt and full media. With `kv-nixl`, whose remote blocks cover the whole
+  prompt, it receives the prepared prompt and falls back when prefill returns
+  no `remote_block_ids` or when the last prompt token, which decode
+  recomputes, is a media embedding position.
+
+Decode workers started with `--language-model-only --enable-mm-embeds` reject
+full media, so every fallback above fails on them. Behind `prefill` they need
+`kv-nixl`. `conditional-decode` sends full media and must not run ahead of
+`encode` for such pools. The coordinator chooses the prepared prompt from the
+`encode` response alone, so `prefill` and `decode` workers must run a vLLM
+version at least as new as the `encode` workers; during an upgrade, upgrade
+them before `encode`.
 
 ### Cross-phase metadata
 
@@ -771,7 +796,7 @@ State produced by one phase and consumed by a later one is carried on the
 | Produced by | Field | Consumed by |
 | :---- | :---- | :---- |
 | `render` | `TokenIDs`, multimodal hashes/placeholders | encode, prefill, decode (EPP uses token IDs for prefix matching) |
-| `encode` | `ECTransferParams` (merged per `mm_hash`) | prefill |
+| `encode` | `ECTransferParams` (merged per `mm_hash`) | prefill, decode (when no prefill step runs) |
 | `prefill` | `KVTransferParams` (from the response body), `PrefillCachedTokens` (from its `usage` block) | decode |
 
 A decode worker counts the KV blocks transferred from prefill as prompt-cache hits
@@ -1001,7 +1026,7 @@ ecConn, err := ec.Build(ecName) // ecName from params[ParamECConnector]
 - `kv.Connector` ([pkg/coordinator/connectors/kv/kv.go](../pkg/coordinator/connectors/kv/kv.go)) shapes the
   `kv_transfer_params` written into the prefill and decode request bodies.
 - `ec.Connector` ([pkg/coordinator/connectors/ec/ec.go](../pkg/coordinator/connectors/ec/ec.go)) merges encode
-  responses and shapes `ec_transfer_params` for prefill.
+  responses and shapes `ec_transfer_params` for prefill (or decode when no prefill step runs).
 
 To add a connector protocol, add a name constant and a case in the relevant `Build`
 switch; the decode/prefill/encode steps pick it up by name with no further change.
@@ -1045,6 +1070,7 @@ pipeline:             # connector defaults, force-stream settings + ordered step
   force_stream: false                   # decode and conditional-decode; see coordinator.yaml
   force_stream_buffer_size: 1GiB
   force_stream_max_request_size: 256KiB
+  force_stream_delivery: buffered
   steps:
     - type: <step-type>
       params: { ... }
@@ -1052,6 +1078,14 @@ pipeline:             # connector defaults, force-stream settings + ordered step
 
 `pipeline.steps` is an ordered list. Steps run top to bottom, exactly as written. The
 order in the file is the execution order; there is no implicit reordering.
+
+With `steps: []` and no `server.loopback`, the coordinator registers no inference or
+gRPC route. Every request except `/healthz` and `/readyz` goes to the
+[passthrough](api-routing.md#client-http-paths), which applies the client path allowlist and
+the gRPC method allowlist (`server.grpc_allowed_methods`). The gRPC inference methods
+(`/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream`,
+`/sglang.api.v1.SglangService/Generate`) are not in the default allowlist, so a gRPC
+deployment must list them there.
 
 ### Environment overrides
 
@@ -1068,7 +1102,7 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 | Key | Values | Default |
 | :---- | :---- | :---- |
-| `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading` | `kv-shared-storage` |
+| `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading`, `kv-none` | `kv-shared-storage` |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
@@ -1203,7 +1237,7 @@ adds load, so use a small value.
 | `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
 | `encode` | Parallel fan-out, one request per multimodal entry; merge EC descriptors. | `max_parallel`, `worker_format`, `ec_connector` |
 | `prefill` | Single prefill call with tokens + EC/KV hints; capture `kv_transfer_params`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `worker_format`, `kv_connector`, `ec_connector`, `forward_prompt_token_ids` |
-| `decode` | Stream the final completion to the client. With `pipeline.force_stream`, a non-streaming request is streamed upstream and reassembled into one reply. Checks that the worker's prompt token count matches the rendered one (`prompt_token_parity`). Optionally sends the rendered token IDs in `kv_transfer_params.prompt_token_ids` so the worker skips tokenization (`forward_prompt_token_ids`). | `kv_connector`, `prompt_token_parity`, `forward_prompt_token_ids` |
+| `decode` | Stream the final completion to the client. With `pipeline.force_stream`, a non-streaming request is streamed upstream and reassembled into one reply. Checks that the worker's prompt token count matches the rendered one (`prompt_token_parity`). Optionally sends the rendered token IDs in `kv_transfer_params.prompt_token_ids` so the worker skips tokenization (`forward_prompt_token_ids`). | `kv_connector`, `ec_connector`, `prompt_token_parity`, `forward_prompt_token_ids` |
 | `omni-stage` | Drive one stage of a multi-stage Omni pipeline via `POST /v1/run` over the gateway (`x-llm-d-epp-profile`); stage 0 sends the request body and later stages thread the `stage_input` handoff token until a stage returns the final output. | `stage_id` (required), `profile` (required), `terminal` |
 
 Parameter semantics and defaults are documented inline in

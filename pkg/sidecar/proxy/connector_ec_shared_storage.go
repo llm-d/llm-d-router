@@ -88,6 +88,7 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 		if total > 0 {
+			p2p.encodeRan = true
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 		}
 	}

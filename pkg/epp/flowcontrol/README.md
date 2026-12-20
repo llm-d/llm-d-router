@@ -61,7 +61,11 @@ Tuning knobs, all under the `flowControl:` config section:
 
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
-  behavior for sheddable traffic).
+  behavior for sheddable traffic). An unset `maxRequests` (per band, or `flowControl.maxRequests`
+  globally) follows the pool's live intake request capacity reported by the saturation detector,
+  recomputed each dispatch cycle, so the allowance tracks replicas and per-pod engine limits with no
+  restart; without a reported capacity the static defaults apply (5000 per band, unlimited global).
+  An explicitly configured value is authoritative.
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
   exact boundary; aggregate band and global limits still apply. Dispatch and cleanup release queue
@@ -85,7 +89,9 @@ Tuning knobs, all under the `flowControl:` config section:
   `EvictedNoEndpoints` and returns 503 rather than 429. Which budget applies is
   re-evaluated while a request is queued, so a pool that scales up moves its queued requests onto
   `defaultRequestTTL`. A long budget only helps if the caller waits, so pair it with a gateway request
-  timeout at least as long.
+  timeout at least as long. In a pool split by role, a stage listed in the `requiredStages` parameter
+  of [`max-saturation-detector`](../framework/plugins/flowcontrol/saturationdetector/composite/README.md)
+  that has no endpoints is handled as a pool with no endpoints.
 * The priority-holdback usage-limit policy — a gating knob, not a shedding one. It lowers the
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via
@@ -144,8 +150,8 @@ queue up to N times each limit.
 A replica dispatches queued requests while pool saturation, as reported by the saturation detector,
 is below the band's usage limit. `utilization-detector` reads model-server metrics, which count
 requests from every replica but lag by the scrape interval. Its
-[scrape-lag compensation](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
-counts other replicas' requests only through a synced in-flight load producer.
+[scrape-lag compensation and projected KV cache growth](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
+count other replicas' requests only through a synced in-flight load producer.
 `concurrency-detector` reads the in-flight load tracked by the producer named in its
 `inFlightLoadProducerName`:
 

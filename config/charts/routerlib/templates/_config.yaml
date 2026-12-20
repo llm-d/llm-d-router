@@ -1,5 +1,13 @@
 {{- define "llm-d-epp.config" -}}
-{{ include "llm-d-epp.router-config" (dict "root" .) }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- $startupRevision := "" -}}
+{{- if .Values.router.epp.watchConfigFile -}}
+  {{- $startupRevision = include "llm-d-epp.startup-config-revision" . -}}
+{{- end -}}
+{{ include "llm-d-epp.router-config" (dict "root" . "startupRevision" $startupRevision) }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- end -}}
+
+{{- define "llm-d-epp.startup-config-revision" -}}
+{{- include "llm-d-epp.router-config-map" (dict "root" . "checksum" true) | sha256sum -}}
 {{- end -}}
 
 {{/*
@@ -56,8 +64,24 @@ grpcAllowedMethods:
     apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
-    - type: queue-scorer
-    - type: kv-cache-utilization-scorer
+    - name: queue-scorer
+      type: endpoint-attribute-scorer
+      parameters:
+        attributeKey: WaitingQueueSize
+        algorithm:
+          type: linear_lower_is_better
+          normalization:
+            adaptiveRange: {}
+    - name: kv-cache-utilization-scorer
+      type: endpoint-attribute-scorer
+      parameters:
+        attributeKey: KVCacheUsagePercent
+        algorithm:
+          type: linear_lower_is_better
+          normalization:
+            fixedRange:
+              min: 0
+              max: 1
     - type: prefix-cache-scorer
     - type: metrics-data-source
       parameters:
@@ -192,7 +216,7 @@ grpcAllowedMethods:
 {{- end -}}
 {{- end -}}
 
-{{- define "llm-d-epp.router-config" -}}
+{{- define "llm-d-epp.router-config-map" -}}
 {{- with .root -}}
 apiVersion: v1
 kind: ConfigMap
@@ -228,12 +252,21 @@ data:
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica }}
+  {{- if $.startupRevision }}
+    {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
+  {{- end }}
+  {{- if or $sharedPlugins $crossReplica $.startupRevision }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}
 {{- $data }}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-epp.router-config" -}}
+{{ include "llm-d-epp.router-config-map" . }}
 ---
+{{- with .root -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
 {{- if and $proxy.enabled $proxy.configMap }}
 apiVersion: v1

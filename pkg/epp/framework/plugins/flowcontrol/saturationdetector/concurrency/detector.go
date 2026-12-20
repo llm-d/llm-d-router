@@ -39,6 +39,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -72,6 +73,7 @@ var (
 	_ fwksched.Filter                        = &detector{}
 	_ flowcontrol.SaturationDetector         = &detector{}
 	_ flowcontrol.DispatchReservationTracker = &detector{}
+	_ flowcontrol.EndpointCapacityReporter   = &detector{}
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 )
@@ -80,12 +82,17 @@ var (
 type detector struct {
 	config                       config
 	typedName                    fwkplugin.TypedName
+	logger                       logr.Logger
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
+	engineCapacityDataKey        fwkplugin.DataKey
 	dispatchReservations         sync.Map
 	pendingDispatches            atomic.Int64
 	peers                        atomic.Pointer[peerSource]
 	handle                       fwkplugin.Handle
+	// warnedConfigFallback records that the built-in-default fallback has already been
+	// logged, so the warning is emitted once per detector.
+	warnedConfigFallback atomic.Bool
 }
 
 type peerSource struct{ flowcontrol.PeerDemand }
@@ -104,7 +111,8 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 		"maxTokenConcurrency", cfg.maxTokenConcurrency,
 		"headroom", cfg.headroom,
 		"failOpen", !cfg.failClosed,
-		"endpointOverrides", len(cfg.endpointOverrides))
+		"endpointOverrides", len(cfg.endpointOverrides),
+		"engineCapacityExtractorName", cfg.engineCapacityExtractorName)
 
 	if cfg.headroom > 1.0 {
 		pluginLogger.Info("Unusually high headroom configured; verify value is a fraction, not a percentage",
@@ -124,8 +132,10 @@ func newDetector(name string, cfg config, logger logr.Logger) *detector {
 	return &detector{
 		config:                       cfg,
 		typedName:                    typedName,
+		logger:                       pluginLogger,
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
 		uncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(cfg.inFlightLoadProducerName),
+		engineCapacityDataKey:        attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(cfg.engineCapacityExtractorName),
 	}
 }
 
@@ -143,21 +153,93 @@ func (d *detector) Consumes() fwkplugin.DataDependencies {
 	}
 	return fwkplugin.DataDependencies{
 		Required: required,
+		// The engine capacity attribute exists only when an engine-capacity-extractor is
+		// configured; without it every endpoint resolves to the configured capacity.
+		Optional: map[fwkplugin.DataKey]any{
+			d.engineCapacityDataKey: attrenginecapacity.EngineCapacity{},
+		},
 	}
 }
 
-// capacityFor returns the request and token capacity of an endpoint: the first endpoint
-// override whose selector matches the endpoint's labels, or the pool-level values.
-func (d *detector) capacityFor(meta *datalayer.EndpointMetadata) (requests, tokens int64) {
+// capacityFor returns the request and token capacity of an endpoint and the source each
+// limit resolved from. Each limit follows the same resolution chain: a matching endpoint
+// override entry that sets the limit, else the operator-configured pool-level value, else
+// the engine-derived value from the endpoint's EngineCapacity attribute, else the built-in
+// default. Leaving maxConcurrency and maxTokenConcurrency unset makes the engine-derived
+// value authoritative for endpoints whose engine limits are discoverable.
+func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer.AttributeMap) (requests, tokens int64, reqSource, tokSource flowcontrol.CapacitySource) {
+	var override *endpointOverride
 	if meta != nil && len(d.config.endpointOverrides) > 0 {
 		set := labels.Set(meta.Labels)
-		for _, o := range d.config.endpointOverrides {
-			if o.selector.Matches(set) {
-				return o.maxConcurrency, o.maxTokenConcurrency
+		for i := range d.config.endpointOverrides {
+			if d.config.endpointOverrides[i].selector.Matches(set) {
+				override = &d.config.endpointOverrides[i]
+				break
 			}
 		}
 	}
-	return d.config.maxConcurrency, d.config.maxTokenConcurrency
+
+	var engine *attrenginecapacity.EngineCapacity
+	if attrs != nil {
+		if val, ok := attrs.Get(d.engineCapacityDataKey); ok {
+			engine, _ = val.(*attrenginecapacity.EngineCapacity)
+		}
+	}
+
+	var overrideSeqs, overrideTokens *int64
+	if override != nil {
+		overrideSeqs, overrideTokens = override.maxConcurrency, override.maxTokenConcurrency
+	}
+	// Engine-derived capacity applies to the request limit only.
+	var engineSeqs *int64
+	if engine != nil {
+		engineSeqs = engine.MaxNumSeqs
+	}
+	requests, reqSource = resolveLimit(overrideSeqs, d.config.explicitMaxConcurrency, engineSeqs, d.config.maxConcurrency)
+	tokens, tokSource = resolveLimit(overrideTokens, d.config.explicitMaxTokenConcurrency, nil, d.config.maxTokenConcurrency)
+
+	// A limit that resolved from the built-in default means neither an override nor the
+	// operator configured it.
+	d.warnConfigFallback(meta,
+		overrideSeqs == nil && d.config.explicitMaxConcurrency == nil && engineSeqs == nil,
+		overrideTokens == nil && d.config.explicitMaxTokenConcurrency == nil,
+		requests, tokens)
+	return requests, tokens, reqSource, tokSource
+}
+
+// warnConfigFallback logs one warning the first time a limit the active mode evaluates resolves
+// from the built-in default, naming the endpoint that triggered it.
+func (d *detector) warnConfigFallback(meta *datalayer.EndpointMetadata, reqDefaulted, tokDefaulted bool, requests, tokens int64) {
+	reqFallback := d.config.mode != modeTokens && reqDefaulted
+	tokFallback := d.config.mode != modeRequests && tokDefaulted
+	if (!reqFallback && !tokFallback) || meta == nil {
+		return
+	}
+	if !d.warnedConfigFallback.CompareAndSwap(false, true) {
+		return
+	}
+	d.logger.V(logutil.DEFAULT).Info(
+		"Endpoint capacity resolved from the built-in default; no override matched, no capacity was configured, and the engine's limits are unknown",
+		"endpoint", meta.ID.String(),
+		"maxConcurrency", requests,
+		"maxTokenConcurrency", tokens,
+	)
+}
+
+// resolveLimit applies the capacity resolution chain to one limit: the matching override
+// entry's value when it sets the limit, else the operator-configured pool-level value, else
+// the engine-derived value, else the built-in default.
+func resolveLimit(override, explicit, engine *int64, poolDefault int64) (int64, flowcontrol.CapacitySource) {
+	switch {
+	case override != nil:
+		return *override, flowcontrol.CapacitySourceOverride
+	case explicit != nil:
+		return *explicit, flowcontrol.CapacitySourceConfig
+	case engine != nil:
+		return *engine, flowcontrol.CapacitySourceEngine
+	default:
+		return poolDefault, flowcontrol.CapacitySourceDefault
+	}
 }
 
 func (d *detector) getLoad(m datalayer.AttributeMap) *attrconcurrency.InFlightLoad {
@@ -273,7 +355,7 @@ func (d *detector) Saturation(ctx context.Context, endpoints []datalayer.Endpoin
 
 		endpointCount++
 		meta := e.GetMetadata()
-		reqCap, tokCap := d.capacityFor(meta)
+		reqCap, tokCap, _, _ := d.capacityFor(meta, e.GetAttributes())
 		reqCapacity += reqCap
 		tokCapacity += tokCap
 
@@ -333,6 +415,35 @@ func (d *detector) recordCapacity(stage string, reqCapacity, tokCapacity int64) 
 	}
 }
 
+// EndpointCapacity implements flowcontrol.EndpointCapacityReporter: the sum of the resolved
+// request and token capacity of the given endpoints, bucketed by the source each limit
+// resolved from. Every source is present in the returned maps, so consumers can record a
+// zero for a source no endpoint resolved from. The engine source can only be nonzero for the
+// request unit: the token limit never resolves from the engine.
+func (d *detector) EndpointCapacity(endpoints []datalayer.Endpoint) (map[flowcontrol.CapacitySource]int64, map[flowcontrol.CapacitySource]int64) {
+	requests := newCapacityBySource()
+	tokens := newCapacityBySource()
+	for _, e := range endpoints {
+		if e == nil {
+			continue
+		}
+		reqCap, tokCap, reqSource, tokSource := d.capacityFor(e.GetMetadata(), e.GetAttributes())
+		requests[reqSource] += reqCap
+		tokens[tokSource] += tokCap
+	}
+	return requests, tokens
+}
+
+// newCapacityBySource returns a map with every capacity source present at zero.
+func newCapacityBySource() map[flowcontrol.CapacitySource]int64 {
+	return map[flowcontrol.CapacitySource]int64{
+		flowcontrol.CapacitySourceOverride: 0,
+		flowcontrol.CapacitySourceEngine:   0,
+		flowcontrol.CapacitySourceConfig:   0,
+		flowcontrol.CapacitySourceDefault:  0,
+	}
+}
+
 // ratio computes inflight/capacity, failing closed (1.0) when capacity is zero.
 func ratio(inflight, capacity int64) float64 {
 	if capacity == 0 {
@@ -363,7 +474,7 @@ func (d *detector) Filter(
 		if e == nil {
 			continue
 		}
-		reqCap, tokCap := d.capacityFor(e.GetMetadata())
+		reqCap, tokCap, _, _ := d.capacityFor(e.GetMetadata(), e)
 		reqLimit := burstLimit(reqCap, d.config.headroom)
 		tokLimit := burstLimit(tokCap, d.config.headroom)
 		load := d.getLoad(e)

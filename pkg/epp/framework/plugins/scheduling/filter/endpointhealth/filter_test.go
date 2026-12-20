@@ -1361,3 +1361,11 @@ func TestEndpointAddressIs(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpointHealthFilter_ResponseBodyEndOfStreamOnly(t *testing.T) {
+	defaultFilter, _ := newTestFilter(t, parameters{})
+	assert.True(t, defaultFilter.ResponseBodyEndOfStreamOnly())
+
+	stallFilter, _ := newTestFilter(t, parameters{StallDuration: durationPtr(time.Second)})
+	assert.False(t, stallFilter.ResponseBodyEndOfStreamOnly())
+}
