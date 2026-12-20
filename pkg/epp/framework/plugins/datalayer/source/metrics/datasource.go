@@ -139,7 +139,7 @@ func MetricsDataSourceFactory(name string, parameters *json.Decoder, handle fwkp
 		opts = append(opts, http.WithPortOverride(*cfg.Port))
 	}
 
-	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam, nil)
+	parser, observer, queryOpts := newMetricsPipeline(cfg.Families, cfg.FilterByQueryParam)
 	opts = append(opts, observer)
 	opts = append(opts, queryOpts...)
 
@@ -171,14 +171,10 @@ type FamilyReader interface {
 	MetricFamilies() []string
 }
 
-// NewFilteringParser returns a parser and an HTTP source option that binds it to
-// the extractors' declared families. When no families are declared or an extractor
-// lacks FamilyReader, parseAll handles the response, including its size limit.
-func NewFilteringParser(parseAll func(io.Reader) (PrometheusMetricMap, error)) (
-	func(io.Reader) (PrometheusMetricMap, error), http.Option,
-) {
-	parser, observer, _ := newMetricsPipeline(nil, false, parseAll)
-	return parser, observer
+// NewFilteringParser returns a parser and an HTTP source option that filters
+// scrapes to the metric families declared by the bound extractors.
+func NewFilteringParser() (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
+	return newMetricsParser(nil)
 }
 
 // newMetricsParser returns the source's parser and the option that feeds it the bound
@@ -186,15 +182,13 @@ func NewFilteringParser(parseAll func(io.Reader) (PrometheusMetricMap, error)) (
 // Without configured families, it parses the whole response while any bound extractor is not a
 // FamilyReader. The parser reads at most maxResponseBytes from a response.
 func newMetricsParser(families []string) (func(io.Reader) (PrometheusMetricMap, error), http.Option) {
-	parser, observer, _ := newMetricsPipeline(families, false, nil)
+	parser, observer, _ := newMetricsPipeline(families, false)
 	return parser, observer
 }
 
 // newMetricsPipeline constructs the streaming family parser, extractor observer,
 // and optional Prometheus `name[]` query parameter options.
-func newMetricsPipeline(families []string, filterByQueryParam bool, parseAll func(io.Reader) (PrometheusMetricMap, error)) (
-	func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option,
-) {
+func newMetricsPipeline(families []string, filterByQueryParam bool) (func(io.Reader) (PrometheusMetricMap, error), http.Option, []http.Option) {
 	var (
 		filter       atomic.Pointer[familyFilter]
 		encodedQuery atomic.Pointer[string]
@@ -227,14 +221,11 @@ func newMetricsPipeline(families []string, filterByQueryParam bool, parseAll fun
 	updateQueryParams()
 
 	parser := func(data io.Reader) (PrometheusMetricMap, error) {
-		f := filter.Load()
-		if f == nil {
-			if parseAll != nil {
-				return parseAll(data)
-			}
-			f = whole
+		data = io.LimitReader(data, maxResponseBytes)
+		if f := filter.Load(); f != nil {
+			return f.parse(data)
 		}
-		return f.parse(io.LimitReader(data, maxResponseBytes))
+		return whole.parse(data)
 	}
 	// AppendExtractor serializes the observer calls.
 	observer := func(ext fwkplugin.Plugin) {
