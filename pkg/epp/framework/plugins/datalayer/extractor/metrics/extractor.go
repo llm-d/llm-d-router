@@ -363,7 +363,7 @@ func (ext *Extractor) logSkippedOptionalMetric(
 				if md := ep.GetMetadata(); md != nil {
 					endpointID = md.ID.String()
 				}
-				defaultLog.Info("Optional metric not extracted; suppressing further logs for this spec",
+				defaultLog.Info("Optional metric not extracted; suppressing further logs at this verbosity for this spec",
 					"engine", engineType,
 					"endpoint", endpointID,
 					"field", field,

@@ -396,23 +396,17 @@ func lowerReplicaRank(a, b [3]int) bool {
 	return false
 }
 
-// maxValue returns the largest positive integer value across the series
+// maxValueReason returns the largest positive integer value across the series
 // matching Spec, read from the gauge or counter value or, when labelName is
 // set, from that label. A pod running several engines reports one series per
 // engine, and each series is one engine's value. Series whose value is
 // missing, non-numeric (vLLM writes "None" for a capacity it cannot compute),
 // or not positive are skipped. ok is false when no series qualifies, and when
 // any matching series is NaN, infinite, or beyond the int range: the largest
-// of the remaining series can be lower than the true maximum.
-func (spec *Spec) maxValue(families sourcemetrics.PrometheusMetricMap, labelName string, rank rankFilter) (value int, ok bool) {
-	value, ok, _ = spec.maxValueReason(families, labelName, rank)
-	return value, ok
-}
-
-// maxValueReason behaves like maxValue and also returns a non-nil skipErr when
-// extraction is skipped due to an absent family, unmatched series, missing
-// labelName, or non-finite/out-of-range value. Healthy zero or "None" values
-// on a matched series return skipErr == nil.
+// of the remaining series can be lower than the true maximum. skipErr is
+// non-nil when extraction is skipped due to an absent family, unmatched series,
+// missing labelName, or non-finite/out-of-range value; healthy zero or "None"
+// values on a matched series return skipErr == nil.
 func (spec *Spec) maxValueReason(families sourcemetrics.PrometheusMetricMap, labelName string, rank rankFilter) (value int, ok bool, skipErr error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
@@ -460,17 +454,11 @@ func (spec *Spec) maxValueReason(families sourcemetrics.PrometheusMetricMap, lab
 	return value, ok, nil
 }
 
-// hasPositiveValue reports whether a series matching Spec has a value above
-// zero. A family that is absent or has no matching series has none. ok is
-// false when a matching series is NaN or infinite.
-func (spec *Spec) hasPositiveValue(families sourcemetrics.PrometheusMetricMap, rank rankFilter) (detected, ok bool) {
-	detected, ok, _ = spec.hasPositiveValueReason(families, rank)
-	return detected, ok
-}
-
-// hasPositiveValueReason behaves like hasPositiveValue and also returns a
-// non-nil skipErr when the family is absent, no series matches, or a matched
-// series is non-finite. Healthy zero series return skipErr == nil.
+// hasPositiveValueReason reports whether a series matching Spec has a value
+// above zero. A family that is absent or has no matching series has none. ok
+// is false when a matching series is NaN or infinite. skipErr is non-nil when
+// the family is absent, no series matches, or a matched series is non-finite;
+// healthy zero series return skipErr == nil.
 func (spec *Spec) hasPositiveValueReason(families sourcemetrics.PrometheusMetricMap, rank rankFilter) (detected, ok bool, skipErr error) {
 	family, err := extractFamily(spec, families)
 	if err != nil {
