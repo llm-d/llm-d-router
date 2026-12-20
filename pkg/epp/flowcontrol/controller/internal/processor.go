@@ -70,6 +70,10 @@ const (
 	dispatchStepDispatched
 )
 
+// idleDispatchInterval is the dispatch timer interval used while the queues hold
+// nothing to dispatch. A queue that holds work keeps the 1 ms interval.
+const idleDispatchInterval = 100 * time.Millisecond
+
 // ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
 var ErrProcessorBusy = errors.New("processor is busy")
@@ -140,6 +144,11 @@ type Processor struct {
 	// drain estimates per-band and global contended drain intervals to project Retry-After hints on
 	// queue-capacity rejections. Only accessed from the Run goroutine.
 	drain *drainEstimator
+
+	// queued reports whether the most recent dispatch cycle left work in a queue. The Run
+	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
+	// Only accessed from the Run goroutine.
+	queued bool
 
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
@@ -269,9 +278,31 @@ func (p *Processor) Run(ctx context.Context) {
 	p.wg.Add(1)
 	go p.runCleanupSweep(ctx)
 
-	// Create a ticker for periodic dispatch attempts to avoid tight loops
-	dispatchTicker := p.clock.NewTicker(time.Millisecond)
-	defer dispatchTicker.Stop()
+	// A reset timer avoids waking the Run goroutine 1,000 times a second for an idle pool. While the
+	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
+	// 100 endpoints that is 6.8 KB and 25 allocs per cycle (BenchmarkDispatchCycleIdle). A new item
+	// still dispatches immediately through the enqueue case below, and a queue that holds work keeps
+	// the 1 ms interval.
+	dispatchInterval := time.Millisecond
+	dispatchTimer := p.clock.NewTimer(dispatchInterval)
+	defer dispatchTimer.Stop()
+
+	nextDispatchInterval := func() time.Duration {
+		if p.queued {
+			return time.Millisecond
+		}
+		return idleDispatchInterval
+	}
+	resetDispatchTimer := func(interval time.Duration) {
+		if !dispatchTimer.Stop() {
+			select {
+			case <-dispatchTimer.C():
+			default:
+			}
+		}
+		dispatchInterval = interval
+		dispatchTimer.Reset(interval)
+	}
 
 	var gcCh <-chan time.Time
 	var priorityBandUpdateCh <-chan map[int]struct{}
@@ -289,8 +320,8 @@ func (p *Processor) Run(ctx context.Context) {
 	//     loop will drain all queues and exit. This is the primary exit condition.
 	//  2. New Item Arrival: If an item is available on `enqueueChan`, it will be processed. This ensures that the
 	//     processor is responsive to new work.
-	//  3. Dispatch Ticker: Periodically triggers a dispatch cycle to attempt to dispatch items from existing queues,
-	//     ensuring that queued work is processed even when no new items arrive.
+	//  3. Dispatch Timer: Periodically triggers a dispatch cycle to attempt to dispatch items from existing queues,
+	//     resetting to the idle interval when a cycle leaves no work queued.
 	//  4. Priority Band Updates: Applies control-plane priority band topology changes.
 	//  5. Registry GC: Periodically garbage-collects idle flows and priority bands.
 	for {
@@ -312,12 +343,19 @@ func (p *Processor) Run(ctx context.Context) {
 			}
 			p.enqueue(item)
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
-		case <-dispatchTicker.C():
+			// Re-arm only when the target interval changes. Stopping and re-arming on every
+			// arrival would keep the timer from ever firing while arrivals come faster than
+			// its interval, starving drainBurst and the periodic retry of held work.
+			if want := nextDispatchInterval(); want != dispatchInterval {
+				resetDispatchTimer(want)
+			}
+		case <-dispatchTimer.C():
 			if p.burstDrain {
 				p.drainBurst(ctx)
 			} else {
 				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
 			}
+			resetDispatchTimer(nextDispatchInterval())
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -674,7 +712,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	defer func() {
-		p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
@@ -701,6 +739,8 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
 		if saturation >= ceilings[i] {
+			// A gated band may still hold queued work behind the gate; syncBusy
+			// reads queue occupancy after the cycle.
 			continue
 		}
 
