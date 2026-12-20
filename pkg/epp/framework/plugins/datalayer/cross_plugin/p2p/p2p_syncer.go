@@ -393,12 +393,15 @@ func (l peerListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
+		peers := l.syncer.peerAddrs.Load()
 		addr, _ := conn.RemoteAddr().(*net.TCPAddr)
-		if addr != nil && l.syncer.isPeerAddress(addr.AddrPort().Addr().Unmap()) {
-			return conn, nil
+		if addr != nil && peers != nil {
+			if _, ok := (*peers)[addr.AddrPort().Addr().Unmap()]; ok {
+				return conn, nil
+			}
 		}
 		// Refusals before the first reconcile are expected and not logged.
-		if l.syncer.peerAddrs.Load() != nil {
+		if peers != nil {
 			l.syncer.refusedLog.Do(func() {
 				ctrl.LoggerFrom(l.syncer.ctx).Info("p2p-syncer: closed an incoming connection from an address outside the peer set; "+
 					"expected while a replica starts or is not Ready; if it persists for Ready EPP replicas, see the acceptAnyAddress parameter", "remote", conn.RemoteAddr().String())
@@ -406,15 +409,6 @@ func (l peerListener) Accept() (net.Conn, error) {
 		}
 		_ = conn.Close()
 	}
-}
-
-func (s *P2PSyncer) isPeerAddress(addr netip.Addr) bool {
-	peers := s.peerAddrs.Load()
-	if peers == nil {
-		return false
-	}
-	_, ok := (*peers)[addr]
-	return ok
 }
 
 func (s *P2PSyncer) TypedName() fwkplugin.TypedName {
@@ -853,18 +847,22 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 		return
 	}
 	desired := make(map[types.NamespacedName]string)
-	peerAddrs := make(map[netip.Addr]struct{})
+	// Only peerListener reads peerAddrs, and Start omits it when acceptAnyAddress is set.
+	var peerAddrs map[netip.Addr]struct{}
+	if !s.acceptAnyAddress {
+		peerAddrs = make(map[netip.Addr]struct{})
+	}
 	for _, peer := range (*source).Peers() {
 		port := peer.Port
 		if port == "" {
 			port = s.port
 		}
 		desired[peer.ID] = net.JoinHostPort(peer.Address, port)
+		if s.acceptAnyAddress {
+			continue
+		}
 		addr, err := netip.ParseAddr(peer.Address)
 		if err != nil {
-			if s.acceptAnyAddress {
-				continue
-			}
 			s.addressLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer address is not an IP; connections from this peer are refused",
 					"peer", peer.ID.String(), "address", peer.Address)
@@ -873,7 +871,9 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 		}
 		peerAddrs[addr.Unmap()] = struct{}{}
 	}
-	s.peerAddrs.Store(&peerAddrs)
+	if !s.acceptAnyAddress {
+		s.peerAddrs.Store(&peerAddrs)
+	}
 
 	s.linksMu.Lock()
 	defer s.linksMu.Unlock()

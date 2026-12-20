@@ -36,8 +36,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -171,6 +173,16 @@ func allowLoopbackClient(t *testing.T, r *replica) {
 	require.Eventually(t, func() bool { return r.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.1")) }, eventually, tick)
 }
 
+// isPeerAddress reports whether s's listener accepts connections from addr.
+func (s *P2PSyncer) isPeerAddress(addr netip.Addr) bool {
+	peers := s.peerAddrs.Load()
+	if peers == nil {
+		return false
+	}
+	_, ok := (*peers)[addr]
+	return ok
+}
+
 // mesh points every replica at every other one.
 func mesh(replicas ...*replica) {
 	for _, r := range replicas {
@@ -214,7 +226,7 @@ func TestFactoryConfiguration(t *testing.T) {
 		{name: "invalid stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "soon"}`, wantErr: "invalid stateTTL"},
 		{name: "refresh not shorter than stateTTL", params: `{"port": "` + freePort + `", "stateTTL": "1s", "refreshInterval": "1s"}`, wantErr: "must be shorter than stateTTL"},
 		{name: "valid", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms"}`},
-		{name: "accept any address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true},
+		{name: "accept_any_address", params: `{"port": "` + freePort + `", "stateTTL": "3s", "refreshInterval": "50ms", "acceptAnyAddress": true}`, wantAcceptAnyAddress: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1078,11 +1090,14 @@ func TestListenerAcceptsOnlyDiscoveredPeerAddresses(t *testing.T) {
 		{name: "refused_before_first_reconcile", noPeerSource: true, peerIPs: []string{"127.0.0.2"}, from: "127.0.0.2"},
 		{name: "address_outside_set_refused", peerIPs: []string{"127.0.0.2"}, from: "127.0.0.3"},
 		{name: "empty_set_refuses_all", from: "127.0.0.2"},
+		// A non-IP address skips only that peer's address, not later peers.
+		{name: "non_ip_peer_skipped_peer_accepted", peerIPs: []string{"peer.invalid", "127.0.0.2"}, from: "127.0.0.2", wantAccepted: true},
+		{name: "non_ip_peer_skipped_other_refused", peerIPs: []string{"peer.invalid", "127.0.0.2"}, from: "127.0.0.3"},
 		{name: "check_off_accepts_any", acceptAnyAddress: true, from: "127.0.0.3", wantAccepted: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
 			listen := tt.listen
 			if listen == "" {
@@ -1101,21 +1116,25 @@ func TestListenerAcceptsOnlyDiscoveredPeerAddresses(t *testing.T) {
 			a.publish(t)
 			if !tt.noPeerSource {
 				syncer.SetPeerSource(a.peers)
-				require.Eventually(t, func() bool { return syncer.peerAddrs.Load() != nil }, eventually, tick)
+				if !tt.acceptAnyAddress {
+					require.Eventually(t, func() bool { return syncer.peerAddrs.Load() != nil }, eventually, tick)
+				}
+				for i := range tt.peerIPs {
+					require.Eventually(t, func() bool { return a.link(fmt.Sprintf("peer-%d", i)) != nil }, eventually, tick,
+						"every peer gets a link, whatever its address")
+				}
 			}
 			_, port, err := net.SplitHostPort(a.address())
 			require.NoError(t, err)
 
-			// A refused connection fails and gRPC redials it until the deadline.
-			timeout := time.Second
-			if tt.wantAccepted {
-				timeout = eventually
-			}
-			streamCtx, streamCancel := context.WithTimeout(context.Background(), timeout)
+			// Without WaitForReady a refused connection fails the stream at once.
+			streamCtx, streamCancel := context.WithTimeout(t.Context(), eventually)
 			t.Cleanup(streamCancel)
-			stream, err := dialFrom(t, tt.from, net.JoinHostPort("127.0.0.1", port)).NewStream(streamCtx, &publishStream, publishMethod, grpc.WaitForReady(true))
+			stream, err := dialFrom(t, tt.from, net.JoinHostPort("127.0.0.1", port)).NewStream(
+				streamCtx, &publishStream, publishMethod, grpc.WaitForReady(tt.wantAccepted),
+			)
 			if !tt.wantAccepted {
-				require.Error(t, err, "a refused connection opens no stream")
+				require.Equal(t, codes.Unavailable, status.Code(err), "a refused connection opens no stream")
 				assert.Zero(t, a.requests(testEndpointID))
 				return
 			}
@@ -1142,7 +1161,7 @@ func TestRefusedPeerConnectsOnceDiscovered(t *testing.T) {
 		"the first attempt is refused")
 	a.peers.set(peerOf("late", "127.0.0.3:1"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), eventually)
+	ctx, cancel := context.WithTimeout(t.Context(), eventually)
 	defer cancel()
 	stream, err := conn.NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
 	require.NoError(t, err)
@@ -1151,10 +1170,10 @@ func TestRefusedPeerConnectsOnceDiscovered(t *testing.T) {
 
 	a.peers.set(peerOf("other", "127.0.0.2:1"))
 	require.Eventually(t, func() bool { return !a.syncer.isPeerAddress(netip.MustParseAddr("127.0.0.3")) }, eventually, tick)
-	refusedCtx, refusedCancel := context.WithTimeout(context.Background(), time.Second)
+	refusedCtx, refusedCancel := context.WithTimeout(t.Context(), eventually)
 	defer refusedCancel()
-	_, err = dialFrom(t, "127.0.0.3", a.address()).NewStream(refusedCtx, &publishStream, publishMethod, grpc.WaitForReady(true))
-	require.Error(t, err, "a former peer opens no new connection")
+	_, err = dialFrom(t, "127.0.0.3", a.address()).NewStream(refusedCtx, &publishStream, publishMethod)
+	require.Equal(t, codes.Unavailable, status.Code(err), "a former peer opens no new connection")
 }
 
 func TestConnectionsFromOutsideThePeerSetHoldNoSlots(t *testing.T) {
@@ -1171,7 +1190,7 @@ func TestConnectionsFromOutsideThePeerSetHoldNoSlots(t *testing.T) {
 	}
 
 	// Under handshakeTimeout, so idle connections holding every slot fail it.
-	ctx, cancel := context.WithTimeout(context.Background(), eventually)
+	ctx, cancel := context.WithTimeout(t.Context(), eventually)
 	defer cancel()
 	stream, err := dialFrom(t, "127.0.0.2", a.address()).NewStream(ctx, &publishStream, publishMethod, grpc.WaitForReady(true))
 	require.NoError(t, err)
