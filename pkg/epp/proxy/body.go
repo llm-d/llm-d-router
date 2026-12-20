@@ -203,7 +203,12 @@ func (b *eppResponseBody) Read(p []byte) (int, error) {
 		m := copy(p, out)
 		b.pending = append(b.pending, out[m:]...)
 		if err == io.EOF {
-			b.pending = append(b.pending, b.finish()...)
+			if b.hold {
+				// chunk returned nothing, so pending is empty.
+				b.pending = b.finish()
+			} else {
+				b.pending = append(b.pending, b.finish()...)
+			}
 		}
 		if err != nil {
 			b.err = err

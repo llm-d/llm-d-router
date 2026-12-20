@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -136,11 +137,14 @@ func TestResponseBody_GRPCTrailers(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name       string
+		body       string
 		status     string
 		wantStatus string
 	}{
-		{name: "ok", status: "0", wantStatus: "0"},
-		{name: "resource_exhausted", status: "8", wantStatus: "8"},
+		{name: "ok", body: "\x00\x00\x00\x00\x01y", status: "0", wantStatus: "0"},
+		{name: "resource_exhausted", body: "\x00\x00\x00\x00\x01y", status: "8", wantStatus: "8"},
+		// Content-Length: 0 headers without END_STREAM, then the trailers.
+		{name: "empty_body_with_trailers", status: "8", wantStatus: "8"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,7 +152,10 @@ func TestResponseBody_GRPCTrailers(t *testing.T) {
 			pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Trailer", grpcframe.HeaderStatus)
-				writeChunks(w, grpcframe.MediaType, "\x00\x00\x00\x00\x01y")
+				if tc.body == "" {
+					w.Header().Set("Content-Length", "0")
+				}
+				writeChunks(w, grpcframe.MediaType, tc.body)
 				w.Header().Set(grpcframe.HeaderStatus, tc.status)
 			}))
 			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
@@ -160,7 +167,7 @@ func TestResponseBody_GRPCTrailers(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 
-			assert.Equal(t, "\x00\x00\x00\x00\x01y", string(body))
+			assert.Equal(t, tc.body, string(body))
 			assert.Equal(t, tc.status, resp.Trailer.Get(grpcframe.HeaderStatus))
 			d.mu.Lock()
 			assert.Equal(t, tc.wantStatus, d.grpcStatus)
@@ -391,4 +398,35 @@ func TestResponseBody_CloseBeforePayloadEndsIsIncomplete(t *testing.T) {
 	ends, cause := d.ended()
 	assert.Equal(t, 1, ends)
 	assert.Equal(t, fwkrh.TerminationCauseError, cause, "an unread event is not a complete response")
+}
+
+// TestResponseBody_GzipFromPodIsDecoded sends a caller Accept-Encoding to a pod
+// that gzips when asked, with a model-name rewrite on the response.
+func TestResponseBody_GzipFromPodIsDecoded(t *testing.T) {
+	t.Parallel()
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			_, _ = io.WriteString(w, `{"model":"pod-model","choices":[]}`)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = io.WriteString(gz, `{"model":"pod-model","choices":[]}`)
+		_ = gz.Close()
+	}))
+	t.Cleanup(pod.Close)
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String()), incoming: "client-model", target: "pod-model"}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{})
+	req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	assert.JSONEq(t, `{"model":"client-model","choices":[]}`, string(body))
 }

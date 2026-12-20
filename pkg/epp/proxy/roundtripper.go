@@ -34,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -205,28 +206,31 @@ type bodyRead struct {
 }
 
 // awaitBody reads the request body on its own goroutine, so the header timer
-// and a client disconnect end a stalled upload. When c.ctx ends first, the
-// goroutine closes the body and releases its reservation once the read stops,
-// and err is returned.
+// and a client disconnect end a stalled upload. When c.ctx ends first, it
+// closes the body to unblock the read and returns err; the unbuffered channel
+// leaves the reservation with the read goroutine, which releases it.
 func (c *call) awaitBody() (engineErr, readErr, err error) {
 	c.bodyRead = true
-	done := make(chan bodyRead, 1)
+	done := make(chan bodyRead)
+	budget := c.rt.engine.RequestBodyBudget()
 	go func() {
-		r := readBody(c.rt.engine, c.req)
-		c.closeReqBody()
-		done <- r
+		r := readBody(c.ctx, c.rt.engine, c.req)
+		select {
+		case done <- r:
+		case <-c.ctx.Done():
+			if r.reserved > 0 {
+				budget.Release(r.reserved)
+			}
+		}
 	}()
 	select {
 	case r := <-done:
+		c.closeReqBody()
 		c.body, c.reserved = r.body, r.reserved
 		return r.engineErr, r.readErr, nil
 	case <-c.ctx.Done():
-		budget := c.rt.engine.RequestBodyBudget()
-		go func() {
-			if r := <-done; r.reserved > 0 {
-				budget.Release(r.reserved)
-			}
-		}()
+		// An HTTP/1 server body blocks Close behind a pending Read.
+		go c.closeReqBody()
 		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
 			return nil, nil, c.timeoutError()
 		}
@@ -235,8 +239,9 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 }
 
 // readBody buffers the request body against the engine's size limit and shared
-// body budget. It touches no session state, so it can run on its own goroutine.
-func readBody(eng *engine.Engine, req *http.Request) bodyRead {
+// body budget, and stops once ctx ends. It touches no session state, so it can
+// run on its own goroutine.
+func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
 	r := io.Reader(req.Body)
 	if limit := eng.MaxRequestBodySize(); limit > 0 {
 		r = io.LimitReader(r, int64(limit)+1)
@@ -254,7 +259,15 @@ func readBody(eng *engine.Engine, req *http.Request) bodyRead {
 				dst = out.body[len(out.body):cap(out.body)]
 			}
 		}
+		if ctx.Err() != nil {
+			out.readErr = context.Cause(ctx)
+			return out
+		}
 		n, err := r.Read(dst)
+		if ctx.Err() != nil {
+			out.readErr = context.Cause(ctx)
+			return out
+		}
 		if n > 0 {
 			added, reserveErr := eng.ReserveRequestBodyChunk(len(out.body), n)
 			out.reserved += added
@@ -349,7 +362,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		GRPCStatus:     gs,
 		HasGRPCStatus:  hasGS,
 		ServedEndpoint: target,
-		EndOfStream:    resp.Body == http.NoBody || resp.ContentLength == 0,
+		EndOfStream:    resp.Body == http.NoBody,
 	})
 	for _, k := range action.Mutations.Remove {
 		resp.Header.Del(k)
@@ -392,6 +405,11 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	}
 	// The proxy dials the pod itself, so no hop reads the destination header.
 	out.Header.Del(metadata.DestinationEndpointKey)
+	if !d.SkipResponseProcessing {
+		// http.Transport decompresses only the gzip it negotiated itself, and the
+		// engine reads the response bytes.
+		out.Header.Del("Accept-Encoding")
+	}
 	return out, nil
 }
 
@@ -560,11 +578,17 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 	}
 	headers := make(map[string]string, len(req.Header)+1)
 	var grpcContentType, teTrailers, upgradeWebSocket, connectionUpgrade, trusted bool
+	// A span on the request context, such as a Coordinator step span, is the
+	// parent of the EPP span, so the caller's wire trace context is ignored.
+	ctxSpan := trace.SpanContextFromContext(req.Context()).IsValid()
 	for k, vals := range req.Header {
 		if len(vals) == 0 {
 			continue
 		}
 		key := strings.ToLower(k)
+		if ctxSpan && (key == "traceparent" || key == "tracestate") {
+			continue
+		}
 		for _, v := range vals {
 			switch key {
 			case reqcommon.HeaderContentType:

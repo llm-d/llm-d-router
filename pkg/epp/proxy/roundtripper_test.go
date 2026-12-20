@@ -511,8 +511,8 @@ func TestRoundTrip_HeaderTimeoutCoversStalledUpload(t *testing.T) {
 		rt := NewRoundTripper(eng, Config{PodTransport: pods, HeaderTimeout: timeout})
 		pr, pw := io.Pipe()
 		req := newRequest(t.Context(), t, http.MethodPost, chatPath, nil)
-		req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(chatBody[:10]), pr))
-		req.ContentLength = -1
+		req.Body, req.ContentLength = pr, -1
+		go func() { _, _ = pw.Write(chatBody[:10]) }()
 
 		start := time.Now()
 		resp, err := rt.RoundTrip(req) //nolint:bodyclose // a timeout returns no response
@@ -521,9 +521,11 @@ func TestRoundTrip_HeaderTimeoutCoversStalledUpload(t *testing.T) {
 		assert.Nil(t, resp)
 		assert.Equal(t, timeout, time.Since(start))
 		assert.Zero(t, pods.calls.Load())
-		require.NoError(t, pw.Close())
 		synctest.Wait()
-		assert.Zero(t, eng.RequestBodyBudget().UsedBytes(), "the read releases its reservation once it stops")
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes(), "the stalled read releases its reservation")
+		_, err = pw.Write([]byte("x"))
+		require.ErrorIs(t, err, io.ErrClosedPipe, "the request body is closed")
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
 	})
 }
 
@@ -560,26 +562,48 @@ func TestRoundTrip_TraceHeaders(t *testing.T) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	t.Cleanup(func() { otel.SetTextMapPropagator(prev) })
 
-	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		_, _ = io.WriteString(w, `{}`)
-	}))
-	t.Cleanup(pod.Close)
-	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
-	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{})
-	req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
-	req.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0cc902b7-01")
-	req.Header.Set("Baggage", "tenant=acme")
+	const wireTraceID, stepTraceID = "4bf92f3577b34da6a3ce929d0e0e4736", "0af7651916cd43dd8448eb211c80319c"
+	stepSpan := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80, 0x31, 0x9c},
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	})
+	tests := []struct {
+		name        string
+		ctxSpan     bool
+		wantTraceID string
+	}{
+		{name: "wire_headers", wantTraceID: wireTraceID},
+		{name: "context_span_wins", ctxSpan: true, wantTraceID: stepTraceID},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			t.Cleanup(pod.Close)
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{})
+			ctx := t.Context()
+			if tc.ctxSpan {
+				ctx = trace.ContextWithSpanContext(ctx, stepSpan)
+			}
+			req := newRequest(ctx, t, http.MethodPost, chatPath, chatBody)
+			req.Header.Set("Traceparent", "00-"+wireTraceID+"-00f067aa0cc902b7-01")
+			req.Header.Set("Baggage", "tenant=acme")
 
-	resp, err := rt.RoundTrip(req)
-	require.NoError(t, err)
-	_, _ = io.ReadAll(resp.Body)
-	require.NoError(t, resp.Body.Close())
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			_, _ = io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	assert.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", d.traceID)
-	assert.Equal(t, "acme", d.baggage)
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			assert.Equal(t, tc.wantTraceID, d.traceID)
+			assert.Equal(t, "acme", d.baggage)
+		})
+	}
 }
 
 func TestRoundTrip_RequestBodyLimits(t *testing.T) {
