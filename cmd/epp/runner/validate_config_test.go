@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -216,15 +217,29 @@ func TestValidateConfig(t *testing.T) {
 // into the exit code: a nil error exits 0 and any error exits 1.
 func TestRunValidateConfig(t *testing.T) {
 	tests := []struct {
-		name       string
-		configText string
-		args       []string
-		wantErr    string
+		name         string
+		configText   string
+		fileRevision string
+		args         []string
+		wantErr      string
 	}{
 		{
 			name:       "valid config",
 			configText: validateConfigBase,
 			args:       []string{"--pool-name=epp"},
+		},
+		{
+			name:         "matching_startup_revision",
+			configText:   validateConfigBase,
+			fileRevision: "expected",
+			args:         []string{"--pool-name=epp", "--watch-config-file"},
+		},
+		{
+			name:         "stale_startup_revision",
+			configText:   validateConfigBase,
+			fileRevision: "stale",
+			args:         []string{"--pool-name=epp", "--watch-config-file"},
+			wantErr:      `expected startup config revision "expected", found revision "stale"`,
 		},
 		{
 			name:       "invalid config",
@@ -250,10 +265,22 @@ func TestRunValidateConfig(t *testing.T) {
 			// gets its own arguments and a fresh flag set.
 			origArgs, origFlags := os.Args, pflag.CommandLine
 			t.Cleanup(func() { os.Args, pflag.CommandLine = origArgs, origFlags })
-			os.Args = append([]string{"epp", "--validate-config", "--tracing=false", "--config-text=" + tc.configText}, tc.args...)
+			ctx := t.Context()
+			configArg := "--config-text=" + tc.configText
+			if tc.fileRevision != "" {
+				t.Setenv("EPP_STARTUP_CONFIG_REVISION", "expected")
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				config := "# llm-d-startup-config-revision: " + tc.fileRevision + "\n" + tc.configText
+				require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+				configArg = "--config-file=" + path
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+			}
+			os.Args = append([]string{"epp", "--validate-config", "--tracing=false", configArg}, tc.args...)
 			pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
 
-			err := NewRunner().Run(context.Background())
+			err := NewRunner().Run(ctx)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return

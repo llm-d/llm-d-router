@@ -17,6 +17,7 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -63,8 +65,19 @@ func ValidateConfigSource(cfg *Config) error {
 
 // LoadRawConfig validates the configuration source, reads ConfigText or
 // ConfigFile, registers feature gates and built-in plugins, and parses the raw
-// EndpointPickerConfig.
+// EndpointPickerConfig. Startup waits for the expected revision when file
+// watching and revision pinning are enabled.
 func LoadRawConfig(ctx context.Context, cfg *Config) (*RawConfigResult, error) {
+	return loadRawConfig(ctx, cfg, false)
+}
+
+// LoadRawConfigForValidation checks the revision on the first read so config
+// validation returns immediately if the expected revision is unavailable.
+func LoadRawConfigForValidation(ctx context.Context, cfg *Config) (*RawConfigResult, error) {
+	return loadRawConfig(ctx, cfg, true)
+}
+
+func loadRawConfig(ctx context.Context, cfg *Config, validateOnly bool) (*RawConfigResult, error) {
 	if err := ValidateConfigSource(cfg); err != nil {
 		return nil, err
 	}
@@ -76,7 +89,7 @@ func LoadRawConfig(ctx context.Context, cfg *Config) (*RawConfigResult, error) {
 	} else if cfg.ConfigFile != "" {
 		var err error
 		if cfg.WatchConfigFile {
-			configBytes, err = config.ReadWatchedConfigFile(cfg.ConfigFile)
+			configBytes, err = readWatchedStartupConfig(ctx, cfg.ConfigFile, validateOnly)
 		} else {
 			configBytes, err = os.ReadFile(cfg.ConfigFile)
 		}
@@ -102,6 +115,68 @@ func LoadRawConfig(ctx context.Context, cfg *Config) (*RawConfigResult, error) {
 		StartupConfigBytes:  append([]byte(nil), configBytes...),
 		FeatureGates:        featureGates,
 	}, nil
+}
+
+const (
+	startupConfigRevisionEnv    = "EPP_STARTUP_CONFIG_REVISION"
+	startupConfigRevisionPrefix = "# llm-d-startup-config-revision: "
+)
+
+func readWatchedStartupConfig(ctx context.Context, path string, validateOnly bool) ([]byte, error) {
+	revision := os.Getenv(startupConfigRevisionEnv)
+	if revision == "" {
+		return config.ReadWatchedConfigFile(path)
+	}
+
+	// Read the revision and configuration together so a ConfigMap symlink swap
+	// cannot pair the revision from one projection with the contents of another.
+	var content []byte
+	var reason string
+	logger := log.FromContext(ctx).WithValues("path", path, "revision", revision)
+	recordWaitReason := func(observed string) {
+		if !validateOnly && reason != observed {
+			logger.Info("Waiting for startup config revision", "reason", observed)
+		}
+		reason = observed
+	}
+	readRevision := func(context.Context) (bool, error) {
+		data, err := config.ReadWatchedConfigFile(path)
+		if errors.Is(err, os.ErrNotExist) && !validateOnly {
+			recordWaitReason("config file not found")
+			return false, nil
+		}
+		if err != nil {
+			reason = ""
+			return false, err
+		}
+		line, _, _ := bytes.Cut(data, []byte("\n"))
+		found, ok := bytes.CutPrefix(line, []byte(startupConfigRevisionPrefix))
+		if !ok {
+			recordWaitReason("file has no startup revision header")
+			return false, nil
+		}
+		if !bytes.Equal(found, []byte(revision)) {
+			recordWaitReason(fmt.Sprintf("found revision %q", found))
+			return false, nil
+		}
+		content = data
+		return true, nil
+	}
+	matched, err := readRevision(ctx)
+	if matched || err != nil {
+		return content, err
+	}
+	if validateOnly {
+		return nil, fmt.Errorf("expected startup config revision %q, %s", revision, reason)
+	}
+
+	if err := wait.PollUntilContextCancel(ctx, time.Second, false, readRevision); err != nil {
+		if reason != "" {
+			return nil, fmt.Errorf("waiting for startup config revision %q, %s: %w", revision, reason, err)
+		}
+		return nil, fmt.Errorf("waiting for startup config revision %q: %w", revision, err)
+	}
+	return content, nil
 }
 
 func makePodListFunc(ds datastore.Datastore) func() []types.NamespacedName {
