@@ -33,6 +33,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
@@ -69,9 +70,15 @@ func TestKVGrowthProjected(t *testing.T) {
 		{name: "requests_ending_together", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 500, outputCap: 50}, {held: 500, outputCap: 50}}, want: 100},
 		// 60 of 100 generated: 40 left, and the request frees its prompt and the 60.
 		{name: "progress_shortens_remaining", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 10, output: 60}, {held: 0, outputCap: 70}}, want: 80},
+		// The first request ends after 40 more tokens and frees its prompt and the 60 it generated
+		// by then, while the other two decode to 100: 2*100 - 70.
+		{name: "ended_request_frees_generated_tokens", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 10, output: 60}, {}, {}}, want: 130},
 		{name: "sequences_grow_together", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 10, outputCap: 10, sequences: 3, output: 15}}, want: 15},
+		// The three sequences stop growing after 10 tokens, and the other request decodes to 100.
+		{name: "sequences_end_with_their_request", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{outputCap: 10, sequences: 3}, {}}, want: 100},
 		// The request at its cap keeps its 1000 tokens rather than freeing them.
 		{name: "request_at_cap_keeps_tokens", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 1000, outputCap: 10, output: 10}, {held: 0}}, want: 100},
+		{name: "projection_capped_at_2_pow_62", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{sequences: 1 << 62}}, want: 1 << 62},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -111,6 +118,16 @@ func TestRequestedSequences(t *testing.T) {
 				},
 			},
 			want: 6,
+		},
+		{
+			name: "completions_token_id_prompts",
+			request: &fwksched.InferenceRequest{
+				Headers: map[string]string{":path": "/v1/completions"},
+				Body: &fwkrequest.InferenceRequestBody{
+					Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: [][]uint32{{1, 2}, {3}}}},
+				},
+			},
+			want: 2,
 		},
 		{
 			name: "generate_choices_in_sampling_params",
@@ -179,14 +196,15 @@ func TestInFlightLoadProducer_KVGrowthLifecycle(t *testing.T) {
 		require.NoError(t, p.PreRequest(ctx, short, short.SchedulingResult))
 		require.Equal(t, int64(90), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
 
-		// Stream progress is read once the projection is older than kvGrowthRefreshInterval.
+		// Stream progress is read once the projection is 100 ms old.
 		p.ResponseBody(ctx, other, &fwkrh.Response{StartOfStream: true, StreamedEvents: 50}, nil)
+		time.Sleep(99 * time.Millisecond)
 		require.Equal(t, int64(90), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
-		time.Sleep(kvGrowthRefreshInterval)
+		time.Sleep(time.Millisecond)
 		require.Equal(t, int64(40), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
 		// Reported usage takes precedence over the event count.
 		p.ResponseBody(ctx, other, &fwkrh.Response{StreamedEvents: 62, Usage: fwkrequest.Usage{CompletionTokens: 60}}, nil)
-		time.Sleep(kvGrowthRefreshInterval)
+		time.Sleep(100 * time.Millisecond)
 		require.Equal(t, int64(30), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
 
 		p.ResponseBody(ctx, short, &fwkrh.Response{EndOfStream: true}, nil)
@@ -224,6 +242,27 @@ func TestInFlightLoadProducer_KVGrowthRedispatchReleasesBothEndpoints(t *testing
 			require.Zero(t, p.kvGrowthTokens(target.GetMetadata().ID.String(), time.Now()))
 		})
 	}
+}
+
+func TestInFlightLoadProducer_KVGrowthCountsChoicesAndUncachedPrompt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 100})
+	ep := newModelServerWithRole("ep", bylabel.RoleDecode)
+	require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
+	// The endpoint has cached 3 of the 4 blocks of each 16-token prompt, so a request holds 4 tokens.
+	ep.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(3, 4, 4))
+
+	choices := makeKVGrowthRequest("req-choices", 16, 10)
+	choices.Headers = map[string]string{":path": "/v1/chat/completions"}
+	choices.Body.Payload = fwkrequest.PayloadMap{"n": float64(3)}
+	require.NoError(t, p.PreRequest(ctx, choices, makeKVGrowthSchedulingResult(ep, "decode")))
+	require.Equal(t, int64(30), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+
+	// The three choices end after 10 tokens and free the 4 prompt tokens: 100 - 4.
+	single := makeKVGrowthRequest("req-single", 16, 100)
+	require.NoError(t, p.PreRequest(ctx, single, makeKVGrowthSchedulingResult(ep, "decode")))
+	require.Equal(t, int64(96), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
 }
 
 func TestInFlightLoadProducer_KVGrowthUntrackedRequests(t *testing.T) {
