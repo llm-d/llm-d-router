@@ -18,6 +18,7 @@ package steps
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,7 +38,7 @@ import (
 type recordedPreTokenizedCall struct {
 	phase  string
 	path   string
-	prompt *reqcommon.PreTokenizedPrompt
+	prompt *reqcommon.PromptTokens
 }
 
 type preTokenizedCaptureTransport struct {
@@ -117,33 +118,66 @@ func TestPreTokenizedPrompt_BuilderEdgeCases(t *testing.T) {
 		got := preTokenizedPrompt(reqCtx)
 		require.NotNil(t, got)
 		assert.Equal(t, reqCtx.TokenIDs, got.TokenIDs)
-		assert.Equal(t, []reqcommon.PreTokenizedFeature{
+		assert.Equal(t, []reqcommon.MultiModalFeature{
 			{Modality: reqcommon.ModalityImage, Hash: "hash-img", Offset: 1, Length: 2},
 			{Modality: reqcommon.ModalityAudio, Hash: "hash-audio", Offset: 4, Length: 3},
 		}, got.MultiModalFeatures)
+		// Repeated calls reuse the cached PromptTokens value on reqCtx.
+		assert.Same(t, got, preTokenizedPrompt(reqCtx))
+	})
+
+	t.Run("nil_before_render_is_not_cached", func(t *testing.T) {
+		t.Parallel()
+		reqCtx := &pipeline.RequestContext{
+			OriginalPath: reqcommon.PathChatCompletions,
+		}
+		assert.Nil(t, preTokenizedPrompt(reqCtx))
+		reqCtx.TokenIDs = []uint32{1, 2, 3}
+		got := preTokenizedPrompt(reqCtx)
+		require.NotNil(t, got)
+		assert.Equal(t, []uint32{1, 2, 3}, got.TokenIDs)
+		assert.Same(t, got, preTokenizedPrompt(reqCtx))
 	})
 
 	t.Run("completions_with_truncate_prompt_tokens_returns_nil", func(t *testing.T) {
 		t.Parallel()
-		withTruncate := &pipeline.RequestContext{
-			OriginalPath: reqcommon.PathCompletions,
-			TokenIDs:     []uint32{1, 2, 3, 4},
-			Body: map[string]any{
-				"model":                             testModelName,
-				reqcommon.FieldTruncatePromptTokens: float64(2),
-			},
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{name: "decoded_float", val: float64(2)},
+			{name: "raw_json_int", val: json.RawMessage("2")},
+		} {
+			withTruncate := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				TokenIDs:     []uint32{1, 2, 3, 4},
+				Body: map[string]any{
+					"model":                             testModelName,
+					reqcommon.FieldTruncatePromptTokens: tc.val,
+				},
+			}
+			assert.Nil(t, preTokenizedPrompt(withTruncate), tc.name)
 		}
-		assert.Nil(t, preTokenizedPrompt(withTruncate))
 
-		withoutTruncate := &pipeline.RequestContext{
-			OriginalPath: reqcommon.PathCompletions,
-			TokenIDs:     []uint32{1, 2, 3, 4},
-			Body:         map[string]any{"model": testModelName},
+		for _, tc := range []struct {
+			name string
+			body map[string]any
+		}{
+			{name: "absent", body: map[string]any{"model": testModelName}},
+			{name: "nil_value", body: map[string]any{"model": testModelName, reqcommon.FieldTruncatePromptTokens: nil}},
+			{name: "raw_json_null", body: map[string]any{"model": testModelName, reqcommon.FieldTruncatePromptTokens: json.RawMessage("null")}},
+			{name: "raw_json_padded_null", body: map[string]any{"model": testModelName, reqcommon.FieldTruncatePromptTokens: json.RawMessage(" null ")}},
+		} {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				TokenIDs:     []uint32{1, 2, 3, 4},
+				Body:         tc.body,
+			}
+			got := preTokenizedPrompt(reqCtx)
+			require.NotNil(t, got, tc.name)
+			assert.Equal(t, []uint32{1, 2, 3, 4}, got.TokenIDs, tc.name)
+			assert.Nil(t, got.MultiModalFeatures, tc.name)
 		}
-		got := preTokenizedPrompt(withoutTruncate)
-		require.NotNil(t, got)
-		assert.Equal(t, []uint32{1, 2, 3, 4}, got.TokenIDs)
-		assert.Nil(t, got.MultiModalFeatures)
 	})
 }
 
@@ -165,9 +199,9 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 			Placeholder: pipeline.PlaceholderRange{Offset: 5, Length: 2},
 		},
 	}
-	wantFull := &reqcommon.PreTokenizedPrompt{
+	wantFull := &reqcommon.PromptTokens{
 		TokenIDs: fullTokens,
-		MultiModalFeatures: []reqcommon.PreTokenizedFeature{
+		MultiModalFeatures: []reqcommon.MultiModalFeature{
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash-1", Offset: 1, Length: 3},
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash-2", Offset: 5, Length: 2},
 		},
@@ -199,6 +233,18 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 		require.Len(t, rt.calls, 1)
 		assert.Equal(t, gateway.PhasePrefill, rt.calls[0].phase)
 		assert.Equal(t, wantFull, rt.calls[0].prompt)
+
+		// Subsequent decode reuses the cached PromptTokens pointer from reqCtx.
+		decodeStep, err := NewDecodeStep(gwClient, map[string]any{
+			ParamKVConnector: "kv-shared-storage",
+			ParamECConnector: "ec-shared-storage",
+		})
+		require.NoError(t, err)
+		reqCtx.ResponseWriter = httptest.NewRecorder()
+		require.NoError(t, decodeStep.Execute(context.Background(), reqCtx))
+		require.Len(t, rt.calls, 2)
+		assert.Equal(t, gateway.PhaseDecode, rt.calls[1].phase)
+		assert.Same(t, rt.calls[0].prompt, rt.calls[1].prompt)
 	})
 
 	t.Run("conditional_decode_passthrough_and_force_stream", func(t *testing.T) {
@@ -347,7 +393,7 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 				require.NoError(t, step.Execute(context.Background(), reqCtx))
 				require.Len(t, rt.calls, 2)
 
-				byHash := make(map[string]*reqcommon.PreTokenizedPrompt, 2)
+				byHash := make(map[string]*reqcommon.PromptTokens, 2)
 				for _, c := range rt.calls {
 					assert.Equal(t, gateway.PhaseEncode, c.phase)
 					require.NotNil(t, c.prompt)
@@ -355,9 +401,9 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 					byHash[c.prompt.MultiModalFeatures[0].Hash] = c.prompt
 				}
 
-				assert.Equal(t, &reqcommon.PreTokenizedPrompt{
+				assert.Equal(t, &reqcommon.PromptTokens{
 					TokenIDs: []uint32{1, 100, 100, 100},
-					MultiModalFeatures: []reqcommon.PreTokenizedFeature{{
+					MultiModalFeatures: []reqcommon.MultiModalFeature{{
 						Modality: reqcommon.ModalityImage,
 						Hash:     "img-hash-1",
 						Offset:   1,
@@ -365,9 +411,9 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 					}},
 				}, byHash["img-hash-1"])
 
-				assert.Equal(t, &reqcommon.PreTokenizedPrompt{
+				assert.Equal(t, &reqcommon.PromptTokens{
 					TokenIDs: []uint32{1, 200, 200},
-					MultiModalFeatures: []reqcommon.PreTokenizedFeature{{
+					MultiModalFeatures: []reqcommon.MultiModalFeature{{
 						Modality: reqcommon.ModalityImage,
 						Hash:     "img-hash-2",
 						Offset:   1,

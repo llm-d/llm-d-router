@@ -1964,16 +1964,16 @@ func TestSessionTracer_DynamicUncomparableProvider(t *testing.T) {
 
 func TestSession_PropagatesPreTokenizedPromptToDirector(t *testing.T) {
 	t.Parallel()
-	want := &reqcommon.PreTokenizedPrompt{
+	want := &reqcommon.PromptTokens{
 		TokenIDs: []uint32{1, 10, 20},
-		MultiModalFeatures: []reqcommon.PreTokenizedFeature{{
+		MultiModalFeatures: []reqcommon.MultiModalFeature{{
 			Modality: reqcommon.ModalityImage,
 			Hash:     "img-1",
 			Offset:   1,
 			Length:   1,
 		}},
 	}
-	var got *reqcommon.PreTokenizedPrompt
+	var got *reqcommon.PromptTokens
 	dir := &hookDirector{
 		onRequest: func(ctx context.Context, _ *requestcontrol.RequestContext) {
 			got = reqcommon.PreTokenizedPromptFromContext(ctx)

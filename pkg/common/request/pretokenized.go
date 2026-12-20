@@ -18,48 +18,56 @@ package request
 
 import "context"
 
-// PreTokenizedFeature identifies one multimodal item within a
-// PreTokenizedPrompt. Items are ordered by Offset within TokenIDs.
-type PreTokenizedFeature struct {
+// MultiModalFeature holds the metadata needed to score a single multimodal
+// item within a PromptTokens slice. Items are ordered by Offset within
+// TokenIDs.
+type MultiModalFeature struct {
+	// Modality identifies the type of content.
 	Modality Modality
-	Hash     string
-	Offset   int
-	Length   int
+	// Hash is the content hash of the item, used for cache reuse across requests.
+	Hash string
+	// Offset is the index of the first placeholder token for this item
+	// in the owning PromptTokens.TokenIDs slice.
+	Offset int
+	// Length is the number of placeholder tokens this item occupies.
+	Length int
 }
 
-// PreTokenizedPrompt carries an already-rendered single-prompt tokenization
-// across an in-process boundary (for example, from the Coordinator render step
-// to EPP's token-producer via request context).
-//
-// Callers must treat PreTokenizedPrompt and its slices as immutable once
-// attached to a context because multiple pipeline steps may share one value.
-type PreTokenizedPrompt struct {
-	TokenIDs           []uint32
-	MultiModalFeatures []PreTokenizedFeature
+// PromptTokens bundles the token IDs and multimodal features for a single
+// prompt. When carried on a context across an in-process boundary (for example,
+// from the Coordinator render step to EPP's token-producer), callers must treat
+// PromptTokens and its slices as immutable because multiple pipeline steps may
+// share one value.
+type PromptTokens struct {
+	// TokenIDs holds the token IDs for this prompt.
+	TokenIDs []uint32
+	// MultiModalFeatures holds multimodal items for this prompt, ordered by
+	// token position. Nil if the prompt contains no multimodal content.
+	MultiModalFeatures []MultiModalFeature
 }
 
 type preTokenizedPromptKey struct{}
 
 // WithPreTokenizedPrompt returns a context carrying prompt for downstream
 // in-process consumers. Passing nil or a prompt with no token IDs clears any
-// inherited PreTokenizedPrompt (returning ctx unchanged when none is present).
-func WithPreTokenizedPrompt(ctx context.Context, prompt *PreTokenizedPrompt) context.Context {
+// inherited PromptTokens (returning ctx unchanged when none is present).
+func WithPreTokenizedPrompt(ctx context.Context, prompt *PromptTokens) context.Context {
 	if prompt == nil || len(prompt.TokenIDs) == 0 {
 		if PreTokenizedPromptFromContext(ctx) == nil {
 			return ctx
 		}
-		return context.WithValue(ctx, preTokenizedPromptKey{}, (*PreTokenizedPrompt)(nil))
+		return context.WithValue(ctx, preTokenizedPromptKey{}, (*PromptTokens)(nil))
 	}
 	return context.WithValue(ctx, preTokenizedPromptKey{}, prompt)
 }
 
-// PreTokenizedPromptFromContext returns the PreTokenizedPrompt stored on ctx,
+// PreTokenizedPromptFromContext returns the PromptTokens stored on ctx,
 // or nil when none is present or its TokenIDs slice is empty.
-func PreTokenizedPromptFromContext(ctx context.Context) *PreTokenizedPrompt {
+func PreTokenizedPromptFromContext(ctx context.Context) *PromptTokens {
 	if ctx == nil {
 		return nil
 	}
-	prompt, _ := ctx.Value(preTokenizedPromptKey{}).(*PreTokenizedPrompt)
+	prompt, _ := ctx.Value(preTokenizedPromptKey{}).(*PromptTokens)
 	if prompt == nil || len(prompt.TokenIDs) == 0 {
 		return nil
 	}

@@ -36,9 +36,9 @@ import (
 )
 
 func TestProduce_PreTokenizedPromptFromContext(t *testing.T) {
-	shared := &reqcommon.PreTokenizedPrompt{
+	shared := &reqcommon.PromptTokens{
 		TokenIDs: []uint32{1, 100, 100, 20, 300, 300, 300},
-		MultiModalFeatures: []reqcommon.PreTokenizedFeature{
+		MultiModalFeatures: []reqcommon.MultiModalFeature{
 			{Modality: reqcommon.ModalityImage, Hash: "img-hash", Offset: 1, Length: 2},
 			{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", Offset: 4, Length: 3},
 		},
@@ -82,10 +82,12 @@ func TestProduce_PreTokenizedPromptFromContext(t *testing.T) {
 			assert.Equal(t, "tenant-a", tp.CacheSalt)
 			require.Len(t, tp.Prompts, 1)
 			assert.Equal(t, shared.TokenIDs, tp.Prompts[0].TokenIDs)
+			assert.Same(t, &shared.TokenIDs[0], &tp.Prompts[0].TokenIDs[0], "TokenIDs backing array should be shared without copying")
 			assert.Equal(t, []fwkrequest.MultiModalFeature{
 				{Modality: reqcommon.ModalityImage, Hash: "img-hash", Offset: 1, Length: 2},
 				{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", Offset: 4, Length: 3},
 			}, tp.Prompts[0].MultiModalFeatures)
+			assert.Same(t, &shared.MultiModalFeatures[0], &tp.Prompts[0].MultiModalFeatures[0], "MultiModalFeatures backing array should be shared without copying")
 
 			hashes, ranges := ConvertMMFeaturesFromUpstream(tp.Prompts[0].MultiModalFeatures)
 			assert.Equal(t, map[string][]string{
@@ -168,7 +170,7 @@ func TestProduce_PreTokenizedPromptFromContext(t *testing.T) {
 			},
 		})
 		req := chatRequest()
-		ctx := reqcommon.WithPreTokenizedPrompt(context.Background(), &reqcommon.PreTokenizedPrompt{})
+		ctx := reqcommon.WithPreTokenizedPrompt(context.Background(), &reqcommon.PromptTokens{})
 		require.NoError(t, p.Produce(ctx, req, nil))
 		assert.True(t, called)
 		require.NotNil(t, req.Body.TokenizedRequest)

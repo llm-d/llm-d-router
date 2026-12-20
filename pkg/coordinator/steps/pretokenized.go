@@ -25,28 +25,31 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// preTokenizedPrompt builds the immutable full-prompt PreTokenizedPrompt for
-// reqCtx so in-process EPP token-producer calls skip JSON decoding and
+// preTokenizedPrompt builds and caches the immutable full-prompt PromptTokens
+// for reqCtx so in-process EPP token-producer calls skip JSON decoding and
 // duplicate /render RPCs. It returns nil when reqCtx carries no token IDs or
 // when /v1/completions sets truncate_prompt_tokens (where a client-supplied
 // token array skips /render and remains un-truncated).
-func preTokenizedPrompt(reqCtx *pipeline.RequestContext) *reqcommon.PreTokenizedPrompt {
+func preTokenizedPrompt(reqCtx *pipeline.RequestContext) *reqcommon.PromptTokens {
 	if reqCtx == nil || len(reqCtx.TokenIDs) == 0 {
 		return nil
 	}
+	if reqCtx.PreTokenized != nil {
+		return reqCtx.PreTokenized
+	}
 	if reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeCompletions &&
-		reqCtx.Body != nil && reqCtx.Body[reqcommon.FieldTruncatePromptTokens] != nil {
+		bodyFieldSet(reqCtx.Body, reqcommon.FieldTruncatePromptTokens) {
 		return nil
 	}
 
-	var features []reqcommon.PreTokenizedFeature
+	var features []reqcommon.MultiModalFeature
 	if len(reqCtx.MultimodalEntries) > 0 {
-		features = make([]reqcommon.PreTokenizedFeature, 0, len(reqCtx.MultimodalEntries))
+		features = make([]reqcommon.MultiModalFeature, 0, len(reqCtx.MultimodalEntries))
 		for _, entry := range reqCtx.MultimodalEntries {
 			if entry.Placeholder.Offset < 0 || entry.Placeholder.Length <= 0 {
 				continue
 			}
-			features = append(features, reqcommon.PreTokenizedFeature{
+			features = append(features, reqcommon.MultiModalFeature{
 				Modality: entry.Modality,
 				Hash:     entry.Hash,
 				Offset:   entry.Placeholder.Offset,
@@ -55,18 +58,20 @@ func preTokenizedPrompt(reqCtx *pipeline.RequestContext) *reqcommon.PreTokenized
 		}
 		if len(features) == 0 {
 			features = nil
-		} else if !slices.IsSortedFunc(features, comparePreTokenizedFeatureOffset) {
-			slices.SortFunc(features, comparePreTokenizedFeatureOffset)
+		} else if !slices.IsSortedFunc(features, compareMultiModalFeatureOffset) {
+			slices.SortFunc(features, compareMultiModalFeatureOffset)
 		}
 	}
 
-	return &reqcommon.PreTokenizedPrompt{
+	pt := &reqcommon.PromptTokens{
 		TokenIDs:           reqCtx.TokenIDs,
 		MultiModalFeatures: features,
 	}
+	reqCtx.PreTokenized = pt
+	return pt
 }
 
-func comparePreTokenizedFeatureOffset(a, b reqcommon.PreTokenizedFeature) int {
+func compareMultiModalFeatureOffset(a, b reqcommon.MultiModalFeature) int {
 	return cmp.Compare(a.Offset, b.Offset)
 }
 
@@ -74,12 +79,12 @@ func withPreTokenizedPrompt(ctx context.Context, reqCtx *pipeline.RequestContext
 	return reqcommon.WithPreTokenizedPrompt(ctx, preTokenizedPrompt(reqCtx))
 }
 
-// encodePreTokenizedPrompt builds the per-entry sliced PreTokenizedPrompt for
-// an encode sub-request (BOS plus the entry's placeholder span, with one
+// encodePreTokenizedPrompt builds the per-entry sliced PromptTokens for an
+// encode sub-request (BOS plus the entry's placeholder span, with one
 // multimodal feature starting at offset 1). It returns nil when render has not
 // populated full token IDs, index is out of range, or the entry has no valid
 // placeholder span.
-func (s *EncodeStep) encodePreTokenizedPrompt(reqCtx *pipeline.RequestContext, index int, body map[string]any) *reqcommon.PreTokenizedPrompt {
+func (s *EncodeStep) encodePreTokenizedPrompt(reqCtx *pipeline.RequestContext, index int, body map[string]any) *reqcommon.PromptTokens {
 	if reqCtx == nil || len(reqCtx.TokenIDs) == 0 || index < 0 || index >= len(reqCtx.MultimodalEntries) {
 		return nil
 	}
@@ -97,9 +102,9 @@ func (s *EncodeStep) encodePreTokenizedPrompt(reqCtx *pipeline.RequestContext, i
 			return nil
 		}
 	}
-	return &reqcommon.PreTokenizedPrompt{
+	return &reqcommon.PromptTokens{
 		TokenIDs: tokenIDs,
-		MultiModalFeatures: []reqcommon.PreTokenizedFeature{{
+		MultiModalFeatures: []reqcommon.MultiModalFeature{{
 			Modality: entry.Modality,
 			Hash:     entry.Hash,
 			Offset:   1,

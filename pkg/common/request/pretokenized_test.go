@@ -36,9 +36,9 @@ func TestPreTokenizedPromptContext(t *testing.T) {
 
 	t.Run("round_trip_with_features", func(t *testing.T) {
 		t.Parallel()
-		want := &PreTokenizedPrompt{
+		want := &PromptTokens{
 			TokenIDs: []uint32{1, 10, 20, 30},
-			MultiModalFeatures: []PreTokenizedFeature{{
+			MultiModalFeatures: []MultiModalFeature{{
 				Modality: ModalityImage,
 				Hash:     "abc123",
 				Offset:   1,
@@ -57,15 +57,15 @@ func TestPreTokenizedPromptContext(t *testing.T) {
 		base := context.Background()
 		// No allocation / same context when nothing is inherited.
 		assert.Equal(t, base, WithPreTokenizedPrompt(base, nil))
-		assert.Equal(t, base, WithPreTokenizedPrompt(base, &PreTokenizedPrompt{}))
+		assert.Equal(t, base, WithPreTokenizedPrompt(base, &PromptTokens{}))
 
-		inherited := WithPreTokenizedPrompt(base, &PreTokenizedPrompt{TokenIDs: []uint32{1, 2}})
+		inherited := WithPreTokenizedPrompt(base, &PromptTokens{TokenIDs: []uint32{1, 2}})
 		require.NotNil(t, PreTokenizedPromptFromContext(inherited))
 
 		clearedNil := WithPreTokenizedPrompt(inherited, nil)
 		assert.Nil(t, PreTokenizedPromptFromContext(clearedNil))
 
-		clearedEmpty := WithPreTokenizedPrompt(inherited, &PreTokenizedPrompt{})
+		clearedEmpty := WithPreTokenizedPrompt(inherited, &PromptTokens{})
 		assert.Nil(t, PreTokenizedPromptFromContext(clearedEmpty))
 
 		// Original context stays untouched.

@@ -241,14 +241,9 @@ type TokenizedRequest struct {
 }
 
 // PromptTokens bundles the token IDs and multimodal features for a single
-// prompt in the request.
-type PromptTokens struct {
-	// TokenIDs holds the token IDs for this prompt.
-	TokenIDs []uint32
-	// MultiModalFeatures holds multimodal items for this prompt, ordered by
-	// token position. Nil if the prompt contains no multimodal content.
-	MultiModalFeatures []MultiModalFeature
-}
+// prompt in the request. Aliased to reqcommon.PromptTokens so Coordinator and
+// EPP share one type across in-process context boundaries without copying.
+type PromptTokens = reqcommon.PromptTokens
 
 // NewTokenizedRequest builds one PromptTokens entry per token-ID array.
 func NewTokenizedRequest(arrays [][]uint32) *TokenizedRequest {
@@ -286,19 +281,9 @@ func (tp *TokenizedRequest) MaxPromptTokenCount() int {
 }
 
 // MultiModalFeature holds all data needed for prefix-cache scoring of a single
-// multimodal item. Items are ordered by token position within the prompt.
-// Currently only reqcommon.ModalityImage is supported.
-type MultiModalFeature struct {
-	// Modality identifies the type of content.
-	Modality reqcommon.Modality
-	// Hash is the content hash of the item, used for KV-cache reuse across requests.
-	Hash string
-	// Offset is the index of the first placeholder token for this item
-	// in the owning PromptTokens.TokenIDs slice.
-	Offset int
-	// Length is the number of placeholder tokens this item occupies.
-	Length int
-}
+// multimodal item. Aliased to reqcommon.MultiModalFeature so Coordinator and
+// EPP share one slice element type without copying.
+type MultiModalFeature = reqcommon.MultiModalFeature
 
 // Prompt represents the prompt field in a /v1/completions request.
 // Per the OpenAI spec it can be a string, an array of strings, an array of

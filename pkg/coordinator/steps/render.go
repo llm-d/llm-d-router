@@ -519,18 +519,24 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 // The server keeps both fields as json.RawMessage, so an explicit JSON null
 // arrives as the bytes "null" rather than a nil value.
 func bodySetsProcessorKwargs(body map[string]any) bool {
-	for _, field := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
-		switch v := body[field].(type) {
-		case nil:
-		case json.RawMessage:
-			if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return true
-			}
-		default:
-			return true
-		}
+	return bodyFieldSet(body, reqcommon.FieldMMProcessorKwargs) || bodyFieldSet(body, reqcommon.FieldMediaIOKwargs)
+}
+
+// bodyFieldSet reports whether body sets field to a non-null value. The server
+// keeps uninspected fields as json.RawMessage, so an explicit JSON null arrives
+// as the bytes "null" rather than a nil value.
+func bodyFieldSet(body map[string]any, field string) bool {
+	if body == nil {
+		return false
 	}
-	return false
+	switch v := body[field].(type) {
+	case nil:
+		return false
+	case json.RawMessage:
+		return !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+	default:
+		return true
+	}
 }
 
 // postRender marshals reqCtx.Body, asking for no tensors unless mm_payload is

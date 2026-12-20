@@ -246,6 +246,10 @@ type RequestContext struct {
 
 	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
+	// PreTokenized caches the immutable full-prompt PromptTokens built from
+	// TokenIDs and MultimodalEntries so conditional-decode, prefill, and decode
+	// share one value across outbound calls.
+	PreTokenized *reqcommon.PromptTokens
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
 	// carry kwargs_data or render did not populate them.
