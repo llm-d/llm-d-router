@@ -41,7 +41,6 @@ import (
 
 	tlsutil "github.com/llm-d/llm-d-router/internal/tls"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 )
 
 // testClientCA is a CA and one client certificate it signed.
@@ -115,7 +114,6 @@ func startRunnerWithClientCA(t *testing.T, pool *x509.CertPool) string {
 	r.CertPath = writeServerCert(t)
 	r.ClientCAs = pool
 	r.GrpcListener = lis
-	r.Datastore = datastore.NewDatastore(t.Context(), nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	go func() { _ = r.AsRunnable(logutil.NewTestLogger()).Start(ctx) }()

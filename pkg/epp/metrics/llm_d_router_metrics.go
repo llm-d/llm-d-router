@@ -463,6 +463,19 @@ var (
 		[]string{"inference_pool", "stage"},
 	)
 
+	llmdUtilizationDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "utilization_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the utilization detector's limits and "+
+					"freshness check, so the filter returned its input unchanged. Includes calls made by a "+
+					"prefix-cache-aware admitter that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
 	llmdFlowControlStaleEndpoints = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -508,6 +521,40 @@ var (
 				compbasemetrics.ALPHA),
 		},
 		[]string{"detector", "stage", "unit"},
+	)
+
+	llmdFlowControlPoolCapacityRequests = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_pool_capacity_requests",
+			Help: metricsutil.HelpMsgWithStability(
+				"Live intake request capacity of the pool, as of the most recent dispatch cycle: the sum of each "+
+					"endpoint's resolved request capacity, bucketed by the capacity_source label. 'override' is a "+
+					"matched endpointOverrides entry, 'engine' is the serving engine's own limit (--max-num-seqs), "+
+					"'config' is the detector's explicitly configured pool-level value, and 'default' is the "+
+					"detector's built-in default. A nonzero 'config' or 'default' series means some endpoints "+
+					"resolved without engine data. Defined only when flow control is enabled and the active "+
+					"saturation detector reports endpoint capacity.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "capacity_source"},
+	)
+
+	llmdFlowControlPoolCapacityTokens = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_pool_capacity_tokens",
+			Help: metricsutil.HelpMsgWithStability(
+				"Live intake token capacity of the pool, as of the most recent dispatch cycle: the sum of each "+
+					"endpoint's resolved token capacity, bucketed by the capacity_source label. 'override' is a "+
+					"matched endpointOverrides entry, 'config' is the detector's explicitly configured pool-level "+
+					"value, and 'default' is the detector's built-in default. The token limit never resolves from "+
+					"the engine, so the 'engine' series is always zero. A nonzero 'config' or 'default' series "+
+					"means some endpoints resolved without engine data. Defined only when flow control is enabled "+
+					"and the active saturation detector reports endpoint capacity.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "capacity_source"},
 	)
 
 	llmdFlowControlCapacityUtilizationRequests = prometheus.NewGaugeVec(

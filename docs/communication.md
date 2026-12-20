@@ -1541,6 +1541,3 @@ A `/inference/v1/generate` client request is already tokenized (`token_ids` in t
 4. **encode**: skipped entirely. We choose not to use encoder disaggregation (a separate encode stage that produces embeddings and hands them to prefill via EC handoff) for `/inference/v1/generate` due to [vllm-project/vllm#46722](https://github.com/vllm-project/vllm/issues/46722). Instead the prefill worker runs the vision encoder inline from `kwargs_data`, so there is no encode fan-out and no EC handoff, and the preprocessed pixel tensor is shipped once (to prefill) instead of twice (to a separate encoder and then to prefill). That remaining copy still carries the full preprocessed tensor; shrinking it by sending the raw image for prefill to preprocess is proposed in the same issue
 5. **prefill**: sends `token_ids` + `features` (+ `kwargs_data`), with `kv_transfer_params` at the top level. No `ec_transfer_params`, since encode did not run
 6. **decode**: sends `token_ids` with `kv_transfer_params` at the top level
-
-## Questions
-- Should we include ec_transfer_params into Decode request? if we want that Decoder will provide Prefill functionality for small deltas. 

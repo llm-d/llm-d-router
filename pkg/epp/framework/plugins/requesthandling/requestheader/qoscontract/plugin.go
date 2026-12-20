@@ -76,11 +76,13 @@ const (
 )
 
 var (
-	_ requesthandling.RequestHeaderProcessor  = &Plugin{}
-	_ requesthandling.ResponseHeaderProcessor = &Plugin{}
-	_ requesthandling.ResponseBodyProcessor   = &Plugin{}
-	_ requesthandling.RequestAbandoned        = &Plugin{}
-	_ plugin.ProducerPlugin                   = &Plugin{}
+	_ requesthandling.RequestHeaderProcessor      = &Plugin{}
+	_ requesthandling.ResponseHeaderProcessor     = &Plugin{}
+	_ requesthandling.ResponseBodyProcessor       = &Plugin{}
+	_ requesthandling.ResponseBodyEndOfStreamOnly = &Plugin{}
+	_ requesthandling.RequestAbandoned            = &Plugin{}
+	_ requesthandling.PriorityDeclarer            = &Plugin{}
+	_ plugin.ProducerPlugin                       = &Plugin{}
 )
 
 // teamState is the mutable accounting for one team contract.
@@ -203,6 +205,19 @@ func newPlugin(name string, params Parameters, now func() time.Time) (*Plugin, e
 
 // TypedName returns the type and name tuple of this plugin instance.
 func (p *Plugin) TypedName() plugin.TypedName { return p.typedName }
+
+// DeclaredPriorities returns the class priorities, so flow control has a band for each. In
+// report-only mode the plugin sets no priority and declares none.
+func (p *Plugin) DeclaredPriorities() []int {
+	if p.reportOnly {
+		return nil
+	}
+	priorities := make([]int, len(p.classes))
+	for i, c := range p.classes {
+		priorities[i] = c.Priority
+	}
+	return priorities
+}
 
 func (p *Plugin) lookupTeam(request *scheduling.InferenceRequest) (string, *teamState) {
 	id, _ := metadata.GetLowerCaseHeaderValue(request.Headers, p.teamHeader)
@@ -397,6 +412,11 @@ func (p *Plugin) RequestAbandoned(_ context.Context, request *scheduling.Inferen
 		return
 	}
 	p.finish(request.RequestID, nil)
+}
+
+// ResponseBodyEndOfStreamOnly implements requesthandling.ResponseBodyEndOfStreamOnly.
+func (p *Plugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody settles the reservation at end of stream; see settled.

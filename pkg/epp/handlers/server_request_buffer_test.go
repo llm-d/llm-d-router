@@ -37,6 +37,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -137,8 +138,11 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
-			server.SetToolCallingTelemetryEnabled(tt.telemetry)
+			server := newTestStreamingServer(engine.Dependencies{
+				Config:         engine.Config{EnableToolCallingTelemetry: tt.telemetry},
+				Director:       &mockDirector{},
+				ParserRegistry: registry,
+			})
 			var data weak.Pointer[byte]
 			server.bufferPool.New = func() any {
 				backing := make([]byte, 0, 4<<10)
@@ -219,7 +223,7 @@ func TestProcessReleasesRequestContentAfterForwarding(t *testing.T) {
 	director := &responsePhaseDirector{
 		tokenized: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3}}}},
 	}
-	server := NewStreamingServer(nil, director, registry, 0)
+	server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
 
 	reqs := append(requestMessages(reqcommon.PathCompletions, body, 16<<10), streamingResponse()...)
 	srv := newInFlightProcessServer(reqs)
@@ -288,7 +292,7 @@ func TestProcessReleaseKeepsBodyForStragglingProducer(t *testing.T) {
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
-	server := NewStreamingServer(nil, director, registry, 0)
+	server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
 
 	reqs := append(requestMessages(reqcommon.PathCompletions, body, len(body)), streamingResponse()...)
 	srv := newInFlightProcessServer(reqs)
@@ -327,7 +331,7 @@ func TestProcessRawBodyUsesBufferAbovePoolCap(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			director := &rawBodyDirector{}
-			server := NewStreamingServer(nil, director, registry, tt.poolCap)
+			server := newStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{Director: director, ParserRegistry: registry}), tt.poolCap, 0)
 			var backing []byte
 			server.bufferPool.New = func() any {
 				backing = make([]byte, 0, bufferCap)
@@ -352,8 +356,11 @@ func TestProcessToolCallingSnapshotWithBufferAbovePoolCap(t *testing.T) {
 	body := []byte(prefix + strings.Repeat("a", 40<<10) + suffix)
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &rawBodyDirector{}
-	server := NewStreamingServer(nil, director, registry, bufferCap/2)
-	server.SetToolCallingTelemetryEnabled(true)
+	server := newStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Config:         engine.Config{EnableToolCallingTelemetry: true},
+		Director:       director,
+		ParserRegistry: registry,
+	}), bufferCap/2, 0)
 	var backing []byte
 	server.bufferPool.New = func() any {
 		backing = make([]byte, 0, bufferCap)
@@ -421,7 +428,7 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 	for _, bm := range benchmarks {
 		b.Run(bm.name, func(b *testing.B) {
 			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			server := NewStreamingServer(nil, &retainingDirector{}, registry, 0)
+			server := newTestStreamingServer(engine.Dependencies{Director: &retainingDirector{}, ParserRegistry: registry})
 			// Process clears the body of each message it buffers, so every stream
 			// gets messages of its own. They share the body's memory.
 			streamMessages := func(body []byte) [][]*extProcPb.ProcessingRequest {

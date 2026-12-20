@@ -139,6 +139,13 @@ func TestConnectors_KVParams(t *testing.T) {
 			wantPrefill:    map[string]any{"do_remote_decode": true, "do_remote_prefill": false},
 			wantDecode:     map[string]any{"do_remote_decode": false, "do_remote_prefill": true},
 		},
+		{
+			name:           None,
+			connector:      None,
+			decodeIncoming: map[string]any{"ignored": "field"},
+			wantPrefill:    map[string]any{"do_remote_decode": false, "do_remote_prefill": false},
+			wantDecode:     map[string]any{"do_remote_decode": false, "do_remote_prefill": false},
+		},
 	}
 
 	for _, tc := range cases {

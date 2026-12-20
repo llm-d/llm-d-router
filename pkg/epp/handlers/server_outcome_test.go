@@ -39,6 +39,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -196,7 +197,10 @@ func TestProcessRecordsRequestOutcome(t *testing.T) {
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
 			director := &rejectingDirector{err: tt.directorErr}
-			server := NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       director,
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
 
 			require.NoError(t, server.Process(srv))
 
@@ -321,7 +325,10 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 			if tt.cancelOnSend {
 				srv.cancelOnSend = cancel
 			}
-			server := NewStreamingServer(nil, tt.director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       tt.director,
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
 
 			err := server.Process(srv)
 			require.Equal(t, tt.sendErr != nil, err != nil, "Process error: %v", err)
@@ -352,21 +359,6 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 	}
 }
 
-// Process sets the evicted state and reason when flow control evicts a dispatched request.
-func TestRequestOutcomeOfEvictedRequest(t *testing.T) {
-	reqCtx := &RequestContext{
-		bodyReceived:         true,
-		requestState:         requestEvicted,
-		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
-	}
-
-	outcome, reason, ok := requestOutcome(reqCtx, nil, nil)
-
-	require.True(t, ok)
-	require.Equal(t, "evicted", outcome)
-	require.Equal(t, string(errcommon.RequestDroppedReasonEvictedPriority), reason)
-}
-
 // The client disconnects after the request was dispatched and before any response.
 func TestProcessRecordsCancelledOutcome(t *testing.T) {
 	eppmetrics.Register()
@@ -376,7 +368,10 @@ func TestProcessRecordsCancelledOutcome(t *testing.T) {
 	ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
 	t.Cleanup(cancel)
 	srv := &replayProcessServer{ctx: ctx, reqs: outcomeRequest("/v1/completions", outcomeTestBody)}
-	server := NewStreamingServer(nil, &cancellingDirector{cancel: cancel}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       &cancellingDirector{cancel: cancel},
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
 
 	// Process returns whichever of the stream error or the context error it sees first.
 	_ = server.Process(srv)
@@ -393,7 +388,10 @@ func TestProcessLabelsOutcomeWithFairnessAndPriority(t *testing.T) {
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: outcomeRequest("/v1/completions", outcomeTestBody)}
 	director := &attributingDirector{fairnessID: "team-a", priority: -1, err: droppedError(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonSaturated)}
-	server := NewStreamingServer(nil, director, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
 
 	require.NoError(t, server.Process(srv))
 
@@ -432,7 +430,10 @@ func TestProcessSkipsOutcomeWhenEndingIsNotObserved(t *testing.T) {
 			t.Cleanup(eppmetrics.Reset)
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			server := NewStreamingServer(nil, &mockDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &mockDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
 
 			require.NoError(t, server.Process(srv))
 

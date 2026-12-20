@@ -100,6 +100,10 @@ type Config struct {
 	// EngineLoadMaxAge is the maximum sample age for EngineLoadAttributeKey
 	// (e.g. "2s"). Defaults to 2s when EngineLoadAttributeKey is set.
 	EngineLoadMaxAge *metav1.Duration `json:"engineLoadMaxAge,omitempty"`
+	// KVGrowthMaxOutputTokens enables InFlightLoad.KVGrowthTokens. It is the
+	// output length per sequence assumed for a request that sets no smaller
+	// limit of its own. Must be non-negative. Unset or zero disables it.
+	KVGrowthMaxOutputTokens int64 `json:"kvGrowthMaxOutputTokens,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -147,6 +151,13 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 
 	if cfg.MaxEstimatedOutputTokens != nil && *cfg.MaxEstimatedOutputTokens < 0 {
 		return nil, fmt.Errorf("maxEstimatedOutputTokens must be non-negative, got %v", *cfg.MaxEstimatedOutputTokens)
+	}
+	if cfg.KVGrowthMaxOutputTokens < 0 {
+		return nil, fmt.Errorf("kvGrowthMaxOutputTokens must be non-negative, got %v", cfg.KVGrowthMaxOutputTokens)
+	}
+	var kvGrowth *kvGrowthTracker
+	if cfg.KVGrowthMaxOutputTokens > 0 {
+		kvGrowth = newKVGrowthTracker(cfg.KVGrowthMaxOutputTokens)
 	}
 
 	if cfg.EngineLoadAttributeKey != "" {
@@ -214,6 +225,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		engineLoadAttributeKey:    cfg.EngineLoadAttributeKey,
 		engineLoadMaxAge:          engineLoadMaxAge,
 		engineLedger:              engineLedger,
+		kvGrowth:                  kvGrowth,
 	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p); err != nil {
@@ -269,6 +281,7 @@ type InFlightLoadProducer struct {
 	engineLoadAttributeKey  string
 	engineLoadMaxAge        time.Duration
 	engineLedger            *engineLoadTracker
+	kvGrowth                *kvGrowthTracker // nil unless kvGrowthMaxOutputTokens is set
 }
 
 // addedTokensEntry tracks a request's contribution to the global token and
@@ -359,9 +372,10 @@ type inFlightLoadState struct {
 }
 
 type endpointInFlightLoadState struct {
-	Endpoint string `json:"endpoint"`
-	Requests int64  `json:"requests"`
-	Tokens   int64  `json:"tokens"`
+	Endpoint       string `json:"endpoint"`
+	Requests       int64  `json:"requests"`
+	Tokens         int64  `json:"tokens"`
+	KVGrowthTokens int64  `json:"kvGrowthTokens,omitempty"`
 }
 
 func (p *InFlightLoadProducer) TypedName() fwkplugin.TypedName {
@@ -415,11 +429,13 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		TotalEndpoints: len(endpointIDs),
 		MaxEndpoints:   fwkplugin.MaxDebugDumpEndpoints,
 	}
+	now := time.Now()
 	for _, endpointID := range endpointIDs {
 		state.Endpoints = append(state.Endpoints, endpointInFlightLoadState{
-			Endpoint: endpointID,
-			Requests: requestCounts[endpointID],
-			Tokens:   tokenCounts[endpointID],
+			Endpoint:       endpointID,
+			Requests:       requestCounts[endpointID],
+			Tokens:         tokenCounts[endpointID],
+			KVGrowthTokens: p.kvGrowthTokens(endpointID, now),
 		})
 	}
 
@@ -466,6 +482,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 				Tokens:               p.tokenTracker.get(endpointID),
 				PendingRequests:      p.pendingTracker.get(endpointID),
 				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
+				KVGrowthTokens:       p.kvGrowthTokens(endpointID, time.Now()),
 			}
 		},
 		Aggregate: func(values []any) any {
@@ -476,6 +493,11 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 					total.Tokens += ifl.Tokens
 					total.PendingRequests += ifl.PendingRequests
 					total.CompletionsPerSecond += ifl.CompletionsPerSecond
+					// Without kvGrowthMaxOutputTokens the value stays zero on this replica,
+					// whatever its peers report.
+					if p.kvGrowth != nil {
+						total.KVGrowthTokens += ifl.KVGrowthTokens
+					}
 				}
 			}
 			return total
@@ -554,6 +576,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 					Requests:             p.GetRequests(id),
 					PendingRequests:      p.pendingTracker.get(id),
 					CompletionsPerSecond: window.rate(now),
+					KVGrowthTokens:       p.kvGrowthTokens(id, now),
 				}
 			},
 		})
@@ -710,6 +733,19 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 		p.PluginState.Write(request.RequestID, key, entry)
 		tracked = true
+		if p.kvGrowth != nil && profileName == result.PrimaryProfileName && !endpointHasPrefillOnlyRole(endpoint) &&
+			(request.Body == nil || request.Body.Embeddings == nil) {
+			var outputCap int64
+			if request.Body != nil && request.Body.MaxOutputTokens != nil {
+				outputCap = *request.Body.MaxOutputTokens
+			}
+			growthKey := kvGrowthKey(eid)
+			// Write does not evict the entry it replaces, so a redispatch to the same endpoint
+			// would leave the earlier entry counted until the pod is deleted.
+			p.PluginState.DeleteKey(request.RequestID, growthKey)
+			p.PluginState.Write(request.RequestID, growthKey, p.kvGrowth.add(eid,
+				uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK), outputCap, requestedSequences(request)))
+		}
 	}
 	if stamp != "" && tracked {
 		p.watchPrefill(ctx, request, result, stamp, ownStamp, targets)
@@ -856,6 +892,19 @@ func (p *InFlightLoadProducer) ResponseBody(
 			p.completionTracker.record(eid, time.Now())
 		}
 		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
+	}
+
+	if p.kvGrowth != nil && !resp.EndOfStream {
+		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrimaryProfileName]); ok {
+			if entry, err := fwkplugin.ReadPluginStateKey[*kvGrowthEntry](p.PluginState, request.RequestID, kvGrowthKey(eid)); err == nil {
+				// Usage is exact when the chunk carries it; the stream event count approximates it otherwise.
+				output := resp.Usage.CompletionTokens
+				if output <= 0 {
+					output = resp.StreamedEvents
+				}
+				entry.request.output.Store(int64(output))
+			}
+		}
 	}
 
 	// Full cleanup on completion vs. lifetime extension on an intermediate chunk.
@@ -1131,6 +1180,16 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	if p.engineLedger != nil {
 		p.engineLedger.delete(endpointID)
 	}
+	if p.kvGrowth != nil {
+		p.kvGrowth.delete(endpointID)
+	}
+}
+
+func (p *InFlightLoadProducer) kvGrowthTokens(endpointID string, now time.Time) int64 {
+	if p.kvGrowth == nil {
+		return 0
+	}
+	return p.kvGrowth.projected(endpointID, now)
 }
 
 func (p *InFlightLoadProducer) GetTokens(eid string) int64 {
