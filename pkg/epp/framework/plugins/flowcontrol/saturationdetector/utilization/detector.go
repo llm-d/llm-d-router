@@ -95,6 +95,10 @@ type Detector struct {
 	// lastStaleWarnNanos is the wall-clock time (UnixNano) of the most recent stale-metrics log,
 	// accessed atomically because Saturation may be called concurrently.
 	lastStaleWarnNanos atomic.Int64
+
+	// lastKVCapacityWarnNanos is the wall-clock time (UnixNano) of the most recent log about a
+	// projected KV cache growth that is not applied.
+	lastKVCapacityWarnNanos atomic.Int64
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -128,9 +132,9 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 }
 
 // Consumes declares InFlightLoad as an optional dependency: it supplies the
-// scrape-lag compensation in Saturation and Filter, but the detector still functions on
-// scraped metrics alone when no inflight-load-producer is configured. DeferredQueueSize is
-// optional too: only engine configs with a deferredRequestsSpec publish it.
+// scrape-lag compensation and the projected KV cache growth in Saturation and Filter, but the
+// detector still functions on scraped metrics alone when no inflight-load-producer is configured.
+// DeferredQueueSize is optional too: only engine configs with a deferredRequestsSpec publish it.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Optional: map[fwkplugin.DataKey]any{
@@ -140,20 +144,59 @@ func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	}
 }
 
+// inFlightLoad returns the endpoint's InFlightLoad attribute, or nil when the endpoint carries
+// none.
+func (d *Detector) inFlightLoad(attrs datalayer.AttributeMap) *attrconcurrency.InFlightLoad {
+	if attrs == nil {
+		return nil
+	}
+	if val, ok := attrs.Get(d.inFlightLoadDataKey); ok {
+		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
+			return load
+		}
+	}
+	return nil
+}
+
 // queueDepth returns the scraped waiting queue less DeferredQueueSize (see
 // attrmetrics.EffectiveWaitingQueueSize), plus the in-flight requests the
 // scrape does not yet reflect (see Saturation).
-func (d *Detector) queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap) float64 {
+func queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap, load *attrconcurrency.InFlightLoad) float64 {
 	if attrs == nil {
 		return float64(m.WaitingQueueSize)
 	}
 	queued := attrmetrics.EffectiveWaitingQueueSize(m.WaitingQueueSize, attrs)
-	if val, ok := attrs.Get(d.inFlightLoadDataKey); ok {
-		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
-			queued += float64(max(0, load.Requests-int64(m.WaitingQueueSize)-int64(m.RunningRequestsSize)))
-		}
+	if load != nil {
+		queued += float64(max(0, load.Requests-int64(m.WaitingQueueSize)-int64(m.RunningRequestsSize)))
 	}
 	return queued
+}
+
+// projectedKVCacheUsage returns the share of its KV cache the endpoint needs if its running
+// requests decode to their output limits (see Saturation). It is zero when the
+// inflight-load-producer projects no growth or the endpoint reports no cache capacity.
+func (d *Detector) projectedKVCacheUsage(m *datalayer.Metrics, load *attrconcurrency.InFlightLoad) float64 {
+	if load == nil || load.KVGrowthTokens <= 0 {
+		return 0
+	}
+	if m.CacheBlockSize <= 0 || m.CacheNumBlocks <= 0 {
+		d.maybeLogMissingKVCapacity()
+		return 0
+	}
+	return m.KVCacheUsagePercent + float64(load.KVGrowthTokens)/(float64(m.CacheBlockSize)*float64(m.CacheNumBlocks))
+}
+
+// maybeLogMissingKVCapacity logs at most once per staleWarnInterval that a projected KV cache
+// growth is not applied.
+func (d *Detector) maybeLogMissingKVCapacity() {
+	now := time.Now().UnixNano()
+	last := d.lastKVCapacityWarnNanos.Load()
+	if now-last < int64(staleWarnInterval) || !d.lastKVCapacityWarnNanos.CompareAndSwap(last, now) {
+		return
+	}
+	d.logger.V(logutil.DEFAULT).Info(
+		"Projected KV cache growth is not applied: an endpoint reports no KV cache capacity; " +
+			"check that the metrics mapping scrapes the cache block size and block count")
 }
 
 // TypedName returns the type and name tuple of this plugin instance.
@@ -175,7 +218,7 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 //
 // For each pod, the score is determined by the most constrained resource (Compute or Memory):
 //
-//	PodScore = Max(WaitingQueue / QueueThreshold, KVCacheUsage / KVCacheThreshold)
+//	PodScore = Max(WaitingQueue / QueueThreshold, KVCacheUsage / KVCacheThreshold, ProjectedKVCacheUsage)
 //
 // WaitingQueue is WaitingQueueSize less the DeferredQueueSize attribute when the extractor
 // publishes one.
@@ -201,6 +244,16 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // term is left as measured. Endpoints without the attribute contribute zero
 // credit and fall back to the scraped queue depth. See the package README for
 // the assumptions the compensation rests on.
+//
+// # Projected KV cache growth
+//
+// When the inflight-load-producer publishes KVGrowthTokens, the score also
+// covers the blocks the running requests can still take as they decode:
+//
+//	ProjectedKVCacheUsage = KVCacheUsage + KVGrowthTokens / (CacheBlockSize * CacheNumBlocks)
+//
+// The term reaches 1.0 when the projected need equals the cache capacity;
+// KVCacheThreshold applies to the measured usage only.
 func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoint) float64 {
 	stage := flowcontrol.SaturationStageFromContext(ctx)
 	if len(candidates) == 0 {
@@ -229,11 +282,13 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			continue
 		}
 
-		qRatio := d.queueDepth(podMetrics, e.GetAttributes()) / float64(d.config.QueueDepthThreshold)
+		attrs := e.GetAttributes()
+		load := d.inFlightLoad(attrs)
+		qRatio := queueDepth(podMetrics, attrs, load) / float64(d.config.QueueDepthThreshold)
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
-		totalScore += max(qRatio, kvRatio)
+		totalScore += max(qRatio, kvRatio, d.projectedKVCacheUsage(podMetrics, load))
 	}
 
 	metrics.RecordFlowControlStaleEndpoints(d.typedName.Name, stage, staleCount)
@@ -289,7 +344,8 @@ func queueLimit(threshold int, headroom float64) float64 {
 //
 // It applies a relaxed limit (Threshold * (1 + Headroom)) to allow for scheduling flexibility and burst tolerance.
 // The KV cache limit is capped at 1.0.
-// The queue depth includes the same scrape-lag compensation as Saturation.
+// The queue depth includes the same scrape-lag compensation as Saturation, and an endpoint whose
+// projected KV cache usage reaches 1.0 is blocked.
 func (d *Detector) Filter(
 	_ context.Context,
 	_ *fwksched.InferenceRequest,
@@ -307,7 +363,9 @@ func (d *Detector) Filter(
 			continue
 		}
 
-		if d.queueDepth(podMetrics, endpoint) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit {
+		load := d.inFlightLoad(endpoint)
+		if queueDepth(podMetrics, endpoint, load) < qLimit && podMetrics.KVCacheUsagePercent < kvLimit &&
+			d.projectedKVCacheUsage(podMetrics, load) < 1.0 {
 			filtered = append(filtered, endpoint)
 		}
 	}
