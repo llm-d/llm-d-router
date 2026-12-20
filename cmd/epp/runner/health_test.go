@@ -69,12 +69,15 @@ func TestHealthServer_WithEngine_LogsFailedCheck(t *testing.T) {
 		protocol              v1.AppProtocol
 		pluginErr             error
 		transportErr          error
-		wantError             string
+		draining              bool
+		wantError             string // empty: the line carries no error
 	}{
 		{name: "readiness_pool_not_synced", service: ReadinessCheckService, leaderElectionEnabled: true, notSynced: true, wantError: "inference pool has not synced"},
 		{name: "readiness_protocol_mismatch", service: ReadinessCheckService, leaderElectionEnabled: true, protocol: "unsupported", wantError: "parser does not support pool protocol"},
 		{name: "readiness_plugin_not_ready", service: ReadinessCheckService, leaderElectionEnabled: true, pluginErr: errors.New("warming"), wantError: "plugin plugin/mock is not ready: warming"},
 		{name: "readiness_transport_not_ready", service: ReadinessCheckService, leaderElectionEnabled: true, transportErr: errors.New("not serving"), wantError: "plugin ext-proc/mock is not ready: not serving"},
+		{name: "readiness_draining", service: ReadinessCheckService, leaderElectionEnabled: true, draining: true},
+		// Named liveness runs the engine's checks only with leader election disabled.
 		{name: "liveness_pool_not_synced", service: LivenessCheckService, notSynced: true, wantError: "inference pool has not synced"},
 		{name: "liveness_protocol_mismatch", service: LivenessCheckService, protocol: "unsupported", wantError: "parser does not support pool protocol"},
 	} {
@@ -101,6 +104,7 @@ func TestHealthServer_WithEngine_LogsFailedCheck(t *testing.T) {
 			})
 			var isLeader, draining atomic.Bool
 			isLeader.Store(true)
+			draining.Store(tt.draining)
 			s := &healthServer{
 				logger:                capture,
 				engine:                eng,
@@ -114,7 +118,12 @@ func TestHealthServer_WithEngine_LogsFailedCheck(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, resp.GetStatus())
 			require.Len(t, healthLines, 1)
-			assert.Contains(t, healthLines[0], fmt.Sprintf("%q=%q", "error", tt.wantError))
+			wantError := `"error"=null`
+			if tt.wantError != "" {
+				wantError = fmt.Sprintf("%q=%q", "error", tt.wantError)
+			}
+			assert.Contains(t, healthLines[0], wantError)
+			assert.Contains(t, healthLines[0], fmt.Sprintf("%q=%t", "draining", tt.draining))
 			for _, field := range []string{"isLive", "protocolMatches", "pluginsReady"} {
 				assert.NotContains(t, healthLines[0], field)
 			}
