@@ -232,10 +232,8 @@ type config struct {
 	// SyncCrossReplicaState controls whether recent per-prompt prefix hashes are
 	// published through a configured CrossReplicaSyncer. Unset defaults to true.
 	SyncCrossReplicaState *bool `json:"syncCrossReplicaState,omitempty"`
-	// MaxSyncedTokens caps total tokens across prompts in each replica's
-	// per-endpoint recent window (converted to hashes via blockSizeTokens).
-	// Aggregate does not re-apply this cap to the union of replicas. Unset or
-	// <= 0 defaults to defaultMaxSyncedTokens.
+	// MaxSyncedTokens caps both the per-replica and merged recent windows
+	// for each endpoint. Non-positive values use defaultMaxSyncedTokens.
 	MaxSyncedTokens int `json:"maxSyncedTokens,omitempty"`
 	// CrossReplicaStateTTL extends the syncer's TTL for recent windows.
 	// redis-syncer applies it to published windows. Each p2p-syncer applies
