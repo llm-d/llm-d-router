@@ -100,6 +100,9 @@ grpcAllowedMethods:
         port: {{ $metricsPort }}
         {{- end }}
         {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+        {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+        {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+        {{- end }}
         filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
         {{- end }}
         {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
@@ -184,6 +187,9 @@ grpcAllowedMethods:
     - type: session-affinity-scorer
     {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
     {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+    {{- end }}
     {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
     - type: metrics-data-source
       parameters:

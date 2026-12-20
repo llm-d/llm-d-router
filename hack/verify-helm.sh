@@ -1019,6 +1019,14 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
       exit 1
     fi
   done
+  for bad_filter_args in "--set-string router.epp.metricsDataSource.filterByQueryParam=false" "--set router.epp.metricsDataSource.filterByQueryParam=1"; do
+    # shellcheck disable=SC2086 # bad_filter_args holds a flag and its value.
+    if ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway ${bad_filter_args} 2>&1 | grep -q "filterByQueryParam must be a boolean"; then
+      continue
+    fi
+    echo "${chart} did not reject non-boolean ${bad_filter_args}"
+    exit 1
+  done
 done
 
 echo "Verifying router.modelServers.type and protocol case normalization..."
