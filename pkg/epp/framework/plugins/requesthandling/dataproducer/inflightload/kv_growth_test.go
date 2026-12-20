@@ -78,6 +78,15 @@ func TestKVGrowthProjected(t *testing.T) {
 		{name: "sequences_end_with_their_request", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{outputCap: 10, sequences: 3}, {}}, want: 100},
 		// The request at its cap keeps its 1000 tokens rather than freeing them.
 		{name: "request_at_cap_keeps_tokens", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{held: 1000, outputCap: 10, output: 10}, {held: 0}}, want: 100},
+		// The three sequences end first, after 10 tokens each, though their request has more tokens
+		// left than the other: 10 * 4.
+		{name: "requests_ordered_by_tokens_left_per_sequence", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{outputCap: 10, sequences: 3}, {outputCap: 20}}, want: 40},
+		// 3 sequences that generated 1,040 tokens have 677 1/3 left each.
+		{name: "uneven_sequences_keep_whole_tokens", maxOutputTokens: 1024, requests: []kvGrowthTestRequest{{sequences: 3, output: 1040}}, want: 2032},
+		// 29 tokens are left over 7 sequences, and 29.0 / 7 * 7 is above 29.
+		{name: "sequence_count_divided_last", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{sequences: 7, output: 671}}, want: 29},
+		// The fourth sequence decodes 677 1/3 tokens by then: 2032 * 4 / 3, rounded up.
+		{name: "fractional_tokens_round_up", maxOutputTokens: 1024, requests: []kvGrowthTestRequest{{sequences: 3, output: 1040}, {}}, want: 2710},
 		{name: "projection_capped_at_2_pow_62", maxOutputTokens: 100, requests: []kvGrowthTestRequest{{sequences: 1 << 62}}, want: 1 << 62},
 	}
 	for _, tc := range tests {
@@ -128,6 +137,15 @@ func TestRequestedSequences(t *testing.T) {
 				},
 			},
 			want: 2,
+		},
+		{
+			// The SGLang parser keeps sampling_params undecoded.
+			name: "sglang_generate_counts_one_sequence",
+			request: &fwksched.InferenceRequest{
+				Headers: map[string]string{":path": "/generate"},
+				Body:    &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap{"sampling_params": json.RawMessage(`{"n":4}`)}},
+			},
+			want: 1,
 		},
 		{
 			name: "generate_choices_in_sampling_params",
@@ -311,6 +329,12 @@ func TestInFlightLoadProducer_KVGrowthCrossReplica(t *testing.T) {
 
 	require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventDelete, Endpoint: ep}))
 	require.Zero(t, spec.Read(ep.GetMetadata().ID.String()).(*attrconcurrency.InFlightLoad).KVGrowthTokens)
+
+	// A replica without kvGrowthMaxOutputTokens keeps the value at zero while a peer reports one.
+	disabled := newEngineLoadTestProducer(ctx, t, Config{}).CrossReplicaState()
+	aggregate = disabled.Aggregate([]any{disabled.Read(ep.GetMetadata().ID.String()), &attrconcurrency.InFlightLoad{Requests: 1, KVGrowthTokens: 70}})
+	require.Equal(t, int64(1), aggregate.(*attrconcurrency.InFlightLoad).Requests)
+	require.Zero(t, aggregate.(*attrconcurrency.InFlightLoad).KVGrowthTokens)
 }
 
 func TestInFlightLoadProducer_KVGrowthConfigInvalid(t *testing.T) {

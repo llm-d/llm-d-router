@@ -63,7 +63,9 @@ type endpointKVGrowth struct {
 	snap atomic.Pointer[kvGrowthSnapshot]
 }
 
-type kvGrowthStep struct{ remaining, sequences, held float64 }
+// kvGrowthStep is a request that can still generate left tokens over its sequences, remaining for
+// each of them.
+type kvGrowthStep struct{ remaining, left, sequences, held float64 }
 
 func (g *endpointKVGrowth) add(r *kvGrowthRequest) {
 	g.mu.Lock()
@@ -101,8 +103,8 @@ func (g *endpointKVGrowth) projected(now time.Time) int64 {
 	var growing float64
 	for r := range g.requests {
 		output := float64(r.output.Load())
-		if remaining := r.outputCap - output/r.sequences; remaining > 0 {
-			g.steps = append(g.steps, kvGrowthStep{remaining: remaining, sequences: r.sequences, held: r.held + output})
+		if left := r.outputCap*r.sequences - output; left > 0 {
+			g.steps = append(g.steps, kvGrowthStep{remaining: left / r.sequences, left: left, sequences: r.sequences, held: r.held + output})
 			growing += r.sequences
 		}
 	}
@@ -110,11 +112,12 @@ func (g *endpointKVGrowth) projected(now time.Time) int64 {
 	var freed, peak float64
 	for _, s := range g.steps {
 		// Requests with as many tokens left end at the same time and count in the first of them.
-		peak = max(peak, s.remaining*growing-freed)
+		// remaining*growing, dividing last so that a whole number of tokens stays whole.
+		peak = max(peak, s.left*growing/s.sequences-freed)
 		growing -= s.sequences
 		freed += s.held
 	}
-	tokens := int64(min(peak, math.MaxInt64/2))
+	tokens := int64(min(math.Ceil(peak), math.MaxInt64/2))
 	g.snap.Store(&kvGrowthSnapshot{at: now, tokens: tokens})
 	return tokens
 }

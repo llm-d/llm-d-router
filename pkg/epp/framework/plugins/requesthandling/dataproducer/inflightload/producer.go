@@ -493,7 +493,11 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 					total.Tokens += ifl.Tokens
 					total.PendingRequests += ifl.PendingRequests
 					total.CompletionsPerSecond += ifl.CompletionsPerSecond
-					total.KVGrowthTokens += ifl.KVGrowthTokens
+					// Without kvGrowthMaxOutputTokens the value stays zero on this replica,
+					// whatever its peers report.
+					if p.kvGrowth != nil {
+						total.KVGrowthTokens += ifl.KVGrowthTokens
+					}
 				}
 			}
 			return total
