@@ -82,12 +82,16 @@ type RequestContext struct {
 	// on this request. The director then keeps router-owned body fields and
 	// protected routing headers without HMAC verification, unless
 	// x-llm-d-unsanitized-body is true.
-	TrustedCaller     bool
-	batchPrefill      fwkrh.BatchPrefillProgress
-	Request           *Request
-	Response          *Response
-	Parser            fwkrh.Parser
-	SchedulingRequest *fwksched.InferenceRequest
+	TrustedCaller bool
+	// SkipResponseProcessing reports that the caller will not process response
+	// frames for this request. The director skips RequestEvictor tracking so a
+	// skipped request never enters the eviction victim queue.
+	SkipResponseProcessing bool
+	batchPrefill           fwkrh.BatchPrefillProgress
+	Request                *Request
+	Response               *Response
+	Parser                 fwkrh.Parser
+	SchedulingRequest      *fwksched.InferenceRequest
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.
