@@ -861,7 +861,7 @@ func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevis
 		t.Fatalf("build decode step: %v", err)
 	}
 	if forceStream {
-		if err := EnableForceStream([]pipeline.Step{conditionalDecodeStep, prefillStep, decodeStep}, "", ""); err != nil {
+		if err := EnableForceStream([]pipeline.Step{conditionalDecodeStep, prefillStep, decodeStep}, "", "", ""); err != nil {
 			t.Fatalf("enable force-stream: %v", err)
 		}
 	}
