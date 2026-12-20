@@ -1000,6 +1000,27 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   done
 done
 
+echo "Verifying router.epp.metricsDataSource.filterByQueryParam renders into both built-in configs only when set..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  for filter_case in "default:0" "false:2" "true:2"; do
+    filter_set="${filter_case%%:*}"
+    filter_want="${filter_case##*:}"
+    filter_args=""
+    filter_value="(true|false)"
+    if [ "${filter_set}" != "default" ]; then
+      filter_args="--set router.epp.metricsDataSource.filterByQueryParam=${filter_set}"
+      filter_value="${filter_set}"
+    fi
+    filter_render_output="${TEMP_DIR}/${chart}-filter-by-query-param-${filter_set}-render.yaml"
+    ${HELM} template "${SCRIPT_ROOT}/config/charts/${chart}" --set router.modelServers.matchLabels.app=llm-instance-gateway ${filter_args} > "${filter_render_output}" || exit 1
+    filter_got=$(grep -Ec -- "^[[:space:]]+filterByQueryParam: ${filter_value}$" "${filter_render_output}" || true)
+    if [ "${filter_got}" != "${filter_want}" ]; then
+      echo "${chart} rendered filterByQueryParam ${filter_got} times, expected ${filter_want}, for router.epp.metricsDataSource.filterByQueryParam=${filter_set}"
+      exit 1
+    fi
+  done
+done
+
 echo "Verifying router.modelServers.type and protocol case normalization..."
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   for engine_case in \

@@ -19,6 +19,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -86,6 +87,10 @@ func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
 	}
 	resp, err := cl.Do(req) //#nosec -- target URL is constructed from operator endpoint metadata
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = redactScrapeURL(urlErr.URL)
+		}
 		return nil, fmt.Errorf("failed to fetch data: %w", err)
 	}
 	defer func() {
@@ -97,8 +102,18 @@ func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code %d from %s", resp.StatusCode, target.Redacted())
+		return nil, &statusError{code: resp.StatusCode, url: redactScrapeURL(target.String())}
 	}
 
 	return parser(resp.Body)
+}
+
+// statusError is a scrape answered with a status other than 200.
+type statusError struct {
+	code int
+	url  string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("unexpected status code %d from %s", e.code, e.url)
 }

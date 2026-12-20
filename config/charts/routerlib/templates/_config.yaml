@@ -99,6 +99,9 @@ grpcAllowedMethods:
         {{- end }}
         port: {{ $metricsPort }}
         {{- end }}
+        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+        {{- end }}
         {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
         insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
     - type: core-metrics-extractor
@@ -179,6 +182,13 @@ grpcAllowedMethods:
     - type: passthrough-parser
     - type: active-request-scorer
     - type: session-affinity-scorer
+    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
+    - type: metrics-data-source
+      parameters:
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+    {{- end }}
     requestHandler:
       parsers:
       - pluginRef: passthrough-parser

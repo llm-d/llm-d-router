@@ -202,7 +202,7 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 		},
 		{
 			name:   "families alone with filterByQueryParam false sends no name[] query params",
-			params: `{"families":["sglang:token_usage"]}`,
+			params: `{"families":["sglang:token_usage"],"filterByQueryParam":false}`,
 			extractors: []fwkplugin.Plugin{
 				familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}},
 			},
@@ -213,13 +213,26 @@ func TestMetricsDataSourcePrometheusNameQueryFiltering(t *testing.T) {
 			},
 		},
 		{
-			name:           "default config sends no name[] query params",
-			params:         `{}`,
-			extractors:     []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
-			wantNameParams: nil,
+			name:       "default config sends name[] query params",
+			params:     `{}`,
+			extractors: []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
+			wantNameParams: []string{
+				"sglang:num_queue_reqs",
+				"sglang:num_queue_reqs_bucket",
+				"sglang:num_queue_reqs_count",
+				"sglang:num_queue_reqs_sum",
+				"sglang:num_queue_reqs_total",
+			},
 			wantParsedNames: []string{
 				"sglang:num_queue_reqs",
 			},
+		},
+		{
+			name:            "explicit_filter_false_sends_no_name_query_params",
+			params:          `{"filterByQueryParam":false}`,
+			extractors:      []fwkplugin.Plugin{familyExtractor{name: "ext1", families: []string{"sglang:num_queue_reqs"}}},
+			wantNameParams:  nil,
+			wantParsedNames: []string{"sglang:num_queue_reqs"},
 		},
 	}
 

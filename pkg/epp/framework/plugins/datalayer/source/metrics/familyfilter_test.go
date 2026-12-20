@@ -84,7 +84,7 @@ func TestFamilyFilterParsesOnlyListedFamilies(t *testing.T) {
 		"vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:prompt_tokens_total",
 		"vllm:e2e_request_latency_seconds", "vllm:cache_config_info", "vllm:not_exposed",
 	}
-	got, err := newFamilyFilter(listed).parse(strings.NewReader(familyFilterPage))
+	got, _, err := newFamilyFilter(listed).parse(strings.NewReader(familyFilterPage))
 	if err != nil {
 		t.Fatalf("parse filtered page: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestFamilyFilterNamesCountersByTheirTotalFamily(t *testing.T) {
 	page := "# HELP requests_total Requests served.\n# TYPE requests_total counter\nrequests_total 7\n" +
 		"# HELP requests_created Requests served.\n# TYPE requests_created gauge\nrequests_created 1.7e+09\n"
 
-	byBase, err := newFamilyFilter([]string{"requests"}).parse(strings.NewReader(page))
+	byBase, _, err := newFamilyFilter([]string{"requests"}).parse(strings.NewReader(page))
 	if err != nil {
 		t.Fatalf("parse by base name: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestFamilyFilterNamesCountersByTheirTotalFamily(t *testing.T) {
 		t.Fatalf("base name kept %v, want nothing", sortedKeys(byBase))
 	}
 
-	byTotal, err := newFamilyFilter([]string{"requests_total"}).parse(strings.NewReader(page))
+	byTotal, _, err := newFamilyFilter([]string{"requests_total"}).parse(strings.NewReader(page))
 	if err != nil {
 		t.Fatalf("parse by _total name: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestFamilyFilterKeepsLinesLongerThanTheReadBuffer(t *testing.T) {
 		"# TYPE vllm:other gauge\n" +
 		`vllm:other{note="` + long + `"} 2.0` + "\n"
 
-	got, err := newFamilyFilter([]string{"vllm:cache_config_info"}).parse(strings.NewReader(page))
+	got, _, err := newFamilyFilter([]string{"vllm:cache_config_info"}).parse(strings.NewReader(page))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestFamilyFilterKeepsTabSeparatedMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse full page: %v", err)
 	}
-	filtered, err := newFamilyFilter([]string{"selected"}).parse(strings.NewReader(page))
+	filtered, _, err := newFamilyFilter([]string{"selected"}).parse(strings.NewReader(page))
 	if err != nil {
 		t.Fatalf("parse filtered page: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestFamilyFilterKeepsTabSeparatedMetadata(t *testing.T) {
 
 func TestFamilyFilterDropsSeparateSuffixFamily(t *testing.T) {
 	page := "# TYPE selected gauge\nselected 1\n# TYPE selected_total gauge\nselected_total 2\n"
-	filtered, err := newFamilyFilter([]string{"selected"}).parse(strings.NewReader(page))
+	filtered, _, err := newFamilyFilter([]string{"selected"}).parse(strings.NewReader(page))
 	if err != nil {
 		t.Fatalf("parse filtered page: %v", err)
 	}

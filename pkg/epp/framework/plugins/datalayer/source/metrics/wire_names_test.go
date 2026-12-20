@@ -248,7 +248,7 @@ func TestNameQueryKeepsDeclaredHistogramSample(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(server.name+"_"+tc.selector, func(t *testing.T) {
 				body := server.restrict(page, buildNameQueryValues([]string{tc.selector})["name[]"])
-				got, err := newFamilyFilter([]string{tc.selector}).parse(strings.NewReader(body))
+				got, _, err := newFamilyFilter([]string{tc.selector}).parse(strings.NewReader(body))
 				require.NoError(t, err)
 				require.Contains(t, got, tc.selector, "served body:\n%s", body)
 				var values []float64

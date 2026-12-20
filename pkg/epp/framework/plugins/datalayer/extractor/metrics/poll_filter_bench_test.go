@@ -101,11 +101,11 @@ func benchRegistry(b *testing.B, gauges, counters []string, latency, length []st
 // unfiltered across 39 families, the SGLang one is smaller. Values are static, so the
 // server-side cost is rendering and not metric updates.
 //
-// Limitation: vLLM builds that ignore name[] (vllm-project/vllm#53140) return the full body, so
-// for them the "on" rows are a request-line cost with no saving. The numbers show what filtering
-// saves on an exporter that honours name[] (promhttp, plain prometheus_client). Loopback hides network
-// transfer time, so ns/op understates the saving on a real network; resp-B/op is the
-// transport-independent figure. Allocation counts are process-wide and include the server.
+// The vllm-ignoring rows model vLLM builds that ignore name[] (vllm-project/vllm#53140): the
+// warm-up polls detect it, so each measured "on" poll is one unfiltered request, the same as
+// "off", and the benchmark fails if any is filtered. Loopback hides network transfer time, so
+// ns/op understates the saving on a real network; resp-B/op is the transport-independent
+// figure. Allocation counts are process-wide and include the server.
 func BenchmarkMetricsPollFilter(b *testing.B) {
 	vllmGauges := []string{
 		"vllm:num_requests_waiting", "vllm:num_requests_running", "vllm:kv_cache_usage_perc",
@@ -141,19 +141,23 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 		"sglang:e2e_request_latency_seconds", "sglang:queue_time_seconds",
 	}
 
+	vllmReg := benchRegistry(b, vllmGauges, vllmCounters, vllmLatency, vllmLength)
 	engines := []struct {
-		name string
-		reg  *prometheus.Registry
+		name, engine string
+		reg          *prometheus.Registry
+		// ignoresNames serves the full body whatever name[] asks for.
+		ignoresNames bool
 	}{
-		{"vllm", benchRegistry(b, vllmGauges, vllmCounters, vllmLatency, vllmLength)},
-		{"sglang", benchRegistry(b, sglangGauges, sglangCounters, sglangLatency, nil)},
+		{"vllm", "vllm", vllmReg, false},
+		{"vllm-ignoring", "vllm", vllmReg, true},
+		{"sglang", "sglang", benchRegistry(b, sglangGauges, sglangCounters, sglangLatency, nil), false},
 	}
 	filters := []struct {
 		name, sourceParams string
 		filtered           bool
 	}{
-		{"off", `{}`, false},
-		{"on", `{"filterByQueryParam":true}`, true},
+		{"off", `{"filterByQueryParam":false}`, false},
+		{"on", `{}`, true},
 	}
 	for _, e := range engines {
 		for _, f := range filters {
@@ -162,8 +166,11 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 				h := promhttp.HandlerFor(e.reg, promhttp.HandlerOpts{DisableCompression: true})
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					requests.Add(1)
-					if len(r.URL.Query()["name[]"]) > 0 {
+					if r.URL.Query().Has("name[]") {
 						filtered.Add(1)
+					}
+					if e.ignoresNames {
+						r.URL.RawQuery = ""
 					}
 					h.ServeHTTP(benchCountingWriter{w, &written}, r)
 				}))
@@ -174,14 +181,18 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 				src, _ := newPipeline(b, f.sourceParams, "")
 				ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 					MetricsHost: u.Host,
-					Labels:      map[string]string{metrics.DefaultEngineTypeLabelKey: e.name},
+					Labels:      map[string]string{metrics.DefaultEngineTypeLabelKey: e.engine},
 				}, nil)
 				ctx := context.Background()
 				for range benchWarmupPolls {
 					require.NoError(b, src.Dispatch(ctx, ep))
 				}
 				wantFiltered := int64(0)
-				if f.filtered {
+				switch {
+				case f.filtered && e.ignoresNames:
+					// The first poll detects the ignored filter; the memo skips it afterwards.
+					wantFiltered = 1
+				case f.filtered:
 					wantFiltered = benchWarmupPolls
 				}
 				require.Equal(b, int64(benchWarmupPolls), requests.Load(), "warm-up requests")
@@ -192,6 +203,7 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 				require.NotZero(b, m.KVCacheUsagePercent, "extracted KV usage")
 				written.Store(0)
 				requests.Store(0)
+				filtered.Store(0)
 
 				b.ReportAllocs()
 				b.ResetTimer()
@@ -203,6 +215,14 @@ func BenchmarkMetricsPollFilter(b *testing.B) {
 				b.StopTimer()
 				if got := requests.Load(); got != int64(b.N) {
 					b.Fatalf("%d requests for %d polls: the unfiltered retry ran", got, b.N)
+				}
+				// A server that ignores name[] is detected during warm-up, so measured polls go unfiltered.
+				wantFiltered = 0
+				if f.filtered && !e.ignoresNames {
+					wantFiltered = int64(b.N)
+				}
+				if got := filtered.Load(); got != wantFiltered {
+					b.Fatalf("%d filtered requests for %d polls, want %d", got, b.N, wantFiltered)
 				}
 				b.ReportMetric(float64(written.Load())/float64(b.N), "resp-B/op")
 			})

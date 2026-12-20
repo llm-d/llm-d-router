@@ -18,6 +18,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/url"
 	"strings"
@@ -85,6 +86,7 @@ func newFilterTestDS(cl Client, opts ...Option) *HTTPDataSource[map[string]int] 
 		path:                   "/metrics",
 		rawQueryProvider:       cfg.rawQueryProvider,
 		retryUnfilteredOnEmpty: cfg.retryUnfilteredOnEmpty,
+		filterIgnoredParser:    cfg.filterIgnoredParser,
 		pathsLabel:             cfg.pathsLabel,
 		merge:                  cfg.merge,
 		shared:                 newSharedScrapeOrNil(cfg.sharedScrapeTTL),
@@ -198,6 +200,78 @@ func TestFilterFallback_SharedScrapeDPRanks(t *testing.T) {
 	})
 }
 
+// parsingTestClient hands the request URL to the parser as the response body.
+type parsingTestClient struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (c *parsingTestClient) Get(_ context.Context, target *url.URL, _ Addressable, parse func(io.Reader) (any, error)) (any, error) {
+	c.mu.Lock()
+	c.seen = append(c.seen, target.String())
+	c.mu.Unlock()
+	return parse(strings.NewReader(target.String()))
+}
+
+// An answer parsed for one engine's query must not reach an endpoint of another engine that
+// shares the scrape URL, even when the server ignored the query.
+func TestFilterFallback_IgnoredFilterAnswerStaysWithItsEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl := &parsingTestClient{}
+		ds := newFilterTestDS(cl,
+			WithSharedScrape(500*time.Millisecond),
+			WithRawQueryProvider(func(m *fwkdl.EndpointMetadata) string { return "name%5B%5D=" + m.Labels["engine"] }),
+			WithRetryUnfilteredOnEmpty(requiredOf()),
+			// The answer is keyed by the request URL, standing in for a map filtered for that
+			// request's families; one sent with name[] reports the filter ignored.
+			WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+				body, err := io.ReadAll(r)
+				return map[string]int{string(body): 1}, strings.Contains(string(body), "name"), err
+			}),
+		)
+		endpoint := func(name, engine string) fwkdl.Endpoint {
+			return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+				ID:          types.NamespacedName{Namespace: "ns", Name: name},
+				MetricsHost: "10.0.0.1:30000",
+				Labels:      map[string]string{"engine": engine},
+			}, fwkdl.NewMetrics())
+		}
+
+		got, err := ds.Poll(t.Context(), endpoint("vllm-pod", "vllm"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"http://10.0.0.1:30000/metrics?name%5B%5D=vllm": 1}, got)
+
+		got, err = ds.Poll(t.Context(), endpoint("sglang-pod", "sglang"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"http://10.0.0.1:30000/metrics": 1}, got,
+			"the SGLang endpoint scrapes the base URL itself under the memo")
+	})
+}
+
+// A server that ignores name[] already sent its full response, so an answer missing a
+// required family is kept and memoized without an unfiltered retry.
+func TestFilterFallback_IgnoredFilterAnswerMissingAFamilyIsNotRetried(t *testing.T) {
+	cl := &parsingTestClient{}
+	ds := newFilterTestDS(cl,
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=need" }),
+		WithRetryUnfilteredOnEmpty(requiredOf("need", "also")),
+		WithFilterIgnoredParser(func(r io.Reader) (any, bool, error) {
+			body, err := io.ReadAll(r)
+			return map[string]int{"need": 1}, strings.Contains(string(body), "name"), err
+		}),
+	)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: "10.0.0.1:30000"}, fwkdl.NewMetrics())
+	for poll := range 2 {
+		got, err := ds.Poll(t.Context(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"need": 1}, got)
+		cl.mu.Lock()
+		assert.Len(t, cl.seen, 1, "requests on poll %d", poll+1)
+		cl.seen = nil
+		cl.mu.Unlock()
+	}
+}
+
 func TestFilterFallback_EndpointPathsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cl := &filterTestClient{emptyWhenFiltered: map[string]bool{
@@ -276,4 +350,21 @@ func TestFilterFallback_DoesNotTriggerOnFetchError(t *testing.T) {
 	ds.filterFallbackMu.RLock()
 	assert.Empty(t, ds.filterFallbackUntil, "fetch errors must not record a fallback entry")
 	ds.filterFallbackMu.RUnlock()
+}
+
+// The error of a failing path names the path without its query, which may carry credentials.
+func TestPollErrorOmitsPathQuery(t *testing.T) {
+	cl := &filterTestClient{errWhenFiltered: map[string]error{"/metrics/prefill": errors.New("connection refused")}}
+	ds := newFilterTestDS(cl,
+		WithEndpointPaths("metricsPaths", func(parts []any, _ []string) any { return parts[0] }),
+		WithRawQueryProvider(func(*fwkdl.EndpointMetadata) string { return "name%5B%5D=m" }),
+	)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		MetricsHost: "10.0.0.9:30000",
+		Labels:      map[string]string{"metricsPaths": "/metrics/prefill?token=s3cret,/metrics/decode"},
+	}, fwkdl.NewMetrics())
+
+	_, err := ds.Poll(t.Context(), ep)
+	require.ErrorContains(t, err, "/metrics/prefill: connection refused")
+	assert.NotContains(t, err.Error(), "s3cret")
 }
