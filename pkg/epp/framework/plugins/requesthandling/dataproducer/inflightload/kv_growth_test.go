@@ -197,18 +197,33 @@ func TestInFlightLoadProducer_KVGrowthLifecycle(t *testing.T) {
 
 func TestInFlightLoadProducer_KVGrowthRedispatchReleasesBothEndpoints(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 100})
-	first := newModelServerWithRole("first", bylabel.RoleDecode)
-	second := newModelServerWithRole("second", bylabel.RoleDecode)
-	req := makeKVGrowthRequest("req", 10, 30)
-	require.NoError(t, p.PreRequest(ctx, req, makeKVGrowthSchedulingResult(first, "decode")))
-	req.SchedulingResult = makeKVGrowthSchedulingResult(second, "decode")
-	require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
 
-	p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
-	require.Zero(t, p.kvGrowthTokens(first.GetMetadata().ID.String(), time.Now()))
-	require.Zero(t, p.kvGrowthTokens(second.GetMetadata().ID.String(), time.Now()))
+	tests := []struct {
+		name       string
+		redispatch string
+	}{
+		{name: "other_endpoint", redispatch: "second"},
+		{name: "same_endpoint", redispatch: "first"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 100})
+			first := newModelServerWithRole("first", bylabel.RoleDecode)
+			target := newModelServerWithRole(tc.redispatch, bylabel.RoleDecode)
+			req := makeKVGrowthRequest("req", 10, 30)
+			require.NoError(t, p.PreRequest(ctx, req, makeKVGrowthSchedulingResult(first, "decode")))
+			req.SchedulingResult = makeKVGrowthSchedulingResult(target, "decode")
+			require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+			require.EqualValues(t, 30, p.kvGrowthTokens(first.GetMetadata().ID.String(), time.Now()))
+			require.EqualValues(t, 30, p.kvGrowthTokens(target.GetMetadata().ID.String(), time.Now()))
+
+			p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, p.kvGrowthTokens(first.GetMetadata().ID.String(), time.Now()))
+			require.Zero(t, p.kvGrowthTokens(target.GetMetadata().ID.String(), time.Now()))
+		})
+	}
 }
 
 func TestInFlightLoadProducer_KVGrowthUntrackedRequests(t *testing.T) {

@@ -735,7 +735,11 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 			if request.Body != nil && request.Body.MaxOutputTokens != nil {
 				outputCap = *request.Body.MaxOutputTokens
 			}
-			p.PluginState.Write(request.RequestID, kvGrowthKey(eid), p.kvGrowth.add(eid,
+			growthKey := kvGrowthKey(eid)
+			// Write does not evict the entry it replaces, so a redispatch to the same endpoint
+			// would leave the earlier entry counted until the pod is deleted.
+			p.PluginState.DeleteKey(request.RequestID, growthKey)
+			p.PluginState.Write(request.RequestID, growthKey, p.kvGrowth.add(eid,
 				uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK), outputCap, requestedSequences(request)))
 		}
 	}

@@ -93,6 +93,10 @@ func (g *endpointKVGrowth) projected(now time.Time) int64 {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	// A caller that waited for the lock reuses the snapshot stored while it waited.
+	if s := g.snap.Load(); s != nil && now.Sub(s.at) < kvGrowthRefreshInterval {
+		return s.tokens
+	}
 	g.steps = g.steps[:0]
 	var growing float64
 	for r := range g.requests {
