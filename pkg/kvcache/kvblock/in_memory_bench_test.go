@@ -522,13 +522,14 @@ func BenchmarkInMemoryIndexConcurrentRead(b *testing.B) {
 					}
 					prompts := populateConcurrentRead(b, idx)
 					ctx := context.Background()
-					stopWriters := startEvictingWriters(ctx, idx, writers)
+					stopWriters, batches := startEvictingWriters(ctx, idx, writers)
 					defer stopWriters()
 
 					var next, found atomic.Int64
 					var wg sync.WaitGroup
 					b.ReportAllocs()
 					b.ResetTimer()
+					batchesBefore := batches.Load()
 					for g := 0; g < readers; g++ {
 						wg.Add(1)
 						go func() {
@@ -548,6 +549,9 @@ func BenchmarkInMemoryIndexConcurrentRead(b *testing.B) {
 					wg.Wait()
 					b.StopTimer()
 					b.ReportMetric(float64(found.Load())/float64(b.N), "keys-found/op")
+					// Writers run unthrottled, so a reader cost is only comparable beside
+					// how much writing it shared the index with.
+					b.ReportMetric(float64(batches.Load()-batchesBefore)/float64(b.N), "writer-batches/op")
 				})
 			}
 		}
@@ -556,8 +560,10 @@ func BenchmarkInMemoryIndexConcurrentRead(b *testing.B) {
 
 // startEvictingWriters starts writers that each add a 64-key batch of their
 // own and evict it again, until the returned stop function runs.
-func startEvictingWriters(ctx context.Context, idx *kvblock.InMemoryIndex, writers int) func() {
+// The counter it returns grows by one per batch added and evicted.
+func startEvictingWriters(ctx context.Context, idx *kvblock.InMemoryIndex, writers int) (func(), *atomic.Int64) {
 	stop := make(chan struct{})
+	batches := &atomic.Int64{}
 	var wg sync.WaitGroup
 	for w := 0; w < writers; w++ {
 		wg.Add(1)
@@ -577,11 +583,12 @@ func startEvictingWriters(ctx context.Context, idx *kvblock.InMemoryIndex, write
 				}
 				_ = idx.Add(ctx, nil, keys, entries)
 				_ = idx.Evict(ctx, kvblock.RequestKey, keys, entries)
+				batches.Add(1)
 			}
 		}(w)
 	}
 	return func() {
 		close(stop)
 		wg.Wait()
-	}
+	}, batches
 }
