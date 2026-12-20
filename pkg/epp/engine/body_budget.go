@@ -18,6 +18,9 @@ package engine
 
 import (
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -121,4 +124,62 @@ func (r *RequestBodyReservation) Release() {
 func RejectRequestBodyBudget() error {
 	metrics.RecordRequestBodyBudgetRejection()
 	return errcommon.Error{Code: errcommon.ResourceExhausted, Msg: errRequestBodyBudgetExhausted.Error()}
+}
+
+// CheckRequestBodyHeaderLimits validates declared Content-Length against the per-request
+// body limit and shared request-body budget, and rejects requests when the budget is full.
+func (e *Engine) CheckRequestBodyHeaderLimits(headers map[string]string) error {
+	if e == nil || (e.maxRequestBodySize <= 0 && e.requestBodyBudget == nil) {
+		return nil
+	}
+	if cl, ok := headers["content-length"]; ok {
+		if n, parseErr := strconv.ParseInt(strings.TrimSpace(cl), 10, 64); parseErr == nil {
+			if n == 0 {
+				return nil
+			}
+			if e.maxRequestBodySize > 0 && n > int64(e.maxRequestBodySize) {
+				return e.payloadTooLargeError()
+			}
+			if e.requestBodyBudget != nil && n > 0 && !e.requestBodyBudget.CanFit(n) {
+				return RejectRequestBodyBudget()
+			}
+		}
+	}
+	if e.requestBodyBudget != nil && e.requestBodyBudget.IsFull() {
+		return RejectRequestBodyBudget()
+	}
+	return nil
+}
+
+// CheckRequestBodySize returns a PayloadTooLarge error when adding chunkLen bytes
+// to buffered bytes would exceed the configured per-request body limit.
+func (e *Engine) CheckRequestBodySize(buffered, chunkLen int) error {
+	if e != nil && e.maxRequestBodySize > 0 && chunkLen > e.maxRequestBodySize-buffered {
+		return e.payloadTooLargeError()
+	}
+	return nil
+}
+
+// ReserveRequestBodyChunk checks chunkLen against the per-request body limit and
+// reserves chunkLen bytes from the shared request-body budget when enabled.
+// It returns the number of budget bytes reserved.
+func (e *Engine) ReserveRequestBodyChunk(buffered, chunkLen int) (int64, error) {
+	if err := e.CheckRequestBodySize(buffered, chunkLen); err != nil {
+		return 0, err
+	}
+	if e == nil || e.requestBodyBudget == nil || chunkLen <= 0 {
+		return 0, nil
+	}
+	n := int64(chunkLen)
+	if !e.requestBodyBudget.TryReserve(n) {
+		return 0, RejectRequestBodyBudget()
+	}
+	return n, nil
+}
+
+func (e *Engine) payloadTooLargeError() error {
+	return errcommon.Error{
+		Code: errcommon.PayloadTooLarge,
+		Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", e.maxRequestBodySize),
+	}
 }

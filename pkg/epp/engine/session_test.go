@@ -441,7 +441,7 @@ func TestSession_SingleChunkLeavesITLObserverNil(t *testing.T) {
 	sess.ModelServerStreaming = true
 	sess.Request.Headers = map[string]string{":path": reqcommon.PathChatCompletions}
 	sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
-	sess.HandleResponseBody(ctx, []byte("data: [DONE]\n\n"), true)
+	sess.handleResponseBody(ctx, []byte("data: [DONE]\n\n"), true)
 	assert.Nil(t, sess.itlObserver)
 }
 
@@ -640,7 +640,7 @@ func TestBuildRequestHeaderMutations_MixedCaseSetHeaderNotRemoved(t *testing.T) 
 		"x-custom": "v1",
 	}
 
-	mut := sess.BuildRequestHeaderMutations(t.Context(), inbound, nil)
+	mut := sess.buildRequestHeaderMutations(t.Context(), inbound, nil)
 	assert.Equal(t, "10.0.0.9:8000", mut.Set["X-Prefiller-Host-Port"])
 	assert.Equal(t, "128", mut.Set["Content-Length"])
 	assert.Equal(t, "v2", mut.Set["X-Custom"])
