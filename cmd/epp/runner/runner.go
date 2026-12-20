@@ -54,6 +54,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -242,7 +243,21 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	if leaderElection {
 		elected = r.isLeader
 	}
+	context.AfterFunc(ctx, r.drainPlugins)
 	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+}
+
+// drainPlugins tells every plugin that implements fwkdl.Drainer that this
+// replica stopped taking new requests.
+func (r *Runner) drainPlugins() {
+	if r.PluginHandle == nil {
+		return
+	}
+	for _, p := range r.PluginHandle.GetAllPlugins() {
+		if d, ok := p.(fwkdl.Drainer); ok {
+			d.StartDrain()
+		}
+	}
 }
 
 // extProcReadiness keeps readiness NOT_SERVING until the ext_proc server has

@@ -17,6 +17,7 @@ limitations under the License.
 package redis
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,9 +44,10 @@ type replicaCounts struct {
 }
 
 // observeReplicas records how many replicas a successful HGETALL of one hash
-// found, this replica included. Every field holds one replica's value and
-// expires stateTTL after that replica last published it, so the fields that
-// remain are the live replicas.
+// found, this replica included. Every value field holds one replica's state and
+// expires stateTTL after that replica last published it. A peer with a
+// draining marker is not counted: it still publishes in-flight load but takes
+// no new requests.
 //
 // The reported count is the largest across the hashes read within stateTTL: a
 // read can see a peer's field expire in one hash before another, and the
@@ -58,10 +60,7 @@ func (s *RedisSyncer) observeReplicas(hashKey string, raw map[string]string) {
 }
 
 func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, now time.Time) {
-	count := int64(len(raw))
-	if _, ok := raw[s.replicaID]; !ok {
-		count++
-	}
+	count := int64(s.liveReplicas(raw))
 
 	s.replicas.mu.Lock()
 	defer s.replicas.mu.Unlock()
@@ -95,6 +94,30 @@ func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, n
 	}
 	s.replicas.maxAt = maxAt
 	s.replicas.active.Store(live)
+}
+
+// liveReplicas counts this replica plus each peer that published a value field
+// and has not published a draining marker. This replica counts itself
+// unconditionally: it is live by definition, and if its own field were missed
+// the count would come up one short and the budget would divide by too few.
+func (s *RedisSyncer) liveReplicas(raw map[string]string) int {
+	draining := map[string]struct{}{}
+	for field := range raw {
+		if id, ok := strings.CutPrefix(field, drainingPrefix); ok && id != s.replicaID {
+			draining[id] = struct{}{}
+		}
+	}
+	ids := map[string]struct{}{s.replicaID: {}}
+	for field := range raw {
+		if strings.HasPrefix(field, drainingPrefix) {
+			continue
+		}
+		if _, out := draining[field]; out {
+			continue
+		}
+		ids[field] = struct{}{}
+	}
+	return len(ids)
 }
 
 // ActiveReplicas implements fwkdl.ReplicaCounter.
