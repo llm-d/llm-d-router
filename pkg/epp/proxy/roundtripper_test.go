@@ -718,7 +718,11 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: tc.maxBodySize}})
-			req := &http.Request{Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), tc.size))), ContentLength: int64(tc.size)}
+			data := make([]byte, tc.size)
+			for i := range data {
+				data[i] = byte(i % 251)
+			}
+			req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.size)}
 			if tc.unknownLength {
 				req.ContentLength = -1
 			}
@@ -728,6 +732,7 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 			require.NoError(t, r.readErr)
 
 			assert.Len(t, r.body, tc.size)
+			assert.True(t, bytes.Equal(data, r.body), "body contents differ")
 			assert.Equal(t, tc.wantCap, cap(r.body))
 		})
 	}
