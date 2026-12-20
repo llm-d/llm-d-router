@@ -27,10 +27,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -44,20 +42,28 @@ import (
 )
 
 // captured records what an upstream test gateway saw so tests can assert on
-// method, path, query, headers, and body.
+// method, path, raw request URI, query, headers, body, and call count.
 type captured struct {
-	mu      sync.Mutex
-	method  string
-	path    string
-	query   string
-	headers http.Header
-	body    []byte
+	mu         sync.Mutex
+	hits       int
+	method     string
+	path       string
+	requestURI string
+	query      string
+	headers    http.Header
+	body       []byte
 }
 
 func (c *captured) get() (string, string, string, http.Header, []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.method, c.path, c.query, c.headers.Clone(), append([]byte(nil), c.body...)
+}
+
+func (c *captured) lastRequest() (int, string, string, []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.method, c.requestURI, append([]byte(nil), c.body...)
 }
 
 // newCapturingUpstream returns an httptest.Server that records the incoming
@@ -71,8 +77,10 @@ func newCapturingUpstream(t *testing.T, status int, respBody string) (*httptest.
 			t.Fatalf("upstream read body: %v", err)
 		}
 		c.mu.Lock()
+		c.hits++
 		c.method = r.Method
 		c.path = r.URL.Path
+		c.requestURI = r.RequestURI
 		c.query = r.URL.RawQuery
 		c.headers = r.Header.Clone()
 		c.body = body
@@ -1136,7 +1144,7 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 		gatewayPrefix  string
 		target         string
 		wantStatus     int
-		wantHits       int32
+		wantHits       int
 		wantRequestURI string
 	}{
 		{name: "parentheses", target: "/v1/items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)"},
@@ -1145,6 +1153,7 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 		{name: "parentheses_double_slash", target: "/v1//items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)"},
 		{name: "exclamation", target: "/v1/run!", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/run!"},
 		{name: "exclamation_dot_segment", target: "/v1/./run!", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/run!"},
+		{name: "punctuation_removed_by_dot_segment", target: "/v1/!/../normal", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/normal"},
 		{name: "apostrophe", target: "/v1/it's", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/it's"},
 		{name: "plain_literal", target: "/v1/normal", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/normal"},
 		{name: "colon_literal", target: "/v1/m:a", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m:a"},
@@ -1158,17 +1167,7 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var hits atomic.Int32
-			var mu sync.Mutex
-			var gotURI string
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits.Add(1)
-				mu.Lock()
-				gotURI = r.RequestURI
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			}))
-			t.Cleanup(upstream.Close)
+			upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
 
 			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL+tt.gatewayPrefix)
 			srv, err := New(config.ServerConfig{HTTPAllowedPaths: allowed}, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw)
@@ -1179,65 +1178,79 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, frontend.URL+tt.target, nil)
 			require.NoError(t, err)
-			resp, err := frontend.Client().Do(req)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = resp.Body.Close() })
-			_, err = io.ReadAll(resp.Body)
-			require.NoError(t, err)
-
-			require.Equal(t, tt.wantStatus, resp.StatusCode)
-			require.Equal(t, tt.wantHits, hits.Load())
-			mu.Lock()
-			actualURI := gotURI
-			mu.Unlock()
-			require.Equal(t, tt.wantRequestURI, actualURI)
-		})
-	}
-}
-
-func TestPassthrough_RedirectsEncodedSeparatorPOST(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		replayable bool
-	}{
-		{name: "replayable_body", replayable: true},
-		{name: "non_replayable_body", replayable: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var hits atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				hits.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			t.Cleanup(upstream.Close)
-
-			srv := newTestServerWithGateway(nil, upstream.URL)
-			frontend := httptest.NewServer(srv.httpServer.Handler)
-			t.Cleanup(frontend.Close)
-
 			client := frontend.Client()
-			client.CheckRedirect = func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			}
-			var body io.Reader = strings.NewReader(`{"input":"hi"}`)
-			if !tc.replayable {
-				body = io.NopCloser(body)
-			}
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+"/v1%2fembeddings?x=1", body)
-			require.NoError(t, err)
-			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
-
+			client.CheckRedirect = reqcommon.RejectRedirect
 			resp, err := client.Do(req)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = resp.Body.Close() })
 			_, err = io.ReadAll(resp.Body)
 			require.NoError(t, err)
 
-			require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
-			require.Equal(t, "/v1/embeddings?x=1", resp.Header.Get("Location"))
-			require.Zero(t, hits.Load())
+			hits, _, gotURI, _ := capture.lastRequest()
+			require.Equal(t, tt.wantStatus, resp.StatusCode)
+			require.Equal(t, tt.wantHits, hits)
+			require.Equal(t, tt.wantRequestURI, gotURI)
 		})
 	}
+}
+
+func TestPassthrough_RedirectsEncodedSeparatorPOST(t *testing.T) {
+	const (
+		payload      = `{"input":"hi"}`
+		target       = "/v1%2fembeddings?x=1"
+		wantLocation = "/v1/embeddings?x=1"
+	)
+
+	t.Run("replayable_body", func(t *testing.T) {
+		upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+		srv := newTestServerWithGateway(nil, upstream.URL)
+		frontend := httptest.NewServer(srv.httpServer.Handler)
+		t.Cleanup(frontend.Close)
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+target, strings.NewReader(payload))
+		require.NoError(t, err)
+		req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+
+		resp, err := frontend.Client().Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.NotNil(t, resp.Request.Response)
+		require.Equal(t, http.StatusTemporaryRedirect, resp.Request.Response.StatusCode)
+		require.Equal(t, wantLocation, resp.Request.Response.Header.Get("Location"))
+		hits, method, gotURI, gotBody := capture.lastRequest()
+		require.Equal(t, 1, hits)
+		require.Equal(t, http.MethodPost, method)
+		require.Equal(t, wantLocation, gotURI)
+		require.Equal(t, payload, string(gotBody))
+	})
+
+	t.Run("non_replayable_body", func(t *testing.T) {
+		upstream, capture := newCapturingUpstream(t, http.StatusOK, "")
+		srv := newTestServerWithGateway(nil, upstream.URL)
+		frontend := httptest.NewServer(srv.httpServer.Handler)
+		t.Cleanup(frontend.Close)
+
+		body := io.NopCloser(strings.NewReader(payload))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+target, body)
+		require.NoError(t, err)
+		req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+
+		resp, err := frontend.Client().Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		// Go returns the 307 without an error when GetBody is nil.
+		require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+		require.Equal(t, wantLocation, resp.Header.Get("Location"))
+		hits, _, _, _ := capture.lastRequest()
+		require.Zero(t, hits)
+	})
 }
 
 func TestCleanPassthroughPath(t *testing.T) {
@@ -1265,14 +1278,13 @@ func TestCleanPassthroughPath(t *testing.T) {
 		name string
 		in   string
 	}{
-		{name: "reuses_clean_path", in: "/v1/models"},
-		{name: "reuses_clean_trailing_slash", in: "/v1/models/"},
+		{name: "zero_allocs_clean_path", in: "/v1/models"},
+		{name: "zero_allocs_clean_trailing_slash", in: "/v1/models/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := string([]byte(tc.in))
-			got := cleanPassthroughPath(in)
-			require.Equal(t, in, got)
-			require.True(t, unsafe.StringData(in) == unsafe.StringData(got), "expected clean path %q to reuse backing bytes", in)
+			require.Zero(t, testing.AllocsPerRun(100, func() {
+				benchCleanedPath = cleanPassthroughPath(tc.in)
+			}))
 		})
 	}
 }

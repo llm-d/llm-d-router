@@ -121,12 +121,17 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || (r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path) {
-		// Keep RawPath for unescaped sub-delimiters such as !, ', (, and ) when
-		// Go sets RawPath equal to Path. Clearing it makes EscapedPath encode
-		// them and fail the literal HTTP path allowlist.
-		literal := r.URL.RawPath != "" && r.URL.RawPath == r.URL.Path
+		// Go sets RawPath equal to Path for unescaped !, ', (, and ). When
+		// RawPath is empty, EscapedPath encodes them and fails the literal
+		// allowlist. Paths that mix those characters with percent-escapes
+		// (such as /v1/items(42)%41) have RawPath != Path, so withPath clears
+		// RawPath and the allowlist returns 403.
+		rawMatchesPath := r.URL.RawPath != "" && r.URL.RawPath == r.URL.Path
 		r = withPath(r, c)
-		if literal && r.URL.EscapedPath() != c {
+		// Restore RawPath only when those four characters remain. EscapedPath
+		// encodes no other allowlisted character, and strings.ContainsAny
+		// avoids allocating an escaped string.
+		if rawMatchesPath && strings.ContainsAny(c, "!'()") {
 			r.URL.RawPath = c
 		}
 	}
