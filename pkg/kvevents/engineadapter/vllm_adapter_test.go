@@ -224,6 +224,25 @@ func TestVLLMParseMessage_ModelOnlyTopic(t *testing.T) {
 	assert.Equal(t, "llama-2-7b", modelName)
 }
 
+// TestVLLMParseMessage_OwnerLikeModelUnchanged tests that only the SGLang
+// adapter strips SGLang's owner suffix; vLLM publishes its topic as configured.
+func TestVLLMParseMessage_OwnerLikeModelUnchanged(t *testing.T) {
+	const model = "m/owner/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	payload, err := msgpack.Marshal([]any{
+		1234567890.0,
+		[]any{[]any{"BlockStored", []any{uint64(100)}, uint64(99), []uint32{1, 2, 3}, 16, nil, "gpu", nil, nil}},
+	})
+	require.NoError(t, err)
+
+	podID, modelName, _, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic:   "kv@pod-1@" + model,
+		Payload: payload,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "pod-1", podID)
+	assert.Equal(t, model, modelName)
+}
+
 // TestVLLMParseMessage_BatchExtraTrailingFields tests a batch from a publisher
 // that serves snapshots, which appends its publisher_id to every batch.
 func TestVLLMParseMessage_BatchExtraTrailingFields(t *testing.T) {

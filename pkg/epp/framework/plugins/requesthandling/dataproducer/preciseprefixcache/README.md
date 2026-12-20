@@ -44,7 +44,11 @@ no `TokenizedPrompt` is a no-op.
 
 Set `kvEventsConfig.engineType` to `sglang` for SGLang KV-events. It defaults
 to `vllm` when omitted. SGLang publishes the configured `topic` verbatim without
-a model suffix. In SGLang's `--kv-events-config`, set `topic` to
+a model suffix, except that a storage backend publishing under a cache owner
+appends `/owner/<sha256 hex>`, which the SGLang adapter removes from the model
+name. SGLang publishes under a cache owner only with `"format": "dynamo"` and a
+publisher bound to a reachable TCP endpoint, so use pod discovery for these
+publishers. In SGLang's `--kv-events-config`, set `topic` to
 `kv@<model-name>` for pod discovery, or `kv@<pod-id>@<model-name>` for
 `zmqEndpoint`. Keep `kvEventsConfig.topicFilter` at `kv@`. Without
 `@<model-name>`, the adapter records an empty model name and lookups miss
