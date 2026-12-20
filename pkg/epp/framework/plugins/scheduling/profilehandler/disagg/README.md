@@ -120,7 +120,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 
 - Completions or Chat Completions with `prompt_logprobs` set
 - Completions with `echo: true` and `logprobs` set
-- non-streaming Chat Completions with `echo: true` (vLLM derives `prompt_logprobs` from `top_logprobs`, which defaults to 0)
+- non-streaming Chat Completions with `echo: true` (vLLM derives `prompt_logprobs` from `top_logprobs`, which defaults to 0). vLLM's Python frontend derives it for a streaming request too. Its Rust frontend (`VLLM_USE_RUST_FRONTEND`) does not and loads the transferred KV, so a streaming `echo` request keeps P/D.
 - `/inference/v1/generate` whose `sampling_params` sets `prompt_logprobs`, `prompt_logprob_token_ids`, or `skip_reading_prefix_cache: true`
 
 #### Inputs consumed

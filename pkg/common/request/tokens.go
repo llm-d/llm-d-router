@@ -184,8 +184,9 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 			fieldTrue(body, FieldEcho) && fieldSet(body, FieldLogprobs)
 	case APITypeChatCompletions:
 		// vLLM derives prompt_logprobs from top_logprobs, which defaults to 0,
-		// when echo is set on a non-streaming request. A streaming echo loads
-		// connector KV.
+		// when echo is set. Its Rust frontend does so only for a non-streaming
+		// request and loads connector KV for a streaming one, so a streaming
+		// echo keeps P/D.
 		return fieldSet(body, FieldPromptLogprobs) ||
 			fieldTrue(body, FieldEcho) && !fieldTrue(body, FieldStream)
 	default:
