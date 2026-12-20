@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -537,7 +538,6 @@ func TestDetector_Saturation_LogsTerms(t *testing.T) {
 			require.InDelta(t, tc.wantProjected, line["projectedKVCache"], 1e-9)
 			require.InDelta(t, tc.wantStale, line["staleMetrics"], 1e-9)
 			require.InDelta(t, len(tc.pods), line["endpoints"], 0)
-			require.Equal(t, false, line["dispatch"])
 			require.InDelta(t, tc.wantAtQueue, line["endpointsAtQueueDepthThreshold"], 0)
 			require.InDelta(t, tc.wantAtKV, line["endpointsAtKVCacheThreshold"], 0)
 			require.InDelta(t, tc.wantAtProjected, line["endpointsAtProjectedKVCacheCapacity"], 0)
@@ -638,33 +638,43 @@ func TestDetector_Saturation_TermCountsUseConfiguredThresholds(t *testing.T) {
 	require.InDelta(t, 1, (*lines)[0]["endpointsAtKVCacheThreshold"], 0)
 }
 
-// An admission plugin evaluates the endpoints kept for one request under the stage name the
-// dispatch loop uses. Here it evaluates endpoint a, and the stage then shrinks to endpoint b.
-func TestDetector_Saturation_TermLogKeepsDispatchLoopApart(t *testing.T) {
+// verbositySink wraps a LogSink and enables the levels up to a verbosity the test changes.
+type verbositySink struct {
+	logr.LogSink
+	verbosity *atomic.Int32
+}
+
+func (s verbositySink) Enabled(level int) bool { return level <= int(s.verbosity.Load()) }
+
+func (s verbositySink) WithName(name string) logr.LogSink {
+	return verbositySink{LogSink: s.LogSink.WithName(name), verbosity: s.verbosity}
+}
+
+func (s verbositySink) WithValues(keysAndValues ...any) logr.LogSink {
+	return verbositySink{LogSink: s.LogSink.WithValues(keysAndValues...), verbosity: s.verbosity}
+}
+
+// An evaluation whose line is not enabled leaves the log interval open, so the first evaluation
+// after the verbosity is raised logs.
+func TestDetector_Saturation_TermLogDisabledKeepsInterval(t *testing.T) {
 	t.Parallel()
 
 	logger, lines := saturationTermLogger()
+	var verbosity atomic.Int32
+	verbosity.Store(logutil.DEFAULT - 1)
 	detector := NewDetector("test-detector", Config{
 		QueueDepthThreshold:       5,
 		KVCacheUtilThreshold:      0.8,
 		MetricsStalenessThreshold: time.Hour,
-	}, logger)
-	now := time.Now()
-	kept := []fwkdl.Endpoint{makePodMetric("a", 0, 0.9, now)}
-	stage := []fwkdl.Endpoint{makePodMetric("b", 6, 0, now)}
-	admissionCtx := flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode)
-	dispatchCtx := flowcontrol.WithDispatchEvaluation(admissionCtx)
+	}, logr.New(verbositySink{LogSink: logger.GetSink(), verbosity: &verbosity}))
+	pods := []fwkdl.Endpoint{makePodMetric("a", 0, 0.88, time.Now())}
 
-	require.InDelta(t, 1.125, detector.Saturation(admissionCtx, kept), 1e-9)
-	require.InDelta(t, 1.2, detector.Saturation(dispatchCtx, stage), 1e-9)
-	detector.Saturation(admissionCtx, kept)
-	detector.Saturation(dispatchCtx, stage)
+	require.InDelta(t, 1.1, detector.Saturation(t.Context(), pods), 1e-9)
+	require.Empty(t, *lines)
 
-	require.Len(t, *lines, 2, "one line for each caller")
-	require.Equal(t, false, (*lines)[0]["dispatch"])
-	require.InDelta(t, 1.125, (*lines)[0]["kvCache"], 1e-9)
-	require.Equal(t, true, (*lines)[1]["dispatch"])
-	require.InDelta(t, 1.2, (*lines)[1]["queueDepth"], 1e-9)
+	verbosity.Store(logutil.DEFAULT)
+	detector.Saturation(t.Context(), pods)
+	require.Len(t, *lines, 1)
 }
 
 // withInFlightLoad attaches the InFlightLoad attribute an inflight-load-producer

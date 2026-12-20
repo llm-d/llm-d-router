@@ -375,33 +375,6 @@ func (h *testHarness) fairnessPolicy(p int) (flowcontrol.FairnessPolicy, error) 
 	return policy, nil
 }
 
-func TestProcessor_Run_MarksDispatchEvaluations(t *testing.T) {
-	t.Parallel()
-
-	h := newTestHarness(t, testCleanupTick)
-	item := h.newTestItem("req-dispatch-mark", testFlow, testTTL)
-	h.addQueue(testFlow)
-	var calls, marked atomic.Int32
-	h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
-		calls.Add(1)
-		if flowcontrol.IsDispatchEvaluation(ctx) {
-			marked.Add(1)
-		}
-		return 0
-	}
-
-	h.Start()
-	require.NoError(t, h.processor.Submit(item))
-	h.Go()
-	outcome, err := h.waitForFinalization(item)
-	require.NoError(t, err)
-	require.Equal(t, types.QueueOutcomeDispatched, outcome)
-	h.Stop()
-
-	require.Positive(t, calls.Load())
-	require.Equal(t, calls.Load(), marked.Load(), "every evaluation by the Run loop carries the mark")
-}
-
 // TestProcessor contains all tests for the `Processor`.
 func TestProcessor(t *testing.T) {
 	t.Parallel()

@@ -102,10 +102,8 @@ type Detector struct {
 
 	// lastTermLogNanos is the wall-clock time (UnixNano) of the most recent log of the terms of a
 	// saturation at or above 1.0, for the unpartitioned pool, the prefill stage and the decode
-	// stage, each kept apart for the dispatch loop and for other callers. An admission plugin
-	// evaluates the endpoints kept for one request under the stage name the dispatch loop uses,
-	// so one interval for both would let that evaluation suppress the line for the whole stage.
-	lastTermLogNanos [3][2]atomic.Int64
+	// stage.
+	lastTermLogNanos [3]atomic.Int64
 }
 
 // NewDetector creates a new instance of the Utilization Detector.
@@ -334,13 +332,12 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 
 	saturation := totalScore / scored
 	if saturation >= 1.0 {
-		if dispatch := flowcontrol.IsDispatchEvaluation(ctx); d.termLogDue(stage, dispatch) {
+		if v := d.logger.V(logutil.DEFAULT); v.Enabled() && d.termLogDue(stage) {
 			// queueDepth, kvCache, projectedKVCache and staleMetrics add up to the saturation.
 			// Two pools can log the same four values with different terms at their limits, which
 			// the three counts tell apart.
-			d.logger.V(logutil.DEFAULT).Info("Saturation is at or above 1.0",
+			v.Info("Saturation is at or above 1.0",
 				"stage", stage,
-				"dispatch", dispatch,
 				"endpoints", len(candidates),
 				"saturation", saturation,
 				"queueDepth", queueScore/scored,
@@ -356,18 +353,14 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 }
 
 // termLogDue reports whether staleWarnInterval has passed since the last log of saturation terms
-// for the stage and caller, and records the current time when it has.
-func (d *Detector) termLogDue(stage string, dispatch bool) bool {
-	byCaller := &d.lastTermLogNanos[0]
+// for the stage, and records the current time when it has.
+func (d *Detector) termLogDue(stage string) bool {
+	last := &d.lastTermLogNanos[0]
 	switch stage {
 	case flowcontrol.SaturationStagePrefill:
-		byCaller = &d.lastTermLogNanos[1]
+		last = &d.lastTermLogNanos[1]
 	case flowcontrol.SaturationStageDecode:
-		byCaller = &d.lastTermLogNanos[2]
-	}
-	last := &byCaller[0]
-	if dispatch {
-		last = &byCaller[1]
+		last = &d.lastTermLogNanos[2]
 	}
 	now := time.Now().UnixNano()
 	prev := last.Load()
