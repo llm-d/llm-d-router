@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -131,9 +132,8 @@ flowControl:
 	eppConfig, err := r.parseConfigurationPhaseTwo(ctx, rawConfig, ds, opts.RefreshMetricsInterval)
 	require.NoError(t, err)
 
-	_, _, plane, _ := r.initAdmissionControl(ctx, opts, eppConfig, &drainEndpointCandidates{}, "qos-test-pool", "test-ns/qos-test-pool")
-	registry, ok := plane.(*fcregistry.FlowRegistry)
-	require.True(t, ok, "flow control should be enabled")
+	require.NotNil(t, eppConfig.FlowControlConfig, "flow control should be enabled")
+	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logr.Discard())
 	registry.ApplyDesiredPriorities(map[int]struct{}{})
 
 	assert.ElementsMatch(t, []int{100, 10, 0, -10}, registry.AllOrderedPriorityLevels())
