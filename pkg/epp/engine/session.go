@@ -134,15 +134,16 @@ type SessionDeps struct {
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
 type RequestHeadersInput struct {
-	Method       string
-	Path         string            // raw path including query string
-	Headers      map[string]string // lowercase keys, one value for each key
-	TraceHeaders http.Header       // optional multi-value traceparent/tracestate/baggage headers
-	Duplicates   sets.Set[string]  // optional lowercased keys that appeared more than once
-	Metadata     map[string]any    // optional subset filter metadata (e.g. from Envoy)
-	HasBody      bool
-	IsWebSocket  bool // takes precedence over HasBody == false
-	IsGRPC       bool // true when the transport detected a gRPC request across all header lines
+	Method        string
+	Path          string            // raw path including query string
+	Headers       map[string]string // lowercase keys, one value for each key
+	TraceHeaders  http.Header       // optional multi-value traceparent/tracestate/baggage headers
+	Duplicates    sets.Set[string]  // optional lowercased keys that appeared more than once
+	Metadata      map[string]any    // optional subset filter metadata (e.g. from Envoy)
+	HasBody       bool
+	IsWebSocket   bool // takes precedence over HasBody == false
+	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
+	TrustedCaller bool // true when the transport adapter vouches for caller trust
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -500,6 +501,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 	if in.Path != "" && s.Request.Headers[":path"] == "" {
 		s.Request.Headers[":path"] = in.Path
 	}
+	s.TrustedCaller = in.TrustedCaller
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
 	if in.Metadata != nil {
