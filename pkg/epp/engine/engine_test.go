@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -96,6 +97,80 @@ type recordingDatastore struct {
 func (d *recordingDatastore) PoolGet() (*datalayer.EndpointPool, error) {
 	d.once.Do(func() { close(d.refreshed) })
 	return d.Datastore.PoolGet()
+}
+
+// refreshRecord is one metrics refresh: when it ran and how many endpoints
+// had fresh metrics.
+type refreshRecord struct {
+	elapsed time.Duration
+	fresh   int
+}
+
+// agingDatastore holds one endpoint whose metrics were last updated at start,
+// and records every metrics refresh.
+type agingDatastore struct {
+	datastore.Datastore
+	start    time.Time
+	endpoint fwkdl.Endpoint
+	mu       sync.Mutex
+	records  []refreshRecord
+}
+
+func (d *agingDatastore) PoolGet() (*datalayer.EndpointPool, error) {
+	return datalayer.NewEndpointPool("default", "pool"), nil
+}
+
+func (d *agingDatastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
+	var fresh []fwkdl.Endpoint
+	if predicate(d.endpoint) {
+		fresh = append(fresh, d.endpoint)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.records = append(d.records, refreshRecord{elapsed: time.Since(d.start), fresh: len(fresh)})
+	return fresh
+}
+
+// The engine refreshes pool metrics every RefreshPrometheusMetricsInterval and
+// counts an endpoint as fresh for MetricsStalenessThreshold. The two values
+// differ, so the test fails if the engine swaps them. The threshold falls
+// between two refreshes, so the test does not depend on whether it is inclusive.
+//
+// Start sets process-wide metric state, so the test is not parallel.
+func TestEngineStart_RefreshIntervalAndStalenessThreshold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		endpointMetrics := fwkdl.NewMetrics()
+		endpointMetrics.UpdateTime = start
+		ds := &agingDatastore{
+			start:    start,
+			endpoint: fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, endpointMetrics),
+		}
+		eng := NewWithDependencies(Dependencies{
+			Config: Config{
+				RefreshPrometheusMetricsInterval: 10 * time.Second,
+				MetricsStalenessThreshold:        25 * time.Second,
+			},
+			Datastore: ds,
+			Logger:    logr.Discard(),
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- eng.Start(ctx) }()
+
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+		cancel()
+		require.NoError(t, <-done)
+
+		ds.mu.Lock()
+		defer ds.mu.Unlock()
+		assert.Equal(t, []refreshRecord{
+			{elapsed: 10 * time.Second, fresh: 1},
+			{elapsed: 20 * time.Second, fresh: 1},
+			{elapsed: 30 * time.Second, fresh: 0},
+		}, ds.records)
+	})
 }
 
 func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
