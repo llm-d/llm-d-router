@@ -7,6 +7,7 @@ status: stable
 sources:
   - { id: "issue-2598-ic-7154288274", resource: "https://github.com/llm-d/llm-d-router/issues/2598#issuecomment-7154288274", author: "human:ahg-g", last_modified: "2026-11-25T05:56:45Z" }
   - { id: "issue-2598-ic-7159975186", resource: "https://github.com/llm-d/llm-d-router/issues/2598#issuecomment-7159975186", author: "human:ahg-g", last_modified: "2026-11-25T10:38:35Z" }
+  - { id: "issue-5571-ic-7883164378", resource: "https://github.com/llm-d/llm-d-router/issues/5571#issuecomment-7883164378", author: "human:ahg-g", last_modified: "2026-12-20T08:12:13Z" }
 ---
 
 # Context
@@ -22,7 +23,8 @@ Related rule: [Multi-worker DP endpoint keys by host, port, and rank](../rules/u
 
 # Outcome
 
-Position B. EPP represents internal DP/DEP ranks as explicit per-rank endpoints (merged across #3817, #3818, #3819, #3820, #3821, and #4533).[^issue-2598-ic-7154288274][^issue-2598-ic-7159975186] For `RankByHeader` endpoints (multiple ranks behind a shared port), `Director.prepareRequest` trims fallback destinations and stamps `x-data-parallel-rank`, while port-per-rank endpoints such as Rust `sglang-server` set `RankByHeader` to `false` and keep fallback destinations. For Rust `sglang-server` where rank 0 serves `/metrics` for all local ranks, `core-metrics-extractor` pairs opt-in `filterByRank: true` with a shared rank-0 `metrics-data-source` port, `metrics-data-source` preserves query strings for `/v1/loads?format=prometheus`, and external ingress strips client `disagg_prefill_dp_rank` and internal `x-llm-d-prefiller-data-parallel-rank`.
+Position B. EPP represents internal DP/DEP ranks as explicit per-rank endpoints (merged across #3817, #3818, #3819, #3820, #3821, and #4533).[^issue-2598-ic-7154288274][^issue-2598-ic-7159975186] For `RankByHeader` endpoints (multiple ranks behind a shared port), `Director.prepareRequest` trims fallback destinations and stamps `x-data-parallel-rank` and `x-override-routed-dp-rank` (read by SGLang's native `/generate`), and the P/D sidecar sets or removes both headers together on the prefill leg and removes both on encoder requests,[^issue-5571-ic-7883164378] while port-per-rank endpoints such as Rust `sglang-server` set `RankByHeader` to `false` and keep fallback destinations. For Rust `sglang-server` where rank 0 serves `/metrics` for all local ranks, `core-metrics-extractor` pairs opt-in `filterByRank: true` with a shared rank-0 `metrics-data-source` port, `metrics-data-source` preserves query strings for `/v1/loads?format=prometheus`, and external ingress strips client `disagg_prefill_dp_rank` and internal `x-llm-d-prefiller-data-parallel-rank`.
 
 [^issue-2598-ic-7154288274]: [#2598](https://github.com/llm-d/llm-d-router/issues/2598#issuecomment-7154288274) (human:ahg-g)
 [^issue-2598-ic-7159975186]: [#2598](https://github.com/llm-d/llm-d-router/issues/2598#issuecomment-7159975186) (human:ahg-g)
+[^issue-5571-ic-7883164378]: [#5571](https://github.com/llm-d/llm-d-router/issues/5571#issuecomment-7883164378) (human:ahg-g)

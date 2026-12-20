@@ -283,8 +283,9 @@ func (s *Server) fanoutEncoder(
 			}
 
 			req := cloneRequestWithBody(gctx, baseReq, body)
-			// The rank header of the client request names a rank of the decode worker.
+			// The rank headers of the client request name a rank of the decode worker.
 			req.Header.Del(routing.DataParallelRankHeader)
+			req.Header.Del(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
 			req.URL.Path = encoderPath
 			req.URL.RawPath = ""
 			req.Header.Set("Content-Type", "application/json")

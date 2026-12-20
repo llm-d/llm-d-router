@@ -116,6 +116,7 @@ func TestDataParallelRank_VllmInference(t *testing.T) {
 			setHeaders := mutation.GetSetHeaders()
 			require.Equal(t, tt.wantEndpoint, headerValue(setHeaders, metadata.DestinationEndpointKey))
 			require.Equal(t, tt.wantRank, headerValue(setHeaders, routing.DataParallelRankHeader))
+			require.Equal(t, tt.wantRank, headerValue(setHeaders, reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 			require.NotContains(t, mutation.GetRemoveHeaders(), routing.DataParallelRankHeader)
 		})
 	}

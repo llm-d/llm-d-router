@@ -43,6 +43,8 @@ const (
 // setPrefillDPRank sets the prefill request's data-parallel rank to the one the
 // EPP picked on the prefill worker, removes it when only the decode worker is a
 // rank endpoint, or leaves it unchanged when neither pool uses rank endpoints.
+// SGLang applies x-override-routed-dp-rank ahead of the body, so it follows the
+// rank header.
 func setPrefillDPRank(preq *http.Request) {
 	rank, ok := preq.Context().Value(prefillDPRankKey).(string)
 	if !ok {
@@ -50,9 +52,11 @@ func setPrefillDPRank(preq *http.Request) {
 	}
 	if rank == "" {
 		preq.Header.Del(routing.DataParallelRankHeader)
+		preq.Header.Del(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
 		return
 	}
 	preq.Header.Set(routing.DataParallelRankHeader, rank)
+	preq.Header.Set(reqcommon.SGLangOverrideRoutedDPRankHeaderKey, rank)
 }
 
 // prefillDPRank returns the data-parallel rank setPrefillDPRank leaves on the

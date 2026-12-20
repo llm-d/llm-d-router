@@ -226,8 +226,9 @@ var _ = Describe("SGLang Connector", func() {
 	// Writing routed_dp_rank into each leg's body also covers native /generate.
 	It("sends the EPP's prefill and decode ranks in both request bodies and headers", func() {
 		prefill, decode, prefillHeaders, decodeHeaders := sendRanked(map[string]string{
-			routing.DataParallelRankHeader:        "0",
-			routing.PrefillDataParallelRankHeader: "3",
+			routing.DataParallelRankHeader:                "0",
+			reqcommon.SGLangOverrideRoutedDPRankHeaderKey: "0",
+			routing.PrefillDataParallelRankHeader:         "3",
 		})
 		Expect(prefill).To(HaveKeyWithValue(reqcommon.FieldDisaggPrefillDPRank, float64(3)))
 		Expect(prefill).To(HaveKeyWithValue(reqcommon.FieldRoutedDPRank, float64(3)))
@@ -235,18 +236,23 @@ var _ = Describe("SGLang Connector", func() {
 		Expect(decode).To(HaveKeyWithValue(reqcommon.FieldRoutedDPRank, float64(0)))
 		Expect(prefillHeaders.Get(routing.DataParallelRankHeader)).To(Equal("3"))
 		Expect(decodeHeaders.Get(routing.DataParallelRankHeader)).To(Equal("0"))
+		// SGLang applies x-override-routed-dp-rank ahead of the body.
+		Expect(prefillHeaders.Get(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)).To(Equal("3"))
+		Expect(decodeHeaders.Get(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)).To(Equal("0"))
 	})
 
 	It("omits disagg_prefill_dp_rank and prefill routed_dp_rank when the EPP sent none", func() {
 		prefill, decode, prefillHeaders, _ := sendRanked(map[string]string{
-			routing.DataParallelRankHeader:        "1",
-			routing.PrefillDataParallelRankHeader: routing.NoDataParallelRank,
+			routing.DataParallelRankHeader:                "1",
+			reqcommon.SGLangOverrideRoutedDPRankHeaderKey: "1",
+			routing.PrefillDataParallelRankHeader:         routing.NoDataParallelRank,
 		})
 		Expect(prefill).ToNot(HaveKey(reqcommon.FieldDisaggPrefillDPRank))
 		Expect(prefill).ToNot(HaveKey(reqcommon.FieldRoutedDPRank))
 		Expect(decode).ToNot(HaveKey(reqcommon.FieldDisaggPrefillDPRank))
 		Expect(decode).To(HaveKeyWithValue(reqcommon.FieldRoutedDPRank, float64(1)))
 		Expect(prefillHeaders.Get(routing.DataParallelRankHeader)).To(BeEmpty())
+		Expect(prefillHeaders.Get(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)).To(BeEmpty())
 	})
 
 	It("should not panic when prefill response is slower than decode response", func() {

@@ -1141,8 +1141,11 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				require.NotNil(t, action.Decision)
 				gotRank, found := action.Decision.HeaderMutations.Set[routing.DataParallelRankHeader]
 				assert.Equal(t, tc.wantSet, found)
+				gotOverride, overrideFound := action.Decision.HeaderMutations.Set[reqcommon.SGLangOverrideRoutedDPRankHeaderKey]
+				assert.Equal(t, tc.wantSet, overrideFound)
 				if tc.wantSet {
 					assert.Equal(t, tc.wantRank, gotRank)
+					assert.Equal(t, tc.wantRank, gotOverride)
 				}
 			})
 		}

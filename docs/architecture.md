@@ -145,7 +145,8 @@ SGLang also reads `x-override-bootstrap-host`, `x-override-bootstrap-port`,
 `x-override-disagg-prefill-dp-rank` ahead of the matching body fields. The EPP
 drops client copies of these headers at ingress and removes them from the
 forwarded request under every sanitization policy, and the standalone chart's
-fail-open route removes them too.
+fail-open route removes them too. The EPP sets `x-override-routed-dp-rank` itself
+on a request to a [data-parallel rank endpoint](data-parallel-ranks.md#rank-endpoints).
 
 To trust an internal caller such as the Coordinator while still sanitizing
 direct client traffic, configure `requestHandler.trustedCallerAuth` with a

@@ -1321,7 +1321,10 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 				}
 			}
 		}
-		reqCtx.Request.Headers[routing.DataParallelRankHeader] = strconv.Itoa(reqCtx.TargetPod.RankIndex)
+		rank := strconv.Itoa(reqCtx.TargetPod.RankIndex)
+		reqCtx.Request.Headers[routing.DataParallelRankHeader] = rank
+		// SGLang's native /generate reads only this header, not x-data-parallel-rank.
+		reqCtx.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
 	}
 
 	// Default-deny for "Prefer: if-available" when no PreRequest plugin
