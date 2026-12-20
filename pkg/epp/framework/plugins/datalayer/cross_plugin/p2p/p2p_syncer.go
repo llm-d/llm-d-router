@@ -369,8 +369,9 @@ func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {
 	s.source.Store(&source)
 }
 
-func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) string {
-	return string(key) + ":" + endpointID
+// Either component can contain a colon. Keep them separate for membership checks.
+func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) [2]string {
+	return [2]string{string(key), endpointID}
 }
 
 func (s *P2PSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
@@ -385,32 +386,49 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	if len(endpointIDs) == 0 {
 		return failures
 	}
-	s.registerSpec(spec, endpointIDs)
 
+	// Published bytes are immutable. Capture only the slice headers so a slow
+	// contributor or a large comparison cannot block other publishers.
 	now := time.Now()
-	values := make(map[string][]byte)
+	recent := make([][]byte, len(endpointIDs))
 	s.sendMu.Lock()
 	resends := s.resends
 	sent := s.sent[spec.StateKey]
-	for _, endpointID := range endpointIDs {
+	for i, endpointID := range endpointIDs {
+		if prev := sent[endpointID]; prev != nil && now.Sub(prev.sentAt) < s.refreshInterval {
+			recent[i] = prev.data
+		}
+	}
+	s.sendMu.Unlock()
+
+	values := make(map[string][]byte)
+	var prototype fwkdl.Cloneable
+	for i, endpointID := range endpointIDs {
 		if err := ctx.Err(); err != nil {
 			failures[endpointID] = err
 			continue
 		}
-		data, err := crossreplica.EncodeValue(spec.Read(endpointID))
+		value := spec.Read(endpointID)
+		data, err := crossreplica.EncodeValue(value)
 		if err != nil {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: encode: %w", err)
 			continue
 		}
-		if prev, ok := sent[endpointID]; ok && now.Sub(prev.sentAt) < s.refreshInterval && bytes.Equal(prev.data, data) {
+		if bytes.Equal(recent[i], data) {
 			continue
+		}
+		if prototype == nil {
+			prototype = value
 		}
 		values[endpointID] = data
 	}
-	s.sendMu.Unlock()
 
 	if len(values) == 0 {
 		return failures
+	}
+	// recordSent creates the key's sent map only after registration.
+	if sent == nil {
+		s.registerSpec(spec, prototype)
 	}
 	s.sendValues(spec.StateKey, values, failures)
 	queued := s.recordSent(spec.StateKey, values, failures, now, resends)
@@ -575,19 +593,11 @@ func (s *P2PSyncer) CheckCoordination() error {
 	return fwkdl.ErrCoordinationUnsupported
 }
 
-// registerSpec records the value type and aggregate for key, taking the type
-// from the first endpoint that has a value.
-func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, endpointIDs []string) {
+func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cloneable) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	if _, ok := s.specs[spec.StateKey]; ok {
-		return
-	}
-	for _, endpointID := range endpointIDs {
-		if prototype := spec.Read(endpointID); prototype != nil {
-			s.specs[spec.StateKey] = &keySpec{prototype: prototype, aggregate: spec.Aggregate}
-			return
-		}
+	if s.specs[spec.StateKey] == nil {
+		s.specs[spec.StateKey] = &keySpec{prototype: prototype, aggregate: spec.Aggregate}
 	}
 }
 
@@ -643,16 +653,12 @@ func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
 		byEndpoint = make(map[string]map[string]*receivedValue)
 		s.received[key] = byEndpoint
 	}
-	s.sendMu.Lock()
-	sent := s.sent[key]
-	accepted := make(map[string][]byte, len(env.Values))
 	for endpointID, raw := range env.Values {
-		if _, ok := sent[endpointID]; ok {
-			accepted[endpointID] = raw
+		// recordSent creates even an empty snapshot. Delete removes it under
+		// recvMu, so this check stays valid until we finish the update.
+		if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
+			continue
 		}
-	}
-	s.sendMu.Unlock()
-	for endpointID, raw := range accepted {
 		byReplica := byEndpoint[endpointID]
 		rawHash := xxhash.Sum64(raw)
 		if existing := byReplica[env.Replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
