@@ -324,6 +324,8 @@ type Session struct {
 	toolCallingResponseRecorded    bool
 	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
+	requestIsGRPC                  bool
+	responseRewriteState           uint8
 }
 
 // NewSession creates a Session whose Context derives from ctx. When
@@ -676,6 +678,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 	isGRPC := in.IsGRPC ||
 		grpcframe.IsContentType(s.Request.Headers[reqcommon.HeaderContentType]) ||
 		(grpcframe.HasTETrailers(s.Request.Headers[grpcframe.HeaderTE]) && grpcframe.HasPackageQualifiedMethodPath(path))
+	s.requestIsGRPC = isGRPC
 	if isGRPC && !s.deps.ParserRegistry.AllowsGRPCMethod(path) {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
 		return HeaderAction{}, errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
@@ -1254,6 +1257,12 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus)
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
 
+	if s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName {
+		s.responseRewriteState = s.evalResponseRewriteState(in.Duplicates)
+	} else {
+		s.responseRewriteState = responseRewriteUnset
+	}
+
 	action := ResponseHeaderAction{
 		Mutations: mutations,
 	}
@@ -1265,8 +1274,8 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	default:
 		action.BodyMode = BodyModeBuffer
 	}
-	modelRewrite := s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName
-	action.LengthChanges = modelRewrite || (s.StreamUsageRequested && isEventStream)
+	action.LengthChanges = action.BodyMode != BodyModeOpaque &&
+		(s.canRewriteResponseModelName() || (s.StreamUsageRequested && isEventStream))
 
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
