@@ -214,6 +214,16 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 		// since the request fails on this return and reqCtx.Body is never sent.
 		return unreachableFormatError(format)
 	}
+
+	if !reqCtx.PrefillRan && len(reqCtx.ECTransferParams) > 0 {
+		ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
+		if err != nil {
+			return fmt.Errorf("decode: %w", err)
+		}
+		if len(ecParams) > 0 {
+			reqCtx.Body[reqcommon.FieldECTransferParams] = ecParams
+		}
+	}
 	return nil
 }
 
@@ -261,7 +271,9 @@ func injectMediaPartUUIDs(items []any, apiType reqcommon.APIType, entries []pipe
 		modCounter[media.modality]++
 		hashes := hashesByMod[media.modality]
 		if localIdx < len(hashes) {
-			media.part[reqcommon.FieldUUID] = hashes[localIdx]
+			if hash := hashes[localIdx]; hash != "" {
+				media.part[reqcommon.FieldUUID] = hash
+			}
 			continue
 		}
 		// A miss means entries and parts got out of line upstream (see
