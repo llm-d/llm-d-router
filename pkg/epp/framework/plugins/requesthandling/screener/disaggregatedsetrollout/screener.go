@@ -100,11 +100,12 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
-		if routed := c.routedShares(request, distribution); routed != nil {
-			// A routed request draws, and overflows, only within its class.
-			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed)
+		if routed := routedShares(request, distribution, allowedRevisions); routed != nil {
+			// A routed request draws, and overflows, only within its route's
+			// revisions, so no cap applies.
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed, nil)
 		} else {
-			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares)
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.capped)
 		}
 		if drawn == "" {
 			// Every covered revision is at share 0: unheaded traffic has no
@@ -182,12 +183,14 @@ func (c *Screener) recordSelection(ctx context.Context, request *fwksched.Infere
 // chooseRevision returns the drawn revision, the revision after overflow, and
 // the source of the draw. A session identifier or conversation prefix keys the
 // draw first; otherwise the prefix cache step may pick a revision before the
-// weighted random draw.
+// weighted random draw. Overflow and the cache step never move a request into
+// a capped revision.
 func (c *Screener) chooseRevision(
 	ctx context.Context,
 	request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 	shares map[string]float64,
+	capped map[string]struct{},
 ) (string, string, selectionSource) {
 	if len(shares) <= 1 {
 		for revision := range shares {
@@ -197,18 +200,18 @@ func (c *Screener) chooseRevision(
 	}
 	if key, source := c.affinityKey(ctx, request); source != sourceRandom {
 		drawn := pickRendezvousRevision(shares, key)
-		return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
+		return drawn, c.overflowRevision(ctx, request, endpoints, shares, capped, drawn, func(withRoom map[string]float64) string {
 			return pickRendezvousRevision(withRoom, key)
 		}), source
 	}
 	draw := rand.Float64() //#nosec G404 -- traffic split across revisions, not security-sensitive
-	if cached := c.cacheRevision(ctx, request, endpoints, shares); cached != "" {
-		return cached, c.overflowRevision(ctx, request, endpoints, shares, cached, func(withRoom map[string]float64) string {
+	if cached := c.cacheRevision(ctx, request, endpoints, shares, capped); cached != "" {
+		return cached, c.overflowRevision(ctx, request, endpoints, shares, capped, cached, func(withRoom map[string]float64) string {
 			return pickWeightedRevision(withRoom, draw)
 		}), sourceCache
 	}
 	drawn := pickWeightedRevision(shares, draw)
-	return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
+	return drawn, c.overflowRevision(ctx, request, endpoints, shares, capped, drawn, func(withRoom map[string]float64) string {
 		return pickWeightedRevision(withRoom, drawWithin(shares, drawn, draw))
 	}), sourceRandom
 }

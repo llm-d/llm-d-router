@@ -433,7 +433,7 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.affinity.prefixCache.shareSlack` | number | No | `0.1` | How far, from `0` to `1`, a revision's recent fraction of selections may run above its share before the cache step stops choosing it. |
 | `revisionGating.trafficSplit.labelKey` | string | No | `disaggregatedset.x-k8s.io/name` | Pod label whose value names a revision's class; by default each DisaggregatedSet is a class. |
 | `revisionGating.trafficSplit.percent` | map | No | | Percent of traffic per class, each within [0, 100], sum at most 100; see [Canary Testing](#canary-testing-traffic-split). |
-| `revisionGating.trafficSplit.takeOver` | boolean | No | `false` | When no unlisted revision is covered, let the listed classes serve all traffic. Off: such requests get `503`. |
+| `revisionGating.trafficSplit.takeOver` | boolean | No | `false` | When no unlisted revision is covered and the listed percents sum below 100, let the listed classes serve all traffic. Off: such requests get `503`. |
 | `revisionGating.trafficSplit.routes` | array | No | | Requests to send to a class; see [Canary Testing](#canary-testing-traffic-split). |
 | `revisionGating.trafficSplit.routes[].to` | string | With the default `labelKey` | | Class to route to, such as a DisaggregatedSet name. |
 | `revisionGating.trafficSplit.routes[].header` | string | No | `x-llm-d-inference-fairness-id` | Request header to match. |
@@ -522,10 +522,14 @@ revisionGating:
   never raise a class above its percent.
 - A class that only routes target, or set to `0`, gets no other traffic.
 - If no other revision is covered, unrouted requests get `503`, unless
-  `takeOver: true`.
+  `takeOver: true` or the running listed classes' percents add up to 100 (such
+  as `{canary: 100}`).
 - An empty `trafficSplit` changes nothing.
 - A caller-supplied revision header is honored only from a trusted caller; see
   [Rollout revision proofs](../../../../../../../docs/coordinator_architecture.md#rollout-revision-proofs).
+- The revision proof covers only the revision header, not `routes[].header`: set
+  or strip that header (and the deprecated `x-gateway-inference-fairness-id`) at
+  the gateway, or a caller can pick its route.
 
 ### Live changes
 

@@ -128,7 +128,7 @@ func prepareReconfigure(candidate *configapiv1.EndpointPickerConfig, plugins map
 		if !ok {
 			continue
 		}
-		apply, err := plugin.PrepareReconfigure(spec.Parameters)
+		apply, err := plugin.PrepareReconfigure(fwkplugin.StrictDecoder(spec.Parameters))
 		if err != nil {
 			if errors.Is(err, fwkplugin.ErrStartupOnlyParameter) {
 				return nil, fmt.Errorf("%w: plugin '%s': %w", ErrUnsupportedReload, name, err)

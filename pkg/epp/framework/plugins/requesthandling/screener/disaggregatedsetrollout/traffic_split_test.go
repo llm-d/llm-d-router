@@ -17,7 +17,6 @@ limitations under the License.
 package disaggregatedsetrollout
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +30,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const testClassLabel = "rollout.poc/version"
@@ -63,19 +63,18 @@ func TestApplyTrafficSplit(t *testing.T) {
 		split   *TrafficSplit
 		want    map[string]float64
 	}{
-		{"no split keeps pod shares", podShares, map[string]string{"b": "canary"}, nil, podShares},
-		{"no listed class covered keeps pod shares", podShares, map[string]string{"a": "stable", "b": "stable"}, split(map[string]float64{"canary": 5}), podShares},
-		{"canary 5 percent", podShares, map[string]string{"a": "stable", "b": "canary"}, split(map[string]float64{"canary": 5}), map[string]float64{"a": 0.95, "b": 0.05}},
-		{"canary 50 percent despite few pods", podShares, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 50}), map[string]float64{"a": 0.5, "b": 0.5}},
-		{"canary 0 stays covered", podShares, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 0}), map[string]float64{"a": 1, "b": 0}},
-		{"canary 100 leaves unlisted at 0", podShares, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 100}), map[string]float64{"a": 0, "b": 1}},
-		{"only listed class covered gets nothing by default", map[string]float64{"b": 1}, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 5}), map[string]float64{"b": 0}},
-		{"only listed class covered takes everything with takeOver", map[string]float64{"b": 1}, map[string]string{"b": "canary"}, takeOver(map[string]float64{"canary": 5}), map[string]float64{"b": 1}},
-		{"only listed class at 0 with takeOver falls back to pod shares", map[string]float64{"b": 1}, map[string]string{"b": "canary"}, takeOver(map[string]float64{"canary": 0}), map[string]float64{"b": 1}},
-		{"tenants without percent: tenant class at 0", podShares, map[string]string{"a": "stable", "b": "canary"},
-			&TrafficSplit{LabelKey: testClassLabel, Routes: []TrafficRoute{{To: "canary", Values: []string{"team-a"}}}}, map[string]float64{"a": 1, "b": 0}},
-		{"empty split keeps pod shares", podShares, map[string]string{"b": "canary"}, &TrafficSplit{}, podShares},
-		{"two revisions of one class split by pod share", map[string]float64{"a": 0.5, "b": 0.3, "c": 0.2}, map[string]string{"b": "canary", "c": "canary"}, split(map[string]float64{"canary": 10}),
+		{"no_split_keeps_pod_shares", podShares, map[string]string{"b": "canary"}, nil, podShares},
+		{"canary_5_percent", podShares, map[string]string{"a": "stable", "b": "canary"}, split(map[string]float64{"canary": 5}), map[string]float64{"a": 0.95, "b": 0.05}},
+		{"canary_0_stays_covered", podShares, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 0}), map[string]float64{"a": 1, "b": 0}},
+		{"canary_100_leaves_unlisted_at_0", podShares, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 100}), map[string]float64{"a": 0, "b": 1}},
+		{"only_listed_class_at_0_with_takeover_falls_back_to_pod_shares", map[string]float64{"b": 1}, map[string]string{"b": "canary"}, takeOver(map[string]float64{"canary": 0}), map[string]float64{"b": 1}},
+		{"listed_classes_summing_to_100_cover_all_traffic", map[string]float64{"a": 0.5, "b": 0.5}, map[string]string{"a": "stable", "b": "canary"},
+			split(map[string]float64{"stable": 90, "canary": 10}), map[string]float64{"a": 0.9, "b": 0.1}},
+		{"canary_100_serves_all_once_stable_is_gone", map[string]float64{"b": 1}, map[string]string{"b": "canary"}, split(map[string]float64{"canary": 100}), map[string]float64{"b": 1}},
+		{"route_target_without_percent_stays_at_0", map[string]float64{"a": 0.6, "b": 0.2, "c": 0.2}, map[string]string{"b": "canary-a", "c": "canary-b"},
+			&TrafficSplit{LabelKey: testClassLabel, Percent: map[string]float64{"canary-a": 5}, Routes: []TrafficRoute{{To: "canary-b", Values: []string{"team-a"}}}},
+			map[string]float64{"a": 0.95, "b": 0.05, "c": 0}},
+		{"two_revisions_of_one_class_split_by_pod_share", map[string]float64{"a": 0.5, "b": 0.3, "c": 0.2}, map[string]string{"b": "canary", "c": "canary"}, split(map[string]float64{"canary": 10}),
 			map[string]float64{"a": 0.9, "b": 0.06, "c": 0.04}},
 	}
 	for _, test := range tests {
@@ -85,6 +84,9 @@ func TestApplyTrafficSplit(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, test.want)
 			}
 			for revision, want := range test.want {
+				if got[revision] < 0 || (want == 0 && got[revision] != 0) {
+					t.Fatalf("share of %s: got %v, want exactly %v", revision, got[revision], want)
+				}
 				if !approx(got[revision], want) {
 					t.Fatalf("share of %s: got %v, want %v (all: %v)", revision, got[revision], want, got)
 				}
@@ -179,7 +181,7 @@ func TestScreenerTrafficSplitZeroPercentOnlyByHeader(t *testing.T) {
 	if got := canaryShare(t, screener, candidates, nil); got != 0 {
 		t.Fatalf("0%% canary received %.3f of unheaded traffic", got)
 	}
-	if got := canaryShare(t, screener, candidates, map[string]string{"x-llm-d-disagg-revision": "canary-rev"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{DefaultRevisionHeader: "canary-rev"}); got != 1 {
 		t.Fatalf("revision header must reach the 0%% canary, got share %.3f", got)
 	}
 }
@@ -232,7 +234,7 @@ func TestScreenerTrafficSplitStableDownServesNothingByDefault(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("stable down without takeOver: want no endpoint, got %d", len(got))
 	}
-	if share := canaryShare(t, screener, candidates, map[string]string{"x-llm-d-disagg-revision": "canary-rev"}); share != 1 {
+	if share := canaryShare(t, screener, candidates, map[string]string{DefaultRevisionHeader: "canary-rev"}); share != 1 {
 		t.Fatalf("revision header must still reach the canary, got share %.3f", share)
 	}
 }
@@ -286,13 +288,13 @@ func TestOverflowStillMovesOutOfACappedClass(t *testing.T) {
 	}
 }
 
-func reconfigureParams(t *testing.T, config Config) json.RawMessage {
+func reconfigureParams(t *testing.T, config Config) *json.Decoder {
 	t.Helper()
 	raw, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return raw
+	return fwkplugin.StrictDecoder(raw)
 }
 
 func TestReconfigureChangesPercentLive(t *testing.T) {
@@ -332,7 +334,7 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
 	if got := canaryShare(t, screener, candidates, nil); got != 0 {
 		t.Fatalf("after enabling a 0%% split: canary share %.3f, want 0", got)
 	}
-	if got := canaryShare(t, screener, candidates, map[string]string{"x-llm-d-inference-fairness-id": "team-a"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("after reload team-a must reach the canary, got %.3f", got)
 	}
 }
@@ -340,7 +342,7 @@ func TestReconfigureEnablesSplitOnTrackedPods(t *testing.T) {
 func TestReconfigureRefusesOtherFields(t *testing.T) {
 	screener := newTestScreener(splitConfig(map[string]float64{"canary": 5}))
 	other := splitConfig(map[string]float64{"canary": 5})
-	other.Scope.LabelSelector = "disaggregatedset.x-k8s.io/name=other-set"
+	other.Scope.LabelSelector = DefaultSetNameLabel + "=other-set"
 	if _, err := screener.PrepareReconfigure(reconfigureParams(t, other)); !errors.Is(err, fwkplugin.ErrStartupOnlyParameter) {
 		t.Fatalf("scope change: err = %v, want ErrStartupOnlyParameter", err)
 	}
@@ -357,18 +359,16 @@ func routesConfig(percent map[string]float64, routes ...TrafficRoute) Config {
 	return config
 }
 
-const fairness = "x-llm-d-inference-fairness-id"
-
 func TestScreenerRouteToCanaryOthersFollowPercent(t *testing.T) {
 	screener := newTestScreener(routesConfig(map[string]float64{"canary": 5}, TrafficRoute{To: "canary", Values: []string{"team-a", "team-c"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
 	for _, team := range []string{"team-a", "team-c"} {
-		if got := canaryShare(t, screener, candidates, map[string]string{fairness: team}); got != 1 {
+		if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: team}); got != 1 {
 			t.Fatalf("%s must always reach the canary, got share %.3f", team, got)
 		}
 	}
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-b"}); math.Abs(got-0.05) > 0.01 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-b"}); math.Abs(got-0.05) > 0.01 {
 		t.Fatalf("team-b follows the 5%% split, got %.3f", got)
 	}
 }
@@ -377,14 +377,14 @@ func TestScreenerRouteWithoutPercent(t *testing.T) {
 	screener := newTestScreener(routesConfig(nil, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-a"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("team-a must always reach the canary, got share %.3f", got)
 	}
 	// Without a percent, the canary serves only its routed requests.
 	if got := canaryShare(t, screener, candidates, nil); got != 0 {
 		t.Fatalf("other requests must stay off a route-only canary, got %.3f", got)
 	}
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-b"}); got != 0 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-b"}); got != 0 {
 		t.Fatalf("an unrouted tenant must stay off a route-only canary, got %.3f", got)
 	}
 }
@@ -410,7 +410,7 @@ func TestScreenerRouteWithoutToTargetsLabeledPods(t *testing.T) {
 	screener := newTestScreener(routesConfig(nil, TrafficRoute{Values: []string{"team-a"}}))
 	seedUnlabeledStable(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-a"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("team-a must reach the labeled canary, got share %.3f", got)
 	}
 	if got := canaryShare(t, screener, candidates, nil); got != 0 {
@@ -424,13 +424,13 @@ func TestScreenerRoutesToTwoVersionsOthersGetNoEndpoint(t *testing.T) {
 		TrafficRoute{To: "canary", Values: []string{"team-b"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-a"}); got != 0 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 0 {
 		t.Fatalf("team-a must always reach stable, got canary share %.3f", got)
 	}
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-b"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-b"}); got != 1 {
 		t.Fatalf("team-b must always reach the canary, got share %.3f", got)
 	}
-	got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{fairness: "team-z"}}, candidates)
+	got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-z"}}, candidates)
 	if len(got) != 0 {
 		t.Fatalf("every version is reserved: an unrouted request must get no endpoint, got %d", len(got))
 	}
@@ -440,16 +440,16 @@ func TestScreenerRouteDeprecatedHeaderAndCustomHeader(t *testing.T) {
 	screener := newTestScreener(routesConfig(map[string]float64{"canary": 0}, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 2)
 	candidates := splitCandidates(4, 2)
-	if got := canaryShare(t, screener, candidates, map[string]string{"x-gateway-inference-fairness-id": "team-a"}); got != 1 {
-		t.Fatalf("deprecated fairness header must route team-a, got share %.3f", got)
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.OldFlowFairnessIDKey: "team-a"}); got != 1 {
+		t.Fatalf("deprecated metadata.FlowFairnessIDKey header must route team-a, got share %.3f", got)
 	}
 	custom := newTestScreener(routesConfig(map[string]float64{"canary": 0}, TrafficRoute{To: "canary", Header: "X-User", Values: []string{"alice"}}))
 	seedSplitPods(t, custom, 4, 2)
 	if got := canaryShare(t, custom, candidates, map[string]string{"x-user": "alice"}); got != 1 {
 		t.Fatalf("custom header must route alice, got share %.3f", got)
 	}
-	if got := canaryShare(t, custom, candidates, map[string]string{fairness: "alice"}); got != 0 {
-		t.Fatalf("a route on x-user must not match the fairness ID, got share %.3f", got)
+	if got := canaryShare(t, custom, candidates, map[string]string{metadata.FlowFairnessIDKey: "alice"}); got != 0 {
+		t.Fatalf("a route on x-user must not match the metadata.FlowFairnessIDKey ID, got share %.3f", got)
 	}
 }
 
@@ -458,7 +458,7 @@ func TestScreenerFirstMatchingRouteWins(t *testing.T) {
 		TrafficRoute{To: "canary", Values: []string{"team-a"}},
 		TrafficRoute{To: "stable", Values: []string{"team-a", "team-b"}}))
 	seedSplitPods(t, screener, 4, 2)
-	if got := canaryShare(t, screener, splitCandidates(4, 2), map[string]string{fairness: "team-a"}); got != 1 {
+	if got := canaryShare(t, screener, splitCandidates(4, 2), map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("the first route must win for team-a, got canary share %.3f", got)
 	}
 }
@@ -466,7 +466,7 @@ func TestScreenerFirstMatchingRouteWins(t *testing.T) {
 func TestScreenerRouteClassDownFallsBackToSplit(t *testing.T) {
 	screener := newTestScreener(routesConfig(map[string]float64{"canary": 5}, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
 	seedSplitPods(t, screener, 4, 0)
-	if got := canaryShare(t, screener, splitCandidates(4, 0), map[string]string{fairness: "team-a"}); got != 0 {
+	if got := canaryShare(t, screener, splitCandidates(4, 0), map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 0 {
 		t.Fatalf("canary down: team-a must be served by stable, got canary share %.3f", got)
 	}
 }
@@ -482,6 +482,8 @@ func TestValidate_TrafficSplitRoutes(t *testing.T) {
 	cfg := validConfig()
 	cfg.RevisionGating.TrafficSplit = &TrafficSplit{Routes: []TrafficRoute{{Values: []string{"team-a"}}}}
 	assertValidateError(t, cfg, "routes[0].to is required")
+	cfg.RevisionGating.TrafficSplit = &TrafficSplit{LabelKey: DefaultSetNameLabel, Routes: []TrafficRoute{{Values: []string{"team-a"}}}}
+	assertValidateError(t, cfg, "routes[0].to is required")
 	cfg.RevisionGating.TrafficSplit = &TrafficSplit{Percent: map[string]float64{"canary-set": 5}}
 	if err := cfg.Validate(); err != nil || cfg.RevisionGating.TrafficSplit.LabelKey != DefaultSetNameLabel {
 		t.Fatalf("default labelKey: err=%v key=%q", err, cfg.RevisionGating.TrafficSplit.LabelKey)
@@ -495,8 +497,8 @@ func TestValidate_TrafficSplitRoutes(t *testing.T) {
 		t.Fatalf("routes-only split rejected: %v", err)
 	}
 	routes := ok.RevisionGating.TrafficSplit.Routes
-	if routes[0].Header != fairness || routes[1].Header != "x-user" {
-		t.Fatalf("route headers = %q, %q; want the fairness ID default and a lowercased custom header", routes[0].Header, routes[1].Header)
+	if routes[0].Header != metadata.FlowFairnessIDKey || routes[1].Header != "x-user" {
+		t.Fatalf("route headers = %q, %q; want the metadata.FlowFairnessIDKey ID default and a lowercased custom header", routes[0].Header, routes[1].Header)
 	}
 }
 
@@ -513,13 +515,13 @@ func TestScreenerEmptySplitKeepsPodCounts(t *testing.T) {
 // setPod is a Ready Pod of DisaggregatedSet set, as the controller labels it.
 func setPod(name, set, revision, role string) *corev1.Pod {
 	pod := readyPod(name, revision, role)
-	pod.Labels["disaggregatedset.x-k8s.io/name"] = set
+	pod.Labels[DefaultSetNameLabel] = set
 	return pod
 }
 
 func TestScreenerDefaultLabelKeyIsTheDisaggregatedSetName(t *testing.T) {
 	config := validConfig()
-	config.Scope.LabelSelector = "disaggregatedset.x-k8s.io/name in (prod,prod-canary)"
+	config.Scope.LabelSelector = DefaultSetNameLabel + " in (prod,prod-canary)"
 	config.RevisionGating.Mode = GatingModeMaxRole
 	config.RevisionGating.TrafficSplit = &TrafficSplit{
 		Percent: map[string]float64{"prod-canary": 10},
@@ -537,7 +539,7 @@ func TestScreenerDefaultLabelKeyIsTheDisaggregatedSetName(t *testing.T) {
 		}
 	}
 	candidates := splitCandidates(4, 2)
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-a"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("team-a must reach the canary set, got share %.3f", got)
 	}
 	if got := canaryShare(t, screener, candidates, nil); math.Abs(got-0.10) > 0.015 {
@@ -576,7 +578,7 @@ func TestScreenerTrafficSplitSumMode(t *testing.T) {
 	if got := canaryShare(t, screener, candidates, nil); math.Abs(got-0.05) > 0.01 {
 		t.Fatalf("sum mode: canary share %.3f, want 0.05", got)
 	}
-	if got := canaryShare(t, screener, candidates, map[string]string{fairness: "team-a"}); got != 1 {
+	if got := canaryShare(t, screener, candidates, map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
 		t.Fatalf("sum mode: team-a must reach the canary, got %.3f", got)
 	}
 }
@@ -591,7 +593,7 @@ func TestScreenerTrafficSplitWithCoordination(t *testing.T) {
 	screener.handle.SetCrossReplicaSyncer(syncer)
 
 	// The routed request's decision goes through the syncer, which keeps it.
-	routed := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1", fairness: "team-a"}}
+	routed := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1", metadata.FlowFairnessIDKey: "team-a"}}
 	if got := screenCandidates(t, screener, routed, candidates); len(got) == 0 || got[0].GetMetadata().Labels[testRevLabel] != "canary-rev" {
 		t.Fatalf("routed request with coordination: got %v", got)
 	}
@@ -605,7 +607,7 @@ func TestScreenerTrafficSplitWithCoordination(t *testing.T) {
 	for i := range 4 {
 		for _, role := range []string{"prefill", "decode"} {
 			pod := classPod(fmt.Sprintf("s-%s-%d", role, i), "stable-rev", role, "stable")
-			if err := handler.Extract(context.Background(), podEvent(t, pod, fwkdl.EventDelete)); err != nil {
+			if err := handler.Extract(t.Context(), podEvent(t, pod, fwkdl.EventDelete)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -616,5 +618,33 @@ func TestScreenerTrafficSplitWithCoordination(t *testing.T) {
 	}
 	if syncer.calls != 1 {
 		t.Fatalf("a request with no revision to draw must not reach the syncer, calls %d", syncer.calls)
+	}
+}
+
+// TestScreenerRouteSkipsRevisionMissingFromEndpoints keeps a routed request
+// served while one revision of its class is tracked but absent from the
+// request's endpoints, as during a rollout or discovery lag.
+func TestScreenerRouteSkipsRevisionMissingFromEndpoints(t *testing.T) {
+	screener := newTestScreener(routesConfig(nil, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	seedSplitPods(t, screener, 4, 2)
+	for _, role := range []string{"prefill", "decode"} {
+		seedPods(t, screener, classPod("c2-"+role, "canary-rev-2", role, "canary"))
+	}
+	// canary-rev-2 is Ready in the Pod watch but not among the endpoints.
+	if got := canaryShare(t, screener, splitCandidates(4, 2), map[string]string{metadata.FlowFairnessIDKey: "team-a"}); got != 1 {
+		t.Fatalf("team-a must reach canary-rev, got share %.3f", got)
+	}
+}
+
+// TestApplyTrafficSplitPercentsSummingTo100AreExact repeats the split, since
+// map order changes the float sum of percents divided one by one.
+func TestApplyTrafficSplitPercentsSummingTo100AreExact(t *testing.T) {
+	shares := map[string]float64{"u": 0.25, "x": 0.25, "y": 0.25, "z": 0.25}
+	classes := map[string]string{"x": "x", "y": "y", "z": "z"}
+	split := &TrafficSplit{LabelKey: testClassLabel, Percent: map[string]float64{"x": 20, "y": 70, "z": 10}}
+	for range 200 {
+		if got := applyTrafficSplit(shares, classes, split)["u"]; got != 0 {
+			t.Fatalf("unlisted share = %v, want exactly 0", got)
+		}
 	}
 }

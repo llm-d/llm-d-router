@@ -44,7 +44,7 @@ func (c *Screener) resolveOverflowGuard() error {
 // selects among those where it admits one. When no revision has room, chosen
 // is kept: moving would not help.
 func (c *Screener) overflowRevision(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
-	shares map[string]float64, chosen string, pick func(withRoom map[string]float64) string) string {
+	shares map[string]float64, capped map[string]struct{}, chosen string, pick func(withRoom map[string]float64) string) string {
 	if c.overflowGuard == nil || chosen == "" {
 		return chosen
 	}
@@ -58,7 +58,6 @@ func (c *Screener) overflowRevision(ctx context.Context, request *fwksched.Infer
 	}
 	// A revision of a listed traffic-split class must not take overflow, or
 	// it would exceed its percent.
-	capped := c.distributionSnapshot().capped
 	hasRoom := func(revision string) bool {
 		if _, isCapped := capped[revision]; isCapped && revision != chosen {
 			return false

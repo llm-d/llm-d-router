@@ -229,9 +229,9 @@ type mockReconfigurableParams struct {
 	Level int    `json:"level"`
 }
 
-func (m *mockReconfigurable) PrepareReconfigure(parameters json.RawMessage) (func(), error) {
+func (m *mockReconfigurable) PrepareReconfigure(parameters *json.Decoder) (func(), error) {
 	var p mockReconfigurableParams
-	if err := json.Unmarshal(parameters, &p); err != nil {
+	if err := parameters.Decode(&p); err != nil {
 		return nil, err
 	}
 	if p.Level < 0 {
@@ -261,7 +261,7 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 	startupSource, startupProfiles, handle := reloadStartup(t, startupText)
 	require.Equal(t, 1, instance.level)
 
-	t.Run("parameter change applies only on Apply", func(t *testing.T) {
+	t.Run("parameter_change_applies_only_on_apply", func(t *testing.T) {
 		reload, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: 5", 1)), startupSource, startupProfiles, handle)
 		require.NoError(t, err)
 		require.Equal(t, 1, instance.level, "BuildReload must not change the plugin")
@@ -269,19 +269,25 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 		require.Equal(t, 5, instance.level)
 	})
 
-	t.Run("plugin refuses a startup-only parameter", func(t *testing.T) {
+	t.Run("plugin_refuses_a_startup_only_parameter", func(t *testing.T) {
 		_, err := BuildReload([]byte(strings.Replace(startupText, "fixed: a", "fixed: b", 1)), startupSource, startupProfiles, handle)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 		require.ErrorIs(t, err, fwkplugin.ErrStartupOnlyParameter)
 	})
 
-	t.Run("invalid parameters are rejected, not unsupported", func(t *testing.T) {
+	t.Run("invalid_parameters_are_rejected_not_unsupported", func(t *testing.T) {
 		_, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: -1", 1)), startupSource, startupProfiles, handle)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrUnsupportedReload)
 	})
 
-	t.Run("a rejected reload applies nothing", func(t *testing.T) {
+	t.Run("unknown_parameter_is_rejected", func(t *testing.T) {
+		_, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: 1\n    typo: 1", 1)), startupSource, startupProfiles, handle)
+		require.ErrorContains(t, err, "unknown field")
+		require.NotErrorIs(t, err, ErrUnsupportedReload)
+	})
+
+	t.Run("a_rejected_reload_applies_nothing", func(t *testing.T) {
 		before := instance.applied
 		candidate := strings.Replace(startupText, "level: 1", "level: 9", 1)
 		candidate = strings.Replace(candidate, "name: default", "name: renamed", 1)
@@ -290,7 +296,7 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 		require.Equal(t, before, instance.applied)
 	})
 
-	t.Run("other plugins stay startup-only", func(t *testing.T) {
+	t.Run("other_plugins_stay_startup_only", func(t *testing.T) {
 		candidate := strings.Replace(startupText, "level: 1", "level: 2", 1)
 		candidate = strings.Replace(candidate, "blockSize: 32", "blockSize: 64", 1)
 		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)

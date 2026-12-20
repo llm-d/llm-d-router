@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -77,11 +76,12 @@ type Screener struct {
 	pods         map[types.NamespacedName]podInfo
 	distribution revisionDistribution
 
+	// split is the active trafficSplit, guarded by mu; PrepareReconfigure
+	// replaces it. Screen reads the copy in distribution.
+	split *TrafficSplit
+
 	// loggedMissingRoles holds the missing role set last logged by Screen.
 	loggedMissingRoles atomic.Pointer[loggedMissingRoles]
-
-	// split is the active trafficSplit; PrepareReconfigure replaces it.
-	split atomic.Pointer[TrafficSplit]
 }
 
 type loggedMissingRoles struct {
@@ -112,9 +112,13 @@ type revisionDistribution struct {
 	// cache step must not move requests into.
 	capped map[string]struct{}
 	// classes maps a covered revision to its class; podShares are the
-	// Ready-Pod-count shares before the split, used by routes.
+	// Ready-Pod-count shares before the split.
 	classes   map[string]string
 	podShares map[string]float64
+	// split is the trafficSplit these shares were computed with, and
+	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
+	split       *TrafficSplit
+	routeShares []map[string]float64
 }
 
 var (
@@ -189,7 +193,8 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
 	}
-	screener.split.Store(config.RevisionGating.trafficSplit())
+	screener.split = config.RevisionGating.trafficSplit()
+	screener.distribution.split = screener.split
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
 		screener.prefixMatchDataKey = attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(screener.prefixCache.ProducerName)
@@ -324,7 +329,7 @@ func (c *Screener) rebuildDistributionLocked() {
 	roleCounts := make(map[string]map[string]int)
 	observedRevisions := make(map[string]struct{})
 	classes := make(map[string]string)
-	split := c.split.Load()
+	split := c.split
 	for _, pod := range c.pods {
 		// NotReady Pods announce a rollout before the new revision can receive traffic.
 		observedRevisions[pod.revision] = struct{}{}
@@ -346,6 +351,8 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.classes = classes
 	next.shares = applyTrafficSplit(next.shares, classes, split)
 	next.capped = listedRevisions(classes, split)
+	next.split = split
+	next.routeShares = routeShares(next.podShares, classes, split)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
@@ -441,30 +448,64 @@ func (c *Screener) distributionSnapshot() revisionDistribution {
 	return c.distribution
 }
 
-// routedShares returns the pod-count shares of the revisions the first
-// matching route targets, or nil when none matches or none is covered.
-func (c *Screener) routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution) map[string]float64 {
-	split := c.split.Load()
+// routeShares returns, for each route, the pod-count shares of the revisions
+// it targets.
+func routeShares(podShares map[string]float64, classes map[string]string, split *TrafficSplit) []map[string]float64 {
+	if split == nil || len(split.Routes) == 0 {
+		return nil
+	}
+	out := make([]map[string]float64, len(split.Routes))
+	for i := range split.Routes {
+		for revision, share := range podShares {
+			if split.Routes[i].targets(classes[revision]) {
+				if out[i] == nil {
+					out[i] = make(map[string]float64)
+				}
+				out[i][revision] = share
+			}
+		}
+	}
+	return out
+}
+
+// routedShares returns the pod-count shares of the revisions in allowed that
+// the first matching route targets, or nil when none matches or none is
+// allowed.
+func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) map[string]float64 {
+	split := distribution.split
 	if split == nil || len(split.Routes) == 0 || request == nil {
 		return nil
 	}
-	for _, route := range split.Routes {
+	for i := range split.Routes {
+		route := &split.Routes[i]
 		value, _ := metadata.GetLowerCaseHeaderValue(request.Headers, route.Header)
-		if value == "" || !slices.Contains(route.Values, value) {
+		if _, ok := route.valueSet[value]; !ok || value == "" {
 			continue
 		}
-		var shares map[string]float64
-		for revision, share := range distribution.podShares {
-			if route.targets(distribution.classes[revision]) {
-				if shares == nil {
-					shares = make(map[string]float64)
-				}
-				shares[revision] = share
+		shares := distribution.routeShares[i]
+		for revision := range shares {
+			if _, ok := allowed[revision]; !ok {
+				// A revision gone from this request's endpoints, such as
+				// during a rollout, would leave the request no endpoint.
+				return filterShares(shares, allowed)
 			}
 		}
 		return shares
 	}
 	return nil
+}
+
+func filterShares(shares map[string]float64, allowed map[string]struct{}) map[string]float64 {
+	var out map[string]float64
+	for revision, share := range shares {
+		if _, ok := allowed[revision]; ok {
+			if out == nil {
+				out = make(map[string]float64, len(shares))
+			}
+			out[revision] = share
+		}
+	}
+	return out
 }
 
 // listedRevisions returns the revisions whose class trafficSplit lists.
@@ -499,10 +540,12 @@ func applyTrafficSplit(shares map[string]float64, classes map[string]string, spl
 			unlisted += share
 		}
 	}
-	pinned := 0.0
+	// Sum before dividing, so percents summing to 100 give exactly 1.
+	pinnedPercent := 0.0
 	for class := range classTotal {
-		pinned += percents[class] / 100
+		pinnedPercent += percents[class]
 	}
+	pinned := pinnedPercent / 100
 	if len(classTotal) == 0 {
 		return shares
 	}
@@ -513,11 +556,11 @@ func applyTrafficSplit(shares map[string]float64, classes map[string]string, spl
 			out[revision] = percents[class] / 100 * share / classTotal[class]
 			continue
 		}
-		out[revision] = (1 - pinned) * share / unlisted
+		out[revision] = max(0, 1-pinned) * share / unlisted
 	}
-	if unlisted == 0 {
-		// Only listed classes are covered: without takeOver they get no
-		// unrouted traffic; with it, all of it.
+	if unlisted == 0 && pinned < 1 {
+		// Only listed classes are covered and their percents leave a gap:
+		// without takeOver they get no unrouted traffic; with it, all of it.
 		if !split.TakeOver {
 			for revision := range out {
 				out[revision] = 0
@@ -539,8 +582,8 @@ var _ fwkplugin.Reconfigurable = (*Screener)(nil)
 // PrepareReconfigure accepts a reloaded parameters block that changes only
 // revisionGating.trafficSplit, and returns a function that switches to it and
 // recomputes the shares from the Pods already tracked.
-func (c *Screener) PrepareReconfigure(parameters json.RawMessage) (func(), error) {
-	parsed, err := ConfigParser(json.NewDecoder(bytes.NewReader(parameters)), c.handle)
+func (c *Screener) PrepareReconfigure(parameters *json.Decoder) (func(), error) {
+	parsed, err := ConfigParser(parameters, c.handle)
 	if err != nil {
 		return nil, err
 	}
@@ -559,7 +602,7 @@ func (c *Screener) PrepareReconfigure(parameters json.RawMessage) (func(), error
 	return func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.split.Store(split)
+		c.split = split
 		c.rebuildDistributionLocked()
 	}, nil
 }

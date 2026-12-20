@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -105,6 +106,8 @@ type TrafficRoute struct {
 	// Header defaults to the fairness ID, x-llm-d-inference-fairness-id.
 	Header string   `json:"header,omitempty"`
 	Values []string `json:"values"`
+	// valueSet holds Values for the per-request lookup; Validate fills it.
+	valueSet map[string]struct{}
 }
 
 // RevisionOverflow sends a request to another revision when the guard admits
@@ -315,14 +318,13 @@ func (c *Config) Validate() error {
 		if !c.RevisionGating.Active() {
 			return fmt.Errorf("revisionGating.trafficSplit requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
 		}
-		defaultKey := split.LabelKey == ""
-		if defaultKey {
+		if split.LabelKey == "" {
 			split.LabelKey = DefaultSetNameLabel
 		}
 		for i := range split.Routes {
 			route := &split.Routes[i]
-			if defaultKey && route.To == "" {
-				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].to is required: with the default labelKey every Pod carries %s, so name the DisaggregatedSet", i, DefaultSetNameLabel)
+			if split.LabelKey == DefaultSetNameLabel && route.To == "" {
+				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].to is required with labelKey %s: every DisaggregatedSet Pod carries it, so name the DisaggregatedSet", i, DefaultSetNameLabel)
 			}
 			if len(route.Values) == 0 {
 				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].values must list at least one value", i)
@@ -333,6 +335,10 @@ func (c *Config) Validate() error {
 			route.Header = strings.ToLower(route.Header)
 			if route.Header == "" {
 				route.Header = metadata.FlowFairnessIDKey
+			}
+			route.valueSet = make(map[string]struct{}, len(route.Values))
+			for _, value := range route.Values {
+				route.valueSet[value] = struct{}{}
 			}
 		}
 		sum := 0.0
@@ -399,31 +405,30 @@ func (g *RevisionGating) validatePrefixCache() error {
 	return nil
 }
 
-// percents returns the percent of each listed class. Without Percent, every
-// class a route targets is listed at 0, so it serves only routed requests.
+// percents returns the percent of each listed class: every class a route
+// targets is listed at 0, so it serves only routed requests, unless Percent
+// gives it a percent.
 func (s *TrafficSplit) percents(classes map[string]string) map[string]float64 {
-	if s == nil {
+	if s == nil || (len(s.Percent) == 0 && len(s.Routes) == 0) {
 		return nil
-	}
-	if len(s.Percent) > 0 {
-		return s.Percent
 	}
 	if len(s.Routes) == 0 {
-		return nil
+		return s.Percent
 	}
-	routeOnly := map[string]float64{}
+	out := make(map[string]float64, len(s.Percent)+len(s.Routes))
 	for _, route := range s.Routes {
 		if route.To != "" {
-			routeOnly[route.To] = 0
+			out[route.To] = 0
 			continue
 		}
 		for _, class := range classes {
 			if class != "" {
-				routeOnly[class] = 0
+				out[class] = 0
 			}
 		}
 	}
-	return routeOnly
+	maps.Copy(out, s.Percent)
+	return out
 }
 
 // targets reports whether route sends requests to class.
