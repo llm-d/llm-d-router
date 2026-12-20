@@ -189,7 +189,7 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		}
 	}
 
-	features, err := extractMMFeatures(ctx, bodyMap)
+	features, hasMedia, err := extractMMFeatures(ctx, bodyMap)
 	if err != nil {
 		return nil, err
 	}
@@ -201,10 +201,12 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 			CacheSalt: cacheSalt,
 			Features:  features,
 		},
-		Payload:         request.PayloadMap(bodyMap),
-		RawBody:         rawBody,
-		MaxOutputTokens: maxOutputTokens(rawJSONField(bodyMap, "sampling_params")),
-		Stream:          stream,
+		Payload:              request.PayloadMap(bodyMap),
+		RawBody:              rawBody,
+		MaxOutputTokens:      maxOutputTokens(rawJSONField(bodyMap, "sampling_params")),
+		Stream:               stream,
+		HasMedia:             hasMedia,
+		TruncatePromptTokens: bodyMap[reqcommon.FieldTruncatePromptTokens] != nil,
 	}
 	if model, ok := bodyMap["model"].(string); ok {
 		body.Model = model
@@ -396,37 +398,38 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 	return single.MaxNewTokens
 }
 
-func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenization.MultiModalFeatures, error) {
+func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenization.MultiModalFeatures, bool, error) {
 	imageCount, err := countMediaInputs("image_data", rawJSONField(bodyMap, "image_data"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	videoCount, err := countMediaInputs("video_data", rawJSONField(bodyMap, "video_data"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	audioCount, err := countMediaInputs("audio_data", rawJSONField(bodyMap, "audio_data"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	routingLabels, err := parseStringListField("mm_routing_labels", rawJSONField(bodyMap, "mm_routing_labels"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	mmHashes, err := parseStringListField("mm_hashes", rawJSONField(bodyMap, "mm_hashes"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	flatPlaceholders, mapPlaceholders, err := parseMMPlaceholders(rawJSONField(bodyMap, "mm_placeholders"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	totalMedia := imageCount + videoCount + audioCount
+	hasMedia := totalMedia > 0
 	if len(routingLabels) > 0 {
 		if totalMedia != len(routingLabels) {
-			return nil, fmt.Errorf("invalid generate request: mm_routing_labels length (%d) does not match media input count (%d)", len(routingLabels), totalMedia)
+			return nil, false, fmt.Errorf("invalid generate request: mm_routing_labels length (%d) does not match media input count (%d)", len(routingLabels), totalMedia)
 		}
 		if hasAnyNonEmptyString(routingLabels) {
 			hashesByModality, placeholdersByModality := groupRoutingLabels(
@@ -435,7 +438,7 @@ func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenizati
 			return &tokenization.MultiModalFeatures{
 				MMHashes:       hashesByModality,
 				MMPlaceholders: placeholdersByModality,
-			}, nil
+			}, hasMedia, nil
 		}
 	}
 
@@ -445,10 +448,10 @@ func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenizati
 	if hasAnyNonEmptyString(mmHashes) {
 		return &tokenization.MultiModalFeatures{
 			MMHashes: groupMMHashes(mmHashes, imageCount, videoCount, audioCount),
-		}, nil
+		}, hasMedia, nil
 	}
 
-	return nil, nil //nolint:nilnil
+	return nil, hasMedia, nil
 }
 
 // countMediaInputs counts non-null media entries in place without copying

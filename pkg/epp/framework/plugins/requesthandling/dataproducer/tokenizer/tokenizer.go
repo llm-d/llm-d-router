@@ -114,8 +114,7 @@ type tokenizerPluginConfig struct {
 	ModelName string `json:"modelName"`
 }
 
-// estimateConfig configures the estimation backend. Multimodal image, video,
-// and audio estimation are the only tunables; an empty config uses built-in defaults.
+// estimateConfig configures the estimation backend. Empty fields use built-in defaults.
 type estimateConfig struct {
 	// Image tunes multimodal image placeholder-token estimation.
 	Image *imageEstimateConfig `json:"image,omitempty"`
@@ -127,6 +126,9 @@ type estimateConfig struct {
 	// in one request. Zero uses defaultMaxMultimodalTokens; it cannot exceed
 	// maxEstimatedPromptTokens.
 	MaxMultimodalTokens int `json:"maxMultimodalTokens,omitempty"`
+	// CalibratePromptTokens enables online prompt token-count calibration from
+	// completed response usage.PromptTokens. Defaults to false.
+	CalibratePromptTokens bool `json:"calibratePromptTokens,omitempty"`
 }
 
 // maxMMTokens returns the configured multimodal placeholder budget, or zero when
@@ -373,6 +375,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	if err != nil {
 		return nil, err
 	}
+	if p.calibrator != nil {
+		return &calibratingPlugin{Plugin: p}, nil
+	}
 
 	return p, nil
 }
@@ -380,6 +385,8 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // NewPlugin constructs the backend named by 'backend', or the one the
 // configuration implies without it: vllm /render (selected by 'vllm' or
 // 'modelName'), or estimate byte-packing (the default when neither is set).
+// Callers that want the conditional ResponseBodyProcessor hook for
+// estimate.calibratePromptTokens should construct the plugin via PluginFactory.
 func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) (*Plugin, error) {
 	backendName, err := config.resolveBackend()
 	if err != nil {
@@ -390,6 +397,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	}
 	var backend tokenInputProducer
 	var endpointPicker *discoveredEndpointPicker
+	var calibrator *promptScaleCalibrator
 	switch backendName {
 	case BackendVLLM:
 		cfg := config.VLLM
@@ -425,9 +433,13 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	case BackendPassthrough:
 		backend = passthroughBackend{}
 	default:
+		if config.Estimate != nil && config.Estimate.CalibratePromptTokens {
+			calibrator = newPromptScaleCalibrator()
+		}
 		backend = estimateBackend{
 			img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate),
 			aud: newAudioEstimator(config.Estimate), maxMMTokens: config.Estimate.maxMMTokens(),
+			calibrator: calibrator,
 		}
 	}
 
@@ -437,6 +449,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		backend:     backend,
 		backendName: backendName,
 		dk:          TokenizedPromptDataKey.WithNonEmptyProducerName(name),
+		calibrator:  calibrator,
 	}
 	if endpointPicker != nil {
 		p.endpointDiscovery = newEndpointDiscoveryHandler(typedName, endpointPicker)
@@ -462,6 +475,7 @@ type Plugin struct {
 	dk                plugin.DataKey
 	endpointDiscovery *endpointDiscoveryHandler
 	sessionSources    []sessionaffinity.SessionIDSource
+	calibrator        *promptScaleCalibrator
 }
 
 // compile-time assertions.
