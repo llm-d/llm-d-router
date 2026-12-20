@@ -2013,6 +2013,7 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 		{name: "null prompt with prompt_embeds", body: `{"model":"m","prompt":null,"prompt_embeds":"AAAA"}`},
 		{name: "empty prompt with prompt_embeds", body: `{"model":"m","prompt":"","prompt_embeds":"AAAA"}`},
 		{name: "prompt_embeds without prompt", body: `{"model":"m","prompt_embeds":["AAAA","BBBB"]}`},
+		{name: "empty_embeddings_without_prompt", body: `{"model":"m","prompt_embeds":[]}`, wantErr: true},
 		{name: "null prompt without prompt_embeds", body: `{"model":"m","prompt":null}`, wantErr: true},
 		{name: "null prompt_embeds", body: `{"model":"m","prompt_embeds":null}`, wantErr: true},
 	} {
