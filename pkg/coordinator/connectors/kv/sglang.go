@@ -17,12 +17,13 @@ limitations under the License.
 package kv
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"strconv"
-	"sync"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -31,18 +32,19 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// envSGLangBootstrapPort optionally overrides the bootstrap port advertised to
-// prefill pods. A value that is not a valid integer is rejected in favor of the
-// default and logged, so the fallback is observable.
+// envSGLangBootstrapPort optionally sets the bootstrap port advertised to
+// prefill pods when kv_connector_params.bootstrap_port is unset. A value that is
+// not a valid integer is rejected in favor of the default and logged, so the
+// fallback is observable.
 const (
 	envSGLangBootstrapPort     = "SGLANG_BOOTSTRAP_PORT"
 	defaultSGLangBootstrapPort = 8998
 )
 
-var (
-	sglangBootstrapPortOnce sync.Once
-	sglangBootstrapPort     int
-)
+// sglangConfig is the kv-sglang pipeline.kv_connector_params block.
+type sglangConfig struct {
+	BootstrapPort *int `json:"bootstrap_port"`
+}
 
 // parseSGLangBootstrapPort resolves the bootstrap port from the raw env value.
 // An empty value selects the default. rejected is true when a non-empty value
@@ -59,20 +61,34 @@ func parseSGLangBootstrapPort(raw string) (port int, rejected bool) {
 	return p, false
 }
 
-// resolveSGLangBootstrapPort reads SGLANG_BOOTSTRAP_PORT once on first use,
-// where a configured context logger is available to report a rejected value.
-func resolveSGLangBootstrapPort(ctx context.Context) int {
-	sglangBootstrapPortOnce.Do(func() {
-		raw := os.Getenv(envSGLangBootstrapPort)
-		port, rejected := parseSGLangBootstrapPort(raw)
-		if rejected {
-			log.FromContext(ctx).WithName(loggerName).Error(
-				fmt.Errorf("invalid %s %q", envSGLangBootstrapPort, raw),
-				"using default SGLang bootstrap port", "default", defaultSGLangBootstrapPort)
+// newSGLangKV builds the kv-sglang connector from kv_connector_params. The
+// JSON round-trip gives typed decoding with unknown-key rejection; an unset
+// bootstrap_port falls back to SGLANG_BOOTSTRAP_PORT, then 8998.
+func newSGLangKV(params map[string]any) (Connector, error) {
+	var cfg sglangConfig
+	b, err := json.Marshal(params)
+	if err == nil {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.DisallowUnknownFields()
+		err = dec.Decode(&cfg)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kv_connector_params: %w", err)
+	}
+	if p := cfg.BootstrapPort; p != nil {
+		if *p < 1 || *p > 65535 {
+			return nil, fmt.Errorf("kv_connector_params.bootstrap_port must be 1-65535, got %d", *p)
 		}
-		sglangBootstrapPort = port
-	})
-	return sglangBootstrapPort
+		return sglangKV{bootstrapPort: *p}, nil
+	}
+	raw := os.Getenv(envSGLangBootstrapPort)
+	port, rejected := parseSGLangBootstrapPort(raw)
+	if rejected {
+		log.Log.WithName(loggerName).Error(
+			fmt.Errorf("invalid %s %q", envSGLangBootstrapPort, raw),
+			"using default SGLang bootstrap port", "default", defaultSGLangBootstrapPort)
+	}
+	return sglangKV{bootstrapPort: port}, nil
 }
 
 // sglangKV implements the SGLang KV transfer protocol. Both prefill and decode
@@ -80,13 +96,15 @@ func resolveSGLangBootstrapPort(ctx context.Context) int {
 // retains these fields in reqCtx.KVTransferParams;
 // PrepareDecodeKVParams forwards those verbatim so the decode pod can open the
 // bootstrap channel to the prefill pod.
-type sglangKV struct{}
+type sglangKV struct {
+	bootstrapPort int
+}
 
 func (sglangKV) Name() string { return SGLang }
 
-func (sglangKV) PreparePrefillKVParams(ctx context.Context, _ *pipeline.RequestContext) map[string]any {
+func (c sglangKV) PreparePrefillKVParams(ctx context.Context, _ *pipeline.RequestContext) map[string]any {
 	params := map[string]any{
-		reqcommon.FieldBootstrapPort: resolveSGLangBootstrapPort(ctx),
+		reqcommon.FieldBootstrapPort: c.bootstrapPort,
 		// Keep the room exact through gateways that decode JSON numbers as float64.
 		reqcommon.FieldBootstrapRoom: rand.Int64N(1 << 53), //#nosec G404 -- bootstrap room identifier
 	}
