@@ -209,7 +209,10 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	clone := current.Clone()
 	updated := false
 	// UpdateTime and every sample this scrape observes share one timestamp.
-	scrapeTime := time.Now()
+	scrapeTime := in.ScrapeTime
+	if scrapeTime.IsZero() {
+		scrapeTime = time.Now()
+	}
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()

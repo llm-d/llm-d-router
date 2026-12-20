@@ -558,12 +558,17 @@ func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval 
 
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
-	var zero T
+	in, err := s.poll(ctx, ep)
+	return in.Payload, err
+}
+
+func (s *HTTPDataSource[T]) poll(ctx context.Context, ep fwkdl.Endpoint) (fwkdl.PollInput[T], error) {
+	var in fwkdl.PollInput[T]
 	meta := ep.GetMetadata()
 	target := s.getEndpoint(meta)
 	paths, err := s.endpointPaths(meta)
 	if err != nil {
-		return zero, err
+		return in, err
 	}
 	var extraRawQuery string
 	var fallbackNow time.Time
@@ -574,11 +579,11 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		}
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
-	var raw any
+	var result scrapeResult
 	if len(paths) == 1 {
-		raw, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
+		result, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
 	} else {
-		results, errs := make([]any, len(paths)), make([]error, len(paths))
+		results, errs := make([]scrapeResult, len(paths)), make([]error, len(paths))
 		// Capture copies so the single-path poll keeps its query and timestamp on the stack.
 		extra, now := extraRawQuery, fallbackNow
 		var wg sync.WaitGroup
@@ -591,29 +596,35 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 		err = errors.Join(errs...)
 		if err == nil {
 			names := make([]string, len(paths))
+			parts := make([]any, len(paths))
+			result.fetchedAt = results[0].fetchedAt
 			for i, p := range paths {
 				// The escaped path and query: entries that differ only in the query, or in an
 				// escaped "?", are separate pools. A URL-safe path without a query keeps its name.
 				names[i] = p.String()
+				parts[i] = results[i].value
+				if results[i].fetchedAt.Before(result.fetchedAt) {
+					result.fetchedAt = results[i].fetchedAt
+				}
 			}
-			raw = s.merge(results, names)
+			result.value = s.merge(parts, names)
 		}
 	}
 	// The client's errors name the URL, not the endpoint, because endpoints
 	// that share a scrape also share its error.
 	if err != nil {
-		return zero, fmt.Errorf("%s: %w", meta.GetID(), err)
+		return in, fmt.Errorf("%s: %w", meta.GetID(), err)
 	}
 	// Defensive: unreachable with the current Client (parser passthrough); remove with Client[T] refactor.
-	typed, ok := raw.(T)
+	typed, ok := result.value.(T)
 	if !ok {
-		return zero, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, raw, zero)
+		return in, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, result.value, in.Payload)
 	}
-	return typed, nil
+	return fwkdl.PollInput[T]{Payload: typed, Endpoint: ep, ScrapeTime: result.fetchedAt}, nil
 }
 
 func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMetadata, target, p *url.URL,
-	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (any, error) {
+	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (scrapeResult, error) {
 	u := *target
 	if p != nil {
 		u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
@@ -630,7 +641,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 	if applyFilter {
 		u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
 	}
-	fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
+	fetch := func(reqURL url.URL, filtered bool) (scrapeResult, bool, error) {
 		reqCopy := reqURL
 		parseFn := parse
 		// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
@@ -638,15 +649,17 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 			parseFn = s.filterIgnoredParser
 		}
 		get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, meta, parseFn) }
-		var res any
+		var res scrapeResult
 		var err error
 		if s.shared != nil {
 			res, err = s.shared.get(ctx, reqCopy.String(), get)
 		} else {
-			res, err = get(ctx)
+			res.value, err = get(ctx)
+			res.fetchedAt = time.Now()
 		}
-		if r, ok := res.(ignoredFilterResult); ok {
-			return r.res, r.ignored, err
+		if r, ok := res.value.(ignoredFilterResult); ok {
+			res.value = r.res
+			return res, r.ignored, err
 		}
 		return res, false, err
 	}
@@ -655,7 +668,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 	checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
 	found, complete := 0, true
 	if checked {
-		found, complete = s.retryUnfilteredOnEmpty(meta, res)
+		found, complete = s.retryUnfilteredOnEmpty(meta, res.value)
 	}
 	switch {
 	case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
@@ -685,7 +698,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 		case err != nil:
 			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 		default:
-			if retryFound, retryComplete := s.retryUnfilteredOnEmpty(meta, res); retryComplete || retryFound >= found {
+			if retryFound, retryComplete := s.retryUnfilteredOnEmpty(meta, res.value); retryComplete || retryFound >= found {
 				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 			} else {
 				// The full response holds fewer required families than the filtered one.
@@ -709,12 +722,11 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 // This keeps the collector's poll/extract counters cleanly separated.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
-	data, err := s.Poll(pollCtx, ep)
+	in, err := s.poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {
 		return err
 	}
-	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep}
 	s.mu.RLock()
 	exts := slices.Clone(s.exts)
 	s.mu.RUnlock()

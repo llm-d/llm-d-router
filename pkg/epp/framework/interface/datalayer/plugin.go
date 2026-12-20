@@ -51,6 +51,9 @@ type Extractor[T any] interface {
 type PollInput[D any] struct {
 	Payload  D
 	Endpoint Endpoint
+	// ScrapeTime is the fetch completion time, or the oldest fetch for a merged payload.
+	// A zero value means the source did not supply a timestamp.
+	ScrapeTime time.Time
 }
 
 // EndpointExtractor is the typed contract for endpoint-lifecycle extractors.

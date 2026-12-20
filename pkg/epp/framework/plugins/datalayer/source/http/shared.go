@@ -46,8 +46,13 @@ type sharedScrape struct {
 	nextSweep time.Time
 }
 
+type scrapeResult struct {
+	value     any
+	fetchedAt time.Time
+}
+
 type sharedEntry struct {
-	value   any
+	scrapeResult
 	err     error
 	expires time.Time
 }
@@ -62,30 +67,31 @@ func newSharedScrape(ttl time.Duration) *sharedScrape {
 // cancelled poll does not fail the endpoints waiting on the same request. Each
 // caller still stops waiting when its own ctx is done. A fetch in flight at
 // shutdown can therefore run for up to defaultStepTimeout after it.
-func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.Context) (any, error)) (any, error) {
+func (s *sharedScrape) get(ctx context.Context, key string, fetch func(context.Context) (any, error)) (scrapeResult, error) {
 	// A cancelled caller gets neither a cached result nor a detached fetch.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return scrapeResult{}, err
 	}
 	if e, ok := s.lookup(key); ok {
-		return e.value, e.err
+		return e.scrapeResult, e.err
 	}
 	ch := s.group.DoChan(key, func() (any, error) {
 		// A flight that finished between lookup and DoChan already stored it.
 		if e, ok := s.lookup(key); ok {
-			return e.value, e.err
+			return e.scrapeResult, e.err
 		}
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultStepTimeout)
 		defer cancel()
 		v, err := fetch(fetchCtx)
-		s.store(key, v, err)
-		return v, err
+		result := scrapeResult{value: v, fetchedAt: s.now()}
+		s.store(key, result, err)
+		return result, err
 	})
 	select {
 	case r := <-ch:
-		return r.Val, r.Err
+		return r.Val.(scrapeResult), r.Err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return scrapeResult{}, ctx.Err()
 	}
 }
 
@@ -101,11 +107,11 @@ func (s *sharedScrape) lookup(key string) (sharedEntry, bool) {
 
 // store records a result and, at most once per sweepEvery, drops expired
 // entries so URLs of removed endpoints do not accumulate.
-func (s *sharedScrape) store(key string, v any, err error) {
-	now := s.now()
+func (s *sharedScrape) store(key string, result scrapeResult, err error) {
+	now := result.fetchedAt
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries[key] = sharedEntry{value: v, err: err, expires: now.Add(s.ttl)}
+	s.entries[key] = sharedEntry{scrapeResult: result, err: err, expires: now.Add(s.ttl)}
 	if now.Before(s.nextSweep) {
 		return
 	}

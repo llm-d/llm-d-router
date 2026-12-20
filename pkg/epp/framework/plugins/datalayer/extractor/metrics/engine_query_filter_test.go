@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -191,6 +192,23 @@ func newPipeline(t testing.TB, sourceParams, extractorParams string, extras ...f
 
 // blankDefaultEngine configures a default engine whose specs are all disabled.
 const blankDefaultEngine = `{"defaultEngine":"blank","engineConfigs":[{"name":"blank","queuedRequestsSpec":"","runningRequestsSpec":"","kvUsageSpec":"","loraSpec":"","cacheInfoSpec":""}]}`
+
+func TestSharedScrapePreservesSampleTime(t *testing.T) {
+	var requests atomic.Int32
+	u := newFilteringServer(t, vllmExposition, filterBySampleName, func(url.Values) { requests.Add(1) })
+	src, _ := newPipeline(t, `{"interval":"2m","sharedScrapeTTL":"1m"}`, "")
+	first := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, fwkdl.NewMetrics())
+	second := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{MetricsHost: u.Host}, fwkdl.NewMetrics())
+	require.NoError(t, src.Dispatch(t.Context(), first))
+	require.NoError(t, src.Dispatch(t.Context(), second))
+	require.EqualValues(t, 1, requests.Load())
+	want, ok := first.GetMetrics().ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+	require.True(t, ok)
+	got, ok := second.GetMetrics().ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+	require.True(t, ok)
+	assert.True(t, got.ScrapeTime.Equal(want.ScrapeTime), "cache hit: got %v, want %v", got.ScrapeTime, want.ScrapeTime)
+	assert.True(t, second.GetMetrics().UpdateTime.Equal(want.ScrapeTime))
+}
 
 func TestMetricsDataSourceScopesNameQueryToEndpointEngine(t *testing.T) {
 	var (

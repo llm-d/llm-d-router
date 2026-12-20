@@ -63,6 +63,7 @@ type stubExtractor struct {
 	mu        sync.Mutex
 	callCount int
 	lastCtx   context.Context
+	lastInput fwkdl.PollInput[int]
 }
 
 func newStubExtractor(extType string) *stubExtractor {
@@ -79,10 +80,11 @@ func (e *stubExtractor) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: e.extType, Name: e.extType}
 }
 
-func (e *stubExtractor) Extract(ctx context.Context, _ fwkdl.PollInput[int]) error {
+func (e *stubExtractor) Extract(ctx context.Context, in fwkdl.PollInput[int]) error {
 	e.mu.Lock()
 	e.callCount++
 	e.lastCtx = ctx
+	e.lastInput = in
 	e.mu.Unlock()
 	if e.block > 0 {
 		select {

@@ -174,14 +174,16 @@ func TestSharedScrape_RefetchesAfterTTL(t *testing.T) {
 	ds, clock := newSharedDS(cl, 500*time.Millisecond)
 	ep := rankEndpoints("10.0.0.1:9080", 1)[0]
 
-	got, err := ds.Poll(context.Background(), ep)
-	require.NoError(t, err)
-	assert.Equal(t, 1, got)
+	ext := newStubExtractor("recorder")
+	require.NoError(t, ds.AppendExtractor(ext))
+	require.NoError(t, ds.Dispatch(t.Context(), ep))
+	assert.Equal(t, 1, ext.lastInput.Payload)
+	assert.True(t, ext.lastInput.ScrapeTime.Equal(clock.Now()))
 
 	clock.Advance(500 * time.Millisecond)
-	got, err = ds.Poll(context.Background(), ep)
-	require.NoError(t, err)
-	assert.Equal(t, 2, got)
+	require.NoError(t, ds.Dispatch(t.Context(), ep))
+	assert.Equal(t, 2, ext.lastInput.Payload)
+	assert.True(t, ext.lastInput.ScrapeTime.Equal(clock.Now()))
 	assert.Equal(t, 2, cl.count(sharedTestURL))
 }
 
