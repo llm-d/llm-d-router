@@ -954,11 +954,12 @@ func BenchmarkObserveToolCallingResponse(b *testing.B) {
 						}
 						b.Run(fmt.Sprintf("%s/%s/%d/%s/%s", api.surface, mode.name, size, tracing.name, request), func(b *testing.B) {
 							tracer := tracing.provider.Tracer("benchmark")
+							deps := &SessionDeps{}
 							b.ReportAllocs()
 							for b.Loop() {
 								_, span := tracer.Start(ctx, "request")
 								reqCtx := &Session{
-									deps:                           &SessionDeps{},
+									deps:                           deps,
 									toolCallingSurface:             api.surface,
 									toolCallingRequest:             toolRequest,
 									toolCallingResponseEventStream: mode.eventStream,

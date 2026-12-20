@@ -208,6 +208,9 @@ func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 	sess := eng.NewSession(ctx)
 	defer sess.Close(ctx)
 	assert.Equal(t, ctx, sess.Context())
+	// The session shares the engine's dependencies; a copy would cost every
+	// request 128 bytes.
+	assert.Same(t, &eng.sessionDeps, sess.deps)
 	assert.True(t, sess.EmitEndpointScores)
 	assert.True(t, sess.deps.ToolCallingTelemetryEnabled)
 	assert.True(t, sess.deps.ForwardInputControlHeaders)
