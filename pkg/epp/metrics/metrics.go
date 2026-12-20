@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 var (
@@ -44,7 +45,14 @@ var (
 	poolLabels  = []string{"name"}
 )
 
-var registerMetrics sync.Once
+var (
+	// registerMetrics guards the histograms built from configuration and the
+	// collectors that do not depend on runtime state.
+	registerMetrics sync.Once
+	// registerCustomCollectors guards collectors that read the datastore, which
+	// exists only after the engine is built.
+	registerCustomCollectors sync.Once
+)
 
 var requestBodyBufferedBytesProvider atomic.Pointer[func() int64]
 
@@ -108,6 +116,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 				rebuild(edges)
 			}
 		}
+		kvcachemetrics.ConfigureHistogramBuckets(opts.HistogramBuckets)
 
 		// Register other metrics
 		metrics.Registry.MustRegister(llmdRequestCounter)
@@ -189,6 +198,19 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(configReloadTotal)
 		metrics.Registry.MustRegister(configActiveGeneration)
 		metrics.Registry.MustRegister(configLastReloadSuccess)
+	})
+	RegisterCustomCollectors(customCollectors...)
+}
+
+// RegisterCustomCollectors registers collectors that read runtime state, such
+// as the datastore. They are registered on their own sync.Once so the built-in
+// metrics can register before the state they read exists. Calling it with no
+// collectors does nothing, so RegisterWithOptions can always delegate here.
+func RegisterCustomCollectors(customCollectors ...prometheus.Collector) {
+	if len(customCollectors) == 0 {
+		return
+	}
+	registerCustomCollectors.Do(func() {
 		for _, collector := range customCollectors {
 			metrics.Registry.MustRegister(collector)
 		}

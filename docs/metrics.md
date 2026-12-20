@@ -248,11 +248,16 @@ The supported names are:
 ```
 llm_d_epp_cross_replica_publish_cycle_duration_seconds
 llm_d_epp_datalayer_poll_duration_seconds
+llm_d_epp_extproc_stream_duration_seconds
 llm_d_epp_flow_control_dispatch_cycle_duration_seconds
 llm_d_epp_flow_control_request_enqueue_duration_seconds
 llm_d_epp_flow_control_request_queue_duration_seconds
 llm_d_epp_flow_control_resumed_request_queue_duration_seconds
 llm_d_epp_flow_control_revocation_confirmation_seconds
+llm_d_epp_kv_cache_events_processing_lag_seconds
+llm_d_epp_kv_cache_events_snapshot_load_duration_seconds
+llm_d_epp_kv_cache_index_clear_duration_seconds
+llm_d_epp_kv_cache_index_lookup_latency_seconds
 llm_d_epp_plugin_duration_seconds
 llm_d_epp_request_cached_tokens
 llm_d_epp_request_duration_seconds
@@ -268,10 +273,10 @@ llm_d_epp_response_processing_duration_seconds
 llm_d_epp_response_size_bytes
 ```
 
-Other histograms the process exposes, including plugin metrics, the kvcache index metrics,
-`llm_d_epp_scheduler_e2e_duration_seconds`, and `llm_d_epp_extproc_stream_duration_seconds`,
-are not configurable this way. An unknown name fails startup and the error lists the supported
-names.
+Other histograms the process exposes, including plugin metrics and
+`llm_d_epp_scheduler_e2e_duration_seconds`, are not configurable this way. An unknown name
+fails startup and the error lists the supported names. `llm_d_epp_extproc_stream_duration_seconds`
+is only exposed when gRPC stream metrics are enabled; setting its edges does not enable them.
 
 `llm_d_epp_request_streaming_tpot_seconds` and `llm_d_epp_request_streaming_itl_seconds` use
 5 ms bucket spacing from 5 ms through 50 ms, the range interactive decoding falls in, and keep

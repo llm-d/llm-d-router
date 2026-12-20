@@ -17,13 +17,13 @@ limitations under the License.
 package metrics
 
 import (
-	"maps"
 	"slices"
 
 	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // Prometheus names of the two histograms that also have dedicated,
@@ -104,19 +104,31 @@ var overridableHistograms = map[string]func([]float64){
 	LLMDRouterEndpointPickerSubsystem + "_cross_replica_publish_cycle_duration_seconds": func(edges []float64) {
 		LlmdCrossReplicaPublishCycleDuration = newCrossReplicaPublishCycleHistogram(edges)
 	},
+	LLMDRouterEndpointPickerSubsystem + "_extproc_stream_duration_seconds": func(edges []float64) {
+		extProcStreamDuration = newExtProcStreamHistogram(edges)
+	},
 }
 
 // IsOverridableHistogram reports whether name can appear under
-// metrics.histogramBuckets.
+// metrics.histogramBuckets. The KV-cache histograms are rebuilt in their own
+// package, which owns their definitions.
 func IsOverridableHistogram(name string) bool {
-	_, ok := overridableHistograms[name]
-	return ok
+	if _, ok := overridableHistograms[name]; ok {
+		return true
+	}
+	return kvcachemetrics.IsConfigurableHistogram(name)
 }
 
 // OverridableHistogramNames returns the supported histogram names in sorted
 // order, for validation error messages.
 func OverridableHistogramNames() []string {
-	return slices.Sorted(maps.Keys(overridableHistograms))
+	names := make([]string, 0, len(overridableHistograms)+len(kvcachemetrics.ConfigurableHistogramNames()))
+	for name := range overridableHistograms {
+		names = append(names, name)
+	}
+	names = append(names, kvcachemetrics.ConfigurableHistogramNames()...)
+	slices.Sort(names)
+	return names
 }
 
 // newEPPHistogramVec builds a histogram in the EPP subsystem over the given
@@ -185,6 +197,10 @@ var (
 
 	defaultCrossReplicaPublishCycleBuckets = []float64{
 		0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1, 2.5,
+	}
+
+	defaultExtProcStreamBuckets = []float64{
+		0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300, 600,
 	}
 )
 
@@ -294,4 +310,15 @@ func newCrossReplicaPublishCycleHistogram(edges []float64) *prometheus.Histogram
 	return newEPPHistogramVec("cross_replica_publish_cycle_duration_seconds",
 		metricsutil.HelpMsgWithStability("Duration of one cross-replica publish cycle over all registered endpoints.", compbasemetrics.ALPHA),
 		edges, []string{})
+}
+
+func newExtProcStreamHistogram(edges []float64) prometheus.Histogram {
+	return prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "extproc_stream_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Duration an ext_proc gRPC stream stays open, in seconds.", compbasemetrics.ALPHA),
+			Buckets:   append([]float64(nil), edges...),
+		},
+	)
 }
