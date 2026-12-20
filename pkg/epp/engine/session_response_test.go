@@ -61,6 +61,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
@@ -1409,26 +1410,45 @@ func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name        string
+		parser      fwkrh.Parser
 		stream      bool
 		contentType string
-		chunks      []string
+		// chunks is the response body. With no chunks the response ends at its
+		// headers.
+		chunks []string
 		// wantFirstChunk is the index of the chunk whose arrival is the first
-		// token time.
+		// token time, or -1 when no first token time is recorded.
 		wantFirstChunk int
 	}{
 		{
 			name:           "streamed_response",
+			parser:         openai.NewOpenAIParser(),
 			stream:         true,
 			contentType:    reqcommon.MediaTypeEventStream,
 			chunks:         []string{"", "data: {}\n\n", "data: {}\n\n", "data: [DONE]\n\n"},
 			wantFirstChunk: 1,
 		},
 		{
-			// A buffered response is parsed when its last chunk arrives.
+			// A buffered response is handled as a whole when its last chunk
+			// arrives, so its first token time is its completion time.
 			name:           "buffered_response",
+			parser:         openai.NewOpenAIParser(),
 			contentType:    "application/json",
 			chunks:         []string{`{"choices":`, `[]`, `}`},
 			wantFirstChunk: 2,
+		},
+		{
+			name:           "opaque_response",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			chunks:         []string{"", "raw", "bytes"},
+			wantFirstChunk: 1,
+		},
+		{
+			name:           "opaque_response_ending_at_headers",
+			parser:         passthrough.NewPassthroughParser(),
+			contentType:    "application/octet-stream",
+			wantFirstChunk: -1,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1436,7 +1456,7 @@ func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := logutil.NewTestLoggerIntoContext(t.Context())
 				sess := NewSession(ctx, SessionDeps{
-					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+					ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{tt.parser}, logr.Discard()),
 					Director:       &noopDirector{},
 				})
 				defer sess.Close(ctx)
@@ -1453,17 +1473,24 @@ func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 				_, err = sess.OnRequestBody(ctx, fmt.Appendf(nil, `{"model":"m","prompt":"hi","stream":%t}`, tt.stream), nil)
 				require.NoError(t, err)
 				time.Sleep(time.Second)
+				wantComplete := time.Now()
 				sess.OnResponseHeaders(ctx, ResponseHeadersInput{
-					StatusCode: http.StatusOK,
-					Headers:    map[string]string{reqcommon.HeaderContentType: tt.contentType},
+					StatusCode:  http.StatusOK,
+					Headers:     map[string]string{reqcommon.HeaderContentType: tt.contentType},
+					EndOfStream: len(tt.chunks) == 0,
 				})
 				assert.Equal(t, tt.stream, sess.ModelServerStreaming)
 
-				arrivals := make([]time.Time, len(tt.chunks))
+				var wantFirst time.Time
 				for i, chunk := range tt.chunks {
 					time.Sleep(time.Second)
-					arrivals[i] = time.Now()
+					if i == tt.wantFirstChunk {
+						wantFirst = time.Now()
+					}
 					last := i == len(tt.chunks)-1
+					if last {
+						wantComplete = time.Now()
+					}
 					sess.OnResponseBodyChunk(ctx, []byte(chunk), last)
 					if i < tt.wantFirstChunk {
 						assert.True(t, sess.FirstTokenTimestamp.IsZero(), "first token time after chunk %d", i)
@@ -1473,9 +1500,13 @@ func TestSessionRecordsLifecycleTimestamps(t *testing.T) {
 					}
 				}
 
-				assert.Equal(t, requestReceived, sess.RequestReceivedTimestamp)
-				assert.Equal(t, arrivals[tt.wantFirstChunk], sess.FirstTokenTimestamp)
-				assert.Equal(t, arrivals[len(arrivals)-1], sess.ResponseCompleteTimestamp)
+				assert.WithinDuration(t, requestReceived, sess.RequestReceivedTimestamp, 0)
+				if tt.wantFirstChunk < 0 {
+					assert.True(t, sess.FirstTokenTimestamp.IsZero())
+				} else {
+					assert.WithinDuration(t, wantFirst, sess.FirstTokenTimestamp, 0)
+				}
+				assert.WithinDuration(t, wantComplete, sess.ResponseCompleteTimestamp, 0)
 			})
 		})
 	}
