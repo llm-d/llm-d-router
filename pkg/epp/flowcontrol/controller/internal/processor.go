@@ -644,10 +644,11 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 
 	// --- Viability Check (Saturation/HoL Blocking) ---
 	// Ceilings are monotonically non-increasing per the UsageLimitPolicy contract, so the gated bands form a
-	// contiguous tail of priorities and the first of them marks the head-of-line break.
+	// contiguous tail of priorities and the first of them marks the head-of-line break. Bands with
+	// BypassSaturationGate enabled are exempt from saturation gating.
 	breakIdx := len(priorities)
-	for i := range priorities {
-		if saturation >= ceilings[i] {
+	for i, priority := range priorities {
+		if !p.registry.BandBypassesSaturationGate(priority) && saturation >= ceilings[i] {
 			breakIdx = i
 			break
 		}
@@ -663,7 +664,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	for _, i := range order {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
-		if saturation >= ceilings[i] {
+		if !p.registry.BandBypassesSaturationGate(priority) && saturation >= ceilings[i] {
 			continue
 		}
 

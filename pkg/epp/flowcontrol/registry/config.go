@@ -166,6 +166,9 @@ type PriorityBandConfig struct {
 	// DefaultRequestTTL bounds queue wait for requests in this band. A pointer to zero makes queue wait
 	// unbounded. Nil inherits the global default at request time.
 	DefaultRequestTTL *time.Duration
+
+	// BypassSaturationGate exempts this band from saturation-based dispatch gating.
+	BypassSaturationGate bool
 }
 
 func (p *PriorityBandConfig) String() string {
@@ -328,6 +331,14 @@ func WithBandDefaultRequestTTL(defaultRequestTTL time.Duration) PriorityBandConf
 			return fmt.Errorf("defaultRequestTTL cannot be negative, got %v", defaultRequestTTL)
 		}
 		p.DefaultRequestTTL = &defaultRequestTTL
+		return nil
+	}
+}
+
+// WithBandBypassSaturationGate configures whether this priority band bypasses saturation gating.
+func WithBandBypassSaturationGate(bypass bool) PriorityBandConfigOption {
+	return func(p *PriorityBandConfig) error {
+		p.BypassSaturationGate = bypass
 		return nil
 	}
 }

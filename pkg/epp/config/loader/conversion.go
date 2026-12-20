@@ -191,8 +191,9 @@ func convertPriorityBand(in configapiv1alpha1.PriorityBandConfig) configapiv1.Pr
 		MaxBytesPerFlow:    copyQuantity(in.MaxBytesPerFlow),
 		MaxRequestsPerFlow: copyQuantity(in.MaxRequestsPerFlow),
 		DefaultRequestTTL:  copyDuration(in.DefaultRequestTTL),
-		FairnessPolicyRef:  in.FairnessPolicyRef,
-		OrderingPolicyRef:  in.OrderingPolicyRef,
+		FairnessPolicyRef:    in.FairnessPolicyRef,
+		OrderingPolicyRef:    in.OrderingPolicyRef,
+		BypassSaturationGate: in.BypassSaturationGate,
 	}
 }
 

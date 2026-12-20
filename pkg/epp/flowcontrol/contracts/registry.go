@@ -122,6 +122,10 @@ type FlowRegistryDataPlane interface {
 	//
 	// Returns an error wrapping ErrPriorityBandNotFound if the priority level is not configured.
 	CapacitySnapshot(priority int) (CapacitySnapshot, error)
+
+	// BandBypassesSaturationGate reports whether the specified priority band is configured to bypass
+	// saturation-based dispatch gating. Returns false if the band is not configured.
+	BandBypassesSaturationGate(priority int) bool
 }
 
 // CapacityDimension pairs current occupancy with its configured limits for one aggregation scope (a priority band or

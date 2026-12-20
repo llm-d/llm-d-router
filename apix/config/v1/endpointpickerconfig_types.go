@@ -862,6 +862,12 @@ type PriorityBandConfig struct {
 	// OrderingPolicyRef specifies the name of the policy that governs request selection within a flow.
 	// If omitted, the system default ("fcfs-ordering-policy") is used.
 	OrderingPolicyRef string `json:"orderingPolicyRef,omitempty"`
+
+	// +optional
+	// BypassSaturationGate exempts this priority band from saturation-based dispatch gating.
+	// When true, requests in this band continue dispatching even when pool saturation meets or
+	// exceeds the band's computed usage ceiling; lower-priority bands remain gated as configured.
+	BypassSaturationGate bool `json:"bypassSaturationGate,omitempty"`
 }
 
 func (pbc PriorityBandConfig) String() string {
@@ -894,6 +900,10 @@ func (pbc PriorityBandConfig) String() string {
 
 	if pbc.OrderingPolicyRef != "" {
 		parts = append(parts, "OrderingPolicyRef: "+pbc.OrderingPolicyRef)
+	}
+
+	if pbc.BypassSaturationGate {
+		parts = append(parts, "BypassSaturationGate: true")
 	}
 
 	return "{" + strings.Join(parts, ", ") + "}"
