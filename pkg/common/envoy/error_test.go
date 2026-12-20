@@ -18,6 +18,7 @@ package envoy
 
 import (
 	"errors"
+	"maps"
 	"testing"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -235,6 +236,63 @@ func TestBuildErrResponse(t *testing.T) {
 				key, value := h.GetHeader().GetKey(), string(h.GetHeader().GetRawValue())
 				if want := tt.wantHeaders[key]; value != want {
 					t.Errorf("header %q = %q, want %q", key, value, want)
+				}
+			}
+		})
+	}
+}
+
+// The reply is built from the error's headers without a copy of the map, so the
+// error must come out of BuildErrResponse as it went in.
+func TestBuildErrResponse_LeavesErrorHeaders(t *testing.T) {
+	failure := errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Msg:     "no capacity",
+		Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+	}
+	resp, err := BuildErrResponse(failure, reqcommon.APITypeCompletions, "req-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	ir := resp.GetImmediateResponse()
+	if got := ir.GetStatus().GetCode(); got != envoyTypePb.StatusCode_TooManyRequests {
+		t.Errorf("HTTP status = %v, want 429", got)
+	}
+	if got := codes.Code(ir.GetGrpcStatus().GetStatus()); got != codes.ResourceExhausted {
+		t.Errorf("gRPC status = %v, want RESOURCE_EXHAUSTED", got)
+	}
+	wantBody := `{"error":{"message":"no capacity (request_id: req-1)","type":"rate_limit_error","code":429}}`
+	if got := string(ir.GetBody()); got != wantBody {
+		t.Errorf("body = %s, want %s", got, wantBody)
+	}
+
+	// A change to the reply's headers must not reach the error.
+	for _, h := range ir.GetHeaders().GetSetHeaders() {
+		h.GetHeader().RawValue = []byte("changed")
+	}
+	if want := map[string]string{errcommon.RetryAfterHeaderKey: "5"}; !maps.Equal(failure.Headers, want) {
+		t.Errorf("error headers = %v, want %v", failure.Headers, want)
+	}
+}
+
+func BenchmarkBuildErrResponse(b *testing.B) {
+	for _, bm := range []struct {
+		name string
+		err  errcommon.Error
+	}{
+		{name: "plain", err: errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "no capacity"}},
+		{name: "retry_after", err: errcommon.Error{
+			Code:    errcommon.ResourceExhausted,
+			Msg:     "no capacity",
+			Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+		}},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := BuildErrResponse(bm.err, reqcommon.APITypeCompletions, "req-1"); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})
