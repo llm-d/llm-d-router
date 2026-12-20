@@ -692,6 +692,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			metrics.DeleteFlowControlPoolSaturation(p.poolName, part.name)
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
 			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
+			metrics.DeleteFlowControlLocalInflightRequestsStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
 			if len(pool) > 0 && slices.Contains(p.requiredStages, part.name) {
 				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
@@ -712,6 +713,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
 		metrics.DeleteFlowControlDetectorCapacityStage("")
+		metrics.DeleteFlowControlLocalInflightRequestsStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
 	}
 
