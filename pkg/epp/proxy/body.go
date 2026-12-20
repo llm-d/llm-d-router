@@ -21,7 +21,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -42,12 +41,13 @@ var errDrainTimeout = errors.New("response body drain timed out")
 // transport can replay the body through GetBody during RoundTrip, and over
 // HTTP/2 it reads the body after RoundTrip returns but closes it only when the
 // stream ends. The release therefore waits for RoundTrip to return, then
-// happens when a reader reaches io.EOF or every reader is closed.
+// happens when the latest reader reaches io.EOF or every reader is closed.
 type uploadBody struct {
 	mu       sync.Mutex
 	data     []byte
 	release  func()
 	readers  int
+	seq      int // the number of readers opened; a retry supersedes earlier readers
 	returned bool
 	uploaded bool
 }
@@ -60,7 +60,9 @@ func (u *uploadBody) open() io.ReadCloser {
 
 func (u *uploadBody) openLocked() io.ReadCloser {
 	u.readers++
-	return &uploadReader{r: bytes.NewReader(u.data), u: u}
+	u.seq++
+	u.uploaded = false
+	return &uploadReader{r: bytes.NewReader(u.data), u: u, seq: u.seq}
 }
 
 func (u *uploadBody) getBody() (io.ReadCloser, error) {
@@ -92,6 +94,7 @@ func (u *uploadBody) update(f func()) {
 type uploadReader struct {
 	r         *bytes.Reader
 	u         *uploadBody
+	seq       int
 	eofOnce   sync.Once
 	closeOnce sync.Once
 }
@@ -103,7 +106,9 @@ func (r *uploadReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	if err == io.EOF {
 		r.r = nil // drop the bytes, which the transport holds until the stream ends
-		r.eofOnce.Do(func() { r.u.update(func() { r.u.uploaded = true }) })
+		r.eofOnce.Do(func() {
+			r.u.update(func() { r.u.uploaded = r.u.uploaded || r.seq == r.u.seq })
+		})
 	}
 	return n, err
 }
@@ -165,6 +170,9 @@ type eppResponseBody struct {
 	pending []byte // engine output not yet returned to the caller
 	err     error  // terminal read result, io.EOF after the response ended
 	closed  bool
+	// drainBuf reads the tail that Close drains, which is whitespace or the
+	// first bytes of a payload the caller left unread.
+	drainBuf [64]byte
 }
 
 func newResponseBody(c *call, resp *http.Response, action engine.ResponseHeaderAction) *eppResponseBody {
@@ -239,36 +247,25 @@ func (b *eppResponseBody) finish() []byte {
 	return out
 }
 
-// trailers reads the response trailers, or the status headers of a
-// trailers-only gRPC response.
+// trailers returns the grpc-status trailer. OnResponseHeaders carries the
+// status of a trailers-only response.
 func (b *eppResponseBody) trailers() map[string]string {
-	src := b.resp.Trailer
-	if _, ok := grpcframe.Status(src); !ok {
-		if _, ok := grpcframe.Status(b.resp.Header); ok {
-			src = b.resp.Header
-		}
+	if gs, ok := grpcframe.Status(b.resp.Trailer); ok {
+		return map[string]string{grpcframe.HeaderStatus: gs}
 	}
-	if len(src) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(src))
-	for k, vals := range src {
-		if len(vals) > 0 {
-			out[strings.ToLower(k)] = vals[len(vals)-1]
-		}
-	}
-	return out
+	return nil
 }
 
-// Close drains the rest of the body under drainLimit and drainTimeout, so a
-// caller that stops after the last value still completes the call. A drain
-// that fails closes the call as cancelled.
+// Close drains the rest of the body under drainLimit and drainTimeout while it
+// holds only whitespace, so a caller that stops after the last JSON value or
+// data: [DONE] still completes the call. A caller that closes before the
+// payload ends, or after the session was cancelled, does not complete it.
 func (b *eppResponseBody) Close() error {
 	if b.closed {
 		return nil
 	}
 	b.closed = true
-	if b.err == nil {
+	if b.err == nil && b.c.sess.Context().Err() == nil && isBlank(b.pending) {
 		b.drain()
 	}
 	err := b.upstream.Close()
@@ -279,11 +276,14 @@ func (b *eppResponseBody) Close() error {
 func (b *eppResponseBody) drain() {
 	stop := time.AfterFunc(drainTimeout, func() { b.c.cancel(errDrainTimeout) })
 	defer stop.Stop()
-	buf := make([]byte, 4<<10)
-	for total := 0; total <= drainLimit; {
-		n, err := b.upstream.Read(buf)
+	for total := 0; total < drainLimit; {
+		n, err := b.upstream.Read(b.drainBuf[:])
+		data := b.drainBuf[:n]
+		if !isBlank(data) {
+			return
+		}
 		total += n
-		b.chunk(buf[:n])
+		b.chunk(data)
 		if err == io.EOF {
 			b.finish()
 			return
@@ -292,4 +292,8 @@ func (b *eppResponseBody) drain() {
 			return
 		}
 	}
+}
+
+func isBlank(data []byte) bool {
+	return len(bytes.TrimSpace(data)) == 0
 }

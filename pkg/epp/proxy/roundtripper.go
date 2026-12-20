@@ -161,12 +161,16 @@ func (c *call) run() (*http.Response, error) {
 		c.closeReqBody()
 		return c.fail(err)
 	}
-	engineErr, readErr := c.readBody()
-	c.closeReqBody()
+	engineErr, readErr, err := c.awaitBody()
+	if err != nil {
+		return nil, err
+	}
 	if readErr != nil {
-		c.sess.RecordError(readErr)
-		if cause := context.Cause(c.ctx); errors.Is(cause, ErrResponseHeaderTimeout) {
+		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
 			return nil, c.timeoutError()
+		}
+		if c.req.Context().Err() == nil {
+			c.sess.RecordError(readErr)
 		}
 		return nil, fmt.Errorf("reading request body: %w", readErr)
 	}
@@ -192,34 +196,80 @@ func (c *call) run() (*http.Response, error) {
 	return c.send(&decision)
 }
 
+// bodyRead is the result of readBody. engineErr is a limit the engine answers;
+// readErr is a failed read.
+type bodyRead struct {
+	body               []byte
+	reserved           int64
+	engineErr, readErr error
+}
+
+// awaitBody reads the request body on its own goroutine, so the header timer
+// and a client disconnect end a stalled upload. When c.ctx ends first, the
+// goroutine closes the body and releases its reservation once the read stops,
+// and err is returned.
+func (c *call) awaitBody() (engineErr, readErr, err error) {
+	c.bodyRead = true
+	done := make(chan bodyRead, 1)
+	go func() {
+		r := readBody(c.rt.engine, c.req)
+		c.closeReqBody()
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		c.body, c.reserved = r.body, r.reserved
+		return r.engineErr, r.readErr, nil
+	case <-c.ctx.Done():
+		budget := c.rt.engine.RequestBodyBudget()
+		go func() {
+			if r := <-done; r.reserved > 0 {
+				budget.Release(r.reserved)
+			}
+		}()
+		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
+			return nil, nil, c.timeoutError()
+		}
+		return nil, nil, fmt.Errorf("reading request body: %w", context.Cause(c.ctx))
+	}
+}
+
 // readBody buffers the request body against the engine's size limit and shared
-// body budget. engineErr is a limit the engine answers; readErr is a failed read.
-func (c *call) readBody() (engineErr, readErr error) {
-	eng := c.rt.engine
-	r := io.Reader(c.req.Body)
+// body budget. It touches no session state, so it can run on its own goroutine.
+func readBody(eng *engine.Engine, req *http.Request) bodyRead {
+	r := io.Reader(req.Body)
 	if limit := eng.MaxRequestBodySize(); limit > 0 {
 		r = io.LimitReader(r, int64(limit)+1)
 	}
-	c.body = make([]byte, 0, min(max(c.req.ContentLength, 0), maxPrealloc))
-	c.bodyRead = true
+	out := bodyRead{body: make([]byte, 0, min(max(req.ContentLength, 0), maxPrealloc))}
 	for {
-		if len(c.body) == cap(c.body) {
-			c.body = slices.Grow(c.body, readChunk)
-		}
-		n, err := r.Read(c.body[len(c.body):cap(c.body)])
-		if n > 0 {
-			added, reserveErr := eng.ReserveRequestBodyChunk(len(c.body), n)
-			c.reserved += added
-			if reserveErr != nil {
-				return reserveErr, nil
+		dst := out.body[len(out.body):cap(out.body)]
+		if len(dst) == 0 {
+			if int64(len(out.body)) == req.ContentLength {
+				// A reader can return the last byte with a nil error and io.EOF on
+				// the next read, so look for it without growing the buffer.
+				dst = make([]byte, 1)
+			} else {
+				out.body = slices.Grow(out.body, readChunk)
+				dst = out.body[len(out.body):cap(out.body)]
 			}
-			c.body = c.body[:len(c.body)+n]
+		}
+		n, err := r.Read(dst)
+		if n > 0 {
+			added, reserveErr := eng.ReserveRequestBodyChunk(len(out.body), n)
+			out.reserved += added
+			if reserveErr != nil {
+				out.engineErr = reserveErr
+				return out
+			}
+			out.body = append(out.body, dst[:n]...)
 		}
 		if err == io.EOF {
-			return nil, nil
+			return out
 		}
 		if err != nil {
-			return nil, err
+			out.readErr = err
+			return out
 		}
 	}
 }
@@ -271,7 +321,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		if reply := c.sess.EvictionReply(); reply != nil {
 			return c.reply(reply), nil
 		}
-		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
+		if errors.Is(err, ErrResponseHeaderTimeout) || errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
 			return nil, c.timeoutError()
 		}
 		if c.req.Context().Err() != nil {
@@ -387,8 +437,11 @@ func (c *call) fail(err error) (*http.Response, error) {
 	}), nil
 }
 
+// timeoutError records the header timeout on the session and returns it.
 func (c *call) timeoutError() error {
-	return fmt.Errorf("%w after %s", ErrResponseHeaderTimeout, c.rt.cfg.HeaderTimeout)
+	err := fmt.Errorf("%w after %s", ErrResponseHeaderTimeout, c.rt.cfg.HeaderTimeout)
+	c.sess.RecordError(errcommon.Error{Code: errcommon.RequestTimeout, Msg: err.Error()})
+	return err
 }
 
 // replyBody marks a synthetic response so RoundTrip ends the call at once.
@@ -454,11 +507,13 @@ func (c *call) grpcReply(code codes.Code, msg string, headers map[string]string)
 }
 
 // end closes the session, then frees the buffered body and the call context.
-// Session cleanup hooks run while the body is still reserved.
+// Session cleanup hooks run while the body is still reserved. The session sees
+// the caller context, so a timeout or drain cancel of c.ctx does not read as a
+// client disconnect.
 func (c *call) end() {
 	c.endOnce.Do(func() {
 		c.stopTimer()
-		c.sess.Close(c.ctx)
+		c.sess.Close(c.req.Context())
 		c.releaseBody()
 		c.cancel(nil)
 	})
@@ -524,7 +579,7 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 				if in.TraceHeaders == nil {
 					in.TraceHeaders = make(http.Header, 3)
 				}
-				in.TraceHeaders[key] = append(in.TraceHeaders[key], v)
+				in.TraceHeaders.Add(key, v)
 			}
 		}
 		if key == reqcommon.TrustedCallerAuthHeaderKey && trustToken != "" && len(vals) == 1 &&

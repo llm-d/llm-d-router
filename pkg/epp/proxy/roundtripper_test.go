@@ -29,12 +29,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -85,12 +90,16 @@ type director struct {
 	ends       int
 	cause      fwkrh.TerminationCause
 	grpcStatus string
+	traceID    string
+	baggage    string
 }
 
 func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.mu.Lock()
 	d.trusted = reqCtx.TrustedCaller
 	d.headers = maps.Clone(reqCtx.Request.Headers)
+	d.traceID = trace.SpanContextFromContext(ctx).TraceID().String()
+	d.baggage = baggage.FromContext(ctx).Member("tenant").Value()
 	d.mu.Unlock()
 	if d.waitQueue {
 		<-ctx.Done()
@@ -490,6 +499,127 @@ func TestRoundTrip_HeaderTimeoutCoversQueueWait(t *testing.T) {
 		assert.True(t, d.queueDone)
 		d.mu.Unlock()
 	})
+}
+
+func TestRoundTrip_HeaderTimeoutCoversStalledUpload(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		pods := &countingTransport{}
+		const timeout = 30 * time.Second
+		eng := newEngine(t, d, engine.Config{RequestBodyMemoryLimit: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pods, HeaderTimeout: timeout})
+		pr, pw := io.Pipe()
+		req := newRequest(t.Context(), t, http.MethodPost, chatPath, nil)
+		req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(chatBody[:10]), pr))
+		req.ContentLength = -1
+
+		start := time.Now()
+		resp, err := rt.RoundTrip(req) //nolint:bodyclose // a timeout returns no response
+
+		require.ErrorIs(t, err, ErrResponseHeaderTimeout)
+		assert.Nil(t, resp)
+		assert.Equal(t, timeout, time.Since(start))
+		assert.Zero(t, pods.calls.Load())
+		require.NoError(t, pw.Close())
+		synctest.Wait()
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes(), "the read releases its reservation once it stops")
+	})
+}
+
+// blockingTransport holds every call until its context ends.
+type blockingTransport struct{}
+
+func (blockingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestRoundTrip_HeaderTimeoutWaitingOnPod(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		const timeout = 30 * time.Second
+		rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: blockingTransport{}, HeaderTimeout: timeout})
+
+		start := time.Now()
+		resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)) //nolint:bodyclose // a timeout returns no response
+
+		require.ErrorIs(t, err, ErrResponseHeaderTimeout)
+		assert.Nil(t, resp)
+		assert.Equal(t, timeout, time.Since(start))
+		ends, cause := d.ended()
+		assert.Equal(t, 1, ends)
+		assert.Equal(t, fwkrh.TerminationCauseError, cause, "a hung pod is not a client disconnect")
+	})
+}
+
+// TestRoundTrip_TraceHeaders sets the global propagator, so it does not run in parallel.
+func TestRoundTrip_TraceHeaders(t *testing.T) {
+	prev := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	t.Cleanup(func() { otel.SetTextMapPropagator(prev) })
+
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(pod.Close)
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{})
+	req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+	req.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0cc902b7-01")
+	req.Header.Set("Baggage", "tenant=acme")
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	assert.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", d.traceID)
+	assert.Equal(t, "acme", d.baggage)
+}
+
+func TestRoundTrip_RequestBodyLimits(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		cfg           engine.Config
+		unknownLength bool
+		wantStatus    int
+	}{
+		{name: "declared_length_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "unknown_length_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, unknownLength: true, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "declared_length_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, wantStatus: http.StatusTooManyRequests},
+		{name: "unknown_length_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, unknownLength: true, wantStatus: http.StatusTooManyRequests},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+			pods := &countingTransport{}
+			eng := newEngine(t, d, tc.cfg)
+			rt := NewRoundTripper(eng, Config{PodTransport: pods})
+			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+			if tc.unknownLength {
+				// One byte per read, so the budget holds a partial reservation at the rejection.
+				req.Body = io.NopCloser(iotest.OneByteReader(bytes.NewReader(chatBody)))
+				req.ContentLength, req.GetBody = -1, nil
+			}
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Zero(t, pods.calls.Load())
+			if budget := eng.RequestBodyBudget(); budget != nil {
+				assert.Zero(t, budget.UsedBytes())
+			}
+		})
+	}
 }
 
 func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {

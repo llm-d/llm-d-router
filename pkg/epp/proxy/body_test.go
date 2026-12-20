@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 
@@ -329,4 +330,65 @@ func TestRoundTrip_UploadReservationFollowsBodyClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
+}
+
+// TestUploadBody_RetryHoldsReservation replays the body through GetBody, as the
+// HTTP/2 transport does on REFUSED_STREAM, while the first reader is either done
+// or still uploading.
+func TestUploadBody_RetryHoldsReservation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name                string
+		firstEOFBeforeRetry bool
+	}{
+		{name: "first_eof_before_retry", firstEOFBeforeRetry: true},
+		{name: "first_eof_after_retry"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var released atomic.Bool
+			u := &uploadBody{data: []byte("body"), release: func() { released.Store(true) }}
+			first := u.open()
+			if tc.firstEOFBeforeRetry {
+				_, _ = io.ReadAll(first)
+			}
+			retry, err := u.getBody()
+			require.NoError(t, err)
+			_, _ = io.ReadAll(first)
+			u.roundTripDone()
+			assert.False(t, released.Load(), "the retry is still uploading")
+
+			_, _ = io.ReadAll(retry)
+			assert.True(t, released.Load())
+			_, err = u.getBody()
+			require.ErrorIs(t, err, errBodyReleased)
+		})
+	}
+}
+
+// TestResponseBody_CloseBeforePayloadEndsIsIncomplete closes a stream while the
+// pod still has an event to send.
+func TestResponseBody_CloseBeforePayloadEndsIsIncomplete(t *testing.T) {
+	t.Parallel()
+	next := make(chan struct{})
+	pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		writeChunks(w, "text/event-stream", "data: {\"choices\":[]}\n\n")
+		<-next
+		writeChunks(w, "text/event-stream", "data: [DONE]\n\n")
+	}))
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+
+	resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
+	require.NoError(t, err)
+	_, err = resp.Body.Read(make([]byte, 64))
+	require.NoError(t, err)
+	close(next)
+	require.NoError(t, resp.Body.Close())
+
+	ends, cause := d.ended()
+	assert.Equal(t, 1, ends)
+	assert.Equal(t, fwkrh.TerminationCauseError, cause, "an unread event is not a complete response")
 }
