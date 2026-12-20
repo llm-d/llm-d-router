@@ -93,6 +93,7 @@ var (
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
+	srckvevents.SubscriberLookup
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
@@ -134,6 +135,7 @@ type Producer struct {
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
 	subscriberCtx context.Context
+
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool

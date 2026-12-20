@@ -2013,6 +2013,25 @@ type fakeSubscriberManager struct {
 	snapshotEndpoints []string
 }
 
+func (*fakeSubscriberManager) StartLookup(ctx context.Context, _ string) context.Context {
+	return ctx
+}
+
+func (f *fakeSubscriberManager) FinishLookup(
+	ctx, lookupCtx context.Context,
+	id, source, endpoint, snapshot, topic string,
+	publishes bool,
+) error {
+	if lookupCtx.Err() != nil {
+		return nil
+	}
+	if !publishes {
+		f.RemoveSubscriber(ctx, id)
+		return nil
+	}
+	return f.EnsureSubscriber(ctx, id, source, endpoint, snapshot, topic, true)
+}
+
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
 	id, sourceEndpoint, endpoint, snapshotEndpoint, _ string,
