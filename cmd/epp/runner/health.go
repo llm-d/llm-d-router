@@ -19,7 +19,6 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -30,28 +29,18 @@ import (
 	"google.golang.org/grpc/status"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-type appProtocolSupporter = engine.AppProtocolSupporter
-
 type healthServer struct {
 	logger                logr.Logger
 	engine                *engine.Engine
-	datastore             datastore.Datastore
 	isLeader              *atomic.Bool
 	leaderElectionEnabled bool
-	supporters            []appProtocolSupporter
 	readinessCheckers     []fwkplugin.ReadinessChecker
 	draining              *atomic.Bool // nil or false: not draining. Set on SIGTERM during graceful shutdown.
 }
-
-var (
-	errPoolNotSynced       = errors.New("inference pool has not synced")
-	errProtocolUnsupported = errors.New("parser does not support pool protocol")
-)
 
 const (
 	LivenessCheckService  = "liveness"
@@ -133,27 +122,11 @@ func isReadinessService(service string) bool {
 // evaluateHealth returns the first failed check for service, or nil. Named
 // liveness skips the readiness checkers.
 func (s *healthServer) evaluateHealth(service string) error {
-	if s.engine != nil {
-		if !isReadinessService(service) {
-			return s.engine.CheckLiveness()
-		}
-		if err := s.engine.Ready(); err != nil {
-			return err
-		}
-		return engine.CheckPluginReadiness(s.readinessCheckers)
-	}
-	if !s.datastore.PoolHasSynced() {
-		return errPoolNotSynced
-	}
-	if !engine.CheckProtocolSupport(s.logger, s.datastore, s.supporters) {
-		return errProtocolUnsupported
-	}
-	return s.checkPluginReadiness(service)
-}
-
-func (s *healthServer) checkPluginReadiness(service string) error {
 	if !isReadinessService(service) {
-		return nil
+		return s.engine.CheckLiveness()
+	}
+	if err := s.engine.Ready(); err != nil {
+		return err
 	}
 	return engine.CheckPluginReadiness(s.readinessCheckers)
 }
