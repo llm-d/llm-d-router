@@ -74,3 +74,99 @@ rebuilds from live events alone.
 
 `socketPort` must be positive. The source's state dump lists the endpoints with
 an active subscriber and the plugins with a bound consumer.
+
+## Shared CPU event publishers
+
+A dedicated `kv-events-source` with `sharedCPU` follows a node-local pool.
+The `podLabelSelector` selects **engine pods** whose deployment declares
+that they read the same pool on their node. Kubernetes pod discovery supplies
+`NodeAddress` from the host IP. All selected ranks on that node share one
+subscriber at `NodeAddress:socketPort`. The pool socket has no rank offset.
+Removing the last reader retires the subscription. Reattachment uses a new
+index owner so queued events from a retired subscription cannot grant hits.
+
+Use one model, one full-attention group and one compatible KV layout per
+stream. The operator must verify that selected engines attach to that pool,
+including the model revision, hash settings and isolation domain. A label
+declares membership. It cannot detect a failed engine attach. A missing
+node IP, missing binding or model mismatch leaves only private matches.
+
+### Example for a live trial
+
+The following EPP config uses a vLLM event stream for each engine and a
+separate pool publisher on each node. Replace `test-model` with the served
+model name in the config and event topics. Match the block and chunk sizes
+to the deployment. Enable alpha plugins with `--allow-experimental-plugins=true`.
+
+```yaml
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    modelName: test-model
+    vllm:
+      url: http://localhost:8000
+- type: kv-events-source
+  name: engine-events
+  parameters:
+    podDiscoveryConfig:
+      socketPort: 5557
+- type: kv-events-source
+  name: pool-events
+  parameters:
+    podDiscoveryConfig:
+      podLabelSelector: cache=blue
+      socketPort: 15557
+    sharedCPU:
+      modelName: test-model
+      chunkSizeTokens: 256
+      minLoadTokens: 256
+- type: precise-prefix-cache-producer
+  parameters:
+    kvEventsSourceRef: engine-events
+    sharedCPUEventsSourceRef: pool-events
+    tokenProcessorConfig:
+      blockSizeTokens: 16
+- type: prefix-cache-scorer
+  parameters:
+    prefixMatchInfoProducerName: precise-prefix-cache-producer
+- type: decode-filter
+- type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: max-score-picker
+  - pluginRef: prefix-cache-scorer
+    weight: 2
+```
+
+For the [kvpoold prototype](https://github.com/llm-d/llm-d-kv-cache/pull/764),
+label the attached engine pod templates `cache: blue`. Enable
+`self_describing_kv_events` in `PoolOffloadingSpec` and enable vLLM KV events.
+Set the daemon's `--kv-events-endpoint` to `tcp://*:5557` with a topic of
+`kv@<node>@test-model`. Expose that port to the EPP on each node, for
+example with `containerPort: 5557` and `hostPort: 15557` on the daemon
+container. Restrict access to the event stream. The engine's private event
+port stays on the pod IP. The local IPC socket is for engine data access.
+
+`chunkSizeTokens` is a complete retrieval unit and must be a positive
+multiple of the producer's `blockSizeTokens`. `minLoadTokens` defaults to
+one chunk for vLLM offloading. Set it to 1 for a reader that can load any
+positive suffix, rounded up to a router block. Only unsalted text requests
+with matching block geometry use the shared matcher. The event source
+requires complete CPU stores with token IDs. It ignores hash-only stores.
+
+Use a single authoritative feed for a pool. An LMCache MP adapter can use
+the same bindings and minimum-load rule when it provides compatible pool
+events. Per-engine CPU relays can duplicate shared entries as private hits.
+Disable overlapping relays for this trial. The LMCache coordinator directory
+uses native keys and requires a separate adapter.
+
+The source learns live stores after subscription. A missed eviction can leave
+a stale hit until a reset. The daemon's replay endpoint cannot serve the
+router's snapshot protocol. Leave `snapshotSocketPort` unset. Compare router
+predictions with engine loads in a test deployment before using these scores
+for production routing.

@@ -64,6 +64,7 @@ type Source struct {
 	config         *events.Config
 	stampSessionID *bool
 	selector       labels.Selector
+	sharedCPU      *SharedCPU
 	pool           *events.Pool
 	subscribers    *events.SubscriberManager
 	mu             sync.RWMutex
@@ -92,7 +93,8 @@ func WithStampSessionID(enabled bool) Option {
 // sourceParams extends events.Config with kv-events-source-only parameters.
 type sourceParams struct {
 	events.Config
-	StampSessionID *bool `json:"stampSessionID,omitempty"`
+	SharedCPU      *sharedCPUConfig `json:"sharedCPU,omitempty"`
+	StampSessionID *bool            `json:"stampSessionID,omitempty"`
 }
 
 // resyncState tracks the consumers of one endpoint that dropped their state
@@ -139,6 +141,16 @@ func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugi
 		}
 	}
 	var opts []Option
+	if params.SharedCPU != nil {
+		readers, err := newSharedCPU(*params.SharedCPU, &params.Config)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, func(s *Source) {
+			readers.selector = s.selector
+			s.sharedCPU = readers
+		})
+	}
 	if params.StampSessionID != nil {
 		opts = append(opts, WithStampSessionID(*params.StampSessionID))
 	}
@@ -224,6 +236,13 @@ func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
 // before endpoint discovery starts; owner names the binding plugin in errors
 // and in the state dump.
 func (s *Source) AddConsumer(owner plugin.TypedName, c events.EventConsumer) error {
+	if s.sharedCPU != nil {
+		return errors.New("sharedCPU source requires sharedCPUEventsSourceRef")
+	}
+	return s.addConsumer(owner, c)
+}
+
+func (s *Source) addConsumer(owner plugin.TypedName, c events.EventConsumer) error {
 	if c == nil {
 		return fmt.Errorf("%s bound a nil KV event consumer", owner)
 	}
@@ -282,6 +301,9 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	meta := event.Endpoint.GetMetadata()
 	if meta == nil || meta.ID.Name == "" {
 		return nil
+	}
+	if s.sharedCPU != nil {
+		return s.updateReader(ctx, meta, event.Type == fwkdl.EventDelete)
 	}
 	key := meta.ID.String()
 	if event.Type == fwkdl.EventDelete || !s.selector.Matches(labels.Set(meta.Labels)) {
@@ -380,6 +402,19 @@ func SubscriberEndpoints(meta *fwkdl.EndpointMetadata, cfg *events.PodDiscoveryC
 func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, batch events.EventBatch) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.sharedCPU != nil {
+		if source.ModelName != s.sharedCPU.config.ModelName {
+			return nil
+		}
+		var cleared bool
+		batch, cleared = s.sharedCPU.filter(batch)
+		if len(batch.Events) == 0 {
+			return nil
+		}
+		if cleared {
+			defer s.sharedCPU.version.Add(1)
+		}
+	}
 	state := s.resyncState(source.Endpoint, false)
 	for i, c := range s.consumers {
 		if !state.delivers(i, source) {
@@ -409,6 +444,9 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.sharedCPU != nil {
+		defer s.sharedCPU.version.Add(1)
+	}
 	var targets map[int]bool
 	if source.Resync {
 		state := s.resyncState(source.Endpoint, true)
