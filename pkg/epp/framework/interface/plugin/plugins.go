@@ -19,6 +19,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 )
@@ -38,6 +39,24 @@ type ReadinessChecker interface {
 	// non-blocking, safe for concurrent calls, and report cached state rather
 	// than perform external I/O.
 	CheckReady() error
+}
+
+// ErrStartupOnlyParameter marks a parameter change that a Reconfigurable plugin
+// cannot apply while the EPP runs.
+var ErrStartupOnlyParameter = errors.New("parameter can only change at startup")
+
+// Reconfigurable is an optional interface for plugins whose parameters can
+// change while the EPP runs, through config hot reload (--watch-config-file).
+// The parameters of every other plugin are fixed at startup.
+type Reconfigurable interface {
+	Plugin
+	// PrepareReconfigure validates parameters, a strict decoder over the
+	// plugin's whole parameters block from the reloaded config, and returns a
+	// function that applies them. It must not change the plugin: the reload calls the function only
+	// once the whole candidate config is accepted, so a reload either applies
+	// every change or none. A change it cannot apply while running must wrap
+	// ErrStartupOnlyParameter.
+	PrepareReconfigure(parameters *json.Decoder) (apply func(), err error)
 }
 
 // DataDependencies holds the data keys a plugin consumes, split by whether they

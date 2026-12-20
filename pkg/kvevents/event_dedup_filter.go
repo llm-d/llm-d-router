@@ -147,6 +147,19 @@ func (f *eventDedupFilter) trackStore(scope blockScope, blockHashes []uint64) {
 	addHeldEntries(len(counts) - held)
 }
 
+// holds reports whether every page still has a store in this scope.
+func (f *eventDedupFilter) holds(scope blockScope, hashes []uint64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	counts := f.refs[scope.podIdentifier][scope.podScope()]
+	for _, hash := range hashes {
+		if counts[hash] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // filterRemove decrements the reference count for each removed block hash and
 // returns only the hashes that should actually be evicted from the index: a
 // hash is forwarded when its count reaches zero, or when it was never tracked

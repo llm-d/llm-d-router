@@ -34,6 +34,8 @@ DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, Reques
 | `endpointRoleLabel` | `""` | Label key for disaggregated serving roles |
 | `predictInProduce` | `true` | Enable/disable bulk predictions. Set false for training-only mode |
 | `useEncoderCacheFeatures` | `false` | Feed multimodal encoder-cache sizes (`encoder_input_size`, `encoder_matched_size`) to the predictor. Requires (and auto-creates) a multimodal encoder-cache producer |
+| `prefixMatchInfoProducerName` | `""` | Prefix cache producer to read `PrefixCacheMatchInfo` from. Empty reads the default producer |
+| `inFlightLoadProducerName` | `""` | `inflight-load-producer` to read the in-flight load from. Empty defaults to the auto-created producer |
 | `encoderCacheMatchInfoProducerName` | `""` | Multimodal encoder-cache producer to read match data from. Empty defaults to the auto-created producer |
 
 ## Default Behavior (`streamingMode: false`)

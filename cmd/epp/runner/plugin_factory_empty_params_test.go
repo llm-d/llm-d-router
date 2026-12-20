@@ -26,11 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 func TestRegisteredPluginsHandleEmptyStrictDecoderWithoutPanic(t *testing.T) {
-	NewRunner().registerInTreePlugins()
+	engine.RegisterInTreePlugins()
 
 	require.NotEmpty(t, fwkplugin.Registry)
 	require.NotEmpty(t, fwkplugin.PluginsWithPluginDependencies)

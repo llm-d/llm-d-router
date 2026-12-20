@@ -350,6 +350,14 @@ func (f *EndpointHealthFilter) ResponseHeader(ctx context.Context, request *fwks
 	f.observeResponseStatus(ctx, request, response, targetEndpoint, code)
 }
 
+var _ fwkrh.ResponseBodyEndOfStreamOnly = (*EndpointHealthFilter)(nil)
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+// Intermediate chunks are only observed when stall tracking is enabled.
+func (f *EndpointHealthFilter) ResponseBodyEndOfStreamOnly() bool {
+	return !f.tracker.stallEnabled()
+}
+
 // ResponseBody records the body event toward the serving endpoint's stall
 // health, and counts a gRPC or event-stream response's status toward its
 // response health once the stream ended. A gRPC status is the grpc-status the

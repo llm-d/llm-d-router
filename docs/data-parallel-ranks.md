@@ -31,6 +31,7 @@ endpoints:
 When the scheduler picks a rank endpoint, the EPP:
 
 - sets `x-data-parallel-rank` to the endpoint's data-parallel rank, replacing any value the client or a PreRequest plugin set;
+- sets `x-override-routed-dp-rank`, which SGLang's native `/generate` reads, to the same rank, unless the request goes through the P/D sidecar's prefill or encode stage, where the sidecar writes the rank into each leg's body and the EPP removes the header;
 - sends the request to that endpoint's address only, without fallback destinations, because the header applies to every destination.
 
 Requests to endpoints without ranks keep their headers and their fallbacks without ranks. The EPP drops a rank endpoint from the fallbacks of such a request, because it sets no rank for it.
@@ -60,7 +61,7 @@ SGLang Rust server (`sglang-server`) uses port-per-rank (`targetPorts`), with on
 - **P/D sidecar:** Set `reportPrefillRank: true` on `disagg-profile-handler`. The EPP sends the selected prefill rank in `x-llm-d-prefiller-data-parallel-rank`, and the sidecar writes `disagg_prefill_dp_rank` on both prefill and decode requests.
 - **Coordinator (`sglang.api.v1` gRPC):** Set `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1` on SGLang prefill pods so each rank accepts external routing without `follow_bootstrap_room conflict`. Set `reportPrefillRank: true` on `header-profile-handler` so the coordinator forwards `disagg_prefill_dp_rank` to decode.
 
-SGLang's OpenAI `/v1/chat/completions` and `/v1/completions` routes (both Python and `sglang-server`) also read `x-data-parallel-rank`, and its metrics label each rank's series `dp_rank`, which the built-in `sglang` metrics config reads. SGLang's native `/generate` reads `x-override-routed-dp-rank` instead, and `sglang.api.v1` gRPC reads `routed_dp_rank` from the request body, so the EPP's `x-data-parallel-rank` header does not reach either route. For an endpoint with several ranks behind one port, these routes get a rank only through the P/D sidecar, which writes `routed_dp_rank` (see [Routing headers](disaggregation.md#routing-headers)).
+SGLang's OpenAI `/v1/chat/completions` and `/v1/completions` routes (both Python and `sglang-server`) also read `x-data-parallel-rank`, and its metrics label each rank's series `dp_rank`, which the built-in `sglang` metrics config reads. SGLang's native `/generate` reads `x-override-routed-dp-rank` instead. `sglang.api.v1` gRPC reads the rank only from `routed_dp_rank` in the request body, so for an endpoint with several ranks behind one port the EPP writes the rank into `routed_dp_rank` and keeps the other fields of the body. A request through the P/D sidecar's prefill or encode stage is left as is, because the sidecar sets `routed_dp_rank` on each leg (see [Routing headers](disaggregation.md#routing-headers)).
 
 With one HTTP server for a group that spans nodes, that server's `/metrics` covers only its own node's ranks. Its `/v1/loads?format=prometheus` covers every rank and can be the metrics source.
 

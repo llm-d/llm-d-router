@@ -228,9 +228,9 @@ revision for those requests and needs an active mode with the same
 `requiredRoles` as prefill. Its `scope` must then match the Pods of every
 required role, not only the decode pool.
 
-With revision gating active and `disableCoordination` unset, EPP fails at
-startup when the configured `CrossReplicaSyncer` does not support `GetOrSet`,
-such as `p2p-syncer`.
+With revision gating active and neither `disableCoordination` nor
+`localCoordination` set, EPP fails at startup when the configured
+`CrossReplicaSyncer` does not support `GetOrSet`, such as `p2p-syncer`.
 
 ### Parallel Encode Requests (E/P/D)
 
@@ -244,6 +244,21 @@ different rollout revisions. E/P/D configurations must keep
 replicas. A single EPP process can use the local fallback. As soon as a phase
 response supplies `x-llm-d-disagg-revision`, the coordinator forwards that
 header to later requests, which use strict filtering instead of `GetOrSet`.
+
+When every request of a logical request reaches one EPP process, such as when
+EPP runs in the same process as the Coordinator, set `localCoordination` to keep
+revision decisions in that process while a `CrossReplicaSyncer` such as
+`p2p-syncer` shares other state across replicas:
+
+```yaml
+revisionGating:
+  localCoordination: true
+```
+
+`localCoordination` is not correct for EPP behind Envoy or another gateway with
+several EPP replicas. Parallel encode requests of one logical request can reach
+different replicas there, and each replica then makes its own decision, so
+those requests can select different rollout revisions.
 
 ### One EPP
 
@@ -407,6 +422,7 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.revisionLabelKey` | string | No | `disaggregatedset.x-k8s.io/revision` | Label identifying a rollout revision. |
 | `revisionGating.roleLabelKey` | string | No | `disaggregatedset.x-k8s.io/role` | Label identifying a Pod role. |
 | `revisionGating.disableCoordination` | boolean | No | `false` | Disables coordination of rollout revisions across parallel requests. Set only for known sequential P/D deployments; E/P/D requires coordination. |
+| `revisionGating.localCoordination` | boolean | No | `false` | Stores revision decisions in the local process instead of the `CrossReplicaSyncer`, so a syncer without `GetOrSet` passes startup. Set only when every request of a logical request reaches one process; see [Parallel Encode Requests (E/P/D)](#parallel-encode-requests-epd). Cannot be combined with `disableCoordination`. |
 | `revisionGating.overflow.guardPluginName` | string | No | | Enables overflow: when this filter admits no endpoint of `overflow.role` in the drawn revision, the request goes to a revision where it admits one; see [Revision Overflow](#revision-overflow). A fail-closed scheduling filter. |
 | `revisionGating.overflow.role` | string | No | `prefill` | The role whose endpoints must have room; one of `requiredRoles`. |
 | `revisionGating.affinity.mode` | string | No | `none` | `none` draws each request's revision at random. `prefix` keys weighted rendezvous selection on a session identifier from `affinity.sources` or the text conversation prefix; see [Revision Affinity](#revision-affinity). |
@@ -415,6 +431,13 @@ request. Do not add it to a scheduling profile.
 | `revisionGating.affinity.prefixCache.producerName` | string | No | | Name of the `PrefixCacheMatchInfo` producer, as in `prefix-cache-scorer`. Empty selects the default producer. |
 | `revisionGating.affinity.prefixCache.minLeadBlocks` | integer | No | `2` | Matched blocks the best revision must hold beyond every other covered revision. |
 | `revisionGating.affinity.prefixCache.shareSlack` | number | No | `0.1` | How far, from `0` to `1`, a revision's recent fraction of selections may run above its share before the cache step stops choosing it. |
+| `revisionGating.trafficSplit.labelKey` | string | No | `disaggregatedset.x-k8s.io/name` | Pod label whose value names a revision's class; by default each DisaggregatedSet is a class. |
+| `revisionGating.trafficSplit.percent` | map | No | | Percent of traffic per class, each within [0, 100], sum at most 100; see [Canary Testing](#canary-testing-traffic-split). |
+| `revisionGating.trafficSplit.takeOver` | boolean | No | `false` | When no unlisted revision is covered and the listed percents sum below 100, let the listed classes serve all traffic. Off: such requests get `503`. |
+| `revisionGating.trafficSplit.routes` | array | No | | Requests to send to a class; see [Canary Testing](#canary-testing-traffic-split). |
+| `revisionGating.trafficSplit.routes[].to` | string | With the default `labelKey` | | Class to route to, such as a DisaggregatedSet name. |
+| `revisionGating.trafficSplit.routes[].header` | string | No | `x-llm-d-inference-fairness-id` | Request header to match. |
+| `revisionGating.trafficSplit.routes[].values` | array | Yes | | Header values that match. |
 
 ## Revision Overflow
 
@@ -467,6 +490,55 @@ filter then rejects the request with HTTP 429 although capacity exists.
   even if it is full, so every part of the request stays on one revision.
 - `llm_d_epp_disaggregatedset_revision_overflow_total`
   counts overflows by source and target revision, once per decision.
+
+## Canary Testing (Traffic Split)
+
+A canary works without any configuration: a second DisaggregatedSet in the
+Screener's scope gets a share by its Ready Pod counts (for example 1 of 10 Pods,
+about 10%). `trafficSplit` adds control:
+
+- Send chosen tenants to the canary.
+- Give the canary a fixed percent of traffic, whatever its size.
+
+Either way, sessions keep their version, so their KV cache stays warm.
+
+```yaml
+revisionGating:
+  trafficSplit:
+    routes:
+    - to: glm53-canary                         # canary DisaggregatedSet
+      header: x-llm-d-inference-fairness-id    # default
+      values: [team-a, team-b]                 # these tenants go to the canary
+    percent:
+      glm53-canary: 5                          # optional: 5% of everyone else
+```
+
+- A class is the value of `labelKey` on a revision's Pods; by default
+  `disaggregatedset.x-k8s.io/name`, so each DisaggregatedSet is a class.
+- `routes`: a request whose `header` value is in `values` goes to `to`; the first
+  match wins. If `to` has no covered revision, the request follows `percent`.
+- `percent`: a fixed share for a class; the rest split by Ready Pod counts. A class
+  with no covered revision gives its share back. Overflow and the prefix-cache step
+  never raise a class above its percent.
+- A class that only routes target, or set to `0`, gets no other traffic.
+- If no other revision is covered, unrouted requests get `503`, unless
+  `takeOver: true` or the running listed classes' percents add up to 100 (such
+  as `{canary: 100}`).
+- An empty `trafficSplit` changes nothing.
+- A caller-supplied revision header is honored only from a trusted caller; see
+  [Rollout revision proofs](../../../../../../../docs/coordinator_architecture.md#rollout-revision-proofs).
+- The revision proof covers only the revision header, not `routes[].header`: set
+  or strip that header (and the deprecated `x-gateway-inference-fairness-id`) at
+  the gateway, or a caller can pick its route.
+
+### Live changes
+
+With `--watch-config-file`, an edit to `trafficSplit` alone applies without a
+restart. Any other edit to this plugin is refused and the running config stays.
+
+To remove a canary, set its percent to `0` and drop its routes, wait for every
+EPP replica to reload, then scale it to zero. Scaling it down while it still
+takes traffic can fail an in-flight request.
 
 ## Revision Affinity
 

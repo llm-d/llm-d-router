@@ -371,6 +371,11 @@ router:
                                           - x-llm-d-pin-host-port
                                           - x-llm-d-trusted-caller-auth
                                           - x-llm-d-trusted-routing-auth
+                                          - x-override-bootstrap-host
+                                          - x-override-bootstrap-port
+                                          - x-override-bootstrap-room
+                                          - x-override-routed-dp-rank
+                                          - x-override-disagg-prefill-dp-rank
                                         typed_per_filter_config:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
@@ -724,6 +729,17 @@ router:
             name: http-8081
           - containerPort: 19001
             name: metrics-19001
+        # Tolerate transient readiness failures before restarting Envoy.
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /ready
+            port: 19001
+            scheme: HTTP
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 2
         readinessProbe:
           failureThreshold: 1
           httpGet:

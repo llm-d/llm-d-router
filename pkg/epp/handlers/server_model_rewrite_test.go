@@ -28,10 +28,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
@@ -56,7 +58,7 @@ type modelRewriteDirector struct {
 	mockDirector
 }
 
-func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *modelRewriteDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.IncomingModelName = modelRewriteIncoming
 	reqCtx.TargetModelName = modelRewriteTarget
 	return reqCtx, nil
@@ -69,7 +71,7 @@ type modelRewriteSameNameDirector struct {
 	mockDirector
 }
 
-func (d *modelRewriteSameNameDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *modelRewriteSameNameDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.IncomingModelName = modelRewriteIncoming
 	reqCtx.TargetModelName = modelRewriteIncoming
 	return reqCtx, nil
@@ -136,7 +138,10 @@ func runModelRewrite(t *testing.T, cut int) []byte {
 	t.Helper()
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: modelRewriteReqs(cut)}
-	server := NewStreamingServer(nil, &modelRewriteDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       &modelRewriteDirector{},
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
 	require.NoError(t, server.Process(srv))
 	return forwardedBody(srv.sentResponses)
 }
@@ -171,7 +176,10 @@ func TestStreamedResponseWithoutModelRewriteForwardsEveryByte(t *testing.T) {
 		reqs := modelRewriteReqs(cut)
 		srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
 		// Equal names: the rewrite is a no-op, so each chunk must be forwarded as it arrived.
-		server := NewStreamingServer(nil, &modelRewriteSameNameDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+		server := newTestStreamingServer(engine.Dependencies{
+			Director:       &modelRewriteSameNameDirector{},
+			ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+		})
 		require.NoError(t, server.Process(srv))
 		require.Equal(t, []string{string(stream[:cut]), string(stream[cut:])}, forwardedBodies(srv.sentResponses), "cut %d", cut)
 	}
@@ -195,7 +203,10 @@ func TestStreamedResponseFlushesModelRewriteCarryBeforeTrailers(t *testing.T) {
 	})
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(t.Context()), reqs: reqs}
-	server := NewStreamingServer(nil, &modelRewriteDirector{}, parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       &modelRewriteDirector{},
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
 	require.NoError(t, server.Process(srv))
 
 	require.Equal(t, modelRewriteUpstreamStream[:cut], string(forwardedBody(srv.sentResponses)))

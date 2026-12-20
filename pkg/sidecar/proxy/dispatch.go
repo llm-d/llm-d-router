@@ -213,6 +213,13 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		if len(encoderHostPorts) == 1 {
 			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
 		}
+		// Every stage request is cloned from r, and SGLang applies the override
+		// ahead of the body, so a copy would send the prefill and encode
+		// requests to the decode rank. The SGLang connector writes the rank of
+		// each request into its body.
+		if prefillHostPort != "" || len(encoderHostPorts) > 0 {
+			r.Header.Del(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
+		}
 
 		var allowedEncoders []string
 		if len(encoderHostPorts) > 0 {

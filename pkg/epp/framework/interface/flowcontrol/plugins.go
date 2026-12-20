@@ -144,6 +144,20 @@ const (
 	CapacitySourceDefault CapacitySource = "default"
 )
 
+// EndpointCapacityReporter is an optional interface for a SaturationDetector that can report
+// the per-endpoint capacity it resolves. The FlowController exports the breakdown as the
+// pool-level flow_control_pool_capacity_requests and flow_control_pool_capacity_tokens gauges,
+// labeled by CapacitySource, and uses the request total for queue capacity limits left unset.
+//
+// Implementations MUST be goroutine-safe.
+type EndpointCapacityReporter interface {
+	// EndpointCapacity returns the sum of the resolved request and token capacity of the given
+	// endpoints, bucketed by the source each limit resolved from. Every capacity source is
+	// present in the returned maps, zero when no endpoint resolved from it. The returned maps
+	// are owned by the caller.
+	EndpointCapacity(endpoints []datalayer.Endpoint) (requests, tokens map[CapacitySource]int64)
+}
+
 // Pipeline stages named by WithSaturationStage.
 const (
 	SaturationStagePrefill = "prefill"

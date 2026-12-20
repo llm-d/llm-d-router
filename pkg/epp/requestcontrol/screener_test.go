@@ -81,6 +81,7 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 		name           string
 		policy         reqcommon.BodyFieldsSanitizationPolicy
 		noVerifier     bool
+		trustedCaller  bool
 		signedRevision string
 		bodyAuth       bool
 		unsanitized    bool
@@ -92,6 +93,9 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 		{name: "signed_coordinator", signedRevision: revision, want: revision},
 		{name: "isolated_coordinator", noVerifier: true, policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller, want: revision},
 		{name: "passthrough", policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller, signedRevision: revision, unsanitized: true},
+		{name: "adapter_trusted_caller", noVerifier: true, trustedCaller: true, want: revision},
+		{name: "adapter_trusted_caller_with_verifier", trustedCaller: true, want: revision},
+		{name: "adapter_trusted_caller_unsanitized", trustedCaller: true, unsanitized: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,6 +119,7 @@ func TestDirectorHandleRequestRoutingTrustAtScreener(t *testing.T) {
 			}
 			director.requestControlPlugins = *config
 			reqCtx, request := requestHandlingTestRequest(t, "routing-trust")
+			reqCtx.TrustedCaller = tt.trustedCaller
 			headers := request.Headers
 			headers[reqcommon.EPPProfileHeaderKey] = profile
 			headers[reqcommon.DisaggregatedRevisionHeaderKey] = revision
