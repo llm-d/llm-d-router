@@ -74,7 +74,7 @@ const (
 	// reply: id, model, created, object, and the usage block.
 	forceStreamBaseOverheadBytes = 2 << 10
 	// forceStreamMaxFrameBytes is the upper bound on one SSE line for the chunk
-	// shapes, whose per-request reservation is usually smaller and binds first.
+	// shapes, whose relayed-content ceiling is usually smaller and binds first.
 	// Streaming chunks are small (one token delta), so this rejects a single
 	// malformed or oversized frame rather than a whole reply.
 	forceStreamMaxFrameBytes = 1 << 20
@@ -853,7 +853,7 @@ func maxFrameBytes(shape sseShape, ceiling, echoBytes int64) int {
 // initialScanBuf sizes the scanner's starting buffer so the effective maximum
 // frame size is frameCap. bufio caps a token at the larger of its max argument
 // and the starting buffer's capacity, so a starting capacity above frameCap would
-// let the buffer grow past the reservation.
+// let the buffer grow past the ceiling.
 func initialScanBuf(frameCap int) int {
 	if frameCap < forceStreamScanStartBytes {
 		return frameCap
