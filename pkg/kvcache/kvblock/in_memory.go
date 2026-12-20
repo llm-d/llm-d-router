@@ -350,7 +350,8 @@ func (m *InMemoryIndex) internRecords(entries []PodEntry) ([]EntryRef, error) {
 // 2. An error if any occurred during the operation.
 //
 // For non-empty requestKeys, Lookup uses WalkKeys' cancellation checkpoints
-// and recency-promotion rules. It retains Lookup's empty-input error.
+// and marks keys referenced as WalkKeys does.
+// It retains Lookup's empty-input error.
 func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 	podIdentifierSet sets.Set[string],
 ) (map[BlockHash][]PodEntry, error) {
