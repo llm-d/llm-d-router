@@ -80,6 +80,12 @@ type PodMatch struct {
 func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 	podFilter sets.Set[string],
 ) (map[string]PodMatch, error) {
+	return k.matchBlockKeys(ctx, keys, podFilter, nil)
+}
+
+func (k *Indexer) matchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
+	podFilter sets.Set[string], readers map[string]SharedCPUReader,
+) (map[string]PodMatch, error) {
 	if len(keys) == 0 {
 		return map[string]PodMatch{}, nil
 	}
@@ -115,9 +121,12 @@ func (k *Indexer) MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash,
 
 	var matches map[string]PodMatch
 	var err error
-	if k.keyWalker != nil {
+	switch {
+	case len(readers) != 0:
+		matches, err = k.matchSharedCPU(ctx, keys, podFilter, readers, hints)
+	case k.keyWalker != nil:
 		matches, err = matchWalk(ctx, k.keyWalker, keys, k.tierScoring, podFilter, hints)
-	} else {
+	default:
 		matches, err = matchLookup(ctx, k.kvBlockIndex, keys, k.tierScoring, podFilter, hints)
 	}
 	if err != nil {
