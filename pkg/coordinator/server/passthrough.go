@@ -120,8 +120,15 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
 			return
 		}
-	} else if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || r.URL.RawPath != "" {
+	} else if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || (r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path) {
+		// Keep RawPath for unescaped sub-delimiters such as !, ', (, and ) when
+		// Go sets RawPath equal to Path. Clearing it makes EscapedPath encode
+		// them and fail the literal HTTP path allowlist.
+		literal := r.URL.RawPath != "" && r.URL.RawPath == r.URL.Path
 		r = withPath(r, c)
+		if literal && r.URL.EscapedPath() != c {
+			r.URL.RawPath = c
+		}
 	}
 
 	if isGRPCRequest(r) {
@@ -149,6 +156,9 @@ func cleanPassthroughPath(p string) string {
 	}
 	c := path.Clean(p)
 	if c != "/" && strings.HasSuffix(p, "/") {
+		if c == p[:len(p)-1] {
+			return p
+		}
 		c += "/"
 	}
 	return c

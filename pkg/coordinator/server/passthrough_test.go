@@ -27,8 +27,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -1112,6 +1114,187 @@ func TestPassthrough_GRPCEncodedSeparatorIsDenied(t *testing.T) {
 			require.Equal(t, "7", rec.Header().Get(grpcframe.HeaderStatus))
 			method, _, _, _, _ := capture.get()
 			require.Empty(t, method, "the gateway must not see the request")
+		})
+	}
+}
+
+func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
+	allowed := []string{
+		"/v1/items(42)",
+		"/v1/run!",
+		"/v1/it's",
+		"/v1/normal",
+		"/v1/m:a",
+		"/v1/m+v",
+		"/v1/m$1",
+		"/v1/abc@x",
+		"/v1/abc&d",
+	}
+
+	tests := []struct {
+		name           string
+		gatewayPrefix  string
+		target         string
+		wantStatus     int
+		wantHits       int32
+		wantRequestURI string
+	}{
+		{name: "parentheses", target: "/v1/items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)"},
+		{name: "parentheses_with_query", target: "/v1/items(42)?a=1", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)?a=1"},
+		{name: "parentheses_with_gateway_prefix", gatewayPrefix: "/llm", target: "/v1/items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/llm/v1/items(42)"},
+		{name: "parentheses_double_slash", target: "/v1//items(42)", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/items(42)"},
+		{name: "exclamation", target: "/v1/run!", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/run!"},
+		{name: "exclamation_dot_segment", target: "/v1/./run!", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/run!"},
+		{name: "apostrophe", target: "/v1/it's", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/it's"},
+		{name: "plain_literal", target: "/v1/normal", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/normal"},
+		{name: "colon_literal", target: "/v1/m:a", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m:a"},
+		{name: "plus_literal", target: "/v1/m+v", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m+v"},
+		{name: "dollar_literal", target: "/v1/m$1", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m$1"},
+		{name: "at_literal", target: "/v1/abc@x", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/abc@x"},
+		{name: "ampersand_literal", target: "/v1/abc&d", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/abc&d"},
+		{name: "percent_encoded_unreserved_normalized", target: "/v1/mod%65ls", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/models"},
+		{name: "percent_encoded_parentheses_rejected", target: "/v1/items%2842%29", wantStatus: http.StatusForbidden, wantHits: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var hits atomic.Int32
+			var mu sync.Mutex
+			var gotURI string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				mu.Lock()
+				gotURI = r.RequestURI
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(upstream.Close)
+
+			gw := gateway.NewWithTransport(&http.Transport{}, upstream.URL+tt.gatewayPrefix)
+			srv, err := New(config.ServerConfig{HTTPAllowedPaths: allowed}, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw)
+			require.NoError(t, err)
+
+			frontend := httptest.NewServer(srv.httpServer.Handler)
+			t.Cleanup(frontend.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, frontend.URL+tt.target, nil)
+			require.NoError(t, err)
+			resp, err := frontend.Client().Do(req)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			require.Equal(t, tt.wantStatus, resp.StatusCode)
+			require.Equal(t, tt.wantHits, hits.Load())
+			mu.Lock()
+			actualURI := gotURI
+			mu.Unlock()
+			require.Equal(t, tt.wantRequestURI, actualURI)
+		})
+	}
+}
+
+func TestPassthrough_RedirectsEncodedSeparatorPOST(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		replayable bool
+	}{
+		{name: "replayable_body", replayable: true},
+		{name: "non_replayable_body", replayable: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(upstream.Close)
+
+			srv := newTestServerWithGateway(nil, upstream.URL)
+			frontend := httptest.NewServer(srv.httpServer.Handler)
+			t.Cleanup(frontend.Close)
+
+			client := frontend.Client()
+			client.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+			var body io.Reader = strings.NewReader(`{"input":"hi"}`)
+			if !tc.replayable {
+				body = io.NopCloser(body)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+"/v1%2fembeddings?x=1", body)
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+			require.Equal(t, "/v1/embeddings?x=1", resp.Header.Get("Location"))
+			require.Zero(t, hits.Load())
+		})
+	}
+}
+
+func TestCleanPassthroughPath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: ""},
+		{name: "root", in: "/", want: "/"},
+		{name: "double_root", in: "//", want: "/"},
+		{name: "clean", in: "/v1/models", want: "/v1/models"},
+		{name: "clean_trailing_slash", in: "/v1/models/", want: "/v1/models/"},
+		{name: "double_slash_trailing", in: "/v1//models/", want: "/v1/models/"},
+		{name: "dot_segment_trailing", in: "/v1/./models/", want: "/v1/models/"},
+		{name: "double_trailing_slash", in: "/v1/models//", want: "/v1/models/"},
+		{name: "relative", in: "v1/models/", want: "v1/models/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, cleanPassthroughPath(tc.in))
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{name: "reuses_clean_path", in: "/v1/models"},
+		{name: "reuses_clean_trailing_slash", in: "/v1/models/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := string([]byte(tc.in))
+			got := cleanPassthroughPath(in)
+			require.Equal(t, in, got)
+			require.True(t, unsafe.StringData(in) == unsafe.StringData(got), "expected clean path %q to reuse backing bytes", in)
+		})
+	}
+}
+
+var benchCleanedPath string
+
+func BenchmarkCleanPassthroughPath(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{name: "no_trailing_slash", in: "/v1/models"},
+		{name: "trailing_slash", in: "/v1/models/"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchCleanedPath = cleanPassthroughPath(tc.in)
+			}
+			if benchCleanedPath != tc.in {
+				b.Fatalf("got %q want %q", benchCleanedPath, tc.in)
+			}
 		})
 	}
 }
