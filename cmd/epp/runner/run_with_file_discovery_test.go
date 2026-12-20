@@ -117,6 +117,8 @@ func TestRunWithFileDiscovery_Smoke(t *testing.T) {
 
 	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates:
+  - flowControl
 plugins:
   - name: file-discovery
     type: file-discovery
@@ -139,6 +141,12 @@ schedulingProfiles:
   - name: default
     plugins:
       - pluginRef: random-picker
+flowControl:
+  priorityBands:
+    - priority: 0
+  crossReplica:
+    syncerPluginRef: recording-syncer
+    syncInterval: 5ms
 dataLayer:
   injectDefaults: false
   crossReplica:
@@ -270,6 +278,9 @@ dataLayer:
 	require.Eventually(t, func() bool {
 		return syncer.hasSet("inflight:inflight-load-producer", "test-ns/stub")
 	}, 2*time.Second, 10*time.Millisecond, "file-discovery endpoint should publish cross-replica state")
+	require.Eventually(t, func() bool {
+		return syncer.hasSet("flowcontrol-priorityband-demand:test-ns/"+testPoolName, "0")
+	}, 2*time.Second, 10*time.Millisecond, "file-discovery mode should publish flow-control band demand")
 
 	cancel()
 	select {

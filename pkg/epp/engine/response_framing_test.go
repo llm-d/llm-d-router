@@ -1044,13 +1044,13 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 		// Cut inside the 5-byte header of frame1, then inside frame2's payload, then finish on trailer.
 		cut1 := 3
 		cut2 := len(frame1) + 4
-		reqCtx.HandleResponseBody(ctx, combined[:cut1], false)
+		reqCtx.handleResponseBody(ctx, combined[:cut1], false)
 		assert.Equal(t, 0, reqCtx.StreamedEvents)
-		reqCtx.HandleResponseBody(ctx, combined[cut1:cut2], false)
+		reqCtx.handleResponseBody(ctx, combined[cut1:cut2], false)
 		assert.Equal(t, 1, reqCtx.StreamedEvents)
-		reqCtx.HandleResponseBody(ctx, combined[cut2:], false)
+		reqCtx.handleResponseBody(ctx, combined[cut2:], false)
 		assert.Equal(t, 2, reqCtx.StreamedEvents)
-		reqCtx.HandleResponseBody(ctx, nil, true)
+		reqCtx.handleResponseBody(ctx, nil, true)
 
 		assert.Equal(t, fwkrequest.Usage{
 			PromptTokens:     15,
@@ -1081,18 +1081,94 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 		binary.BigEndian.PutUint32(headerAndHead[1:grpcframe.HeaderLen], oversizedLen)
 
 		// First chunk: valid frame1 followed by start of oversized frame.
-		reqCtx.HandleResponseBody(ctx, append(append([]byte{}, frame1...), headerAndHead...), false)
+		reqCtx.handleResponseBody(ctx, append(append([]byte{}, frame1...), headerAndHead...), false)
 		assert.Equal(t, 1, reqCtx.StreamedEvents)
 		assert.Empty(t, reqCtx.grpcFrameCarry)
 		assert.Equal(t, uint64(oversizedLen)-16, reqCtx.grpcFrameSkipRemaining)
 
 		// Second chunk: rest of oversized frame followed by valid terminal frame2.
 		secondChunk := append(bytes.Repeat([]byte{0}, int(oversizedLen)-16), frame2...)
-		reqCtx.HandleResponseBody(ctx, secondChunk, false)
-		reqCtx.HandleResponseBody(ctx, nil, true)
+		reqCtx.handleResponseBody(ctx, secondChunk, false)
+		reqCtx.handleResponseBody(ctx, nil, true)
 
 		assert.Equal(t, 2, reqCtx.StreamedEvents)
 		assert.Equal(t, 6, reqCtx.Usage.CompletionTokens)
 		assert.Equal(t, 15, reqCtx.Usage.PromptTokens)
+	})
+}
+
+func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	makeFrame := func(payload []byte) []byte {
+		out := make([]byte, grpcframe.HeaderLen+len(payload))
+		binary.BigEndian.PutUint32(out[1:grpcframe.HeaderLen], uint32(len(payload)))
+		copy(out[grpcframe.HeaderLen:], payload)
+		return out
+	}
+
+	t.Run("compressed_flag_corrupts_stream_and_skips_later_chunks", func(t *testing.T) {
+		t.Parallel()
+		s := &Session{}
+		valid := makeFrame([]byte("ok"))
+		compressed := []byte{1, 0, 0, 0, 2, 'a', 'b'}
+		got := completeGRPCFrames(ctx, s, append(append([]byte{}, valid...), compressed...), false)
+		assert.True(t, s.grpcStreamCorrupted)
+		assert.Equal(t, append(append([]byte{}, valid...), compressed...), got)
+		assert.Nil(t, completeGRPCFrames(ctx, s, makeFrame([]byte("later")), true))
+	})
+
+	t.Run("oversized_frame_complete_in_single_chunk_preserves_following_frame", func(t *testing.T) {
+		t.Parallel()
+		s := &Session{}
+		oversizedLen := maxGRPCFrameBytes + 1
+		valid := makeFrame([]byte("after"))
+		compressed := []byte{1, 0, 0, 0, 1, 'z'}
+		input := make([]byte, grpcframe.HeaderLen+oversizedLen+len(valid)+len(compressed))
+		binary.BigEndian.PutUint32(input[1:grpcframe.HeaderLen], uint32(oversizedLen))
+		copy(input[grpcframe.HeaderLen+oversizedLen:], valid)
+		copy(input[grpcframe.HeaderLen+oversizedLen+len(valid):], compressed)
+
+		got := completeGRPCFrames(ctx, s, input, false)
+		assert.Equal(t, append(valid, compressed...), got)
+		assert.True(t, s.grpcStreamCorrupted)
+	})
+
+	t.Run("oversized_frame_spanning_chunks_stops_on_eos", func(t *testing.T) {
+		t.Parallel()
+		s := &Session{}
+		oversizedLen := maxGRPCFrameBytes + 100
+		hdr := make([]byte, grpcframe.HeaderLen+10)
+		binary.BigEndian.PutUint32(hdr[1:grpcframe.HeaderLen], uint32(oversizedLen))
+
+		assert.Empty(t, completeGRPCFrames(ctx, s, hdr, false))
+		assert.Equal(t, uint64(oversizedLen-10), s.grpcFrameSkipRemaining)
+
+		// Partial middle chunk reduces remaining skip count; EoS clears it.
+		assert.Nil(t, completeGRPCFrames(ctx, s, make([]byte, 20), false))
+		assert.Equal(t, uint64(oversizedLen-30), s.grpcFrameSkipRemaining)
+		assert.Nil(t, completeGRPCFrames(ctx, s, make([]byte, 10), true))
+		assert.Zero(t, s.grpcFrameSkipRemaining)
+	})
+
+	t.Run("partial_frame_carry_reuse_and_eos_flush", func(t *testing.T) {
+		t.Parallel()
+		s := &Session{}
+		full := makeFrame([]byte("hello"))
+		// Feed 1 byte at a time so carry is reused across chunks, then flush partial at EoS.
+		assert.Empty(t, completeGRPCFrames(ctx, s, full[:2], false))
+		assert.Empty(t, completeGRPCFrames(ctx, s, full[2:4], false))
+		assert.Empty(t, completeGRPCFrames(ctx, s, full[4:7], false))
+		assert.Equal(t, full[:8], completeGRPCFrames(ctx, s, full[7:8], true))
+
+		// Partial trailing frame after an oversized skip flushes through the copied path on EoS.
+		s2 := &Session{}
+		oversizedLen := maxGRPCFrameBytes + 1
+		partial := full[:7]
+		input2 := make([]byte, grpcframe.HeaderLen+oversizedLen+len(partial))
+		binary.BigEndian.PutUint32(input2[1:grpcframe.HeaderLen], uint32(oversizedLen))
+		copy(input2[grpcframe.HeaderLen+oversizedLen:], partial)
+		assert.Equal(t, partial, completeGRPCFrames(ctx, s2, input2, true))
 	})
 }

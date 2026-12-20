@@ -30,13 +30,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 
-	"github.com/llm-d/llm-d-router/pkg/common"
-	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -74,26 +72,65 @@ func skipNameValidation(o *ctrl.Options) {
 	o.Controller.SkipNameValidation = &skip
 }
 
-// File mode binds notification sources to a manager of their own, and the runtime then reports
-// not ready until they sync. The manager is never started, so the Pod API is never called.
+// fileModeOptions returns file-discovery options, with a Pod notification source when withPods is set.
+func fileModeOptions(t *testing.T, withPods bool) *runserver.Options {
+	t.Helper()
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+
+	opts := runserver.NewOptions()
+	opts.MetricsPort = 0
+	opts.SecureServing = false
+	opts.PoolName = testPoolName
+	opts.PoolNamespace = "pool-ns"
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: file-discovery
+  type: file-discovery
+  parameters:
+    path: %q
+    watchFile: false
+`, endpointsPath)
+	if withPods {
+		opts.ConfigText += `- name: pods
+  type: k8s-notification-source
+  parameters:
+    version: v1
+    kind: Pod
+`
+	}
+	opts.ConfigText += `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+`
+	if withPods {
+		opts.ConfigText += "  sources:\n  - pluginRef: pods\n"
+	}
+	return opts
+}
+
+// File mode binds notification sources to a manager of their own. The manager is never started,
+// so the Pod API is never called.
 func TestBindFileModeNotifications(t *testing.T) {
 	fakePodAPI(t, http.NotFound)
 
-	r := NewRunner()
-	r.dlRuntime = datalayer.NewRuntime(time.Second)
-	gknn := common.GKNN{NamespacedName: types.NamespacedName{Namespace: "pool-ns", Name: "pool"}}
-	mgr, err := r.bindFileModeNotifications(gknn)
+	eng, err := engine.New(t.Context(), fileModeOptions(t, false).Config)
+	require.NoError(t, err)
+	mgr, err := bindFileModeNotifications(eng)
 	require.NoError(t, err)
 	assert.Nil(t, mgr, "no manager without notification sources")
 
-	require.NoError(t, r.dlRuntime.Configure(&datalayer.Config{Sources: podSource()}, setupLog))
-	mgr, err = r.bindFileModeNotifications(gknn, skipNameValidation)
+	eng, err = engine.New(t.Context(), fileModeOptions(t, true).Config)
+	require.NoError(t, err)
+	mgr, err = bindFileModeNotifications(eng, skipNameValidation)
 	require.NoError(t, err)
 	require.NotNil(t, mgr)
-	assert.ErrorContains(t, r.dlRuntime.CheckReady(), "has not processed its initial events")
+	assert.ErrorContains(t, eng.Ready(), "has not processed its initial events")
 
 	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing"))
-	_, err = r.bindFileModeNotifications(gknn)
+	_, err = bindFileModeNotifications(eng)
 	assert.ErrorContains(t, err, "notification sources need Kubernetes API access")
 }
 
@@ -132,9 +169,6 @@ func TestRunWithFileDiscovery_NotificationSources(t *testing.T) {
 		_, _ = w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"1"},"items":[]}`))
 	})
 
-	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
-	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
-
 	grpcListener, err := fwknet.ReserveListener()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = grpcListener.Close() })
@@ -142,31 +176,7 @@ func TestRunWithFileDiscovery_NotificationSources(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = healthListener.Close() })
 
-	opts := runserver.NewOptions()
-	opts.MetricsPort = 0
-	opts.SecureServing = false
-	opts.PoolName = testPoolName
-	opts.PoolNamespace = "pool-ns"
-	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
-kind: EndpointPickerConfig
-plugins:
-- name: file-discovery
-  type: file-discovery
-  parameters:
-    path: %q
-    watchFile: false
-- name: pods
-  type: k8s-notification-source
-  parameters:
-    version: v1
-    kind: Pod
-dataLayer:
-  discovery:
-    endpoints:
-      pluginRef: file-discovery
-  sources:
-  - pluginRef: pods
-`, endpointsPath)
+	opts := fileModeOptions(t, true)
 
 	r := NewRunner()
 	r.grpcListener = grpcListener

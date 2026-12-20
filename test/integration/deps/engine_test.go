@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package engine
+package deps
 
 import (
 	"bytes"
@@ -25,11 +25,16 @@ import (
 	"testing"
 )
 
-func TestTransportNeutralDependencies(t *testing.T) {
+// TestEngineTransportNeutralDependencies checks that pkg/epp/engine does not
+// transitively depend on pkg/epp/handlers or pkg/epp/server (Envoy is already
+// guarded by TestEnvoyDependencyBoundary), and does not directly import CLI
+// flag parsing or gRPC transport packages.
+func TestEngineTransportNeutralDependencies(t *testing.T) {
+	trackSources(t)
+
 	forbiddenTransitive := []string{
-		"github.com/envoyproxy/go-control-plane",
-		"github.com/llm-d/llm-d-router/pkg/epp/handlers",
-		"github.com/llm-d/llm-d-router/pkg/epp/server",
+		modulePath + "/pkg/epp/handlers",
+		modulePath + "/pkg/epp/server",
 	}
 	// pflag and google.golang.org/grpc enter transitively through requestcontrol
 	// (logging, client-go, component-base/metrics, and otel); guard direct imports
@@ -40,7 +45,7 @@ func TestTransportNeutralDependencies(t *testing.T) {
 	}
 
 	var stderr bytes.Buffer
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-json", ".")
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-json", modulePath+"/pkg/epp/engine")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

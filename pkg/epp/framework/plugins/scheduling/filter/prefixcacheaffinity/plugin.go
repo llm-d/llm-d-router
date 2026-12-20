@@ -343,6 +343,22 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				kept = append(kept, eligibleNonSticky...)
 				return kept
 			}
+		} else {
+			// Every non-sticky endpoint is at or above MaxColdKVCacheUsage, so the
+			// sticky set is kept. Record when the gate would otherwise have broken it.
+			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
+			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
+			if stickyOk && nonStickyOk {
+				penalty := bestStickyTTFT - bestNonStickyTTFT
+				span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+				if penalty > p.config.MaxTTFTPenaltyMs {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate break suppressed by maxColdKVCacheUsage",
+						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
+						"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
+					p.decide(request, span, outcomeColdTargetGuard)
+					return sticky
+				}
+			}
 		}
 	}
 

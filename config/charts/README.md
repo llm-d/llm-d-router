@@ -356,7 +356,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.redis.coordinationTTL` | Request-level coordination value expiration; minimum `1ms`. | `180s` |
 | `router.epp.crossReplica.redis.passwordSecretRef` | Existing Secret reference with `name` and `key`, exposed through the plugin's `passwordEnv`. | `{}` |
 | `router.epp.deploymentStrategy` | Overrides the EPP Deployment's `spec.strategy`. Defaults to `RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1` for active-active deployments (`haMode: all-active`, `crossReplica.enabled` without an active-passive mode, or autoscaling); otherwise `{type: Recreate}`. See [Multi-replica EPP and Helm `--wait`](#multi-replica-epp-and-helm---wait). | Mode-dependent |
-| `router.epp.minReadySeconds` | `spec.minReadySeconds` for the EPP Deployment: how long a newly Ready pod must stay Ready before it counts as available, which also paces rollouts. Unset leaves the Kubernetes default of `0`. Must be a whole number from `0` to `599`: the Deployment's `progressDeadlineSeconds` (the Kubernetes default of `600`; the chart does not set it) has to exceed it, so the render fails on other values. | `null` |
+| `router.epp.minReadySeconds` | Seconds an EPP pod must stay Ready before it counts as available. Explicit `0` counts it immediately. StatefulSets accept non-negative int32 values. With `Parallel` pod management on Kubernetes 1.31, this affects `status.availableReplicas` without delaying the next pod replacement. Deployments accept `0` to `599` because the value must be below `progressDeadlineSeconds`. | `10` with [priority routing](../../docs/operations.md#priority-routing-standalone-service-mode), `0` otherwise |
 | `router.epp.autoscaling.enabled` | Enable Horizontal Pod Autoscaler (HPA v2) for the EPP Deployment. Requires active-active mode (`router.epp.flags.ha-enable-leader-election` must not be `true`). See [Horizontal Pod Autoscaling (HPA)](../../docs/operations.md#horizontal-pod-autoscaling-hpa). | `false` |
 | `router.epp.autoscaling.minReplicas` | Minimum number of EPP replicas for the HPA. | `1` |
 | `router.epp.autoscaling.maxReplicas` | Maximum number of EPP replicas for the HPA. Must be greater than or equal to `minReplicas`. | `5` |
@@ -376,6 +376,7 @@ OOM kills during large or concurrent uploads.
 | `router.extraServicePorts` | Extra ports to expose on the EPP Service. | `[]` |
 | `router.clusterDomain` | Kubernetes cluster DNS domain used to build in-cluster Service FQDNs. | `cluster.local` |
 | `router.imagePullSecrets` | Secrets holding credentials for pulling images from private registries. | `[]` |
+| `router.callerAuth.secretName` | Existing Secret whose key `secret` holds the shared key for Coordinator calls. Empty mounts no Secret. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
 | `router.epp.flags` | Map of command-line flags passed directly to the EPP binary. | `{}` |
 | `router.epp.nodeSelector` | Node selector for EPP pods. | `{}` |
 | `router.epp.affinity` | Affinity rules for EPP pods. | `{}` |
@@ -591,40 +592,58 @@ changing startup-only settings, or selecting a different file also triggers a
 rollout. The watcher can also use the bundled config.
 
 Before upgrading, render the proposed release using the same values as the
-upgrade and validate the file selected by the EPP container. Use the EPP binary
-and flags from the deployment. This example uses `yq` v4 and the default resource
-names for the `my-router` release.
+upgrade and validate the file and startup revision selected by the EPP container.
+Use the EPP binary and flags from the deployment. If
+`router.epp.crossReplica.enabled` is `true`, add
+`--allow-experimental-plugins=true` to the validation command. This example
+uses `yq` v4 and the default resource names for the `my-router` release.
 
 ```shell
 helm template my-router ./config/charts/llm-d-router-gateway \
   --is-upgrade -f values.yaml > rendered.yaml &&
-  config_file=$(yq -er '
+  epp_container=$(yq -er '
     select(.metadata.name == "my-router-epp" and (.kind == "Deployment" or .kind == "StatefulSet"))
-    | .spec.template.spec.containers[] | select(.name == "epp") | .args as $args
+    | .spec.template.spec.containers[] | select(.name == "epp")
+  ' rendered.yaml) &&
+  config_file=$(printf '%s\n' "$epp_container" | yq -er '
+    .args as $args
     | ($args | to_entries | .[] | select(.value == "--config-file") | .key) as $index
     | $args[$index + 1] | select(test("^/config/[^/]+$")) | sub("^/config/", "")
-  ' rendered.yaml) &&
+  ') &&
+  startup_revision=$(printf '%s\n' "$epp_container" | yq -er '
+    .env[] | select(.name == "EPP_STARTUP_CONFIG_REVISION") | .value
+    | select(test("^[0-9a-f]{64}$"))
+  ') &&
   EPP_CONFIG_FILE="$config_file" yq -er '
     select(.kind == "ConfigMap" and .metadata.name == "my-router-epp")
     | .data[strenv(EPP_CONFIG_FILE)]
   ' rendered.yaml > epp-config.yaml &&
-  epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
+  EPP_STARTUP_CONFIG_REVISION="$startup_revision" \
+    epp --validate-config --watch-config-file --config-file epp-config.yaml --pool-name my-router
 ```
 
 After the upgrade, verify that EPP applied the change in its logs or
 [reload metrics](../../docs/metrics.md#configuration-reload). A successful
 `helm upgrade --wait` confirms Kubernetes resource readiness. Running EPP
-pods retain the last valid scheduler after a rejected reload, and replacement
-pods validate the mounted file at startup. If EPP rejects a profile edit, use
+pods retain the last valid scheduler after a rejected reload. If EPP rejects a profile edit, use
 `helm rollback` to restore the last valid release revision.
 
-During a rollout for a startup-only change, a replacement pod can start with
-cached ConfigMap contents. If its logs report
-`fields outside schedulingProfiles changed` after an upgrade, check that the
-mounted file has the intended configuration. The log entry's `contentHash` is
-the first 12 hex digits of the mounted file's SHA-256 digest at reload time.
-Once the mount has caught up to the validated configuration, replace the
-affected pod so it reads those startup settings.
+With hot reload enabled, the chart records the expected startup config revision
+in the EPP pod template. EPP waits for the mounted file to match that revision
+before becoming Ready during an upgrade or rollback. Use EPP v1.2.0 or later
+for startup revision pinning. Older EPP images with hot reload support ignore
+the revision environment variable and YAML comment. They start without waiting
+for a matching revision.
+
+If a rollout stalls after the ConfigMap advances, a pod from the older template
+that restarts can wait for a revision that is no longer mounted. The startup
+probe allows about five minutes before Kubernetes restarts the container. A
+persistent mismatch can leave the pod in `CrashLoopBackOff`. Check
+`kubectl logs --previous` for the expected revision and the last observed reason.
+Complete the upgrade or roll back the Helm release to restore a matching pod
+template and ConfigMap. If a StatefulSet leaves a pod pinned to the superseded
+revision, delete that pod after restoring the intended template and ConfigMap
+so the controller recreates it.
 
 ---
 
@@ -705,7 +724,23 @@ A pool whose only parser is `passthrough-parser` has no claimed method. The char
 
 The Coordinator writes KV transfer fields into the requests that it sends through the gateway. An EPP drops these fields by default, because a client can also send them.
 
-To sanitize direct clients, set `requestHandler.trustedCallerAuth` with a shared secret in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`. When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
+To keep the fields of Coordinator requests and still sanitize direct clients, create a Secret whose key `secret` holds a shared key, and name it in `router.callerAuth.secretName`:
+
+```sh
+kubectl create secret generic caller-auth --from-literal=secret="$(openssl rand -hex 32)"
+```
+
+```yaml
+router:
+  callerAuth:
+    secretName: caller-auth
+```
+
+The chart mounts the key `secret` of the Secret at `/etc/llm-d/caller-auth/secret` in the EPP and sets `requestHandler.trustedCallerAuth.secretFile` in the built-in EPP configs. The value cannot be combined with `router.epp.bodyFieldsSanitizationPolicy: trustCaller`. Give the Coordinator the same key in `gateway.auth_secret_file` or `gateway.auth_secret_env` of its config. The Coordinator signs each call, and the EPP keeps the fields only on a signed call. On a call without a valid signature, the EPP removes the fields under the default `strip` policy, and the response is still `200`. With `router.epp.bodyFieldsSanitizationPolicy: reject`, the EPP returns `400` when such a call carries the fields. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.trustedCallerAuth.secretFile: /etc/llm-d/caller-auth/secret` in that config.
+
+The Secret value can hold more than one key, one on each line: the Coordinator signs with the first line, and the EPP accepts each line. The EPP and the Coordinator read the Secret at startup, so restart them after a change of the Secret.
+
+When only the Coordinator can send requests to the gateway or standalone proxy in front of this EPP, set `trustCaller` without a shared secret:
 
 ```yaml
 router:
@@ -1101,7 +1136,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.replicas` | Replica count for the proxy Deployment when `mode=service`. Ignored when `router.proxy.autoscaling.enabled` is `true`. | `2` |
 | `router.proxy.terminationGracePeriodSeconds` | Grace period (seconds) before SIGKILL on the proxy pod. Applies in service mode only: in sidecar mode the proxy shares the EPP pod, so `router.epp.terminationGracePeriodSeconds` controls the grace period for both containers. Gives Envoy's 60s draining window time to complete and allows in-flight connections to drain. | `70` |
 | `router.proxy.deploymentStrategy` | Overrides the proxy Deployment's `spec.strategy` when `mode=service`. Unset leaves the Kubernetes default (`RollingUpdate` with 25% `maxUnavailable`, which can drop serving proxies before their replacements are Ready). Ignored in sidecar mode, where `router.epp.deploymentStrategy` governs the shared pod. | `null` |
-| `router.proxy.minReadySeconds` | `spec.minReadySeconds` for the proxy Deployment when `mode=service`, same semantics and `0`-`599` range as `router.epp.minReadySeconds`. Ignored in sidecar mode. | `null` |
+| `router.proxy.minReadySeconds` | `spec.minReadySeconds` for the proxy Deployment when `mode=service`. Accepts whole numbers from `0` to `599`. Ignored in sidecar mode. | `null` |
 | `router.proxy.nodeSelector` | Node selector for the proxy Deployment when `mode=service`. In sidecar mode the proxy shares the EPP pod. | `{}` |
 | `router.proxy.affinity` | Affinity rules for the proxy Deployment when `mode=service`. | `{}` |
 | `router.proxy.tolerations` | Tolerations for the proxy Deployment when `mode=service`. | `[]` |
@@ -1146,7 +1181,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.args` | Sidecar container arguments. | `[]` |
 | `router.proxy.env` | Sidecar container environment variables. | `[]` |
 | `router.proxy.ports` | Sidecar container ports. | `[]` |
-| `router.proxy.livenessProbe` | Sidecar container liveness probe. | `{}` |
+| `router.proxy.livenessProbe` | Liveness probe in sidecar and service modes. Omit or set to `null` to use the preset's probe. Supply a complete Kubernetes probe to replace it, or `{}` to disable it. If your Envoy configuration removes the health check listener, override or disable this probe and update `router.proxy.readinessProbe` as well. | Envoy uses HTTP GET `/ready` on port `19001` every 10s after a 10s initial delay, with a 2s timeout. Three consecutive failures trigger a restart. Agentgateway has no default liveness probe. |
 | `router.proxy.readinessProbe` | Sidecar container readiness probe. | `{}` |
 | `router.proxy.resources` | Sidecar container resource requests and limits. | `{}` |
 | `router.proxy.volumeMounts` | Sidecar container volume mounts. | `[]` |

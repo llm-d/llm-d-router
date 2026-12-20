@@ -2029,3 +2029,119 @@ func TestDetector_ReservationsBoundSaturation(t *testing.T) {
 		})
 	}
 }
+
+// TestDetector_EndpointCapacity covers the EndpointCapacityReporter breakdown: the sum of
+// resolved capacity per unit, bucketed by the source each limit resolved from. A single pool
+// cannot populate all four sources at once - an explicitly configured pool-level limit wins
+// over the engine value for every non-overridden endpoint - so the two scenarios cover the
+// override plus engine and default sources, and the override plus explicit-config sources.
+func TestDetector_EndpointCapacity(t *testing.T) {
+	t.Parallel()
+
+	seqs := int64(256)
+
+	t.Run("engine and default sources", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := buildConfig(&apiConfig{
+			EndpointOverrides: []apiEndpointOverride{{
+				LabelSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+				MaxConcurrency:      ptr.To[int64](30),
+				MaxTokenConcurrency: ptr.To[int64](3000),
+			}},
+		})
+		require.NoError(t, err)
+		d := newDetector("capacity-reporter-defaults", *cfg, logr.Discard())
+
+		reg := newLocalRegistry()
+		overrideEp := &liveEndpoint{
+			metadata: &datalayer.EndpointMetadata{
+				ID:     types.NamespacedName{Name: "big", Namespace: "default"},
+				Labels: map[string]string{"gpu": "big"},
+			},
+			reg: reg,
+			id:  fullEndpointName("big"),
+		}
+		engineEp := &liveEndpoint{
+			metadata:       &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "engine", Namespace: "default"}},
+			reg:            reg,
+			id:             fullEndpointName("engine"),
+			engineCapacity: &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs},
+		}
+		plainEp := newFakeEndpoint(reg, "plain")
+
+		requests, tokensBySource := d.EndpointCapacity([]datalayer.Endpoint{overrideEp, engineEp, plainEp, nil})
+		require.Equal(t, int64(30), requests[flowcontrol.CapacitySourceOverride])
+		require.Equal(t, int64(256), requests[flowcontrol.CapacitySourceEngine])
+		require.Zero(t, requests[flowcontrol.CapacitySourceConfig])
+		require.Equal(t, int64(100), requests[flowcontrol.CapacitySourceDefault], "the plain endpoint takes the built-in default")
+
+		require.Equal(t, int64(3000), tokensBySource[flowcontrol.CapacitySourceOverride])
+		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceEngine], "the token limit never resolves from the engine")
+		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceConfig])
+		require.Equal(t, int64(2000000), tokensBySource[flowcontrol.CapacitySourceDefault], "two endpoints at the built-in token default")
+	})
+
+	t.Run("override and explicit config sources", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := buildConfig(&apiConfig{
+			MaxConcurrency:      ptr.To[int64](10),
+			MaxTokenConcurrency: ptr.To[int64](1000),
+			EndpointOverrides: []apiEndpointOverride{{
+				LabelSelector:  metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+				MaxConcurrency: ptr.To[int64](30),
+			}},
+		})
+		require.NoError(t, err)
+		d := newDetector("capacity-reporter-config", *cfg, logr.Discard())
+
+		reg := newLocalRegistry()
+		overrideEp := &liveEndpoint{
+			metadata: &datalayer.EndpointMetadata{
+				ID:     types.NamespacedName{Name: "big", Namespace: "default"},
+				Labels: map[string]string{"gpu": "big"},
+			},
+			reg: reg,
+			id:  fullEndpointName("big"),
+		}
+		engineEp := &liveEndpoint{
+			metadata:       &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "engine", Namespace: "default"}},
+			reg:            reg,
+			id:             fullEndpointName("engine"),
+			engineCapacity: &attrenginecapacity.EngineCapacity{MaxNumSeqs: &seqs},
+		}
+
+		requests, tokensBySource := d.EndpointCapacity([]datalayer.Endpoint{overrideEp, engineEp})
+		// The override entry sets the request limit only; its token limit falls to the
+		// configured pool value, as does the engine endpoint's request limit: explicit
+		// configuration wins over the engine value.
+		require.Equal(t, int64(30), requests[flowcontrol.CapacitySourceOverride])
+		require.Zero(t, requests[flowcontrol.CapacitySourceEngine])
+		require.Equal(t, int64(10), requests[flowcontrol.CapacitySourceConfig])
+		require.Zero(t, requests[flowcontrol.CapacitySourceDefault])
+
+		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceOverride])
+		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceEngine])
+		require.Equal(t, int64(2000), tokensBySource[flowcontrol.CapacitySourceConfig])
+		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceDefault])
+	})
+
+	t.Run("empty pool reports zero for every source", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := buildConfig(&apiConfig{})
+		require.NoError(t, err)
+		d := newDetector("capacity-reporter-empty", *cfg, logr.Discard())
+
+		requests, tokensBySource := d.EndpointCapacity(nil)
+		require.Len(t, requests, 4)
+		require.Len(t, tokensBySource, 4)
+		for _, source := range []flowcontrol.CapacitySource{
+			flowcontrol.CapacitySourceOverride,
+			flowcontrol.CapacitySourceEngine,
+			flowcontrol.CapacitySourceConfig,
+			flowcontrol.CapacitySourceDefault,
+		} {
+			require.Zero(t, requests[source])
+			require.Zero(t, tokensBySource[source])
+		}
+	})
+}

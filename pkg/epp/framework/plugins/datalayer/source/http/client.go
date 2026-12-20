@@ -57,8 +57,9 @@ const (
 	// per endpoint (defined as scheme://host:port).
 	maxIdleConnsPerHost = 2
 	// net/http can continue establishing a connection after Dispatch cancels its poll.
-	dialTimeout         = 5 * time.Second
-	tlsHandshakeTimeout = 5 * time.Second
+	dialTimeout              = 5 * time.Second
+	tlsHandshakeTimeout      = 5 * time.Second
+	maxScrapeErrorDrainBytes = 4 << 10
 )
 
 var (
@@ -78,7 +79,7 @@ type client struct {
 }
 
 func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
-	parser func(io.Reader) (any, error)) (any, error) {
+	parser func(io.Reader) (any, error)) (result any, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
@@ -88,6 +89,10 @@ func (cl *client) Get(ctx context.Context, target *url.URL, _ Addressable,
 		return nil, fmt.Errorf("failed to fetch data: %w", err)
 	}
 	defer func() {
+		if err != nil && ctx.Err() == nil {
+			// A short unread tail can reach EOF and release the connection for reuse.
+			_, _ = io.CopyN(io.Discard, resp.Body, maxScrapeErrorDrainBytes)
+		}
 		_ = resp.Body.Close()
 	}()
 

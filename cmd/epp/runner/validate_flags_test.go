@@ -26,6 +26,8 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
 func TestRun_LogsCompleteFlagsError(t *testing.T) {
@@ -57,4 +59,41 @@ func TestRun_LogsCompleteFlagsError(t *testing.T) {
 	assert.Contains(t, logs, "Failed to complete flags")
 	assert.Contains(t, logs, "invalid tls-min-version")
 	assert.Contains(t, logs, "unknown TLS version")
+}
+
+func TestResolveEnvDefaults(t *testing.T) {
+	t.Run("populates_from_env_when_unset", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "env-ns")
+		t.Setenv("POD_NAME", "epp-7d9f8b6c5-x2k4p")
+		opts := runserver.NewOptions()
+
+		resolveEnvDefaults(opts)
+
+		assert.Equal(t, "env-ns", opts.PoolNamespace)
+		assert.Equal(t, "epp-7d9f8b6c5-x2k4p", opts.PodName)
+	})
+
+	t.Run("preserves_explicit_values", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "env-ns")
+		t.Setenv("POD_NAME", "env-pod-0")
+		opts := runserver.NewOptions()
+		opts.PoolNamespace = "explicit-ns"
+		opts.PodName = "explicit-pod-0"
+
+		resolveEnvDefaults(opts)
+
+		assert.Equal(t, "explicit-ns", opts.PoolNamespace)
+		assert.Equal(t, "explicit-pod-0", opts.PodName)
+	})
+
+	t.Run("leaves_empty_when_env_unset", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "")
+		t.Setenv("POD_NAME", "")
+		opts := runserver.NewOptions()
+
+		resolveEnvDefaults(opts)
+
+		assert.Empty(t, opts.PoolNamespace)
+		assert.Empty(t, opts.PodName)
+	})
 }

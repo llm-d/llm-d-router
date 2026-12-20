@@ -20,19 +20,16 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
-	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
 // addOnlyManager serves setupPeerDiscovery, which calls Add and nothing else.
@@ -130,7 +127,7 @@ func TestSetupPeerDiscoveryConnectsStoreToSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, disc, syncer)
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog))
 	require.Len(t, mgr.added, 1, "discovery runs as a manager runnable")
 	require.NotNil(t, syncer.source, "the syncer was given the peer set")
 	assert.Empty(t, syncer.source.Peers())
@@ -163,7 +160,7 @@ func TestSetupPeerDiscoveryLeavesNonConsumingSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), &externalStoreSyncer{})
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog))
 	assert.Len(t, mgr.added, 1)
 }
 
@@ -172,7 +169,7 @@ func TestSetupPeerDiscoveryWithoutSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, peersConfigRef("my-peers"), "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog))
 	assert.Len(t, mgr.added, 1)
 }
 
@@ -181,7 +178,7 @@ func TestSetupPeerDiscoveryDisabled(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), &externalStoreSyncer{})
 	mgr := &addOnlyManager{}
 
-	require.NoError(t, r.setupPeerDiscovery(mgr, &configapiv1.EndpointPickerConfig{}, "pool-ns"))
+	require.NoError(t, engine.SetupPeerDiscovery(mgr, r.PluginHandle, &configapiv1.EndpointPickerConfig{}, "pool-ns", setupLog))
 	assert.Empty(t, mgr.added)
 }
 
@@ -190,101 +187,19 @@ func TestSetupPeerDiscoveryRequiredByPeerConsumingSyncer(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), &peerConsumingSyncer{})
 	mgr := &addOnlyManager{}
 
-	err := r.setupPeerDiscovery(mgr, &configapiv1.EndpointPickerConfig{}, "pool-ns")
+	err := engine.SetupPeerDiscovery(mgr, r.PluginHandle, &configapiv1.EndpointPickerConfig{}, "pool-ns", setupLog)
 	assert.ErrorContains(t, err, "dataLayer.discovery.peers")
 	assert.Empty(t, mgr.added)
 }
 
 func TestSetupPeerDiscoveryPluginRefNotFound(t *testing.T) {
 	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
-	err := r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("missing"), "pool-ns")
+	err := engine.SetupPeerDiscovery(&addOnlyManager{}, r.PluginHandle, peersConfigRef("missing"), "pool-ns", setupLog)
 	assert.ErrorContains(t, err, "missing")
 }
 
 func TestSetupPeerDiscoveryNotPeerDiscovery(t *testing.T) {
 	r := runnerWithPeerPlugins(t, &externalStoreSyncer{}, nil)
-	err := r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns")
+	err := engine.SetupPeerDiscovery(&addOnlyManager{}, r.PluginHandle, peersConfigRef("my-peers"), "pool-ns", setupLog)
 	assert.ErrorContains(t, err, "PeerDiscovery")
-}
-
-// flowControlSyncer stands in for a p2p-syncer set only under flowControl.crossReplica.
-type flowControlSyncer struct {
-	fwkdl.CrossReplicaSyncer
-	peerConsumingSyncer
-	starts int
-}
-
-func (s *flowControlSyncer) TypedName() fwkplugin.TypedName { return s.peerConsumingSyncer.TypedName() }
-
-func (s *flowControlSyncer) Start(context.Context) error {
-	s.starts++
-	return nil
-}
-
-// podSource is a data layer source with no extractors, so no data layer publisher is built.
-func podSource() []datalayer.DataSourceConfig {
-	src := notifications.NewK8sNotificationSource(notifications.NotificationSourceType, "pods",
-		schema.GroupVersionKind{Version: "v1", Kind: "Pod"})
-	return []datalayer.DataSourceConfig{{Plugin: src}}
-}
-
-// A syncer set only under flowControl.crossReplica gets the peer set, needs peer discovery, and is
-// started by the data layer runtime once the runner registers it.
-func TestFlowControlOnlySyncer(t *testing.T) {
-	syncer := &flowControlSyncer{}
-	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), nil)
-	r.flowControlSyncer = syncer
-
-	err := r.setupPeerDiscovery(&addOnlyManager{}, &configapiv1.EndpointPickerConfig{}, "pool-ns")
-	assert.ErrorContains(t, err, "dataLayer.discovery.peers")
-
-	require.NoError(t, r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns"))
-	assert.NotNil(t, syncer.source, "the flow control syncer was given the peer set")
-
-	r.dlRuntime = datalayer.NewRuntime(time.Second)
-	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource()}))
-	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(t.Context()))
-	assert.Equal(t, 1, syncer.starts)
-}
-
-// When both sections name the same syncer and the data layer has no contributors, so no data layer
-// publisher, the runtime still starts it, and only once.
-func TestSharedSyncerStartedOnce(t *testing.T) {
-	syncer := &flowControlSyncer{}
-	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), syncer)
-	r.flowControlSyncer = syncer
-	assert.Len(t, r.crossReplicaSyncers(), 1)
-
-	r.dlRuntime = datalayer.NewRuntime(time.Second)
-	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource(), Syncer: syncer}))
-	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(t.Context()))
-	assert.Equal(t, 1, syncer.starts)
-}
-
-// dataLayerSyncer is a second syncer with its own name, set under dataLayer.crossReplica.
-type dataLayerSyncer struct {
-	flowControlSyncer
-}
-
-func (s *dataLayerSyncer) TypedName() fwkplugin.TypedName {
-	return fwkplugin.TypedName{Type: "p2p-syncer", Name: "p2p-datalayer"}
-}
-
-// When the two sections name different syncers, each one gets the peer set and is started once.
-func TestDistinctSyncersBothConnectedAndStarted(t *testing.T) {
-	dlSyncer := &dataLayerSyncer{}
-	fcSyncer := &flowControlSyncer{}
-	r := runnerWithPeerPlugins(t, newStubPeerDiscovery(), dlSyncer)
-	r.flowControlSyncer = fcSyncer
-	assert.Equal(t, []fwkplugin.Plugin{dlSyncer, fcSyncer}, r.crossReplicaSyncers())
-
-	require.NoError(t, r.setupPeerDiscovery(&addOnlyManager{}, peersConfigRef("my-peers"), "pool-ns"))
-	require.NotNil(t, dlSyncer.source, "the data layer syncer was given the peer set")
-	assert.Same(t, dlSyncer.source, fcSyncer.source, "both syncers share one peer set")
-
-	r.dlRuntime = datalayer.NewRuntime(time.Second)
-	require.NoError(t, r.configureDatalayer(&datalayer.Config{Sources: podSource(), Syncer: dlSyncer}))
-	require.NoError(t, r.dlRuntime.StartCrossReplicaSync(t.Context()))
-	assert.Equal(t, 1, dlSyncer.starts)
-	assert.Equal(t, 1, fcSyncer.starts)
 }

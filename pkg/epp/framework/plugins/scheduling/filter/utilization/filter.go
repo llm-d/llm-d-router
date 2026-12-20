@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -72,6 +74,10 @@ type parameters struct {
 	// MaxValue.
 	Conditions []condition `json:"conditions"`
 
+	// MetricsStalenessThreshold, when set, also drops endpoints whose
+	// model-server metrics are missing or older than this duration.
+	MetricsStalenessThreshold *metav1.Duration `json:"metricsStalenessThreshold,omitempty"`
+
 	// FallbackOnEmpty returns the unfiltered candidates when every endpoint
 	// was filtered out, so the request can still be routed somewhere.
 	FallbackOnEmpty bool `json:"fallbackOnEmpty"`
@@ -84,8 +90,10 @@ type parameters struct {
 var _ scheduling.Filter = &UtilizationFilter{}
 var _ plugin.ConsumerPlugin = &UtilizationFilter{}
 
-// Factory defines the factory function for UtilizationFilter.
-func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
+// Factory defines the factory function for UtilizationFilter. Like the
+// utilization-detector factory, it warns when the metrics refresh interval
+// exceeds the metrics staleness threshold.
+func Factory(name string, rawParameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
 	params := parameters{}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
@@ -93,7 +101,20 @@ func Factory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.
 		}
 	}
 
-	return NewUtilizationFilter(name, params)
+	f, err := NewUtilizationFilter(name, params)
+	if err != nil {
+		return nil, err
+	}
+	if threshold := f.metricsStalenessThreshold; threshold > 0 {
+		if refresh := handle.RefreshMetricsInterval(); refresh > threshold {
+			log.FromContext(handle.Context()).Info("Warning: refresh-metrics-interval exceeds metricsStalenessThreshold; "+
+				"metrics will be stale between polls",
+				"filter", f.typedName.Name,
+				"refreshMetricsInterval", refresh.String(),
+				"metricsStalenessThreshold", threshold.String())
+		}
+	}
+	return f, nil
 }
 
 // NewUtilizationFilter validates the given parameters and returns a new
@@ -126,11 +147,21 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 		}
 	}
 
+	var stalenessThreshold time.Duration
+	if params.MetricsStalenessThreshold != nil {
+		stalenessThreshold = params.MetricsStalenessThreshold.Duration
+		if stalenessThreshold <= 0 {
+			return nil, fmt.Errorf("utilization filter metricsStalenessThreshold must be strictly positive, got %v",
+				stalenessThreshold)
+		}
+	}
+
 	return &UtilizationFilter{
-		typedName:           plugin.TypedName{Type: UtilizationFilterType, Name: name},
-		conditions:          params.Conditions,
-		fallbackOnEmpty:     params.FallbackOnEmpty,
-		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(params.InFlightLoadProducerName),
+		typedName:                 plugin.TypedName{Type: UtilizationFilterType, Name: name},
+		conditions:                params.Conditions,
+		metricsStalenessThreshold: stalenessThreshold,
+		fallbackOnEmpty:           params.FallbackOnEmpty,
+		inFlightLoadDataKey:       attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(params.InFlightLoadProducerName),
 	}, nil
 }
 
@@ -140,13 +171,17 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 // the in-flight request count tracked by the EPP (produced by the
 // inflight-load-producer data producer) and the model-server-reported running
 // requests, waiting queue size, their sum, and KV cache utilization. Endpoints
-// missing a metric are treated as having a zero value for it.
+// missing a metric are treated as having a zero value for it. With a metrics
+// staleness threshold, an endpoint whose model-server metrics are missing or
+// older than the threshold is dropped.
 type UtilizationFilter struct {
 	typedName           plugin.TypedName
 	inFlightLoadDataKey plugin.DataKey
 
 	// conditions lists the metric caps an endpoint must all satisfy to be kept.
 	conditions []condition
+	// metricsStalenessThreshold is zero when the staleness check is off.
+	metricsStalenessThreshold time.Duration
 	// fallbackOnEmpty returns the unfiltered candidates when every endpoint
 	// was filtered out.
 	fallbackOnEmpty bool
@@ -174,14 +209,15 @@ func (f *UtilizationFilter) Consumes() plugin.DataDependencies {
 	return deps
 }
 
-// Filter keeps the endpoints that satisfy every condition. When all endpoints
-// are filtered out and fallbackOnEmpty is set, the original candidates are
-// returned.
+// Filter keeps the endpoints that satisfy every condition. With a metrics
+// staleness threshold, it also drops the endpoints whose model-server metrics
+// are missing or older than the threshold. When all endpoints are filtered out
+// and fallbackOnEmpty is set, the original candidates are returned.
 func (f *UtilizationFilter) Filter(ctx context.Context, _ *scheduling.InferenceRequest,
 	endpoints []scheduling.Endpoint) []scheduling.Endpoint {
 	filtered := make([]scheduling.Endpoint, 0, len(endpoints))
 	for _, endpoint := range endpoints {
-		if f.satisfiesAll(ctx, endpoint) {
+		if !f.metricsStale(endpoint) && f.satisfiesAll(ctx, endpoint) {
 			filtered = append(filtered, endpoint)
 		}
 	}
@@ -202,6 +238,15 @@ func (f *UtilizationFilter) satisfiesAll(ctx context.Context, endpoint schedulin
 		}
 	}
 	return true
+}
+
+// metricsStale matches the staleness rule of the utilization-detector filter.
+func (f *UtilizationFilter) metricsStale(endpoint scheduling.Endpoint) bool {
+	if f.metricsStalenessThreshold == 0 {
+		return false
+	}
+	metrics := endpoint.GetMetrics()
+	return metrics == nil || time.Since(metrics.UpdateTime) > f.metricsStalenessThreshold
 }
 
 func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling.Endpoint, metric string) float64 {

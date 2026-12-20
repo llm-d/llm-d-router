@@ -42,11 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
-	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
-
-// EvictChannelLookup binds eviction cancellation hooks for in-flight requests.
-type EvictChannelLookup = engine.EvictionLookup
 
 // Director drives request scheduling and response lifecycle hooks.
 type Director = engine.Director
@@ -70,7 +66,6 @@ func newStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, req
 		},
 	}
 	if eng != nil {
-		s.maxRequestBodySize = eng.MaxRequestBodySize()
 		s.requestBodyBudget = eng.RequestBodyBudget()
 	}
 	return s
@@ -82,7 +77,6 @@ type StreamingServer struct {
 	engine             *engine.Engine
 	bufferPool         sync.Pool
 	maxPoolBufferSize  int
-	maxRequestBodySize int
 	requestBodyBudget  *engine.RequestBodyBudget
 	requestBodyTimeout time.Duration
 }
@@ -92,28 +86,6 @@ func (s *StreamingServer) newSession(ctx context.Context) *engine.Session {
 		return s.engine.NewSession(ctx)
 	}
 	return engine.NewSession(ctx, engine.SessionDeps{SpanKind: trace.SpanKindServer})
-}
-
-// RequestContext holds per-request state for callers invoking HandleRequestHeaders,
-// HandleResponseHeaders, or HandleResponseBody directly outside Process.
-type RequestContext struct {
-	requestcontrol.RequestContext
-	streamState
-	session     *engine.Session
-	reqInbound  inboundRequest
-	respInbound inboundResponse
-}
-
-func (r *RequestContext) ensureSession(ctx context.Context, s *StreamingServer) *engine.Session {
-	if r.session == nil {
-		r.session = s.newSession(ctx)
-	}
-	r.session.RequestContext = r.RequestContext
-	return r.session
-}
-
-func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProcessor_ProcessServer, logger logr.Logger, _ trace.Span) error {
-	return r.sendIfNeeded(srv, r.session, logger)
 }
 
 type streamState struct {
@@ -327,20 +299,20 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				stopBodyTimer()
 			}
 			var reqIn inboundRequest
-			reqIn.populate(nil, v)
+			reqIn.populate(v)
 			hdrCtx := tracing.ExtractGRPCMetadata(ctx)
 			var action engine.HeaderAction
 			action, err = sess.OnRequestHeaders(hdrCtx, reqIn.toEngineInput(v.RequestHeaders.GetEndOfStream()))
 			if callCtx := sess.CallContext(); callCtx != nil {
 				ctx = callCtx
-				logger = log.FromContext(ctx)
+				logger = sess.Logger()
 				loggerTrace = logger.V(logutil.TRACE)
 			}
 			if err != nil {
 				break
 			}
 			if action.NeedBody {
-				if err = s.checkRequestBodyHeaderLimits(sess.Request.Headers); err != nil {
+				if err = s.engine.CheckRequestBodyHeaderLimits(sess.Request.Headers); err != nil {
 					sess.RecordError(err)
 					break
 				}
@@ -356,27 +328,19 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
 			trailers := req.GetRequestTrailers() != nil
 			chunk := req.GetRequestBody().GetBody()
-			loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
+			if loggerTrace.Enabled() {
+				loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
+			}
 			if buf == nil {
 				buf = s.bufferPool.Get().(*bytes.Buffer)
 				buf.Reset()
 			}
-			if s.maxRequestBodySize > 0 && len(chunk) > s.maxRequestBodySize-buf.Len() {
-				err = errcommon.Error{
-					Code: errcommon.PayloadTooLarge,
-					Msg:  fmt.Sprintf("request body exceeds the %d-byte limit", s.maxRequestBodySize),
-				}
+			var added int64
+			if added, err = s.engine.ReserveRequestBodyChunk(buf.Len(), len(chunk)); err != nil {
 				sess.RecordError(err)
 				break
 			}
-			if s.requestBodyBudget != nil && len(chunk) > 0 {
-				if !s.requestBodyBudget.TryReserve(int64(len(chunk))) {
-					err = engine.RejectRequestBodyBudget()
-					sess.RecordError(err)
-					break
-				}
-				reserved += int64(len(chunk))
-			}
+			reserved += added
 			buf.Write(chunk)
 			if rb := req.GetRequestBody(); rb != nil {
 				rb.Body = nil
@@ -447,7 +411,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			}
 		case *extProcPb.ProcessingRequest_ResponseHeaders:
 			var respIn inboundResponse
-			meta := respIn.populate(nil, v, loggerTrace)
+			meta := respIn.populate(v, loggerTrace)
 			action := sess.OnResponseHeaders(ctx, engine.ResponseHeadersInput{
 				Headers:       respIn.headers,
 				Duplicates:    respIn.duplicates,
@@ -493,7 +457,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		if err != nil {
 			return sendRequestError(ctx, srv, sess, logger, err)
 		}
-		loggerTrace.Info("checking", "request state", st.requestState)
+		if loggerTrace.Enabled() {
+			loggerTrace.Info("checking", "request state", st.requestState)
+		}
 		if sendErr := st.sendIfNeeded(srv, sess, logger); sendErr != nil {
 			return sendErr
 		}
@@ -546,12 +512,16 @@ func (st *streamState) sendIfNeeded(srv extProcPb.ExternalProcessor_ProcessServe
 	}
 
 	if st.requestState == requestAnsweredLocal {
-		loggerTrace.Info("Sending ImmediateResponse for locally-answered request", "obj", st.localResp)
+		if loggerTrace.Enabled() {
+			loggerTrace.Info("Sending ImmediateResponse for locally-answered request", "obj", st.localResp)
+		}
 		return srv.Send(st.localResp)
 	}
 
 	if st.requestState == requestReceived && st.reqHeaderResp != nil {
-		loggerTrace.Info("Sending request header response", "obj", st.reqHeaderResp)
+		if loggerTrace.Enabled() {
+			loggerTrace.Info("Sending request header response", "obj", st.reqHeaderResp)
+		}
 		if err := srv.Send(st.reqHeaderResp); err != nil {
 			logger.Error(err, "error sending response")
 			return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
@@ -573,7 +543,9 @@ func (st *streamState) sendIfNeeded(srv extProcPb.ExternalProcessor_ProcessServe
 		st.reqBodyResp = nil
 	}
 	if st.requestState == responseReceived && st.respHeaderResp != nil {
-		loggerTrace.Info("Sending response header response", "obj", st.respHeaderResp)
+		if loggerTrace.Enabled() {
+			loggerTrace.Info("Sending response header response", "obj", st.respHeaderResp)
+		}
 		if err := srv.Send(st.respHeaderResp); err != nil {
 			return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
 		}

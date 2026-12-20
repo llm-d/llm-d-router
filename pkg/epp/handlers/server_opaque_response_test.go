@@ -485,7 +485,7 @@ func TestProcessPassthroughResponseProtocols(t *testing.T) {
 			require.Equal(t, len(forwarded), director.size(), "response size seen by the terminal call")
 			if tc.contentType == "text/event-stream" {
 				// An event stream stays on the streaming path, which records inter-token latency per chunk.
-				require.Equal(t, uint64(len(tc.chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
+				require.Equal(t, uint64(len(tc.chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds"))
 			} else {
 				require.Equal(t, []string{""}, parser.bodies, "one final ParseResponse call with an empty body")
 				require.Equal(t, []bool{true}, parser.ends)
@@ -544,9 +544,9 @@ func TestProcessPassthroughTrailersOnlyResponse(t *testing.T) {
 				require.Equal(t, 1, calls)
 				require.Equal(t, []fwkrh.TerminationCause{tc.wantCause}, causes)
 				require.Equal(t, map[[2]string]float64{tc.wantOutcome: 1}, requestOutcomes(t))
-				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_response_size_bytes", nil))
+				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_response_size_bytes"))
 				require.Zero(t, director.size(), "a trailers-only response has no body")
-				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", nil))
+				require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds"))
 				firstByte, completed := director.timestamps()
 				require.True(t, firstByte.IsZero(), "no response byte arrived")
 				require.True(t, completed.Equal(headersAt), "completed at %v, want the headers time %v", completed, headersAt)
@@ -1103,5 +1103,5 @@ func TestProcessChatCompletionsSSEUsageAccounting(t *testing.T) {
 	require.Equal(t, 1, calls)
 	require.Equal(t, fwkrequest.Usage{PromptTokens: 7, CompletionTokens: 10, TotalTokens: 17}, usage)
 	require.Equal(t, total, director.size())
-	require.Equal(t, uint64(len(chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", nil))
+	require.Equal(t, uint64(len(chunks)-1), histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds"))
 }

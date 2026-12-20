@@ -311,6 +311,13 @@ func failedOn(failed []endpointRef, md *fwkdl.EndpointMetadata) bool {
 	return false
 }
 
+var _ fwkrh.ResponseBodyEndOfStreamOnly = (*RetryAvoidanceFilter)(nil)
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (f *RetryAvoidanceFilter) ResponseBodyEndOfStreamOnly() bool {
+	return true
+}
+
 // ResponseBody records failures at end of stream, when the director has
 // folded gRPC trailers and SSE error events into the response headers.
 func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksched.InferenceRequest,
