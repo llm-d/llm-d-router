@@ -32,27 +32,34 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	kvcachemetrics "github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // TestRegisterWithOptionsReachesTheScrape fixes the composed path through the
-// real entry point: RegisterWithOptions builds the streaming latency
-// histograms from the options, the recording helpers observe into the
-// registered collectors, and a gather from the controller-runtime registry
-// returns the configured edges.
+// real entry point: RegisterWithOptions builds the histograms from the options,
+// including the KV-cache and opt-in gRPC stream histograms rebuilt in their own
+// packages, the recording helpers observe into the registered collectors, and a
+// gather from the controller-runtime registry returns the configured edges.
 func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
 	tpotEdges := []float64{0.01, 0.02}
 	itlEdges := []float64{0.005, 0.01}
 	requestSizeEdges := []float64{512, 4096}
 	inputTokenEdges := []float64{8, 64, 1024}
+	kvLookupEdges := []float64{0.0002, 0.001, 0.005}
+	streamEdges := []float64{0.2, 2.0}
 
 	metrics.RegisterWithOptions(metrics.RegisterOptions{
 		RequestTPOTBuckets: tpotEdges,
 		RequestITLBuckets:  itlEdges,
 		HistogramBuckets: map[string][]float64{
-			"llm_d_epp_request_size_bytes":   requestSizeEdges,
-			"llm_d_epp_request_input_tokens": inputTokenEdges,
+			"llm_d_epp_request_size_bytes":                    requestSizeEdges,
+			"llm_d_epp_request_input_tokens":                  inputTokenEdges,
+			"llm_d_epp_kv_cache_index_lookup_latency_seconds": kvLookupEdges,
+			"llm_d_epp_extproc_stream_duration_seconds":       streamEdges,
 		},
 	})
+	metrics.RegisterGRPCStreamMetrics()
+	kvcachemetrics.Register()
 
 	ctx := context.Background()
 	received := time.Now()
@@ -80,6 +87,16 @@ func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
 	inputTokens := gatherHistogram(t, "llm_d_epp_request_input_tokens")
 	require.Equal(t, inputTokenEdges, upperBounds(inputTokens))
 	require.Equal(t, []uint64{0, 1, 1}, cumulativeCounts(inputTokens))
+
+	kvcachemetrics.LookupLatency.Observe(0.0005)
+	kvLookup := gatherHistogram(t, "llm_d_epp_kv_cache_index_lookup_latency_seconds")
+	require.Equal(t, kvLookupEdges, upperBounds(kvLookup))
+	require.Equal(t, []uint64{0, 1, 1}, cumulativeCounts(kvLookup))
+
+	metrics.ExtProcStreamFinished("OK", 0.5)
+	stream := gatherHistogram(t, "llm_d_epp_extproc_stream_duration_seconds")
+	require.Equal(t, streamEdges, upperBounds(stream))
+	require.Equal(t, []uint64{0, 1}, cumulativeCounts(stream))
 }
 
 func gatherHistogram(t *testing.T, name string) *dto.Histogram {
