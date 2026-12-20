@@ -27,7 +27,7 @@ independently of placement policies and the executor.
 A and B share a CPU pool. C runs on the same node but has no attachment to
 that pool. A and C each hold the first 256 tokens on GPU. B has an empty GPU
 cache. The request has 513 tokens, so the last token still needs computation.
-Assume full attention, two complete 256-token CPU chunks and aligned GPU hits.
+Assume one full-attention group, 16-token GPU blocks and 256-token CPU chunks.
 
 | CPU pool contents | A can reuse | B can reuse | C can reuse |
 | --- | --- | --- | --- |
@@ -37,14 +37,23 @@ Assume full attention, two complete 256-token CPU chunks and aligned GPU hits.
 
 With both chunks present, B can take work when A is busy. After the first
 chunk is evicted, A can still start its CPU lookup at token 256. B must start
-at zero and misses. If we measure each tier from token zero, the CPU prefix
-is zero both when the second chunk is available and when the pool is empty.
-That loses 256 tokens of reuse for A.
+at zero and misses. Measuring each tier from token zero gives a CPU prefix
+of zero in both cases where the first chunk is missing. That loses 256 tokens
+of reuse for A when the second chunk is available.
 
-Both the [vLLM offloading scheduler](https://github.com/vllm-project/vllm/blob/126c8ed7962cfab1f6fedbcfc5d5bc3103ca186b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py#L610-L716)
-and [LMCache MP v0.5.9](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/vllm/lmcache_mp_connector.py#L1455-L1475)
-can start a lookup at an aligned GPU boundary. The connector determines which
-boundaries are legal.
+### When the GPU prefix ends inside a CPU chunk
+
+Suppose A has 272 tokens on GPU and the request has 769 tokens. Both
+connectors start the lookup at token 256. The first 16 tokens of that chunk
+are already on GPU, so only the remaining tokens can extend A's prefix.
+
+| Consecutive CPU range (end exclusive) | Additional tokens available | vLLM OffloadingConnector credit | LMCache MP credit |
+| --- | ---: | ---: | ---: |
+| `[256, 512)` | 240 | 0 | 240 |
+| `[256, 768)` | 496 | 496 | 496 |
+
+The minimum applies to the whole run. Rejecting the first 240 tokens before
+checking the next chunk would miss a valid 496-token load.
 
 ## Design
 
@@ -96,6 +105,16 @@ KV layout, hashing configuration and isolation domain. Preserve adapter and
 cache-salt identity in matching. If the deployment cannot establish a binding,
 omit shared credit for that reader and keep its private matches.
 
+Each reader binding specifies the chunk size and the minimum number of
+additional tokens its connector can load. For a single full-attention group
+with complete chunks, [vLLM OffloadingConnector](https://github.com/vllm-project/vllm/blob/ac2c98d3fed66b43ecef61fc31af376784c7b15b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py#L683-L750)
+requires one chunk's worth of additional tokens. [LMCache MP v0.5.9](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/vllm/lmcache_mp_connector.py#L1455-L1592)
+accepts a positive extension within the engine's servable limit. The
+[matcher](https://github.com/llm-d/llm-d-router/pull/5624) expresses these
+lengths as `BlocksPerChunk` and `MinLoadBlocks`, rounding the minimum up to a
+whole router block. In the example, the minimum is 16 blocks for vLLM and
+one block for LMCache MP.
+
 The [vLLM event fields](https://github.com/vllm-project/vllm/blob/858bd62adbedf1ce935fd0f4907163f210b67773/vllm/distributed/kv_events.py#L84-L95)
 `locality` and `ownership` describe locality relative to the publisher and the
 secondary tier that generated an event. Neither establishes reader membership.
@@ -146,10 +165,14 @@ canonical request keys even when both use the same `kvblock.Index`.
    candidate identities before eliminating a candidate or ending a chain.
    Apply the same rules to `KeyWalker` and materialized `Lookup`. A directory
    hit can supply the first usable unit even when the engine index is empty.
-3. For each endpoint, find the confirmed GPU prefix. For the initial aligned
-   profile, extend it with consecutive complete CPU units. Stop at the first
-   gap. A speculative hint cannot establish the start of a confirmed load.
-   For additional tiers, follow the connector's supported read order.
+3. For each endpoint, let `G` be the confirmed GPU prefix length and `C` the
+   reader's chunk size in the same units. Start the CPU lookup at
+   `floor(G / C) * C`. Require the entire first chunk, including any overlap
+   with the GPU prefix. Follow consecutive complete chunks up to the first
+   gap or the servable limit. Let `E` be the exclusive end of that run.
+   Extend the prefix to `E` only if `E - G` meets the reader's minimum.
+   Otherwise keep `G`. Speculative hints cannot advance `G`. For additional
+   tiers, follow the connector's supported read order.
 4. Count overlapping tokens once. Score the selected units with the configured
    weights and `tailOnly` rules. Preserve independent from-zero tier prefixes.
    Recheck the location generation before publishing. Discard affected shared
@@ -172,8 +195,9 @@ RPC is required during scheduling.
 | `ConfirmedCachedBlockCount()` | Consecutive reusable blocks supported by residency observations |
 | `CachedBlocksByTier()` | Independent prefix from token zero for each tier |
 
-When only the second chunk is in the pool, A has 32 confirmed blocks of 16
-tokens each. With weights of 1.0 for GPU and 0.8 for shared CPU, the weighted sum is 28.8
+With 256 tokens on A's GPU and only the second chunk in the pool, A has 32
+confirmed blocks of 16 tokens each. With weights of 1.0 for GPU and 0.8 for
+shared CPU, the weighted sum is 28.8
 and the [published match](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go#L675-L701)
 is 28. The GPU prefix is 16 blocks and the CPU-only prefix is zero. The engine
 can load 256 tokens from CPU.
@@ -252,8 +276,8 @@ does not pin KV, and the engine remains responsible for handling a miss.
 ## Rollout and verification
 
 1. **Matcher and reader resolution.** Start with one full-attention group,
-   aligned complete units and explicitly bound readers. Exercise both index
-   read paths with synthetic engine and pool events. Keep sharing opt-in.
+   complete CPU chunks and explicitly bound readers. Test GPU prefixes at
+   and between chunk boundaries on both index read paths. Keep sharing opt-in.
 2. **Source integrations.** Validate kvpoold and LMCache separately against
    the same cases. Compare predicted reuse with engine-reported loads in
    shadow mode before changing a routing decision. Add shared L2 once the
@@ -285,8 +309,15 @@ prefixes.
 Separate probes on [#5108 at 9f49c1a4](https://github.com/llm-d/llm-d-router/blob/9f49c1a4b7df9a732773233e9c759df9532c678a/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/index/shared_store.go#L274-L302)
 found the second chunk when querying from token 256 and missed it from zero.
 Supplying a full 512-token CPU prefix to the merge raised the confirmed count
-from 16 to 32 and left the weighted count at 16. These tests exercise router
-functions. They provide no cluster performance or end-to-end transfer results.
+from 16 to 32 and left the weighted count at 16.
+
+In a two-H100 test with [kvpoold](https://github.com/llm-d/llm-d-kv-cache/pull/764)
+and Qwen3-0.6B, the reader had 272 GPU tokens and the pool held the first
+512 tokens of a 513-token prompt. vLLM reported 272 cached tokens and zero
+offload bytes loaded. A [local producer replay](https://github.com/llm-d/llm-d-router/pull/5638)
+of the captured pool events with the same GPU prefix predicted 272 tokens.
+The test used direct engine requests. Live EPP routing and LMCache MP loads
+remain unverified.
 
 ## Alternatives and scope
 
