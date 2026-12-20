@@ -1822,6 +1822,46 @@ for c in "sidecar:${envoy_default_output}:--concurrency:8:1" "sidecar-cpuset:${e
   fi
 done
 
+echo "Verifying standalone proxy probes..."
+expect_container_probe() {
+  local file=$1 container=$2 query=$3 want=$4 got
+  want=$("${YQ}" -o=json -I=0 'sort_keys(..)' <<< "${want}") || exit 1
+  got=$("${YQ}" -N -o=json -I=0 "select(.kind == \"Deployment\") | .spec.template.spec.containers[]
+    | select(.name == \"${container}\") | ${query} | sort_keys(..)" "${file}") || exit 1
+  if [ "${got}" != "${want}" ]; then
+    echo "${file}: expected ${container} ${query}=${want}, got ${got}"
+    exit 1
+  fi
+}
+envoy_liveness='{"failureThreshold":3,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"initialDelaySeconds":10,"periodSeconds":10,"successThreshold":1,"timeoutSeconds":2}'
+for file in "${envoy_default_output}" "${proxy_service_render_output}"; do
+  expect_container_probe "${file}" envoy-proxy .livenessProbe "${envoy_liveness}"
+  expect_container_probe "${file}" envoy-proxy .readinessProbe \
+    '{"failureThreshold":1,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"periodSeconds":5,"successThreshold":1,"timeoutSeconds":1}'
+  expect_container_probe "${file}" epp .livenessProbe '{"grpc":{"port":9003,"service":"liveness"},"periodSeconds":10}'
+done
+for file in "${agentgateway_render_output}" "${agentgateway_service_mode_output}"; do
+  expect_container_probe "${file}" agentgateway-proxy 'has("livenessProbe")' false
+  expect_container_probe "${file}" agentgateway-proxy .readinessProbe \
+    '{"failureThreshold":1,"httpGet":{"path":"/healthz/ready","port":15021,"scheme":"HTTP"},"periodSeconds":5,"successThreshold":1,"timeoutSeconds":1}'
+  expect_container_probe "${file}" agentgateway-proxy .startupProbe \
+    '{"failureThreshold":60,"httpGet":{"path":"/healthz/ready","port":15021,"scheme":"HTTP"},"periodSeconds":1,"successThreshold":1,"timeoutSeconds":2}'
+done
+
+probe_output="${TEMP_DIR}/envoy-probe-override.yaml"
+for probe in '{"tcpSocket":{"port":8081}}' \
+             '{"periodSeconds":15,"httpGet":{"port":8080,"path":"/live"}}' \
+             '{"exec":{"command":["/check"]}}' \
+             '{"grpc":{"port":9000}}' '{}' null; do
+  "${HELM}" template "${client_standalone_chart}" "${client_standalone_args[@]}" \
+    --set-json "router.proxy.livenessProbe=${probe}" > "${probe_output}" || exit 1
+  case "${probe}" in
+    '{}') expect_container_probe "${probe_output}" envoy-proxy 'has("livenessProbe")' false ;;
+    null) expect_container_probe "${probe_output}" envoy-proxy .livenessProbe "${envoy_liveness}" ;;
+    *) expect_container_probe "${probe_output}" envoy-proxy .livenessProbe "${probe}" ;;
+  esac
+done
+
 echo "Verifying llm-d-router-standalone Envoy ext_proc HTTP/2 keepalive..."
 # #4203: without PING keepalive a killed EPP hangs in-flight streamed responses until message_timeout.
 for c in "sidecar:${envoy_default_output}" "service:${proxy_service_render_output}"; do

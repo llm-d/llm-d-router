@@ -493,6 +493,14 @@ Standalone uses proxy presets merged with explicit proxy overrides.
   {{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
   {{- $userArgs := index $proxy "args" | default list -}}
   {{- $presetArgs := index $preset "args" | default list -}}
+  {{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
+    {{- if kindIs "invalid" $proxy.livenessProbe -}}
+      {{- $_ := unset $proxy "livenessProbe" -}}
+    {{- else -}}
+      {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
+      {{- $_ := unset $preset "livenessProbe" -}}
+    {{- end -}}
+  {{- end -}}
   {{- $resolved = mergeOverwrite $preset $proxy -}}
   {{- if empty $userArgs -}}
     {{- $_ := set $resolved "args" $presetArgs -}}
