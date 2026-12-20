@@ -17,7 +17,11 @@ limitations under the License.
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"regexp"
 	"testing"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -29,6 +33,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc/codes"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -451,35 +456,111 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 	}
 }
 
-// A request evicted after dispatch is answered with 429 and must be counted
-// like any other failed request.
+// A request evicted after dispatch is answered with one 429 reply and must be
+// counted like any other failed request.
 func TestProcessCountsEvictionAsRequestError(t *testing.T) {
+	const evictedMessage = "request evicted by flow control"
+	generatedID := regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	eppmetrics.Register()
-	eppmetrics.Reset()
-	t.Cleanup(eppmetrics.Reset)
 
-	ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
-	t.Cleanup(cancel)
-	srv := &blockingReplayProcessServer{replayProcessServer: replayProcessServer{
-		ctx: ctx,
-		reqs: []*extProcPb.ProcessingRequest{
-			newRequestHeaders(map[string]string{":path": "/v1/completions", "x-request-id": "req-evicted"}),
-			{Request: &extProcPb.ProcessingRequest_RequestBody{
-				RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m","prompt":"hi"}`), EndOfStream: true},
-			}},
+	for _, tt := range []struct {
+		name        string
+		requestID   string
+		reason      errcommon.RequestDroppedReason
+		wantMessage string // empty: the reply names the EPP's own request ID
+	}{
+		// The registry reports no reason when the entry is already gone.
+		{
+			name:        "valid_request_id_with_reason",
+			requestID:   "req-evicted",
+			reason:      errcommon.RequestDroppedReasonEvicted,
+			wantMessage: evictedMessage + " (request_id: req-evicted)",
 		},
-	}}
-	server := newTestStreamingServer(engine.Dependencies{
-		Director:       &mockDirector{},
-		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-		EvictionLookup: closedEvictLookup{},
-	})
+		{
+			name:        "valid_request_id_without_reason",
+			requestID:   "req-evicted",
+			wantMessage: evictedMessage + " (request_id: req-evicted)",
+		},
+		{
+			name:      "invalid_request_id_with_reason",
+			requestID: "req evicted!",
+			reason:    errcommon.RequestDroppedReasonEvicted,
+		},
+		{
+			name:      "invalid_request_id_without_reason",
+			requestID: "req evicted!",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eppmetrics.Reset()
+			t.Cleanup(eppmetrics.Reset)
 
-	require.NoError(t, server.Process(srv))
+			ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
+			t.Cleanup(cancel)
+			lookup := &closedEvictLookup{reason: tt.reason}
+			srv := &blockingReplayProcessServer{replayProcessServer: replayProcessServer{
+				ctx: ctx,
+				reqs: []*extProcPb.ProcessingRequest{
+					newRequestHeaders(map[string]string{":path": "/v1/completions", "x-request-id": tt.requestID}),
+					{Request: &extProcPb.ProcessingRequest_RequestBody{
+						RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m","prompt":"hi"}`), EndOfStream: true},
+					}},
+				},
+			}}
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &mockDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+				EvictionLookup: lookup,
+			})
 
-	last := srv.sentResponses[len(srv.sentResponses)-1]
-	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, last.GetImmediateResponse().GetStatus().GetCode())
-	require.Equal(t, 1.0, requestErrorCount(t, errcommon.ResourceExhausted))
+			require.NoError(t, server.Process(srv))
+
+			var replies []*extProcPb.ImmediateResponse
+			for _, resp := range srv.sentResponses {
+				if reply := resp.GetImmediateResponse(); reply != nil {
+					replies = append(replies, reply)
+				}
+			}
+			require.Len(t, replies, 1)
+			reply := replies[0]
+			require.Same(t, reply, srv.sentResponses[len(srv.sentResponses)-1].GetImmediateResponse())
+			require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, reply.GetStatus().GetCode())
+			require.Equal(t, uint32(codes.ResourceExhausted), reply.GetGrpcStatus().GetStatus())
+
+			wantHeaders := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+			if tt.reason != "" {
+				wantHeaders[errcommon.RequestDroppedReasonHeaderKey] = string(tt.reason)
+			}
+			gotHeaders := map[string]string{}
+			for _, header := range reply.GetHeaders().GetSetHeaders() {
+				require.NotContains(t, gotHeaders, header.GetHeader().GetKey())
+				gotHeaders[header.GetHeader().GetKey()] = string(header.GetHeader().GetRawValue())
+			}
+			require.Equal(t, wantHeaders, gotHeaders)
+
+			var body struct {
+				Error struct {
+					Message string `json:"message"`
+					Type    string `json:"type"`
+					Code    int    `json:"code"`
+				} `json:"error"`
+			}
+			decoder := json.NewDecoder(bytes.NewReader(reply.GetBody()))
+			decoder.DisallowUnknownFields()
+			require.NoError(t, decoder.Decode(&body))
+			require.Equal(t, "rate_limit_error", body.Error.Type)
+			require.Equal(t, http.StatusTooManyRequests, body.Error.Code)
+			wantMessage := tt.wantMessage
+			if wantMessage == "" {
+				// The eviction is bound under the EPP's request ID.
+				require.Regexp(t, generatedID, lookup.boundID)
+				wantMessage = evictedMessage + " (request_id: " + lookup.boundID + ")"
+			}
+			require.Equal(t, wantMessage, body.Error.Message)
+
+			require.Equal(t, 1.0, requestErrorCount(t, errcommon.ResourceExhausted))
+		})
+	}
 }
 
 // blockingReplayProcessServer replays its requests, then blocks like an open stream.
@@ -495,18 +576,23 @@ func (m *blockingReplayProcessServer) Recv() (*extProcPb.ProcessingRequest, erro
 	return m.replayProcessServer.Recv()
 }
 
-// closedEvictLookup evicts every request as soon as it is dispatched.
-type closedEvictLookup struct{}
+// closedEvictLookup evicts every request as soon as it is dispatched and
+// reports reason for it.
+type closedEvictLookup struct {
+	reason  errcommon.RequestDroppedReason
+	boundID string // the request ID the eviction was bound under
+}
 
-func (closedEvictLookup) BindCancel(_ string, cancel func()) {
+func (l *closedEvictLookup) BindCancel(requestID string, cancel func()) {
+	l.boundID = requestID
 	cancel()
 }
 
-func (closedEvictLookup) GetReason(string) errcommon.RequestDroppedReason {
-	return errcommon.RequestDroppedReasonEvicted
+func (l *closedEvictLookup) GetReason(string) errcommon.RequestDroppedReason {
+	return l.reason
 }
 
-func (closedEvictLookup) Deregister(string) {}
+func (*closedEvictLookup) Deregister(string) {}
 
 // requestErrorCount sums llm_d_epp_request_error_total over every series with the given error code.
 func requestErrorCount(t *testing.T, code string) float64 {
