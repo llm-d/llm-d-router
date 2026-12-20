@@ -213,6 +213,13 @@ type RequestHeaderProcessor interface {
 	RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error
 }
 
+// PriorityDeclarer is implemented by a plugin that produces PriorityKey from a fixed set of
+// priorities known when the configuration loads. Flow control provisions a priority band for each
+// declared priority at startup and keeps it for the life of the registry.
+type PriorityDeclarer interface {
+	DeclaredPriorities() []int
+}
+
 // RequestLine identifies a request before any endpoint has been selected. It carries what
 // the ext-proc request headers phase provides, which is all a Responder can rely on: a
 // request answered here may have no body.
