@@ -35,10 +35,10 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
-// eosOnlyLegacyPlugin models an EOS-only ResponseBodyProcessor BEFORE the
-// ResponseBodyEndOfStreamOnly capability interface: it returns immediately on
-// intermediate chunks, yet Director still allocates the per-request queue,
-// 100-slot channel, and goroutine and dispatches every chunk.
+// eosOnlyLegacyPlugin models an EOS-only ResponseBodyProcessor that does not
+// implement ResponseBodyEndOfStreamOnly: it returns immediately on intermediate
+// chunks, yet Director still allocates the per-request queue, 100-slot channel,
+// and goroutine and dispatches every chunk.
 type eosOnlyLegacyPlugin struct {
 	typedName         fwkplugin.TypedName
 	calls             atomic.Int64
@@ -116,13 +116,10 @@ const (
 type eosCounter interface {
 	fwkrh.ResponseBodyProcessor
 	eosCount() int64
-	resetCounts()
 }
 
 func (p *eosOnlyLegacyPlugin) eosCount() int64 { return p.eosCalls.Load() }
-func (p *eosOnlyLegacyPlugin) resetCounts()    { p.calls.Store(0); p.eosCalls.Store(0) }
 func (p *eosOnlyNoopPlugin) eosCount() int64   { return p.eosCalls.Load() }
-func (p *eosOnlyNoopPlugin) resetCounts()      { p.calls.Store(0); p.eosCalls.Store(0) }
 
 func newProductionLoggerContext() context.Context {
 	logger := crzap.New(crzap.Level(uberzap.NewAtomicLevelAt(zapcore.InfoLevel)))

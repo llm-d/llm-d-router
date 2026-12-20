@@ -232,7 +232,7 @@ func isResponseBodyEndOfStreamOnly(p fwkrh.ResponseBodyProcessor) bool {
 }
 
 func (c *Config) refreshResponseStreamingMode() {
-	c.perChunkResponseStreamingIdx = c.perChunkResponseStreamingIdx[:0]
+	c.perChunkResponseStreamingIdx = nil
 	for i, p := range c.responseStreamingPlugins {
 		if !isResponseBodyEndOfStreamOnly(p) {
 			c.perChunkResponseStreamingIdx = append(c.perChunkResponseStreamingIdx, i)
