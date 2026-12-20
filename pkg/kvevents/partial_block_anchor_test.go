@@ -360,10 +360,10 @@ func TestPartialBlockAnchors_PodCountFollowsThePods(t *testing.T) {
 	assert.False(t, anchors.hasPod("pod-a"))
 	assert.False(t, anchors.hasAny("pod-a", []kvblock.BlockHash{key}))
 
-	node := &anchorNode{tokens: []uint32{1}, blockSize: 1, engineKeys: []kvblock.BlockHash{key}}
-	anchors.record("pod-a", node, 16)
-	anchors.record("pod-a", node, 16)
-	anchors.record("pod-b", node, 16)
+	node := &anchorNode{tokens: []uint32{1}, blockSize: 1, pageHashes: []uint64{7}}
+	anchors.record("pod-a", 1, []kvblock.BlockHash{key}, node, 16)
+	anchors.record("pod-a", 1, []kvblock.BlockHash{key}, node, 16)
+	anchors.record("pod-b", 1, []kvblock.BlockHash{key}, node, 16)
 	assert.True(t, anchors.hasPod("pod-a"))
 	assert.True(t, anchors.hasAny("pod-a", []kvblock.BlockHash{8, key}))
 	assert.False(t, anchors.hasAny("pod-a", []kvblock.BlockHash{8}))
@@ -473,6 +473,171 @@ func TestSubCanonicalStores_OneBlockPerStore(t *testing.T) {
 		indexed, _ := indexedPrefixBlocks(t, idx, tp, conversation[:end], nil)
 		assert.Equal(t, end/canonical, indexed, "after %d tokens", end)
 	}
+}
+
+func TestSubCanonicalStores_GroupTagged(t *testing.T) {
+	tests := []struct {
+		name  string
+		group int
+		ends  []int
+	}{
+		{name: "one_page_per_store", ends: []int{16, 32, 48, 64}},
+		{name: "short_root_and_tail", group: 2, ends: []int{48, 64}},
+		{name: "short_root_and_full_child", group: 5, ends: []int{16, 80}},
+		{name: "decode_after_prefill", group: 2, ends: []int{80, 96, 112, 128}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pool, idx, tp := newTestPool(t, 64)
+			tokens := makeTokens(tt.ends[len(tt.ends)-1])
+			start := 0
+			for _, end := range tt.ends {
+				ev := radixNodeStore(tokens, start, end, 16, trunkHashBase)
+				ev.GroupIdx = &tt.group
+				ev.KVCacheSpecKind = KVCacheSpecKindFullAttention
+				processStores(t, pool, ev)
+				indexed, _ := indexedPrefixBlocks(t, idx, tp, tokens, nil)
+				require.Equal(t, end/64, indexed, "after %d tokens", end)
+				start = end
+			}
+			keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+			require.NoError(t, err)
+			result, err := idx.Lookup(t.Context(), keys, nil)
+			require.NoError(t, err)
+			for _, key := range keys {
+				require.Len(t, result[key], 1)
+				assert.True(t, result[key][0].HasGroup)
+				assert.Equal(t, kvblock.GroupID(tt.group), result[key][0].GroupIdx)
+			}
+			processStores(t, pool, &BlockRemovedEvent{GroupIdx: &tt.group, BlockHashes: []uint64{trunkHashBase}})
+			indexed, _ := indexedPrefixBlocks(t, idx, tp, tokens, nil)
+			assert.Zero(t, indexed)
+		})
+	}
+}
+
+// The anchor is shared across groups. Only the group holding all four pages
+// can publish a complete block, even if both groups still hold the parent.
+func TestSubCanonicalStores_GroupRemovalBeforeCompletion(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(64)
+	first, second := 0, 1
+	for _, group := range []*int{&first, &second} {
+		root := radixNodeStore(tokens, 0, 48, 16, trunkHashBase)
+		root.GroupIdx, root.KVCacheSpecKind = group, KVCacheSpecKindFullAttention
+		processStores(t, pool, root)
+	}
+	processStores(t, pool, &BlockRemovedEvent{GroupIdx: &first, BlockHashes: []uint64{trunkHashBase}})
+	for _, group := range []*int{&first, &second} {
+		child := radixNodeStore(tokens, 48, 64, 16, trunkHashBase)
+		child.GroupIdx = group
+		processStores(t, pool, child)
+	}
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(t.Context(), keys, nil)
+	require.NoError(t, err)
+	require.Len(t, result[keys[0]], 1)
+	assert.Equal(t, kvblock.GroupID(second), result[keys[0]][0].GroupIdx)
+}
+
+func TestSubCanonicalStores_GroupMetadata(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+	group := 2
+	tokens := makeTokens(64)
+	root := radixNodeStore(tokens, 0, 48, 16, trunkHashBase)
+	root.GroupIdx, root.KVCacheSpecKind = &group, KVCacheSpecKindMlaAttention
+	processStores(t, pool, root)
+	meta, ok := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(group))
+	require.True(t, ok)
+	assert.Zero(t, meta.BlockSize)
+
+	unrelated := radixNodeStore(tokens, 48, 64, 16, 9000)
+	unrelated.GroupIdx, unrelated.ParentHash = &group, 9999
+	processStores(t, pool, unrelated)
+	assert.Zero(t, recording.getRequestKeyCalls)
+
+	// An unresolved store with an inferred kind cannot establish the page size.
+	missing := radixNodeStore(makeTokens(128), 64, 128, 32, 9100)
+	missing.GroupIdx, missing.ParentHash = &group, 9999
+	processStores(t, pool, missing)
+	meta, ok = pool.GroupCatalog().Get("pod-a", kvblock.GroupID(group))
+	require.True(t, ok)
+	assert.Zero(t, meta.BlockSize)
+
+	child := radixNodeStore(tokens, 48, 64, 16, trunkHashBase)
+	child.GroupIdx = &group
+	processStores(t, pool, child)
+	assert.Empty(t, child.KVCacheSpecKind)
+	meta, ok = pool.GroupCatalog().Get("pod-a", kvblock.GroupID(group))
+	require.True(t, ok)
+	assert.Equal(t, 16, meta.BlockSize)
+
+	conflict := radixNodeStore(tokens, 0, 4, 4, 9000)
+	conflict.GroupIdx = &group
+	processStores(t, pool, conflict)
+	_, anchored := pool.anchors.lookup("pod-a", ModelEngineKey(anchorTestModel, 9000))
+	assert.False(t, anchored)
+
+	cpu := *child
+	cpu.DeviceTier = "CPU"
+	processStores(t, pool, &cpu)
+	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, anchorTestModel, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{defaultEventSourceDeviceTier: true}, entryTiers(t, idx, keys[0]))
+}
+
+func TestSubCanonicalStores_RemovedGroupRoot(t *testing.T) {
+	pool, _, _ := newTestPool(t, 64)
+	group := 2
+	root := radixNodeStore(makeTokens(16), 0, 16, 16, trunkHashBase)
+	root.GroupIdx, root.KVCacheSpecKind = &group, KVCacheSpecKindFullAttention
+	processStores(t, pool, root, &BlockRemovedEvent{BlockHashes: root.BlockHashes, GroupIdx: &group})
+	_, found := pool.anchors.lookup("pod-a", ModelEngineKey(anchorTestModel, trunkHashBase))
+	assert.False(t, found)
+
+	full := radixNodeStore(makeTokens(64), 0, 64, 64, 9200)
+	full.GroupIdx = &group
+	processStores(t, pool, full)
+	meta, ok := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(group))
+	require.True(t, ok)
+	assert.Equal(t, 64, meta.BlockSize)
+}
+
+// After a restart only the index can supply a parent at a block boundary.
+func TestSubCanonicalStores_ConfirmedGroupParentFromIndex(t *testing.T) {
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+	group := 0
+	root := radixNodeStore(tokens, 0, 64, 16, trunkHashBase)
+	root.GroupIdx, root.KVCacheSpecKind = &group, KVCacheSpecKindFullAttention
+	processStores(t, pool, root)
+	meta, found := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(group))
+	require.True(t, found)
+
+	recording := &recordingIndex{Index: idx}
+	restarted := NewIndexConsumer(recording, tp)
+	restarted.GroupCatalog().Learn("pod-a", kvblock.GroupID(group), meta)
+	child := radixNodeStore(tokens, 64, 80, 16, trunkHashBase)
+	tail := radixNodeStore(tokens, 80, 128, 16, trunkHashBase)
+	child.GroupIdx, tail.GroupIdx = &group, &group
+	processStores(t, restarted, child, tail)
+	assert.Equal(t, 1, recording.getRequestKeyCalls)
+	indexed, _ := indexedPrefixBlocks(t, idx, tp, tokens, nil)
+	assert.Equal(t, 2, indexed)
+}
+
+func TestSubCanonicalStores_RejectedGroupRoot(t *testing.T) {
+	pool, _, _ := newTestPool(t, 64)
+	group, adapter := 2, 3
+	root := radixNodeStore(makeTokens(16), 0, 16, 16, trunkHashBase)
+	root.GroupIdx, root.KVCacheSpecKind = &group, KVCacheSpecKindFullAttention
+	root.LoraID = &adapter
+	processStores(t, pool, root)
+	_, found := pool.GroupCatalog().Get("pod-a", kvblock.GroupID(group))
+	assert.False(t, found)
 }
 
 // A block held on two device tiers is removed from each in turn. The canonical
