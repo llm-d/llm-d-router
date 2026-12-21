@@ -107,6 +107,16 @@ func TestFilter_NarrowToSticky(t *testing.T) {
 	assert.Equal(t, 2, len(result), "should narrow to sticky endpoints")
 }
 
+func TestFilter_LowerTierCacheCountsFullyTowardThreshold(t *testing.T) {
+	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0})
+	cpuCached := makeEndpoint("cpu-cached", -1, -1, -1, -1)
+	// Seven of seven blocks cached in a tier weighted 0.8: the weighted match is floor(5.6) = 5.
+	cpuCached.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(5, 7, 16).WithCachedBlockCount(7))
+	endpoints := []fwksched.Endpoint{cpuCached, makeEndpoint("cold", 0, -1, -1, -1)}
+	result := p.Filter(context.Background(), nil, endpoints)
+	assert.Equal(t, []string{"cpu-cached"}, endpointNames(result))
+}
+
 func TestFilter_TTFTPenaltyBreaksStickiness(t *testing.T) {
 	p := newTestPlugin(Config{AffinityThreshold: 0.80, ExplorationProbability: 0, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor})
 	endpoints := []fwksched.Endpoint{
