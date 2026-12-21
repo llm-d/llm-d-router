@@ -72,13 +72,42 @@ type Options struct {
 	DropUsageOnlyFrame bool
 }
 
-// usageKey is the JSON key that must be present before a frame can carry usage.
-// Streamed responses send one frame per token and only the final frame has usage,
-// so scanning for this is much cheaper than unmarshalling every frame to find out.
-// The openai and anthropic stream parsers scan for the same word without the
-// quotes; a JSON serializer always writes the key quoted, so keeping them here
-// skips more content frames.
+// usageKey is the quoted JSON key scanned by HasUsageObject.
 var usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
+
+// HasUsageObject reports whether payload contains a JSON "usage" property whose
+// value starts with '{'. Scanning for the quoted key checks every occurrence so
+// an earlier "usage":null cannot hide a usage object later on the same line.
+func HasUsageObject(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, usageKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(usageKey):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		if len(rest) > 0 && rest[0] == '{' {
+			return true
+		}
+	}
+}
+
+func trimLeadingJSONSpace(b []byte) []byte {
+	i := 0
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return b[i:]
+		}
+	}
+	return nil
+}
 
 // NewCachedTokensResponseWriter wraps w so that every usage block it carries
 // reports cachedTokens as its cached-token count, in the details object the
@@ -279,13 +308,13 @@ func sseChunkPassThrough(body []byte) bool {
 	if len(body) == 0 || body[len(body)-1] != '\n' {
 		return false
 	}
-	if !bytes.Contains(body, usageKey) {
+	if !HasUsageObject(body) {
 		return true
 	}
 	for len(body) > 0 {
 		lineEnd := bytes.IndexByte(body, '\n')
 		line := bytes.TrimRight(body[:lineEnd], "\r")
-		if data, ok := reqcommon.SSEDataPayload(line); ok && bytes.Contains(data, usageKey) {
+		if data, ok := reqcommon.SSEDataPayload(line); ok && HasUsageObject(data) {
 			return false
 		}
 		body = body[lineEnd+1:]
@@ -497,8 +526,8 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	if reqcommon.SSEIsDone(data) {
 		return line, true, false
 	}
-	if !bytes.Contains(data, usageKey) {
-		// No usage in this frame, so unmarshalling it could not change anything.
+	if !HasUsageObject(data) {
+		// No usage object in this frame, so unmarshalling it could not change anything.
 		return line, true, false
 	}
 	// Only JSON data frames can carry usage; other SSE frames pass through.
@@ -639,7 +668,7 @@ func hasEmptyChoices(response map[string]json.RawMessage) bool {
 // an empty choices list. A trailing line ending is ignored.
 func UsageOnlyFrame(line []byte) bool {
 	data, ok := reqcommon.SSEDataPayload(bytes.TrimRight(line, "\r\n"))
-	if !ok || !bytes.Contains(data, usageKey) {
+	if !ok || !HasUsageObject(data) {
 		return false
 	}
 	var response map[string]json.RawMessage

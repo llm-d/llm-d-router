@@ -1117,44 +1117,7 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	return &usage
 }
 
-var (
-	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
-	jsonNull = []byte("null")
-)
-
-// hasUsageObject reports whether payload contains a JSON "usage" property whose
-// value starts with '{'. Scanning for the quoted key checks every occurrence so
-// an earlier "usage":null cannot hide a usage object later on the same line.
-func hasUsageObject(payload []byte) bool {
-	rest := payload
-	for {
-		idx := bytes.Index(rest, usageKey)
-		if idx < 0 {
-			return false
-		}
-		rest = trimLeadingJSONSpace(rest[idx+len(usageKey):])
-		if len(rest) == 0 || rest[0] != ':' {
-			continue
-		}
-		rest = trimLeadingJSONSpace(rest[1:])
-		if len(rest) > 0 && rest[0] == '{' {
-			return true
-		}
-	}
-}
-
-func trimLeadingJSONSpace(b []byte) []byte {
-	i := 0
-	for i < len(b) {
-		switch b[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
-			return b[i:]
-		}
-	}
-	return nil
-}
+var jsonNull = []byte("null")
 
 // Example message if "stream_options": {"include_usage": "true"} is included in the request:
 // data: {"id":"...","object":"text_completion","created":1739400043,"model":"small-segment-lora-0","choices":[],
@@ -1187,7 +1150,7 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			continue
 		}
 		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
-		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
+		if reqcommon.SSEIsDone(payload) || !usagecommon.HasUsageObject(payload) {
 			continue
 		}
 		var streamResponse struct {
