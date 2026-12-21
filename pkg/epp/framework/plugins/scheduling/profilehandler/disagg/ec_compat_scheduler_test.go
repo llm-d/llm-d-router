@@ -161,3 +161,61 @@ func TestECCompatScheduleEncodeDecode(t *testing.T) {
 	assert.Equal(t, "decode-k1", pickedName(t, got, decode))
 	assert.Equal(t, "encode-k1", pickedName(t, got, encode))
 }
+
+// TestECCompatScheduleWithoutPDRoute runs E/P/D schedulers with ec-compat-filter in every
+// profile for a request without a P/D route. The prefill stage is skipped, so the decode pick
+// reads the encoder cache and the filter checks the encode-decode pair.
+func TestECCompatScheduleWithoutPDRoute(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler *disagg.Handler
+		pool    []fwksched.Endpoint
+		want    map[string]string
+	}{
+		{
+			name: "decode_first",
+			handler: disagg.NewDisaggProfileHandler(decode, prefill, encode,
+				&disagg.AlwaysDisaggPDDecider{}, disagg.NewAlwaysDisaggEncodeDecider()),
+			pool: []fwksched.Endpoint{
+				ecCompatSchedEndpoint(t, "decode-k1", bylabel.RoleDecode, "k1", 0),
+				ecCompatSchedEndpoint(t, "encode-k2", bylabel.RoleEncode, "k2", 0),
+				ecCompatSchedEndpoint(t, "encode-k1", bylabel.RoleEncode, "k1", 5),
+				ecCompatSchedEndpoint(t, "prefill-k1", bylabel.RolePrefill, "k1", 0),
+			},
+			want: map[string]string{decode: "decode-k1", encode: "encode-k1"},
+		},
+		{
+			// The prefill-first configuration rejects a prefill decider.
+			name: "prefill_first",
+			handler: disagg.NewDisaggProfileHandler(decode, prefill, encode,
+				nil, disagg.NewAlwaysDisaggEncodeDecider()).WithStageOrder(disagg.StageOrderPrefillFirst),
+			pool: []fwksched.Endpoint{
+				ecCompatSchedEndpoint(t, "decode-k2", bylabel.RoleDecode, "k2", 0),
+				ecCompatSchedEndpoint(t, "decode-k1", bylabel.RoleDecode, "k1", 5),
+				ecCompatSchedEndpoint(t, "encode-k1", bylabel.RoleEncode, "k1", 0),
+				ecCompatSchedEndpoint(t, "prefill-k1", bylabel.RolePrefill, "k1", 0),
+			},
+			want: map[string]string{decode: "decode-k1", encode: "encode-k1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{})
+			scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(tt.handler, map[string]fwksched.SchedulerProfile{
+				decode:  ecCompatSchedProfile(ctx, bylabel.NewDecodeRole(), filter),
+				encode:  ecCompatSchedProfile(ctx, bylabel.NewEncodeRole(), filter),
+				prefill: ecCompatSchedProfile(ctx, bylabel.NewPrefillRole(), filter),
+			}))
+			request := imageRequest()
+			request.Headers = map[string]string{":path": reqcommon.PathEmbeddings}
+
+			got, err := scheduler.Schedule(ctx, request, tt.pool)
+			require.NoError(t, err)
+			for profile, name := range tt.want {
+				assert.Equal(t, name, pickedName(t, got, profile), profile)
+			}
+			assert.Nil(t, got.ProfileResults[prefill], "a request without a P/D route skips prefill")
+		})
+	}
+}

@@ -391,13 +391,13 @@ The filter reads the endpoints that `disagg-profile-handler` publishes for the p
 | Profile of the stage that reads the encoder cache, when it runs after encode | The encode picks | Candidates that can read the encoder cache of every encode pick. |
 | Encode, when the reading endpoint is already picked | The reading endpoint | Encode candidates whose encoder cache the reading endpoint can read. |
 
-The prefill pick reads the encoder cache when a prefill stage runs, and the decode pick reads it otherwise. Add the filter to the profile of each stage that takes part in the transfer:
+The prefill pick reads the encoder cache when a prefill stage runs, and the decode pick reads it otherwise. The handler selects the reader for each request: a request without a P/D route skips the prefill stage, so in E/P/D the decode pick reads the encoder cache for that request. Add the filter to each profile that can hold the reader or the encoder:
 
 | Stage order | Deployment | Profile for the filter |
 |-------------|------------|------------------------|
-| `decode-first` | E/P/D | `prefill` |
+| `decode-first` | E/P/D | `encode` and `prefill` |
 | `decode-first` | E/PD | `encode` |
-| `prefill-first` | E/P/D | `encode` |
+| `prefill-first` | E/P/D | `encode` and `decode` |
 | `prefill-first` | E/PD | `decode` |
 
 When no endpoints were published, the filter keeps every candidate. When neither the published endpoints nor the candidates carry a key, it also keeps every candidate. Otherwise an endpoint without a key is incompatible with every other endpoint. The filter never keeps an incompatible candidate, so an empty result means no candidate can exchange encoder cache with the published endpoints.
@@ -434,6 +434,11 @@ plugins:
         prefill: always-disagg-pd-decider
         encode: always-disagg-multimodal-decider
 schedulingProfiles:
+  - name: encode
+    plugins:
+      - pluginRef: encode-filter
+      - pluginRef: ec-compat-filter
+      - pluginRef: max-score-picker
   - name: prefill
     plugins:
       - pluginRef: prefill-filter
