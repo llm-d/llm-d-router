@@ -60,6 +60,7 @@ type promptScaleCalibrator struct {
 	avgRaw    float64
 	avgActual float64
 	samples   int
+	_         [64]byte // keep published off the 64-byte mutex cache line regardless of alignment
 	// published stores math.Float64bits of the active scale factor. Starts at 1.0
 	// and updates once samples reaches calibrationMinSamples.
 	published atomic.Uint64
@@ -97,7 +98,10 @@ func (c *promptScaleCalibrator) observe(rawPseudoTokens, actualPromptTokens int)
 	c.avgRaw += alpha * (weight - c.avgRaw)
 	c.avgActual += alpha * (weight*ratio - c.avgActual)
 	if c.samples >= calibrationMinSamples && c.avgRaw > 0 {
-		c.published.Store(math.Float64bits(min(max(c.avgActual/c.avgRaw, calibrationMinScale), calibrationMaxScale)))
+		bits := math.Float64bits(min(max(c.avgActual/c.avgRaw, calibrationMinScale), calibrationMaxScale))
+		if c.published.Load() != bits {
+			c.published.Store(bits)
+		}
 	}
 }
 

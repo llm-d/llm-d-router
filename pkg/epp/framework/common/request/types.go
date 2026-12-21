@@ -179,9 +179,11 @@ type InferenceRequestBody struct {
 	// true themselves; it is not inferred or enforced -- see MutatePayloadMap for the one
 	// in-place-edit case the codebase needs today.
 	Mutated bool
-	// TruncatePromptTokens reports that the parsed request specifies a non-null
-	// truncate_prompt_tokens parameter, including on parsers that keep Payload
-	// as PayloadBytes or PayloadProto rather than PayloadMap.
+	// TruncatePromptTokens reports that the parsed request may truncate the
+	// prompt: either it specifies a non-null truncate_prompt_tokens parameter
+	// (including on parsers that keep Payload as PayloadBytes or PayloadProto
+	// rather than PayloadMap), or it is a Responses request with truncation set
+	// to any value other than "disabled" (including explicit null).
 	TruncatePromptTokens bool `json:"-"`
 	// HasMedia reports that the parsed request carries multimodal inputs even
 	// when no content hash or UUID could be extracted into MultiModalFeatures

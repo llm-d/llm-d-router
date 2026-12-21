@@ -28,6 +28,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
@@ -35,6 +36,19 @@ import (
 	outlenhdr "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
+
+type countingGetEndpoint struct {
+	fwksched.Endpoint
+	key   fwkplugin.DataKey
+	reads int
+}
+
+func (e *countingGetEndpoint) Get(k fwkplugin.DataKey) (datalayer.Cloneable, bool) {
+	if k == e.key {
+		e.reads++
+	}
+	return e.Endpoint.Get(k)
+}
 
 func makeScaledTokenRequest(reqID string, rawTokens int, scale float64) *fwksched.InferenceRequest {
 	return &fwksched.InferenceRequest{
@@ -255,6 +269,94 @@ func TestInFlightLoadProducer_PromptTokenScale(t *testing.T) {
 		assert.Equal(t, int64(500), load.KVGrowthTokens)
 	})
 
+	t.Run("pre_request_with_kv_growth_reads_prefix_match_once", func(t *testing.T) {
+		ctx := t.Context()
+		p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 1000})
+		ep := newModelServerWithRole("pod-mono", bylabel.RolePrefillDecode)
+		require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
+
+		// 1024 raw tokens, 48/64 blocks cached -> 256 raw uncached tokens.
+		// Short request (cap 100, scale 2.5) holds 640 calibrated uncached prompt tokens.
+		// Long request (cap 1000, scale 1.0) holds 256 uncached prompt tokens and keeps
+		// decoding after the short request finishes: peak at t=1000 is 1000 - 640 = 360.
+		schedEp := fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())
+		schedEp.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(48, 64, 16))
+		countedEp := &countingGetEndpoint{Endpoint: schedEp, key: p.prefixMatchInfoDK}
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{countedEp}},
+			},
+		}
+
+		shortReq := makeScaledTokenRequest("req-short", 1024, 2.5)
+		shortReq.Body.MaxOutputTokens = ptr.To(int64(100))
+		require.NoError(t, p.PreRequest(ctx, shortReq, res))
+		assert.Equal(t, 1, countedEp.reads)
+
+		longReq := makeScaledTokenRequest("req-long", 1024, 1.0)
+		longReq.Body.MaxOutputTokens = ptr.To(int64(1000))
+		require.NoError(t, p.PreRequest(ctx, longReq, res))
+		assert.Equal(t, 2, countedEp.reads)
+
+		load := readInFlightLoad(t, ep, p.dk)
+		assert.Equal(t, int64(640+256), load.Tokens)
+		assert.Equal(t, int64(360), load.KVGrowthTokens)
+	})
+
+	t.Run("pre_request_skip_cache_with_kv_growth_charges_full_prompt_and_uncached_kv", func(t *testing.T) {
+		ctx := t.Context()
+		p := newEngineLoadTestProducer(ctx, t, Config{KVGrowthMaxOutputTokens: 1000})
+		ep := newModelServerWithRole("pod-mono", bylabel.RolePrefillDecode)
+		require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
+
+		schedEp := fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())
+		schedEp.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(48, 64, 16))
+		countedEp := &countingGetEndpoint{Endpoint: schedEp, key: p.prefixMatchInfoDK}
+		res := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{countedEp}},
+			},
+		}
+
+		// prompt_logprobs on vLLM recomputes the full prompt (1024 * 2.5 = 2560)
+		// without reading prefix cache for compute tokens, while KVGrowth still
+		// reads prefix cache once for uncached held tokens (256 * 2.5 = 640).
+		shortReq := makeBodyRequest("req-skip-short", 1024, reqcommon.APITypeCompletions,
+			fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: 0})
+		shortReq.Body.TokenizedRequest.PromptTokenScale = 2.5
+		shortReq.Body.MaxOutputTokens = ptr.To(int64(100))
+		require.NoError(t, p.PreRequest(ctx, shortReq, res))
+		assert.Equal(t, 1, countedEp.reads)
+
+		longReq := makeScaledTokenRequest("req-long", 1024, 1.0)
+		longReq.Body.MaxOutputTokens = ptr.To(int64(1000))
+		require.NoError(t, p.PreRequest(ctx, longReq, res))
+		assert.Equal(t, 2, countedEp.reads)
+
+		load := readInFlightLoad(t, ep, p.dk)
+		assert.Equal(t, int64(2560+256), load.Tokens)
+		assert.Equal(t, int64(360), load.KVGrowthTokens)
+
+		// With KVGrowth disabled, a prompt_logprobs request skips prefix lookup completely.
+		noKV := newEngineLoadTestProducer(ctx, t, Config{})
+		epNoKV := newModelServerWithRole("pod-no-kv", bylabel.RolePrefillDecode)
+		require.NoError(t, noKV.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: epNoKV}))
+		schedNoKV := fwksched.NewEndpoint(epNoKV.GetMetadata(), epNoKV.GetMetrics(), epNoKV.GetAttributes())
+		schedNoKV.Put(noKV.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(48, 64, 16))
+		countedNoKV := &countingGetEndpoint{Endpoint: schedNoKV, key: noKV.prefixMatchInfoDK}
+		resNoKV := &fwksched.SchedulingResult{
+			PrimaryProfileName: "default",
+			ProfileResults: map[string]*fwksched.ProfileRunResult{
+				"default": {TargetEndpoints: []fwksched.Endpoint{countedNoKV}},
+			},
+		}
+		require.NoError(t, noKV.PreRequest(ctx, shortReq, resNoKV))
+		assert.Zero(t, countedNoKV.reads)
+		assert.Equal(t, int64(2560), noKV.GetTokens(epNoKV.GetMetadata().ID.String()))
+	})
+
 	t.Run("uncalibrated_zero_scale_preserves_raw_tokens", func(t *testing.T) {
 		ctx := t.Context()
 		p := newEngineLoadTestProducer(ctx, t, Config{})
@@ -270,6 +372,47 @@ func TestInFlightLoadProducer_PromptTokenScale(t *testing.T) {
 	})
 }
 
+// With output estimation, KVGrowth holds the uncached prompt read once in PreRequest:
+// 1024 raw tokens with 48/64 blocks cached leave 256, scaled by 2.5 to 640, so the
+// long request peaks at 1000 - 640 = 360.
+func TestInFlightLoadProducer_KVGrowthHeldWithEstimatedOutput(t *testing.T) {
+	tests := []struct {
+		name string
+		role string
+	}{
+		{name: "decode_only", role: bylabel.RoleDecode},
+		{name: "prefill_decode", role: bylabel.RolePrefillDecode},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			p := newEngineLoadTestProducer(ctx, t, Config{AddEstimatedOutputTokens: true, KVGrowthMaxOutputTokens: 1000})
+			ep := newModelServerWithRole("pod", tc.role)
+			require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
+
+			schedEp := fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())
+			schedEp.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(48, 64, 16))
+			countedEp := &countingGetEndpoint{Endpoint: schedEp, key: p.prefixMatchInfoDK}
+			res := &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{countedEp}},
+				},
+			}
+
+			shortReq := makeScaledTokenRequest("req-short", 1024, 2.5)
+			shortReq.Body.MaxOutputTokens = ptr.To(int64(100))
+			longReq := makeScaledTokenRequest("req-long", 1024, 1.0)
+			longReq.Body.MaxOutputTokens = ptr.To(int64(1000))
+			require.NoError(t, p.PreRequest(ctx, shortReq, res))
+			require.NoError(t, p.PreRequest(ctx, longReq, res))
+
+			assert.Equal(t, 2, countedEp.reads)
+			assert.Equal(t, int64(360), readInFlightLoad(t, ep, p.dk).KVGrowthTokens)
+		})
+	}
+}
+
 func BenchmarkInFlightLoadProducer_EstimateRequestTokensScaled(b *testing.B) {
 	ctx := b.Context()
 	p := newEngineLoadTestProducer(ctx, b, Config{})
@@ -283,5 +426,36 @@ func BenchmarkInFlightLoadProducer_EstimateRequestTokensScaled(b *testing.B) {
 		if got := p.estimateRequestTokens(schedEp, req, 1024, false); got != 576 {
 			b.Fatalf("unexpected token count: %d", got)
 		}
+	}
+}
+
+func BenchmarkInFlightLoadProducer_PreRequestWithKVGrowth(b *testing.B) {
+	ctx := b.Context()
+	p := newEngineLoadTestProducer(ctx, b, Config{KVGrowthMaxOutputTokens: 1000})
+	ep := newModelServerWithRole("pod-mono", bylabel.RolePrefillDecode)
+	require.NoError(b, p.Extract(ctx, datalayer.EndpointEvent{
+		Type:     datalayer.EventAddOrUpdate,
+		Endpoint: ep,
+	}))
+
+	schedEp := fwksched.NewEndpoint(ep.GetMetadata(), ep.GetMetrics(), ep.GetAttributes())
+	schedEp.Put(p.prefixMatchInfoDK, attrprefix.NewPrefixCacheMatchInfo(48, 64, 16))
+	res := &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{schedEp}},
+		},
+	}
+	req := makeScaledTokenRequest("req-bench-kv", 1024, 2.25)
+	req.Body.MaxOutputTokens = ptr.To(int64(256))
+	req.SchedulingResult = res
+	eos := &fwkrh.Response{StartOfStream: true, EndOfStream: true}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := p.PreRequest(ctx, req, res); err != nil {
+			b.Fatal(err)
+		}
+		p.ResponseBody(ctx, req, eos, nil)
 	}
 }
