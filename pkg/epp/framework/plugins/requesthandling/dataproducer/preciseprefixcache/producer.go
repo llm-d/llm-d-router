@@ -153,6 +153,10 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	if rawParameters == nil {
 		return parameters, nil
 	}
+	// encoding/json decodes array element i into the existing pointer at
+	// index i, so a configured list decoded over the defaults would keep the
+	// fields its entries omit from the default tier at the same position.
+	indexerConfig.BackendConfigs = nil
 
 	var raw json.RawMessage
 	if err := rawParameters.Decode(&raw); err != nil {
@@ -165,6 +169,9 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	}
 	if parameters.IndexerConfig == nil {
 		return nil, errors.New("indexerConfig is required")
+	}
+	if parameters.IndexerConfig.BackendConfigs == nil {
+		parameters.IndexerConfig.BackendConfigs = kvcache.DefaultKVCacheBackendConfig()
 	}
 	if parameters.KVEventsSourceRef != "" {
 		var fields struct {

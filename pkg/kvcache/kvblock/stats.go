@@ -43,7 +43,7 @@ type MemoryIndexStats struct {
 // resident-bytes gauge, which informs capacity sizing; measured heap density,
 // not this gauge, is the memory gate.
 const (
-	inMemoryBytesPerKey    = 177
+	inMemoryBytesPerKey    = 161
 	inMemoryBytesPerEngine = 140
 )
 

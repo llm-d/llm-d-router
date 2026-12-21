@@ -185,6 +185,11 @@ func TestDecodeStep_ConnectorShapesDecodeBody(t *testing.T) {
 			},
 			denyFields: []string{"do_remote_decode", "do_remote_prefill", "ignored", reqcommon.FieldRemoteDecoder, reqcommon.FieldRemoteKVSource},
 		},
+		{
+			connector:  kv.None,
+			wantFields: map[string]any{"do_remote_decode": false, "do_remote_prefill": false},
+			denyFields: []string{"remote_engine_id", "remote_host", "remote_block_ids", "remote_port", reqcommon.FieldRemotePrefiller},
+		},
 	}
 
 	for _, tc := range cases {

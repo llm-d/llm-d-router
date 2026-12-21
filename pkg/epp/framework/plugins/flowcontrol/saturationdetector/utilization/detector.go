@@ -312,7 +312,16 @@ func (d *Detector) Filter(
 		}
 	}
 	if len(filtered) == 0 {
+		if len(endpoints) > 0 {
+			metrics.RecordUtilizationDetectorFilterFailOpen(d.typedName.Name)
+		}
 		return endpoints
 	}
 	return filtered
+}
+
+// FailsOpen reports that Filter returns every endpoint when all are over their
+// limit or stale, which hides from a caller that no endpoint has room.
+func (d *Detector) FailsOpen() bool {
+	return true
 }

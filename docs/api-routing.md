@@ -8,6 +8,8 @@ itself.
 
 1. The gateway HTTPRoute selects the backend, the coordinator or the
    InferencePool, before any llm-d code runs. It is deployment configuration.
+   [Chart-generated routes](../config/charts/README.md#client-facing-http-paths)
+   restrict requests to explicitly configured paths at the client ingress.
    [httproutes.yaml](../test/e2e/artifacts/components/inference-gateway/httproutes.yaml)
    sends every path to the InferencePool. The
    [coord-disaggregation guide](https://github.com/llm-d/llm-d/tree/main/guides/coord-disaggregation)
@@ -29,7 +31,9 @@ itself.
   disaggregated encode when EPP set `x-llm-d-encoder-hosts-ports` and an
   encoder connector is configured. Without either, the sidecar may forward the
   body to its decoder unread; it always reads a Responses body for the check.
-  The coordinator parses the body and runs its pipeline.
+  The coordinator parses the body and runs its pipeline. An optional
+  [pod-local vLLM frontend](coordinator_architecture.md#pod-local-vllm-frontend)
+  handles text requests and calls the pipeline for generation.
 - **passthrough**: the request is forwarded with its body unread. The sidecar
   forwards to its decoder. The coordinator forwards to the gateway with
   `x-llm-d-epp-profile: decode`, so the request reaches a decode pod's sidecar,
@@ -49,8 +53,26 @@ returns Anthropic errors for `/v1/messages`, gRPC status trailers for gRPC
 routes, and OpenAI errors for the other HTTP paths. When the EPP rejects a gRPC
 request, it sets the gRPC status that matches the HTTP status: `INVALID_ARGUMENT`
 for 400, `UNAUTHENTICATED` for 401, `PERMISSION_DENIED` for 403, `NOT_FOUND` for
-404, `FAILED_PRECONDITION` for 412, `RESOURCE_EXHAUSTED` for 413 and 429,
-`INTERNAL` for 500, and `UNAVAILABLE` for 503.
+404, `DEADLINE_EXCEEDED` for 408, `FAILED_PRECONDITION` for 412,
+`RESOURCE_EXHAUSTED` for 413 and 429, `INTERNAL` for 500, and `UNAVAILABLE` for
+503.
+
+## Client HTTP paths
+
+The Coordinator passthrough and EPP accept the [built-in HTTP paths](../pkg/common/request/http_paths.go).
+Resource IDs occupy one path segment, including in `/v1/videos/{id}` and
+`/v1/videos/{id}/content`. The EPP also accepts literal paths claimed by its
+active parsers. A passthrough parser does not claim paths.
+
+A request outside this list gets HTTP 403 before either component forwards
+it. This applies to bodyless requests and WebSocket upgrades too. Standalone
+Envoy returns a local 404 when no route matches. Registered Coordinator
+routes and local EPP responders can answer requests without passthrough.
+
+To forward a custom client path, add the exact path to the Coordinator's
+`server.http_allowed_paths` and the EPP's `requestHandler.httpAllowedPaths`
+on the components that receive it. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
+for the generated routes.
 
 ## Path forms
 
@@ -65,8 +87,16 @@ paths `/sglang.api.v1.SglangService/Generate` (on the sidecar, when
 The coordinator cleans the path of a POST request with Go's `path.Clean`. When
 the result is an inference API path it serves, the request is routed, checked
 and sent upstream under that path, so a trailing slash, repeated slashes, dot
-segments or an encoded slash do not change the outcome. Every other request
-keeps its path, so the 405 in the table applies to the exact path only.
+segments or an encoded slash do not change the outcome. The 405 in the table
+applies to the exact path only. The passthrough merges repeated slashes and
+resolves dot segments in every other request path and keeps a trailing slash,
+as Envoy's `merge_slashes` and `normalize_path` do. It answers an HTTP request
+whose path has an encoded slash, an encoded backslash or a literal backslash
+with a 307 redirect to the decoded, cleaned path, as Envoy's
+`UNESCAPE_AND_REDIRECT` does, so the follow-up request passes the client path
+allowlist like any other. gRPC clients do not follow redirects, so a gRPC
+request with such a path is not redirected, and the gRPC method allowlist
+rejects it with `PERMISSION_DENIED`.
 
 EPP picks its request parser by matching the end of the raw path and ignores a
 trailing slash. The sidecar therefore serves a POST to its served paths with or
@@ -124,10 +154,12 @@ table.
 | POST | `/v1/chat/completions/render`, `/v1/completions/render` | passthrough | passthrough | no route |
 | GET, POST, DELETE | `/v1/chat/completions/{id}`, `/v1/chat/completions/{id}/messages` | passthrough [2] | passthrough [2] | no route |
 | GET, POST, DELETE | `/v1/messages/batches` and its sub-paths | passthrough [2] | passthrough [2] | no route |
-| GET, HEAD | `/health` | answered | passthrough | terminates |
+| GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
-| any method chi recognizes | `/v1/files` and its sub-paths, `/v1/embeddings`, any other path | passthrough | passthrough | no route |
+| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings` | passthrough | passthrough | no route |
+| GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
+| any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 
 1. The coordinator pipeline does not handle HTTP `POST /generate` requests. The
    request reaches a decode pod's sidecar, which serves it.

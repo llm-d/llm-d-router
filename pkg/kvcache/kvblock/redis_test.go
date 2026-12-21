@@ -323,6 +323,140 @@ func TestRedisLookup_PrefixEndIsQuietAtDefaultVerbosity(t *testing.T) {
 	require.Empty(t, logged)
 }
 
+func TestRedisLookup_StopsBeforeLaterChunksAfterPrefixMiss(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 769)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys[:256], []PodEntry{pod}))
+
+	var hkeysCount atomic.Int64
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "HKEYS" {
+			hkeysCount.Add(1)
+		}
+		return false
+	})
+
+	got, err := index.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	// The first miss is at key 257, so Lookup must not send the third chunk.
+	// The miss is discovered in the second chunk, after both chunks have been
+	// sent, and the third chunk must not be started.
+	require.Equal(t, int64(768), hkeysCount.Load())
+}
+
+func TestRedisLookup_ChunkedFullHitPreservesKeys(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 257)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{pod}))
+
+	var hkeysCount atomic.Int64
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "HKEYS" {
+			hkeysCount.Add(1)
+		}
+		return false
+	})
+
+	got, err := index.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(keys))
+	require.Equal(t, []PodEntry{pod}, got[keys[256]])
+	require.Equal(t, []PodEntry{pod}, got[keys[200]])
+	require.Equal(t, int64(len(keys)), hkeysCount.Load())
+}
+
+func TestRedisLookup_ChunkTwoTransportFailureDiscardsPartialResults(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 513)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys[:256], []PodEntry{pod}))
+
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
+		if command == "HKEYS" && len(args) == 1 && args[0] == keys[256].String() {
+			server.Close()
+		}
+		return false
+	})
+
+	got, err := index.Lookup(ctx, keys, nil)
+	require.Error(t, err)
+	require.Nil(t, got)
+}
+
+func TestRedisLookup_ChunkTwoWrongTypeReturnsPartialResults(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	pod := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 513)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys[:256], []PodEntry{pod}))
+	require.NoError(t, server.Set(keys[256].String(), "not-a-hash"))
+
+	got, err := index.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	require.Equal(t, []PodEntry{pod}, got[keys[255]])
+	require.NotContains(t, got, keys[256])
+}
+
+func TestRedisLookup_ChunkTwoPodFilterMissStopsLookup(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	selected := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	unselected := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
+	keys := make([]BlockHash, 769)
+	for i := range keys {
+		keys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, index.Add(ctx, nil, keys[:256], []PodEntry{selected}))
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{keys[256]}, []PodEntry{unselected}))
+
+	var hkeysCount atomic.Int64
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "HKEYS" {
+			hkeysCount.Add(1)
+		}
+		return false
+	})
+
+	got, err := index.Lookup(ctx, keys, sets.New(selected.PodIdentifier))
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	require.Equal(t, int64(768), hkeysCount.Load())
+}
+
 func TestRedisLookup_SkipsSpeculativeFields(t *testing.T) {
 	const (
 		legacySpecOrphan = `{"PodIdentifier":"orphan:8000","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`

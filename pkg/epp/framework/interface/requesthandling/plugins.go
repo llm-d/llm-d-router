@@ -41,18 +41,52 @@ const (
 // DataProducerPhaseRequestHandling.
 const RequestHandlingDataProducerExtensionPoint = "RequestHandlingDataProducer"
 
+// TrustedRoutingHeaderScreener declares a header that requires caller trust
+// before the Director lets it reach scheduling.
+type TrustedRoutingHeaderScreener interface {
+	TrustedRoutingHeaderName() string
+}
+
 // ConditionalDecodeHandledAttributeKey is the request-attribute key a
-// PreRequest plugin sets when it has evaluated the "Prefer: if-available"
-// preference for a request. The director consults this after PreRequest
-// plugins run: a conditional-decode request that no plugin claimed is
-// rejected with 412 so misconfigurations (gate plugin forgotten) surface as a
-// fast fallback rather than a silent forward.
+// PreRequest plugin sets, to a ConditionalDecodeDecision, when it has
+// evaluated the "Prefer: if-available" preference for a request. The director
+// consults this after PreRequest plugins run: a conditional-decode request
+// that no plugin claimed is rejected with 412 so misconfigurations (gate
+// plugin forgotten) surface as a fast fallback rather than a silent forward.
+// A claimed request is forwarded unless the value is ConditionalDecodeMiss.
+// Plugins write the decision with PutConditionalDecodeDecision.
 var ConditionalDecodeHandledAttributeKey = plugin.NewDataKey("conditional-decode.handled", "")
+
+// ConditionalDecodeDecision is the value of ConditionalDecodeHandledAttributeKey.
+type ConditionalDecodeDecision string
+
+const (
+	// ConditionalDecodeForward forwards the request to the chosen decode worker.
+	ConditionalDecodeForward ConditionalDecodeDecision = "forward"
+	// ConditionalDecodeMiss reports that no decode worker can serve the request
+	// from its KV cache. The director answers the caller with 204 and forwards
+	// nothing.
+	ConditionalDecodeMiss ConditionalDecodeDecision = "miss"
+)
+
+// PutConditionalDecodeDecision records a plugin's decision under
+// ConditionalDecodeHandledAttributeKey. It keeps a ConditionalDecodeMiss that
+// an earlier plugin recorded, so one miss among several deciding plugins is
+// enough for the director to answer 204. The plugin declares the key in
+// Produces(), which also lets it read the earlier decision.
+func PutConditionalDecodeDecision(request *fwksched.InferenceRequest, decision ConditionalDecodeDecision) {
+	if prior, _ := request.GetAttribute(ConditionalDecodeHandledAttributeKey); prior == ConditionalDecodeMiss {
+		return
+	}
+	request.PutAttribute(ConditionalDecodeHandledAttributeKey, decision)
+}
 
 // Screener performs preliminary filtering of located endpoints after
 // DataProducerPhaseRequestHandling producers and before DataProducerPhaseScheduling
 // producers, admission, and scheduling profiles run. Every screener sees the
 // same input set, and the framework intersects their results.
+// Do not retain the endpoints slice or its Endpoint elements after Screen
+// returns. The framework may reuse them across invocations.
 type Screener interface {
 	plugin.Plugin
 	Screen(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint
@@ -67,11 +101,13 @@ type Screener interface {
 // the failure to the intended HTTP status; any other error type is reported to the client
 // as an Internal error.
 //
-// Every registered plugin runs even when a peer has already failed the request, so any
-// side effect published here outlives the failure. Plugins must ensure such state is
-// cleaned up by HandleResponseBody, which the director invokes on abort for every
-// request that picked a pod but never marked the response complete. Otherwise the
-// plugin must not have side effects at this extension point.
+// Every registered plugin runs even when a peer has already failed the request.
+// Plugins must ensure side effects are cleaned up on abort by the end of
+// HandleResponseBody, which the handler forces for incomplete requests that
+// picked a pod. Otherwise the plugin must not have side effects at this
+// extension point. A plugin whose PreRequest side effects outlive a later
+// rejection must undo them in RequestAbandoned, which runs before the forced
+// end of stream.
 type PreRequest interface {
 	plugin.Plugin
 	PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error
@@ -142,23 +178,22 @@ type TimeoutAwareProducer interface {
 }
 
 // RequestAbandoned is an optional interface for DataProducer and
-// RequestHeaderProcessor implementations that keep per-request state between
-// RequestHeader or Produce and PreRequest. The Director calls it when a request
-// leaves HandleRequest after RequestHeader without reaching PreRequest,
-// including a flow-control rejection, so the plugin can release that state
-// immediately instead of waiting for the staleness janitor. A request that
-// reaches PreRequest has been dispatched, and its end of stream, which the
-// handler forces when the stream ends early, is where the state is released.
+// RequestHeaderProcessor implementations that keep per-request state.
+// The director calls it when HandleRequest exits during or after RequestHeader
+// without successfully completing prepareRequest. This includes flow-control
+// rejections and failures after PreRequest plugins ran. If a target pod was
+// selected, the handler still forces end-of-stream processing after abandonment.
 type RequestAbandoned interface {
-	// RequestAbandoned releases any per-request state written by RequestHeader or
-	// Produce for the given request. It must be safe to call when no state exists,
-	// and may be called more than once for a request.
+	// RequestAbandoned releases state for an undispatched request. It must be
+	// safe to call more than once and when no state exists.
 	RequestAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
 }
 
 // Admitter is called by the director after the data producer and before scheduling.
 // When a request has to go through multiple Admitter,
 // the request is admitted only if all plugins say that the request should be admitted.
+// Do not retain the pods slice or its Endpoint elements after Admit returns.
+// The framework may reuse them across invocations.
 type Admitter interface {
 	plugin.Plugin
 	// Admit returns the denial reason, wrapped as error if the request is denied.

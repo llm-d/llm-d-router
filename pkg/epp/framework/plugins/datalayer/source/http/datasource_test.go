@@ -275,6 +275,62 @@ func TestGetEndpoint_PortOverride(t *testing.T) {
 	}
 }
 
+// WithUseInferenceEndpoint targets Address:Port instead of MetricsHost unless
+// a port override is set or the endpoint lacks an address or port.
+func TestGetEndpoint_UseInferenceEndpoint(t *testing.T) {
+	parser := func(r io.Reader) (int, error) { return 0, nil }
+	cases := []struct {
+		name     string
+		ep       *fwkdl.EndpointMetadata
+		opts     []Option
+		wantHost string
+	}{
+		{
+			name:     "without the option MetricsHost is used",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			wantHost: "10.9.9.9:9090",
+		},
+		{
+			name:     "inference address replaces a different MetricsHost",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "10.0.0.1:8000",
+		},
+		{
+			name:     "IPv6 address is bracketed",
+			ep:       &fwkdl.EndpointMetadata{Address: "2001:db8::1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "[2001:db8::1]:8000",
+		},
+		{
+			name:     "empty port falls back to MetricsHost",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "10.9.9.9:9090",
+		},
+		{
+			name:     "empty address falls back to MetricsHost",
+			ep:       &fwkdl.EndpointMetadata{Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint()},
+			wantHost: "10.9.9.9:9090",
+		},
+		{
+			name:     "port override wins",
+			ep:       &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", MetricsHost: "10.9.9.9:9090"},
+			opts:     []Option{WithUseInferenceEndpoint(), WithPortOverride(8200)},
+			wantHost: "10.0.0.1:8200",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewHTTPDataSource("http", "/health", TLSOptions{SkipVerify: true}, "test", "test", parser, tc.opts...)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantHost, s.getEndpoint(tc.ep).Host)
+		})
+	}
+}
+
 // A path may carry a query string, as for SGLang's /v1/loads?format=prometheus,
 // and escaped path separators such as %2F stay preserved.
 func TestGetEndpoint_PathWithQuery(t *testing.T) {

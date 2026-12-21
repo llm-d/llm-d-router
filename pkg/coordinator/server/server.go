@@ -18,10 +18,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"path"
 	"sync/atomic"
@@ -31,6 +33,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	otelsemconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -140,15 +143,22 @@ func canonicalizeInferencePath(routes chi.Routes) func(http.Handler) http.Handle
 				next.ServeHTTP(w, r)
 				return
 			}
-			r2 := new(http.Request)
-			*r2 = *r
-			r2.URL = new(url.URL)
-			*r2.URL = *r.URL
-			r2.URL.Path = c
-			r2.URL.RawPath = ""
-			next.ServeHTTP(w, r2)
+			next.ServeHTTP(w, withPath(r, c))
 		})
 	}
+}
+
+// withPath returns a copy of r with its decoded path set to p and no raw
+// path, as http.StripPrefix copies, so middleware outside keeps the client's
+// path.
+func withPath(r *http.Request, p string) *http.Request {
+	r2 := new(http.Request)
+	*r2 = *r
+	r2.URL = new(url.URL)
+	*r2.URL = *r.URL
+	r2.URL.Path = p
+	r2.URL.RawPath = ""
+	return r2
 }
 
 // routeSpanName names the server span after the matched route template and
@@ -194,8 +204,30 @@ func WithWorkerProtocol(protocol string) Option {
 	}
 }
 
+// WithRealIP sets whether the server takes the client address from the
+// X-Forwarded-For and X-Real-IP headers (default true). Enable it only behind
+// a trusted L7 hop that sets those headers; behind an L4 load balancer the
+// client sets them itself.
+func WithRealIP(enabled bool) Option {
+	return func(s *Server) {
+		s.realIP = enabled
+	}
+}
+
+// WithReadinessCheck adds a check that /readyz runs after the drain check. A
+// check that returns an error makes /readyz answer 503.
+func WithReadinessCheck(check func() error) Option {
+	return func(s *Server) {
+		if check != nil {
+			s.readinessChecks = append(s.readinessChecks, check)
+		}
+	}
+}
+
 type Server struct {
+	frontendProxy                *httputil.ReverseProxy
 	httpServer                   *http.Server
+	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
 	workerProtocol               string
 	maxRequestBodySize           int64
@@ -205,6 +237,8 @@ type Server struct {
 	certPath                     string
 	tls                          tlsProfile
 	draining                     atomic.Bool
+	realIP                       bool
+	readinessChecks              []func() error
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
@@ -232,7 +266,11 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	if err != nil {
 		return nil, fmt.Errorf("server: grpc_allowed_methods: %w", err)
 	}
-	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods)
+	httpPaths, err := reqcommon.NewHTTPPathAllowlist(cfg.HTTPAllowedPaths)
+	if err != nil {
+		return nil, fmt.Errorf("server: http_allowed_paths: %w", err)
+	}
+	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods, httpPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +287,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		secureServing:                cfg.SecureServing,
 		certPath:                     cfg.CertPath,
 		tls:                          profile,
+		realIP:                       true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -262,27 +301,48 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		s.workerProtocol = config.WorkerProtocolHTTP
 	}
 
+	if err := cfg.ValidateLoopback(s.workerProtocol); err != nil {
+		return nil, err
+	}
+	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		s.callbackServer = &http.Server{
+			Addr:        cfg.Loopback.CallbackAddr,
+			Handler:     s.vllmGenerationHandler(),
+			ReadTimeout: cfg.ReadTimeout,
+			Protocols:   protocols,
+		}
+		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
+	}
+
 	r := chi.NewRouter()
 	// Outside Recoverer, so a request whose handler panicked is still renamed.
 	r.Use(routeSpanName)
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP) //nolint:staticcheck // coordinator runs behind a trusted gateway that sets the forwarded-IP headers
+	if s.realIP {
+		r.Use(middleware.RealIP) //nolint:staticcheck // enabled only behind a trusted hop that sets the forwarded-IP headers
+	}
 	r.Use(middleware.Recoverer)
 	r.Use(logRequestResponse)
 	// After logRequestResponse, so the log keeps the path the client sent.
 	r.Use(canonicalizeInferencePath(r))
 
-	r.Post(reqcommon.PathChatCompletions, s.handleInference)
-	r.Post(reqcommon.PathCompletions, s.handleInference)
-	r.Post(reqcommon.PathResponses, s.handleInference)
-	r.Post(reqcommon.PathMessages, s.handleInference)
-	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
-	for _, gr := range grpcRoutes {
-		scan := gr.scan
-		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
-			s.serveGRPC(w, req, scan)
-		})
+	// With no steps and no loopback frontend, every non-probe request reaches
+	// the passthrough.
+	if len(p.Steps()) > 0 || s.frontendProxy != nil {
+		r.Post(reqcommon.PathChatCompletions, s.handleInference)
+		r.Post(reqcommon.PathCompletions, s.handleInference)
+		r.Post(reqcommon.PathResponses, s.handleInference)
+		r.Post(reqcommon.PathMessages, s.handleInference)
+		r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
+		// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		for _, gr := range grpcRoutes {
+			scan := gr.scan
+			r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
+				s.serveGRPC(w, req, scan, true)
+			})
+		}
 	}
 	r.Get(pathHealthz, s.handleHealth)
 	r.Get(pathReadyz, s.handleReady)
@@ -326,6 +386,42 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // cfg.ListenAddr itself. With secure serving enabled the listener speaks
 // TLS; ctx bounds the certificate reloader. l is closed when Serve returns.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	if s.callbackServer == nil {
+		return s.servePublic(ctx, l)
+	}
+	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
+	if err != nil {
+		_ = l.Close()
+		return fmt.Errorf("bind generation callback: %w", err)
+	}
+	return s.serveWithCallback(ctx, l, callback)
+}
+
+func (s *Server) serveWithCallback(ctx context.Context, public, callback net.Listener) error {
+	var group errgroup.Group
+	group.Go(func() error {
+		err := s.callbackServer.Serve(callback)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.httpServer.Close()
+		return fmt.Errorf("generation callback: %w", err)
+	})
+	group.Go(func() error {
+		err := s.servePublic(ctx, public)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		_ = s.callbackServer.Close()
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return http.ErrServerClosed
+}
+
+func (s *Server) servePublic(ctx context.Context, l net.Listener) error {
 	if !s.secureServing {
 		return s.httpServer.Serve(l)
 	}
@@ -395,5 +491,10 @@ func (w *drainResponseWriter) FlushError() error {
 func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	return s.httpServer.Shutdown(ctx)
+	err := s.httpServer.Shutdown(ctx)
+	if s.callbackServer != nil {
+		// Close also releases the long-lived health watch.
+		return errors.Join(err, s.callbackServer.Close())
+	}
+	return err
 }

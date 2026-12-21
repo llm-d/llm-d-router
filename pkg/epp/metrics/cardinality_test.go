@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,6 +82,24 @@ func TestRequestMetricsBoundAPISurface(t *testing.T) {
 			boundModel("model"), boundModel("target"), "", "0", surface,
 		)))
 	}
+}
+
+func TestTrackRunningRequestReleasesOriginalSeries(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	originalLimiter := modelLabelLimiter
+	modelLabelLimiter = metricsutil.NewBoundedLabel(0)
+	t.Cleanup(func() { modelLabelLimiter = originalLimiter })
+
+	const model = "served-model"
+	gauge := TrackRunningRequest(model, model, reqcommon.APISurfaceUnknown, "", "0")
+	require.NotNil(t, gauge)
+	require.Equal(t, float64(1), promtestutil.ToFloat64(gauge))
+
+	PreAdmitModelLabels(model)
+	gauge.Dec()
+	require.Zero(t, promtestutil.ToFloat64(gauge))
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdRunningRequests))
 }
 
 // resetFairnessLabelLimit restores the shared fairness cap to its default after a test.
@@ -291,6 +310,67 @@ func TestDeleteFlowControlFlowSeriesPreservesOverflowSeries(t *testing.T) {
 		"deleting the overflow value must be a no-op; the shared overflow series must survive")
 }
 
+// The fallback fairness ID is pinned, so it keeps its own series once the cap is full, and GC of
+// its flow must still prune them.
+func TestDeleteFlowControlFlowSeriesPrunesPinnedID(t *testing.T) {
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(1)
+	llmdFlowControlRequestEnqueueDuration.Reset()
+	t.Cleanup(func() {
+		llmdFlowControlRequestEnqueueDuration.Reset()
+	})
+
+	RecordFlowControlRequestEnqueueDuration("tenant-a", "0", "Dispatched", time.Millisecond)
+	RecordFlowControlRequestEnqueueDuration(reqcommon.DefaultFairnessID, "0", "Dispatched", time.Millisecond)
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration),
+		"setup: tenant-a holds the cap slot and the pinned fallback ID has its own series")
+
+	DeleteFlowControlFlowSeries(reqcommon.DefaultFairnessID, "0")
+
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration),
+		"the pinned fallback ID's series must be pruned; tenant-a's must survive")
+}
+
+// An ID the cap folded has no series of its own, so pruning its flow must not scan the vectors:
+// it returns while a scrape holds a vector's read lock.
+func TestDeleteFlowControlFlowSeriesSkipsFoldedID(t *testing.T) {
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(1)
+	llmdFlowControlRequestEnqueueDuration.Reset()
+	t.Cleanup(func() {
+		llmdFlowControlRequestEnqueueDuration.Reset()
+	})
+
+	RecordFlowControlRequestEnqueueDuration("tenant-a", "0", "Dispatched", time.Millisecond)
+	RecordFlowControlRequestEnqueueDuration("tenant-b", "0", "Dispatched", time.Millisecond)
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration),
+		"setup: tenant-a holds the cap slot and tenant-b folds to the overflow series")
+
+	// A vector keeps its read lock while it sends its series, so a scrape that has sent one of the
+	// two and is not read further holds the lock.
+	scrape := make(chan prometheus.Metric)
+	go func() {
+		defer close(scrape)
+		llmdFlowControlRequestEnqueueDuration.Collect(scrape)
+	}()
+	t.Cleanup(func() {
+		for range scrape {
+		}
+	})
+	<-scrape
+
+	pruned := make(chan struct{})
+	go func() {
+		defer close(pruned)
+		DeleteFlowControlFlowSeries("tenant-b", "0")
+	}()
+	select {
+	case <-pruned:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "pruning a folded fairness ID waited for the metric vector's lock")
+	}
+}
+
 // The configured cap propagates through the record functions to the emitted series.
 func TestFairnessIDLabelLimitAppliesToRecordedMetrics(t *testing.T) {
 	resetFairnessLabelLimit(t)
@@ -432,4 +512,188 @@ func TestInterTokenLatencyObserverBoundsLabels(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), h.GetSampleCount())
 	})
+}
+
+func TestRequestMetricCombinations(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(100)
+	metricsutil.PinFairnessID("weighted-flow")
+	oldModels := modelLabelLimiter
+	modelLabelLimiter = metricsutil.NewBoundedLabel(100)
+	t.Cleanup(func() { modelLabelLimiter = oldModels })
+	PreAdmitModelLabels("configured", "rewrite")
+
+	const priority, pool, outcome = "100", "pool", "Dispatched"
+	surface := reqcommon.APITypeChatCompletions.Surface()
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(llmdRequestCounter, llmdRequestErrCounter, llmdRequestOutcomeCounter, llmdRequestLatencies,
+		llmdRequestSizes, llmdResponseSizes, llmdInputTokens, llmdOutputTokens, llmdPromptCachedTokens,
+		llmdNormalizedTimePerOutputToken, llmdRequestTTFT, llmdRequestTPOT, llmdInterTokenLatency, llmdRunningRequests,
+		llmdFlowControlRequestQueueDuration, llmdFlowControlRequestEnqueueDuration, llmdFlowControlQueueSize, llmdFlowControlQueueBytes)
+
+	ctx := t.Context()
+	start := time.Now()
+	first, end := start.Add(time.Millisecond), start.Add(time.Second)
+	record := func(model, target, id string) {
+		RecordRequestCounter(model, target, surface, id, 100)
+		RecordRequestErrCounter(ctx, model, target, surface, id, priority, "502")
+		RecordRequestOutcome(model, target, surface, id, priority, "failed", "upstream")
+		RecordRequestLatencies(ctx, model, target, surface, id, priority, start, end)
+		RecordRequestSizes(model, target, surface, id, priority, 100)
+		RecordResponseSizes(model, target, surface, id, priority, 200)
+		RecordInputTokens(model, target, surface, id, priority, 10)
+		RecordOutputTokens(model, target, surface, id, priority, 10)
+		RecordPromptCachedTokens(model, target, surface, id, priority, 5)
+		RecordNormalizedTimePerOutputToken(ctx, model, target, surface, id, priority, start, end, 10)
+		RecordRequestTTFT(ctx, model, target, surface, id, priority, true, start, first)
+		RecordRequestTPOT(ctx, model, target, surface, id, priority, true, start, first, end, 10)
+		RecordInterTokenLatency(ctx, model, target, surface, id, priority, 0.01)
+		TrackRunningRequest(model, target, surface, id, priority).Dec()
+		RecordFlowControlRequestQueueDuration(ctx, id, priority, outcome, pool, model, target, time.Second)
+		RecordFlowControlRequestEnqueueDuration(id, priority, outcome, time.Millisecond)
+		TrackFlowControlQueue(id, priority, pool, model, target, 64).Stop()
+	}
+
+	// Leave one slot for both the queue and the request. Enqueue duration
+	// uses only the fairness ID limit, even when the combination limit fills.
+	RecordRequestCounter("configured", "rewrite", surface, reqcommon.DefaultFairnessID, 100)
+	for i := range maxRequestCombinations - 1 {
+		RecordRequestCounter(fmt.Sprintf("m%d", i/32), "target", surface, fmt.Sprintf("f%d", i%32), 100)
+	}
+	llmdRequestCounter.Reset()
+	RecordFlowControlRequestEnqueueDuration("tenant", priority, outcome, time.Millisecond)
+	RecordFlowControlRequestQueueDuration(ctx, "tenant", priority, outcome, pool, "first", "target", time.Second)
+	RecordRequestCounter("first", "target", surface, "tenant", 100)
+	for _, model := range []string{"a", "b", "c"} {
+		for _, target := range []string{"x", "y", "z"} {
+			for _, id := range []string{"1", "2", "3"} {
+				record(model, target, id)
+			}
+		}
+	}
+	record("first", "target", "tenant")
+	record("configured", "rewrite", reqcommon.DefaultFairnessID)
+	record("configured", "y", "weighted-flow")
+	record("b", "rewrite", "weighted-flow")
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 18)
+	const other = metricsutil.OverflowValue
+	for _, family := range families {
+		name := family.GetName()
+		got := make([][3]string, 0, len(family.GetMetric()))
+		for _, metric := range family.GetMetric() {
+			labels := make(map[string]string)
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			got = append(got, [3]string{labels["model_name"], labels["target_model_name"], labels["fairness_id"]})
+			require.Equal(t, priority, labels["priority"], name)
+			if metric.Gauge != nil {
+				require.Zero(t, metric.GetGauge().GetValue(), name)
+			}
+			if labels["fairness_id"] == other {
+				if metric.Counter != nil {
+					require.Equal(t, 27.0, metric.GetCounter().GetValue(), name)
+				}
+				if metric.Histogram != nil {
+					require.Equal(t, uint64(27), metric.GetHistogram().GetSampleCount(), name)
+				}
+			}
+			if strings.Contains(name, "flow_control") {
+				if labels["model_name"] != "" {
+					require.Equal(t, pool, labels["inference_pool"], name)
+				}
+				if metric.Histogram != nil {
+					require.Equal(t, outcome, labels["outcome"], name)
+				}
+			} else {
+				require.Equal(t, surface.String(), labels["api_surface"], name)
+			}
+			switch name {
+			case "llm_d_epp_request_error_total":
+				require.Equal(t, "502", labels["error_code"])
+			case "llm_d_epp_request_outcome_total":
+				require.Equal(t, "failed", labels["outcome"])
+				require.Equal(t, "upstream", labels["reason"])
+			case "llm_d_epp_request_ttft_seconds":
+				require.Equal(t, "true", labels["streaming"])
+			}
+		}
+		want := [][3]string{
+			{"first", "target", "tenant"}, {other, other, other}, {"configured", "rewrite", reqcommon.DefaultFairnessID},
+			{"configured", other, "weighted-flow"}, {other, "rewrite", "weighted-flow"},
+		}
+		if name == "llm_d_epp_flow_control_request_enqueue_duration_seconds" {
+			want = [][3]string{
+				{"", "", "tenant"}, {"", "", "1"}, {"", "", "2"}, {"", "", "3"},
+				{"", "", reqcommon.DefaultFairnessID}, {"", "", "weighted-flow"},
+			}
+		}
+		require.ElementsMatch(t, want, got, name)
+	}
+}
+
+func TestTrackFlowControlQueuePreservesActiveGauges(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(10)
+	oldModels := modelLabelLimiter
+	modelLabelLimiter = metricsutil.NewBoundedLabel(0)
+	t.Cleanup(func() { modelLabelLimiter = oldModels })
+
+	const id, priority, pool = "queue-tenant", "0", "pool"
+	hold := TrackFlowControlQueue(id, priority, pool, "model", "target", 16)
+	PreAdmitModelLabels("model", "target")
+	TrackFlowControlQueue(id, priority, pool, "model", "target", 32).Stop()
+	DeleteFlowControlFlowSeries(id, priority)
+
+	labels := []string{id, priority, pool, metricsutil.OverflowValue, metricsutil.OverflowValue}
+	size := llmdFlowControlQueueSize.WithLabelValues(labels...)
+	queuedBytes := llmdFlowControlQueueBytes.WithLabelValues(labels...)
+	require.Equal(t, 1.0, promtestutil.ToFloat64(size))
+	require.Equal(t, 16.0, promtestutil.ToFloat64(queuedBytes))
+	hold.Stop()
+	require.Zero(t, promtestutil.ToFloat64(size))
+	require.Zero(t, promtestutil.ToFloat64(queuedBytes))
+
+	DeleteFlowControlFlowSeries(id, priority)
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlQueueSize))
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlQueueBytes))
+}
+
+func TestConcurrentQueueTrackingAndPruning(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	const id, priority, pool = "queue-tenant", "0", "pool"
+	hold := TrackFlowControlQueue(id, priority, pool, "model", "target", 16)
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			queue := TrackFlowControlQueue(id, priority, pool, fmt.Sprintf("m%d", i), "target", 32)
+			defer queue.Stop()
+			DeleteFlowControlFlowSeries(id, priority)
+		})
+	}
+	wg.Wait()
+	size := llmdFlowControlQueueSize.WithLabelValues(id, priority, pool, "model", "target")
+	require.Equal(t, 1.0, promtestutil.ToFloat64(size))
+	hold.Stop()
+	DeleteFlowControlFlowSeries(id, priority)
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlQueueSize))
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlQueueBytes))
+}
+
+func TestTrackFlowControlQueueAllocations(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	allocs := testing.AllocsPerRun(100, func() {
+		queue := TrackFlowControlQueue("queue-tenant", "0", "pool", "model", "target", 32)
+		defer queue.Stop()
+	})
+	require.Zero(t, allocs, "tracking an existing queue should reuse its gauges")
 }

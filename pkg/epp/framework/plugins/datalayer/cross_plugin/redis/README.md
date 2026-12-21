@@ -100,6 +100,12 @@ its last write, and the next refresh drops it from the aggregate. `Get` reads
 the cache without accessing Redis and combines it with the contributor's live
 local value. If no peer value is available, `Get` returns the local value.
 
+The syncer also reports the number of live replicas, this one included, as the
+largest field count among the hashes it read within `stateTTL`. The count
+changes only on a successful `Set` or `SetBatch`, so while Redis is unreachable
+the last count is kept. `concurrency-detector` divides its request capacity by
+it when `dynamicBudget` is set.
+
 Request-level coordination uses separate string keys and `SET NX GET` so the
 first value stored for a request is selected atomically across EPP replicas.
 

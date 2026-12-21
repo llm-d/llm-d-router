@@ -321,7 +321,7 @@ func TestTextBytes_CoversTextFields(t *testing.T) {
 // by one token and the reservation came up short. The offset now comes from
 // the real stream, which referencePack computes independently.
 func TestChatCompletions_UnalignedToolsBeforeImage(t *testing.T) {
-	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}}}
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}`)}
 	rawTools, err := json.Marshal(tools)
 	require.NoError(t, err)
 	require.NotZero(t, len(rawTools)%fwkrequest.BytesPerToken, "tools must leave a partial token")
@@ -818,6 +818,69 @@ func TestEstimateBackend_EmbeddingsTextEstimatesPlainText(t *testing.T) {
 	}
 }
 
+// TestEstimateBackend_EmbeddingsMessagesMatchChat asserts each embeddings
+// conversation is estimated as its own prompt, the same way as a chat request
+// carrying that conversation, including its multimodal features.
+func TestEstimateBackend_EmbeddingsMessagesMatchChat(t *testing.T) {
+	image := []fwkrequest.Message{{
+		Role: "user",
+		Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+			{Type: "text", Text: "a page"},
+			{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: pngBase64DataURL}},
+		}},
+	}}
+	query := []fwkrequest.Message{{Role: "query", Content: fwkrequest.Content{Raw: "what is shown"}}}
+
+	tp, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+		Embeddings: &fwkrequest.EmbeddingsRequest{Messages: fwkrequest.EmbeddingsMessages{image, query}},
+	})
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 2)
+	for i, conversation := range [][]fwkrequest.Message{image, query} {
+		chat, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: conversation},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, chat.Prompts[0], tp.Prompts[i], "conversation %d", i)
+	}
+	require.Len(t, tp.Prompts[0].MultiModalFeatures, 1)
+	assert.Equal(t, reqcommon.ModalityImage, tp.Prompts[0].MultiModalFeatures[0].Modality)
+	assert.Empty(t, tp.Prompts[1].MultiModalFeatures)
+}
+
+// TestEstimateBackend_EmbeddingsMessagesShareMMBudget asserts that batched
+// embeddings conversations share the request-wide multimodal placeholder budget
+// instead of resetting it per conversation.
+func TestEstimateBackend_EmbeddingsMessagesShareMMBudget(t *testing.T) {
+	b := estimateBackend{
+		img:         newImageEstimator(&estimateConfig{Image: &imageEstimateConfig{Mode: imageModeStatic, Static: &staticImageConfig{StaticToken: 60}}}),
+		maxMMTokens: 100,
+	}
+	conv := func(url string) []fwkrequest.Message {
+		return []fwkrequest.Message{{
+			Role: "user",
+			Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{
+				{Type: "image_url", ImageURL: fwkrequest.ImageBlock{URL: url}},
+			}},
+		}}
+	}
+
+	tp, err := b.produce(context.Background(), &fwkrequest.InferenceRequestBody{
+		Embeddings: &fwkrequest.EmbeddingsRequest{
+			Messages: fwkrequest.EmbeddingsMessages{
+				conv("https://example.com/1.png"),
+				conv("https://example.com/2.png"),
+				conv("https://example.com/3.png"),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, tp.Prompts, 3)
+	assert.Equal(t, 60, tp.Prompts[0].MultiModalFeatures[0].Length)
+	assert.Equal(t, 40, tp.Prompts[1].MultiModalFeatures[0].Length)
+	assert.Equal(t, 1, tp.Prompts[2].MultiModalFeatures[0].Length)
+}
+
 // TestEstimateBackend_CompletionsDeterministic asserts the same prompt produces
 // the same tokens (locality precondition) and that distinct prompts differ.
 func TestEstimateBackend_CompletionsDeterministic(t *testing.T) {
@@ -949,6 +1012,32 @@ func TestEstimateBackend_ResponsesAgenticItemsCounted(t *testing.T) {
 		"summary": []any{map[string]any{"type": "summary_text", "text": long}},
 	})
 	assert.Greater(t, withSummary, empty, "reasoning summary must count toward the estimate")
+}
+
+// TestEstimateBackend_ResponsesTools checks that raw Responses tools seed the
+// prefix stream compacted, and that a literal null tools field adds nothing,
+// the same as an absent one.
+func TestEstimateBackend_ResponsesTools(t *testing.T) {
+	build := func(tools string) *fwkrequest.InferenceRequestBody {
+		return &fwkrequest.InferenceRequestBody{Responses: &fwkrequest.ResponsesRequest{
+			Input: "hello world",
+			Tools: json.RawMessage(tools),
+		}}
+	}
+	produce := func(tools string) []uint32 {
+		tp, err := estimateBackend{}.produce(context.Background(), build(tools))
+		require.NoError(t, err)
+		require.Len(t, tp.Prompts, 1)
+		return tp.Prompts[0].TokenIDs
+	}
+
+	none := produce("")
+	assert.Equal(t, none, produce(`null`), "null tools must not change the stream")
+	assert.Equal(t, none, produce(" null \n"), "null tools with whitespace must not change the stream")
+	compact := produce(`[{"type":"function","name":"get_weather"}]`)
+	assert.NotEqual(t, none, compact, "tools were ignored by the prefix estimator")
+	assert.Equal(t, compact, produce("[ {\"type\": \"function\",\n \"name\": \"get_weather\"} ]"),
+		"insignificant whitespace in tools must not change the stream")
 }
 
 // TestEstimateBackend_ResponsesSkipsUnrecognizedItems documents that an item
@@ -1238,6 +1327,22 @@ func TestParseVideoMetadataHeaders(t *testing.T) {
 			headers: map[string]string{metadata.VideoResolutionHeaderKey: "1920x"},
 			want:    videoMetadata{},
 		},
+		{
+			name: "non-finite ignored",
+			headers: map[string]string{
+				metadata.VideoFPSHeaderKey:      "+Inf",
+				metadata.VideoDurationHeaderKey: "Inf",
+			},
+			want: videoMetadata{},
+		},
+		{
+			name: "nan and negative infinity ignored",
+			headers: map[string]string{
+				metadata.VideoFPSHeaderKey:      "NaN",
+				metadata.VideoDurationHeaderKey: "-Inf",
+			},
+			want: videoMetadata{},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, parseVideoMetadataHeaders(tc.headers))
@@ -1444,6 +1549,16 @@ func TestParseAudioMetadataHeaders(t *testing.T) {
 		{
 			name:    "non-positive ignored",
 			headers: map[string]string{metadata.AudioDurationHeaderKey: "-1"},
+			want:    audioMetadata{},
+		},
+		{
+			name:    "positive infinity ignored",
+			headers: map[string]string{metadata.AudioDurationHeaderKey: "+Inf"},
+			want:    audioMetadata{},
+		},
+		{
+			name:    "nan ignored",
+			headers: map[string]string{metadata.AudioDurationHeaderKey: "NaN"},
 			want:    audioMetadata{},
 		},
 	} {
@@ -1845,7 +1960,7 @@ func TestEstimateBackend_MessagesDeterministic(t *testing.T) {
 // before the system message, so requests sharing tools but differing in system
 // share their leading tokens.
 func TestEstimateBackend_ChatToolsBeforeSystem(t *testing.T) {
-	tools := []any{map[string]any{"name": "search_for_long_enough_byte_segment_for_this_ordering_test"}}
+	tools := []json.RawMessage{json.RawMessage(`{"name":"search_for_long_enough_byte_segment_for_this_ordering_test"}`)}
 	toolsJSON, err := json.Marshal(tools)
 	require.NoError(t, err)
 	// -1 skips the token straddling the tools/system byte boundary.
@@ -1903,7 +2018,7 @@ func TestEstimateBackend_MessagesToolsBeforeSystem(t *testing.T) {
 // TestEstimateBackend_ChatToolsAffectPrefix asserts the tools list participates
 // in the prefix stream so distinct tool sets do not collide on the same key.
 func TestEstimateBackend_ChatToolsAffectPrefix(t *testing.T) {
-	chat := func(tools []any) *fwkrequest.InferenceRequestBody {
+	chat := func(tools []json.RawMessage) *fwkrequest.InferenceRequestBody {
 		return &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{
 			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello world"}}},
 			Tools:    tools,
@@ -1911,17 +2026,11 @@ func TestEstimateBackend_ChatToolsAffectPrefix(t *testing.T) {
 	}
 	noTools, err := estimateBackend{}.produce(context.Background(), chat(nil))
 	require.NoError(t, err)
-	weather := []any{map[string]any{
-		"type":     "function",
-		"function": map[string]any{"name": "get_weather"},
-	}}
+	weather := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"get_weather"}}`)}
 	withTools, err := estimateBackend{}.produce(context.Background(), chat(weather))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(noTools.Prompts[0].TokenIDs), hashTokens(withTools.Prompts[0].TokenIDs), "tools list was ignored by the prefix estimator")
-	stock := []any{map[string]any{
-		"type":     "function",
-		"function": map[string]any{"name": "get_stock_price"},
-	}}
+	stock := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"get_stock_price"}}`)}
 	otherTools, err := estimateBackend{}.produce(context.Background(), chat(stock))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(withTools.Prompts[0].TokenIDs), hashTokens(otherTools.Prompts[0].TokenIDs), "different tools lists produced identical tokens")

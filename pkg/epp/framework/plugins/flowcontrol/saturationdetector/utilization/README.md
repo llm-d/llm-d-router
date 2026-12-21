@@ -49,6 +49,8 @@ the last known score for a bounded window) can be added later.
     Credit = max(0, InFlightRequests - (WaitingQueueSize + RunningRequestsSize))
     QueueScore = (WaitingQueueSize - DeferredQueueSize + Credit) / QueueThreshold
 
+With the `flowControl` gate on and this detector gating dispatch, directly or as a child of a `max-saturation-detector`, the EPP adds the default `inflight-load-producer` when the detector reads it and it is not configured. A configuration whose `inFlightLoadProducerName` names a producer that is not configured is then rejected.
+
 `InFlightRequests` is the producer's per-endpoint counter, incremented at dispatch and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
 
 The correction rests on these assumptions:
@@ -66,7 +68,7 @@ The queue depth compared against `MaxQueueLimit` includes the scrape-lag credit.
 
 This approach allows the Flow Controller to manage average pool load, while the Scheduler retains the flexibility to burst above ideal targets (the "Headroom") to satisfy affinity or scoring objectives.
 
-**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits or stale), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option.
+**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits or stale), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. Each such call increments the `utilization_detector_filter_fail_open_total` counter.
 
 ## Inputs consumed
 

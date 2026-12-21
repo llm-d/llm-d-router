@@ -758,13 +758,6 @@ def routing_table_rows(body: str) -> Optional[List[Tuple[List[str], List[str], s
     return rows if found else None
 
 
-def routing_table_scopes(body: str) -> Optional[List[str]]:
-    rows = routing_table_rows(body)
-    if rows is None:
-        return None
-    return [g for globs, _, _ in rows for g in globs]
-
-
 def path_claim_exists(repo_root: pathlib.Path, claim: str) -> bool:
     if GLOB_CHARS & set(claim):
         return next(repo_root.glob(claim), None) is not None

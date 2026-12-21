@@ -549,6 +549,58 @@ func TestDetector_Filter(t *testing.T) {
 	}
 }
 
+func TestDetector_Filter_FailOpenCounter(t *testing.T) {
+	t.Parallel()
+
+	eppmetrics.Register()
+
+	detectorName := "fail-open-counter-test"
+	detector := NewDetector(detectorName, Config{
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.80,
+		MetricsStalenessThreshold: time.Hour,
+	}, logr.Discard())
+
+	now := time.Now()
+	over := []fwksched.Endpoint{
+		makeSchedulingEndpoint("queue-over", 10, 0.1, now),
+		makeSchedulingEndpoint("kv-over", 1, 0.99, now),
+	}
+	stale := []fwksched.Endpoint{makeSchedulingEndpoint("stale", 1, 0.1, now.Add(-2*time.Hour))}
+	mixed := append([]fwksched.Endpoint{makeSchedulingEndpoint("ok", 1, 0.1, now)}, over...)
+
+	// Counters outlive a test run, so compare against the value at the start (-count=2).
+	start := failOpenCount(t, detectorName)
+
+	require.Len(t, detector.Filter(context.Background(), nil, mixed), 1)
+	require.Empty(t, detector.Filter(context.Background(), nil, nil))
+	require.Equal(t, start, failOpenCount(t, detectorName), "no fail-open when an endpoint passes or the input is empty")
+
+	require.Len(t, detector.Filter(context.Background(), nil, over), 2)
+	require.Len(t, detector.Filter(context.Background(), nil, stale), 1)
+	require.Equal(t, start+2, failOpenCount(t, detectorName), "one count per call that returns its input unchanged")
+}
+
+// failOpenCount returns the fail-open counter of a detector, or 0 while the series is absent.
+func failOpenCount(t *testing.T, detectorName string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != "llm_d_epp_utilization_detector_filter_fail_open_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "detector" && l.GetValue() == detectorName {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func TestDetector_Filter_KVLimitCappedAtOne(t *testing.T) {
 	t.Parallel()
 
