@@ -962,7 +962,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesClientControlHeaders(t *testi
 func TestSessionBuildRequestHeaderMutations_RemovesDeletedClientHeaders(t *testing.T) {
 	t.Parallel()
 
-	baseRemoved := (&Session{}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
+	baseRemoved := (&Session{deps: &SessionDeps{}}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
 
 	tests := []struct {
 		name        string

@@ -84,6 +84,7 @@ func TestToolCallingResponseSkipsNonRecordingSpan(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					reqCtx := &Session{
+						deps:                           &SessionDeps{},
 						toolCallingSurface:             reqcommon.APITypeChatCompletions,
 						toolCallingRequest:             true,
 						toolCallingResponseEventStream: eventStream,
@@ -111,7 +112,7 @@ func TestToolCallingResponseSkipsNonRecordingSpan(t *testing.T) {
 				})
 			}
 			t.Run("interrupted", func(t *testing.T) {
-				reqCtx := &Session{toolCallingRequest: true}
+				reqCtx := &Session{deps: &SessionDeps{}, toolCallingRequest: true}
 				reqCtx.span = tt.span
 				reqCtx.recordToolCallingResponse()
 				assert.False(t, reqCtx.toolCallingResponseRecorded)
@@ -127,6 +128,7 @@ func TestObserveToolCallingResponseRecordsUpstreamAndForwardedPresence(t *testin
 	_, span := provider.Tracer("test").Start(context.Background(), "request")
 
 	reqCtx := &Session{
+		deps:               &SessionDeps{},
 		toolCallingSurface: reqcommon.APITypeChatCompletions,
 		toolCallingRequest: true,
 	}
@@ -161,6 +163,7 @@ func TestObserveToolCallingResponseReportsOversizedSSEDetection(t *testing.T) {
 	_, span := provider.Tracer("test").Start(context.Background(), "request")
 
 	reqCtx := &Session{
+		deps:                           &SessionDeps{},
 		toolCallingSurface:             reqcommon.APITypeChatCompletions,
 		toolCallingRequest:             true,
 		toolCallingResponseEventStream: true,
@@ -198,6 +201,7 @@ func TestObserveToolCallingResponseHandlesFragmentedSSE(t *testing.T) {
 	_, span := provider.Tracer("test").Start(context.Background(), "request")
 
 	reqCtx := &Session{
+		deps:                           &SessionDeps{},
 		toolCallingSurface:             reqcommon.APITypeMessages,
 		toolCallingRequest:             true,
 		toolCallingResponseEventStream: true,
@@ -240,7 +244,7 @@ func TestObserveToolCallingResponseSkipsNonToolRequest(t *testing.T) {
 	t.Cleanup(func() { span.End() })
 	require.True(t, span.IsRecording())
 
-	reqCtx := &Session{toolCallingSurface: reqcommon.APITypeChatCompletions}
+	reqCtx := &Session{deps: &SessionDeps{}, toolCallingSurface: reqcommon.APITypeChatCompletions}
 	reqCtx.span = span
 	reqCtx.observeToolCallingResponse([]byte(`{"choices":[]}`), true, false)
 	reqCtx.span = span
@@ -261,6 +265,7 @@ func TestClearToolCallingResponseDetectors(t *testing.T) {
 	forwardedDetector.Observe(partial, false)
 
 	reqCtx := &Session{
+		deps:                         &SessionDeps{},
 		toolCallingUpstreamDetector:  upstreamDetector,
 		toolCallingForwardedDetector: forwardedDetector,
 	}
@@ -391,6 +396,7 @@ func TestDropRequestedUsageFrame(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					StreamUsageRequested: tc.requested,
 					Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: tc.contentType}},
@@ -453,7 +459,7 @@ func TestCompleteSSELines(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &Session{}
+			reqCtx := &Session{deps: &SessionDeps{}}
 			for i, chunk := range tc.chunks {
 				got := completeSSELines(context.Background(), reqCtx, []byte(chunk), i == len(tc.chunks)-1)
 				assert.Equal(t, tc.want[i], string(got), "chunk %d", i)
@@ -591,6 +597,7 @@ func TestRewriteModelName(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
@@ -605,6 +612,7 @@ func TestRewriteModelName(t *testing.T) {
 
 func TestRewriteModelName_ReusesStateAcrossChunks(t *testing.T) {
 	reqCtx := &Session{
+		deps: &SessionDeps{},
 		RequestContext: requestcontrol.RequestContext{
 			TargetModelName:   "vllm-backend-01",
 			IncomingModelName: "gpt-4-proxy",
@@ -703,6 +711,7 @@ func TestRewriteModelName_Allocs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
@@ -784,7 +793,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}}
+			reqCtx := &Session{deps: &SessionDeps{}, RequestContext: requestcontrol.RequestContext{TargetModelName: tc.targetModel, IncomingModelName: tc.incomingModel}}
 			got := make([]string, len(tc.chunks))
 			for i, chunk := range tc.chunks {
 				got[i] = string(reqCtx.rewriteStreamedModelName([]byte(chunk), i == len(tc.chunks)-1))
@@ -795,7 +804,7 @@ func TestRewriteStreamedModelName(t *testing.T) {
 
 	t.Run("one-byte chunks", func(t *testing.T) {
 		const body = `{"model":"llama-canary"}`
-		reqCtx := &Session{RequestContext: requestcontrol.RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}}
+		reqCtx := &Session{deps: &SessionDeps{}, RequestContext: requestcontrol.RequestContext{TargetModelName: "llama-canary", IncomingModelName: "llama"}}
 
 		got := make([]string, 0, len(body))
 		for i := 0; i < len(body); i++ {
@@ -853,6 +862,7 @@ func BenchmarkRewriteModelName(b *testing.B) {
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			reqCtx := &Session{
+				deps: &SessionDeps{},
 				RequestContext: requestcontrol.RequestContext{
 					TargetModelName:   tc.targetModel,
 					IncomingModelName: tc.incomingModel,
@@ -944,10 +954,12 @@ func BenchmarkObserveToolCallingResponse(b *testing.B) {
 						}
 						b.Run(fmt.Sprintf("%s/%s/%d/%s/%s", api.surface, mode.name, size, tracing.name, request), func(b *testing.B) {
 							tracer := tracing.provider.Tracer("benchmark")
+							deps := &SessionDeps{}
 							b.ReportAllocs()
 							for b.Loop() {
 								_, span := tracer.Start(ctx, "request")
 								reqCtx := &Session{
+									deps:                           deps,
 									toolCallingSurface:             api.surface,
 									toolCallingRequest:             toolRequest,
 									toolCallingResponseEventStream: mode.eventStream,
@@ -976,14 +988,14 @@ func BenchmarkObserveToolCallingResponse(b *testing.B) {
 // not only the one carried across chunks.
 func TestCapAppliesToWholeLine(t *testing.T) {
 	t.Run("oversized line complete in one chunk", func(t *testing.T) {
-		reqCtx := &Session{}
+		reqCtx := &Session{deps: &SessionDeps{}}
 		got := completeSSELines(context.Background(), reqCtx,
 			[]byte(strings.Repeat("x", maxSSELineBytes+1)+"\n"), false)
 		assert.Empty(t, got, "a line over the cap must be dropped")
 	})
 
 	t.Run("oversized line closed by a later chunk", func(t *testing.T) {
-		reqCtx := &Session{}
+		reqCtx := &Session{deps: &SessionDeps{}}
 		completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("x", maxSSELineBytes-10)), false)
 		got := completeSSELines(context.Background(), reqCtx, []byte(strings.Repeat("y", 100)+"\n"), false)
 		assert.Empty(t, got, "a line over the cap must be dropped")
@@ -1033,7 +1045,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 		}
 		combined := append(append([]byte{}, frame1...), frame2...)
 		reqCtx := &Session{
-			deps: deps,
+			deps: &deps,
 			RequestContext: requestcontrol.RequestContext{
 				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
 				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType + "+proto"}},
@@ -1068,7 +1080,7 @@ func TestHandleResponseBody_GRPCFrameCarryAndOversizedSkip(t *testing.T) {
 			Director:       &noopDirector{},
 		}
 		reqCtx := &Session{
-			deps: deps,
+			deps: &deps,
 			RequestContext: requestcontrol.RequestContext{
 				Request:              &requestcontrol.Request{Headers: map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}},
 				Response:             &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: grpcframe.MediaType}},
@@ -1110,7 +1122,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("compressed_flag_corrupts_stream_and_skips_later_chunks", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		valid := makeFrame([]byte("ok"))
 		compressed := []byte{1, 0, 0, 0, 2, 'a', 'b'}
 		got := completeGRPCFrames(ctx, s, append(append([]byte{}, valid...), compressed...), false)
@@ -1121,7 +1133,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("oversized_frame_complete_in_single_chunk_preserves_following_frame", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		oversizedLen := maxGRPCFrameBytes + 1
 		valid := makeFrame([]byte("after"))
 		compressed := []byte{1, 0, 0, 0, 1, 'z'}
@@ -1137,7 +1149,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("oversized_frame_spanning_chunks_stops_on_eos", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		oversizedLen := maxGRPCFrameBytes + 100
 		hdr := make([]byte, grpcframe.HeaderLen+10)
 		binary.BigEndian.PutUint32(hdr[1:grpcframe.HeaderLen], uint32(oversizedLen))
@@ -1154,7 +1166,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 
 	t.Run("partial_frame_carry_reuse_and_eos_flush", func(t *testing.T) {
 		t.Parallel()
-		s := &Session{}
+		s := &Session{deps: &SessionDeps{}}
 		full := makeFrame([]byte("hello"))
 		// Feed 1 byte at a time so carry is reused across chunks, then flush partial at EoS.
 		assert.Empty(t, completeGRPCFrames(ctx, s, full[:2], false))
@@ -1163,7 +1175,7 @@ func TestCompleteGRPCFrames_EdgeCases(t *testing.T) {
 		assert.Equal(t, full[:8], completeGRPCFrames(ctx, s, full[7:8], true))
 
 		// Partial trailing frame after an oversized skip flushes through the copied path on EoS.
-		s2 := &Session{}
+		s2 := &Session{deps: &SessionDeps{}}
 		oversizedLen := maxGRPCFrameBytes + 1
 		partial := full[:7]
 		input2 := make([]byte, grpcframe.HeaderLen+oversizedLen+len(partial))

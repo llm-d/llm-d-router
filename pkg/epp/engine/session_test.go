@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -442,7 +443,7 @@ func TestSessionTerminationCause(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s := &Session{evicted: tt.evicted, answered: tt.answered, responseProcessingSkipped: tt.skipped}
+			s := &Session{deps: &SessionDeps{}, evicted: tt.evicted, answered: tt.answered, responseProcessingSkipped: tt.skipped}
 			assert.Equal(t, tt.want, s.terminationCause(tt.ctxErr))
 		})
 	}
@@ -466,7 +467,7 @@ func TestSessionSetGRPCStatusError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			s := &Session{responseStatusCode: tt.presetCode}
+			s := &Session{deps: &SessionDeps{}, responseStatusCode: tt.presetCode}
 			s.setGRPCStatusError(tt.grpcStatus)
 			assert.Equal(t, tt.wantCode, s.responseStatusCode)
 			assert.Equal(t, tt.wantCause, s.TerminationCause)
@@ -477,6 +478,7 @@ func TestSessionSetGRPCStatusError(t *testing.T) {
 func TestSessionRequestOutcome_Evicted(t *testing.T) {
 	t.Parallel()
 	s := &Session{
+		deps:                 &SessionDeps{},
 		bodyReceived:         true,
 		evicted:              true,
 		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
@@ -941,4 +943,13 @@ func TestSessionCallContext_Propagation(t *testing.T) {
 			assert.False(t, got.loggedReqID)
 		}
 	})
+}
+
+// A Session is allocated for every request. Past 1,024 bytes the allocator
+// rounds it up to the 1,152-byte size class.
+func TestSessionSize(t *testing.T) {
+	if got := unsafe.Sizeof(Session{}); got > 1024 {
+		t.Errorf("Session is %d bytes, want at most 1024: a larger Session costs every request 128 more bytes. "+
+			"Move rarely used fields behind a pointer, or raise this limit on purpose.", got)
+	}
 }

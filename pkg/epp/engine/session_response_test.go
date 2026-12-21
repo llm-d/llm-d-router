@@ -2048,7 +2048,7 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 	received := time.Now().Add(-time.Second)
 
 	runStream := func(priority int) {
-		sess := NewSession(ctx, deps)
+		sess := newSession(ctx, &deps)
 		sess.IncomingModelName = "meta-llama/Llama-3.1-8B-Instruct"
 		sess.TargetModelName = "meta-llama/Llama-3.1-8B-Instruct"
 		sess.Priority = priority

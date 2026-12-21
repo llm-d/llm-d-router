@@ -50,7 +50,7 @@ func TestOversizedChatUsageLineSalvaged(t *testing.T) {
 		Director:       &noopDirector{},
 	}
 	reqCtx := &Session{
-		deps: deps,
+		deps: &deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -81,7 +81,7 @@ func TestOversizedResponsesCompletedSalvaged(t *testing.T) {
 		Director:       &noopDirector{},
 	}
 	reqCtx := &Session{
-		deps: deps,
+		deps: &deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -128,7 +128,7 @@ func TestOversizedResponsesCompletedIgnoresEchoedClientUsage(t *testing.T) {
 				Director:       &noopDirector{},
 			}
 			reqCtx := &Session{
-				deps: deps,
+				deps: &deps,
 				RequestContext: requestcontrol.RequestContext{
 					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
 					SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -152,7 +152,7 @@ func TestOversizedSGLangUsageLineSalvaged(t *testing.T) {
 		Director:       &noopDirector{},
 	}
 	reqCtx := &Session{
-		deps: deps,
+		deps: &deps,
 		RequestContext: requestcontrol.RequestContext{
 			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
 			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
@@ -205,7 +205,7 @@ func TestOversizedSGLangSampleFinalEventSummed(t *testing.T) {
 				Director:       &noopDirector{},
 			}
 			reqCtx := &Session{
-				deps: deps,
+				deps: &deps,
 				RequestContext: requestcontrol.RequestContext{
 					Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/provider" + reqcommon.APITypeSGLangGenerate.Path()}},
 					Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
@@ -230,7 +230,7 @@ func TestOversizedSGLangMetadataIgnoredByOtherParser(t *testing.T) {
 		Director:       &noopDirector{},
 	}
 	reqCtx := &Session{
-		deps: deps,
+		deps: &deps,
 		RequestContext: requestcontrol.RequestContext{
 			Request:           &requestcontrol.Request{Headers: map[string]string{":path": "/v1/audio/generate"}},
 			Response:          &requestcontrol.Response{Headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}},
@@ -280,7 +280,7 @@ func TestSalvageSGLangMetaInfo(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx := &Session{RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
+			reqCtx := &Session{deps: &SessionDeps{}, RequestContext: requestcontrol.RequestContext{Parser: sglanghttp.NewSGLangHTTPParser()}}
 			salvageDroppedSSELine(t.Context(), reqCtx, []byte(tc.line), true)
 			assert.Equal(t, tc.want, reqCtx.salvagedUsage)
 		})
@@ -296,7 +296,7 @@ func TestSalvageIgnoresUsageInsideStrings(t *testing.T) {
 		`"instructions":"say ` + `\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":1}` + ` now",` +
 		`"output":[],"usage":{"prompt_tokens":77,"completion_tokens":8,"total_tokens":85}}`
 
-	reqCtx := &Session{}
+	reqCtx := &Session{deps: &SessionDeps{}}
 	salvageDroppedSSELine(context.Background(), reqCtx, []byte(stream), true)
 
 	require.NotNil(t, reqCtx.salvagedUsage, "the real usage object must win over the one embedded in a string")
@@ -493,7 +493,7 @@ func TestOverflowChunkKeepsFollowingEventOutOfSalvage(t *testing.T) {
 	second := strings.Repeat("y", 8) + `","usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}` + "\n" +
 		`data: {"usage":{"output_tokens":7}}` + "\n"
 
-	reqCtx := &Session{}
+	reqCtx := &Session{deps: &SessionDeps{}}
 	ctx := context.Background()
 	require.Nil(t, completeSSELines(ctx, reqCtx, []byte(first), false))
 	assert.Nil(t, reqCtx.salvagedUsage, "the dropped line has not ended yet, so nothing is salvaged")
@@ -520,7 +520,7 @@ func TestSalvageStreamEndsBeforeNewline(t *testing.T) {
 		Director:       &noopDirector{},
 	}
 	reqCtx := &Session{
-		deps: deps,
+		deps: &deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
@@ -547,7 +547,7 @@ func TestOversizedTailAndDataLineSalvagedSeparately(t *testing.T) {
 	pad := strings.Repeat("x", maxSSELineBytes)
 	first := pad + dataLine + `data: {"usage":{"prompt_tokens":200,"completion_tokens":70,"total_tokens":270}}` + pad
 
-	reqCtx := &Session{}
+	reqCtx := &Session{deps: &SessionDeps{}}
 	ctx := context.Background()
 	require.Nil(t, completeSSELines(ctx, reqCtx, []byte(first), false))
 	// The data line's usage is salvaged by dropOversizedLines before the tail
@@ -578,7 +578,7 @@ func TestSalvagedUsageWinsOverEarlierParsedLine(t *testing.T) {
 		Director:       &noopDirector{},
 	}
 	reqCtx := &Session{
-		deps: deps,
+		deps: &deps,
 		RequestContext: requestcontrol.RequestContext{
 			Response:          &requestcontrol.Response{Headers: map[string]string{"content-type": "text/event-stream"}},
 			SchedulingRequest: &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID},
