@@ -80,6 +80,8 @@ const (
 
 	// HeaderContentType names the HTTP header that carries the media type of a body.
 	HeaderContentType = "content-type"
+	// HeaderContentEncoding names the HTTP header that lists content codings applied to a body.
+	HeaderContentEncoding = "content-encoding"
 	// ContentTypeJSON is the media type of JSON bodies.
 	ContentTypeJSON = "application/json"
 	// MediaTypeEventStream is the SSE media type without optional parameters.
