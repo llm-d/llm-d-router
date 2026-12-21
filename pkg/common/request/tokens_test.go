@@ -1104,7 +1104,7 @@ func TestBoolFieldEnabled(t *testing.T) {
 	}
 }
 
-func TestPromptLogprobsSkipPrefixCache(t *testing.T) {
+func TestSkipsPrefixCache(t *testing.T) {
 	tests := []struct {
 		name string
 		api  APIType
@@ -1139,6 +1139,7 @@ func TestPromptLogprobsSkipPrefixCache(t *testing.T) {
 		{"generate_prompt_logprob_token_ids", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprob_token_ids":[[1,2]]}}`, true},
 		{"generate_skip_null", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":null}}`, true},
 		{"generate_skip_true", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":true}}`, true},
+		{"generate_skip_true_without_logprobs", APITypeVLLMGenerate, `{"sampling_params":{"skip_reading_prefix_cache":true}}`, true},
 		{"generate_skip_false", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":false}}`, false},
 		{"sglang_generate_ignored", APITypeSGLangGenerate, `{"sampling_params":{"prompt_logprobs":1}}`, false},
 	}
@@ -1150,16 +1151,15 @@ func TestPromptLogprobsSkipPrefixCache(t *testing.T) {
 			if err := decoder.Decode(&body); err != nil {
 				t.Fatal(err)
 			}
-			if got := PromptLogprobsSkipPrefixCache(body, tt.api); got != tt.want {
+			if got := SkipsPrefixCache(body, tt.api); got != tt.want {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-// A disaggregated prefill request is built with CapSingleToken, so it reads the
-// prefix cache.
-func TestPromptLogprobsSkipPrefixCache_CapSingleToken(t *testing.T) {
+// CapSingleToken removes the scoring fields that disable prefix cache reads.
+func TestSkipsPrefixCache_CapSingleToken(t *testing.T) {
 	tests := []struct {
 		name string
 		api  APIType
@@ -1177,11 +1177,11 @@ func TestPromptLogprobsSkipPrefixCache_CapSingleToken(t *testing.T) {
 			if err := json.Unmarshal([]byte(tt.body), &body); err != nil {
 				t.Fatal(err)
 			}
-			if !PromptLogprobsSkipPrefixCache(body, tt.api) {
+			if !SkipsPrefixCache(body, tt.api) {
 				t.Fatal("client body: got false, want true")
 			}
 			CapSingleToken(body, tt.api)
-			if PromptLogprobsSkipPrefixCache(body, tt.api) {
+			if SkipsPrefixCache(body, tt.api) {
 				t.Fatal("capped body: got true, want false")
 			}
 		})

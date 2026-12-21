@@ -194,21 +194,17 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	}
 }
 
-// PromptLogprobsSkipPrefixCache reports whether body asks vLLM for prompt
-// logprobs, for which the engine computes the whole prompt instead of reading
-// its prefix cache. CapSingleToken removes the fields that ask for them.
-func PromptLogprobsSkipPrefixCache(body map[string]any, apiType APIType) bool {
+// SkipsPrefixCache reports whether to assume vLLM skips prefix cache reads.
+func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
 	switch apiType {
 	case APITypeVLLMGenerate:
 		v, _ := FieldValue(body, FieldSamplingParams)
 		sp, _ := v.(map[string]any)
-		// An explicit false keeps the discount. vLLM up to v0.33 then reads the
-		// whole cache; later versions read only the rows before
-		// prompt_logprob_start, which this undercounts.
-		if skip, set := FieldValue(sp, FieldSkipReadingPrefixCache); set {
-			if b, isBool := skip.(bool); isBool && !b {
-				return false
-			}
+		// An explicit false allows cache reads even with prompt logprobs on
+		// vLLM through v0.33. Later versions limit reuse to prompt_logprob_start.
+		skip, _ := FieldValue(sp, FieldSkipReadingPrefixCache)
+		if b, ok := skip.(bool); ok {
+			return b
 		}
 		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions, APITypeChatCompletions:

@@ -774,9 +774,8 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 }
 
 // estimateRequestTokens returns the tokens the request adds to endpoint.
-// skipsCache reports that vLLM skips its prefix-cache read for the request.
-// Encode and prefill-only workers receive stage requests that do not ask for
-// prompt logprobs.
+// Encode and prefill-only workers keep the prefix cache discount even when
+// the client's request skips cache reads.
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
 	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
 	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
@@ -816,8 +815,6 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 	return adjustedInput
 }
 
-// requestSkipsPrefixCache reports whether the request's JSON body makes vLLM
-// skip its prefix-cache read to return prompt logprobs.
 func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
 	if request == nil || request.Body == nil {
 		return false
@@ -828,14 +825,14 @@ func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
 	}
 	switch {
 	case request.Body.ChatCompletions != nil:
-		return reqcommon.PromptLogprobsSkipPrefixCache(payload, reqcommon.APITypeChatCompletions)
+		return reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeChatCompletions)
 	case request.Body.Completions != nil:
-		return reqcommon.PromptLogprobsSkipPrefixCache(payload, reqcommon.APITypeCompletions)
+		return reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeCompletions)
 	case request.Body.Generate != nil:
 		// SGLang's /generate shares the Generate body.
 		apiType, ok := reqcommon.MatchAPIType(fwkrequest.GetRequestPath(request.Headers))
 		return ok && apiType == reqcommon.APITypeVLLMGenerate &&
-			reqcommon.PromptLogprobsSkipPrefixCache(payload, reqcommon.APITypeVLLMGenerate)
+			reqcommon.SkipsPrefixCache(payload, reqcommon.APITypeVLLMGenerate)
 	default:
 		return false
 	}
