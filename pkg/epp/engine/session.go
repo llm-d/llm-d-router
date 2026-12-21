@@ -49,6 +49,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -332,6 +333,7 @@ type Session struct {
 	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
 	requestIsGRPC                  bool
+	responseStatusFromTrailer      bool
 	responseRewriteState           uint8
 }
 
@@ -1418,7 +1420,11 @@ func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]stri
 	if grpcStatus := trailers[grpcframe.HeaderStatus]; grpcStatus != "" {
 		s.ResponseGRPCStatus = grpcStatus
 		if grpcStatus != grpcframe.StatusOK {
+			wasEmpty := s.responseStatusCode == ""
 			s.setGRPCStatusError(grpcStatus)
+			if wasEmpty {
+				s.responseStatusFromTrailer = s.responseStatusCode != ""
+			}
 		}
 	}
 }
@@ -1478,6 +1484,19 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		}
 	} else if grpcframe.IsContentType(contentType) {
 		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+		// SGLang's gRPC stream reports a failure after its headers in a
+		// GenerateStreamItem error item, and its grpc-status can stay OK.
+		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+		// streams are scanned. A buffered body is parsed after the trailers, so
+		// the item's status replaces the one a grpc-status trailer set.
+		if s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() && len(parseBytes) > 0 &&
+			(s.responseStatusCode == "" || (s.responseStatusFromTrailer && !s.evicted)) {
+			if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
+				s.ResponseStreamErrorStatus = status
+				s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+				s.responseStatusFromTrailer = false
+			}
+		}
 	}
 
 	if err != nil {
