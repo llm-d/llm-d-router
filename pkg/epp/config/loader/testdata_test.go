@@ -590,7 +590,7 @@ dataLayer:
 // --- Invalid Configurations (Syntax/Structure) ---
 
 // errorRemovedGroupText is successConfigText under the removed
-// inference.networking.x-k8s.io group. The group alone makes it unloadable.
+// inference.networking.x-k8s.io group. Its apiVersion alone makes it unloadable.
 const errorRemovedGroupText = `
 apiVersion: inference.networking.x-k8s.io/v1alpha1
 kind: EndpointPickerConfig
