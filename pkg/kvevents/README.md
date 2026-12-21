@@ -47,19 +47,22 @@ engines.
   to. The index maps one only to an engine block that ends a canonical block,
   so a store whose unanchored parent ends mid canonical block is skipped.
   Engine block sizes that do not divide the canonical block are not anchored.
-- **Reference-count dedup.** A dedup filter reference-counts block hashes so a
-  removal is forwarded to the index only once no remaining announcement
-  references the block, preventing premature eviction of blocks that multiple
-  engines (or HMA groups) still hold. Suppressed and forwarded removals are
-  counted in the [metrics](../kvcache/metrics/README.md).
+- **Reference-count dedup.** A dedup filter reference-counts block hashes per
+  `(podIdentifier, deviceTier, groupIdx, dataParallelRank)` scope so a removal
+  is forwarded to the index only once no remaining announcement in that scope
+  references the block. This prevents premature eviction across duplicate
+  announcements sharing a scope (such as vLLM `OffloadingConnector` chunk
+  mode, or data-parallel ranks sharing a bound `zmqEndpoint`), while keeping
+  distinct device tiers and HMA KV-cache groups independent. Suppressed and
+  forwarded removals are counted in the [metrics](../kvcache/metrics/README.md).
 
 ## Key Types
 
 | Symbol | Role |
 |--------|------|
-| `Pool` | Entry point; constructed with `NewPool(config)`. Subscribes, decodes, and applies events. |
+| `Pool` | Entry point; constructed with `NewPool(cfg, index, tokenProcessor, adapter)` or `NewConsumerPool(cfg, adapter, consumer)`. Shards, decodes, and applies events or delivers batches to a consumer. |
 | `SubscriberManager` | Manages per-endpoint ZMQ subscriptions across pod churn. |
-| `Config` / `DefaultConfig` | Worker count, subscription, and dedup configuration. |
+| `Config` / `DefaultConfig` | Worker count, engine adapter, tracing, recording, and subscription configuration. |
 
 ## Related Documentation
 
