@@ -558,12 +558,20 @@ func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval 
 
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
+	data, _, err := s.poll(ctx, ep)
+	return data, err
+}
+
+// poll is Poll that also returns when a shared scrape (sharedScrapeTTL) was
+// fetched: the earliest fetch across the endpoint's paths. A cached result
+// keeps the time of the fetch that produced it. Zero when nothing is shared.
+func (s *HTTPDataSource[T]) poll(ctx context.Context, ep fwkdl.Endpoint) (T, time.Time, error) {
 	var zero T
 	meta := ep.GetMetadata()
 	target := s.getEndpoint(meta)
 	paths, err := s.endpointPaths(meta)
 	if err != nil {
-		return zero, err
+		return zero, time.Time{}, err
 	}
 	var extraRawQuery string
 	var fallbackNow time.Time
@@ -575,16 +583,17 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
 	var raw any
+	var fetched time.Time
 	if len(paths) == 1 {
-		raw, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
+		raw, fetched, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
 	} else {
-		results, errs := make([]any, len(paths)), make([]error, len(paths))
+		results, times, errs := make([]any, len(paths)), make([]time.Time, len(paths)), make([]error, len(paths))
 		// Capture copies so the single-path poll keeps its query and timestamp on the stack.
 		extra, now := extraRawQuery, fallbackNow
 		var wg sync.WaitGroup
 		for i, p := range paths {
 			wg.Go(func() {
-				results[i], errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
+				results[i], times[i], errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
 			})
 		}
 		wg.Wait()
@@ -597,23 +606,24 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				names[i] = p.String()
 			}
 			raw = s.merge(results, names)
+			fetched = slices.MinFunc(times, time.Time.Compare)
 		}
 	}
 	// The client's errors name the URL, not the endpoint, because endpoints
 	// that share a scrape also share its error.
 	if err != nil {
-		return zero, fmt.Errorf("%s: %w", meta.GetID(), err)
+		return zero, time.Time{}, fmt.Errorf("%s: %w", meta.GetID(), err)
 	}
 	// Defensive: unreachable with the current Client (parser passthrough); remove with Client[T] refactor.
 	typed, ok := raw.(T)
 	if !ok {
-		return zero, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, raw, zero)
+		return zero, time.Time{}, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, raw, zero)
 	}
-	return typed, nil
+	return typed, fetched, nil
 }
 
 func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMetadata, target, p *url.URL,
-	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (any, error) {
+	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (any, time.Time, error) {
 	u := *target
 	if p != nil {
 		u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
@@ -630,7 +640,8 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 	if applyFilter {
 		u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
 	}
-	fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
+	// fetch reports the fetch time of a shared scrape; zero when nothing is shared.
+	fetch := func(reqURL url.URL, filtered bool) (any, bool, time.Time, error) {
 		reqCopy := reqURL
 		parseFn := parse
 		// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
@@ -639,18 +650,19 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 		}
 		get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, meta, parseFn) }
 		var res any
+		var at time.Time
 		var err error
 		if s.shared != nil {
-			res, err = s.shared.get(ctx, reqCopy.String(), get)
+			res, at, err = s.shared.get(ctx, reqCopy.String(), get)
 		} else {
 			res, err = get(ctx)
 		}
 		if r, ok := res.(ignoredFilterResult); ok {
-			return r.res, r.ignored, err
+			return r.res, r.ignored, at, err
 		}
-		return res, false, err
+		return res, false, at, err
 	}
-	res, ignored, err := fetch(u, applyFilter)
+	res, ignored, at, err := fetch(u, applyFilter)
 	var status *statusError
 	checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
 	found, complete := 0, true
@@ -661,7 +673,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 	case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
 		// A server or proxy refused the query itself; the unfiltered URL may still work.
 		u.RawQuery = origRawQuery
-		res, _, err = fetch(u, false)
+		res, _, at, err = fetch(u, false)
 		s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
 	case checked && ignored:
 		// The server sent the full response, so an unfiltered retry cannot add a family:
@@ -672,8 +684,8 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 		// (e.g. multiprocess Prometheus without support_collectors_without_names);
 		// fall back to an unfiltered scrape and memoize per base scrape URL.
 		u.RawQuery = origRawQuery
-		filtered := res
-		res, _, err = fetch(u, false)
+		filtered, filteredAt := res, at
+		res, _, at, err = fetch(u, false)
 		switch {
 		case err != nil && ctx.Err() != nil:
 			// The poll itself was cancelled or timed out: surface it. The incomplete filtered
@@ -681,7 +693,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 		case err != nil && found > 0:
 			// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
-			res, err = filtered, nil
+			res, at, err = filtered, filteredAt, nil
 		case err != nil:
 			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 		default:
@@ -689,14 +701,14 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 			} else {
 				// The full response holds fewer required families than the filtered one.
-				res = filtered
+				res, at = filtered, filteredAt
 			}
 		}
 	}
 	if err != nil && p != nil {
 		err = fmt.Errorf("%s: %w", p.EscapedPath(), err)
 	}
-	return res, err
+	return res, at, err
 }
 
 // Dispatch polls the endpoint and fans the result out to every bound
@@ -709,12 +721,12 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 // This keeps the collector's poll/extract counters cleanly separated.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
 	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
-	data, err := s.Poll(pollCtx, ep)
+	data, scrapeTime, err := s.poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {
 		return err
 	}
-	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep}
+	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}
 	s.mu.RLock()
 	exts := slices.Clone(s.exts)
 	s.mu.RUnlock()

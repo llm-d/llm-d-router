@@ -185,6 +185,28 @@ func TestSharedScrape_RefetchesAfterTTL(t *testing.T) {
 	assert.Equal(t, 2, cl.count(sharedTestURL))
 }
 
+func TestSharedScrape_KeepsFetchTime(t *testing.T) {
+	cl := newCountingClient()
+	ds, clock := newSharedDS(cl, 500*time.Millisecond)
+	eps := rankEndpoints("10.0.0.1:9080", 2)
+	fetched := clock.Now()
+
+	_, at, err := ds.poll(context.Background(), eps[0])
+	require.NoError(t, err)
+	assert.Equal(t, fetched, at)
+
+	clock.Advance(40 * time.Millisecond)
+	_, at, err = ds.poll(context.Background(), eps[1])
+	require.NoError(t, err)
+	assert.Equal(t, fetched, at, "a cached result keeps the time it was fetched")
+
+	clock.Advance(500 * time.Millisecond)
+	_, at, err = ds.poll(context.Background(), eps[1])
+	require.NoError(t, err)
+	assert.Equal(t, clock.Now(), at, "a refetch after the TTL has its own time")
+	assert.Equal(t, 2, cl.count(sharedTestURL))
+}
+
 func TestSharedScrape_SharesErrorsAndRecovers(t *testing.T) {
 	cl := newCountingClient()
 	cl.err = errors.New("unexpected status code: 503")

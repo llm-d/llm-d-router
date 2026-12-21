@@ -123,6 +123,41 @@ func mustHost(t *testing.T, rawURL string) string {
 	return u.Host
 }
 
+// TestSharedScrapeKeepsFetchTime checks that an endpoint reading a scrape
+// shared through sharedScrapeTTL stamps its metrics with the time of that
+// scrape, not the time it read it.
+func TestSharedScrapeKeepsFetchTime(t *testing.T) {
+	srv := createMockServer([]MetricMock{
+		{Name: WaitingMetric, Value: 7},
+		{Name: RunningMetric, Value: 3},
+		{Name: KVCacheMetric, Value: 0.55},
+	})
+	defer srv.Close()
+
+	params := `{"interval": "1s", "sharedScrapeTTL": "500ms", "filterByQueryParam": false}`
+	p, err := sourcemetrics.MetricsDataSourceFactory("metrics-data-source", json.NewDecoder(strings.NewReader(params)), nil)
+	require.NoError(t, err)
+	source, ok := p.(*sourcehttp.HTTPDataSource[sourcemetrics.PrometheusMetricMap])
+	require.True(t, ok)
+	require.NoError(t, source.AppendExtractor(buildExtractor(t, nil)))
+
+	host := mustHost(t, srv.URL)
+	first, second := newEndpointAt(host, nil), newEndpointAt(host, nil)
+	require.NoError(t, source.Dispatch(t.Context(), first))
+	fetched := first.GetMetrics().UpdateTime
+	require.False(t, fetched.IsZero())
+
+	// The second endpoint reads the cached scrape later, within the TTL.
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, source.Dispatch(t.Context(), second))
+	got := second.GetMetrics()
+	assert.Equal(t, 7, got.WaitingQueueSize)
+	assert.True(t, got.UpdateTime.Equal(fetched), "UpdateTime %v, want the shared scrape's %v", got.UpdateTime, fetched)
+	sample, ok := got.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+	require.True(t, ok)
+	assert.True(t, sample.ScrapeTime.Equal(fetched), "ScrapeTime %v, want %v", sample.ScrapeTime, fetched)
+}
+
 // TestMetricsExtractionDefaultConfig verifies that the default factory parameters
 // collect all five vLLM metrics from a real (httptest) Prometheus endpoint.
 func TestMetricsExtractionDefaultConfig(t *testing.T) {

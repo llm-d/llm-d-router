@@ -208,8 +208,13 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	current := ep.GetMetrics()
 	clone := current.Clone()
 	updated := false
-	// UpdateTime and every sample this scrape observes share one timestamp.
-	scrapeTime := time.Now()
+	// UpdateTime and every sample this scrape observes share one timestamp:
+	// when the payload was fetched, which a scrape shared between endpoints
+	// (sharedScrapeTTL) puts before this extraction.
+	scrapeTime := in.ScrapeTime
+	if scrapeTime.IsZero() {
+		scrapeTime = time.Now()
+	}
 	samples := fwkdl.NewScalarSampleUpdate(clone.ScalarSamples, mapping, scrapeTime, len(mapping.CustomMetrics))
 
 	dedupShardLabel := mapping.dedupShardLabel()
