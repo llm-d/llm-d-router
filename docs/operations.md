@@ -316,6 +316,7 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | `thunder-agent` | Local only | Tracks per-pod agentic session bindings and KV-cache token footprints (including idle sessions) in process memory. |
 | `endpoint-health-filter` | Local only | Tracks per-endpoint poll failure counts, response failure counts, stall timers, and ejection windows in process memory. |
 | `retry-avoidance-filter` | Local only | A retry avoids a failed endpoint only on the replica that recorded the failure. |
+| `load-snapshot-source` | Local only | Maintains per-endpoint ZMQ `LoadSnapshot` subscribers and latest atomic snapshots in process memory. |
 
 ### Disambiguation: Redis Roles and P2P Terminology
 
