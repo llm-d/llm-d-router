@@ -91,6 +91,28 @@ func TestInMemoryIndexSize(t *testing.T) {
 	assert.Contains(t, podsPerKey[requestKey3], PodEntry{PodIdentifier: "pod3", DeviceTier: "cpu"})
 }
 
+func TestInMemoryIndexEvictsChainFromTail(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 6, PodCacheSize: 1})
+	require.NoError(t, err)
+
+	first := []BlockHash{11, 12, 13, 14}
+	second := []BlockHash{21, 22, 23, 24}
+	require.NoError(t, index.Add(ctx, nil, first, []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}))
+	// The second chain needs two slots, which come from the first chain.
+	require.NoError(t, index.Add(ctx, nil, second, []PodEntry{{PodIdentifier: "pod2", DeviceTier: "gpu"}}))
+
+	podsPerKey, err := index.Lookup(ctx, first, nil)
+	require.NoError(t, err)
+	assert.Len(t, podsPerKey, 2, "the first chain keeps its first two keys")
+	assert.Contains(t, podsPerKey, first[0])
+	assert.Contains(t, podsPerKey, first[1])
+
+	podsPerKey, err = index.Lookup(ctx, second, nil)
+	require.NoError(t, err)
+	assert.Len(t, podsPerKey, len(second))
+}
+
 func TestInMemoryIndexPodCacheSize(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 

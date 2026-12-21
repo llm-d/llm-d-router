@@ -435,11 +435,15 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		m.setEngineMappings(engineKeys, requestKeys, geometry...)
 	}
 
-	// Store requestKey -> PodCache mappings for all request keys.
+	// Store requestKey -> PodCache mappings for all request keys, last key
+	// first. Lookup matches a chain from its first key and stops at the first
+	// miss, and the eviction hand moves from the oldest key toward the newest,
+	// so the first key is inserted last for the hand to reach it last.
 	// keep holds eviction off the keys this call inserts, so the chain it
 	// writes is not cut before it is complete.
 	keep := m.data.Batch()
-	for _, requestKey := range requestKeys {
+	for i := len(requestKeys) - 1; i >= 0; i-- {
+		requestKey := requestKeys[i]
 		podCache, found := m.data.Get(requestKey)
 		if !found {
 			newPodCache := &PodCache{}
