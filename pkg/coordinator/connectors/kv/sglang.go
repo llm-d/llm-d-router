@@ -47,17 +47,6 @@ type sglangConfig struct {
 	BootstrapPort *int `json:"bootstrap_port"`
 }
 
-// PipelineParams resolves overrides that Viper misses when YAML omits the
-// params block. Apply them only to the pipeline's connector.
-func PipelineParams(name string, params map[string]any) map[string]any {
-	if name == SGLang && len(params) == 0 {
-		if raw := os.Getenv("COORDINATOR_PIPELINE_KV_CONNECTOR_PARAMS_BOOTSTRAP_PORT"); raw != "" {
-			return map[string]any{reqcommon.FieldBootstrapPort: raw}
-		}
-	}
-	return params
-}
-
 // parseSGLangBootstrapPort resolves the bootstrap port from the raw env value.
 // An empty value selects the default. rejected is true when a non-empty value
 // fails to parse or falls outside the valid TCP port range, in which case the

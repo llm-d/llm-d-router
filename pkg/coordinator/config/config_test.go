@@ -468,10 +468,15 @@ func TestLoadScalarSectionFails(t *testing.T) {
 		"COORDINATOR_SERVER_LISTEN_ADDR":     ":9999",
 		"COORDINATOR_SERVER_LOOPBACK_ENGINE": LoopbackEngineVLLM,
 		"COORDINATOR_GATEWAY_ADDRESS":        "http://gateway.test",
-		"COORDINATOR_PIPELINE_KV_CONNECTOR":  "kv-nixl",
+		"COORDINATOR_PIPELINE_KV_CONNECTOR":  "kv-sglang",
 		"COORDINATOR_PIPELINE_WORKER_FORMAT": WorkerFormatTokens,
+
+		"COORDINATOR_PIPELINE_KV_CONNECTOR_PARAMS_BOOTSTRAP_PORT": "9200",
 	}} {
-		for _, body := range []string{"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n"} {
+		for _, body := range []string{
+			"server: 5\n", "server: []\n", "server:\n  loopback: bad\n", "gateway: text\n", "pipeline: true\n",
+			"pipeline:\n  kv_connector_params: bad\n",
+		} {
 			t.Run(fmt.Sprintf("env=%t/%s", env != nil, strings.TrimSpace(body)), func(t *testing.T) {
 				for k, val := range env {
 					t.Setenv(k, val)
