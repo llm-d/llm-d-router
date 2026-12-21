@@ -284,6 +284,10 @@ func TestUpdateRequestContextWithPredictions(t *testing.T) {
 	assert.Len(t, ctx.predictionsForScheduling, 2)
 	assert.Equal(t, 50.0, ctx.predictionsForScheduling["pod1"].TTFT)
 	assert.Equal(t, 80.0, ctx.predictionsForScheduling["pod2"].TTFT)
+	assert.Nil(t, ctx.predictionsForScheduling["pod1"].Endpoint)
+	assert.Nil(t, ctx.predictionsForScheduling["pod2"].Endpoint)
+	assert.Same(t, ep1, predictions[0].Endpoint)
+	assert.Same(t, ep2, predictions[1].Endpoint)
 }
 
 // TestServesDecode verifies that the endpoints judged on TPOT alone for a TPOT-only request are

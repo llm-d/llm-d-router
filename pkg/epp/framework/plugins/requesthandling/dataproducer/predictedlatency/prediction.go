@@ -160,7 +160,9 @@ func (pl *PredictedLatency) updateRequestContextWithPredictions(predictedLatency
 	predMap := make(map[string]endpointPredictionResult, len(predictions))
 	for _, pred := range predictions {
 		if pred.Endpoint != nil && pred.Endpoint.GetMetadata() != nil {
-			predMap[pred.Endpoint.GetMetadata().ID.Name] = pred
+			name := pred.Endpoint.GetMetadata().ID.Name
+			pred.Endpoint = nil
+			predMap[name] = pred
 		}
 	}
 	predictedLatencyCtx.predictionsForScheduling = predMap
