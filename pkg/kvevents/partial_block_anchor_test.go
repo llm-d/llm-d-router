@@ -416,6 +416,89 @@ func TestSubCanonicalStores_ChildOfMappedTierStoreKeepsTheImageKey(t *testing.T)
 	}
 }
 
+// A child that completes the block a mapped CPU store leaves partial is indexed
+// only while the index maps its completing engine block to the child's key.
+// When the pod holding that block evicts it first, nothing can confirm the
+// child: an image-less key is not indexed, and a text-only child, whose key was
+// right, is not indexed either. The text case is the hit this rule gives up.
+func TestSubCanonicalStores_ChildOfMappedTierStoreAfterEviction(t *testing.T) {
+	for _, image := range []bool{true, false} {
+		for _, tier := range []string{"CPU", "GPU"} {
+			t.Run(fmt.Sprintf("image=%t/%s", image, tier), func(t *testing.T) {
+				pool, idx, tp := newTestPool(t, 16)
+				ctx := logging.NewTestLoggerIntoContext(context.Background())
+				conversation := makeTokens(32)
+				whole := radixNodeStore(conversation, 0, 32, 4, trunkHashBase)
+				var features []*kvblock.BlockExtraFeatures
+				if image {
+					whole.ExtraKeys = make([][]any, len(whole.BlockHashes))
+					whole.ExtraKeys[4] = []any{"img-1"}
+					features = []*kvblock.BlockExtraFeatures{nil, {MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}}
+				}
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{whole}}, "pod-b", anchorTestModel)
+
+				parent := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+				parent.DeviceTier = "CPU"
+				processStores(t, pool, parent)
+				// Pod B evicts its second canonical block, which drops the engine
+				// mapping of the block the child completes.
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+					&BlockRemovedEvent{BlockHashes: whole.BlockHashes[4:]},
+				}}, "pod-b", anchorTestModel)
+				child := radixNodeStore(conversation, 24, 32, 4, trunkHashBase)
+				child.DeviceTier = tier
+				if tier == "GPU" {
+					child.ExtraKeys = make([][]any, len(child.BlockHashes))
+				}
+				processStores(t, pool, child)
+
+				imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel, nil)
+				require.NoError(t, err)
+				assert.Empty(t, entryTiers(t, idx, imageless[1]), "the child indexed the image-less key")
+				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, conversation, anchorTestModel, features)
+				require.NoError(t, err)
+				assert.Empty(t, entryTiers(t, idx, keys[1]), "the child indexed an unconfirmed key")
+				assert.Equal(t, 1, tierPrefixBlocks(t, idx, tp, conversation, "cpu"), "the parent's whole block")
+			})
+		}
+	}
+}
+
+// A text child that branches inside the block a mapped CPU store leaves partial
+// completes a block the index never mapped. Its key is right, but the mapped
+// store's extra features are unknown and nothing can confirm it, so it is not
+// indexed. This is the hit the rule gives up without any eviction.
+func TestSubCanonicalStores_BranchInsideMappedTierStoreBlock(t *testing.T) {
+	for _, tier := range []string{"CPU", "GPU"} {
+		t.Run(tier, func(t *testing.T) {
+			pool, idx, tp := newTestPool(t, 16)
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			conversation := makeTokens(32)
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+				radixNodeStore(conversation, 0, 32, 4, trunkHashBase),
+			}}, "pod-b", anchorTestModel)
+
+			branch := slices.Clone(conversation)
+			for i := 24; i < 32; i++ {
+				branch[i] += 1000
+			}
+			parent := radixNodeStore(conversation, 0, 24, 4, trunkHashBase)
+			parent.DeviceTier = "CPU"
+			child := radixNodeStore(branch, 24, 32, 4, 5000)
+			child.DeviceTier = tier
+			if tier == "GPU" {
+				child.ExtraKeys = make([][]any, len(child.BlockHashes))
+			}
+			processStores(t, pool, parent, child)
+
+			keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, branch, anchorTestModel, nil)
+			require.NoError(t, err)
+			assert.Empty(t, entryTiers(t, idx, keys[1]), "the branch's block was indexed")
+			assert.Equal(t, 2, tierPrefixBlocks(t, idx, tp, conversation, "gpu"), "pod b's blocks")
+		})
+	}
+}
+
 // A store that carries extra keys replaces the anchor a mapped store left for
 // the same blocks, so its child completes the image's request key.
 func TestSubCanonicalStores_StoreWithFeaturesReplacesMappedAnchor(t *testing.T) {

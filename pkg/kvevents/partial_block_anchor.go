@@ -45,6 +45,9 @@ type anchorNode struct {
 	// keys the index maps its engine keys to. The extra features of its blocks
 	// are unknown, not empty.
 	mapped bool
+	// indexedBlocks marks, for a mapped anchor, the engine blocks the index
+	// mapped to a request key when the store was anchored.
+	indexedBlocks []bool
 }
 
 // residual is a run of engine blocks that follows a canonical boundary and
@@ -60,6 +63,10 @@ type residual struct {
 	// features are then unknown. A request key computed over the run yields to
 	// the one the index maps the same engine blocks to.
 	unverified bool
+	// indexed is set when the index mapped an engine block of the run when a
+	// mapped store anchored it. A request key computed over the run is then
+	// unverifiable once the completing block has no mapping.
+	indexed bool
 }
 
 // headBlocks returns how many of the event's leading engine blocks fall in the
@@ -93,6 +100,7 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 			pageHashes: slices.Clone(n.pageHashes[first:blocks]),
 			features:   trimFeatures(featureRange(n.features, first, blocks)),
 			unverified: n.mapped && first < blocks,
+			indexed:    n.anyIndexed(first, blocks),
 		}
 	}
 	if len(n.head.tokens) == 0 {
@@ -102,6 +110,7 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 			pageHashes: slices.Clone(n.pageHashes[:blocks]),
 			features:   trimFeatures(featureRange(n.features, 0, blocks)),
 			unverified: n.mapped,
+			indexed:    n.anyIndexed(0, blocks),
 		}
 	}
 	return residual{
@@ -111,7 +120,14 @@ func (r anchorRef) resume(canonicalBlockSize int) residual {
 		features: trimFeatures(joinFeatures(n.head.features, len(n.head.pageHashes),
 			featureRange(n.features, 0, blocks), blocks)),
 		unverified: n.head.unverified || n.mapped,
+		indexed:    n.head.indexed || n.anyIndexed(0, blocks),
 	}
+}
+
+// anyIndexed reports whether the index mapped any engine block in [from, to)
+// when the node was anchored.
+func (n *anchorNode) anyIndexed(from, to int) bool {
+	return slices.Contains(n.indexedBlocks[min(from, len(n.indexedBlocks)):min(to, len(n.indexedBlocks))], true)
 }
 
 // featureRange returns features[from:to] padded with nil to to-from entries,

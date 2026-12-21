@@ -997,13 +997,28 @@ func (p *Pool) anchorMappedStore(
 		return
 	}
 	p.anchors.record(scope.podIdentifier, modelSeed, engineKeys, &anchorNode{
-		tokens:     ev.Tokens,
-		blockSize:  size,
-		pageHashes: ev.BlockHashes,
-		head:       head,
-		keys:       requestKeys,
-		mapped:     true,
+		tokens:        ev.Tokens,
+		blockSize:     size,
+		pageHashes:    ev.BlockHashes,
+		head:          head,
+		keys:          requestKeys,
+		mapped:        true,
+		indexedBlocks: p.indexedEngineBlocks(ctx, engineKeys),
 	}, canonical)
+}
+
+// indexedEngineBlocks reports, per engine key, whether the index maps it to a
+// request key.
+func (p *Pool) indexedEngineBlocks(ctx context.Context, engineKeys []kvblock.BlockHash) []bool {
+	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	if err != nil {
+		return nil
+	}
+	indexed := make([]bool, len(groups))
+	for i, requestKeys := range groups {
+		indexed[i] = len(requestKeys) > 0
+	}
+	return indexed
 }
 
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
@@ -1124,9 +1139,12 @@ func (p *Pool) anchoredStore(
 	if head.unverified && len(requestKeys) > 0 {
 		// The residual may hold extra features its store did not carry. The
 		// first request key is wrong when the index already maps the engine
-		// block that completes it to another one.
+		// block that completes it to another one. When the index mapped the
+		// residual's blocks at anchor time and has since lost the mapping,
+		// there is nothing left to check the key against.
 		last := (canonical-len(head.tokens))/size - 1
-		if mapped, err := p.index.GetRequestKey(ctx, engineKeys[last]); err == nil && mapped != requestKeys[0] {
+		mapped, err := p.index.GetRequestKey(ctx, engineKeys[last])
+		if (err == nil && mapped != requestKeys[0]) || (err != nil && head.indexed) {
 			logUnresolvedSubCanonicalParent(ctx, ev, specKind, podIdentifier)
 			return
 		}
