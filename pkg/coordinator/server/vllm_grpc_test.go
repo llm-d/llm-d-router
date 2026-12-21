@@ -1753,6 +1753,220 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 	})
 }
 
+func postRenderBody(t *testing.T, body string) *vllmpb.GenerateRequest {
+	t.Helper()
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	gw := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	decode, err := steps.NewDecodeStep(gw, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+	require.NoError(t, err)
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decode}), gw,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%s", data)
+	call, ok := upstream.LastCall()
+	require.True(t, ok)
+	return call.Request
+}
+
+func TestHTTPGenerateAcceptsVLLMRenderBody(t *testing.T) {
+	const sampling = `{"temperature":0.7,"top_p":0.8,"top_k":20,"max_tokens":64,` +
+		`"stop":[],"stop_token_ids":[],"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":false}`
+	const render = `{"request_id":"chatcmpl-1","token_ids":[151644,872,198,151645],` +
+		`"features":null,"content_parts":null,"sampling_params":` + sampling + `,"model":"Qwen/Qwen3-8B",` +
+		`"return_token_ids":null,"stream":false,"stream_options":null,"cache_salt":null,` +
+		`"priority":0,"kv_transfer_params":null,"ec_transfer_params":null,`
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "v0_31_0_text_render", body: render + `"token_offsets":null}`},
+		{name: "v0_31_0_text_render_with_token_offsets", body: render + `"token_offsets":[[0,2],[2,5],[5,6],[6,8]]}`},
+		{name: "v0_35_0_text_render", body: render + `"token_offsets":null,"reasoning_ended":null,` +
+			`"reasoning_parser_kwargs":null,"output_mode":"tokens","parse_context":{"tools":null,"tool_choice":"none",` +
+			`"parallel_tool_calls":true,"include_reasoning":true,"chat_template_kwargs":{},"history_tool_call_cnt":0}}`},
+		{name: "render_sampling_params_only", body: `{"token_ids":[1,2],"sampling_params":` + sampling + `}`},
+		{name: "control_minimal_body", body: `{"token_ids":[1,2],"sampling_params":{"max_tokens":64}}`},
+		{name: "text_prompt_null_offsets", body: `{"prompt":"hello","token_offsets":null,"sampling_params":{"max_tokens":64}}`},
+		{name: "token_array_prompt", body: `{"prompt":[1],"token_offsets":[[0,5]],"sampling_params":{"max_tokens":64}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := postRenderBody(t, tc.body)
+			require.Nil(t, got.GetEngineReasoningGate())
+			require.False(t, got.GetKv().GetBypassPrefixCache())
+			require.Equal(t, uint32(64), got.GetStopping().GetMaxNewTokens())
+		})
+	}
+}
+
+func TestHTTPGenerateRenderedConstraints(t *testing.T) {
+	const render = `{"request_id":"chatcmpl-1","token_ids":[151644,872,198,151645],"token_offsets":null,` +
+		`"features":null,"content_parts":null,"model":"Qwen/Qwen3-8B","return_token_ids":null,` +
+		`"stream":false,"stream_options":null,"cache_salt":null,"priority":0,"kv_transfer_params":null,"ec_transfer_params":null,` +
+		`"sampling_params":{"temperature":0.7,"top_p":0.8,"top_k":20,"max_tokens":64,"stop":["END"],"stop_token_ids":[],` +
+		`"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":false,"output_text_buffer_length":2,` +
+		`"structured_outputs":{"json":null,"regex":null,"choice":null,"grammar":null,"json_object":true,"structural_tag":null,` +
+		`"disable_any_whitespace":false,"disable_additional_properties":false,"whitespace_pattern":null,"_backend":null,"_backend_was_auto":false}}`
+	const reasoning = `,"reasoning_ended":false,"reasoning_parser_kwargs":{"chat_template_kwargs":{"enable_thinking":true}},` +
+		`"output_mode":"tokens","parse_context":{"tools":null,"tool_choice":"none","parallel_tool_calls":true,` +
+		`"include_reasoning":true,"chat_template_kwargs":{"enable_thinking":true},"history_tool_call_cnt":0}`
+	template, err := structpb.NewStruct(map[string]any{"enable_thinking": true})
+	require.NoError(t, err)
+	gate := &vllmpb.EngineReasoningGate{
+		ReasoningEnded:             proto.Bool(false),
+		ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: template},
+	}
+	tests := []struct {
+		name string
+		body string
+		gate *vllmpb.EngineReasoningGate
+	}{
+		{"v0_31_0", render + `}`, nil},
+		{"v0_35_0", render + reasoning + `}`, gate},
+		{"a5f630aa", render + reasoning + `,"return_prompt_features":false}`, gate},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := postRenderBody(t, tc.body)
+			require.True(t, got.GetDecoding().GetJsonObject())
+			require.Equal(t, []string{"END"}, got.GetStopping().GetStopStrings())
+			require.Empty(t, cmp.Diff(tc.gate, got.GetEngineReasoningGate(), protocmp.Transform()))
+		})
+	}
+}
+
+func TestHTTPGenerateRenderFields(t *testing.T) {
+	template, err := structpb.NewStruct(map[string]any{"items": []any{0.5, 9007199254740991.0, 9007199254740992.0, 9007199254740994.0, false, nil}})
+	require.NoError(t, err)
+	thinking, err := structpb.NewStruct(map[string]any{"enable_thinking": false, "id": 9007199254740992.0})
+	require.NoError(t, err)
+	tests := []struct {
+		name      string
+		fields    string
+		bypass    bool
+		salt      string
+		interval  *uint32
+		extraArgs *string
+		gate      *vllmpb.EngineReasoningGate
+	}{
+		{name: "extra_args_custom", fields: `"sampling_params":{"extra_args":{"custom_key":"v"}}`, extraArgs: proto.String(`{"custom_key":"v"}`)},
+		{name: "extra_args_empty", fields: `"sampling_params":{"extra_args":{}}`},
+		{name: "extra_args_null", fields: `"sampling_params":{"extra_args":null}`},
+		{
+			name: "extra_args_filtered",
+			fields: `"sampling_params":{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full",` +
+				`"cache_salt":"render","bypass_prefix_cache":true}}`,
+			bypass: true, salt: "render",
+		},
+		{
+			name: "extra_args_keep_custom",
+			fields: `"sampling_params":{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full",` +
+				`"cache_salt":"render","bypass_prefix_cache":true,"custom_key":{"items":[1,false]}}}`,
+			bypass:    true,
+			salt:      "render",
+			extraArgs: proto.String(`{"custom_key":{"items":[1,false]}}`),
+		},
+		{name: "keep_top_level_salt", fields: `"cache_salt":"top","sampling_params":{"extra_args":{"cache_salt":"extra"}}`, salt: "top"},
+		{name: "empty_top_level_salt", fields: `"cache_salt":"","sampling_params":{"extra_args":{"cache_salt":"extra"}}`, salt: "extra"},
+		{name: "extra_args_salt", fields: `"sampling_params":{"extra_args":{"cache_salt":"extra"}}`, salt: "extra"},
+		{
+			name: "extra_args_with_vllm_xargs",
+			fields: `"cache_salt":"top","sampling_params":{"extra_args":{"cache_salt":"render","bypass_prefix_cache":true},` +
+				`"vllm_xargs":{"cache_salt":"explicit","bypass_prefix_cache":false}}`,
+			bypass: true, salt: "explicit",
+		},
+		{name: "stream_interval", fields: `"stream":true,"sampling_params":{"stream_interval":4}`, interval: proto.Uint32(4)},
+		{name: "stream_interval_null", fields: `"sampling_params":{"stream_interval":null}`},
+		{name: "stream_interval_min", fields: `"sampling_params":{"stream_interval":1}`, interval: proto.Uint32(1)},
+		{name: "stream_interval_max", fields: `"sampling_params":{"stream_interval":4294967295}`, interval: proto.Uint32(math.MaxUint32)},
+		{name: "skip_cache", fields: `"sampling_params":{"skip_reading_prefix_cache":true,"prompt_logprobs":1}`, bypass: true},
+		{name: "nulls", fields: `"output_mode":null,"parse_context":null,"sampling_params":{"skip_reading_prefix_cache":null,"skip_clone":null,"output_kind":null}`},
+		{name: "skip_overrides_false", fields: `"bypass_prefix_cache":false,"sampling_params":{"skip_reading_prefix_cache":true}`, bypass: true},
+		{name: "skip_overrides_xargs_false", fields: `"sampling_params":{"vllm_xargs":{"bypass_prefix_cache":false},"skip_reading_prefix_cache":true}`, bypass: true},
+		{name: "keep_top_level_bypass", fields: `"bypass_prefix_cache":true,"sampling_params":{"skip_reading_prefix_cache":false}`, bypass: true},
+		{name: "keep_xargs_bypass", fields: `"sampling_params":{"vllm_xargs":{"bypass_prefix_cache":true},"skip_reading_prefix_cache":false}`, bypass: true},
+		{name: "reasoning_ended", fields: `"reasoning_ended":true`, gate: &vllmpb.EngineReasoningGate{ReasoningEnded: proto.Bool(true)}},
+		{name: "explicit_false", fields: `"reasoning_ended":false`, gate: &vllmpb.EngineReasoningGate{ReasoningEnded: proto.Bool(false)}},
+		{name: "text_with_parse_context", fields: `"output_mode":"text","parse_context":{},"sampling_params":{"output_kind":0,"skip_clone":false}`},
+		{name: "inert_auto_flag", fields: `"sampling_params":{"structured_outputs":{"json_object":true,"_backend":null,"_backend_was_auto":true}}`},
+		{name: "buffer_length", fields: `"sampling_params":{"stop":["END"],"output_text_buffer_length":2}`},
+		{name: "no_prompt_features", fields: `"return_prompt_features":false`},
+		{name: "null_metadata", fields: `"return_prompt_features":null,"sampling_params":{"output_text_buffer_length":null}`},
+		{name: "integral_decimals", fields: `"sampling_params":{"max_tokens":8.0,"output_kind":2.0,"output_text_buffer_length":20e-1}`},
+		{name: "integral_exponent", fields: `"sampling_params":{"output_kind":2e0,"output_text_buffer_length":0}`},
+		{
+			name:   "nested_safe_numbers",
+			fields: `"reasoning_parser_kwargs":{"chat_template_kwargs":{"items":[0.5,9007199254740991,9007199254740992,9007199254740994,false,null]}}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: template},
+			},
+		},
+		{
+			name:   "reasoning_in_progress",
+			fields: `"reasoning_ended":false,"reasoning_parser_kwargs":{"chat_template_kwargs":{"enable_thinking":false,"id":9007199254740993}}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ReasoningEnded:             proto.Bool(false),
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: thinking},
+			},
+		},
+		{
+			name:   "parser_only",
+			fields: `"reasoning_parser_kwargs":{}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: &structpb.Struct{}},
+			},
+		},
+		{
+			name:   "empty_template",
+			fields: `"reasoning_parser_kwargs":{"chat_template_kwargs":{}}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: &structpb.Struct{}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := postRenderBody(t, `{"token_ids":[1],`+tc.fields+`}`)
+			require.Equal(t, tc.bypass, got.GetKv().GetBypassPrefixCache())
+			require.Equal(t, tc.salt, got.GetKv().GetCacheSalt())
+			require.Equal(t, tc.interval, got.StreamInterval)
+			require.Equal(t, tc.extraArgs, got.ExtraArgsJson)
+			require.Empty(t, cmp.Diff(tc.gate, got.GetEngineReasoningGate(), protocmp.Transform()))
+		})
+	}
+}
+
+func TestHTTPGenerateLargeTemplateIntegers(t *testing.T) {
+	tests := []struct{ name, number string }{
+		{"above_exact_range", "9007199254740993"},
+		{"large_exponent", "1e16"},
+		{"max_int64", "9223372036854775807"},
+		{"max_uint64", "18446744073709551615"},
+		{"min_int64", "-9223372036854775808"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			template := `{"enable_thinking":false,"items":[{"id":` + tc.number + `}]}`
+			got := postRenderBody(t, `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":`+template+`}}`)
+			gate := got.GetEngineReasoningGate()
+			require.Empty(t, gate.GetChatTemplateKwargsJson())
+			require.NotNil(t, gate.GetChatTemplateKwargs())
+			var want map[string]any
+			require.NoError(t, json.Unmarshal([]byte(template), &want))
+			require.Equal(t, want, gate.GetChatTemplateKwargs().AsMap())
+		})
+	}
+}
+
 func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testing.T) {
 	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
 		Respond: func(call grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
@@ -2007,11 +2221,61 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	}
 
 	// 3. Reject unknown keys, string bad_words, conflicting structured outputs, and malformed JSON with HTTP 400.
+	const constraint = `{"token_ids":[1],"sampling_params":{"structured_outputs":{"json_object":true,`
 	badInputs := []struct {
 		name    string
 		body    string
 		errText string
 	}{
+		{"output_mode_type", `{"token_ids":[1],"output_mode":true}`, "output_mode must be a string"},
+		{"offsets_type", `{"token_ids":[1],"token_offsets":{}}`, "token_offsets must be an array"},
+		{"offsets_count", `{"token_ids":[1],"token_offsets":[]}`, "token_offsets must match the number of prompt tokens"},
+		{"text_empty_offsets", `{"prompt":"hello","token_offsets":[]}`, "token_offsets requires token_ids or a token array in prompt"},
+		{"text_offsets", `{"prompt":"hello","token_offsets":[[0,5]]}`, "token_offsets requires token_ids or a token array in prompt"},
+		{"offset_pair", `{"token_ids":[1],"token_offsets":[[0]]}`, "token_offsets[0]"},
+		{"offset_value", `{"token_ids":[1],"token_offsets":[[0,"1"]]}`, "token_offsets[0]"},
+		{"offset_order", `{"token_ids":[1],"token_offsets":[[2,1]]}`, "token_offsets[0]"},
+		{"offset_fraction", `{"token_ids":[1],"token_offsets":[[0,1.5]]}`, "token_offsets[0]"},
+		{"offset_rounded", `{"token_ids":[1],"token_offsets":[[0,1.0000000000000001]]}`, "token_offsets[0]"},
+		{"offset_underflow", `{"token_ids":[1],"token_offsets":[[-1e-400,1]]}`, "token_offsets[0]"},
+		{"parse_context_type", `{"token_ids":[1],"parse_context":[]}`, "parse_context must be an object"},
+		{"reasoning_type", `{"token_ids":[1],"reasoning_ended":1}`, "reasoning_ended must be a boolean"},
+		{"parser_type", `{"token_ids":[1],"reasoning_parser_kwargs":"{}"}`, "reasoning_parser_kwargs must be an object"},
+		{"template_type", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":[]}}`, "chat_template_kwargs must be an object"},
+		{"template_null", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":null}}`, "chat_template_kwargs must be an object"},
+		{"template_typo", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwarg":{}}}`, "unsupported reasoning_parser_kwargs field"},
+		{"template_overflow", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":{"enable_thinking":false,"id":1e400}}}`, "reasoning_parser_kwargs.chat_template_kwargs"},
+		{"extra_args_string", `{"token_ids":[1],"sampling_params":{"extra_args":"bad"}}`, "sampling_params.extra_args must be an object"},
+		{"extra_args_array", `{"token_ids":[1],"sampling_params":{"extra_args":[1]}}`, "sampling_params.extra_args must be an object"},
+		{"extra_args_number", `{"token_ids":[1],"sampling_params":{"extra_args":1}}`, "sampling_params.extra_args must be an object"},
+		{"extra_args_bool", `{"token_ids":[1],"sampling_params":{"extra_args":false}}`, "sampling_params.extra_args must be an object"},
+		{"stream_interval_zero", `{"token_ids":[1],"sampling_params":{"stream_interval":0}}`, "sampling_params.stream_interval must be at least 1"},
+		{"stream_interval_negative", `{"token_ids":[1],"sampling_params":{"stream_interval":-1}}`, "sampling_params.stream_interval must be a non-negative uint32"},
+		{"stream_interval_fraction", `{"token_ids":[1],"sampling_params":{"stream_interval":1.5}}`, "sampling_params.stream_interval must be an integer"},
+		{"stream_interval_overflow", `{"token_ids":[1],"sampling_params":{"stream_interval":4294967296}}`, "sampling_params.stream_interval must be a non-negative uint32"},
+		{"stream_interval_type", `{"token_ids":[1],"sampling_params":{"stream_interval":"4"}}`, "sampling_params.stream_interval must be an integer"},
+		{"output_kind_type", `{"token_ids":[1],"sampling_params":{"output_kind":"2"}}`, "output_kind must be an integer"},
+		{"output_kind_range", `{"token_ids":[1],"sampling_params":{"output_kind":3}}`, "output_kind out of range"},
+		{"output_kind_fraction", `{"token_ids":[1],"sampling_params":{"output_kind":1.5}}`, "output_kind must be an integer"},
+		{"output_kind_negative", `{"token_ids":[1],"sampling_params":{"output_kind":-1}}`, "output_kind must be a non-negative uint32"},
+		{"buffer_negative", `{"token_ids":[1],"sampling_params":{"output_text_buffer_length":-1}}`, "output_text_buffer_length must be"},
+		{"buffer_fraction", `{"token_ids":[1],"sampling_params":{"output_text_buffer_length":1.5}}`, "output_text_buffer_length must be"},
+		{"buffer_type", `{"token_ids":[1],"sampling_params":{"output_text_buffer_length":"2"}}`, "output_text_buffer_length must be"},
+		{"prompt_features_enabled", `{"token_ids":[1],"return_prompt_features":true}`, "return_prompt_features is not supported"},
+		{"prompt_features_type", `{"token_ids":[1],"return_prompt_features":0}`, "return_prompt_features must be a boolean"},
+		{"backend", constraint + `"_backend":"guidance","_backend_was_auto":true}}}`, "._backend"},
+		{"auto_type", constraint + `"_backend_was_auto":0}}}`, "._backend_was_auto"},
+		{"auto_null", constraint + `"_backend_was_auto":null}}}`, "._backend_was_auto"},
+		{"whitespace", constraint + `"disable_any_whitespace":true}}}`, ".disable_any_whitespace"},
+		{"whitespace_null", constraint + `"disable_any_whitespace":null}}}`, ".disable_any_whitespace"},
+		{"additional_properties", constraint + `"disable_additional_properties":true}}}`, ".disable_additional_properties"},
+		{"properties_type", constraint + `"disable_additional_properties":0}}}`, ".disable_additional_properties"},
+		{"pattern", constraint + `"whitespace_pattern":" "}}}`, ".whitespace_pattern"},
+		{"constraint_typo", constraint + `"_backed":null}}}`, "unsupported sampling_params.structured_outputs field"},
+		{"skip_clone_type", `{"token_ids":[1],"sampling_params":{"skip_clone":1}}`, "skip_clone must be a boolean"},
+		{"skip_cache_type", `{"token_ids":[1],"sampling_params":{"skip_reading_prefix_cache":"true"}}`, "skip_reading_prefix_cache must be a boolean"},
+		{"render_typo", `{"token_ids":[1],"token_offset":null}`, "unsupported request field"},
+		{"sampling_typo", `{"token_ids":[1],"sampling_params":{"skip_clon":true}}`, "unsupported sampling_params field"},
 		{
 			name:    "malformed JSON",
 			body:    `{"model":`,

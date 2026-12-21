@@ -1234,6 +1234,21 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
 `allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+`sampling_params.stream_interval` maps to `GenerateRequest.stream_interval` and must be a positive
+32-bit unsigned integer. An omitted or null interval leaves the worker default in effect.
+For vLLM render bodies, `reasoning_ended` and `reasoning_parser_kwargs.chat_template_kwargs`
+set the engine reasoning gate. Template arguments always use `Struct` (field 2).
+Numbers have the same float64 precision as on vLLM v0.35.0, so large integers may lose precision.
+
+`sampling_params.extra_args` accepts an object or null. The coordinator removes router-owned
+fields and maps cache settings to `kv`. It leaves `GenerateRequest.extra_args_json` (field 21)
+unset if the object is empty or no custom entries remain after filtering.
+Forwarding custom entries requires a gRPC worker newer than v0.35.0.
+Workers running v0.35.0 ignore field 21 without error.
+
+The coordinator uses the first nonempty `cache_salt` from `sampling_params.vllm_xargs`,
+the top level, then `sampling_params.extra_args`. Workers bypass the prefix cache if
+`sampling_params.skip_reading_prefix_cache` or any `bypass_prefix_cache` flag is true.
 Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
 
 With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
