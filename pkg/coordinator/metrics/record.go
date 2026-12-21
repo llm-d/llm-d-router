@@ -234,3 +234,9 @@ func IncMirrorInflight() {
 func DecMirrorInflight() {
 	mirrorInflight.WithLabelValues().Dec()
 }
+
+// IncEPPSplit increments epp_split_total for the EPP version the epp-split
+// step picked and what keyed the pick.
+func IncEPPSplit(modelName, version, source string) {
+	eppSplitTotal.WithLabelValues(boundModel(modelName), version, source).Inc()
+}

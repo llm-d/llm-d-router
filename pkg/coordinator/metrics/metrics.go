@@ -226,6 +226,7 @@ func allCollectors() []resettableCollector {
 		mirrorShadowDuration,
 		mirrorEvalEvictedTotal,
 		mirrorInflight,
+		eppSplitTotal,
 	}
 }
 

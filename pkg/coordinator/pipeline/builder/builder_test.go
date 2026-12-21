@@ -36,12 +36,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/eppsplit"
 )
 
 func TestValidatePipeline(t *testing.T) {
 	render := config.StepConfig{Type: steps.RenderStepName}
 	decode := config.StepConfig{Type: steps.DecodeStepName}
 	broker := config.StepConfig{Type: asyncbroker.StepName}
+	split := config.StepConfig{Type: eppsplit.StepName}
 	forward := map[string]any{steps.ParamForwardPromptTokenIDs: true}
 	forwardDecode := config.StepConfig{Type: steps.DecodeStepName, Params: forward}
 	forwardCondDecode := config.StepConfig{Type: steps.ConditionalDecodeStepName, Params: forward}
@@ -171,6 +173,16 @@ func TestValidatePipeline(t *testing.T) {
 		{
 			name:    "async-broker after another step is rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{decode, broker}},
+			wantErr: true,
+		},
+		{
+			name:    "epp_split_after_async_broker_is_accepted",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{broker, split, decode}},
+			wantErr: false,
+		},
+		{
+			name:    "epp_split_after_a_gateway_step_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{render, split, decode}},
 			wantErr: true,
 		},
 		{

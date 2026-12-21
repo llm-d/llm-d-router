@@ -1240,6 +1240,7 @@ adds load, so use a small value.
 | `type` | Purpose | Key params |
 | :---- | :---- | :---- |
 | `async-broker` | Optional, first when enabled. Bridge to the [llm-d-async](https://github.com/llm-d/llm-d-async) broker: requests carrying the mode header are labeled and passed through (`passthrough`) or queued (`enqueue`, `wait`); requests without it are untouched. Also registers `GET/DELETE /v1/requests/{id}` on the listener. Full doc: [coordinator_async_broker.md](coordinator_async_broker.md). | `redis_url` (required), `routes`, `objectives`, `quota`, `wait_cap_seconds` |
+| `epp-split` | Optional, first (or right after `async-broker`). Picks the EPP version of a request, sticky per session, and sets `x-llm-d-epp-version` on every gateway hop so the gateway routes all phases to one EPP version. See [EPP rollout](#epp-rollout-epp-split). | `percent`, `routes`, `default`, `header`, `session_headers` |
 | `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. Required ahead of `render` when chat completions, Responses or Messages requests can carry media; `render` rejects such requests if media has not been registered by this step. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
 | `render` | Tokenize via the render service; populate `TokenIDs` and each entry's hash/placeholder/kwargs from the per-modality `mm_hashes` / `mm_placeholders` / `kwargs_data` maps. | `address` (required), `timeout`, `max_total_tokens`, `max_total_placeholder_tokens`, `mm_payload` |
 | `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
@@ -1251,6 +1252,47 @@ adds load, so use a small value.
 Parameter semantics and defaults are documented inline in
 [config/coordinator/coordinator.yaml](../config/coordinator/coordinator.yaml). The wire formats each step
 produces are in [communication.md](communication.md).
+
+#### EPP rollout (`epp-split`)
+
+Sends a share of conversations to a canary EPP, to compare it with the current EPP on live traffic and roll it
+back. The step picks a version once per request and sets a version header on every gateway hop, so
+prefill and decode reach the same EPP. It gives control over:
+
+- Which tenants go to the canary.
+- What percent of everyone else goes to it.
+
+Sessions keep their version, so their KV cache stays warm.
+
+```yaml
+- type: epp-split                   # first step, or right after async-broker
+  params:
+    routes:
+    - to: canary                    # canary EPP version
+      header: x-llm-d-inference-fairness-id   # default
+      values: [team-a, team-b]      # these tenants go to the canary
+    percent:
+      canary: 5                     # optional: 5% of everyone else
+    header: x-llm-d-epp-version     # default: the header Envoy routes on
+```
+
+- Version names are free text. Everything not routed or covered by `percent` goes to `default` (`stable`).
+- `routes`: a request whose `header` value is in `values` goes to `to`; the first match wins.
+- `percent`: a fixed share per version, summing to at most 100. No `percent`: everyone goes to `default`.
+- A session keeps its version by `session_headers` (default `x-session-id`), else by its conversation up to the
+  first user message. gRPC and stateful Responses requests need a session header.
+- A caller can pick its route by setting `routes[].header`: set or strip that header at the gateway.
+- Not for looser shared limits or pool-wide effects such as KV balance. For new vLLM versions, use the
+  rollout screener.
+- Change or roll back the split (percent 0) by editing `coordinator.yaml` and restarting the Coordinator.
+
+Gateway and canary EPPs:
+
+- Envoy already routes each hop on `x-llm-d-epp-profile` (prefill or decode). On the listener the Coordinator
+  calls (not the client listener), add canary routes that also match the version header, ahead of the stable
+  routes. A version without a route reaches stable.
+- Put the canary EPPs in the stable EPPs' `k8s-peer-discovery` selector, with admission limits no looser
+  than stable's.
 
 ### Adding a step to the pipeline
 

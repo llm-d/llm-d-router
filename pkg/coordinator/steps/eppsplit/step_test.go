@@ -1,0 +1,326 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package eppsplit
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+)
+
+func newStep(t *testing.T, params map[string]any) *Step {
+	t.Helper()
+	step, err := New(nil, params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return step.(*Step)
+}
+
+func chatRequest(headers map[string]string, messages ...map[string]any) *pipeline.RequestContext {
+	h := http.Header{}
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	items := make([]any, len(messages))
+	for i, m := range messages {
+		items[i] = m
+	}
+	raw, _ := json.Marshal(map[string]any{"model": "m", "messages": items})
+	// Decode as the server does: messages stay json.RawMessage.
+	body, err := reqcommon.DecodeRequestBody(raw, map[string]struct{}{reqcommon.FieldModel: {}, reqcommon.FieldStream: {}})
+	if err != nil {
+		panic(err)
+	}
+	return &pipeline.RequestContext{
+		OriginalPath:    reqcommon.PathChatCompletions,
+		OriginalHeaders: h,
+		Model:           "m",
+		Body:            body,
+	}
+}
+
+func msg(role, content string) map[string]any {
+	return map[string]any{"role": role, "content": content}
+}
+
+func versionOf(t *testing.T, step *Step, reqCtx *pipeline.RequestContext) string {
+	t.Helper()
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	return reqCtx.OriginalHeaders.Get(DefaultHeader)
+}
+
+// The version picked once reaches the gateway on every hop, replacing a value
+// the client sent, so prefill and decode reach the same EPP.
+func TestEveryGatewayHopCarriesThePickedVersion(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		mu.Lock()
+		got[phase] = r.Header.Get(DefaultHeader)
+		mu.Unlock()
+		if phase == gateway.PhasePrefill {
+			_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{"block_id": "b"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "ok"}}},
+		})
+	}))
+	defer gw.Close()
+	client := gateway.New(config.GatewayConfig{Address: gw.URL})
+
+	split := newStep(t, map[string]any{"percent": map[string]any{"canary": 100}})
+	prefill, err := steps.NewPrefillStep(client, map[string]any{steps.ParamKVConnector: kv.NIXL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode, err := steps.NewDecodeStep(client, map[string]any{steps.ParamKVConnector: kv.NIXL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := chatRequest(map[string]string{DefaultHeader: "stable"}, msg("user", "hi"))
+	reqCtx.ResponseWriter = httptest.NewRecorder()
+	if err := pipeline.New([]pipeline.Step{split, prefill, decode}).Execute(t.Context(), reqCtx); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	want := map[string]string{gateway.PhasePrefill: "canary", gateway.PhaseDecode: "canary"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("version per hop = %v, want %v", got, want)
+	}
+}
+
+// Raising the percent only moves sessions onto canary: a session already
+// there stays, and the share follows the percent.
+func TestSessionsStayOnVersionWhileRamping(t *testing.T) {
+	const sessions = 4000
+	pick := func(percent float64) map[int]bool {
+		step := newStep(t, map[string]any{"percent": map[string]any{"canary": percent}})
+		out := map[int]bool{}
+		for i := range sessions {
+			headers := map[string]string{reqcommon.SessionIDHeaderKey: fmt.Sprintf("s-%d", i)}
+			first := versionOf(t, step, chatRequest(headers, msg("user", "a")))
+			// A later turn with another body keeps the session's version.
+			if again := versionOf(t, step, chatRequest(headers, msg("user", "b"), msg("assistant", "c"), msg("user", "d"))); again != first {
+				t.Fatalf("session %d moved from %q to %q", i, first, again)
+			}
+			out[i] = first == "canary"
+		}
+		return out
+	}
+	at10, at30 := pick(10), pick(30)
+	n10, n30 := 0, 0
+	for i := range sessions {
+		if at10[i] {
+			n10++
+			if !at30[i] {
+				t.Fatalf("session %d left canary when the percent rose", i)
+			}
+		}
+		if at30[i] {
+			n30++
+		}
+	}
+	for _, c := range []struct{ got, percent int }{{n10, 10}, {n30, 30}} {
+		if share := 100 * c.got / sessions; share < c.percent-3 || share > c.percent+3 {
+			t.Errorf("canary share %d%%, want about %d%%", share, c.percent)
+		}
+	}
+}
+
+func TestNewRejectsInvalidSplit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		params map[string]any
+		want   string
+	}{
+		"percents_over_100": {map[string]any{"percent": map[string]any{"a": 60, "b": 50}}, "more than 100"},
+		"route_without_to":  {map[string]any{"routes": []any{map[string]any{"values": []any{"x"}}}}, "routes[0].to"},
+		"unknown_field":     {map[string]any{"percents": map[string]any{"a": 1}}, "unknown field"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := New(nil, tc.params)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("New error = %v, want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func rawRequest(t *testing.T, headers map[string]string, path, body string) *pipeline.RequestContext {
+	t.Helper()
+	h := http.Header{}
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	parsed, err := reqcommon.DecodeRequestBody([]byte(body), map[string]struct{}{reqcommon.FieldModel: {}, reqcommon.FieldStream: {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &pipeline.RequestContext{OriginalPath: path, OriginalHeaders: h, Model: "m", Body: parsed}
+}
+
+// Every API keys a conversation on its turns up to the first user message,
+// so a later turn gets the first turn's key and another conversation does not.
+func TestConversationKeyPerAPI(t *testing.T) {
+	for name, tc := range map[string]struct{ first, later, other string }{
+		"chat_completions": {
+			`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"task 1"}]}`,
+			`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"task 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"task 2"}]}`,
+		},
+		"anthropic_messages": {
+			`{"model":"m","system":"s","messages":[{"role":"user","content":[{"type":"text","text":"task 1"}]}]}`,
+			`{"model":"m","system":"s","messages":[{"role":"user","content":[{"type":"text","text":"task 1"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","system":"s","messages":[{"role":"user","content":[{"type":"text","text":"task 2"}]}]}`,
+		},
+		"responses_string_then_items": {
+			`{"model":"m","instructions":"s","input":"task 1"}`,
+			`{"model":"m","instructions":"s","input":[{"role":"user","content":"task 1"},{"type":"message","role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","instructions":"s","input":"task 2"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key := func(body string) uint64 {
+				k, ok := conversationKey(rawRequest(t, nil, "", body).Body)
+				if !ok {
+					t.Fatalf("no conversation key for %s", body)
+				}
+				return k
+			}
+			if key(tc.first) != key(tc.later) {
+				t.Fatal("a later turn got another key than the first turn")
+			}
+			if key(tc.first) == key(tc.other) {
+				t.Fatal("two conversations got the same key")
+			}
+		})
+	}
+	// Stateful Responses requests carry no history: they need a session header.
+	for _, body := range []string{
+		`{"model":"m","previous_response_id":"resp_1","input":"next step"}`,
+		`{"model":"m","conversation":"conv_1","input":"next step"}`,
+	} {
+		if _, ok := conversationKey(rawRequest(t, nil, "", body).Body); ok {
+			t.Fatalf("%s got a conversation key", body)
+		}
+	}
+}
+
+// epp_split_total names what decided each pick.
+func TestPickSourceIsCounted(t *testing.T) {
+	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+	step := newStep(t, map[string]any{
+		"percent": map[string]any{"canary": 50},
+		"routes":  []any{map[string]any{"values": []any{"team-dev"}, "to": "canary"}},
+	})
+	// canary at 0% leaves one version with a share: no key is needed.
+	single := newStep(t, map[string]any{"percent": map[string]any{"canary": 0}})
+	versionOf(t, step, chatRequest(map[string]string{metadata.FlowFairnessIDKey: "team-dev"}, msg("user", "q")))
+	versionOf(t, step, chatRequest(map[string]string{reqcommon.SessionIDHeaderKey: "s"}, msg("user", "q")))
+	versionOf(t, step, chatRequest(nil, msg("user", "q")))
+	versionOf(t, step, rawRequest(t, nil, "", `{"model":"m","prompt":"no turns"}`))
+	versionOf(t, single, chatRequest(nil, msg("user", "q")))
+	got := map[string]float64{}
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != "llm_d_coordinator_epp_split_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "source" {
+					got[l.GetValue()] += m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	want := map[string]float64{sourceRoute: 1, sourceSession: 1, sourcePrefix: 1, sourceRandom: 1, sourceSingle: 1}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("picks by source = %v, want %v", got, want)
+	}
+}
+
+// Routes win over percent, on the fairness ID by default (also under its
+// deprecated name) or on a configured header, case-insensitively.
+func TestRouteMatching(t *testing.T) {
+	fairness := newStep(t, map[string]any{
+		"percent": map[string]any{"canary": 0},
+		"routes":  []any{map[string]any{"values": []any{"team-dev"}, "to": "canary"}},
+	})
+	custom := newStep(t, map[string]any{"routes": []any{map[string]any{"header": "X-Team", "values": []any{"a"}, "to": "canary"}}})
+	for name, tc := range map[string]struct {
+		step    *Step
+		headers map[string]string
+		want    string
+	}{
+		"fairness_id":            {fairness, map[string]string{metadata.FlowFairnessIDKey: "team-dev"}, "canary"},
+		"deprecated_fairness_id": {fairness, map[string]string{metadata.OldFlowFairnessIDKey: "team-dev"}, "canary"},
+		"other_tenant":           {fairness, map[string]string{metadata.FlowFairnessIDKey: "team-x"}, DefaultVersion},
+		"custom_header":          {custom, map[string]string{"x-team": "a"}, "canary"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if v := versionOf(t, tc.step, chatRequest(tc.headers, msg("user", "q"))); v != tc.want {
+				t.Fatalf("version = %q, want %q", v, tc.want)
+			}
+		})
+	}
+}
+
+// Version names and the header are free: the hops carry what the split names.
+func TestCustomVersionNamesAndHeader(t *testing.T) {
+	step := newStep(t, map[string]any{"header": "X-EPP-Release", "default": "v1", "percent": map[string]any{"v2": 100}})
+	reqCtx := chatRequest(map[string]string{DefaultHeader: "stable"}, msg("user", "q"))
+	if err := step.Execute(t.Context(), reqCtx); err != nil {
+		t.Fatal(err)
+	}
+	headers := reqCtx.ForwardedHeaders()
+	if headers["x-epp-release"] != "v2" {
+		t.Fatalf("x-epp-release = %q, want v2", headers["x-epp-release"])
+	}
+	if headers[DefaultHeader] != "stable" {
+		t.Fatalf("%s = %q: the step must not touch the default header when another is configured", DefaultHeader, headers[DefaultHeader])
+	}
+}
+
+// With no percent and no routes there is no split: every request goes to
+// default, with no key needed.
+func TestNoSplitSendsAllToDefault(t *testing.T) {
+	step := newStep(t, map[string]any{})
+	if version, source := step.state.pick(chatRequest(nil, msg("user", "q"))); version != DefaultVersion || source != sourceSingle {
+		t.Fatalf("pick = %q by %q, want %q by %q", version, source, DefaultVersion, sourceSingle)
+	}
+}
