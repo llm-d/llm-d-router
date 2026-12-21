@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-21
+
+* **Update**: Mined maintainer review threads and issues from `2026-12-07` through `2026-12-21` (407 pull requests, 1722 public review items, 137 issues, 437 issue comments). Refined 3 Stage-1 rules ([Client JSON passthrough, Content-Length, and Connection upgrade](rules/external_wire_and_engine_contracts.md#client-json-passthrough-content-length-and-connection-upgrade), [Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures](rules/governance_and_compatibility_policy.md#plugin-alpha-beta-and-stable-graduation-and-frozen-v1-fixtures), [Unmerged upstream engine contracts and versioned GIE CRDs](rules/governance_and_compatibility_policy.md#unmerged-upstream-engine-contracts-and-versioned-gie-crds)) and reinforced 2 (21 rules total). Graduated [Deprecate and remove sidecar chunked decode](decisions/sidecar_chunked_decode_removal.md) from `open_questions/` to `decisions/` (`#4607`), added [Gateway retry policy owns Coordinator HTTP prefill retries](decisions/gateway_owns_coordinator_http_prefill_retries.md) (40 decisions total), updated [Design proposal storage in repository vs issues](open_questions/design_proposals_location.md) (15 open questions total), advanced [`provenance.json`](provenance.json) watermarks (`mined_through_pr` `3691`, `mined_through_issue` `5662`, `mined_through_date` `2026-12-21`), and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
 ## 2026-12-20
 
 * **Update**: Routed `pkg/epp/proxy/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/handlers/**` when adding the in-process proxy adapter over `engine.Session` (`#5559`).

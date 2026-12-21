@@ -1,14 +1,14 @@
 {
   "corpus": {
     "window_start": "2026-04-26",
-    "window_end": "2026-12-07",
-    "pull_requests": 2785,
-    "maintainer_pr_items": 9495,
-    "issues": 1357,
-    "maintainer_issue_items": 2207,
-    "mined_through_pr": 3587,
-    "mined_through_issue": 5035,
-    "mined_through_date": "2026-12-07"
+    "window_end": "2026-12-21",
+    "pull_requests": 3192,
+    "maintainer_pr_items": 11028,
+    "issues": 1494,
+    "maintainer_issue_items": 2315,
+    "mined_through_pr": 3691,
+    "mined_through_issue": 5662,
+    "mined_through_date": "2026-12-21"
   },
   "sections": {
     "external_wire_and_engine_contracts": {
@@ -73,26 +73,26 @@
         "pkg/coordinator/server/**",
         "pkg/sidecar/proxy/**"
       ],
-      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, and forwarding Accept-Encoding breaks router decoding.",
-      "observed_prs": 59,
+      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, forwarding Accept-Encoding breaks router decoding, and gating gRPC handling on content-type alone lets grpcio-served calls without a gRPC content-type bypass method allowlists.",
+      "observed_prs": 61,
       "examples": [
+        {
+          "id": "pr-5158-r4977697927",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5158#discussion_r4977697927",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-18T13:00:30Z"
+        },
+        {
+          "id": "pr-4804-r4840767819",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4804#discussion_r4840767819",
+          "author": "human:roytman",
+          "last_modified": "2026-12-08T14:38:43Z"
+        },
         {
           "id": "pr-4988-r4816345199",
           "url": "https://github.com/llm-d/llm-d-router/pull/4988#discussion_r4816345199",
           "author": "human:nilig",
           "last_modified": "2026-12-07T14:50:44Z"
-        },
-        {
-          "id": "pr-4928-rev-6220996514",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4928#pullrequestreview-6220996514",
-          "author": "human:roytman",
-          "last_modified": "2026-12-07T12:13:29Z"
-        },
-        {
-          "id": "pr-4508-r4691940170",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4508#discussion_r4691940170",
-          "author": "human:ahg-g",
-          "last_modified": "2026-11-25T19:38:53Z"
         }
       ],
       "decisions": [
@@ -371,26 +371,26 @@
         "pkg/epp/framework/plugins/**",
         "test/testdata/plugins/**"
       ],
-      "consequence": "Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.",
-      "observed_prs": 18,
+      "consequence": "Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, adding methods to Beta interfaces breaks existing implementations, and demanding Alpha for sibling parsers causes false-positive review friction.",
+      "observed_prs": 22,
       "examples": [
         {
-          "id": "pr-4298-r4785852877",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877",
+          "id": "pr-5199-r4988551105",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5199#discussion_r4988551105",
           "author": "human:ahg-g",
-          "last_modified": "2026-12-03T14:04:40Z"
+          "last_modified": "2026-12-19T15:27:29Z"
         },
         {
-          "id": "issue-2059-ic-7336991308",
-          "url": "https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308",
-          "author": "human:MicheleCampi",
-          "last_modified": "2026-12-02T06:25:06Z"
+          "id": "pr-5155-r4890241412",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5155#discussion_r4890241412",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-11T15:58:56Z"
         },
         {
-          "id": "pr-905-ic-4351689606",
-          "url": "https://github.com/llm-d/llm-d-router/pull/905#issuecomment-4351689606",
+          "id": "pr-5055-r4842737438",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5055#discussion_r4842737438",
           "author": "human:elevran",
-          "last_modified": "2026-04-30T10:29:29Z"
+          "last_modified": "2026-12-10T18:43:59Z"
         }
       ],
       "decisions": [
@@ -421,8 +421,14 @@
         "pkg/sidecar/**"
       ],
       "consequence": "Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge.",
-      "observed_prs": 26,
+      "observed_prs": 27,
       "examples": [
+        {
+          "id": "issue-4831-ic-7657913608",
+          "url": "https://github.com/llm-d/llm-d-router/issues/4831#issuecomment-7657913608",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-12T19:00:21Z"
+        },
         {
           "id": "issue-4828-ic-7488601113",
           "url": "https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113",
@@ -434,12 +440,6 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567",
           "author": "human:vMaroon",
           "last_modified": "2026-11-26T07:25:18Z"
-        },
-        {
-          "id": "pr-1035-r3244818645",
-          "url": "https://github.com/llm-d/llm-d-router/pull/1035#discussion_r3244818645",
-          "author": "human:zetxqx",
-          "last_modified": "2026-05-14T23:08:33Z"
         }
       ],
       "open_question": {
@@ -683,8 +683,14 @@
         "pkg/sidecar/proxy/**"
       ],
       "consequence": "Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external HTTP/gRPC entries enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
-      "observed_prs": 48,
+      "observed_prs": 49,
       "examples": [
+        {
+          "id": "pr-5463-r4961638589",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5463#discussion_r4961638589",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-17T11:48:23Z"
+        },
         {
           "id": "pr-4843-rev-6197035412",
           "url": "https://github.com/llm-d/llm-d-router/pull/4843#pullrequestreview-6197035412",
@@ -696,12 +702,6 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/4347#discussion_r4767381289",
           "author": "human:ahg-g",
           "last_modified": "2026-12-02T09:28:26Z"
-        },
-        {
-          "id": "pr-4533-r4761230301",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4533#discussion_r4761230301",
-          "author": "human:vMaroon",
-          "last_modified": "2026-12-02T09:17:09Z"
         }
       ],
       "open_question": {
@@ -773,8 +773,14 @@
         "pkg/epp/flowcontrol/**"
       ],
       "consequence": "Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.",
-      "observed_prs": 11,
+      "observed_prs": 12,
       "examples": [
+        {
+          "id": "pr-5320-r4935029259",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5320#discussion_r4935029259",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-18T03:47:58Z"
+        },
         {
           "id": "pr-4711-r4732628607",
           "url": "https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607",
@@ -786,12 +792,6 @@
           "url": "https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470",
           "author": "human:liu-cong",
           "last_modified": "2026-11-18T15:12:25Z"
-        },
-        {
-          "id": "pr-4185-rev-5872510390",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4185#pullrequestreview-5872510390",
-          "author": "human:blacksoxx",
-          "last_modified": "2026-11-12T10:03:18Z"
         }
       ]
     },

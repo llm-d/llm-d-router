@@ -24,15 +24,15 @@ When parsing or rewriting usage and `stream_options`: sum Anthropic `/v1/message
 
 ### Client JSON passthrough, Content-Length, and Connection upgrade
 
-When decoding JSON or forwarding headers: unmarshal only inspected keys (keep `kv_transfer_params` raw), reject undecodable bodies mentioning stripped keys and non-bool `stream` (Python accepts BOM/UTF-16 and coerces `stream`), update `Content-Length`/`GetBody` on rewrite, scan `Connection` for `upgrade`, and drop `Accept-Encoding` when decoding.
+When decoding JSON or forwarding headers: unmarshal only inspected keys (keep `kv_transfer_params` raw), reject undecodable bodies mentioning stripped keys and non-bool `stream` (Python accepts BOM/UTF-16 and coerces `stream`), update `Content-Length`/`GetBody` on rewrite, scan `Connection` for `upgrade`, drop `Accept-Encoding` when decoding, and match gRPC on `te: trailers` too (`grpcio` skips `content-type`).
 
-- **Why it matters:** Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, and forwarding Accept-Encoding breaks router decoding.
+- **Why it matters:** Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, forwarding Accept-Encoding breaks router decoding, and gating gRPC handling on content-type alone lets grpcio-served calls without a gRPC content-type bypass method allowlists.
 - **Settled decision:** [Opt-in backend request priority rewrite via PriorityRewriter interface](review/decisions/opt_in_backend_priority_rewrite.md).
-- **Examples:** Observed in 59 PRs: [#4988](https://github.com/llm-d/llm-d-router/pull/4988#discussion_r4816345199), [#4928](https://github.com/llm-d/llm-d-router/pull/4928#pullrequestreview-6220996514), [#4508](https://github.com/llm-d/llm-d-router/pull/4508#discussion_r4691940170)
+- **Examples:** Observed in 61 PRs: [#5158](https://github.com/llm-d/llm-d-router/pull/5158#discussion_r4977697927), [#4804](https://github.com/llm-d/llm-d-router/pull/4804#discussion_r4840767819), [#4988](https://github.com/llm-d/llm-d-router/pull/4988#discussion_r4816345199)
 
 ### Native engine render passthrough and stateful Responses rejection
 
-When integrating APIs or `/v1/responses`: forward raw payloads to engine `/render` and keep response envelopes in the engine. Reject `/v1/responses` `previous_response_id`, `conversation`, `background`, and `file_id` (no external hydration); allow `store: true`.
+When integrating APIs or `/v1/responses`: forward raw payloads to engine `/render` and keep response envelopes in the engine. Reject `/v1/responses` `previous_response_id`, `conversation`, `background`, and `file_id`; allow `store: true`.
 
 - **Why it matters:** Router-side prompt or response-envelope translation drifts from backend templates, ignoring background/file_id or delegating external hydration violates the stateless router boundary, and rejecting store: true breaks stateless clients.
 - **Reviewers accept:** Interim translation while an engine lacks `/render` ([#1896](https://github.com/llm-d/llm-d-router/pull/1896#issuecomment-4924616643), [#1896](https://github.com/llm-d/llm-d-router/pull/1896#pullrequestreview-4657668118)).
@@ -47,7 +47,7 @@ When building P/D transfer params: set required keys (vLLM NIXL: `remote_request
 
 ### ZMQ KV-events sequence gaps and worker epoch resets
 
-When consuming ZMQ KV-events: purge stale entries before snapshot load on epoch resets (`seq < lastSeq`) or active replay/snapshot recovery; keep pod state on unrecovered forward gaps (`seq > lastSeq && seq-lastSeq > 1`). Skip unknown msgpack tags per event with a signal.
+When consuming ZMQ KV-events: purge stale entries before snapshot load on epoch resets (`seq < lastSeq`) or active replay/snapshot recovery; keep pod state on unrecovered forward gaps (`seq-lastSeq > 1`). Skip unknown msgpack tags per event with a signal.
 
 - **Why it matters:** Purging on unrecovered forward PUB/SUB gaps wipes warm prefix indexes and shared consumers, lastSeq+1 overflows uint64, failing to purge before snapshot load leaves stale blocks if snapshot fails, and dropping whole batches on unknown msgpack tags breaks forward compatibility.
 - **Settled decision:** [DataLayer extractor validation and typed KV-event consumer registration](review/decisions/datalayer_validation_and_typed_kv_event_consumers.md).
@@ -101,7 +101,7 @@ When keying per-endpoint maps, prefix indexes, ZMQ sockets, allowlists, or DP ro
 When adding Prometheus `*Vec` labels or buckets: wrap caller-controlled values (`model_name`, `fairness_id`) in `BoundedLabel` everywhere, `Pin` known constants at init, skip `GaugeVec` writes on overflow, avoid per-pod `GaugeVec` labels, delete removed series, and cap buckets.
 
 - **Why it matters:** Unpinned constants collapse into other under cap exhaustion, GaugeVec overflow corrupts shared other gauges, and per-pod GaugeVec labels churn remote TSDB indexes across rollouts even with DeleteLabelValues.
-- **Examples:** Observed in 11 PRs: [#4711](https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607), [#3694](https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470), [#4185](https://github.com/llm-d/llm-d-router/pull/4185#pullrequestreview-5872510390)
+- **Examples:** Observed in 12 PRs: [#5320](https://github.com/llm-d/llm-d-router/pull/5320#discussion_r4935029259), [#4711](https://github.com/llm-d/llm-d-router/pull/4711#discussion_r4732628607), [#3694](https://github.com/llm-d/llm-d-router/pull/3694#discussion_r4395951470)
 
 ### No locks held across network calls
 
@@ -125,25 +125,25 @@ When adding, renaming, or removing CLI flags, config API versions, fields, plugi
 
 ### Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
 
-When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/`: start plugins at `Alpha`, keep unsettled fields out of `apix/config/v1/`, hold `Beta` for two minors (defer no-op params), promote replacements before switching defaults, and freeze `Stable` fixtures. Require [graduation artifacts](review/decisions/plugin_graduation_tiers.md) in `test/testdata/plugins/beta_maturity.yaml` for non-grandfathered `Beta` registrations (including direct-to-`Beta` parsers) and regression-free micro-benchmarks on plugin edits.
+When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/`: start plugins at `Alpha`, keep unsettled fields out of `apix/config/v1/`, hold `Beta` for two minors (defer no-op params, add optional interfaces), promote replacements before switching defaults, and freeze `Stable` fixtures. Require [graduation artifacts](review/decisions/plugin_graduation_tiers.md) in `test/testdata/plugins/beta_maturity.yaml` for non-grandfathered `Beta` registrations (including direct-to-`Beta` parsers) and regression-free micro-benchmarks on plugin edits.
 
-- **Why it matters:** Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.
-- **Reviewers accept:** Parameterless or sibling parsers registered directly at `Beta` matching `Beta` parsers or default charts (still requires `beta_maturity.yaml`) ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
+- **Why it matters:** Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, adding methods to Beta interfaces breaks existing implementations, and demanding Alpha for sibling parsers causes false-positive review friction.
+- **Reviewers accept:** Parameterless or sibling parsers registered directly at `Beta` matching `Beta` parsers or default charts ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
 - **Settled decision:** [Plugin graduation path across Alpha, Beta, and Stable tiers](review/decisions/plugin_graduation_tiers.md).
-- **Examples:** Observed in 18 PRs: [#4298](https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877), [#2059](https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308), [#905](https://github.com/llm-d/llm-d-router/pull/905#issuecomment-4351689606)
+- **Examples:** Observed in 22 PRs: [#5199](https://github.com/llm-d/llm-d-router/pull/5199#discussion_r4988551105), [#5155](https://github.com/llm-d/llm-d-router/pull/5155#discussion_r4890241412), [#5055](https://github.com/llm-d/llm-d-router/pull/5055#discussion_r4842737438)
 
 ### Unmerged upstream engine contracts and versioned GIE CRDs
 
-When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts, and consume versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
+When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts (no interim knobs), and consume versioned GIE CRDs/protos without vendoring (except local-dev `test/e2e/artifacts/components/crds-istio`).
 
 - **Why it matters:** Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge.
 - **Settled decisions:** [Remote buf generation without vendoring upstream engine proto trees](review/decisions/remote_buf_proto_generation_without_vendoring.md), [vLLM Coord-Text-Tok Loopback frontend over dropped StageRPC UDS path](review/decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md).
 - **Open question:** Whether unmodified upstream CRDs used by tests are fetched from GitHub on every run ([#1482](https://github.com/llm-d/llm-d-router/pull/1482#issuecomment-4633716490)) or cached in the repository to avoid rate-limited fetch failures ([#1482](https://github.com/llm-d/llm-d-router/pull/1482#issuecomment-4661288603)) ([details](review/open_questions/upstream_test_crd_caching.md)).
-- **Examples:** Observed in 26 PRs: [#4828](https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113), [#4566](https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567), [#1035](https://github.com/llm-d/llm-d-router/pull/1035#discussion_r3244818645)
+- **Examples:** Observed in 27 PRs: [#4831](https://github.com/llm-d/llm-d-router/issues/4831#issuecomment-7657913608), [#4828](https://github.com/llm-d/llm-d-router/issues/4828#issuecomment-7488601113), [#4566](https://github.com/llm-d/llm-d-router/pull/4566#pullrequestreview-6070012567)
 
 ### Helm charts in config/charts/ and local Kustomize in test/e2e/artifacts/
 
-When changing deployment manifests or flags under `config/charts/` or `test/e2e/artifacts/`: ship end-user deployment surfaces solely via `config/charts/` Helm charts and structured config, keeping `test/e2e/artifacts/` Kustomize for local kind and E2E only.
+When changing deployment manifests or flags under `config/charts/` or `test/e2e/artifacts/`: ship end-user deployments solely via `config/charts/` Helm charts and structured config; `test/e2e/artifacts/` Kustomize is for local kind and E2E only.
 
 - **Why it matters:** Shipping production flags only in test/e2e/artifacts/ Kustomize overlays leaves Helm chart installations missing supported configuration.
 - **Reviewers accept:** Updating `test/e2e/artifacts/` Kustomize manifests for local kind and E2E suites ([Helm charts for end-user releases and test/e2e/artifacts Kustomize manifests for local kind and E2E](review/decisions/helm_release_charts_with_dev_kustomize_manifests.md), [#1177](https://github.com/llm-d/llm-d-router/issues/1177#issuecomment-4478503514), [#2048](https://github.com/llm-d/llm-d-router/pull/2048#discussion_r3596786577)).
@@ -193,4 +193,4 @@ When adding internal headers or sanitizing P/D fields: prefix EPP-to-sidecar hea
 - **Why it matters:** Leaving SGLang bootstrap_* or prompt_token_ids unsanitized at external HTTP/gRPC entries enables SSRF or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.
 - **Reviewers accept:** Preserving `x-data-parallel-rank` at Coordinator ingress and forwarding caller lineage headers ([#3818](https://github.com/llm-d/llm-d-router/pull/3818#discussion_r4690879408), [#3939](https://github.com/llm-d/llm-d-router/pull/3939#discussion_r4476464970)).
 - **Open question:** Whether session affinity should be carried by a standard `Set-Cookie` response ([#28](https://github.com/llm-d/llm-d-router/issues/28)) or by a request header such as `x-session-token` ([#600](https://github.com/llm-d/llm-d-router/pull/600#discussion_r3156539950)) ([details](review/open_questions/session_affinity_cookie_vs_header.md)).
-- **Examples:** Observed in 48 PRs: [#4843](https://github.com/llm-d/llm-d-router/pull/4843#pullrequestreview-6197035412), [#4347](https://github.com/llm-d/llm-d-router/pull/4347#discussion_r4767381289), [#4533](https://github.com/llm-d/llm-d-router/pull/4533#discussion_r4761230301)
+- **Examples:** Observed in 49 PRs: [#5463](https://github.com/llm-d/llm-d-router/pull/5463#discussion_r4961638589), [#4843](https://github.com/llm-d/llm-d-router/pull/4843#pullrequestreview-6197035412), [#4347](https://github.com/llm-d/llm-d-router/pull/4347#discussion_r4767381289)
