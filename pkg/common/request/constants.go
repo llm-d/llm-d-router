@@ -26,6 +26,9 @@ const (
 	// trace a request belongs to, inbound and on the forwarded request, and back
 	// to the client when the EPP is configured to return it.
 	TraceparentHeaderKey = "traceparent"
+	// SessionIDHeaderKey names a client's session, the default sticky key of
+	// session affinity and of the coordinator epp-split step.
+	SessionIDHeaderKey = "x-session-id"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
