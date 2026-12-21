@@ -72,20 +72,19 @@ func ECCompatFilterPluginFactory(name string, rawParameters *json.Decoder, _ plu
 			return nil, fmt.Errorf("failed to parse %s plugin config: %w", ECCompatFilterPluginType, err)
 		}
 	}
-	f := NewECCompatFilter(params)
-	if name != "" {
-		f.typedName.Name = name
-	}
-	return f, nil
+	return NewECCompatFilter(name, params), nil
 }
 
-// NewECCompatFilter returns an ec-compat-filter.
-func NewECCompatFilter(params ECCompatFilterParameters) *ECCompatFilter {
+// NewECCompatFilter returns an ec-compat-filter. An empty name selects the plugin type.
+func NewECCompatFilter(name string, params ECCompatFilterParameters) *ECCompatFilter {
+	if name == "" {
+		name = ECCompatFilterPluginType
+	}
 	if params.CompatAttributeKey == "" {
 		params.CompatAttributeKey = DefaultECCompatAttributeKey
 	}
 	return &ECCompatFilter{
-		typedName: plugin.TypedName{Type: ECCompatFilterPluginType, Name: ECCompatFilterPluginType},
+		typedName: plugin.TypedName{Type: ECCompatFilterPluginType, Name: name},
 		dataKey:   attrcompat.DataKey(params.CompatAttributeKey, params.CompatProducerName),
 	}
 }

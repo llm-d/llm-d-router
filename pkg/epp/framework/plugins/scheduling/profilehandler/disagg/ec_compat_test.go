@@ -42,19 +42,18 @@ func ecEndpoint(key plugin.DataKey, name, role, compatKey string, accepts ...str
 }
 
 func TestECCompatFilter(t *testing.T) {
-	key := defaultECKey
-	encodeK1 := ecEndpoint(key, "e-k1", bylabel.RoleEncode, "k1")
-	encodeK2 := ecEndpoint(key, "e-k2", bylabel.RoleEncode, "k2")
-	encodeK3 := ecEndpoint(key, "e-k3", bylabel.RoleEncode, "k3")
-	encodeUnkeyed := ecEndpoint(key, "e-unkeyed", bylabel.RoleEncode, "")
+	encodeK1 := ecEndpoint(defaultECKey, "e-k1", bylabel.RoleEncode, "k1")
+	encodeK2 := ecEndpoint(defaultECKey, "e-k2", bylabel.RoleEncode, "k2")
+	encodeK3 := ecEndpoint(defaultECKey, "e-k3", bylabel.RoleEncode, "k3")
+	encodeUnkeyed := ecEndpoint(defaultECKey, "e-unkeyed", bylabel.RoleEncode, "")
 	encodeNoAttribute := kvEndpoint("e-no-attribute", bylabel.RoleEncode, "", nil)
-	prefillK1 := ecEndpoint(key, "p-k1", bylabel.RolePrefill, "k1")
-	prefillK2 := ecEndpoint(key, "p-k2", bylabel.RolePrefill, "k2")
-	prefillK3AcceptsK1 := ecEndpoint(key, "p-k3", bylabel.RolePrefill, "k3", "k1")
-	prefillK1AcceptsK2 := ecEndpoint(key, "p-k1-k2", bylabel.RolePrefill, "k1", "k2")
-	prefillUnkeyed := ecEndpoint(key, "p-unkeyed", bylabel.RolePrefill, "")
+	prefillK1 := ecEndpoint(defaultECKey, "p-k1", bylabel.RolePrefill, "k1")
+	prefillK2 := ecEndpoint(defaultECKey, "p-k2", bylabel.RolePrefill, "k2")
+	prefillK3AcceptsK1 := ecEndpoint(defaultECKey, "p-k3", bylabel.RolePrefill, "k3", "k1")
+	prefillK1AcceptsK2 := ecEndpoint(defaultECKey, "p-k1-k2", bylabel.RolePrefill, "k1", "k2")
+	prefillUnkeyed := ecEndpoint(defaultECKey, "p-unkeyed", bylabel.RolePrefill, "")
 	prefillNoAttribute := kvEndpoint("p-no-attribute", bylabel.RolePrefill, "", nil)
-	decodeK1AcceptsK3 := ecEndpoint(key, "d-k1", bylabel.RoleDecode, "k1", "k3")
+	decodeK1AcceptsK3 := ecEndpoint(defaultECKey, "d-k1", bylabel.RoleDecode, "k1", "k3")
 
 	tests := []struct {
 		name       string
@@ -76,7 +75,7 @@ func TestECCompatFilter(t *testing.T) {
 		},
 		{
 			name:       "accepted_key_of_the_encode_endpoint_is_not_an_approval",
-			peer:       ECPeer{Endpoints: []scheduling.Endpoint{ecEndpoint(key, "e-k1-k2", bylabel.RoleEncode, "k1", "k2")}, Encoder: true},
+			peer:       ECPeer{Endpoints: []scheduling.Endpoint{ecEndpoint(defaultECKey, "e-k1-k2", bylabel.RoleEncode, "k1", "k2")}, Encoder: true},
 			candidates: []scheduling.Endpoint{prefillK2},
 			want:       []scheduling.Endpoint{},
 		},
@@ -107,7 +106,7 @@ func TestECCompatFilter(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := NewECCompatFilter(ECCompatFilterParameters{})
+			f := NewECCompatFilter("", ECCompatFilterParameters{})
 			request := &scheduling.InferenceRequest{}
 			request.PutAttribute(ECPeerAttributeKey, tt.peer)
 			assert.Equal(t, tt.want, f.Filter(context.Background(), request, tt.candidates))
@@ -121,7 +120,7 @@ func TestECCompatFilterReadsTheNamedAttribute(t *testing.T) {
 		producer  = "labels"
 	)
 	named := attrcompat.DataKey(attribute, producer)
-	f := NewECCompatFilter(ECCompatFilterParameters{CompatAttributeKey: attribute, CompatProducerName: producer})
+	f := NewECCompatFilter("", ECCompatFilterParameters{CompatAttributeKey: attribute, CompatProducerName: producer})
 	request := &scheduling.InferenceRequest{}
 	request.PutAttribute(ECPeerAttributeKey, ECPeer{
 		Endpoints: []scheduling.Endpoint{ecEndpoint(named, "e-k1", bylabel.RoleEncode, "k1")},
@@ -137,7 +136,7 @@ func TestECCompatFilterReadsTheNamedAttribute(t *testing.T) {
 }
 
 func TestECCompatFilterWithoutPublishedEndpoints(t *testing.T) {
-	f := NewECCompatFilter(ECCompatFilterParameters{})
+	f := NewECCompatFilter("", ECCompatFilterParameters{})
 	candidates := []scheduling.Endpoint{
 		ecEndpoint(defaultECKey, "p-k1", bylabel.RolePrefill, "k1"),
 		ecEndpoint(defaultECKey, "p-unkeyed", bylabel.RolePrefill, ""),

@@ -519,44 +519,33 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 }
 
 // publishECPeer publishes the endpoints that the candidates of the next profile
-// exchange encoder cache with. It writes the attribute for every profile it is
-// called for, so the value published for one profile does not reach the next.
+// exchange encoder cache with. The prefill pick reads the encoder cache when a
+// prefill stage runs, and the decode pick reads it otherwise. The published
+// value is empty when the next profile takes no part in the transfer, or when
+// the other side is not picked yet. The attribute is written on every call, so
+// the value published for one profile does not reach the next.
 func (h *Handler) publishECPeer(next string, request *scheduling.InferenceRequest,
 	profiles map[string]scheduling.SchedulerProfile, profileResults map[string]*scheduling.ProfileRunResult,
 ) {
-	request.PutAttribute(ECPeerAttributeKey, h.ecPeer(next, request, profiles, profileResults))
-}
-
-// ecPeer returns the endpoints that the candidates of the next profile exchange
-// encoder cache with. The prefill pick reads the encoder cache when a prefill
-// stage runs, and the decode pick reads it otherwise. The result is empty when
-// the next profile takes no part in the transfer, or when the other side is
-// not picked yet.
-func (h *Handler) ecPeer(next string, request *scheduling.InferenceRequest,
-	profiles map[string]scheduling.SchedulerProfile, profileResults map[string]*scheduling.ProfileRunResult,
-) ECPeer {
+	var peer ECPeer
 	prefillEps := pickedEndpoints(profileResults[h.prefillProfile])
-	switch next {
-	case h.encodeProfile:
+	switch {
+	case next == h.encodeProfile:
 		if len(prefillEps) > 0 {
-			return ECPeer{Endpoints: prefillEps[:1]}
+			peer = ECPeer{Endpoints: prefillEps[:1]}
+			break
 		}
 		// Decode-first: the prefill stage is decided after encode. The decode
 		// pick is the reader only when that stage cannot run for the request.
 		if decodeEps := pickedEndpoints(profileResults[h.decodeProfile]); len(decodeEps) > 0 && !h.prefillCanRun(request, profiles) {
-			return ECPeer{Endpoints: decodeEps[:1]}
+			peer = ECPeer{Endpoints: decodeEps[:1]}
 		}
-	case h.decodeProfile:
-		if len(prefillEps) > 0 {
-			break
-		}
-		fallthrough
-	case h.prefillProfile:
+	case next == h.prefillProfile, next == h.decodeProfile && len(prefillEps) == 0:
 		if encodeEps := pickedEndpoints(profileResults[h.encodeProfile]); len(encodeEps) > 0 {
-			return ECPeer{Endpoints: encodeEps, Encoder: true}
+			peer = ECPeer{Endpoints: encodeEps, Encoder: true}
 		}
 	}
-	return ECPeer{}
+	request.PutAttribute(ECPeerAttributeKey, peer)
 }
 
 // prefillCanRun reports whether the prefill stage of decode-first mode can run

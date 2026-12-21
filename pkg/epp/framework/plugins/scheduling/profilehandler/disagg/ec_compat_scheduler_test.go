@@ -100,7 +100,7 @@ func pickedName(t *testing.T, res *fwksched.SchedulingResult, profile string) st
 // prefill profile, whose pick reads the encoder cache.
 func ecCompatEPDScheduler(ctx context.Context, t *testing.T) *scheduling.Scheduler {
 	t.Helper()
-	filter := disagg.NewECCompatFilter(disagg.ECCompatFilterParameters{})
+	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{})
 	pdDecider, err := disagg.AlwaysDisaggPDDeciderPluginFactory("pd", nil, nil)
 	require.NoError(t, err)
 	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode,
@@ -144,7 +144,7 @@ func TestECCompatScheduleNoCompatiblePrefill(t *testing.T) {
 // reads the encoder cache, with ec-compat-filter in the encode profile.
 func TestECCompatScheduleEncodeDecode(t *testing.T) {
 	ctx := utils.NewTestContext(t)
-	filter := disagg.NewECCompatFilter(disagg.ECCompatFilterParameters{})
+	filter := disagg.NewECCompatFilter("", disagg.ECCompatFilterParameters{})
 	handler := disagg.NewDisaggProfileHandler(decode, prefill, encode, nil, disagg.NewAlwaysDisaggEncodeDecider())
 	scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
 		decode: ecCompatSchedProfile(ctx, bylabel.NewDecodeRole()),
