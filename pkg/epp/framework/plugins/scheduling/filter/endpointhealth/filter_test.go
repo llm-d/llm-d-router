@@ -509,7 +509,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
-				maxEjectionPercent:       100,
+				maxEjectionPercent:       10,
 				stallMinRequests:         2,
 			},
 		},
@@ -541,7 +541,7 @@ func TestFactory(t *testing.T) {
 				pollFailureDuration:  10 * time.Second,
 				responseFailureCodes: map[int]struct{}{502: {}, 503: {}},
 				maxEjectionDuration:  5 * time.Minute,
-				maxEjectionPercent:   100,
+				maxEjectionPercent:   10,
 				stallMinRequests:     2,
 			},
 		},
@@ -554,7 +554,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes: map[int]struct{}{},
 				ejectionDuration:     30 * time.Second,
 				maxEjectionDuration:  5 * time.Minute,
-				maxEjectionPercent:   100,
+				maxEjectionPercent:   10,
 				stallDuration:        5 * time.Second,
 				stallMinRequests:     2,
 			},
@@ -570,7 +570,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
-				maxEjectionPercent:       100,
+				maxEjectionPercent:       10,
 			},
 		},
 		{name: "malformed", params: `{"pollFailureThreshold": "three"}`, wantErr: "failed to parse"},
@@ -1297,8 +1297,11 @@ func TestOneCallerCannotEjectMostOfThePool(t *testing.T) {
 		return names(f.Filter(context.Background(), nil, candidates))
 	}
 
-	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(100)})
 	require.Equal(t, []string{"c"}, failAAndB(f), "without a cap two of three endpoints are ejected")
+
+	f, _ = newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	require.Equal(t, []string{"b", "c"}, failAAndB(f), "the default of 10% of three endpoints caps the ejections at one")
 
 	f, clock := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(50)})
 	require.Equal(t, []string{"b", "c"}, failAAndB(f), "50% of three endpoints caps the ejections at one")
