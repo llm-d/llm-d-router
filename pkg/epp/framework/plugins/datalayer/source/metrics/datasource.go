@@ -191,38 +191,17 @@ func defaultDataSourceConfigParams() *metricsDatasourceParams {
 	}
 }
 
-var textParsers = sync.Pool{New: func() any {
-	return &pooledTextParser{parser: expfmt.NewTextParser(model.LegacyValidation)}
-}}
-
-// The parser can adopt a caller's bufio.Reader and retain its largest token.
-// Reading through the wrapper gives it a private buffer and tracks input size.
-type pooledTextParser struct {
-	parser expfmt.TextParser
-	input  io.Reader
-	size   int
-}
-
-func (p *pooledTextParser) Read(b []byte) (int, error) {
-	if p.input == nil {
-		return 0, io.EOF
-	}
-	n, err := p.input.Read(b)
-	p.size += n
-	return n, err
-}
+var parserReaders = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
 
 func parseMetrics(data io.Reader) (PrometheusMetricMap, error) {
-	p := textParsers.Get().(*pooledTextParser)
-	p.input, p.size = data, 0
-	families, err := p.parser.TextToMetricFamilies(p)
-	if err == nil && p.size <= maxPooledBufferBytes {
-		// An empty parse detaches the family map before the parser goes idle.
-		p.input = nil
-		_, _ = p.parser.TextToMetricFamilies(p)
-		textParsers.Put(p)
-	}
-	return families, err
+	br := parserReaders.Get().(*bufio.Reader)
+	br.Reset(data)
+	defer func() {
+		br.Reset(nil)
+		parserReaders.Put(br)
+	}()
+	parser := expfmt.NewTextParser(model.LegacyValidation)
+	return parser.TextToMetricFamilies(br)
 }
 
 // FamilyReader is implemented by extractors that can name the metric families they read.
