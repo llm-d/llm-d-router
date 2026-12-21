@@ -573,9 +573,9 @@ Coordinator integration uses small, localized hooks. Most of these hooks merged 
 3. **Trace span placement (merged in [PR #5581](https://github.com/llm-d/llm-d-router/pull/5581)).** In remote-gateway mode, `otelhttp.NewTransport` wraps the Envoy transport. In `cmd/router`, `gateway.NewWithRoundTripper` uses `rt` directly with no `otelhttp.NewTransport` wrapper. Instead, `otelhttp.NewTransport` wraps the inner pod transport inside `proxy.RoundTripper`. Each worker call then records one outbound client span with the target pod address.
 4. **Synthetic base URL.** `cmd/router` passes a synthetic base URL such as `http://epp.local` to `gateway.NewWithRoundTripper`. Both `newPassthroughHandler` (`pkg/coordinator/server/passthrough.go`) and `newDecodeProxyRequest` (`pkg/coordinator/steps/decode_proxy.go`) parse `BaseURL()`. `proxy.RoundTripper` then rewrites `req.URL.Scheme` and `req.URL.Host` to the selected pod.
 5. **Readiness check (merged in [PR #5583](https://github.com/llm-d/llm-d-router/pull/5583)).** `server.WithReadinessCheck` registers `engine.Ready` on `/readyz` (Section 7.1).
-6. **No-op KV connector (`kv-none`, merged in [PR #5575](https://github.com/llm-d/llm-d-router/pull/5575)).** `kv-none` lives in `pkg/coordinator/connectors/kv/none.go`. Its `PrepareDecodeKVParams` returns an empty map, so a decode call carries no remote-prefill flag. This lets non-disaggregated deployments run `steps: [render, decode]` (tokenize once).
+6. **No-op KV connector (`kv-none`, merged in [PR #5575](https://github.com/llm-d/llm-d-router/pull/5575)).** `kv-none` lives in `pkg/coordinator/connectors/kv/none.go`. Its `PrepareDecodeKVParams` returns `do_remote_decode: false` and `do_remote_prefill: false`, so a decode call requests no remote prefill. This lets non-disaggregated deployments run `steps: [render, decode]` (tokenize once).
    - `kv-shared-storage`, the default connector, sets `do_remote_prefill: true` on every decode request.
-   - `kv-nixl` and `kv-offloading` also return an empty map when no prefill ran. The proposal does not reuse them, because their names describe a transfer that this deployment does not have.
+   - `kv-nixl` and `kv-offloading` return an empty map when no prefill ran. The proposal does not reuse them, because their names describe a transfer that this deployment does not have.
    - The `decode` step can send the rendered token IDs (`forward_prompt_token_ids`), as in a disaggregated deployment.
 7. **Pure-passthrough mode (`steps: []`, merged in [PR #5583](https://github.com/llm-d/llm-d-router/pull/5583) and [PR #5655](https://github.com/llm-d/llm-d-router/pull/5655)).** When `pipeline.steps` is empty, `server.New` registers no inference route and no gRPC route. All non-probe traffic then reaches `passthroughHandler`, `proxy.RoundTripper`, and `engine.Session`.
    - `passthroughHandler` canonicalizes the path of every request and preserves literal paths that need no cleanup, replacing Envoy `normalize_path` in front.
@@ -747,6 +747,7 @@ backend: # transport to worker pods. cmd/router rejects a gateway block.
 pipeline:
   kv_connector: kv-nixl
   steps:
+    - type: replace-media-urls # required before render for requests that can carry media
     - type: render
       params:
         address: http://vllm-render.default.svc:8000 # external render Service on main; Loopback sidecar replaces it under PR #3992
@@ -760,10 +761,10 @@ epp: # maps YAML keys onto engine.Config
   pool_name: vllm-pool
   config_file: /etc/llm-d/epp-config.yaml # EndpointPickerConfig
   allow_experimental_plugins: true # the E/P/D plugins have Alpha stability
-  # request_body_memory_limit: "256MiB" # optional quantity string or byte count; unset uses GOMEMLIMIT/16 or 256 MiB
+  # request_body_memory_limit: "256Mi" # optional quantity string or byte count; unset uses GOMEMLIMIT/16 or 256 MiB
 ```
 
-The `server` block holds the settings of the binary, and the `backend` block holds the pod transport. The `epp` block maps YAML keys onto `engine.Config` fields (Section 5.1). Size keys such as `epp.request_body_memory_limit` accept a Kubernetes resource quantity string (such as `"256MiB"`) or a plain byte count. `cmd/router` parses those values with `resource.ParseQuantity` into `engine.Config.RequestBodyMemoryLimit` (`int64`), matching `cmd/epp` `--request-body-memory-limit`. `cmd/router` starts from `engine.DefaultConfig()`, so omitting `epp.request_body_memory_limit` or leaving it empty maps to `engine.DefaultRequestBodyMemoryLimit()` (`GOMEMLIMIT/16` or `256 MiB`). By contrast, `server.max_request_body_size` keeps Coordinator's integer megabytes unit (default `64`, meaning `64 MiB`). The example E/P/D layout needs `allow_experimental_plugins`, because `disaggregatedset-rollout-screener`, `header-profile-handler`, and `p2p-syncer` have Alpha stability.
+The `server` block holds the settings of the binary, and the `backend` block holds the pod transport. The `epp` block maps YAML keys onto `engine.Config` fields (Section 5.1). Size keys such as `epp.request_body_memory_limit` accept a Kubernetes resource quantity string (such as `"256Mi"`) or a plain byte count. `cmd/router` parses those values with `resource.ParseQuantity` into `engine.Config.RequestBodyMemoryLimit` (`int64`), matching `cmd/epp` `--request-body-memory-limit`. `cmd/router` starts from `engine.DefaultConfig()`, so omitting `epp.request_body_memory_limit` or leaving it empty maps to `engine.DefaultRequestBodyMemoryLimit()` (`GOMEMLIMIT/16` or `256 MiB`). By contrast, `server.max_request_body_size` keeps Coordinator's integer megabytes unit (default `64`, meaning `64 MiB`). The example E/P/D layout needs `allow_experimental_plugins`, because `disaggregatedset-rollout-screener`, `header-profile-handler`, and `p2p-syncer` have Alpha stability.
 
 The HTTP `render` step calls `params.address` directly through its own `http.Client`, not through `gateway.Client`. On `upstream/main`, that address targets a separate render Service (such as `vllm-render`). Under the tokenize-once north star ([PR #3992](https://github.com/llm-d/llm-d-router/pull/3992)), a pod-local Rust frontend sidecar (`vllm-rs` or `sgl-router`) in `Loopback` mode replaces that Service inside the `cmd/router` pod. That layout keeps one deployment per pool.
 
@@ -778,8 +779,8 @@ The same `cmd/router` binary supports three single-pool deployment modes through
 
 | Mode | `pipeline.steps` | `kv_connector` | Behavior |
 |---|---|---|---|
-| **Disaggregated E/P/D** | `[render, conditional-decode, encode, prefill, decode]` | `kv-nixl`, `kv-sglang`, `kv-offloading`, or `kv-shared-storage` | Each phase call routes through `header-profile-handler`. The engine admits each call. |
-| **Non-disaggregated + tokenize once** | `[render, decode]` (optional `replace-media-urls`) | `kv-none` | `decode` sends the request to a worker with no remote-prefill flag. It can send the rendered token IDs. |
+| **Disaggregated E/P/D** | `[replace-media-urls, render, conditional-decode, encode, prefill, decode]` | `kv-nixl`, `kv-sglang`, `kv-offloading`, or `kv-shared-storage` | Each phase call routes through `header-profile-handler`. The engine admits each call. |
+| **Non-disaggregated + tokenize once** | `[render, decode]` (optional `replace-media-urls`) | `kv-none` | `decode` sends the request to a worker with `do_remote_prefill: false`. It can send the rendered token IDs. |
 | **Non-disaggregated pure proxy** | `[]` | omitted | All non-probe traffic flows through `passthroughHandler` to `proxy.RoundTripper` and `engine.Session`. The engine removes router-owned fields from client bodies. |
 
 ### Alternatives Considered
