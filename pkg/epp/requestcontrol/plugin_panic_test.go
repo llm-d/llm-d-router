@@ -82,7 +82,7 @@ func (p *panicPlugin) PreRequest(context.Context, *fwksched.InferenceRequest, *f
 }
 
 func (p *panicPlugin) RequestAbandoned(context.Context, *fwksched.InferenceRequest) {
-	p.hook(requestAbandonedExtensionPoint)
+	p.hook(fwkrh.RequestAbandonedExtensionPoint)
 }
 
 func (p *panicPlugin) ResponseHeader(context.Context, *fwksched.InferenceRequest, *fwkrh.Response, *fwkdl.EndpointMetadata) {
@@ -156,7 +156,7 @@ func TestDirector_PluginPanicFailsRequest(t *testing.T) {
 				}
 				assert.Equal(t, want, plugin.calls[hook.extensionPoint], hook.name)
 			}
-			assert.Equal(t, 1, plugin.calls[requestAbandonedExtensionPoint])
+			assert.Equal(t, 1, plugin.calls[fwkrh.RequestAbandonedExtensionPoint])
 
 			plugin.panicIn = ""
 			require.NoError(t, handlePanicTestRequest(ctx, t, director))
@@ -169,14 +169,14 @@ func TestDirector_PluginPanicFailsRequest(t *testing.T) {
 func TestDirector_RequestAbandonedPanic(t *testing.T) {
 	metrics.Register()
 	metrics.Reset()
-	boom, other := newPanicPlugin("boom", requestAbandonedExtensionPoint), newPanicPlugin("other", "")
+	boom, other := newPanicPlugin("boom", fwkrh.RequestAbandonedExtensionPoint), newPanicPlugin("other", "")
 	denied := errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "shed"}
 	director, ctx := newSinglePodDirectorWith(t, &mockScheduler{}, NewConfig().
 		WithRequestHeaderPlugins(boom, other).WithAdmissionPlugins(newMockAdmissionPlugin("deny", denied)))
 
 	require.Equal(t, denied, handlePanicTestRequest(ctx, t, director))
-	assert.Equal(t, 1, other.calls[requestAbandonedExtensionPoint])
-	requirePluginPanics(t, map[string]float64{requestAbandonedExtensionPoint: 1})
+	assert.Equal(t, 1, other.calls[fwkrh.RequestAbandonedExtensionPoint])
+	requirePluginPanics(t, map[string]float64{fwkrh.RequestAbandonedExtensionPoint: 1})
 }
 
 type immediateHeaderPanicPlugin struct{ *panicPlugin }

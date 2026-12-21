@@ -321,6 +321,9 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		RequestSizeBytes:  reqCtx.RequestSize,
 		ReceivedTimestamp: reqCtx.RequestReceivedTimestamp,
 	}
+	// Flow control can still write attributes from a fairness pick after a
+	// queued request is rejected, concurrently with RequestAbandoned scoping.
+	reqCtx.SchedulingRequest.InitializeAttributeStore()
 
 	// The served priority is bound before admission, after the RequestHeader phase and the
 	// resolved band, which may change it.
@@ -1933,9 +1936,12 @@ func (d *Director) withImmediateResponseHeaders(ctx context.Context, reqCtx *Req
 // releaseProducerState calls RequestAbandoned on every DataProducer and RequestHeaderProcessor
 // that implements it. A plugin registered at both is called twice, which RequestAbandoned allows.
 func (d *Director) releaseProducerState(ctx context.Context, request *fwksched.InferenceRequest) {
+	logger := log.FromContext(ctx)
 	release := func(p fwkplugin.Plugin) {
 		if abandoner, ok := p.(fwkrh.RequestAbandoned); ok {
-			callRequestAbandoned(ctx, p, abandoner, request)
+			// Violations dropped: RequestAbandoned has no error return.
+			scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.RequestAbandonedExtensionPoint, p, request)
+			callRequestAbandoned(ctx, p, abandoner, scopedRequest)
 		}
 	}
 	for _, plugins := range [][]fwkrh.DataProducer{d.requestControlPlugins.requestHandlingDataProducers, d.requestControlPlugins.dataProducerPlugins} {

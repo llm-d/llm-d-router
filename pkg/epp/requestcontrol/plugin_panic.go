@@ -31,10 +31,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-// requestAbandonedExtensionPoint labels the panics of RequestAbandoned, which
-// is an optional method of other hooks and no extension point of its own.
-const requestAbandonedExtensionPoint = "RequestAbandoned"
-
 // recoverHook is deferred around one plugin hook call. A panic in the hook is
 // logged with its stack and counted in plugin_panics_total. A hook that decides
 // on the request passes err, which then fails the request: to skip the plugin
@@ -114,6 +110,6 @@ func callResponseBody(ctx context.Context, plugin fwkrh.ResponseBodyProcessor, s
 
 func callRequestAbandoned(ctx context.Context, plugin fwkplugin.Plugin, abandoner fwkrh.RequestAbandoned,
 	request *fwksched.InferenceRequest) {
-	defer recoverHook(ctx, requestAbandonedExtensionPoint, plugin, nil)
+	defer recoverHook(ctx, fwkrh.RequestAbandonedExtensionPoint, plugin, nil)
 	abandoner.RequestAbandoned(ctx, request)
 }
