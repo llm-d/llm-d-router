@@ -33,8 +33,11 @@ current_chart="$root/config/charts/llm-d-router-standalone"
 # and SBOMs only. The previous release's chart therefore comes from its git tag.
 # Release tags are cut on release branches and are not ancestors of main, so
 # git describe cannot reach them.
+# awk drains stdin and exits 0 with no match, so a shallow clone reaches the
+# message below instead of exiting at this assignment, and a long tag list does
+# not close the pipe early and fail git with SIGPIPE.
 release_tag="${PREVIOUS_RELEASE:-$(git -C "$root" tag --list 'v*' --sort=-v:refname |
-    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)}"
+    awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')}"
 [[ -n "$release_tag" ]] || { echo "No release tag found; set PREVIOUS_RELEASE" >&2; exit 1; }
 previous_image="${PREVIOUS_EPP_IMAGE:-ghcr.io/llm-d/llm-d-router-endpoint-picker:$release_tag}"
 
@@ -102,18 +105,17 @@ helm dependency build --skip-refresh "$current_chart"
 "${kubectl[@]}" create namespace "$namespace"
 namespace_created=true
 
-# The two backends are the model servers the EPP picks between. The client is
-# not one of them: it dials the EPP Service from inside the cluster so that
-# requests survive the EPP pod replacement an upgrade performs, which a
-# port-forward bound to one EPP pod would not.
-for pod in blue green; do
-    "${kubectl[@]}" run "$pod" --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
-        --labels="app=upgrade-backend,backend=$pod" --port=8000 \
-        -- netexec --http-port=8000
-done
+# blue is the model server behind the pool, and answers /hostname with its own
+# name so a reply proves the backend served the request rather than the proxy
+# synthesizing one. The client is not in the pool: it dials the EPP Service from
+# inside the cluster so requests survive the EPP pod replacement an upgrade
+# performs, which a port-forward bound to one EPP pod would not.
+"${kubectl[@]}" run blue --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+    --labels="app=upgrade-backend,backend=blue" --port=8000 \
+    -- netexec --http-port=8000
 "${kubectl[@]}" run client --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
     --labels="app=upgrade-client" --port=8000 -- netexec --http-port=8000
-"${kubectl[@]}" wait pod/blue pod/green pod/client \
+"${kubectl[@]}" wait pod/blue pod/client \
     --for=condition=Ready --timeout="${timeout}s"
 
 # install_release renders one shared values block against the given chart and
@@ -140,10 +142,11 @@ router:
   modelServers:
     matchLabels:
       app: upgrade-backend
-  # router.epp.lifecycle and router.proxy.lifecycle are deliberately left at
-  # the chart default, which is a five second preStop sleep giving endpoint
-  # removal time to propagate before SIGTERM. Setting them to {} removes that
-  # sleep, and the dropped request count is what it buys.
+  # haMode all-active leaves the EPP Deployment on the chart's RollingUpdate
+  # strategy with maxUnavailable 0 and maxSurge 1, so a replacement pod is Ready
+  # before any running pod leaves the Service. That is what the dropped count
+  # measures: overriding deploymentStrategy to Recreate takes every replica down
+  # at once and the same run drops roughly half its requests.
   epp:
     replicas: 2
     haMode: all-active
@@ -162,14 +165,9 @@ router:
         - type: passthrough-parser
         - type: single-profile-handler
         - type: max-score-picker
-        - type: label-selector-filter
-          name: blue-filter
-          parameters:
-            matchLabels: {backend: blue}
       schedulingProfiles:
         - name: default
           plugins:
-            - pluginRef: blue-filter
             - pluginRef: max-score-picker
   proxy:
     failOpen: false
@@ -244,14 +242,22 @@ assert_serving() {
 
 # traffic records one line per request so the caller can count what the upgrade
 # dropped. netexec reports a failed dial in an "errors" field and still exits 0.
+# A served request has to name blue, the only backend in the pool. netexec
+# reports the inner status in its JSON body and still answers 200, so a proxy
+# 404 or 503 reaches this check as a non-empty, error-free response; requiring
+# the backend's own name is what rejects it. Failures keep the body and curl's
+# stderr, so a drop in CI carries its cause.
 traffic() {
     local response
     while :; do
         response="$(dial)" || response=
-        if [[ -n "$response" && "$response" != *errors* ]]; then
+        if [[ "$response" == *'"blue"'* && "$response" != *errors* ]]; then
             echo ok >>"$work/traffic.log"
         else
             echo fail >>"$work/traffic.log"
+            printf 'response=%q curl_err=%q\n' "$response" \
+                "$(cat "$work/request.log" 2>/dev/null || true)" \
+                >>"$work/traffic-failures.log"
         fi
         sleep "$interval"
     done
@@ -262,10 +268,10 @@ count_traffic() {
 }
 
 # report_traffic prints what the phase served and fails if any request was
-# dropped. The chart's default preStop sleep holds the EPP in the Service until
-# endpoint removal propagates, so a request sent during a replacement is served
-# by a replica that is still reachable. Dropping one means that sleep, the
-# update strategy, or the drain stopped covering the replacement.
+# dropped. A surge replacement keeps a Ready replica in the Service for the
+# whole rollout, so every request has somewhere to land. Dropping one means the
+# update strategy, the drain, or endpoint propagation stopped covering the
+# replacement.
 report_traffic() {
     local phase=$1 served dropped
     served="$(count_traffic ok)"
@@ -277,6 +283,34 @@ report_traffic() {
     fi
     if [[ "$dropped" -ne 0 ]]; then
         echo "$phase dropped $dropped of $((served + dropped)) requests" >&2
+        cat "$work/traffic-failures.log" >&2 2>/dev/null || true
+        return 1
+    fi
+}
+
+# assert_replaced fails unless both snapshots hold two EPP pods that never
+# restarted and share no pod UID. Comparing the snapshots as text passes when a
+# rollout replaced one replica of the two, and when a pod restarted in place
+# without being replaced at all.
+assert_replaced() {
+    local phase=$1 before=$2 after=$3 snapshot count restarted shared
+    for snapshot in "$before" "$after"; do
+        count="$(awk 'NF { n++ } END { print n + 0 }' <<<"$snapshot")"
+        if [[ "$count" -ne 2 ]]; then
+            echo "$phase: expected 2 EPP pods, found $count" >&2
+            echo "$snapshot" >&2
+            return 1
+        fi
+        restarted="$(awk 'NF && $3 != 0 { print $1 " restarted " $3 " times" }' <<<"$snapshot")"
+        if [[ -n "$restarted" ]]; then
+            echo "$phase: the EPP container restarted in place: $restarted" >&2
+            return 1
+        fi
+    done
+    shared="$(awk 'NR == FNR { if (NF) uid[$2]; next } NF && $2 in uid { print $1 }' \
+        <(printf '%s\n' "$before") <(printf '%s\n' "$after"))"
+    if [[ -n "$shared" ]]; then
+        echo "$phase: EPP pod survived the rollout: $shared" >&2
         return 1
     fi
 }
@@ -290,6 +324,7 @@ assert_serving blue
 
 echo "== Upgrading to the checkout under traffic"
 : >"$work/traffic.log"
+: >"$work/traffic-failures.log"
 traffic &
 traffic_pid=$!
 install_release "$current_chart" "$EPP_IMAGE" true
@@ -297,11 +332,11 @@ stop_traffic
 upgraded_pods="$(pods)"
 report_traffic Upgrade
 assert_serving blue
-[[ "$upgraded_pods" != "$previous_pods" ]] ||
-    { echo "Upgrade across releases did not replace any EPP pod" >&2; exit 1; }
+assert_replaced Upgrade "$previous_pods" "$upgraded_pods"
 
 echo "== Rolling back to the previous release under traffic"
 : >"$work/traffic.log"
+: >"$work/traffic-failures.log"
 traffic &
 traffic_pid=$!
 helm rollback "$release" 1 --kube-context "$K8S_CONTEXT" --namespace "$namespace" \
@@ -311,7 +346,6 @@ stop_traffic
 rolled_back_pods="$(pods)"
 report_traffic Rollback
 assert_serving blue
-[[ "$rolled_back_pods" != "$upgraded_pods" ]] ||
-    { echo "Rollback did not replace any EPP pod" >&2; exit 1; }
+assert_replaced Rollback "$upgraded_pods" "$rolled_back_pods"
 
 echo "== $release_tag upgraded to the checkout and rolled back, serving at each point"
