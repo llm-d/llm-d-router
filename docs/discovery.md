@@ -704,6 +704,16 @@ dataLayer:
 
 ### 3. Start the EPP
 
+If you use `p2p-syncer`, reserve its TCP port (`parameters.port`) before
+rollout. The EPP binds the port at startup even when only
+`flowControl.crossReplica.syncerPluginRef` names the syncer or when
+`dataLayer.crossReplica.syncerPluginRef` names it but no data-layer plugins
+contribute state. This also applies in file-discovery mode, where
+[peer discovery](peer-discovery.md#consuming-the-peer-set) is inactive.
+Offline validation (`--validate-config`) checks the port number without
+binding it. An occupied port passes validation but causes the EPP to exit
+with code 1 at startup.
+
 ```bash
 epp \
   --pool-name epp \
@@ -731,6 +741,13 @@ Kubernetes object.
 
 The EPP logs `EPP starting (file discovery mode)` on startup, and
 `watching endpoints file for changes` when `watchFile` is `true`.
+
+In file-discovery mode, the gRPC health server (`--grpc-health-port`,
+default `9003`) accepts HTTP/2 keepalive pings without an active stream
+(`PermitWithoutStream: true`). Space client pings at least 10 seconds apart.
+With idle pings every 11 seconds, the connection stays ready for health
+checks without a `GOAWAY` (`too_many_pings`) on the third ping at about
+33 seconds.
 
 ### 4. Envoy config
 

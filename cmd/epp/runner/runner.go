@@ -658,14 +658,16 @@ func newHealthGRPCServer(logger logr.Logger, eng *engine.Engine, isLeader, drain
 	return srv
 }
 
-// resolveEnvDefaults populates PoolNamespace and PodName from the NAMESPACE
-// and POD_NAME environment variables when not explicitly set on opts.
+// resolveEnvDefaults fills unset engine configuration fields from the environment.
 func resolveEnvDefaults(opts *runserver.Options) {
 	if opts.PoolNamespace == "" {
 		opts.PoolNamespace = os.Getenv("NAMESPACE")
 	}
 	if opts.PodName == "" {
 		opts.PodName = os.Getenv("POD_NAME")
+	}
+	if opts.StartupConfigRevision == "" {
+		opts.StartupConfigRevision = os.Getenv("EPP_STARTUP_CONFIG_REVISION")
 	}
 }
 
