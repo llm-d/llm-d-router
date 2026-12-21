@@ -130,10 +130,9 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 	tests := []struct {
 		name      string
 		telemetry bool
-		wantHeld  bool
 	}{
 		{name: "released once the request body is forwarded"},
-		{name: "held while the tool-calling snapshot references it", telemetry: true, wantHeld: true},
+		{name: "released with a tool-calling snapshot", telemetry: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,10 +155,49 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 			for range 3 {
 				runtime.GC()
 			}
-			require.Equal(t, tt.wantHeld, data.Value() != nil, "request buffer reachable while the stream waits for the response")
+			require.Nil(t, data.Value(), "request buffer reachable while the stream waits for the response")
 			require.NoError(t, srv.finish())
 		})
 	}
+}
+
+// snapshotReaderDirector keeps the context of the first request it handles, so
+// the test can read its tool-calling snapshot later, as a tokenizer producer
+// that outlived its timeout can.
+type snapshotReaderDirector struct {
+	mockDirector
+	ctx  context.Context
+	body []byte
+}
+
+func (d *snapshotReaderDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	if d.ctx == nil {
+		d.ctx, d.body = ctx, bytes.Clone(reqCtx.Request.RawBody)
+	}
+	return reqCtx, nil
+}
+
+func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	director := &snapshotReaderDirector{}
+	server := newTestStreamingServer(engine.Dependencies{
+		Config:         engine.Config{EnableToolCallingTelemetry: true},
+		Director:       director,
+		ParserRegistry: registry,
+	})
+	first := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"first"}]}`)
+	second := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"other"}]}`)
+
+	srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
+	srv.start(t, server)
+	// A later request takes a buffer from the pool while the first stream is open.
+	next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
+	next.start(t, server)
+	require.NoError(t, next.finish())
+
+	_, ok := toolcalling.RequestSnapshotForBody(director.ctx, reqcommon.APITypeChatCompletions, director.body)
+	require.True(t, ok, "the first request's snapshot no longer matches its body")
+	require.NoError(t, srv.finish())
 }
 
 // streamingResponse returns the response headers and a first response body chunk

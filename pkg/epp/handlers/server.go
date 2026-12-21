@@ -370,13 +370,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				var decision engine.RoutingDecision
 				if buf != nil {
 					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
-					// Keep buf out of the pool while the tool-calling snapshot references inboundBody.
 					if sess.HasInboundToolSnapshot() {
+						// The tool-calling snapshot references inboundBody, and a data
+						// producer that outlived its timeout can still read it, so buf
+						// is dropped rather than pooled: it stays valid while a reader
+						// holds it and is not kept for the rest of the stream.
 						buf.Reset()
 					} else {
 						s.putBuffer(buf)
-						buf = nil
 					}
+					buf = nil
 				} else {
 					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}
