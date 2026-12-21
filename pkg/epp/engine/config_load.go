@@ -41,6 +41,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
 // RawConfigResult holds the phase-one parsed configuration, its startup copy
@@ -100,6 +101,7 @@ func loadRawConfig(ctx context.Context, cfg *Config, validateOnly bool) (*RawCon
 	}
 
 	loader.RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	loader.RegisterFeatureGate(scheduling.ShadowProfilesFeatureGate, false)
 	loader.RegisterFeatureGate(controller.HAPopulateNonLeaderDatastoreFeatureGate, true)
 
 	RegisterInTreePlugins()
@@ -374,6 +376,7 @@ func InstantiateConfig(
 	rcCfg.WithRequestStreamUsage(cfg.RequestStreamUsage)
 	rcCfg.WithBodyFieldsSanitizationPolicy(cfg.BodyFieldsSanitizationPolicy)
 	rcCfg.WithTrustedCallerAuth(cfg.TrustedCallerAuth)
+	rcCfg.WithProtectedRoutingHeaders(cfg.SchedulerConfig.ShadowTriggerHeaders()...)
 	logger.Info("loaded configuration from file/text successfully")
 
 	return cfg, handle, rcCfg, nil

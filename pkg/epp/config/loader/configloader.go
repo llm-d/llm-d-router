@@ -133,7 +133,22 @@ func InstantiateAndConfigure(
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	schedulerConfig, err := buildSchedulerConfig(rawConfig.SchedulingProfiles, rawConfig.ShadowProfiles, handle)
+	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load feature gates: %w", err)
+	}
+
+	var shadowProfiles []configapiv1.ShadowProfile
+	if featureGates[scheduling.ShadowProfilesFeatureGate] {
+		if err := validateShadowProfilePlugins(rawConfig, handle); err != nil {
+			return nil, fmt.Errorf("shadow profile validation failed: %w", err)
+		}
+		shadowProfiles = rawConfig.ShadowProfiles
+	} else if len(rawConfig.ShadowProfiles) > 0 {
+		logger.Info("WARNING: the shadowProfiles config section is set but the shadowProfiles feature gate is disabled; its settings are ignored")
+	}
+
+	schedulerConfig, err := buildSchedulerConfig(rawConfig.SchedulingProfiles, shadowProfiles, handle)
 	if err != nil {
 		return nil, fmt.Errorf("scheduler config build failed: %w", err)
 	}
@@ -146,11 +161,6 @@ func InstantiateAndConfigure(
 		logger.Info("No data sources configured; metrics collection is disabled")
 	}
 	warnStaleScrapeIntervals(handle, dataConfig, logger)
-
-	featureGates, err := loadFeatureConfig(rawConfig.FeatureGates)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load feature gates: %w", err)
-	}
 
 	var flowControlConfig *flowcontrol.Config
 	if featureGates[flowcontrol.FeatureGate] {

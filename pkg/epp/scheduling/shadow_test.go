@@ -27,8 +27,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap/zapcore"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -194,7 +199,7 @@ func TestScheduleShadowProfilesProductionInvariance(t *testing.T) {
 	scheduler := NewSchedulerWithConfig(cfg)
 
 	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
-	result, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1", "pod2"))
+	result, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, newMetricsTestEndpoints("pod1", "pod2"))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, "default", result.PrimaryProfileName)
@@ -285,7 +290,7 @@ func TestScheduleShadowProfilesTriggering(t *testing.T) {
 				TargetModel: "m1",
 				Headers:     tc.headers,
 			}
-			_, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1"))
+			_, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, newMetricsTestEndpoints("pod1"))
 			require.NoError(t, err)
 
 			wantCalls := int64(0)
@@ -321,7 +326,7 @@ func TestScheduleShadowProfilesTargetNotPickedSkips(t *testing.T) {
 	scheduler := NewSchedulerWithConfig(cfg)
 
 	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
-	_, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1"))
+	_, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, newMetricsTestEndpoints("pod1"))
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), shadowScorer.calls.Load())
 }
@@ -353,7 +358,7 @@ func TestScheduleShadowProfilesTargetDrainedStillRuns(t *testing.T) {
 	scheduler := NewSchedulerWithConfig(cfg)
 
 	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
-	_, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1"))
+	_, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, newMetricsTestEndpoints("pod1"))
 	require.Error(t, err)
 	assert.Equal(t, int64(1), shadowScorer.calls.Load())
 }
@@ -396,7 +401,7 @@ func TestScheduleShadowProfilesReadOnlyIsolation(t *testing.T) {
 	ep.Put(consumedKey, shadowCloneableStr("ep-consumed"))
 	ep.Put(producedKey, shadowCloneableStr("ep-primary-value"))
 
-	_, err := scheduler.Schedule(t.Context(), req, []fwksched.Endpoint{ep})
+	_, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, []fwksched.Endpoint{ep})
 	require.NoError(t, err)
 
 	assert.Equal(t, int64(1), shadowPlugin.filterCalls.Load())
@@ -447,7 +452,7 @@ func TestScheduleShadowProfilesNoPrimaryMetricOrTracePollution(t *testing.T) {
 	scheduler := NewSchedulerWithConfig(cfg).WithDecisionRecorder(history)
 
 	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
-	_, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1", "pod2", "pod3"))
+	_, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, newMetricsTestEndpoints("pod1", "pod2", "pod3"))
 	require.NoError(t, err)
 	assert.Equal(t, 1, shadowFilter.FilterCallCount)
 	assert.Equal(t, int64(1), shadowScorer.calls.Load())
@@ -667,6 +672,7 @@ func TestScheduleShadowProfilesConcurrentRace(t *testing.T) {
 
 	const goroutines = 8
 	const perGoroutine = 50
+	verboseCtx := logutil.NewTestLoggerIntoContext(t.Context())
 	var wg sync.WaitGroup
 	for range goroutines {
 		wg.Add(1)
@@ -674,7 +680,7 @@ func TestScheduleShadowProfilesConcurrentRace(t *testing.T) {
 			defer wg.Done()
 			for range perGoroutine {
 				req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
-				res, err := scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1", "pod2"))
+				res, err := scheduler.Schedule(verboseCtx, req, newMetricsTestEndpoints("pod1", "pod2"))
 				if err != nil || res == nil || res.PrimaryEndpoint().GetMetadata().ID.Name != "pod1" {
 					t.Errorf("unexpected schedule result: res=%v err=%v", res, err)
 					return
@@ -687,4 +693,211 @@ func TestScheduleShadowProfilesConcurrentRace(t *testing.T) {
 	assert.Equal(t, int64(goroutines*perGoroutine), alwaysScorer.calls.Load())
 	assert.Greater(t, sampledScorer.calls.Load(), int64(0))
 	assert.Less(t, sampledScorer.calls.Load(), int64(goroutines*perGoroutine))
+}
+
+func TestScheduleShadowProfilesSkippedWhenVerboseDisabled(t *testing.T) {
+	shadowScorer := &fixedScorePlugin{
+		typedName: fwkplugin.TypedName{Type: "fixed", Name: "shadow-verbose-gate"},
+		byName:    map[string]float64{"pod1": 1.0},
+	}
+	primaryProfile := NewSchedulerProfile().
+		WithName("default").
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	shadowProfile := NewSchedulerProfile().
+		WithName("cand").
+		WithScorers(NewWeightedScorer(shadowScorer, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+
+	cfg := NewSchedulerConfig(
+		single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"default": primaryProfile},
+	).WithShadowProfiles(ShadowProfile{
+		Name:          "cand",
+		TargetProfile: "default",
+		SampleRate:    1.0,
+		HeaderTrigger: "x-epp-shadow-profile",
+		Profile:       shadowProfile,
+	})
+	scheduler := NewSchedulerWithConfig(cfg)
+
+	defaultLevelLogger := zap.New(zap.Level(zapcore.Level(-1 * logutil.DEFAULT)))
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		wantCalls int64
+	}{
+		{
+			name:      "discard_logger_skips_shadow",
+			ctx:       log.IntoContext(t.Context(), logr.Discard()),
+			wantCalls: 0,
+		},
+		{
+			name:      "default_verbosity_skips_shadow",
+			ctx:       log.IntoContext(t.Context(), defaultLevelLogger),
+			wantCalls: 0,
+		},
+		{
+			name:      "verbose_verbosity_runs_shadow",
+			ctx:       logutil.NewTestLoggerIntoContext(t.Context()),
+			wantCalls: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			before := shadowScorer.calls.Load()
+			req := &fwksched.InferenceRequest{
+				RequestID:   uuid.NewString(),
+				TargetModel: "m1",
+				Headers:     map[string]string{"x-epp-shadow-profile": "cand"},
+			}
+			_, err := scheduler.Schedule(tc.ctx, req, newMetricsTestEndpoints("pod1"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCalls, shadowScorer.calls.Load()-before)
+		})
+	}
+}
+
+type tracingShadowPlugin struct {
+	typedName        fwkplugin.TypedName
+	filterSawSampled atomic.Bool
+	filterSawValid   atomic.Bool
+	scoreSawSampled  atomic.Bool
+	scoreSawValid    atomic.Bool
+	filterCalls      atomic.Int64
+	scoreCalls       atomic.Int64
+}
+
+func (p *tracingShadowPlugin) TypedName() fwkplugin.TypedName    { return p.typedName }
+func (p *tracingShadowPlugin) Category() fwksched.ScorerCategory { return fwksched.Balance }
+
+func (p *tracingShadowPlugin) Filter(ctx context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	p.filterCalls.Add(1)
+	sc := trace.SpanContextFromContext(ctx)
+	p.filterSawValid.Store(sc.IsValid())
+	p.filterSawSampled.Store(sc.IsSampled())
+	_, span := tracing.Tracer("shadow-plugin-test").Start(ctx, "shadow-plugin-filter-span")
+	span.End()
+	return endpoints
+}
+
+func (p *tracingShadowPlugin) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	p.scoreCalls.Add(1)
+	sc := trace.SpanContextFromContext(ctx)
+	p.scoreSawValid.Store(sc.IsValid())
+	p.scoreSawSampled.Store(sc.IsSampled())
+	_, span := tracing.Tracer("shadow-plugin-test").Start(ctx, "shadow-plugin-score-span")
+	span.End()
+	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
+	for _, ep := range endpoints {
+		scores[ep] = 1.0
+	}
+	return scores
+}
+
+func TestScheduleShadowProfilesClearsSampledTraceFlag(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+
+	plugin := &tracingShadowPlugin{
+		typedName: fwkplugin.TypedName{Type: "tracing-shadow", Name: "tracing-shadow"},
+	}
+	primaryProfile := NewSchedulerProfile().
+		WithName("default").
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	shadowProfile := NewSchedulerProfile().
+		WithName("cand").
+		WithFilters(plugin).
+		WithScorers(NewWeightedScorer(plugin, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+
+	cfg := NewSchedulerConfig(
+		single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"default": primaryProfile},
+	).WithShadowProfiles(ShadowProfile{
+		Name:          "cand",
+		TargetProfile: "default",
+		SampleRate:    1.0,
+		Profile:       shadowProfile,
+	})
+	scheduler := NewSchedulerWithConfig(cfg)
+
+	parentCtx, parentSpan := tracing.Tracer("test-live").Start(logutil.NewTestLoggerIntoContext(t.Context()), "live-parent-span")
+	require.True(t, trace.SpanContextFromContext(parentCtx).IsSampled(), "live parent span must be sampled")
+
+	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
+	_, err := scheduler.Schedule(parentCtx, req, newMetricsTestEndpoints("pod1"))
+	parentSpan.End()
+	require.NoError(t, err)
+
+	assert.Equal(t, int64(1), plugin.filterCalls.Load())
+	assert.Equal(t, int64(1), plugin.scoreCalls.Load())
+	assert.True(t, plugin.filterSawValid.Load())
+	assert.False(t, plugin.filterSawSampled.Load(), "shadow filter must see an unsampled parent SpanContext")
+	assert.True(t, plugin.scoreSawValid.Load())
+	assert.False(t, plugin.scoreSawSampled.Load(), "shadow scorer must see an unsampled parent SpanContext")
+
+	ended := recorder.Ended()
+	assert.Len(t, findSpans(ended, "live-parent-span"), 1)
+	assert.Empty(t, findSpans(ended, "shadow-plugin-filter-span"), "shadow plugin filter span must not attach to live trace")
+	assert.Empty(t, findSpans(ended, "shadow-plugin-score-span"), "shadow plugin scorer span must not attach to live trace")
+}
+
+func TestSchedulerConfigShadowTriggerHeaders(t *testing.T) {
+	t.Parallel()
+
+	var nilCfg *SchedulerConfig
+	assert.Nil(t, nilCfg.ShadowTriggerHeaders())
+
+	cfg := NewSchedulerConfig(single.NewSingleProfileHandler(), nil).WithShadowProfiles(
+		ShadowProfile{Name: "a", HeaderTrigger: "  X-EPP-Shadow-Profile  "},
+		ShadowProfile{Name: "b", HeaderTrigger: "x-epp-shadow-profile"},
+		ShadowProfile{Name: "c", HeaderTrigger: "   "},
+		ShadowProfile{Name: "d", HeaderTrigger: "X-Other-Trigger"},
+	)
+	assert.Equal(t, []string{"x-epp-shadow-profile", "x-other-trigger"}, cfg.ShadowTriggerHeaders())
+}
+
+type panickingShadowScorer struct {
+	typedName fwkplugin.TypedName
+}
+
+func (p *panickingShadowScorer) TypedName() fwkplugin.TypedName    { return p.typedName }
+func (p *panickingShadowScorer) Category() fwksched.ScorerCategory { return fwksched.Balance }
+func (p *panickingShadowScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, _ []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	panic("shadow scorer boom")
+}
+
+func TestScheduleShadowProfilesPanicDoesNotFailPrimary(t *testing.T) {
+	primaryScorer := &fixedScorePlugin{
+		typedName: fwkplugin.TypedName{Type: "fixed", Name: "primary-scorer"},
+		byName:    map[string]float64{"pod1": 0.9, "pod2": 0.1},
+	}
+	primaryProfile := NewSchedulerProfile().
+		WithName("default").
+		WithScorers(NewWeightedScorer(primaryScorer, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	shadowProfile := NewSchedulerProfile().
+		WithName("panicking-shadow").
+		WithScorers(NewWeightedScorer(&panickingShadowScorer{
+			typedName: fwkplugin.TypedName{Type: "panicking-shadow", Name: "panicking-shadow"},
+		}, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+
+	cfg := NewSchedulerConfig(
+		single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"default": primaryProfile},
+	).WithShadowProfiles(ShadowProfile{
+		Name:          "panicking-shadow",
+		TargetProfile: "default",
+		SampleRate:    1.0,
+		Profile:       shadowProfile,
+	})
+	scheduler := NewSchedulerWithConfig(cfg)
+
+	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "m1"}
+	result, err := scheduler.Schedule(logutil.NewTestLoggerIntoContext(t.Context()), req, newMetricsTestEndpoints("pod1", "pod2"))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "default", result.PrimaryProfileName)
+	assert.Equal(t, "pod1", result.PrimaryEndpoint().GetMetadata().ID.Name)
 }

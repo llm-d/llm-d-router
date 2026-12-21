@@ -157,9 +157,24 @@ func (p *SchedulerProfile) runWithLoggerAndTracer(ctx context.Context, logger lo
 	return p.run(ctx, logger, tracer, &scopeBuf, true, request, candidateEndpoints)
 }
 
-func (p *SchedulerProfile) runShadow(ctx context.Context, logger logr.Logger, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) *fwksched.ProfileRunResult {
-	result, _ := p.run(ctx, logger, noopTracer, scopeBuf, false, request, candidateEndpoints)
-	return result
+// runShadow evaluates the profile without recording primary metrics, traces, or
+// attribute mutations. It clears the sampled trace flag so plugin-internal spans
+// do not attach to live traces, and recovers *pluginPanic so a panicking shadow
+// plugin does not fail the primary Schedule cycle.
+func (p *SchedulerProfile) runShadow(ctx context.Context, logger logr.Logger, scopeBuf *datalayer.ScopeBuffer, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (result *fwksched.ProfileRunResult, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(*pluginPanic); !ok {
+				panic(r)
+			}
+			result, panicked = nil, true
+		}
+	}()
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+		ctx = trace.ContextWithSpanContext(ctx, sc.WithTraceFlags(sc.TraceFlags()&^trace.FlagsSampled))
+	}
+	result, _ = p.run(ctx, logger, noopTracer, scopeBuf, false, request, candidateEndpoints)
+	return result, false
 }
 
 func (p *SchedulerProfile) run(ctx context.Context, logger logr.Logger, tracer trace.Tracer, scopeBuf *datalayer.ScopeBuffer, recordMetrics bool, request *fwksched.InferenceRequest, candidateEndpoints []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {

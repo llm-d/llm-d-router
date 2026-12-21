@@ -658,14 +658,9 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 		recordedFailure = true
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
 	}
-	for _, screener := range d.requestControlPlugins.screeners {
-		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
-		if !ok {
-			continue
-		}
-		name := protected.TrustedRoutingHeaderName()
+	sanitizeHeader := func(name string) {
 		if name == "" || headers[name] == "" {
-			continue
+			return
 		}
 		if !unsanitized && auth != nil && !verifyAttempted {
 			verifyAttempted = true
@@ -688,6 +683,16 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				recordFailure(metrics.TrustedCallerAuthFailureInvalid)
 			}
 		}
+	}
+	for _, screener := range d.requestControlPlugins.screeners {
+		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
+		if !ok {
+			continue
+		}
+		sanitizeHeader(protected.TrustedRoutingHeaderName())
+	}
+	for _, name := range d.requestControlPlugins.protectedRoutingHeaders {
+		sanitizeHeader(name)
 	}
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
 		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)

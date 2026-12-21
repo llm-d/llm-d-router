@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
 // DefaultScorerWeight is the weight used for scorers referenced in the configuration without explicit weights.
@@ -203,7 +204,16 @@ func ensureSchedulingLayerWithRegistration(
 	allPlugins map[string]fwkplugin.Plugin,
 	registerDefaults bool,
 ) error {
+	featureGates, err := loadFeatureConfig(cfg.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("failed to load feature gates: %w", err)
+	}
+	shadowProfilesEnabled := featureGates[scheduling.ShadowProfilesFeatureGate]
+
 	if len(cfg.SchedulingProfiles) == 0 {
+		if len(cfg.ShadowProfiles) > 0 {
+			return errors.New("schedulingProfiles must be specified when shadowProfiles is configured")
+		}
 		defaultProfile := configapiv1.SchedulingProfile{Name: defaultProfileName}
 		// Auto-populate the default profile with all Filter, Scorer, and Picker plugins, in
 		// configuration order since filters run in profile order.
@@ -241,9 +251,11 @@ func ensureSchedulingLayerWithRegistration(
 			return err
 		}
 	}
-	for i := range cfg.ShadowProfiles {
-		if err := ensureProfilePluginDefaults(&cfg.ShadowProfiles[i].Plugins, cfg, handle, allPlugins, registerDefaults, &defaultPicker); err != nil {
-			return err
+	if shadowProfilesEnabled {
+		for i := range cfg.ShadowProfiles {
+			if err := ensureProfilePluginDefaults(&cfg.ShadowProfiles[i].Plugins, cfg, handle, allPlugins, registerDefaults, &defaultPicker); err != nil {
+				return err
+			}
 		}
 	}
 

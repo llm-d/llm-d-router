@@ -54,6 +54,7 @@ type EndpointPickerConfig struct {
 	// +optional
 	// ShadowProfiles is the list of named ShadowProfiles evaluated alongside
 	// primary SchedulingProfiles without affecting production routing.
+	// This configuration is only respected if the "shadowProfiles" FeatureGate is enabled.
 	ShadowProfiles []ShadowProfile `json:"shadowProfiles,omitempty"`
 
 	// +optional

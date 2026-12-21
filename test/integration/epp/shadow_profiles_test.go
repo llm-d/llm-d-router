@@ -19,16 +19,22 @@ package epp
 import (
 	"context"
 	"encoding/json"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -59,6 +65,8 @@ func (s shadowStringAttr) Clone() fwkdl.Cloneable { return s }
 type shadowTestProducer struct {
 	typedName fwkplugin.TypedName
 }
+
+var _ fwkrh.DataProducer = (*shadowTestProducer)(nil)
 
 func (p *shadowTestProducer) TypedName() fwkplugin.TypedName { return p.typedName }
 
@@ -122,8 +130,10 @@ func (p *shadowTestProbe) Produces() map[fwkplugin.DataKey]any {
 	}
 }
 
-func (p *shadowTestProbe) Filter(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+func (p *shadowTestProbe) Filter(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	p.filterCalls.Add(1)
+	_, span := tracing.Tracer("shadow-probe-test").Start(ctx, "shadow-probe-internal")
+	span.End()
 
 	reqVal, reqOK := request.GetAttribute(shadowPrimaryReqAttrKey)
 	request.PutAttribute(p.shadowReqKey, shadowStringAttr("shadow-written"))
@@ -189,6 +199,8 @@ type shadowTestObserver struct {
 	probeKeys []fwkplugin.DataKey
 }
 
+var _ fwkrh.PreRequest = (*shadowTestObserver)(nil)
+
 func (o *shadowTestObserver) TypedName() fwkplugin.TypedName { return o.typedName }
 
 func (o *shadowTestObserver) Consumes() fwkplugin.DataDependencies {
@@ -252,6 +264,15 @@ func gatheredHistogramCount(t *testing.T, name string, labels map[string]string)
 }
 
 func TestShadowProfiles_EndToEnd(t *testing.T) {
+	// Shadow evaluation runs only at VERBOSE verbosity.
+	eppharness.SetLogVerbosity(t, logutil.VERBOSE)
+
+	const trustedCallerSecret = "0123456789abcdef0123456789abcdef-shadow-test-key"
+	secretFile := filepath.Join(t.TempDir(), "trusted-caller-secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte(trustedCallerSecret+"\n"), 0o600))
+	signer, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte(trustedCallerSecret)}, 60*time.Second)
+	require.NoError(t, err)
+
 	fwkplugin.Register(shadowTestProducerType, fwkplugin.StabilityAlpha, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
 		return &shadowTestProducer{typedName: fwkplugin.TypedName{Type: shadowTestProducerType, Name: name}}, nil
 	})
@@ -271,6 +292,8 @@ func TestShadowProfiles_EndToEnd(t *testing.T) {
 	configText := `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates:
+  - shadowProfiles
 plugins:
   - type: passthrough-parser
   - type: mock-metrics-source
@@ -291,6 +314,8 @@ plugins:
 requestHandler:
   parsers:
     - pluginRef: passthrough-parser
+  trustedCallerAuth:
+    secretFile: ` + secretFile + `
 dataLayer:
   injectDefaults: false
   sources:
@@ -355,6 +380,7 @@ flowControl:
 
 	const primaryEndpoint = "192.168.1.1:8000"
 	const shadowEndpoint = "192.168.1.2:8000"
+	const testBody = "shadow-profile-test-body"
 
 	sendRequest := func(t *testing.T, reqID string, extraHeaders map[string]string) {
 		t.Helper()
@@ -366,7 +392,7 @@ flowControl:
 		for k, v := range extraHeaders {
 			headers[k] = v
 		}
-		reqs := fwkepp.ReqRaw(headers, "shadow-profile-test-body")
+		reqs := fwkepp.ReqRaw(headers, testBody)
 		reqs = append(reqs, ReqResponseOnly(map[string]string{":status": "200"}, "ok")...)
 
 		client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
@@ -390,6 +416,13 @@ flowControl:
 			"primary endpoint scores metadata must not be polluted by shadow scoring")
 	}
 
+	trustedHeaderProof := signer.SignRoutingHeaders("", url.Values{
+		"x-epp-shadow-profile": {"  shadow-header  "},
+	}.Encode(), []byte(testBody))
+	trustedOtherProof := signer.SignRoutingHeaders("", url.Values{
+		"x-epp-shadow-profile": {"other-shadow"},
+	}.Encode(), []byte(testBody))
+
 	cases := []struct {
 		name              string
 		headers           map[string]string
@@ -402,14 +435,26 @@ flowControl:
 			wantSampledDelta: 1,
 		},
 		{
-			name:             "header_trigger_mixed_case_and_whitespace",
-			headers:          map[string]string{"X-EPP-Shadow-Profile": "  shadow-header  "},
+			name:             "untrusted_header_trigger_stripped",
+			headers:          map[string]string{"X-EPP-Shadow-Profile": "shadow-header"},
+			wantSampledDelta: 1,
+			wantHeaderDelta:  0,
+		},
+		{
+			name: "trusted_header_trigger_mixed_case_and_whitespace",
+			headers: map[string]string{
+				"X-EPP-Shadow-Profile":                "  shadow-header  ",
+				reqcommon.TrustedRoutingAuthHeaderKey: trustedHeaderProof,
+			},
 			wantSampledDelta: 1,
 			wantHeaderDelta:  1,
 		},
 		{
-			name:             "header_trigger_non_matching_value",
-			headers:          map[string]string{"X-EPP-Shadow-Profile": "other-shadow"},
+			name: "trusted_header_trigger_non_matching_value",
+			headers: map[string]string{
+				"X-EPP-Shadow-Profile":                "other-shadow",
+				reqcommon.TrustedRoutingAuthHeaderKey: trustedOtherProof,
+			},
 			wantSampledDelta: 1,
 		},
 	}
@@ -481,7 +526,4 @@ flowControl:
 				"shadow plugin name %q leaked into trace span %q", val, span.Name)
 		}
 	}
-
-	var _ fwkrh.DataProducer = (*shadowTestProducer)(nil)
-	var _ fwkrh.PreRequest = (*shadowTestObserver)(nil)
 }

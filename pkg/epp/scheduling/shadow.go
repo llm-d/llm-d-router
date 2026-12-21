@@ -70,10 +70,11 @@ func (s *Scheduler) runShadowProfiles(
 	profileRunResults map[string]*fwksched.ProfileRunResult,
 ) {
 	verbose := logger.V(logutil.VERBOSE)
-	verboseEnabled := verbose.Enabled()
+	if !verbose.Enabled() {
+		return
+	}
 
-	var scopeBuf datalayer.ScopeBuffer
-	var scopeBufInit bool
+	scopeBuf := datalayer.NewReadOnlyScopeBuffer()
 
 	for i := range s.shadowBindings {
 		b := &s.shadowBindings[i]
@@ -81,23 +82,20 @@ func (s *Scheduler) runShadowProfiles(
 		if !targetRan || !b.shouldRun(request) {
 			continue
 		}
-		if !scopeBufInit {
-			scopeBuf = datalayer.NewReadOnlyScopeBuffer()
-			scopeBufInit = true
-		}
 
-		shadowResult := b.profile.runShadow(ctx, logger, &scopeBuf, request, candidateEndpoints)
-		if verboseEnabled {
-			outcome, margin, hasMargin := compareShadowResult(targetResult, shadowResult)
-			if hasMargin {
-				verbose.Info("Completed running shadow scheduler profile",
-					"shadowProfile", b.name, "targetProfile", b.targetProfile,
-					"outcome", outcome, "scoreMargin", margin)
-			} else {
-				verbose.Info("Completed running shadow scheduler profile",
-					"shadowProfile", b.name, "targetProfile", b.targetProfile,
-					"outcome", outcome)
-			}
+		shadowResult, panicked := b.profile.runShadow(ctx, logger, &scopeBuf, request, candidateEndpoints)
+		if panicked {
+			continue
+		}
+		outcome, margin, hasMargin := compareShadowResult(targetResult, shadowResult)
+		if hasMargin {
+			verbose.Info("Completed running shadow scheduler profile",
+				"shadowProfile", b.name, "targetProfile", b.targetProfile,
+				"outcome", outcome, "scoreMargin", margin)
+		} else {
+			verbose.Info("Completed running shadow scheduler profile",
+				"shadowProfile", b.name, "targetProfile", b.targetProfile,
+				"outcome", outcome)
 		}
 	}
 }
