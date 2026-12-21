@@ -141,7 +141,8 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 	}
 	res, err := quotaAcquireScript.Run(callCtx, q.rdb, keys, limit, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Result()
 	if err != nil {
-		go q.rollbackAcquire(keys, tenant)
+		// Detach cancellation so rollback still runs when the acquire context is canceled.
+		go q.rollbackAcquire(context.WithoutCancel(ctx), keys, tenant)
 		return asyncClassificationReserved, nil, fmt.Errorf("quota check failed (failing open): %w", err)
 	}
 	if v, ok := res.(int64); !ok || v == 0 {
@@ -164,10 +165,8 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 }
 
 // rollbackAcquire reuses the acquire guard to undo its grant at most once.
-func (q *asyncQuotaClassifier) rollbackAcquire(keys []string, tenant string) {
-	// Background context: the acquire context may be canceled even when the
-	// increment succeeded.
-	callCtx, cancel := context.WithTimeout(context.Background(), quotaRollbackTimeout)
+func (q *asyncQuotaClassifier) rollbackAcquire(ctx context.Context, keys []string, tenant string) {
+	callCtx, cancel := context.WithTimeout(ctx, quotaRollbackTimeout)
 	defer cancel()
 	if err := quotaRollbackScript.Run(callCtx, q.rdb, keys, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Err(); err != nil {
 		q.logger.V(logutil.DEBUG).Info("quota rollback failed, counter may stay elevated until the window ttl", "tenant", tenant, "error", err)
