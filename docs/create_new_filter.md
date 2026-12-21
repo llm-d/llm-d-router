@@ -97,15 +97,13 @@ type Selector struct {
 
 ### Factory function
 
-Plugins are instantiated via factory functions. The factory receives the instance name, a `*json.Decoder` over the plugin's raw configuration parameters (or `nil` when the plugin was instantiated without parameters), and a `plugin.Handle`:
+Plugins are instantiated via factory functions. The factory receives the instance name, a non-nil `*json.Decoder` over the plugin's raw configuration parameters (an empty JSON object `{}` when no parameters are configured), and a `plugin.Handle`:
 
 ```go
 func SelectorFactory(name string, rawParameters *json.Decoder, _ plugin.Handle) (plugin.Plugin, error) {
     parameters := metav1.LabelSelector{}
-    if rawParameters != nil {
-        if err := rawParameters.Decode(&parameters); err != nil {
-            return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", LabelSelectorFilterType, err)
-        }
+    if err := rawParameters.Decode(&parameters); err != nil {
+        return nil, fmt.Errorf("failed to parse the parameters of the '%s' filter - %w", LabelSelectorFilterType, err)
     }
     return NewSelector(name, &parameters)
 }
@@ -158,19 +156,19 @@ Once a filter is defined, two steps are needed to make it available:
 
 ### 1. Register the factory
 
-Add an import and a `plugin.Register` call in [`runner.go`](https://github.com/llm-d/llm-d-router/blob/main/cmd/epp/runner/runner.go). New plugins should generally be registered with `plugin.StabilityAlpha` unless intended to be enabled by default:
+Add an import and a `fwkplugin.Register` call in `registerInTreePlugins` (called by `engine.RegisterInTreePlugins`) in [`pkg/epp/engine/plugins.go`](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/engine/plugins.go). Register new plugins with `fwkplugin.StabilityAlpha` unless you intend to enable them by default:
 
 ```go
 import (
     // ...existing imports...
-    "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+    fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
     "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
     // ...
 )
 
 func registerInTreePlugins() {
     // ...existing registrations...
-    plugin.Register(bylabel.LabelSelectorFilterType, plugin.StabilityAlpha, bylabel.SelectorFactory)
+    fwkplugin.Register(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
 }
 ```
 

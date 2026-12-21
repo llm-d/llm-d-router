@@ -41,6 +41,8 @@ import (
 // n is stripped so the leg runs one sequence: vLLM splits n > 1 into child
 // requests but returns kv_transfer_params for only one of them, and the other
 // children hold their KV blocks until the lease expires.
+// Only decode needs the client's response options. Echoed text, token IDs and
+// log probabilities can otherwise make prefill output grow with the prompt.
 //
 // A Messages body with thinking enabled loses its thinking object: the API
 // requires budget_tokens below max_tokens, so the budget cannot stand next to a
@@ -74,6 +76,15 @@ func CapSingleToken(body map[string]any, apiType APIType) map[string]any {
 	}
 	delete(limits, FieldMinTokens)
 	delete(limits, FieldN)
+	delete(limits, FieldPromptLogprobs)
+	delete(limits, FieldPromptLogprobTokenIDs)
+	delete(limits, FieldPromptLogprobStart)
+	delete(limits, FieldLogprobs)
+	delete(limits, FieldLogprobTokenIDs)
+	delete(limits, FieldTopLogprobs)
+	delete(body, FieldEcho)
+	delete(body, FieldReturnPromptText)
+	delete(body, FieldReturnTokenIDs)
 	if apiType == APITypeMessages {
 		if thinking, _ := FieldValue(body, FieldThinking); thinkingType(thinking) == ThinkingTypeEnabled {
 			delete(body, FieldThinking)
@@ -152,6 +163,46 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 		return n
 	}
 	return 1
+}
+
+// SkipsExternalKV reports whether vLLM computes the whole prompt of body
+// itself and does not load KV from its KV connector, as it does for a request
+// that asks for prompt logprobs. KV that a prefill pod transfers for such a
+// request goes unused. CapSingleToken removes the prompt logprob fields.
+func SkipsExternalKV(body map[string]any, apiType APIType) bool {
+	switch apiType {
+	case APITypeVLLMGenerate:
+		v, _ := FieldValue(body, FieldSamplingParams)
+		sp, _ := v.(map[string]any)
+		// vLLM up to v0.33 loads connector KV for prompt logprobs when
+		// skip_reading_prefix_cache is false; later versions do not.
+		return fieldTrue(sp, FieldSkipReadingPrefixCache) ||
+			fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
+	case APITypeCompletions:
+		// vLLM derives prompt_logprobs from logprobs when echo is set.
+		return fieldSet(body, FieldPromptLogprobs) ||
+			fieldTrue(body, FieldEcho) && fieldSet(body, FieldLogprobs)
+	case APITypeChatCompletions:
+		// vLLM derives prompt_logprobs from top_logprobs, which defaults to 0,
+		// when echo is set. Its Rust frontend does so only for a non-streaming
+		// request and loads connector KV for a streaming one, so a streaming
+		// echo keeps P/D.
+		return fieldSet(body, FieldPromptLogprobs) ||
+			fieldTrue(body, FieldEcho) && !fieldTrue(body, FieldStream)
+	default:
+		return false
+	}
+}
+
+func fieldSet(body map[string]any, field string) bool {
+	_, set := FieldValue(body, field)
+	return set
+}
+
+func fieldTrue(body map[string]any, field string) bool {
+	v, _ := FieldValue(body, field)
+	b, _ := v.(bool)
+	return b
 }
 
 // NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client
@@ -237,7 +288,7 @@ func RejectStatefulResponsesFields(body map[string]any) error {
 			return fmt.Errorf("field %q is not supported by the router", field)
 		}
 	}
-	if backgroundRequested(body) {
+	if BoolFieldEnabled(body, FieldBackground) {
 		return fmt.Errorf("field %q is not supported by the router", FieldBackground)
 	}
 	items, readable := arrayFromAny(body[FieldInput])
@@ -274,18 +325,18 @@ func FieldValue(body map[string]any, field string) (any, bool) {
 	return v, v != nil
 }
 
-// backgroundRequested reports whether body asks for a background response. An
-// absent field, an explicit null and a JSON bool false do not ask; any other
-// value does. vLLM coerces background through pydantic, so a value this package
-// cannot read as false could arrive there as true, and refusing all of them
-// avoids reimplementing that coercion.
-func backgroundRequested(body map[string]any) bool {
-	v, set := FieldValue(body, FieldBackground)
+// BoolFieldEnabled reports whether body[field] enables a boolean option. An
+// absent field, an explicit null, and a JSON bool false are off; any other
+// value (including non-boolean values and undecodable raw bytes) is treated
+// as enabled because downstream engines such as vLLM coerce fields through
+// pydantic and may interpret values this package cannot read as false as true.
+func BoolFieldEnabled(body map[string]any, field string) bool {
+	v, set := FieldValue(body, field)
 	if !set {
 		return false
 	}
-	background, isBool := v.(bool)
-	return !isBool || background
+	enabled, isBool := v.(bool)
+	return !isBool || enabled
 }
 
 // arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller

@@ -193,6 +193,44 @@ ServiceMonitor that reads it must use this helper.
 {{- end -}}
 {{- end -}}
 
+{{- define "llm-d-router.epp.metricsPort" -}}
+{{- $flags := .Values.router.epp.flags | default dict -}}
+{{- $portStr := "" -}}
+{{- $source := "" -}}
+{{- if hasKey $flags "metrics-port" -}}
+  {{- $flagVal := index $flags "metrics-port" -}}
+  {{- if not (kindIs "invalid" $flagVal) -}}
+    {{- $trimmed := trim (toString $flagVal) -}}
+    {{- if ne $trimmed "" -}}
+      {{- $portStr = $trimmed -}}
+      {{- $source = ".Values.router.epp.flags.metrics-port" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $portStr "") (hasKey .Values.router "metricsPort") -}}
+  {{- $val := index .Values.router "metricsPort" -}}
+  {{- if not (kindIs "invalid" $val) -}}
+    {{- $trimmed := trim (toString $val) -}}
+    {{- if ne $trimmed "" -}}
+      {{- $portStr = $trimmed -}}
+      {{- $source = ".Values.router.metricsPort" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $portStr "" -}}
+9090
+{{- else -}}
+  {{- if not (regexMatch "^[0-9]+$" $portStr) -}}
+    {{- fail (printf "%s must be numeric, got %q" $source $portStr) -}}
+  {{- end -}}
+  {{- $port := atoi $portStr -}}
+  {{- if or (lt $port 1) (gt $port 65535) -}}
+    {{- fail (printf "%s must be between 1 and 65535, got %d" $source $port) -}}
+  {{- end -}}
+  {{- $port -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 ext_proc upstream host the proxy uses to reach EPP. Loopback in sidecar mode;
 the discovery or EPP Service FQDN in service mode.
@@ -455,6 +493,14 @@ Standalone uses proxy presets merged with explicit proxy overrides.
   {{- $preset := deepCopy ((index $presets $proxyType) | default dict) -}}
   {{- $userArgs := index $proxy "args" | default list -}}
   {{- $presetArgs := index $preset "args" | default list -}}
+  {{- if and (eq $proxyType "envoy") (hasKey $proxy "livenessProbe") -}}
+    {{- if kindIs "invalid" $proxy.livenessProbe -}}
+      {{- $_ := unset $proxy "livenessProbe" -}}
+    {{- else -}}
+      {{- /* Merging probe handlers can leave both httpGet and a user-supplied handler. */ -}}
+      {{- $_ := unset $preset "livenessProbe" -}}
+    {{- end -}}
+  {{- end -}}
   {{- $resolved = mergeOverwrite $preset $proxy -}}
   {{- if empty $userArgs -}}
     {{- $_ := set $resolved "args" $presetArgs -}}
@@ -509,6 +555,7 @@ Render the default standalone agentgateway proxy config template.
 {{- $servicePorts := splitList "," (include "llm-d-router.standaloneEndpointTargetPorts" .) -}}
 {{- $backendPort := index $servicePorts 0 -}}
 {{- $listenerPort := include "llm-d-router.standaloneProxyListenerPort" . | int -}}
+{{- $clientHTTPPaths := include "llm-d-router.clientHTTPMatches" . | fromYamlArray -}}
 config:
   statsAddr: "0.0.0.0:15020"
   readinessAddr: "0.0.0.0:15021"
@@ -517,11 +564,14 @@ binds:
   listeners:
   - name: default
     protocol: HTTP
+    {{- if $clientHTTPPaths }}
     routes:
     - name: standalone-epp
       matches:
+      {{- range $clientHTTPPaths }}
       - path:
-          pathPrefix: /
+          {{ ternary "exact" "pathPrefix" (eq .type "Exact") }}: {{ .value | quote }}
+      {{- end }}
       backends:
       - service:
           name: {{ printf "%s/%s" $serviceNamespace $serviceName | quote }}
@@ -531,6 +581,9 @@ binds:
             endpointPicker:
               host: {{ printf "%s:%v" (include "llm-d-router.proxy.extProcHost" .) (include "llm-d-router.epp.extProcPort" .) | quote }}
             destinationMode: passthrough
+    {{- else }}
+    routes: []
+    {{- end }}
 services:
 - name: {{ $serviceName | quote }}
   namespace: {{ $serviceNamespace | quote }}
@@ -671,8 +724,8 @@ true
 
 {{/*
 Whether Envoy health-checks EPP's gRPC health port, which reports NOT_SERVING while EPP drains, instead
-of the ext_proc port. ext_proc endpoints resolve to EPP pods (loopback, per-pod or headless DNS) everywhere
-except the ClusterIP Service in service mode (single-EPP or leader-elected), which exposes only the ext_proc port.
+of the ext_proc port. Each standby Service selects one pod and exposes both ports. The shared Service
+for single-EPP or leader-elected deployments only exposes the ext_proc port for health checks.
 */}}
 {{- define "llm-d-router.proxy.eppHealthPortCheck" -}}
 {{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (or (eq (include "llm-d-router.priorityRouting.enabled" .) "true") (ne (include "llm-d-router.proxyMode" .) "service") (include "llm-d-router.proxy.discoveryServiceName" .)) -}}
@@ -760,12 +813,24 @@ true
 {{- end -}}
 
 {{/*
-requestHandler validations: reject a policy or a gRPC method name that the EPP
-rejects at startup. The values edit the built-in configs, so a selected config
+requestHandler validations: reject a policy, a gRPC method name or a caller-auth
+Secret that the EPP rejects at startup. The values edit the built-in configs, so a selected config
 that the chart does not write would ignore them.
 */}}
 {{- define "llm-d-router.validations.epp.requestHandler" -}}
 {{- $policy := .Values.router.epp.bodyFieldsSanitizationPolicy -}}
+{{- $paths := .Values.router.clientHTTPAdditionalPaths -}}
+{{- if not (or (kindIs "invalid" $paths) (kindIs "slice" $paths)) -}}
+  {{- fail "router.clientHTTPAdditionalPaths must be a list of exact URL paths" -}}
+{{- end -}}
+{{- range $index, $path := $paths -}}
+  {{- if not (kindIs "string" $path) -}}
+    {{- fail (printf "router.clientHTTPAdditionalPaths[%d] must be a string" $index) -}}
+  {{- end -}}
+  {{- if or (gt (len $path) 1024) (not (regexMatch `^(/|(/[A-Za-z0-9._~!$&'()+,;=:@-]+)+/?)$` $path)) (regexMatch `/\.{1,2}(/|$)` $path) -}}
+    {{- fail (printf "router.clientHTTPAdditionalPaths[%d] must be a literal URL path without encoding or dot segments" $index) -}}
+  {{- end -}}
+{{- end -}}
 {{- $methods := .Values.router.epp.grpcAllowedMethods -}}
 {{- $policySet := and (not (kindIs "invalid" $policy)) (or (not (kindIs "string" $policy)) (ne $policy "")) -}}
 {{- if and $policySet (not (and (kindIs "string" $policy) (has $policy (list "strip" "reject" "trustCaller")))) -}}
@@ -779,11 +844,25 @@ that the chart does not write would ignore them.
 {{- fail (printf ".Values.router.epp.grpcAllowedMethods entries must have the form /package.Service/Method, got %q" (toString .)) -}}
 {{- end -}}
 {{- end -}}
-{{- if or $policySet $methods -}}
+{{- $callerAuth := .Values.router.callerAuth -}}
+{{- if and (not (kindIs "invalid" $callerAuth)) (not (kindIs "map" $callerAuth)) -}}
+{{- fail (printf "router.callerAuth must be a map, got %s" (kindOf $callerAuth)) -}}
+{{- end -}}
+{{- $secretName := dig "secretName" "" ($callerAuth | default dict) -}}
+{{- if and (not (kindIs "invalid" $secretName)) (not (kindIs "string" $secretName)) -}}
+{{- fail (printf "router.callerAuth.secretName must be a string, got %s" (kindOf $secretName)) -}}
+{{- end -}}
+{{- if and (ne (toString $secretName) "") (eq (trim (toString $secretName)) "") -}}
+{{- fail "router.callerAuth.secretName must not be blank" -}}
+{{- end -}}
+{{- if and (include "llm-d-router.callerAuth.secretName" .) (eq (toString $policy) "trustCaller") -}}
+{{- fail "router.callerAuth.secretName cannot be combined with router.epp.bodyFieldsSanitizationPolicy=trustCaller: the EPP rejects a config that verifies a caller signature and also trusts each caller" -}}
+{{- end -}}
+{{- if or $policySet $methods $paths -}}
 {{- $file := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
 {{- $custom := .Values.router.epp.pluginsCustomConfig | default dict -}}
 {{- if or (not (has $file (list "default-plugins.yaml" "payload-agnostic.yaml"))) .Values.router.epp.pluginsConfig (hasKey $custom $file) -}}
-{{- fail (printf "router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
+{{- fail (printf "router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods and router.epp.bodyFieldsSanitizationPolicy apply to the built-in EPP configs only; set requestHandler.httpAllowedPaths, requestHandler.grpcAllowedMethods and requestHandler.bodyFieldsSanitizationPolicy in %q" $file) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -879,4 +958,35 @@ checksum/config: {{ $config | sha256sum }}
 {{- with .Values.router.epp.podAnnotations }}
 {{- toYaml . | nindent 0 }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Caller auth (router.callerAuth): the Secret that the EPP verifies the signature of a Coordinator call
+with, and its mount in the EPP.
+*/}}
+{{- define "llm-d-router.callerAuth.secretName" -}}
+{{- dig "secretName" "" (.Values.router.callerAuth | default dict) | default "" | toString | trim -}}
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.secretFile" -}}
+/etc/llm-d/caller-auth/secret
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.volumeMount" -}}
+{{- if include "llm-d-router.callerAuth.secretName" . -}}
+- name: caller-auth
+  mountPath: {{ include "llm-d-router.callerAuth.secretFile" . | dir }}
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.callerAuth.volume" -}}
+{{- with include "llm-d-router.callerAuth.secretName" . -}}
+- name: caller-auth
+  secret:
+    secretName: {{ . | quote }}
+    items:
+      - key: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
+        path: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
+{{- end -}}
 {{- end -}}

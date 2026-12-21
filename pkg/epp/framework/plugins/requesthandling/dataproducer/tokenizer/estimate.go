@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -48,16 +49,26 @@ const (
 )
 
 func anthropicSystemText(ac fwkrequest.AnthropicContent) string {
+	text, _ := anthropicSystemTextChecked(ac)
+	return text
+}
+
+func anthropicSystemTextChecked(ac fwkrequest.AnthropicContent) (string, bool) {
 	if ac.Raw != "" {
-		return ac.Raw
+		return ac.Raw, true
 	}
 	var sb strings.Builder
+	textOnly := true
 	for _, block := range ac.Structured {
-		if block.Type == reqcommon.PartTypeText && block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
+		if block.Type != reqcommon.PartTypeText {
+			textOnly = false
+			continue
+		}
+		if block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
 			sb.WriteString(block.Text)
 		}
 	}
-	return sb.String()
+	return sb.String(), textOnly
 }
 
 func appendImageBlock(blocks []tokenizerTypes.ContentBlock, src *fwkrequest.AnthropicImageSource) []tokenizerTypes.ContentBlock {
@@ -71,21 +82,37 @@ func appendImageBlock(blocks []tokenizerTypes.ContentBlock, src *fwkrequest.Anth
 }
 
 func anthropicToolResultContent(b fwkrequest.AnthropicContentBlock) (string, []tokenizerTypes.ContentBlock) {
-	content := b.ToolResultContent()
+	text, imageBlocks, _ := anthropicToolResultContentChecked(b)
+	return text, imageBlocks
+}
+
+func anthropicToolResultContentChecked(b fwkrequest.AnthropicContentBlock) (string, []tokenizerTypes.ContentBlock, bool) {
+	trimmed := bytes.TrimSpace(b.Content)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil, true
+	}
+	var content fwkrequest.AnthropicContent
+	if err := json.Unmarshal(trimmed, &content); err != nil {
+		return "", nil, false
+	}
 	if content.Raw != "" {
-		return content.Raw, nil
+		return content.Raw, nil, true
 	}
 	var parts []string
 	var imageBlocks []tokenizerTypes.ContentBlock
+	textOnly := true
 	for _, item := range content.Structured {
 		switch item.Type {
 		case reqcommon.PartTypeText:
 			parts = append(parts, item.Text)
 		case reqcommon.BlockTypeImage:
+			textOnly = false
 			imageBlocks = appendImageBlock(imageBlocks, item.ImageSource())
+		default:
+			textOnly = false
 		}
 	}
-	return strings.Join(parts, "\n"), imageBlocks
+	return strings.Join(parts, "\n"), imageBlocks, textOnly
 }
 
 func anthropicImageToURL(src *fwkrequest.AnthropicImageSource) string {
@@ -102,6 +129,25 @@ type estimateBackend struct {
 	img imageEstimator
 	vid videoEstimator
 	aud audioEstimator
+	// maxMMTokens bounds the multimodal placeholders of one request. Zero means
+	// defaultMaxMultimodalTokens.
+	maxMMTokens int
+	// calibrator is non-nil when estimate.calibratePromptTokens is enabled.
+	calibrator *promptScaleCalibrator
+}
+
+// effectiveMaxMMTokens returns the configured multimodal placeholder budget, or
+// the default when the backend is unconfigured.
+func (b estimateBackend) effectiveMaxMMTokens() int {
+	if b.maxMMTokens > 0 {
+		return b.maxMMTokens
+	}
+	return defaultMaxMultimodalTokens
+}
+
+// newPacker returns a packer carrying the request's multimodal placeholder budget.
+func (b estimateBackend) newPacker() tokenPacker {
+	return tokenPacker{mmBudget: b.effectiveMaxMMTokens()}
 }
 
 // parseMMMetadataHeaders reads the x-llm-d-* request headers into an mmMetadata.
@@ -130,6 +176,13 @@ func mmMetadataFromContext(ctx context.Context) mmMetadata {
 	return meta
 }
 
+// finitePositive reports whether v is a usable positive header value. NaN and
+// the infinities parse without error but carry no duration or rate, so a header
+// holding one is treated as malformed.
+func finitePositive(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
+}
+
 // parseVideoMetadataHeaders reads the x-llm-d-video- request headers into a
 // videoMetadata, using metadata.GetLowerCaseHeaderValue so aliases resolve the
 // same way as the SLO headers. Missing or malformed values leave their field zero
@@ -137,12 +190,12 @@ func mmMetadataFromContext(ctx context.Context) mmMetadata {
 func parseVideoMetadataHeaders(headers map[string]string) videoMetadata {
 	var meta videoMetadata
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.VideoFPSHeaderKey); ok {
-		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && finitePositive(v) {
 			meta.fps = v
 		}
 	}
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.VideoDurationHeaderKey); ok {
-		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && finitePositive(v) {
 			meta.duration = v
 		}
 	}
@@ -163,7 +216,7 @@ func parseVideoMetadataHeaders(headers map[string]string) videoMetadata {
 func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 	var meta audioMetadata
 	if s, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.AudioDurationHeaderKey); ok {
-		if v, err := strconv.ParseFloat(s, 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(s, 64); err == nil && finitePositive(v) {
 			meta.duration = v
 		}
 	}
@@ -194,12 +247,19 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	// Chat and Anthropic messages fold multimodal placeholders into the stream
 	// and report them as features.
 	if body.ChatCompletions != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
-		return promptTokens(p.Finish(), features), nil
+		tp := promptTokens(p.Finish(), features)
+		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
+	}
+	if body.Embeddings != nil && len(body.Embeddings.Messages) > 0 {
+		return b.embeddingsMessagesPrompts(body.Embeddings.Messages, mmMetadataFromContext(ctx)), nil
 	}
 	if body.Messages != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.messages(&p, body.Messages)
 		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
@@ -208,20 +268,28 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
 		)
-		return promptTokens(tokens, features), nil
+		tp := promptTokens(tokens, features)
+		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
 	}
 	if body.Responses != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.responses(&p, body.Responses)
-		return promptTokens(p.Finish(), features), nil
+		tp := promptTokens(p.Finish(), features)
+		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) && !hasResponsesTruncation(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
 	}
 	if body.Images != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.images(&p, body.Images)
 		return promptTokens(p.Finish(), features), nil
 	}
 	if body.Transcriptions != nil {
-		var p tokenPacker
+		p := b.newPacker()
 		features := b.transcriptions(&p, body.Transcriptions, mmMetadataFromContext(ctx))
 		return promptTokens(p.Finish(), features), nil
 	}
@@ -241,9 +309,92 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	}
 
 	if text, ok := estimateText(body); ok {
-		return promptTokens(PackString(text), nil), nil
+		tp := promptTokens(PackString(text), nil)
+		if b.calibrator != nil && isCalibratableTextBody(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
 	}
 	return nil, errUnsupportedBody
+}
+
+func (b estimateBackend) stampPromptScale(tp *fwkrequest.TokenizedRequest) {
+	if len(tp.Prompts) == 1 && len(tp.Prompts[0].TokenIDs) > 0 && len(tp.Prompts[0].MultiModalFeatures) == 0 {
+		tp.PromptTokenScale = b.calibrator.scale()
+	}
+}
+
+// isCalibratableTextBody reports whether a single-string body estimated via
+// estimateText is a plain text LLM prompt whose response prompt token usage is
+// directly comparable to the byte-packed pseudo-token count.
+func isCalibratableTextBody(body *fwkrequest.InferenceRequestBody) bool {
+	if body.HasMedia || hasTruncatePromptTokens(body) {
+		return false
+	}
+	switch {
+	case body.Completions != nil:
+		// Defense-in-depth for callers that bypass Plugin.Produce's early HasPromptEmbeds skip.
+		if body.Completions.HasPromptEmbeds {
+			return false
+		}
+		if payload, ok := body.Payload.(fwkrequest.PayloadMap); ok && hasNonNullPayloadField(payload, reqcommon.FieldPromptEmbeds) {
+			return false
+		}
+		return true
+	case body.Generate != nil && body.Generate.Text != "":
+		if body.Generate.Features != nil &&
+			(len(body.Generate.Features.MMHashes) > 0 || len(body.Generate.Features.MMPlaceholders) > 0) {
+			return false
+		}
+		if payload, ok := body.Payload.(fwkrequest.PayloadMap); ok {
+			if hasNonNullPayloadField(payload, "input_embeds") ||
+				hasNonNullPayloadField(payload, "image_data") ||
+				hasNonNullPayloadField(payload, "video_data") ||
+				hasNonNullPayloadField(payload, "audio_data") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// hasNonNullPayloadField reports whether payload[key] is present and non-nil,
+// treating json.RawMessage values of null, empty string, or empty array ([] / [ ])
+// as absent.
+func hasNonNullPayloadField(payload fwkrequest.PayloadMap, key string) bool {
+	v, ok := payload[key]
+	if !ok || v == nil {
+		return false
+	}
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+			return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+		return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`))
+	}
+	return true
+}
+
+// hasResponsesTruncation reports whether a Responses PayloadMap sets
+// "truncation" to any value other than "disabled" (including explicit null,
+// matching vLLM's Responses truncation rule).
+func hasResponsesTruncation(body *fwkrequest.InferenceRequestBody) bool {
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	val, present := payload["truncation"]
+	if !present {
+		return false
+	}
+	if raw, isRaw := val.(json.RawMessage); isRaw {
+		return !bytes.Equal(bytes.TrimSpace(raw), []byte(`"disabled"`))
+	}
+	s, ok := val.(string)
+	return !ok || s != "disabled"
 }
 
 // promptTokens wraps one prompt's tokens and multimodal features, the shape
@@ -361,10 +512,17 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 // each step copies the tokens already written. Multimodal placeholders and
 // object tool arguments grow the packer when they are written.
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
+	if len(chat.Documents) > 0 {
+		p.nonCalibratable = true
+	}
 	var tools []byte
 	if len(chat.Tools) > 0 {
+		// Marshaling the raw elements only compacts them; the tool schemas
+		// are never decoded.
 		if raw, err := json.Marshal(chat.Tools); err == nil {
 			tools = raw
+		} else {
+			p.nonCalibratable = true
 		}
 	}
 	p.Grow(len(tools) + chatTextBytes(chat.Messages))
@@ -418,11 +576,31 @@ func (b estimateBackend) appendChatMessages(p *tokenPacker, features []fwkreques
 	return features
 }
 
+// embeddingsMessagesPrompts estimates one prompt per embeddings conversation,
+// since the engine embeds each conversation separately, while sharing the
+// request-wide multimodal placeholder budget across the batch.
+func (b estimateBackend) embeddingsMessagesPrompts(conversations fwkrequest.EmbeddingsMessages, meta mmMetadata) *fwkrequest.TokenizedRequest {
+	prompts := make([]fwkrequest.PromptTokens, 0, len(conversations))
+	mmUsed := 0
+	for _, conversation := range conversations {
+		p := b.newPacker()
+		p.mmUsed = mmUsed
+		p.Grow(chatTextBytes(conversation))
+		features := b.appendChatMessages(&p, nil, conversation, meta)
+		mmUsed = p.mmUsed
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: p.Finish(), MultiModalFeatures: features})
+	}
+	return &fwkrequest.TokenizedRequest{Prompts: prompts}
+}
+
 // appendChatMessage flattens a single chat-completions message into the token
 // stream, recording multimodal placeholders on aligned boundaries. Assistant
 // tool_calls follow the content, matching tool_use blocks in messages and
 // function_call items in appendResponsesItem.
 func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest.MultiModalFeature, msg fwkrequest.Message, meta mmMetadata) []fwkrequest.MultiModalFeature {
+	if msg.ReasoningContent || msg.Reasoning {
+		p.nonCalibratable = true
+	}
 	if msg.Role != "" {
 		p.WriteString(msg.Role)
 	}
@@ -445,6 +623,8 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 		case "input_audio":
 			data := block.InputAudio.Data + block.InputAudio.Format
 			features = appendMMAsset(p, features, reqcommon.ModalityAudio, data, b.aud.placeholderCount(block.InputAudio.Data, meta.audio))
+		default:
+			p.nonCalibratable = true
 		}
 	}
 	appendChatToolCalls(p, msg.ToolCalls)
@@ -459,22 +639,29 @@ func appendChatToolCalls(p *tokenPacker, toolCalls []any) {
 	for _, call := range toolCalls {
 		c, ok := call.(map[string]any)
 		if !ok {
+			p.nonCalibratable = true
 			continue
 		}
 		fn, ok := c["function"].(map[string]any)
 		if !ok {
+			p.nonCalibratable = true
 			continue
 		}
 		if name, ok := fn["name"].(string); ok {
 			p.WriteString(name)
 		}
 		switch args := fn["arguments"].(type) {
+		case nil:
 		case string:
 			p.WriteString(args)
 		case map[string]any:
 			if raw, err := json.Marshal(args); err == nil {
 				p.WriteBytes(raw)
+			} else {
+				p.nonCalibratable = true
 			}
+		default:
+			p.nonCalibratable = true
 		}
 	}
 }
@@ -487,9 +674,14 @@ func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesReques
 	if len(req.Tools) > 0 {
 		if raw, err := json.Marshal(req.Tools); err == nil {
 			tools = raw
+		} else {
+			p.nonCalibratable = true
 		}
 	}
-	sys := anthropicSystemText(req.System)
+	sys, sysTextOnly := anthropicSystemTextChecked(req.System)
+	if !sysTextOnly {
+		p.nonCalibratable = true
+	}
 	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
 	p.WriteBytes(tools)
 	p.WriteString(sys)
@@ -538,6 +730,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 			case reqcommon.PartTypeText:
 				p.WriteString(block.Text)
 			case reqcommon.BlockTypeImage:
+				p.nonCalibratable = true
 				if content, count := b.img.placeholderForAnthropicImage(block.ImageSource()); content != "" {
 					features = appendMMAsset(p, features, reqcommon.ModalityImage, content, count)
 				}
@@ -548,12 +741,17 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 				p.WriteString(block.Name)
 				p.WriteBytes(block.Input)
 			case reqcommon.BlockTypeToolResult:
-				text, imageBlocks := anthropicToolResultContent(block)
+				text, imageBlocks, textOnly := anthropicToolResultContentChecked(block)
+				if !textOnly {
+					p.nonCalibratable = true
+				}
 				p.WriteString(text)
 				for _, img := range imageBlocks {
 					url := img.ImageURL.URL
 					features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
 				}
+			default:
+				p.nonCalibratable = true
 			}
 		}
 	}
@@ -566,13 +764,24 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 // is a string or an array of items (see appendResponsesItem for per-item
 // coverage).
 func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
-	if r.Tools != nil {
+	if r.PreviousResponseID != "" || r.Conversation != nil {
+		p.nonCalibratable = true
+	}
+	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if raw, err := json.Marshal(r.Tools); err == nil {
 			p.WriteBytes(raw)
+		} else {
+			p.nonCalibratable = true
 		}
 	}
-	if sys, ok := r.Instructions.(string); ok && sys != "" {
-		p.WriteString(sys)
+	if r.Instructions != nil {
+		if sys, ok := r.Instructions.(string); ok {
+			if sys != "" {
+				p.WriteString(sys)
+			}
+		} else {
+			p.nonCalibratable = true
+		}
 	}
 	return b.appendResponsesInput(p, nil, r.Input)
 }
@@ -587,6 +796,8 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 		for _, item := range v {
 			features = b.appendResponsesItem(p, features, item)
 		}
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
@@ -603,9 +814,14 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkrequest.MultiModalFeature, item any) []fwkrequest.MultiModalFeature {
 	m, ok := item.(map[string]any)
 	if !ok {
+		p.nonCalibratable = true
 		return features
 	}
-	switch t, _ := m["type"].(string); t {
+	t, typeOK := m["type"].(string)
+	if m["type"] != nil && !typeOK {
+		p.nonCalibratable = true
+	}
+	switch t {
 	case "", reqcommon.ResponsesItemTypeMessage:
 		if role, ok := m["role"].(string); ok {
 			p.WriteString(role)
@@ -615,15 +831,40 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 		if name, ok := m["name"].(string); ok {
 			p.WriteString(name)
 		}
-		if args, ok := m["arguments"].(string); ok {
-			p.WriteString(args)
+		if rawArgs, exists := m["arguments"]; exists && rawArgs != nil {
+			if args, ok := rawArgs.(string); ok {
+				p.WriteString(args)
+			} else {
+				p.nonCalibratable = true
+			}
 		}
 	case responsesItemTypeFunctionCallOutput:
 		appendResponsesOutputText(p, m["output"])
 	case responsesItemTypeReasoning:
+		if hasNonEmptyResponsesField(m["encrypted_content"]) || hasNonEmptyResponsesField(m["content"]) {
+			p.nonCalibratable = true
+		}
 		appendResponsesSummaryText(p, m["summary"])
+	default:
+		p.nonCalibratable = true
 	}
 	return features
+}
+
+// hasNonEmptyResponsesField reports whether an unpacked Responses reasoning
+// field (encrypted_content or content) carries data rather than being absent,
+// null, empty string, or empty array.
+func hasNonEmptyResponsesField(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	default:
+		return true
+	}
 }
 
 // appendResponsesOutputText flattens a function_call_output item's "output"
@@ -631,31 +872,56 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 // {"type": "output_text", "text": ...}.
 func appendResponsesOutputText(p *tokenPacker, output any) {
 	switch v := output.(type) {
+	case nil:
 	case string:
 		p.WriteString(v)
 	case []any:
 		for _, part := range v {
-			if m, ok := part.(map[string]any); ok {
-				if text, ok := m["text"].(string); ok {
-					p.WriteString(text)
-				}
+			m, ok := part.(map[string]any)
+			if !ok {
+				p.nonCalibratable = true
+				continue
+			}
+			partType, typeOK := m["type"].(string)
+			text, textOK := m["text"].(string)
+			if textOK {
+				p.WriteString(text)
+			}
+			if !textOK || (m["type"] != nil && !typeOK) || (partType != "" && partType != reqcommon.PartTypeInputText && partType != reqcommon.PartTypeOutputText) {
+				p.nonCalibratable = true
 			}
 		}
+	default:
+		p.nonCalibratable = true
 	}
 }
 
 // appendResponsesSummaryText flattens a reasoning item's "summary" field: an
 // array of {"type": "summary_text", "text": ...} parts.
 func appendResponsesSummaryText(p *tokenPacker, summary any) {
+	if summary == nil {
+		return
+	}
 	parts, ok := summary.([]any)
 	if !ok {
+		p.nonCalibratable = true
 		return
 	}
 	for _, part := range parts {
-		if m, ok := part.(map[string]any); ok {
-			if text, ok := m["text"].(string); ok {
-				p.WriteString(text)
-			}
+		m, ok := part.(map[string]any)
+		if !ok {
+			p.nonCalibratable = true
+			continue
+		}
+		text, textOK := m["text"].(string)
+		if textOK {
+			p.WriteString(text)
+		} else {
+			p.nonCalibratable = true
+		}
+		partType, typeOK := m["type"].(string)
+		if (m["type"] != nil && !typeOK) || (partType != "" && partType != "summary_text") {
+			p.nonCalibratable = true
 		}
 	}
 }
@@ -664,12 +930,15 @@ func appendResponsesSummaryText(p *tokenPacker, summary any) {
 // string, or an array of content parts.
 func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkrequest.MultiModalFeature, content any) []fwkrequest.MultiModalFeature {
 	switch v := content.(type) {
+	case nil:
 	case string:
 		p.WriteString(v)
 	case []any:
 		for _, part := range v {
 			features = b.appendResponsesContentPart(p, features, part)
 		}
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
@@ -682,44 +951,68 @@ func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkre
 func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []fwkrequest.MultiModalFeature, part any) []fwkrequest.MultiModalFeature {
 	m, ok := part.(map[string]any)
 	if !ok {
+		p.nonCalibratable = true
 		return features
 	}
 	switch m["type"] {
 	case reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText:
 		if text, ok := m["text"].(string); ok {
 			p.WriteString(text)
+		} else {
+			p.nonCalibratable = true
 		}
 	case "input_image":
+		p.nonCalibratable = true
 		if url, ok := m["image_url"].(string); ok && url != "" {
 			features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
 		}
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
 
-// maxEstimatedPromptTokens bounds the token stream that multimodal placeholders
-// may grow a request to. Placeholder counts come from client-declared values
-// (image headers, x-llm-d-video-* and x-llm-d-audio-* headers), so without a
-// bound a request of a few bytes could ask for terabytes of placeholders. The
-// value is above the context window of current multimodal models, so it only
-// affects requests the model server would reject anyway.
+// maxEstimatedPromptTokens is the overall memory bound on the token stream that
+// multimodal placeholders may grow a request to. Placeholder counts come from
+// client-declared values (image headers, x-llm-d-video-* and x-llm-d-audio-*
+// headers), so without a bound a request of a few bytes could allocate terabytes
+// of placeholder tokens. The multimodal budget is separate and smaller, so this
+// value only bounds the tokens themselves.
 const maxEstimatedPromptTokens = 1 << 20
+
+// defaultMaxMultimodalTokens bounds the placeholders of all multimodal assets in
+// one request unless estimate.maxMultimodalTokens overrides it. Every asset is
+// priced from client-declared headers, so the request-wide bound holds however
+// a client spreads the count: one huge video or audio header, a fake image
+// header, or many assets. The value fits within typical multimodal context
+// windows, keeping the in-flight load booked for one request realistic.
+const defaultMaxMultimodalTokens = 32768
 
 // appendMMAsset aligns the stream to a token boundary, appends count placeholder
 // pseudo-tokens derived from a stable content hash, and records the matching
 // feature under modality so labels agree with the vllm backend. count is
-// clamped so the stream stays within maxEstimatedPromptTokens, but every asset
-// keeps at least one placeholder so it still carries weight.
+// clamped to the request's remaining multimodal budget and to
+// maxEstimatedPromptTokens, but every asset keeps at least one placeholder so it
+// still carries weight.
 func appendMMAsset(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, content string, count int) []fwkrequest.MultiModalFeature {
 	return appendMMAssetHash(p, features, modality, xxhash.Sum64String(content), count)
 }
 
 // appendMMAssetHash appends count placeholder tokens (a precomputed content
 // hash repeated count times) so the asset carries weight in the stream, and
-// reports it as a MultiModalFeature with its token offset and span.
+// reports it as a MultiModalFeature with its token offset and span. The budget
+// is independent of the stream offset, so a long text history does not shrink
+// the placeholders of a normal image. Truncating the last asset only changes
+// the tail of its own hash run, leaving earlier assets and their blocks stable.
 func appendMMAssetHash(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) []fwkrequest.MultiModalFeature {
+	p.nonCalibratable = true
 	offset := p.Align()
-	count = max(min(count, maxEstimatedPromptTokens-offset), 1)
+	limit := maxEstimatedPromptTokens - offset
+	if p.mmBudget > 0 {
+		limit = min(limit, max(p.mmBudget-p.mmUsed, 0))
+	}
+	count = max(min(count, limit), 1)
+	p.mmUsed += count
 	p.AppendToken(uint32(sum), count) //#nosec G115 -- intentional hash truncation to build a placeholder token, not an overflow
 
 	return append(features, fwkrequest.MultiModalFeature{
@@ -741,6 +1034,15 @@ type tokenPacker struct {
 	// Bytes past n stay zero, so finishing a short tail pads it in place.
 	tail [fwkrequest.BytesPerToken]byte
 	n    int
+	// mmBudget is the multimodal placeholder budget for the request. Zero means
+	// no per-request budget, so a zero-value packer stays usable on its own.
+	mmBudget int
+	// mmUsed is the number of multimodal placeholders written so far.
+	mmUsed int
+	// nonCalibratable marks that the prompt contains media, server-side history,
+	// or content types not packed by the estimate backend, so usage.PromptTokens
+	// is not directly comparable to the byte-packed count.
+	nonCalibratable bool
 }
 
 // WriteString writes s into the stream.

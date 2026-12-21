@@ -764,6 +764,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					map[string]any{"role": "user", "content": "hello"},
 				},
 				"tools":                        []any{map[string]any{"type": "function"}},
+				"modalities":                   []any{"text", "audio"},
 				"documents":                    []any{map[string]any{"content": "doc"}},
 				"chat_template":                "custom template",
 				"return_assistant_tokens_mask": true,
@@ -774,8 +775,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			want: &request.InferenceRequestBody{
 				ChatCompletions: &request.ChatCompletionsRequest{
 					Messages:                  []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
-					Tools:                     []any{map[string]any{"type": "function"}},
-					Documents:                 []any{map[string]any{"content": "doc"}},
+					Tools:                     []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
+					Modalities:                []string{"text", "audio"},
+					Documents:                 []json.RawMessage{json.RawMessage(`{"content":"doc"}`)},
 					ChatTemplate:              "custom template",
 					ReturnAssistantTokensMask: true,
 					ContinueFinalMessage:      true,
@@ -788,6 +790,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 						map[string]any{"role": "user", "content": "hello"},
 					},
 					"tools":                        []any{map[string]any{"type": "function"}},
+					"modalities":                   []any{"text", "audio"},
 					"documents":                    []any{map[string]any{"content": "doc"}},
 					"chat_template":                "custom template",
 					"return_assistant_tokens_mask": true,
@@ -1542,10 +1545,68 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name:    "embeddings request with messages",
+			headers: map[string]string{":path": "/v1/embeddings"},
+			body: map[string]any{
+				"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+				"messages": []any{map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/page.png"}},
+				}}},
+			},
+			want: &request.InferenceRequestBody{
+				Embeddings: &request.EmbeddingsRequest{
+					Messages: request.EmbeddingsMessages{{{Role: "user", Content: request.Content{Structured: []request.ContentBlock{
+						{Type: "image_url", ImageURL: request.ImageBlock{URL: "https://example.com/page.png"}},
+					}}}}},
+				},
+				Payload: request.PayloadMap{
+					"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+					"messages": []any{map[string]any{"role": "user", "content": []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/page.png"}},
+					}}},
+				},
+			},
+		},
+		{
+			name:    "embeddings request with conversations as input",
+			headers: map[string]string{":path": "/v1/embeddings"},
+			body: map[string]any{
+				"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+				"input": []any{
+					[]any{map[string]any{"role": "query", "content": "first"}},
+					[]any{map[string]any{"role": "document", "content": "second"}},
+				},
+			},
+			want: &request.InferenceRequestBody{
+				Embeddings: &request.EmbeddingsRequest{
+					Messages: request.EmbeddingsMessages{
+						{{Role: "query", Content: request.Content{Raw: "first"}}},
+						{{Role: "document", Content: request.Content{Raw: "second"}}},
+					},
+				},
+				Payload: request.PayloadMap{
+					"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+					"input": []any{
+						[]any{map[string]any{"role": "query", "content": "first"}},
+						[]any{map[string]any{"role": "document", "content": "second"}},
+					},
+				},
+			},
+		},
+		{
 			name:    "embeddings request missing input",
 			headers: map[string]string{":path": "/v1/embeddings"},
 			body: map[string]any{
 				"model": "text-embedding-3-small",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "embeddings request with empty messages",
+			headers: map[string]string{":path": "/v1/embeddings"},
+			body: map[string]any{
+				"model":    "text-embedding-3-small",
+				"messages": []any{},
 			},
 			wantErr: true,
 		},
@@ -1952,6 +2013,7 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 		{name: "null prompt with prompt_embeds", body: `{"model":"m","prompt":null,"prompt_embeds":"AAAA"}`},
 		{name: "empty prompt with prompt_embeds", body: `{"model":"m","prompt":"","prompt_embeds":"AAAA"}`},
 		{name: "prompt_embeds without prompt", body: `{"model":"m","prompt_embeds":["AAAA","BBBB"]}`},
+		{name: "empty_embeddings_without_prompt", body: `{"model":"m","prompt_embeds":[]}`, wantErr: true},
 		{name: "null prompt without prompt_embeds", body: `{"model":"m","prompt":null}`, wantErr: true},
 		{name: "null prompt_embeds", body: `{"model":"m","prompt_embeds":null}`, wantErr: true},
 	} {
@@ -2037,6 +2099,108 @@ func TestOpenAIParser_ParseRequestCompletionsExactCasePrompt(t *testing.T) {
 	}
 }
 
+// vLLM decodes request bodies with pydantic, which matches field names with
+// exact case and ignores a case-variant key such as "Messages" or "Content".
+// The router must score and hash the same exact-case value vLLM serves,
+// regardless of where the case-variant key sits in the body.
+func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": reqcommon.PathChatCompletions}
+
+	for _, tt := range []struct {
+		name          string
+		body          string
+		wantText      string
+		wantCacheSalt string
+	}{
+		{
+			name:     "exact_case_keys_only",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_Messages_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}],"Messages":[{"role":"user","content":"INJECTED"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_Messages_before",
+			body:     `{"model":"m","Messages":[{"role":"user","content":"INJECTED"}],"messages":[{"role":"user","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_wrong_typed_Messages_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}],"Messages":123}`,
+			wantText: "hi",
+		},
+		{
+			name:     "content_ignores_Content_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "content_ignores_Content_before",
+			body:     `{"model":"m","messages":[{"role":"user","Content":"INJECTED","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:          "cache_salt_ignores_Cache_Salt_after",
+			body:          `{"model":"m","cache_salt":"tenant-a","Cache_Salt":"tenant-b","messages":[{"role":"user","content":"hi"}]}`,
+			wantText:      "hi",
+			wantCacheSalt: "tenant-a",
+		},
+		{
+			name:          "cache_salt_ignores_Cache_Salt_before",
+			body:          `{"model":"m","Cache_Salt":"tenant-b","cache_salt":"tenant-a","messages":[{"role":"user","content":"hi"}]}`,
+			wantText:      "hi",
+			wantCacheSalt: "tenant-a",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.ChatCompletions == nil || len(got.Body.ChatCompletions.Messages) != 1 {
+				t.Fatalf("ChatCompletions = %+v, want one message", got.Body.ChatCompletions)
+			}
+			if text := got.Body.ChatCompletions.Messages[0].Content.Raw; text != tt.wantText {
+				t.Fatalf("Messages[0].Content.Raw = %q, want %q", text, tt.wantText)
+			}
+			if salt := got.Body.ChatCompletions.CacheSalt; salt != tt.wantCacheSalt {
+				t.Fatalf("CacheSalt = %q, want %q", salt, tt.wantCacheSalt)
+			}
+		})
+	}
+}
+
+func TestParseRequestReadsExactCaseCompletionsCacheSaltAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": reqcommon.PathCompletions}
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "exact_case_cache_salt_only", body: `{"model":"m","prompt":"hi","cache_salt":"tenant-a"}`},
+		{name: "cache_salt_ignores_Cache_Salt_after", body: `{"model":"m","prompt":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`},
+		{name: "cache_salt_ignores_Cache_Salt_before", body: `{"model":"m","prompt":"hi","Cache_Salt":"tenant-b","cache_salt":"tenant-a"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.Completions == nil {
+				t.Fatal("ParseRequest() Completions = nil")
+			}
+			if salt := got.Body.Completions.CacheSalt; salt != "tenant-a" {
+				t.Fatalf("CacheSalt = %q, want %q", salt, "tenant-a")
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -2067,15 +2231,16 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 		},
 		{
 			name: "responses number out of range", path: reqcommon.PathResponses,
-			body:      `{"input":"hi","tools":[{"type":"function","parameters":{"type":"object","maximum":1e400}}]}`,
-			wantField: "tools",
-			wantErr:   "invalid responses request: tools.0.parameters.maximum: cannot unmarshal number 1e400 into float64",
+			body:      `{"input":[{"role":"user","content":"hi","maximum":1e400}]}`,
+			wantField: "input",
+			wantErr:   "invalid responses request: input.0.maximum: cannot unmarshal number 1e400 into float64",
 		},
 		{
 			name: "completions string field from number", path: reqcommon.PathCompletions, body: `{"prompt":"hi","cache_salt":1}`, wantField: "cache_salt",
 			wantErr: "invalid completions request: cache_salt: cannot unmarshal number into string",
 		},
 		{name: "missing messages", body: `{"tools":[]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "only_case_variant_Messages", body: `{"Messages":[{"role":"user","content":"hi"}]}`, wantErr: "invalid chat completions request: must have valid messages field"},
 		{name: "malformed JSON", body: `{"tools":[`, wantErr: "unexpected end of JSON input"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2105,6 +2270,51 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOpenAIParser_ToolsStayRawJSON checks that tool and document definitions
+// are kept as the client's raw JSON instead of being decoded, so their nested
+// JSON Schema costs no allocations per node and is never rejected for values
+// the EPP does not read.
+func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
+	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
+	const doc = `{"title":"t","text":"body"}`
+
+	t.Run("chat_completions", func(t *testing.T) {
+		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `],"documents":[` + doc + `]}`
+		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathChatCompletions})
+		if err != nil {
+			t.Fatalf("ParseRequest: %v", err)
+		}
+		chat := got.Body.ChatCompletions
+		if chat == nil {
+			t.Fatal("ChatCompletions is nil")
+		}
+		if len(chat.Tools) != 1 || string(chat.Tools[0]) != tool {
+			t.Fatalf("Tools = %q, want [%s]", chat.Tools, tool)
+		}
+		if len(chat.Documents) != 1 || string(chat.Documents[0]) != doc {
+			t.Fatalf("Documents = %q, want [%s]", chat.Documents, doc)
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		body := `{"model":"m","input":"hi","tools":[` + tool + `]}`
+		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathResponses})
+		if err != nil {
+			t.Fatalf("ParseRequest: %v", err)
+		}
+		responses := got.Body.Responses
+		if responses == nil {
+			t.Fatal("Responses is nil")
+		}
+		if want := "[" + tool + "]"; string(responses.Tools) != want {
+			t.Fatalf("Tools = %s, want %s", responses.Tools, want)
+		}
+		if !responses.HasTools() {
+			t.Fatal("HasTools() = false, want true")
+		}
+	})
 }
 
 func TestOpenAIParser_RepackagePreservesLargeJSONInteger(t *testing.T) {

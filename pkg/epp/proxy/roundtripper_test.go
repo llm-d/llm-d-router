@@ -1,0 +1,702 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
+)
+
+const (
+	chatPath   = "/v1/chat/completions"
+	grpcPath   = "/test.Inference/Generate"
+	opaquePath = "/opaque"
+	wsPath     = "/ws"
+	trustToken = "process-token"
+)
+
+var chatBody = []byte(`{"model":"client-model","messages":[{"role":"user","content":"hi"}]}`)
+
+// director routes every call to pod and records what the session reports.
+type director struct {
+	pod       *fwkdl.EndpointMetadata
+	answer    int
+	err       error
+	incoming  string
+	target    string
+	set       map[string]string
+	drop      string
+	waitQueue bool
+	evictions *eviction.EvictionRegistry
+
+	mu         sync.Mutex
+	trusted    bool
+	headers    map[string]string
+	item       *fwkfc.EvictionItem
+	queueDone  bool
+	ends       int
+	cause      fwkrh.TerminationCause
+	grpcStatus string
+	traceID    string
+	baggage    string
+}
+
+func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	d.mu.Lock()
+	d.trusted = reqCtx.TrustedCaller
+	d.headers = maps.Clone(reqCtx.Request.Headers)
+	d.traceID = trace.SpanContextFromContext(ctx).TraceID().String()
+	d.baggage = baggage.FromContext(ctx).Member("tenant").Value()
+	d.mu.Unlock()
+	if d.waitQueue {
+		<-ctx.Done()
+		d.mu.Lock()
+		d.queueDone = true
+		d.mu.Unlock()
+		return reqCtx, errcommon.Error{
+			Code:    errcommon.ServiceUnavailable,
+			Msg:     "queue wait cancelled",
+			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonContextCancelled)},
+		}
+	}
+	if d.err != nil {
+		return reqCtx, d.err
+	}
+	reqCtx.TargetPod = d.pod
+	reqCtx.TargetEndpoint = net.JoinHostPort(d.pod.Address, d.pod.Port)
+	reqCtx.AnswerStatus = d.answer
+	reqCtx.IncomingModelName = d.incoming
+	reqCtx.TargetModelName = d.target
+	reqCtx.FlowControlAdmitted = true
+	reqCtx.FlowControlQueueDuration = 7 * time.Millisecond
+	for k, v := range d.set {
+		reqCtx.Request.Headers[k] = v
+	}
+	delete(reqCtx.Request.Headers, d.drop)
+	if d.evictions != nil {
+		ch := make(chan struct{})
+		d.evictions.Register(reqCtx.Request.ID, ch)
+		d.mu.Lock()
+		d.item = &fwkfc.EvictionItem{RequestID: reqCtx.Request.ID, EvictCh: ch}
+		d.mu.Unlock()
+	}
+	return reqCtx, nil
+}
+
+func (d *director) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	return reqCtx
+}
+
+func (d *director) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	if endOfStream {
+		d.mu.Lock()
+		d.ends++
+		d.cause = reqCtx.TerminationCause
+		d.grpcStatus = reqCtx.ResponseGRPCStatus
+		d.mu.Unlock()
+	}
+	return reqCtx
+}
+
+func (d *director) GetRandomEndpoint() *fwkdl.EndpointMetadata {
+	return d.pod
+}
+
+// ended returns the number of end-of-response calls and the last termination cause.
+func (d *director) ended() (int, fwkrh.TerminationCause) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ends, d.cause
+}
+
+func (d *director) evict(t *testing.T) {
+	t.Helper()
+	d.mu.Lock()
+	item := d.item
+	d.mu.Unlock()
+	require.NotNil(t, item, "the request was not scheduled")
+	evictor := eviction.NewImmediateResponseEvictor()
+	evictor.SetRegistry(d.evictions)
+	require.NoError(t, evictor.Evict(t.Context(), item))
+}
+
+type modelsResponder struct{}
+
+func (modelsResponder) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "models", Name: "models"}
+}
+
+func (modelsResponder) Respond(_ context.Context, line *fwkrh.RequestLine, _ []fwkdl.Endpoint) (*fwkrh.LocalResponse, error) {
+	if line.Path != "/v1/models" {
+		return nil, nil //nolint:nilnil
+	}
+	return &fwkrh.LocalResponse{Headers: map[string]string{"content-type": "application/json"}, Body: []byte(`{"data":[]}`)}, nil
+}
+
+func newRegistry(t *testing.T) *parsing.ParserRegistry {
+	t.Helper()
+	r := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), passthrough.NewPassthroughParser()}, logr.Discard())
+	methods, err := reqcommon.NewGRPCMethodAllowlist([]string{grpcPath})
+	require.NoError(t, err)
+	r.SetGRPCMethodAllowlist(methods)
+	paths, err := reqcommon.NewHTTPPathAllowlist([]string{opaquePath, wsPath})
+	require.NoError(t, err)
+	r.SetHTTPPathAllowlist(paths)
+	return r
+}
+
+func newEngine(t *testing.T, d *director, cfg engine.Config) *engine.Engine {
+	t.Helper()
+	deps := engine.Dependencies{
+		Config:         cfg,
+		Director:       d,
+		ParserRegistry: newRegistry(t),
+		Responders:     []fwkrh.Responder{modelsResponder{}},
+	}
+	if d.evictions != nil {
+		deps.EvictionLookup = d.evictions
+	}
+	return engine.NewWithDependencies(deps)
+}
+
+func podEndpoint(t *testing.T, addr string) *fwkdl.EndpointMetadata {
+	t.Helper()
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	return &fwkdl.EndpointMetadata{Address: host, Port: port}
+}
+
+func newH2CServer(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.Protocols = new(http.Protocols)
+	srv.Config.Protocols.SetHTTP1(true)
+	srv.Config.Protocols.SetUnencryptedHTTP2(true)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func h2cTransport(t *testing.T) *http.Transport {
+	t.Helper()
+	tr := &http.Transport{Protocols: new(http.Protocols)}
+	tr.Protocols.SetUnencryptedHTTP2(true)
+	t.Cleanup(tr.CloseIdleConnections)
+	return tr
+}
+
+func newRequest(ctx context.Context, t *testing.T, method, path string, body []byte) *http.Request {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://epp.local"+path, r)
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	return req
+}
+
+func newGRPCRequest(ctx context.Context, t *testing.T) *http.Request {
+	t.Helper()
+	req := newRequest(ctx, t, http.MethodPost, grpcPath, []byte{0, 0, 0, 0, 1, 'x'})
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	req.Header.Set("TE", "trailers")
+	return req
+}
+
+// countingTransport fails every call and counts them.
+type countingTransport struct{ calls atomic.Int32 }
+
+func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.calls.Add(1)
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return nil, errors.New("pod transport must not be called")
+}
+
+func TestRoundTrip_LocalReplies(t *testing.T) {
+	t.Parallel()
+	saturated := errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Msg:     "saturated",
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+	}
+	noEndpoints := errcommon.Error{
+		Code:    errcommon.ServiceUnavailable,
+		Msg:     "no endpoints",
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+	}
+	tests := []struct {
+		name        string
+		grpc        bool
+		models      bool
+		answer      int
+		err         error
+		wantStatus  int
+		wantGRPC    codes.Code
+		wantDropped errcommon.RequestDroppedReason
+		wantBody    string
+	}{
+		{name: "models_get_http", models: true, wantStatus: http.StatusOK, wantBody: `{"data":[]}`},
+		{name: "gate_miss_http", answer: http.StatusNoContent, wantStatus: http.StatusNoContent},
+		{name: "unclaimed_http", answer: http.StatusPreconditionFailed, wantStatus: http.StatusPreconditionFailed},
+		{name: "gate_miss_grpc", grpc: true, answer: http.StatusNoContent, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition},
+		{name: "unclaimed_grpc", grpc: true, answer: http.StatusPreconditionFailed, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition},
+		{name: "saturated_http", err: saturated, wantStatus: http.StatusTooManyRequests, wantDropped: errcommon.RequestDroppedReasonSaturated},
+		{name: "saturated_grpc", grpc: true, err: saturated, wantStatus: http.StatusOK, wantGRPC: codes.ResourceExhausted, wantDropped: errcommon.RequestDroppedReasonSaturated},
+		{name: "no_endpoints_http", err: noEndpoints, wantStatus: http.StatusServiceUnavailable, wantDropped: errcommon.RequestDroppedReasonNoEndpoints},
+		{name: "no_endpoints_grpc", grpc: true, err: noEndpoints, wantStatus: http.StatusOK, wantGRPC: codes.Unavailable, wantDropped: errcommon.RequestDroppedReasonNoEndpoints},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, answer: tc.answer, err: tc.err}
+			pods := &countingTransport{}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pods})
+
+			var req *http.Request
+			switch {
+			case tc.grpc:
+				req = newGRPCRequest(t.Context(), t)
+			case tc.models:
+				req = newRequest(t.Context(), t, http.MethodGet, "/v1/models", nil)
+			default:
+				req = newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+			}
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Same(t, req, resp.Request)
+			assert.Zero(t, pods.calls.Load())
+			assert.Equal(t, string(tc.wantDropped), resp.Header.Get(errcommon.RequestDroppedReasonHeaderKey))
+			if tc.grpc {
+				assert.Equal(t, grpcframe.MediaType, resp.Header.Get(reqcommon.HeaderContentType))
+				assert.Equal(t, strconv.Itoa(int(tc.wantGRPC)), resp.Header.Get(grpcframe.HeaderStatus))
+				assert.Empty(t, body)
+				return
+			}
+			assert.Empty(t, resp.Header.Get(grpcframe.HeaderStatus))
+			if tc.wantBody != "" {
+				assert.Equal(t, tc.wantBody, string(body))
+			}
+		})
+	}
+}
+
+func TestRoundTrip_DialError(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	tests := []struct {
+		name string
+		grpc bool
+	}{
+		{name: "http_returns_error"},
+		{name: "grpc_returns_unavailable", grpc: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := &director{pod: podEndpoint(t, addr)}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+			if tc.grpc {
+				req = newGRPCRequest(t.Context(), t)
+			}
+			resp, err := rt.RoundTrip(req)
+			if resp != nil {
+				require.NoError(t, resp.Body.Close())
+			}
+
+			ends, cause := d.ended()
+			assert.Equal(t, 1, ends)
+			assert.Equal(t, fwkrh.TerminationCauseError, cause)
+			if !tc.grpc {
+				var opErr *net.OpError
+				require.ErrorAs(t, err, &opErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, strconv.Itoa(int(codes.Unavailable)), resp.Header.Get(grpcframe.HeaderStatus))
+			assert.Same(t, req, resp.Request)
+		})
+	}
+}
+
+func TestRoundTrip_HeaderConversionAndMutations(t *testing.T) {
+	t.Parallel()
+	var got http.Header
+	var gotHost string
+	pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		gotHost = r.Host
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(routing.FailedStageHeader, "prefill")
+		w.Header().Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+		_, _ = io.WriteString(w, `{"model":"m","choices":[]}`)
+	}))
+	t.Cleanup(pod.Close)
+
+	d := &director{
+		pod:  podEndpoint(t, pod.Listener.Addr().String()),
+		set:  map[string]string{"x-added": "by-plugin"},
+		drop: "x-drop",
+	}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{})
+	req := newRequest(t.Context(), t, http.MethodPost, chatPath+"?api-version=1", chatBody)
+	req.Header.Add("X-Repeated", "first")
+	req.Header.Add("X-Repeated", "last")
+	req.Header.Set("X-Drop", "client")
+	req.Header.Set("X-Keep", "client")
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	d.mu.Lock()
+	seen := d.headers
+	d.mu.Unlock()
+	assert.Equal(t, "last", seen["x-repeated"])
+	assert.Equal(t, strconv.Itoa(len(chatBody)), seen["content-length"])
+	assert.Equal(t, http.MethodPost, seen[":method"])
+	assert.Equal(t, chatPath+"?api-version=1", seen[":path"])
+	assert.NotContains(t, seen, "X-Keep")
+
+	assert.Equal(t, "by-plugin", got.Get("X-Added"))
+	assert.Empty(t, got.Values("X-Drop"))
+	assert.Equal(t, []string{"client"}, got.Values("X-Keep"))
+	assert.Empty(t, got.Get(metadata.DestinationEndpointKey))
+	assert.Equal(t, pod.Listener.Addr().String(), gotHost)
+
+	assert.Empty(t, resp.Header.Get(routing.FailedStageHeader))
+	assert.Equal(t, "7", resp.Header.Get(metadata.FlowQueueDurationHeaderKey))
+	assert.Same(t, req, resp.Request)
+}
+
+func TestRoundTrip_CallerTrust(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		header      string
+		token       string
+		wantTrusted bool
+	}{
+		{name: "signed", header: trustToken, token: trustToken, wantTrusted: true},
+		{name: "unsigned", token: trustToken},
+		{name: "wrong_token", header: "forged", token: trustToken},
+		{name: "no_token_configured", header: trustToken},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var forwarded []string
+			pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				forwarded = r.Header.Values(reqcommon.TrustedCallerAuthHeaderKey)
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			t.Cleanup(pod.Close)
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{TrustToken: tc.token})
+			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+			if tc.header != "" {
+				req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, tc.header)
+			}
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			_, _ = io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+
+			d.mu.Lock()
+			assert.Equal(t, tc.wantTrusted, d.trusted)
+			d.mu.Unlock()
+			assert.Empty(t, forwarded)
+		})
+	}
+}
+
+func TestRoundTrip_HeaderTimeoutCoversQueueWait(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, waitQueue: true}
+		pods := &countingTransport{}
+		const timeout = 30 * time.Second
+		rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pods, HeaderTimeout: timeout})
+
+		start := time.Now()
+		resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)) //nolint:bodyclose // a timeout returns no response
+
+		require.ErrorIs(t, err, ErrResponseHeaderTimeout)
+		assert.Nil(t, resp)
+		assert.Equal(t, timeout, time.Since(start))
+		assert.Zero(t, pods.calls.Load())
+		d.mu.Lock()
+		assert.True(t, d.queueDone)
+		d.mu.Unlock()
+	})
+}
+
+func TestRoundTrip_HeaderTimeoutCoversStalledUpload(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		pods := &countingTransport{}
+		const timeout = 30 * time.Second
+		eng := newEngine(t, d, engine.Config{RequestBodyMemoryLimit: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pods, HeaderTimeout: timeout})
+		pr, pw := io.Pipe()
+		req := newRequest(t.Context(), t, http.MethodPost, chatPath, nil)
+		req.Body, req.ContentLength = pr, -1
+		go func() { _, _ = pw.Write(chatBody[:10]) }()
+
+		start := time.Now()
+		resp, err := rt.RoundTrip(req) //nolint:bodyclose // a timeout returns no response
+
+		require.ErrorIs(t, err, ErrResponseHeaderTimeout)
+		assert.Nil(t, resp)
+		assert.Equal(t, timeout, time.Since(start))
+		assert.Zero(t, pods.calls.Load())
+		synctest.Wait()
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes(), "the stalled read releases its reservation")
+		_, err = pw.Write([]byte("x"))
+		require.ErrorIs(t, err, io.ErrClosedPipe, "the request body is closed")
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
+	})
+}
+
+// blockingTransport holds every call until its context ends.
+type blockingTransport struct{}
+
+func (blockingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestRoundTrip_HeaderTimeoutWaitingOnPod(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		const timeout = 30 * time.Second
+		rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: blockingTransport{}, HeaderTimeout: timeout})
+
+		start := time.Now()
+		resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)) //nolint:bodyclose // a timeout returns no response
+
+		require.ErrorIs(t, err, ErrResponseHeaderTimeout)
+		assert.Nil(t, resp)
+		assert.Equal(t, timeout, time.Since(start))
+		ends, cause := d.ended()
+		assert.Equal(t, 1, ends)
+		assert.Equal(t, fwkrh.TerminationCauseError, cause, "a hung pod is not a client disconnect")
+	})
+}
+
+// TestRoundTrip_TraceHeaders sets the global propagator, so it does not run in parallel.
+func TestRoundTrip_TraceHeaders(t *testing.T) {
+	prev := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	t.Cleanup(func() { otel.SetTextMapPropagator(prev) })
+
+	const wireTraceID, stepTraceID = "4bf92f3577b34da6a3ce929d0e0e4736", "0af7651916cd43dd8448eb211c80319c"
+	stepSpan := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80, 0x31, 0x9c},
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	})
+	tests := []struct {
+		name        string
+		ctxSpan     bool
+		wantTraceID string
+	}{
+		{name: "wire_headers", wantTraceID: wireTraceID},
+		{name: "context_span_wins", ctxSpan: true, wantTraceID: stepTraceID},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			t.Cleanup(pod.Close)
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{})
+			ctx := t.Context()
+			if tc.ctxSpan {
+				ctx = trace.ContextWithSpanContext(ctx, stepSpan)
+			}
+			req := newRequest(ctx, t, http.MethodPost, chatPath, chatBody)
+			req.Header.Set("Traceparent", "00-"+wireTraceID+"-00f067aa0cc902b7-01")
+			req.Header.Set("Baggage", "tenant=acme")
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			_, _ = io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			assert.Equal(t, tc.wantTraceID, d.traceID)
+			assert.Equal(t, "acme", d.baggage)
+		})
+	}
+}
+
+func TestRoundTrip_RequestBodyLimits(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		cfg           engine.Config
+		unknownLength bool
+		wantStatus    int
+	}{
+		{name: "declared_length_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "unknown_length_over_size_limit", cfg: engine.Config{MaxRequestBodySize: 16}, unknownLength: true, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "declared_length_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, wantStatus: http.StatusTooManyRequests},
+		{name: "unknown_length_over_budget", cfg: engine.Config{MaxRequestBodySize: 1 << 10, RequestBodyMemoryLimit: 16}, unknownLength: true, wantStatus: http.StatusTooManyRequests},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+			pods := &countingTransport{}
+			eng := newEngine(t, d, tc.cfg)
+			rt := NewRoundTripper(eng, Config{PodTransport: pods})
+			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+			if tc.unknownLength {
+				// One byte per read, so the budget holds a partial reservation at the rejection.
+				req.Body = io.NopCloser(iotest.OneByteReader(bytes.NewReader(chatBody)))
+				req.ContentLength, req.GetBody = -1, nil
+			}
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Zero(t, pods.calls.Load())
+			if budget := eng.RequestBodyBudget(); budget != nil {
+				assert.Zero(t, budget.UsedBytes())
+			}
+		})
+	}
+}
+
+func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		grpc bool
+	}{
+		{name: "http_429"},
+		{name: "grpc_resource_exhausted", grpc: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			arrived := make(chan struct{})
+			podCancelled := make(chan struct{})
+			pod := newH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				close(arrived)
+				<-r.Context().Done()
+				close(podCancelled)
+			}))
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String()), evictions: eviction.NewEvictionRegistry()}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+			req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+			if tc.grpc {
+				req = newGRPCRequest(t.Context(), t)
+			}
+
+			type result struct {
+				resp *http.Response
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				resp, err := rt.RoundTrip(req) //nolint:bodyclose // closed after the result is received
+				done <- result{resp, err}
+			}()
+			<-arrived
+			d.evict(t)
+			res := <-done
+			<-podCancelled
+
+			require.NoError(t, res.err)
+			require.NoError(t, res.resp.Body.Close())
+			assert.Equal(t, string(errcommon.RequestDroppedReasonEvicted), res.resp.Header.Get(errcommon.RequestDroppedReasonHeaderKey))
+			if tc.grpc {
+				assert.Equal(t, http.StatusOK, res.resp.StatusCode)
+				assert.Equal(t, strconv.Itoa(int(codes.ResourceExhausted)), res.resp.Header.Get(grpcframe.HeaderStatus))
+			} else {
+				assert.Equal(t, http.StatusTooManyRequests, res.resp.StatusCode)
+			}
+			_, cause := d.ended()
+			assert.Equal(t, fwkrh.TerminationCauseEvicted, cause)
+		})
+	}
+}

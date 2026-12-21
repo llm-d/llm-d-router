@@ -47,8 +47,10 @@ type DecodeStep struct {
 	ec                ec.Connector
 	promptTokenParity string
 	forwardTokenIDs   bool
-	// budget is set when the pipeline enables force-streaming.
-	budget *forceStreamBudget
+	// budget is set when the pipeline enables force-streaming, with the
+	// delivery its forced replies take.
+	budget   *forceStreamBudget
+	delivery forceStreamDelivery
 }
 
 func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -82,7 +84,9 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 
 func (s *DecodeStep) Name() string { return DecodeStepName }
 
-func (s *DecodeStep) enableForceStream(budget *forceStreamBudget) { s.budget = budget }
+func (s *DecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
+	s.budget, s.delivery = budget, delivery
+}
 
 func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
@@ -97,6 +101,8 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return err
 	}
 	parity, injectedUsage := setupParity(DecodeStepName, s.promptTokenParity, logger, reqCtx, reqCtx.Body)
+
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
 
 	// Force-streaming applies only to a non-streaming request. A request whose
 	// reply may carry fields the reassembler drops (tool calls, logprobs,
@@ -116,8 +122,9 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 				leg := forceStreamLeg{step: DecodeStepName, upstream: coordmetrics.UpstreamDecode}
 				var sent bool
 				var err error
-				result, sent, err = tryForceStream(ctx, logger, s.gwClient, s.budget, leg, reqCtx, reqCtx.Body, shape, parity)
+				result, sent, err = tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, reqCtx.Body, shape, parity)
 				if result == "" {
+					abortCommitted(err)
 					return err
 				}
 				// The forced attempt failed with nothing written. Unless the connector
@@ -147,7 +154,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath, "stream", reqCtx.Stream)
 
-	proxyReq, err := newDecodeProxyRequest(ctx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
+	proxyReq, err := newDecodeProxyRequest(callCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
 	if err != nil {
 		return err
 	}
@@ -174,13 +181,13 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 }
 
 // kvHandoffReplaySafe reports whether a decode body's kv_transfer_params may be
-// sent a second time. Only kv-shared-storage qualifies: its decode pod re-reads
-// the shared store, so a replay finds the KV again. The other connectors name a
-// one-shot handoff: the NIXL blocks the prefiller frees once pulled, the
-// kv-offloading P2P batch the prefiller releases once fetched, or the SGLang
-// bootstrap room. A connector not listed here is treated as one-shot too.
+// sent a second time. kv-shared-storage qualifies because its decode pod re-reads
+// the shared store, so a replay finds the KV again; kv-none names no handoff at
+// all. The other connectors name a one-shot handoff: the NIXL blocks the
+// prefiller frees once pulled, the kv-offloading P2P batch the prefiller
+// releases once fetched, or the SGLang bootstrap room. A connector not listed here is treated as one-shot too.
 func kvHandoffReplaySafe(conn kv.Connector) bool {
-	return conn.Name() == kv.SharedStorage
+	return conn.Name() == kv.SharedStorage || conn.Name() == kv.None
 }
 
 // prepareDecodeBody mutates reqCtx.Body in place rather than on a clone (unlike
@@ -206,13 +213,23 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
-		if len(reqCtx.TokenIDs) > 0 {
+		if forwardsCompletionsTokenIDs(reqCtx) {
 			reqCtx.Body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
 	default:
 		// kvParams and injectUUIDs above already ran; both are harmless here
 		// since the request fails on this return and reqCtx.Body is never sent.
 		return unreachableFormatError(format)
+	}
+
+	if !reqCtx.PrefillRan && len(reqCtx.ECTransferParams) > 0 {
+		ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
+		if err != nil {
+			return fmt.Errorf("decode: %w", err)
+		}
+		if len(ecParams) > 0 {
+			reqCtx.Body[reqcommon.FieldECTransferParams] = ecParams
+		}
 	}
 	return nil
 }
@@ -261,7 +278,9 @@ func injectMediaPartUUIDs(items []any, apiType reqcommon.APIType, entries []pipe
 		modCounter[media.modality]++
 		hashes := hashesByMod[media.modality]
 		if localIdx < len(hashes) {
-			media.part[reqcommon.FieldUUID] = hashes[localIdx]
+			if hash := hashes[localIdx]; hash != "" {
+				media.part[reqcommon.FieldUUID] = hash
+			}
 			continue
 		}
 		// A miss means entries and parts got out of line upstream (see

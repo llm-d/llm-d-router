@@ -29,6 +29,8 @@ import (
 	testclock "k8s.io/utils/clock/testing"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // fakeInFlightEvictor is a configurable InFlightEvictor for controller tests.
@@ -385,6 +387,27 @@ func TestDispatchCycle_EmptyPool_NoReclamation(t *testing.T) {
 	// Positive control: the same demand against a measured overload reclaims.
 	h.endpointCandidates.Candidates = []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
 	assert.False(t, h.processor.dispatchCycle(h.ctx), "a saturated cycle must not dispatch")
+	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a measured overload must reclaim")
+}
+
+// Decode reads 0.2 and holds evictable in-flight requests, and the queued request is gated by the required prefill
+// stage, which has no endpoints, so revoking decode work cannot let it dispatch.
+func TestDispatchCycle_RequiredStageWithoutEndpoints_NoReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick, withRequiredStages(flowcontrol.SaturationStagePrefill))
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 6, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+	require.NoError(t, h.addQueue(testFlow).Add(h.newTestItem("req-blocked", testFlow, testTTL)))
+
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 0.2 }
+	h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode)
+	assert.False(t, h.processor.dispatchCycle(h.ctx))
+	assert.Empty(t, evictor.totalEvictCalls(), "a required stage without endpoints must not trigger reclamation")
+
+	// Positive control: with both stages present, a measured overload reclaims.
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.2 }
+	h.endpointCandidates.Candidates = roleEndpoints(bylabel.RolePrefill, bylabel.RoleDecode)
+	assert.False(t, h.processor.dispatchCycle(h.ctx))
 	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a measured overload must reclaim")
 }
 

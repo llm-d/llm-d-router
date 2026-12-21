@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -260,7 +261,6 @@ func TestZMQSubscribers_SameTopicUsesServingEndpointIdentity(t *testing.T) {
 			false,
 		))
 	}
-	time.Sleep(100 * time.Millisecond)
 
 	publishers := make([]zmq4.Socket, len(zmqEndpoints))
 	for i, endpoint := range zmqEndpoints {
@@ -268,7 +268,6 @@ func TestZMQSubscribers_SameTopicUsesServingEndpointIdentity(t *testing.T) {
 		defer publishers[i].Close()
 		require.NoError(t, publishers[i].Dial(endpoint))
 	}
-	time.Sleep(100 * time.Millisecond)
 
 	topic := []byte("kv@10.0.0.1:8000@TestModel")
 	payloads := [][]byte{
@@ -285,30 +284,21 @@ func TestZMQSubscribers_SameTopicUsesServingEndpointIdentity(t *testing.T) {
 	require.NotEmpty(t, keys)
 	firstKey := keys[0]
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	// Each publisher resends its batch with a fixed sequence until both
+	// subscriptions carry messages; a repeated sequence is not a reset.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for i, publisher := range publishers {
-			seq := make([]byte, 8)
-			binary.BigEndian.PutUint64(seq, uint64(i+1))
-			require.NoError(t, publisher.Send(zmq4.NewMsgFrom(topic, seq, payloads[i])))
+			require.NoError(c, publisher.Send(zmq4.NewMsgFrom(topic, seqFrame(uint64(i+1)), payloads[i])))
 		}
-
-		time.Sleep(50 * time.Millisecond)
 		result, lookupErr := index.Lookup(ctx, keys, nil)
-		require.NoError(t, lookupErr)
-		if len(result[firstKey]) != 2 {
-			continue
-		}
-
+		require.NoError(c, lookupErr)
+		require.Len(c, result[firstKey], 2)
 		got := []string{
 			result[firstKey][0].PodIdentifier,
 			result[firstKey][1].PodIdentifier,
 		}
-		assert.ElementsMatch(t, sourceEndpoints, got)
-		return
-	}
-
-	t.Fatal("timed out waiting for blocks from both serving endpoints")
+		assert.ElementsMatch(c, sourceEndpoints, got)
+	}, 5*time.Second, 20*time.Millisecond, "blocks from both serving endpoints must be indexed")
 }
 
 // TestZMQSubscriber_ShortSequenceFrameSkipped verifies that a message with a
@@ -397,18 +387,23 @@ func TestZMQSubscriber_SequenceResetWithoutSnapshotClearsPod(t *testing.T) {
 	pub := zmq4.NewPub(ctx)
 	defer pub.Close()
 	require.NoError(t, pub.Dial(pubEndpoint))
-	time.Sleep(100 * time.Millisecond)
 
 	topic := []byte("kv@10.0.0.1:8000@TestModel")
 	send := func(seq uint64, payload []byte) {
 		require.NoError(t, pub.Send(zmq4.NewMsgFrom(topic, seqFrame(seq), payload)))
 	}
-	send(0, buildDistinctBlockStoredPayload(t, 100))
+	// Resend sequence 0 until it is indexed, so the subscription is in place
+	// before sequence 1; repeating the same sequence is not a reset.
+	first := buildDistinctBlockStoredPayload(t, 100)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, pub.Send(zmq4.NewMsgFrom(topic, seqFrame(0), first)))
+		_, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
+		require.NoError(c, err)
+	}, 5*time.Second, 20*time.Millisecond)
 	send(1, buildDistinctBlockStoredPayload(t, 200))
 	require.Eventually(t, func() bool {
-		_, firstErr := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
-		_, secondErr := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 200))
-		return firstErr == nil && secondErr == nil
+		_, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 200))
+		return err == nil
 	}, 5*time.Second, 50*time.Millisecond)
 	oldRequestKey, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
 	require.NoError(t, err)
@@ -513,7 +508,12 @@ func newSnapshotHarnessWithTimers(
 	})
 	require.NoError(t, subManager.EnsureSubscriber(
 		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, snapshotEndpoint, "kv@", true))
-	time.Sleep(100 * time.Millisecond)
+	// The snapshot tests count frames and snapshot requests, so instead of
+	// resending, wait until the publisher has the subscription: nothing sent
+	// after that is dropped.
+	require.Eventually(t, func() bool {
+		return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
+	}, 5*time.Second, 10*time.Millisecond, "the subscriber never subscribed")
 
 	return &subscriberHarness{
 		ctx: ctx, index: index, pub: pub, subManager: subManager,
@@ -750,6 +750,7 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+2
 	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, gapsBefore+1, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+3, readCounterVec(t, metrics.EventsMissed, podID))
 
 	// Seq 8 misses seq 6 and 7.
@@ -757,7 +758,16 @@ func TestZMQSubscriber_GapAndCooldownDropMetrics(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+3
 	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, gapsBefore+2, readCounterVec(t, metrics.EventsSequenceGaps, podID))
 	assert.Equal(t, missedBefore+5, readCounterVec(t, metrics.EventsMissed, podID))
+
+	// Seq 10 misses seq 9.
+	h.send(t, 10, buildDistinctBlockStoredPayload(t, 1000))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, podID, "replay_cooldown") >= droppedBefore+4
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, gapsBefore+3, readCounterVec(t, metrics.EventsSequenceGaps, podID))
+	assert.Equal(t, missedBefore+6, readCounterVec(t, metrics.EventsMissed, podID))
 }
 
 func TestZMQSubscriber_MalformedFrameIncrementsDroppedMetric(t *testing.T) {

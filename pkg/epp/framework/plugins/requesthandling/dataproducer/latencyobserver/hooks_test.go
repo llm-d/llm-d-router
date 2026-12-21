@@ -131,6 +131,48 @@ func TestPreRequest(t *testing.T) {
 	})
 }
 
+// TestRequestAbandoned covers a request that passes Produce and then leaves
+// HandleRequest before PreRequest (an Admitter denial, a scheduler error, or a
+// prepareRequest failure). The director releases producer state through
+// fwkrh.RequestAbandoned; without it, the pin waits for the staleness janitor.
+func TestRequestAbandoned(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name    string
+		produce bool
+	}{
+		{name: "releases the pin written by Produce", produce: true},
+		{name: "is safe when Produce never ran", produce: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newObserver(t)
+			req := newRequest()
+			if tt.produce {
+				endpoints := []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(3)), newSchedEndpoint("b", inflightPtr(5))}
+				require.NoError(t, p.Produce(ctx, req, endpoints))
+			}
+
+			// Same assertion the director's releaseProducerState makes.
+			var plugin any = p
+			abandoner, ok := plugin.(fwkrh.RequestAbandoned)
+			require.True(t, ok, "Observer must implement fwkrh.RequestAbandoned to release its Produce state")
+			abandoner.RequestAbandoned(ctx, req)
+			abandoner.RequestAbandoned(ctx, req) // may be called more than once
+
+			_, found := p.PluginState.LastAccessTime(req.RequestID)
+			assert.False(t, found, "PluginState entry must be released, not left for the janitor")
+		})
+	}
+
+	t.Run("tolerates a nil request", func(t *testing.T) {
+		var plugin any = newObserver(t)
+		abandoner, ok := plugin.(fwkrh.RequestAbandoned)
+		require.True(t, ok)
+		abandoner.RequestAbandoned(ctx, nil)
+	})
+}
+
 func TestResponseBody(t *testing.T) {
 	ctx := context.Background()
 

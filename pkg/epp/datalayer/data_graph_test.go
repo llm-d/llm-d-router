@@ -1106,6 +1106,39 @@ func TestCreateMissingDataProducers_AlphaStabilityBlocked(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestCreateMissingDataProducers_PassesNonNilDecoder(t *testing.T) {
+	const producerType = "default-decoder-check-producer"
+	key := fwkplugin.NewDataKey("decoderCheckKey", producerType)
+	called := false
+	factories := map[string]fwkplugin.FactoryFunc{
+		producerType: func(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			called = true
+			if parameters == nil {
+				t.Error("default producer factory received nil decoder")
+			} else {
+				var cfg struct {
+					Enabled bool `json:"enabled"`
+				}
+				if err := parameters.Decode(&cfg); err != nil {
+					return nil, err
+				}
+			}
+			return &mockDataProducerP{
+				name:       name,
+				pluginType: producerType,
+				produces:   map[fwkplugin.DataKey]any{key: nil},
+			}, nil
+		},
+	}
+
+	handle := fwkplugin.NewEppHandle(t.Context(), func() []k8stypes.NamespacedName { return nil })
+	handle.AddPlugin("consumer", &MockSchedulingPlugin{consumes: map[fwkplugin.DataKey]any{key: nil}})
+
+	err := CreateMissingDataProducers(t.Context(), map[string]string{key.String(): producerType}, factories, handle)
+	assert.NoError(t, err)
+	assert.True(t, called)
+}
+
 // TestValidateAndOrder_RegistryChecks exercises the registry layer added in
 // the typed-attribute-slots change: ValidateAndOrderDataDependencies now
 // builds a *Registry from producer declarations and rejects consumers that

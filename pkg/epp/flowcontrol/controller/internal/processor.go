@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,10 @@ const (
 	dispatchStepDispatched
 )
 
+// idleDispatchInterval is the dispatch timer interval used while the queues hold
+// nothing to dispatch. A queue that holds work keeps the 1 ms interval.
+const idleDispatchInterval = 100 * time.Millisecond
+
 // ErrProcessorBusy is a sentinel error returned by the processor's Submit method indicating that the processor's
 // internal buffer is momentarily full and cannot accept new work.
 var ErrProcessorBusy = errors.New("processor is busy")
@@ -100,6 +105,7 @@ type Processor struct {
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
 	burstDrain           bool
+	requiredStages       []string
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -139,6 +145,15 @@ type Processor struct {
 	// queue-capacity rejections. Only accessed from the Run goroutine.
 	drain *drainEstimator
 
+	// queued reports whether the most recent dispatch cycle left work in a queue. The Run
+	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
+	// Only accessed from the Run goroutine.
+	queued bool
+
+	// Run deletes a global utilization series only when its limit disappears.
+	globalRequestsRecorded bool
+	globalBytesRecorded    bool
+
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
@@ -150,9 +165,10 @@ type Processor struct {
 	dropCounts [types.NumQueueOutcomes]atomic.Uint64
 }
 
-// regimeSample is one observation of the unavailability regime: whether the candidate pool was empty, and when that
-// answer last changed. The two travel together because a reader that mixed an emptiness from one observation with a
-// timestamp from another would charge queue wait against the wrong regime.
+// regimeSample is one observation of the unavailability regime: whether the candidate pool was empty or had no
+// endpoints for a required stage (flowcontrol.RequiredStagesDetector), and when that answer last changed. The two
+// travel together because a reader that mixed an emptiness from one observation with a timestamp from another would
+// charge queue wait against the wrong regime.
 type regimeSample struct {
 	empty bool
 	// since is the wall-clock time at which empty last changed value, or the zero time if it has never changed.
@@ -182,6 +198,7 @@ func NewProcessor(
 		poolName:             poolName,
 		saturationDetector:   saturationDetector,
 		burstDrain:           reservationsBoundSaturation(saturationDetector),
+		requiredStages:       requiredStages(saturationDetector),
 		endpointCandidates:   endpointCandidates,
 		usageLimitPolicy:     usageLimitPolicy,
 		bandSelectionPolicy:  bandSelectionPolicy,
@@ -265,9 +282,36 @@ func (p *Processor) Run(ctx context.Context) {
 	p.wg.Add(1)
 	go p.runCleanupSweep(ctx)
 
-	// Create a ticker for periodic dispatch attempts to avoid tight loops
-	dispatchTicker := p.clock.NewTicker(time.Millisecond)
-	defer dispatchTicker.Stop()
+	// Seed the registry's queue limits before admitting the first request.
+	if _, ok := p.saturationDetector.(flowcontrol.EndpointCapacityReporter); ok {
+		p.recordPoolCapacity(p.endpointCandidates.Locate(ctx, nil))
+	}
+
+	// A reset timer avoids waking the Run goroutine 1,000 times a second for an idle pool. While the
+	// queues are idle, a cycle only samples the endpoint pool and rewrites the saturation gauges: at
+	// 100 endpoints that is 6.8 KB and 25 allocs per cycle (BenchmarkDispatchCycleIdle). A new item
+	// still dispatches immediately through the enqueue case below, and a queue that holds work keeps
+	// the 1 ms interval.
+	dispatchInterval := time.Millisecond
+	dispatchTimer := p.clock.NewTimer(dispatchInterval)
+	defer dispatchTimer.Stop()
+
+	nextDispatchInterval := func() time.Duration {
+		if p.queued {
+			return time.Millisecond
+		}
+		return idleDispatchInterval
+	}
+	resetDispatchTimer := func(interval, elapsed time.Duration) {
+		if !dispatchTimer.Stop() {
+			select {
+			case <-dispatchTimer.C():
+			default:
+			}
+		}
+		dispatchInterval = interval
+		dispatchTimer.Reset(max(0, interval-elapsed))
+	}
 
 	var gcCh <-chan time.Time
 	var priorityBandUpdateCh <-chan map[int]struct{}
@@ -285,8 +329,8 @@ func (p *Processor) Run(ctx context.Context) {
 	//     loop will drain all queues and exit. This is the primary exit condition.
 	//  2. New Item Arrival: If an item is available on `enqueueChan`, it will be processed. This ensures that the
 	//     processor is responsive to new work.
-	//  3. Dispatch Ticker: Periodically triggers a dispatch cycle to attempt to dispatch items from existing queues,
-	//     ensuring that queued work is processed even when no new items arrive.
+	//  3. Dispatch Timer: Periodically triggers a dispatch cycle to attempt to dispatch items from existing queues,
+	//     resetting to the idle interval when a cycle leaves no work queued.
 	//  4. Priority Band Updates: Applies control-plane priority band topology changes.
 	//  5. Registry GC: Periodically garbage-collects idle flows and priority bands.
 	for {
@@ -308,12 +352,21 @@ func (p *Processor) Run(ctx context.Context) {
 			}
 			p.enqueue(item)
 			p.dispatchCycle(ctx) // Process immediately when an item arrives
-		case <-dispatchTicker.C():
-			if p.burstDrain {
-				p.drainBurst(ctx)
-			} else {
-				p.dispatchCycle(ctx) // Periodically attempt to dispatch from queues
+			// Re-arm only when the target interval changes. Stopping and re-arming on every
+			// arrival would keep the timer from ever firing while arrivals come faster than
+			// its interval, starving bursts and the periodic retry of held work.
+			if want := nextDispatchInterval(); want != dispatchInterval {
+				resetDispatchTimer(want, 0)
 			}
+		case tick := <-dispatchTimer.C():
+			p.dispatchTick(ctx)
+			// Anchor busy ticks to the scheduled time so neither wakeup delay nor
+			// dispatch work accumulates across a backlog.
+			var elapsed time.Duration
+			if p.queued {
+				elapsed = p.clock.Since(tick)
+			}
+			resetDispatchTimer(nextDispatchInterval(), elapsed)
 		case desired := <-priorityBandUpdateCh:
 			p.registryBackground.ApplyDesiredPriorities(desired)
 		case <-gcCh:
@@ -479,6 +532,35 @@ func flowAtLimit(snapshot contracts.CapacitySnapshot, flowQueue flowcontrol.Flow
 	return false
 }
 
+// recordPoolCapacity exports the pool's live intake capacity as the flow_control_pool_capacity_requests and
+// flow_control_pool_capacity_tokens gauges, from the saturation detector's per-endpoint capacity breakdown, and
+// publishes the request capacity to the registry for the queue capacity limits left unset. Only a detector that
+// implements flowcontrol.EndpointCapacityReporter produces series and publishes; an empty pool reports zero for
+// every capacity source.
+func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
+	reporter, reportsCapacity := p.saturationDetector.(flowcontrol.EndpointCapacityReporter)
+	if !reportsCapacity {
+		return
+	}
+	requests, tokens := reporter.EndpointCapacity(pool)
+	for _, source := range []flowcontrol.CapacitySource{
+		flowcontrol.CapacitySourceOverride,
+		flowcontrol.CapacitySourceEngine,
+		flowcontrol.CapacitySourceConfig,
+		flowcontrol.CapacitySourceDefault,
+	} {
+		metrics.RecordFlowControlPoolCapacityRequests(p.poolName, string(source), requests[source])
+		metrics.RecordFlowControlPoolCapacityTokens(p.poolName, string(source), tokens[source])
+	}
+	if receiver, receivesCapacity := p.registry.(contracts.DynamicCapacityReceiver); receivesCapacity {
+		var total uint64
+		for _, sum := range requests {
+			total += uint64(sum) //#nosec G115 -- per-endpoint capacities are non-negative sums
+		}
+		receiver.SetLiveRequestCapacity(total)
+	}
+}
+
 // recordCapacityUtilization emits occupancy/effective-capacity ratio gauges per priority band (aggregated over every
 // flow in the band, never per flow queue), plus the all-bands rollup in its own metric family when a global capacity
 // is configured. It reads one CapacitySnapshot per configured band; the metric contract (names, labels, semantics)
@@ -508,28 +590,41 @@ func (p *Processor) recordCapacityUtilization() {
 		}
 	}
 
-	// All-bands rollup, only when a global capacity is configured.
+	// All-bands rollup, only when a global capacity applies. A limit that goes away (for
+	// example the live intake capacity when the pool scales to zero) must drop its series,
+	// or Prometheus keeps the previous sample indefinitely.
 	if global.CapacityRequests > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationRequests(p.poolName,
 			float64(global.Len)/float64(global.CapacityRequests))
+		p.globalRequestsRecorded = true
+	} else if p.globalRequestsRecorded {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationRequests(p.poolName)
+		p.globalRequestsRecorded = false
 	}
 	if global.CapacityBytes > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationBytes(p.poolName,
 			float64(global.ByteSize)/float64(global.CapacityBytes))
+		p.globalBytesRecorded = true
+	} else if p.globalBytesRecorded {
+		metrics.DeleteFlowControlGlobalCapacityUtilizationBytes(p.poolName)
+		p.globalBytesRecorded = false
 	}
 }
 
-// drainBurst dispatches queued items in a bounded burst within a single dispatch tick. It continues past
-// finalized or swept head items within the same maxDispatchesPerTick bound, and stops early on
-// saturation, empty queues, pending arrivals on enqueueChan, context cancellation, or once the
-// burst has run for burstDrainTimeBudget.
-func (p *Processor) drainBurst(ctx context.Context) {
+// dispatchTick samples pool capacity once and runs one step or a bounded burst.
+// Each step looks up the current endpoints so it can observe changes during a burst.
+func (p *Processor) dispatchTick(ctx context.Context) {
 	start := p.clock.Now()
-	for range maxDispatchesPerTick {
+	for step := range maxDispatchesPerTick {
 		if ctx.Err() != nil {
 			return
 		}
-		if p.dispatchStep(ctx) == dispatchStepBlocked {
+		stepStart := p.clock.Now()
+		pool := p.endpointCandidates.Locate(ctx, nil)
+		if step == 0 {
+			p.recordPoolCapacity(pool)
+		}
+		if p.dispatchStep(ctx, pool, stepStart) == dispatchStepBlocked || !p.burstDrain {
 			return
 		}
 		if len(p.enqueueChan) > 0 {
@@ -546,6 +641,14 @@ func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
 	return ok && bounded.ReservationsBoundSaturation()
 }
 
+// requiredStages returns the stages sd declares through flowcontrol.RequiredStagesDetector, or nil.
+func requiredStages(sd flowcontrol.SaturationDetector) []string {
+	if required, ok := sd.(flowcontrol.RequiredStagesDetector); ok {
+		return required.RequiredStages()
+	}
+	return nil
+}
+
 // dispatchCycle attempts to dispatch a single item by offering priority bands a dispatch opportunity in the
 // order chosen by the BandSelectionPolicy. It applies the configured policies for each band to select an item
 // and then attempts to dispatch it. It returns true if an item was successfully dispatched, and false
@@ -559,21 +662,15 @@ func reservationsBoundSaturation(sd flowcontrol.SaturationDetector) bool {
 // priority, so gated bands form a contiguous tail and a skip under strict order only ever reaches further
 // gated bands.
 func (p *Processor) dispatchCycle(ctx context.Context) bool {
-	return p.dispatchStep(ctx) == dispatchStepDispatched
+	start := p.clock.Now()
+	pool := p.endpointCandidates.Locate(ctx, nil)
+	return p.dispatchStep(ctx, pool, start) == dispatchStepDispatched
 }
 
-func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
-	dispatchCycleStart := p.clock.Now()
+func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dispatchCycleStart time.Time) dispatchStepOutcome {
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
-
-	pool := p.endpointCandidates.Locate(ctx, nil)
-
-	// Run is the sole writer, so the load and the store cannot interleave with another write.
-	if empty := len(pool) == 0; empty != p.regime.Load().empty {
-		p.regime.Store(&regimeSample{empty: empty, since: p.clock.Now()})
-	}
 
 	prefill, decode, interleaved := partitionEndpoints(pool)
 
@@ -583,6 +680,7 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	decode = append(decode, interleaved...)
 
 	saturation := -1.0
+	unavailable := len(pool) == 0
 	for _, part := range []struct {
 		name      string
 		endpoints []fwkdl.Endpoint
@@ -594,7 +692,13 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 			metrics.DeleteFlowControlPoolSaturation(p.poolName, part.name)
 			metrics.DeleteFlowControlDetectorSaturationStage(part.name)
 			metrics.DeleteFlowControlDetectorCapacityStage(part.name)
+			metrics.DeleteFlowControlLocalInflightRequestsStage(part.name)
 			metrics.DeleteFlowControlStaleEndpointsStage(part.name)
+			if len(pool) > 0 && slices.Contains(p.requiredStages, part.name) {
+				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
+				unavailable = true
+				saturation = max(saturation, 1.0)
+			}
 			continue
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
@@ -609,17 +713,22 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
 		metrics.DeleteFlowControlDetectorSaturationStage("")
 		metrics.DeleteFlowControlDetectorCapacityStage("")
+		metrics.DeleteFlowControlLocalInflightRequestsStage("")
 		metrics.DeleteFlowControlStaleEndpointsStage("")
+	}
+
+	// Run is the sole writer, so the load and the store cannot interleave with another write.
+	if unavailable != p.regime.Load().empty {
+		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
 	}
 
 	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
 
-	// Record capacity utilization ratios (the demand-side twin of saturation) from the same periodic sample.
 	p.recordCapacityUtilization()
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	defer func() {
-		p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
+		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
 	p.usageLimitPolicy.ComputeLimit(ctx, saturation, priorities, ceilings)
@@ -646,6 +755,8 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
 		if saturation >= ceilings[i] {
+			// A gated band may still hold queued work behind the gate; syncBusy
+			// reads queue occupancy after the cycle.
 			continue
 		}
 
@@ -687,9 +798,9 @@ func (p *Processor) dispatchStep(ctx context.Context) dispatchStepOutcome {
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
 			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
-		// An empty pool has no measured load to reclaim against, and the blocked work cannot dispatch
+		// A pool that is empty or has no endpoints for a required stage cannot dispatch the blocked work
 		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
-		if p.reclamation != nil && len(pool) > 0 {
+		if p.reclamation != nil && !unavailable {
 			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
 		}
 	}

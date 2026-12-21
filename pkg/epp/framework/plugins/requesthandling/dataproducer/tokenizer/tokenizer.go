@@ -114,8 +114,7 @@ type tokenizerPluginConfig struct {
 	ModelName string `json:"modelName"`
 }
 
-// estimateConfig configures the estimation backend. Multimodal image, video,
-// and audio estimation are the only tunables; an empty config uses built-in defaults.
+// estimateConfig configures the estimation backend. Empty fields use built-in defaults.
 type estimateConfig struct {
 	// Image tunes multimodal image placeholder-token estimation.
 	Image *imageEstimateConfig `json:"image,omitempty"`
@@ -123,6 +122,43 @@ type estimateConfig struct {
 	Video *videoEstimateConfig `json:"video,omitempty"`
 	// Audio tunes multimodal audio placeholder-token estimation.
 	Audio *audioEstimateConfig `json:"audio,omitempty"`
+	// MaxMultimodalTokens bounds the placeholder tokens of all multimodal assets
+	// in one request. Zero uses defaultMaxMultimodalTokens; it cannot exceed
+	// maxEstimatedPromptTokens.
+	MaxMultimodalTokens int `json:"maxMultimodalTokens,omitempty"`
+	// CalibratePromptTokens enables online prompt token-count calibration from
+	// completed response usage.PromptTokens. Defaults to false.
+	CalibratePromptTokens bool `json:"calibratePromptTokens,omitempty"`
+}
+
+// maxMMTokens returns the configured multimodal placeholder budget, or zero when
+// unset so the backend applies its default.
+func (c *estimateConfig) maxMMTokens() int {
+	if c == nil {
+		return 0
+	}
+	return c.MaxMultimodalTokens
+}
+
+// validate checks the estimate configuration, returning the first invalid
+// setting. Zero is valid everywhere and selects a built-in default.
+func (c *estimateConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	if c.MaxMultimodalTokens < 0 {
+		return fmt.Errorf("estimate.maxMultimodalTokens must be non-negative, got %d", c.MaxMultimodalTokens)
+	}
+	if c.MaxMultimodalTokens > maxEstimatedPromptTokens {
+		return fmt.Errorf("estimate.maxMultimodalTokens must not exceed %d, got %d", maxEstimatedPromptTokens, c.MaxMultimodalTokens)
+	}
+	if c.Video != nil && c.Video.MaxVideoTokens < 0 {
+		return fmt.Errorf("estimate.video.maxVideoTokens must be non-negative, got %d", c.Video.MaxVideoTokens)
+	}
+	if c.Audio != nil && c.Audio.MaxAudioTokens < 0 {
+		return fmt.Errorf("estimate.audio.maxAudioTokens must be non-negative, got %d", c.Audio.MaxAudioTokens)
+	}
+	return nil
 }
 
 // audioEstimateConfig tunes how an audio's placeholder-token count is estimated:
@@ -146,7 +182,8 @@ type audioEstimateConfig struct {
 	DefaultDuration float64 `json:"defaultDuration,omitempty"`
 	// MaxAudioTokens caps the audio tower's tokens for a clip, before the
 	// overhead is added, so it matches the model's own limit (750 for gemma4).
-	// Zero means uncapped.
+	// Zero means no per-clip cap; estimate.maxMultimodalTokens still bounds the
+	// request.
 	MaxAudioTokens int `json:"maxAudioTokens,omitempty"`
 }
 
@@ -197,7 +234,8 @@ type videoEstimateConfig struct {
 	TokensPerFrame *tokensPerFrameConfig `json:"tokensPerFrame,omitempty"`
 	// Frames configures how many frames are sampled from the video.
 	Frames *framesConfig `json:"frames,omitempty"`
-	// MaxVideoTokens caps the total placeholder count. Zero means uncapped.
+	// MaxVideoTokens caps the total placeholder count. Zero means no per-video
+	// cap; estimate.maxMultimodalTokens still bounds the request.
 	MaxVideoTokens int `json:"maxVideoTokens,omitempty"`
 }
 
@@ -337,6 +375,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	if err != nil {
 		return nil, err
 	}
+	if p.calibrator != nil {
+		return &calibratingPlugin{Plugin: p}, nil
+	}
 
 	return p, nil
 }
@@ -344,13 +385,19 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 // NewPlugin constructs the backend named by 'backend', or the one the
 // configuration implies without it: vllm /render (selected by 'vllm' or
 // 'modelName'), or estimate byte-packing (the default when neither is set).
+// Callers that want the conditional ResponseBodyProcessor hook for
+// estimate.calibratePromptTokens should construct the plugin via PluginFactory.
 func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) (*Plugin, error) {
 	backendName, err := config.resolveBackend()
 	if err != nil {
 		return nil, fmt.Errorf("invalid configuration for '%s' plugin: %w", PluginType, err)
 	}
+	if err := config.Estimate.validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration for '%s' plugin: %w", PluginType, err)
+	}
 	var backend tokenInputProducer
 	var endpointPicker *discoveredEndpointPicker
+	var calibrator *promptScaleCalibrator
 	switch backendName {
 	case BackendVLLM:
 		cfg := config.VLLM
@@ -386,7 +433,14 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 	case BackendPassthrough:
 		backend = passthroughBackend{}
 	default:
-		backend = estimateBackend{img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate), aud: newAudioEstimator(config.Estimate)}
+		if config.Estimate != nil && config.Estimate.CalibratePromptTokens {
+			calibrator = newPromptScaleCalibrator()
+		}
+		backend = estimateBackend{
+			img: newImageEstimator(config.Estimate), vid: newVideoEstimator(config.Estimate),
+			aud: newAudioEstimator(config.Estimate), maxMMTokens: config.Estimate.maxMMTokens(),
+			calibrator: calibrator,
+		}
 	}
 
 	typedName := plugin.TypedName{Type: PluginType, Name: name}
@@ -395,6 +449,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		backend:     backend,
 		backendName: backendName,
 		dk:          TokenizedPromptDataKey.WithNonEmptyProducerName(name),
+		calibrator:  calibrator,
 	}
 	if endpointPicker != nil {
 		p.endpointDiscovery = newEndpointDiscoveryHandler(typedName, endpointPicker)
@@ -420,6 +475,7 @@ type Plugin struct {
 	dk                plugin.DataKey
 	endpointDiscovery *endpointDiscoveryHandler
 	sessionSources    []sessionaffinity.SessionIDSource
+	calibrator        *promptScaleCalibrator
 }
 
 // compile-time assertions.
@@ -496,9 +552,11 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 }
 
 // Produce derives the request's TokenizedRequest via the configured backend and
-// stores it on the body. Skips when one is already present or the request
-// carries prompt token IDs of its own (see clientPromptTokenIDs); errors
-// propagate to the Director, which logs and continues.
+// stores it on the body. Skips when one is already present, when the vllm
+// backend receives an in-process PromptTokens on ctx (for example from the
+// Coordinator render step), or when the request carries prompt token IDs of its
+// own (see clientPromptTokenIDs); errors propagate to the Director, which logs
+// and continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
@@ -509,6 +567,10 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	if request.Body.RenderRequest {
 		return nil
 	}
+	if completion := request.Body.Completions; completion != nil && completion.HasPromptEmbeds {
+		// Text token IDs only describe part of a mixed completion request.
+		return nil
+	}
 	if request.Body.TokenizedRequest != nil {
 		// A parser (e.g. vLLM gRPC) may pre-populate tokens without a salt;
 		// ensure cache-salt isolation still applies on the skip path.
@@ -516,6 +578,23 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 			request.Body.TokenizedRequest.CacheSalt = CacheSaltFromBody(request.Body)
 		}
 		return nil
+	}
+	// Restrict context-carried rendered prompts to the vllm backend so estimate
+	// (byte-packed pseudo-tokens) and passthrough (wire-only tokens) keep exact
+	// routing parity with remote-gateway mode.
+	if p.backendName == BackendVLLM {
+		if preTokenized := reqcommon.PreTokenizedPromptFromContext(ctx); preTokenized != nil {
+			tp := &fwkrequest.TokenizedRequest{
+				Prompts:   []fwkrequest.PromptTokens{*preTokenized},
+				CacheSalt: CacheSaltFromBody(request.Body),
+			}
+			request.Body.TokenizedRequest = tp
+			if v := log.FromContext(ctx).V(logging.DEBUG); v.Enabled() {
+				v.Info("using context-carried pre-tokenized prompt",
+					"tokenCount", tp.TokenCount(), "mmFeatures", len(preTokenized.MultiModalFeatures))
+			}
+			return nil
+		}
 	}
 	arrays, ignored := clientPromptTokenIDs(request.Body)
 	if arrays != nil {

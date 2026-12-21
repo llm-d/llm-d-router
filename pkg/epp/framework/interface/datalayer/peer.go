@@ -29,7 +29,9 @@ import (
 type PeerMetadata struct {
 	// ID is the stable identity of the peer, unique across the peer set.
 	ID types.NamespacedName
-	// Address is the IP address of the peer replica.
+	// Address is the IP address of the peer replica. Consumers may identify the
+	// peer's inbound connections by it, which fails when a proxy or NAT rewrites
+	// the source address of the peer's traffic.
 	Address string
 	// Port is the port the peer listens on for state sync, as a string. Empty
 	// when the discovery source does not expose a port.

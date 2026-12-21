@@ -181,8 +181,7 @@ func TestServerSpanNamedAfterRouteTemplate(t *testing.T) {
 	}
 }
 
-// The passthrough serves any path the coordinator does not register, so its
-// span is named after the method alone.
+// Passthrough paths have no route template, so the span uses the method alone.
 func TestPassthroughSpanNamedAfterMethod(t *testing.T) {
 	recorder := setupSpanRecorder(t)
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

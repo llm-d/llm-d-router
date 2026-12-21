@@ -61,6 +61,7 @@ func SSEIsDone(payload []byte) bool {
 // event carry type "error" instead.
 var (
 	sseErrorName = []byte(`"error"`)
+	sseAbortName = []byte(`"abort"`)
 	sseTypeName  = []byte(`"type"`)
 )
 
@@ -148,6 +149,50 @@ func SSEChunkErrorStatus(chunk []byte) int {
 			if status := SSEPayloadErrorStatus(payload); status != 0 {
 				return status
 			}
+		}
+	}
+	return 0
+}
+
+// sglangGenerateChunk is how an SGLang /generate stream chunk reports the end
+// of a request. Only a batched request (n > 1, a list of prompts) sets Index.
+type sglangGenerateChunk struct {
+	Index    *int `json:"index"`
+	MetaInfo struct {
+		FinishReason struct {
+			Type       string `json:"type"`
+			StatusCode int    `json:"status_code"`
+		} `json:"finish_reason"`
+	} `json:"meta_info"`
+}
+
+// SGLangGenerateAbortStatus returns the HTTP status of the first data line in a
+// chunk of whole SSE lines that reports an aborted SGLang /generate request,
+// and 0 when none does. SGLang's /generate stream reports a request its
+// scheduler aborted in a chunk of the usual shape, whose
+// meta_info.finish_reason has type "abort" and the HTTP status as status_code.
+// SGLang answers the same abort without streaming with that status when it is
+// a 4xx or 5xx; an abort with no such status is not an error. The chunks of a
+// batched request report 0: its other samples still stream to the end.
+func SGLangGenerateAbortStatus(chunk []byte) int {
+	if !bytes.Contains(chunk, sseAbortName) {
+		return 0
+	}
+	for len(chunk) > 0 {
+		line, rest, _ := bytes.Cut(chunk, []byte{'\n'})
+		chunk = rest
+		payload, ok := SSEDataPayload(bytes.TrimSuffix(line, []byte{'\r'}))
+		if !ok || !bytes.Contains(payload, sseAbortName) {
+			continue
+		}
+		var data sglangGenerateChunk
+		if err := json.Unmarshal(payload, &data); err != nil {
+			continue
+		}
+		reason := data.MetaInfo.FinishReason
+		if data.Index == nil && reason.Type == "abort" &&
+			reason.StatusCode >= http.StatusBadRequest && reason.StatusCode <= 599 {
+			return reason.StatusCode
 		}
 	}
 	return 0

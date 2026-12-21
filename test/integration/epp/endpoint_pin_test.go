@@ -44,7 +44,14 @@ plugins:
   - type: header-profile-handler
   - type: prefill-filter
   - type: decode-filter
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: max-score-picker
   - type: mock-metrics-source
 requestHandler:

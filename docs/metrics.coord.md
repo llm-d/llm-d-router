@@ -69,7 +69,7 @@ The `error_code` label on `request_error_total` and `step_errors_total` uses six
 - **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the expected count. The request itself succeeds. See `prompt_token_mismatch_total`.
 
 **Key behaviors:**
-- The conditional-decode probe's HTTP 412 (the worker declined to serve it) is handled internally and is **not** an error. It is tracked separately by [`conditional_decode_probes_total`](#conditional_decode_probes_total-counter).
+- The conditional-decode probe's cache-miss answer (HTTP 204, or HTTP 412 from a router without a gate plugin) is handled internally and is **not** an error. It is tracked separately by [`conditional_decode_probes_total`](#conditional_decode_probes_total-counter).
 - A client disconnect is not counted in `request_error_total` or `step_errors_total`. A step error that does not derive from the disconnect, such as an upstream status received before the client left, keeps its own `error_code`.
 - An error response that a pipeline step writes to the client itself counts in `request_error_total` and `step_errors_total`. The `async-broker` step does this for its validation 400s (`bad_request`), a failed enqueue (503, `upstream_transport`), the hold deadline (504, `upstream_5xx`), and every error status it relays from a stored result (`upstream_4xx` / `upstream_5xx` by band, including the 499 it writes for a cancelled result).
 - `upstream_4xx`, `upstream_5xx` and `upstream_transport` are recorded for every step that calls out, including `decode` and `conditional-decode`: their reverse proxy captures the upstream status in `ModifyResponse` and transport failures in `ErrorHandler`, and both steps translate a 4xx/5xx or transport error into an `UpstreamStreamedError` before any bytes are forwarded. A transport failure carries no status code, so it classifies as `upstream_transport` instead of by status band. What stays uncountable is a failure that surfaces after streaming has begun, since the 200 and a partial body are already on the wire.
@@ -147,13 +147,13 @@ Recorded by every step that calls out: render to the renderer service, replace-m
 
 #### `execution_path_total` (Counter)
 *   **Labels:** `model_name`, `path` (`decode-only`, `prefill-decode`, `encode-prefill-decode`)
-*   **Description:** Records which set of disaggregation phases actually ran for a client request. `encode-decode` is intentionally unreachable because encode implies prefill in the coordinator. A conditional-decode probe counts as the decode phase unless the worker answers 412 or the client abandons the probe before the worker answers; in those cases a path is recorded only once the decode step starts.
+*   **Description:** Records which set of disaggregation phases actually ran for a client request. `encode-decode` is intentionally unreachable because encode implies prefill in the coordinator. A conditional-decode probe counts as the decode phase unless the probe is a cache miss or the client abandons the probe before the worker answers; in those cases a path is recorded only once the decode step starts.
 
 #### `conditional_decode_probes_total` (Counter)
 *   **Labels:** `result` (`served`, `deferred`, `error`, or `transport_error`)
-*   **Description:** Counts conditional-decode probes by the worker's answer. The coordinator sees the status code, not the reason behind it.
+*   **Description:** Counts conditional-decode probes by the answer to the probe. The coordinator sees the status code, not the reason behind it.
     *   `served`: The worker handled the request itself, whether because the prompt was cached or too short to disaggregate. The pipeline stops early (`decode-only`).
-    *   `deferred`: The worker returned HTTP 412. The pipeline continues to encode/prefill/decode.
+    *   `deferred`: The router answered HTTP 204, or HTTP 412 when it has no conditional-decode gate plugin. The pipeline continues to encode/prefill/decode.
     *   `error`: Any other 4xx/5xx status. The step returns an `UpstreamStreamedError` carrying that status, and the request is classified as `upstream_4xx` or `upstream_5xx`.
     *   `transport_error`: No response arrived (connection refused, timeout, TCP reset). The step returns an upstream error with no status code, and the request is classified as `upstream_transport`.
 *   A probe the client abandons before the worker answers records no result.
@@ -172,15 +172,15 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 
 #### `force_stream_total` (Counter)
 *   **Labels:** `model_name`, `step` (`decode` or `conditional-decode`), `result`
-*   **Description:** Counts force-stream candidates, the non-streaming requests on a route the step can reassemble, by outcome. The metric's Help string defines each `result` value. `forced` is a reassembled reply. The `fallback_*` values and `error_ceiling` take the non-forced pass-through. `error_upstream` (an upstream 4xx/5xx, or an error frame streamed after the 200) and `error_transport` fail the request and are also counted by `step_errors_total`.
+*   **Description:** Counts force-stream candidates, the non-streaming requests on a route the step can reassemble, by outcome. The metric's Help string defines each `result` value. `forced` is a reassembled reply. The `fallback_*` values and `error_ceiling` take the non-forced pass-through. `error_upstream` (an upstream 4xx/5xx, or an error frame streamed after the 200) and `error_transport` fail the request and are also counted by `step_errors_total`. `error_after_commit` is an incremental reply (`pipeline.force_stream_delivery: incremental`) that failed after it began reaching the client; its connection is aborted, as the pass-through's is when its body copy fails, and `step_errors_total` and `request_error_total` count the abort as `internal`.
 *   When the forced attempt already consumed a one-shot KV block handoff (`kv-nixl`, `kv-offloading`), the fallback pass-through drops the handoff and the decode worker recomputes the prompt. The request is slower but still served, and is counted under its fallback outcome.
 *   A decline or fallback outcome is recorded once the worker answers the pass-through, so a request whose client leaves before then records none.
 *   With a vLLM gRPC worker (native vLLM gRPC, or `/inference/v1/generate` with `worker_protocol: grpc`), `error_ceiling` fails the request instead of taking the pass-through, and a forced call that fails for another reason records no outcome here; `step_errors_total` counts it.
-*   conditional-decode records an outcome only for a probe the worker serves or fails. A deferred probe (HTTP 412) records none, including one deferred after a decline or fallback, so a request that continues to decode is counted once, by decode.
+*   conditional-decode records an outcome only for a probe the worker serves or fails. A deferred probe (HTTP 204 or 412) records none, including one deferred after a decline or fallback, so a request that continues to decode is counted once, by decode.
 
 #### `force_stream_buffered_bytes` (Gauge)
 *   **Labels:** `step` (`decode` or `conditional-decode`)
-*   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
+*   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. Under incremental delivery (`pipeline.force_stream_delivery: incremental`), a single-choice chat, completions or generate reply, or a Messages reply, sends its first content as soon as it folds and each further 16KiB as it accumulates, so it reserves one frame and its envelope instead. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
 
 ## Relationship to EPP metrics
 

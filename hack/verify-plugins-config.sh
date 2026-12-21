@@ -88,10 +88,10 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   done
 
   "${HELM}" template plugins-test "${chart_path}" "${values[@]}" "${args[@]}" \
-    --set-json 'router.epp.pluginsConfig.plugins=[{"type":"queue-scorer"}]' > "${output}"
+    --set-json 'router.epp.pluginsConfig.plugins=[{"type":"prefix-cache-scorer"}]' > "${output}"
   extract_config "${output}" structured-plugins.yaml > "${TEMP_DIR}/actual.yaml"
-  grep -Fxq -- '- type: queue-scorer' "${TEMP_DIR}/actual.yaml"
-  if grep -Fq -- 'kv-cache-utilization-scorer' "${TEMP_DIR}/actual.yaml"; then
+  grep -Fxq -- '- type: prefix-cache-scorer' "${TEMP_DIR}/actual.yaml"
+  if grep -Fq -- 'no-hit-lru-scorer' "${TEMP_DIR}/actual.yaml"; then
     echo "Plugin lists were merged instead of replaced"
     exit 1
   fi
@@ -106,7 +106,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   diff -u <(printf 'apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\n') "${TEMP_DIR}/raw.yaml"
   grep -Fq -- '"/config/extra-plugins.yaml"' "${output}"
 
-  for invalid in '"raw YAML"' '[{"type":"queue-scorer"}]'; do
+  for invalid in '"raw YAML"' '[{"type":"prefix-cache-scorer"}]'; do
     if "${HELM}" template plugins-test "${chart_path}" "${args[@]}" \
       --set-json "router.epp.pluginsConfig=${invalid}" > "${output}" 2> "${TEMP_DIR}/error.log"; then
       echo "Accepted non-map pluginsConfig: ${invalid}"

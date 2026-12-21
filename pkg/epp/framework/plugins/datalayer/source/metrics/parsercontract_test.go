@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"io"
 	"testing"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http/httptest"
@@ -31,7 +32,12 @@ func TestParseMetrics_Contract(t *testing.T) {
 }
 
 func TestFamilyFilter_Contract(t *testing.T) {
-	httptest.ParserContract(t, newFamilyFilter([]string{"queue", "foo_total"}).parse,
+	f := newFamilyFilter([]string{"queue", "foo_total"})
+	parse := func(data io.Reader) (PrometheusMetricMap, error) {
+		m, _, err := f.parse(data, false)
+		return m, err
+	}
+	httptest.ParserContract(t, parse,
 		[]byte(""),
 		[]byte("# HELP foo_total counts foo\n# TYPE foo_total counter\nfoo_total 1\n"),
 		[]byte("# HELP queue depth gauge\n# TYPE queue gauge\nqueue 1\n# HELP active running gauge\n# TYPE active gauge\nactive 2\n"),

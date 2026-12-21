@@ -104,16 +104,24 @@ Decides per-request whether P/D disaggregation should run, based on prompt lengt
 
 Compares the uncached portion of the request prompt against a configurable threshold, triggering P/D disaggregation only when the uncached suffix is long enough to justify the overhead. A separate minimum prompt-length gate can skip short prompts before the prefix cache is even consulted.
 
-1. If `nonCachedTokens` is `0`, return false (the decider is disabled).
-2. Read the prompt token count as `request.Body.TokenizedPrompt.TokenCount()`.
-3. If `promptTokens` is set and the prompt is shorter than it, return false.
-4. Read `PrefixCacheMatchInfo` from the decode endpoint attributes.
-5. Compute uncached suffix length.
-6. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
+1. If vLLM would compute the whole prompt on the decode endpoint (see below), return false.
+2. If `nonCachedTokens` is `0`, return false (the decider is disabled).
+3. Read the prompt token count as `request.Body.TokenizedPrompt.TokenCount()`.
+4. If `promptTokens` is set and the prompt is shorter than it, return false.
+5. Read `PrefixCacheMatchInfo` from the decode endpoint attributes.
+6. Compute uncached suffix length.
+7. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
 
 #### How It Works
 
 The prompt token count is `request.Body.TokenizedPrompt.TokenCount()`, populated by a `token-producer` — auto-created with the tokenizer-free `estimate` backend when none is configured. `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the approximate-prefix producer by default). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
+
+vLLM does not load KV through its KV connector for a request that asks for prompt logprobs. It computes the whole prompt on the decode endpoint, so a prefill leg would be wasted. The decider returns false for these requests:
+
+- Completions or Chat Completions with `prompt_logprobs` set
+- Completions with `echo: true` and `logprobs` set
+- non-streaming Chat Completions with `echo: true` (vLLM derives `prompt_logprobs` from `top_logprobs`, which defaults to 0). vLLM's Python frontend derives it for a streaming request too. Its Rust frontend (`VLLM_USE_RUST_FRONTEND`) does not and loads the transferred KV, so a streaming `echo` request keeps P/D.
+- `/inference/v1/generate` whose `sampling_params` sets `prompt_logprobs`, `prompt_logprob_token_ids`, or `skip_reading_prefix_cache: true`
 
 #### Inputs consumed
 
