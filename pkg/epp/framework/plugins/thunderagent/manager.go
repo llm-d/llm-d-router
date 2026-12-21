@@ -340,8 +340,8 @@ func (m *sessionManager) sweep(now time.Time) {
 		if now.Before(s.reservedUntil) {
 			continue
 		}
-		// A queued turn of a session that holds no KV is placed like a
-		// session never seen, not pinned to the pod it is bound to.
+		// A session that holds no KV is dropped even with a turn queued, so
+		// that turn is placed like a session never seen.
 		if s.size() == 0 {
 			m.removeLocked(id)
 			continue
