@@ -35,11 +35,11 @@ import (
 // plugin, the panic is counted, and the next cycle runs normally.
 func TestSchedulePluginPanicFailsTheCycle(t *testing.T) {
 	tests := []struct{ name, extensionPoint string }{
-		{"filter", filterExtensionPoint},
-		{"scorer", scorerExtensionPoint},
-		{"picker", pickerExtensionPoint},
-		{"profile_picker", profilePickerExtensionPoint},
-		{"process_profiles_results", processProfilesResultsExtensionPoint},
+		{"filter", fwksched.FilterExtensionPoint},
+		{"scorer", fwksched.ScorerExtensionPoint},
+		{"picker", fwksched.PickerExtensionPoint},
+		{"profile_picker", fwksched.ProfilePickerExtensionPoint},
+		{"process_profiles_results", fwksched.ProcessProfilesResultsExtensionPoint},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -90,12 +90,12 @@ func (p *panicPlugin) hook(extensionPoint string) {
 func (p *panicPlugin) Category() fwksched.ScorerCategory { return fwksched.Distribution }
 
 func (p *panicPlugin) Filter(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
-	p.hook(filterExtensionPoint)
+	p.hook(fwksched.FilterExtensionPoint)
 	return endpoints
 }
 
 func (p *panicPlugin) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
-	p.hook(scorerExtensionPoint)
+	p.hook(fwksched.ScorerExtensionPoint)
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
 	for _, endpoint := range endpoints {
 		scores[endpoint] = 1
@@ -104,7 +104,7 @@ func (p *panicPlugin) Score(_ context.Context, _ *fwksched.InferenceRequest, end
 }
 
 func (p *panicPlugin) Pick(_ context.Context, scored []*fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
-	p.hook(pickerExtensionPoint)
+	p.hook(fwksched.PickerExtensionPoint)
 	return &fwksched.ProfileRunResult{TargetEndpoints: []fwksched.Endpoint{scored[0].Endpoint}}
 }
 
@@ -118,7 +118,7 @@ func (h *panicProfileHandler) TypedName() fwkplugin.TypedName { return h.plugin.
 
 func (h *panicProfileHandler) Pick(_ context.Context, _ *fwksched.InferenceRequest, profiles map[string]fwksched.SchedulerProfile,
 	profileResults map[string]*fwksched.ProfileRunResult) map[string]fwksched.SchedulerProfile {
-	h.plugin.hook(profilePickerExtensionPoint)
+	h.plugin.hook(fwksched.ProfilePickerExtensionPoint)
 	if len(profileResults) > 0 {
 		return nil
 	}
@@ -127,7 +127,7 @@ func (h *panicProfileHandler) Pick(_ context.Context, _ *fwksched.InferenceReque
 
 func (h *panicProfileHandler) ProcessResults(_ context.Context, _ *fwksched.InferenceRequest,
 	profileResults map[string]*fwksched.ProfileRunResult) (*fwksched.SchedulingResult, error) {
-	h.plugin.hook(processProfilesResultsExtensionPoint)
+	h.plugin.hook(fwksched.ProcessProfilesResultsExtensionPoint)
 	return &fwksched.SchedulingResult{ProfileResults: profileResults, PrimaryProfileName: "default"}, nil
 }
 

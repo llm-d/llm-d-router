@@ -334,6 +334,39 @@ func (c *Config) OrderPlugins(sortedPluginNames []string) {
 	c.refreshResponseStreamingMode()
 }
 
+// OrderPluginsByExtensionPoint reorders each extension point in the Config to
+// its own sorted plugin names, so that a plugin runs after the plugins whose
+// data it consumes at that extension point. Names come from
+// datalayer.ValidateAndOrderByExtensionPoint. An extension point with no entry
+// keeps its plugins ordered by name.
+//
+// Both DataProducer phases take the DataProducer order: a producer declares one
+// hook and the phase decides which list it lands in. The response lists take no
+// order: ValidateAndOrderByExtensionPoint withholds one for the response
+// extension points, leaving them sorted by name.
+func (c *Config) OrderPluginsByExtensionPoint(orders map[string][]string) {
+	rankFor := func(extensionPoint string) map[string]int {
+		names := orders[extensionPoint]
+		rank := make(map[string]int, len(names))
+		for i, name := range names {
+			rank[name] = i
+		}
+		return rank
+	}
+
+	c.requestHeaderPlugins = orderByName(c.requestHeaderPlugins, rankFor(fwkrh.RequestHeaderExtensionPoint))
+	c.screeners = orderByName(c.screeners, rankFor(fwkrh.ScreenerExtensionPoint))
+	c.admissionPlugins = orderByName(c.admissionPlugins, rankFor(fwkrh.AdmissionExtensionPoint))
+	producerRank := rankFor(fwkrh.DataProducerExtensionPoint)
+	c.requestHandlingDataProducers = orderByName(c.requestHandlingDataProducers, producerRank)
+	c.dataProducerPlugins = orderByName(c.dataProducerPlugins, producerRank)
+	c.preRequestPlugins = orderByName(c.preRequestPlugins, rankFor(fwkrh.PreRequestExtensionPoint))
+	c.responders = orderByName(c.responders, nil)
+	c.responseReceivedPlugins = orderByName(c.responseReceivedPlugins, nil)
+	c.responseStreamingPlugins = orderByName(c.responseStreamingPlugins, nil)
+	c.refreshResponseStreamingMode()
+}
+
 // orderByName returns the plugins ordered by their rank, followed by the unranked
 // ones sorted by name. Sorting the unranked plugins rather than keeping their
 // original order matters: they reach the Config through a map iteration, so their

@@ -57,30 +57,30 @@ func guardPlugin(logger logr.Logger, extensionPoint string, name fwkplugin.Typed
 
 func callFilter(ctx context.Context, logger logr.Logger, filter fwksched.Filter, name fwkplugin.TypedName,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
-	defer guardPlugin(logger, filterExtensionPoint, name)
+	defer guardPlugin(logger, fwksched.FilterExtensionPoint, name)
 	return filter.Filter(ctx, request, endpoints)
 }
 
 func callScorer(ctx context.Context, logger logr.Logger, scorer *WeightedScorer, name fwkplugin.TypedName,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
-	defer guardPlugin(logger, scorerExtensionPoint, name)
+	defer guardPlugin(logger, fwksched.ScorerExtensionPoint, name)
 	return scorer.Score(ctx, request, endpoints)
 }
 
 func callPicker(ctx context.Context, logger logr.Logger, picker fwksched.Picker, name fwkplugin.TypedName,
 	scored []*fwksched.ScoredEndpoint) *fwksched.ProfileRunResult {
-	defer guardPlugin(logger, pickerExtensionPoint, name)
+	defer guardPlugin(logger, fwksched.PickerExtensionPoint, name)
 	return picker.Pick(ctx, scored)
 }
 
 func (s *Scheduler) pickProfiles(ctx context.Context, logger logr.Logger, name fwkplugin.TypedName,
 	request *fwksched.InferenceRequest, results map[string]*fwksched.ProfileRunResult) map[string]fwksched.SchedulerProfile {
-	defer guardPlugin(logger, profilePickerExtensionPoint, name)
+	defer guardPlugin(logger, fwksched.ProfilePickerExtensionPoint, name)
 	return s.profileHandler.Pick(ctx, request, s.profiles, results)
 }
 
 func (s *Scheduler) processResults(ctx context.Context, logger logr.Logger, name fwkplugin.TypedName,
 	request *fwksched.InferenceRequest, results map[string]*fwksched.ProfileRunResult) (*fwksched.SchedulingResult, error) {
-	defer guardPlugin(logger, processProfilesResultsExtensionPoint, name)
+	defer guardPlugin(logger, fwksched.ProcessProfilesResultsExtensionPoint, name)
 	return s.profileHandler.ProcessResults(ctx, request, results)
 }

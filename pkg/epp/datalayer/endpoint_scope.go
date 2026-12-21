@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
@@ -227,12 +228,32 @@ func (e *ScopedEndpoint) Clone() fwkdl.AttributeMap {
 	return clone
 }
 
-// scopeSpec holds the allowed-key sets derived from a plugin's declarations.
-// The maps are shared read-only by every ScopedEndpoint wrapper across all
-// invocations.
+// scopeSpec holds the allowed-key sets derived from a plugin's declarations,
+// one pair per extension point the plugin implements. The maps are shared
+// read-only by every ScopedEndpoint wrapper across all invocations.
+//
+// A plugin that writes one key from Produce and another from PreRequest
+// reaches each only from the hook that declares it. The union covers an
+// extension point the plugin does not implement, which is how a caller naming
+// a point outside the plugin's hooks -- a test harness, or a hook this package
+// does not model -- keeps the plugin's whole declaration.
 type scopeSpec struct {
+	byExtensionPoint map[string]*hookScope
+	union            hookScope
+}
+
+// hookScope is the key sets of one extension point.
+type hookScope struct {
 	allowedPut map[fwkplugin.DataKey]struct{}
 	allowedGet map[fwkplugin.DataKey]struct{}
+}
+
+// scopeFor returns the key sets that apply at extensionPoint.
+func (s *scopeSpec) scopeFor(extensionPoint string) *hookScope {
+	if hook, ok := s.byExtensionPoint[extensionPoint]; ok {
+		return hook
+	}
+	return &s.union
 }
 
 // scopeSpecs maps a plugin's TypedName to the spec derived from its
@@ -272,30 +293,92 @@ func RegisterScopeSpecs(plugins []fwkplugin.Plugin) {
 	scopeSpecs.Store(&next)
 }
 
-func buildScopeSpec(plugin fwkplugin.Plugin) *scopeSpec {
-	produces := map[fwkplugin.DataKey]any{}
-	if producer, ok := plugin.(fwkplugin.ProducerPlugin); ok {
-		produces = producer.Produces()
-	}
-	spec := &scopeSpec{
-		allowedPut: make(map[fwkplugin.DataKey]struct{}, len(produces)),
-		allowedGet: make(map[fwkplugin.DataKey]struct{}, len(produces)),
-	}
-	for key := range produces {
-		spec.allowedPut[key] = struct{}{}
-		// A producer may read back its own output.
-		spec.allowedGet[key] = struct{}{}
-	}
-	if consumer, ok := plugin.(fwkplugin.ConsumerPlugin); ok {
-		deps := consumer.Consumes()
-		for key := range deps.Required {
-			spec.allowedGet[key] = struct{}{}
+func buildScopeSpec(p fwkplugin.Plugin) *scopeSpec {
+	// A declaration naming an extension point the plugin does not implement is
+	// rejected at startup by ValidateAndOrderDataDependencies. Here the
+	// resolution falls back to the plugin's implemented hooks, so a plugin is
+	// confined to its declarations either way rather than cut off from them.
+	resolved, err := resolveKeyExtensionPoints(p)
+	if err != nil {
+		resolved = keyExtensionPoints{
+			produces:    map[fwkplugin.DataKey][]string{},
+			consumes:    map[fwkplugin.DataKey][]string{},
+			implemented: implementedExtensionPoints(p),
 		}
-		for key := range deps.Optional {
-			spec.allowedGet[key] = struct{}{}
+		if producer, ok := p.(fwkplugin.ProducerPlugin); ok {
+			for key := range producer.Produces() {
+				resolved.produces[key] = resolved.implemented
+			}
+		}
+		if consumer, ok := p.(fwkplugin.ConsumerPlugin); ok {
+			deps := consumer.Consumes()
+			for _, keys := range []map[fwkplugin.DataKey]any{deps.Required, deps.Optional} {
+				for key := range keys {
+					resolved.consumes[key] = resolved.implemented
+				}
+			}
+		}
+	}
+
+	spec := &scopeSpec{
+		byExtensionPoint: make(map[string]*hookScope, len(resolved.implemented)),
+		union:            newHookScope(),
+	}
+	for _, extensionPoint := range resolved.implemented {
+		hook := newHookScope()
+		for _, name := range runtimeExtensionPointNames(extensionPoint) {
+			spec.byExtensionPoint[name] = &hook
+		}
+	}
+
+	for key, points := range resolved.produces {
+		spec.union.allowedPut[key] = struct{}{}
+		spec.union.allowedGet[key] = struct{}{}
+		for _, extensionPoint := range points {
+			if hook, ok := spec.byExtensionPoint[extensionPoint]; ok {
+				hook.allowedPut[key] = struct{}{}
+			}
+		}
+		// A producer may read back its own output, from any of its own hooks:
+		// one hook stashes a value for another to pair with its own result.
+		for _, hook := range spec.byExtensionPoint {
+			hook.allowedGet[key] = struct{}{}
+		}
+	}
+	for key, points := range resolved.consumes {
+		spec.union.allowedGet[key] = struct{}{}
+		for _, extensionPoint := range points {
+			if hook, ok := spec.byExtensionPoint[extensionPoint]; ok {
+				hook.allowedGet[key] = struct{}{}
+			}
 		}
 	}
 	return spec
+}
+
+func newHookScope() hookScope {
+	return hookScope{
+		allowedPut: map[fwkplugin.DataKey]struct{}{},
+		allowedGet: map[fwkplugin.DataKey]struct{}{},
+	}
+}
+
+// runtimeExtensionPointNames returns the names an extension point is scoped
+// under at runtime, which a plugin's own hooks do not always spell the same
+// way. A DataProducer declares one hook and the director runs it under two
+// names, one per phase. A ResponseComplete processor is a ResponseBodyProcessor
+// the director runs, and scopes, under ResponseStreaming. Each reaches the same
+// key sets as the hook it declares; without this an end-of-stream processor
+// would fall back to the union of its declarations at every invocation.
+func runtimeExtensionPointNames(extensionPoint string) []string {
+	switch extensionPoint {
+	case fwkrh.DataProducerExtensionPoint:
+		return []string{fwkrh.DataProducerExtensionPoint, fwkrh.RequestHandlingDataProducerExtensionPoint}
+	case fwkrh.ResponseCompleteExtensionPoint:
+		return []string{fwkrh.ResponseCompleteExtensionPoint, fwkrh.ResponseStreamingExtensionPoint}
+	default:
+		return []string{extensionPoint}
+	}
 }
 
 // scopeSpecFor returns the registered spec for a plugin, deriving and caching
@@ -338,10 +421,10 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin, typedName fwkplugin.Ty
 
 func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
 	typedName := p.TypedName()
-	spec := scopeSpecFor(logger, p, typedName)
+	hook := scopeSpecFor(logger, p, typedName).scopeFor(extensionPoint)
 	return &invocationScope{
-		allowedPut:     spec.allowedPut,
-		allowedGet:     spec.allowedGet,
+		allowedPut:     hook.allowedPut,
+		allowedGet:     hook.allowedGet,
 		typedName:      typedName,
 		extensionPoint: extensionPoint,
 		logger:         logger,
