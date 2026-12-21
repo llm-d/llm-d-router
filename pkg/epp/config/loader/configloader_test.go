@@ -329,6 +329,31 @@ func TestLoadRawConfiguration(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:       "Success - Cross-replica and policy keys",
+			configText: successCrossReplicaAndPolicyKeysText,
+			want: &configapiv1.EndpointPickerConfig{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "EndpointPickerConfig",
+					APIVersion: configapiv1.GroupVersion.String(),
+				},
+				FeatureGates: configapiv1.FeatureGates{},
+				DataLayer: &configapiv1.DataLayerConfig{
+					CrossReplica: &configapiv1.CrossReplicaConfig{
+						SyncerPluginRef: "syncer",
+						SyncInterval:    &metav1.Duration{Duration: 500 * time.Millisecond},
+						PublishTimeout:  &metav1.Duration{Duration: 2 * time.Second},
+					},
+				},
+				FlowControl: &configapiv1.FlowControlConfig{
+					BandSelectionPolicyPluginRef: "band-selector",
+				},
+				RequestHandler: &configapiv1.RequestHandlerConfig{
+					PropagatePriority: true,
+				},
+			},
+			wantErr: false,
+		},
+		{
 			name:       "Error - Removed Top-level SaturationDetector",
 			configText: errorRemovedTopLevelSaturationDetectorText,
 			wantErr:    true,

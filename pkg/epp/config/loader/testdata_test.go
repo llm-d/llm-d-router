@@ -203,6 +203,21 @@ featureGates:
 - test-feature-gate=false
 `
 
+// successCrossReplicaAndPolicyKeysText pins the v1 JSON names of the fields it sets.
+const successCrossReplicaAndPolicyKeysText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+dataLayer:
+  crossReplica:
+    syncerPluginRef: syncer
+    syncInterval: 500ms
+    publishTimeout: 2s
+flowControl:
+  bandSelectionPolicyPluginRef: band-selector
+requestHandler:
+  propagatePriority: true
+`
+
 // successSchedulerConfigText represents a complex scheduler setup.
 const successSchedulerConfigText = `
 apiVersion: llm-d.ai/v1
