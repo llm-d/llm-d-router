@@ -238,7 +238,7 @@ func testClearAllTiers(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
 	gpu := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu"}
 	cpu := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "cpu"}
-	grouped := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu", HasGroup: true, GroupIdx: 1}
+	grouped := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 1}}
 	other := PodEntry{PodIdentifier: "pod-other", DeviceTier: "gpu"}
 	key := BlockHash(0xC1EA0003)
 
@@ -1114,11 +1114,11 @@ func testGroupedEntriesCoexist(t *testing.T, ctx context.Context, index Index) {
 	engineKey := BlockHash(11111111)
 	requestKey := BlockHash(22222222)
 
-	pod0 := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}
+	pod0 := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 0}}
 	err := index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{pod0})
 	require.NoError(t, err)
 
-	pod1 := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu", HasGroup: true, GroupIdx: 1}
+	pod1 := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 1}}
 	err = index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{pod1})
 	require.NoError(t, err)
 
@@ -1132,8 +1132,8 @@ func testGroupedEvictRemovesOneGroup(t *testing.T, ctx context.Context, index In
 	engineKey := BlockHash(33333333)
 	requestKey := BlockHash(44444444)
 
-	podG0 := PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}
-	podG1 := PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu", HasGroup: true, GroupIdx: 1}
+	podG0 := PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 0}}
+	podG1 := PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 1}}
 	err := index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podG0, podG1})
 	require.NoError(t, err)
 
@@ -1150,7 +1150,7 @@ func testGroupedEvictRemovesLastGroup(t *testing.T, ctx context.Context, index I
 	engineKey := BlockHash(66666666)
 	requestKey := BlockHash(77777777)
 
-	podG0 := PodEntry{PodIdentifier: "pod-d", DeviceTier: "gpu", HasGroup: true, GroupIdx: 0}
+	podG0 := PodEntry{PodIdentifier: "pod-d", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 0}}
 	err := index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podG0})
 	require.NoError(t, err)
 
@@ -1165,7 +1165,7 @@ func testGroupedEvictRemovesLastGroup(t *testing.T, ctx context.Context, index I
 func testLookupPreservesGroupIdentity(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
 	requestKey := BlockHash(88888888)
-	pod := PodEntry{PodIdentifier: "pod-e", DeviceTier: "gpu", HasGroup: true, GroupIdx: 2}
+	pod := PodEntry{PodIdentifier: "pod-e", DeviceTier: "gpu", EntryAttrs: EntryAttrs{HasGroup: true, GroupIdx: 2}}
 	err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{pod})
 	require.NoError(t, err)
 

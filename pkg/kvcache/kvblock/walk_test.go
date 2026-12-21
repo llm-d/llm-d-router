@@ -19,6 +19,7 @@ package kvblock_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -47,10 +48,10 @@ func walkAll(t *testing.T, walker KeyWalker, keys []BlockHash) []visit {
 	return visits
 }
 
-func podEntries(refs []EntryRef) []PodEntry {
+func podEntries(walker KeyWalker, refs []EntryRef) []PodEntry {
 	out := make([]PodEntry, len(refs))
 	for i, ref := range refs {
-		out[i] = ref.PodEntry
+		out[i] = PodEntry{PodIdentifier: walker.PodName(ref.PodOrdinal), DeviceTier: walker.TierName(ref.TierOrdinal), EntryAttrs: ref.EntryAttrs}
 	}
 	return out
 }
@@ -69,13 +70,13 @@ func TestWalkKeysVisitsEveryPositionInOrder(t *testing.T) {
 	require.Len(t, visits, 3)
 	assert.Equal(t, 0, visits[0].pos)
 	assert.True(t, visits[0].found)
-	assert.Equal(t, []PodEntry{podA}, podEntries(visits[0].entries))
+	assert.Equal(t, []PodEntry{podA}, podEntries(index, visits[0].entries))
 	assert.Equal(t, 1, visits[1].pos)
 	assert.False(t, visits[1].found)
 	assert.Empty(t, visits[1].entries)
 	assert.Equal(t, 2, visits[2].pos)
 	assert.True(t, visits[2].found)
-	assert.Equal(t, []PodEntry{podA, podB}, podEntries(visits[2].entries))
+	assert.Equal(t, []PodEntry{podA, podB}, podEntries(index, visits[2].entries))
 }
 
 // A walk longer than one peek batch visits every position once, in order,
@@ -118,7 +119,7 @@ func TestWalkKeysVisitsDuplicatePositions(t *testing.T) {
 	for i, v := range visits {
 		assert.Equal(t, i, v.pos)
 		assert.True(t, v.found)
-		assert.Equal(t, []PodEntry{podA}, podEntries(v.entries))
+		assert.Equal(t, []PodEntry{podA}, podEntries(index, v.entries))
 	}
 }
 
@@ -302,21 +303,22 @@ func TestWalkKeysOrdinalsAreStable(t *testing.T) {
 	require.NoError(t, err)
 	gpuA := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu"}
 	cpuB := PodEntry{PodIdentifier: "pod-b", DeviceTier: "cpu"}
-	specA := PodEntry{PodIdentifier: "pod-a", Speculative: true}
+	specA := PodEntry{PodIdentifier: "pod-a", EntryAttrs: EntryAttrs{Speculative: true}}
 	require.NoError(t, index.Add(ctx, nil, []BlockHash{1}, []PodEntry{gpuA, cpuB}))
 	require.NoError(t, index.Add(ctx, nil, []BlockHash{2}, []PodEntry{cpuB, gpuA, specA}))
 
 	visits := walkAll(t, index, []BlockHash{1, 2})
+	entryOf := func(v EntryRef) PodEntry { return podEntries(index, []EntryRef{v})[0] }
 	byEntry := map[PodEntry]EntryRef{}
 	for _, v := range visits[0].entries {
-		byEntry[v.PodEntry] = v
+		byEntry[entryOf(v)] = v
 	}
 	for _, v := range visits[1].entries {
-		if first, ok := byEntry[v.PodEntry]; ok {
-			assert.Equal(t, first.PodOrdinal, v.PodOrdinal, "%v pod ordinal", v.PodEntry)
-			assert.Equal(t, first.TierOrdinal, v.TierOrdinal, "%v tier ordinal", v.PodEntry)
+		if first, ok := byEntry[entryOf(v)]; ok {
+			assert.Equal(t, first.PodOrdinal, v.PodOrdinal, "%v pod ordinal", entryOf(v))
+			assert.Equal(t, first.TierOrdinal, v.TierOrdinal, "%v tier ordinal", entryOf(v))
 		} else {
-			byEntry[v.PodEntry] = v
+			byEntry[entryOf(v)] = v
 		}
 	}
 	assert.NotEqual(t, byEntry[gpuA].PodOrdinal, byEntry[cpuB].PodOrdinal)
@@ -330,8 +332,8 @@ func TestWalkKeysOrdinalsAreStable(t *testing.T) {
 	require.NoError(t, index.Evict(ctx, RequestKey, []BlockHash{1}, []PodEntry{cpuB}))
 	require.NoError(t, index.Add(ctx, nil, []BlockHash{3}, []PodEntry{gpuA, cpuB}))
 	for _, v := range walkAll(t, index, []BlockHash{3})[0].entries {
-		assert.Equal(t, byEntry[v.PodEntry].PodOrdinal, v.PodOrdinal, "%v pod ordinal after removal", v.PodEntry)
-		assert.Equal(t, byEntry[v.PodEntry].TierOrdinal, v.TierOrdinal, "%v tier ordinal after removal", v.PodEntry)
+		assert.Equal(t, byEntry[entryOf(v)].PodOrdinal, v.PodOrdinal, "%v pod ordinal after removal", entryOf(v))
+		assert.Equal(t, byEntry[entryOf(v)].TierOrdinal, v.TierOrdinal, "%v tier ordinal after removal", entryOf(v))
 	}
 }
 
@@ -369,20 +371,25 @@ func TestWalkCapabilityThroughDecorators(t *testing.T) {
 }
 
 // Concurrent walks and writes on one index must each see complete per-key
-// entries.
+// entries, and resolving a visited ordinal must stay safe while a writer
+// interns a new name.
 func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1 << 12, PodCacheSize: 16})
 	require.NoError(t, err)
 
 	const numKeys, numPods = 200, 4
+	churnKey := BlockHash(1 << 40)
 	keys := make([]BlockHash, numKeys)
 	for i := range keys {
 		keys[i] = BlockHash(i + 1)
 	}
+	walkKeys := append(append([]BlockHash{}, keys...), churnKey)
 	entries := make([]PodEntry, numPods)
+	podNames := make(map[string]struct{}, numPods)
 	for p := range entries {
 		entries[p] = PodEntry{PodIdentifier: fmt.Sprintf("pod-%d", p), DeviceTier: "gpu"}
+		podNames[entries[p].PodIdentifier] = struct{}{}
 	}
 	require.NoError(t, index.Add(ctx, nil, keys, entries))
 
@@ -390,16 +397,20 @@ func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
+		prevChurn := ""
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			_ = index.Add(ctx, nil, keys, entries) // refreshes recency only
-			churn := fmt.Sprintf("10.9.0.%d:8000", i%256)
-			_ = index.Add(ctx, nil, []BlockHash{1 << 40}, []PodEntry{{PodIdentifier: churn, DeviceTier: "gpu"}})
-			_ = index.Clear(ctx, churn)
+			_ = index.Add(ctx, nil, keys[i%numKeys:i%numKeys+1], entries) // rotate writes across the walked keys
+			churn := fmt.Sprintf("10.9.0.%d:8000", i)
+			_ = index.Add(ctx, nil, []BlockHash{churnKey}, []PodEntry{{PodIdentifier: churn, DeviceTier: "gpu"}})
+			if prevChurn != "" {
+				_ = index.Evict(ctx, RequestKey, []BlockHash{churnKey}, []PodEntry{{PodIdentifier: prevChurn, DeviceTier: "gpu"}})
+			}
+			prevChurn = churn
 		}
 	}()
 
@@ -412,10 +423,30 @@ func TestWalkKeysConcurrentReadersAndWriters(t *testing.T) {
 			defer wg.Done()
 			for range iterations {
 				var visitErr error
-				err := index.WalkKeys(ctx, keys, func(pos int, found bool, entries []EntryRef) bool {
+				err := index.WalkKeys(ctx, walkKeys, func(pos int, found bool, entries []EntryRef) bool {
+					if pos == len(keys) {
+						if !found {
+							return true
+						}
+						for _, entry := range entries {
+							pod, tier := index.PodName(entry.PodOrdinal), index.TierName(entry.TierOrdinal)
+							if !strings.HasPrefix(pod, "10.9.0.") || tier != "gpu" {
+								visitErr = fmt.Errorf("churn key: pod=%q tier=%q", pod, tier)
+								return false
+							}
+						}
+						return true
+					}
 					if !found || len(entries) != numPods {
 						visitErr = fmt.Errorf("position %d: found=%v entries=%d, want %d", pos, found, len(entries), numPods)
 						return false
+					}
+					for _, entry := range entries {
+						pod, tier := index.PodName(entry.PodOrdinal), index.TierName(entry.TierOrdinal)
+						if _, ok := podNames[pod]; !ok || tier != "gpu" {
+							visitErr = fmt.Errorf("position %d: pod=%q tier=%q", pos, pod, tier)
+							return false
+						}
 					}
 					return true
 				})
