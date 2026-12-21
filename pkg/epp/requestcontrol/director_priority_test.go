@@ -41,7 +41,7 @@ func TestDirector_PriorityRewrite(t *testing.T) {
 	decisions := []byte(`{"model":"llama-3-8b","input":"x","questions":[{"type":"predicate","instructions":"ok"}]}`)
 	sysOne := []byte(`{"model":"llama-3-8b","state":"s","questions":{"q":{"type":"predicate","instructions":"ok"}}}`)
 	vllmGen := []byte(`{"model":"llama-3-8b","token_ids":[1,2,3]}`)
-	vllmLabel := map[string]string{fwkplugins.EngineTypeLabelKey: "vllm"}
+	sglangLabel := map[string]string{fwkplugins.EngineTypeLabelKey: "sglang"}
 
 	tests := []struct {
 		name         string
@@ -55,7 +55,7 @@ func TestDirector_PriorityRewrite(t *testing.T) {
 	}{
 		{name: "openai_unlabeled_warns_once", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat, propagate: true, wantWarnings: 1, wantMutated: true},
 		{name: "systemone_unlabeled_warns_once", parser: systemone.NewSystemOneParser(), path: "/v1/" + fwkrequest.SystemOnePathSuffix, body: sysOne, propagate: true, wantWarnings: 1, wantMutated: true},
-		{name: "openai_labeled_vllm_no_warning", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat, labels: vllmLabel, propagate: true},
+		{name: "openai_labeled_sglang_no_warning", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat, labels: sglangLabel, propagate: true, wantMutated: true},
 		{name: "openai_decisions_no_warning", parser: openai.NewOpenAIParser(), path: "/v1/" + fwkrequest.DecisionsPathSuffix, body: decisions, propagate: true},
 		{name: "vllmhttp_unlabeled_no_warning", parser: vllmhttp.NewVllmHTTPParser(), path: reqcommon.PathVLLMGenerate, body: vllmGen, propagate: true},
 		{name: "propagate_disabled_keeps_headers", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat},

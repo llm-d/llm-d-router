@@ -1102,12 +1102,13 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 		// Store the result back so repackage serializes the mutated payload.
 		inferenceRequestBody.Payload = mutatedPayload
 		inferenceRequestBody.Mutated = true
-		if parserType := reqCtx.Parser.TypedName().Type; (parserType == openai.OpenAIParserType || parserType == systemone.SystemOneParserType) &&
-			!d.warnedMissingEngineType.Load() &&
-			(reqCtx.TargetPod == nil || reqCtx.TargetPod.Labels[fwkplugins.EngineTypeLabelKey] == "") &&
-			d.warnedMissingEngineType.CompareAndSwap(false, true) {
-			logger.Info("WARNING: propagating priority without "+fwkplugins.EngineTypeLabelKey+" label; assuming higher values are more urgent. Label vLLM pods "+fwkplugins.EngineTypeLabelKey+"=vllm to negate priority.",
-				"parser", parserType)
+		if !d.warnedMissingEngineType.Load() {
+			if parserType := reqCtx.Parser.TypedName().Type; (parserType == openai.OpenAIParserType || parserType == systemone.SystemOneParserType) &&
+				(reqCtx.TargetPod == nil || reqCtx.TargetPod.Labels[fwkplugins.EngineTypeLabelKey] == "") &&
+				d.warnedMissingEngineType.CompareAndSwap(false, true) {
+				logger.Info("WARNING: propagating priority without "+fwkplugins.EngineTypeLabelKey+" label; assuming higher values are more urgent. Label vLLM pods "+fwkplugins.EngineTypeLabelKey+"=vllm to negate priority.",
+					"parser", parserType)
+			}
 		}
 	}
 	return nil
