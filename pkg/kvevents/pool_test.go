@@ -1418,7 +1418,7 @@ func TestRealignBySpanMatchesRequestSide(t *testing.T) {
 	pageSizes := []int{3, 5, 6, 7, 12, 20, 24, 40}
 	for n := range 5000 {
 		pageSize := pageSizes[rng.IntN(len(pageSizes))]
-		numTokens := pageSize * (1 + (canonicalBlockSize*4)/pageSize + rng.IntN(4))
+		numTokens := pageSize * (1 + rng.IntN(4+(canonicalBlockSize*4)/pageSize))
 		var items []kvblock.PlaceholderRange
 		var labels []string
 		for pos := rng.IntN(20); pos < numTokens && len(items) < 3; pos += 1 + rng.IntN(20) {

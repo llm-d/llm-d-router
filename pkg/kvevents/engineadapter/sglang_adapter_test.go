@@ -1984,19 +1984,22 @@ func TestSGLangMultimodal_EndToEndIndexParity(t *testing.T) {
 		t.Parallel()
 		// Each image starts inside a page that straddles a canonical boundary, unless noted.
 		cases := []struct {
-			name     string
-			pageSize int
-			imgStart int
+			name      string
+			pageSize  int
+			imgStart  int
+			numTokens int
 		}{
-			{"page_3", 3, 17},
-			{"page_5", 5, 17},
-			{"page_6", 6, 17},
-			{"page_12", 12, 33},
-			{"page_24", 24, 22},
-			{"page_5_image_not_in_straddling_page", 5, 20},
-			{"page_4", 4, 17},
-			{"page_8", 8, 17},
-			{"page_48", 48, 22},
+			{"page_20_partial_tail", 20, 17, 40},
+			{"page_24_single_page", 24, 16, 24},
+			{"page_3", 3, 17, 0},
+			{"page_5", 5, 17, 0},
+			{"page_6", 6, 17, 0},
+			{"page_12", 12, 33, 0},
+			{"page_24", 24, 22, 0},
+			{"page_5_image_not_in_straddling_page", 5, 20, 0},
+			{"page_4", 4, 17, 0},
+			{"page_8", 8, 17, 0},
+			{"page_48", 48, 22, 0},
 		}
 		const imgLen = 8
 		for _, tc := range cases {
@@ -2012,6 +2015,9 @@ func TestSGLangMultimodal_EndToEndIndexParity(t *testing.T) {
 				consumer := kvevents.NewIndexConsumer(idx, tp)
 
 				numTokens := (48 + tc.pageSize - 1) / tc.pageSize * tc.pageSize
+				if tc.numTokens > 0 {
+					numTokens = tc.numTokens
+				}
 				reqTokens := make([]uint32, numTokens)
 				evTokens := make([]any, numTokens)
 				for i := range numTokens {

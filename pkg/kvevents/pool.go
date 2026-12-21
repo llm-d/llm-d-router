@@ -722,7 +722,7 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	if canonicalBlockCount == 0 {
 		return nil
 	}
-	if engineBlockCount == 0 || engineBlockCount == canonicalBlockCount {
+	if engineBlockCount == 0 {
 		return engineFeatures
 	}
 	if size := numTokens / engineBlockCount; size*engineBlockCount == numTokens &&
@@ -730,6 +730,9 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 		if spanned, ok := realignBySpan(engineFeatures, size, canonicalBlockSize, canonicalBlockCount); ok {
 			return spanned
 		}
+	}
+	if engineBlockCount == canonicalBlockCount {
+		return engineFeatures
 	}
 
 	canonical := make([]*kvblock.BlockExtraFeatures, canonicalBlockCount)
@@ -1340,7 +1343,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Tokens don't fill a complete canonical block; no realignment needed
 					// since TokensToKVBlockKeys will produce zero keys anyway.
 					extraFeatures = nil
-				} else if len(extraFeatures) != canonicalBlockCount {
+				} else {
 					extraFeatures = realignExtraFeatures(extraFeatures, p.tokenProcessor.BlockSize(), len(ev.Tokens))
 				}
 			}
