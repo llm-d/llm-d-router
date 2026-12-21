@@ -345,19 +345,13 @@ func NewSession(ctx context.Context, deps SessionDeps) *Session {
 // newSession creates a Session that reads deps in place. The caller must not
 // change deps afterwards.
 func newSession(ctx context.Context, deps *SessionDeps) *Session {
-	sessCtx := ctx
-	var cancelCause context.CancelCauseFunc
-	if deps.EvictionLookup != nil {
-		sessCtx, cancelCause = context.WithCancelCause(ctx)
-	}
 	s := &Session{
 		RequestContext: requestcontrol.RequestContext{
 			EmitEndpointScores: deps.EmitEndpointScores,
 		},
-		deps:        deps,
-		ctx:         sessCtx,
-		cancelCause: cancelCause,
-		apiSurface:  reqcommon.APISurfaceUnknown,
+		deps:       deps,
+		ctx:        ctx,
+		apiSurface: reqcommon.APISurfaceUnknown,
 	}
 	s.Request = &s.req
 	s.Response = &s.resp
@@ -368,7 +362,20 @@ func newSession(ctx context.Context, deps *SessionDeps) *Session {
 // engine cancels it on eviction while response processing is active, or when
 // Close runs. Otherwise Context returns the parent context passed to NewSession.
 func (s *Session) Context() context.Context {
+	if s.deps.EvictionLookup != nil {
+		s.ensureEvictionContext()
+	}
 	return s.ctx
+}
+
+// An adapter can request Context before admission and keep it through eviction.
+func (s *Session) ensureEvictionContext() {
+	if s.cancelCause == nil {
+		s.ctx, s.cancelCause = context.WithCancelCause(s.ctx)
+		if s.closed {
+			s.cancelCause(nil)
+		}
+	}
 }
 
 // CallContext returns the context enriched by OnRequestHeaders with the request
@@ -954,6 +961,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			// custom Director registered an entry anyway, without binding cancel.
 			s.deps.EvictionLookup.Deregister(s.Request.ID)
 		} else {
+			s.ensureEvictionContext()
 			s.evictionBound = true
 			s.deps.EvictionLookup.BindCancel(s.Request.ID, s.cancelOnEviction)
 		}
