@@ -152,10 +152,12 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.URL.Path, h.markUnsanitizedBody)
 	if isGRPC {
-		// Leave FlushInterval unset for gRPC so ReverseProxy does not flush the
+		// Reset FlushInterval to 0 for gRPC so ReverseProxy does not flush the
 		// header block of a trailers-only response (ContentLength == 0) before
 		// END_STREAM. ReverseProxy still flushes immediately when ContentLength
-		// is -1, which covers streaming gRPC responses.
+		// is -1, which covers gRPC streams. A gRPC response with a declared
+		// Content-Length is not flushed per write; gRPC servers do not send one
+		// on streams.
 		proxy.FlushInterval = 0
 	}
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived

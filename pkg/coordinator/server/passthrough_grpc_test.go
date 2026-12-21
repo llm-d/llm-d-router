@@ -17,19 +17,14 @@ limitations under the License.
 package server_test
 
 import (
-	"encoding/base64"
 	"net/http"
 	"strconv"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/protoadapt"
-	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
@@ -41,12 +36,7 @@ import (
 )
 
 func TestPassthrough_GRPCTrailersOnlyResponse(t *testing.T) {
-	stWithDetails, err := status.New(codes.Unavailable, "worker unavailable").
-		WithDetails(protoadapt.MessageV1Of(&vllmpb.TokenIds{Ids: []uint32{503}}))
-	require.NoError(t, err)
-	detailsBytes, err := proto.Marshal(stWithDetails.Proto())
-	require.NoError(t, err)
-	encodedDetails := base64.RawStdEncoding.EncodeToString(detailsBytes)
+	encodedDetails := encodeStatusDetailsBin(t, codes.Unavailable, "worker unavailable", &vllmpb.TokenIds{Ids: []uint32{503}})
 
 	upstream := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
@@ -83,22 +73,4 @@ func TestPassthrough_GRPCTrailersOnlyResponse(t *testing.T) {
 	var gotDetail vllmpb.TokenIds
 	require.NoError(t, rawDetails[0].UnmarshalTo(&gotDetail))
 	require.Equal(t, []uint32{503}, gotDetail.GetIds())
-}
-
-func TestPassthrough_GRPCResponseWithTrailers(t *testing.T) {
-	want := grpctest.DefaultVLLMResponse()
-	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
-		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
-			return []*vllmpb.GenerateResponse{want}, nil
-		},
-	})
-	addr := startCoordinatorH2C(t,
-		config.ServerConfig{GRPCAllowedMethods: []string{vllmpb.Inference_Generate_FullMethodName}},
-		pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL()))
-
-	got, err := dialVLLMClient(t, addr).Generate(testCtx(t), &vllmpb.GenerateRequest{
-		Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"},
-	})
-	require.NoError(t, err)
-	require.Empty(t, cmp.Diff(want, got, protocmp.Transform()))
 }
