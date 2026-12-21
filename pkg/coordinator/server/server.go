@@ -224,9 +224,22 @@ func WithReadinessCheck(check func() error) Option {
 	}
 }
 
+// WithFrontendTransport sets the RoundTripper for loopback requests to
+// server.loopback.frontend_addr. Callers must pass it when server.loopback
+// uses an in-process gateway client, because an in-process gateway rewrites
+// the destination to a worker pod. Server passes rt directly to the frontend
+// proxy, so the caller owns pooling, timeouts, and trace propagation.
+func WithFrontendTransport(rt http.RoundTripper) Option {
+	return func(s *Server) {
+		s.frontendTransport = rt
+	}
+}
+
 type Server struct {
-	frontendProxy                *httputil.ReverseProxy
-	frontendTransport            *http.Transport
+	frontendProxy *httputil.ReverseProxy
+	// frontendTransport holds the RoundTripper from WithFrontendTransport.
+	// When nil, New reuses gwClient.Transport() unless the gateway is in-process.
+	frontendTransport            http.RoundTripper
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -314,18 +327,12 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}
-		frontendTransport := gwClient.Transport()
-		if gwClient.IsInProcess() {
-			// An in-process gateway transport rewrites the destination to a
-			// scheduled worker pod, so the pod-local frontend needs its own
-			// direct HTTP transport.
-			t := gateway.NewTransport(config.GatewayConfig{
-				MaxIdleConnsPerHost: config.DefaultGatewayMaxIdleConnsPerHost,
-				IdleConnTimeout:     config.DefaultGatewayIdleConnTimeout,
-				Timeout:             config.DefaultGatewayTimeout,
-			})
-			s.frontendTransport = t
-			frontendTransport = otelhttp.NewTransport(t)
+		frontendTransport := s.frontendTransport
+		if frontendTransport == nil {
+			if gwClient.IsInProcess() {
+				return nil, errors.New("server: server.loopback with an in-process gateway requires WithFrontendTransport")
+			}
+			frontendTransport = gwClient.Transport()
 		}
 		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, frontendTransport)
 	}
@@ -506,9 +513,6 @@ func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWr
 
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.httpServer.Shutdown(ctx)
-	if s.frontendTransport != nil {
-		s.frontendTransport.CloseIdleConnections()
-	}
 	if s.callbackServer != nil {
 		// Close also releases the long-lived health watch.
 		return errors.Join(err, s.callbackServer.Close())

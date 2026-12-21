@@ -133,15 +133,6 @@ func loopbackPort(addr string) (int, error) {
 	return int(ap.Port()), nil
 }
 
-// DefaultGatewayMaxIdleConnsPerHost, DefaultGatewayIdleConnTimeout, and
-// DefaultGatewayTimeout are the default connection-pool and response-header
-// timeout settings for GatewayConfig.
-const (
-	DefaultGatewayMaxIdleConnsPerHost = 100
-	DefaultGatewayIdleConnTimeout     = 90 * time.Second
-	DefaultGatewayTimeout             = 60 * time.Second
-)
-
 type GatewayConfig struct {
 	Address             string        `mapstructure:"address"`
 	MaxIdleConnsPerHost int           `mapstructure:"max_idle_conns_per_host"`
@@ -272,9 +263,9 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("server.body_fields_sanitization_policy", string(request.BodyFieldsSanitizationPolicyStrip))
 	v.SetDefault("server.http_allowed_paths", []string{})
 	v.SetDefault("server.grpc_allowed_methods", []string{})
-	v.SetDefault("gateway.max_idle_conns_per_host", DefaultGatewayMaxIdleConnsPerHost)
-	v.SetDefault("gateway.idle_conn_timeout", DefaultGatewayIdleConnTimeout)
-	v.SetDefault("gateway.timeout", DefaultGatewayTimeout)
+	v.SetDefault("gateway.max_idle_conns_per_host", 100)
+	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
+	v.SetDefault("gateway.timeout", 60*time.Second)
 	v.SetDefault("gateway.auth_secret_env", "")
 	v.SetDefault("gateway.auth_secret_file", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)

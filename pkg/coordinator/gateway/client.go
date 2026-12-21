@@ -62,13 +62,12 @@ type Client struct {
 // New creates a Client from a GatewayConfig, constructing an http.Transport
 // with the configured connection pool and timeout settings.
 func New(cfg config.GatewayConfig, opts ...Option) *Client {
-	return NewWithTransport(NewTransport(cfg), cfg.Address, opts...)
+	return NewWithTransport(newTransport(cfg), cfg.Address, opts...)
 }
 
-// NewTransport builds the connection pool for gateway traffic. Proxy is left
-// nil so in-cluster and loopback destinations are never routed through
-// HTTP(S)_PROXY.
-func NewTransport(cfg config.GatewayConfig) *http.Transport {
+// newTransport builds the connection pool for gateway traffic. Proxy is left
+// nil so in-cluster destinations are never routed through HTTP(S)_PROXY.
+func newTransport(cfg config.GatewayConfig) *http.Transport {
 	return &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,

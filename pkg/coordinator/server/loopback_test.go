@@ -500,7 +500,21 @@ func (f loopbackRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error
 	return f(r)
 }
 
-func TestLoopbackInProcessGatewayUsesDirectFrontendTransport(t *testing.T) {
+func TestLoopbackInProcessGatewayRequiresFrontendTransport(t *testing.T) {
+	frontend, _ := newCapturingUpstream(t, http.StatusOK, "frontend")
+	gw := gateway.NewWithRoundTripper(loopbackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	}), "http://epp.local")
+	cfg := loopbackConfig(frontend.Listener.Addr().String())
+
+	_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+	require.ErrorContains(t, err, "WithFrontendTransport")
+
+	_, err = New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC), WithFrontendTransport(nil))
+	require.ErrorContains(t, err, "WithFrontendTransport")
+}
+
+func TestLoopbackInProcessGatewayUsesFrontendTransport(t *testing.T) {
 	frontend, capture := newCapturingUpstream(t, http.StatusCreated, "frontend")
 	var gatewayHits atomic.Int32
 	gw := gateway.NewWithRoundTripper(loopbackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -513,16 +527,25 @@ func TestLoopbackInProcessGatewayUsesDirectFrontendTransport(t *testing.T) {
 		}, nil
 	}), "http://epp.local")
 
-	srv, err := New(loopbackConfig(frontend.Listener.Addr().String()), pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+	baseTransport := &http.Transport{}
+	t.Cleanup(baseTransport.CloseIdleConnections)
+	var frontendHits atomic.Int32
+	frontendRT := loopbackRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		frontendHits.Add(1)
+		return baseTransport.RoundTrip(r)
+	})
+
+	srv, err := New(
+		loopbackConfig(frontend.Listener.Addr().String()),
+		pipeline.New(nil),
+		gw,
+		WithWorkerProtocol(config.WorkerProtocolGRPC),
+		WithFrontendTransport(frontendRT),
+	)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, srv.Shutdown(context.Background()))
 	})
-	require.NotNil(t, srv.frontendTransport)
-	require.Nil(t, srv.frontendTransport.Proxy)
-	require.Equal(t, config.DefaultGatewayMaxIdleConnsPerHost, srv.frontendTransport.MaxIdleConnsPerHost)
-	require.Equal(t, config.DefaultGatewayIdleConnTimeout, srv.frontendTransport.IdleConnTimeout)
-	require.Equal(t, config.DefaultGatewayTimeout, srv.frontendTransport.ResponseHeaderTimeout)
 
 	const body = `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
@@ -530,16 +553,18 @@ func TestLoopbackInProcessGatewayUsesDirectFrontendTransport(t *testing.T) {
 
 	require.Equal(t, http.StatusCreated, rec.Code)
 	require.Equal(t, "frontend", rec.Body.String())
+	require.Equal(t, int32(1), frontendHits.Load())
 	require.Zero(t, gatewayHits.Load())
 	method, path, _, _, gotBody := capture.get()
 	require.Equal(t, http.MethodPost, method)
 	require.Equal(t, reqcommon.PathChatCompletions, path)
 	require.Equal(t, body, string(gotBody))
 
-	// Passthrough requests still use the in-process gateway transport.
+	// Passthrough requests use the in-process gateway transport.
 	passRec := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(passRec, httptest.NewRequest(http.MethodGet, reqcommon.PathModels, nil))
 	require.Equal(t, http.StatusOK, passRec.Code)
 	require.Equal(t, "gateway", passRec.Body.String())
+	require.Equal(t, int32(1), frontendHits.Load())
 	require.Equal(t, int32(1), gatewayHits.Load())
 }
