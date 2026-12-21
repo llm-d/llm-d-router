@@ -48,10 +48,11 @@ const (
 var sglangGeneratePath = strings.TrimPrefix(sglangapiv1.SglangService_Generate_FullMethodName, "/")
 
 var (
-	_ fwkrh.Parser                   = &SGLangGRPCParser{}
-	_ fwkrh.PriorityRewriter         = &SGLangGRPCParser{}
-	_ fwkrh.DataParallelRankRewriter = &SGLangGRPCParser{}
-	_ fwkrh.TransferFieldsDropper    = &SGLangGRPCParser{}
+	_ fwkrh.Parser                     = &SGLangGRPCParser{}
+	_ fwkrh.PriorityRewriter           = &SGLangGRPCParser{}
+	_ fwkrh.DataParallelRankRewriter   = &SGLangGRPCParser{}
+	_ fwkrh.TransferFieldsDropper      = &SGLangGRPCParser{}
+	_ fwkrh.OversizedGRPCUsageSalvager = &SGLangGRPCParser{}
 )
 
 // SGLangGRPCParser implements fwkrh.Parser for SGLang's native gRPC Generate RPC.
@@ -311,26 +312,54 @@ func (p *SGLangGRPCParser) ParseResponse(_ context.Context, body []byte, _ map[s
 		if result == nil {
 			result = &fwkrh.ParsedResponse{}
 		}
-		if !item.HasFrame {
-			return
-		}
-		result.StreamedEvents++
-		if !item.Finished {
-			return
-		}
-		promptTokens := parsers.ClampToInt(item.PromptTokens)
-		completionTokens := parsers.ClampToInt(item.CompletionTokens)
-		if promptTokens > 0 || completionTokens > 0 {
-			result.Usage = parsers.NewUsage(promptTokens, completionTokens, parsers.ClampToInt(item.CachedTokens))
-		}
-		if completionTokens > 0 {
-			if result.SampleCompletionTokens == nil {
-				result.SampleCompletionTokens = make(map[int]int, 1)
-			}
-			result.SampleCompletionTokens[int(item.Index)] = completionTokens
-		}
+		addStreamItem(result, item)
 	}); err != nil {
 		errs = append(errs, fmt.Errorf("parsing gRPC response payload: %w", err))
 	}
 	return result, errors.Join(errs...)
+}
+
+// NewOversizedGRPCUsageScanner returns a scanner that reads the usage of one
+// GenerateStreamItem too large for ParseResponse.
+func (p *SGLangGRPCParser) NewOversizedGRPCUsageScanner() fwkrh.OversizedGRPCUsageScanner {
+	return &oversizedUsageScanner{items: sglangwire.NewStreamItemScanner()}
+}
+
+type oversizedUsageScanner struct {
+	items *sglangwire.StreamItemScanner
+}
+
+func (s *oversizedUsageScanner) Feed(data []byte) {
+	s.items.Feed(data)
+}
+
+func (s *oversizedUsageScanner) Finish() *fwkrh.ParsedResponse {
+	item, err := s.items.Finish()
+	if err != nil || !item.HasFrame {
+		return nil
+	}
+	result := &fwkrh.ParsedResponse{}
+	addStreamItem(result, item)
+	return result
+}
+
+func addStreamItem(result *fwkrh.ParsedResponse, item sglangwire.StreamItem) {
+	if !item.HasFrame {
+		return
+	}
+	result.StreamedEvents++
+	if !item.Finished {
+		return
+	}
+	promptTokens := parsers.ClampToInt(item.PromptTokens)
+	completionTokens := parsers.ClampToInt(item.CompletionTokens)
+	if promptTokens > 0 || completionTokens > 0 {
+		result.Usage = parsers.NewUsage(promptTokens, completionTokens, parsers.ClampToInt(item.CachedTokens))
+	}
+	if completionTokens > 0 {
+		if result.SampleCompletionTokens == nil {
+			result.SampleCompletionTokens = make(map[int]int, 1)
+		}
+		result.SampleCompletionTokens[int(item.Index)] = completionTokens
+	}
 }

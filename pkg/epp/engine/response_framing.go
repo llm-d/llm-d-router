@@ -226,19 +226,27 @@ const maxGRPCFrameBytes = 4 << 20
 
 // completeGRPCFrames returns contiguous complete gRPC frames from chunk, carrying any
 // trailing partial frame to the next chunk. Frames whose payload exceeds maxGRPCFrameBytes
-// are skipped by exact byte length without buffering so later frames stay aligned.
-func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStream bool) []byte {
+// are skipped by exact byte length without buffering so later frames stay aligned, and
+// the usage of skipped frames is returned when the parser can scan it.
+func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStream bool) ([]byte, *fwkrh.ParsedResponse) {
 	if s.grpcStreamCorrupted {
-		return nil
+		s.grpcSalvage = nil
+		return nil, nil
 	}
+	var salvaged *fwkrh.ParsedResponse
 	if s.grpcFrameSkipRemaining > 0 {
 		if uint64(len(chunk)) < s.grpcFrameSkipRemaining {
-			s.grpcFrameSkipRemaining -= uint64(len(chunk))
 			if endOfStream {
 				s.grpcFrameSkipRemaining = 0
+				s.grpcSalvage = nil
+				return nil, nil
 			}
-			return nil
+			s.grpcFrameSkipRemaining -= uint64(len(chunk))
+			continueGRPCUsageSalvage(s, chunk)
+			return nil, nil
 		}
+		continueGRPCUsageSalvage(s, chunk[:s.grpcFrameSkipRemaining])
+		salvaged = finishGRPCUsageSalvage(ctx, s, salvaged)
 		chunk = chunk[s.grpcFrameSkipRemaining:]
 		s.grpcFrameSkipRemaining = 0
 	}
@@ -262,6 +270,7 @@ func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStre
 		}
 		if rem[0] != 0 {
 			s.grpcStreamCorrupted = true
+			s.grpcSalvage = nil
 			if copied {
 				kept = append(kept, rem...)
 			} else {
@@ -280,10 +289,12 @@ func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStre
 			if uint64(len(rem)) < frameLen {
 				if !endOfStream {
 					s.grpcFrameSkipRemaining = frameLen - uint64(len(rem))
+					startGRPCUsageSalvage(s, rem[grpcframe.HeaderLen:])
 				}
 				break
 			}
-			payload := rem[grpcframe.HeaderLen : grpcframe.HeaderLen+msgLen]
+			payload := rem[grpcframe.HeaderLen:frameLen]
+			salvaged = salvageGRPCFrame(ctx, s, payload, salvaged)
 			offset += grpcframe.HeaderLen + len(payload)
 			continue
 		}
@@ -299,9 +310,9 @@ func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStre
 		offset += step
 	}
 	if copied {
-		return kept
+		return kept, salvaged
 	}
-	return data[:offset]
+	return data[:offset], salvaged
 }
 
 func finishPartialGRPCFrame(

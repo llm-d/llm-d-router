@@ -291,6 +291,7 @@ type Session struct {
 	modelRewriter          *modelNameRewriter
 	grpcFrameCarry         []byte
 	grpcFrameSkipRemaining uint64
+	grpcSalvage            *grpcUsageSalvage
 	modelNameRewriteCarry  []byte
 	respBody               []byte
 
@@ -1465,6 +1466,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 
 	parser, err := s.getOrResolveParser()
 	var parsedResp *fwkrh.ParsedResponse
+	var grpcSalvaged *fwkrh.ParsedResponse
 	parseBytes := responseBytes
 	contentType := s.Response.Headers[reqcommon.HeaderContentType]
 	if reqcommon.IsEventStream(contentType) {
@@ -1483,7 +1485,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 			}
 		}
 	} else if grpcframe.IsContentType(contentType) {
-		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+		parseBytes, grpcSalvaged = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
 		// SGLang's gRPC stream reports a failure after its headers in a
 		// GenerateStreamItem error item, and its grpc-status can stay OK.
 		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
@@ -1528,10 +1530,13 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		mergeUsage(&s.Usage, *s.salvagedUsage)
 		s.salvagedUsage = nil
 	}
-	var samples map[int]int
-	if parsedResp != nil {
-		samples = parsedResp.SampleCompletionTokens
+	if grpcSalvaged != nil {
+		s.StreamedEvents += grpcSalvaged.StreamedEvents
+		if grpcSalvaged.Usage != nil {
+			mergeUsage(&s.Usage, *grpcSalvaged.Usage)
+		}
 	}
+	samples := chunkSampleCompletionTokens(parsedResp, grpcSalvaged)
 	if len(samples) > 0 || s.sampleCompletionTokens != nil {
 		mergeSampleCompletionTokens(&s.Usage, &s.sampleCompletionTokens, samples, s.salvagedCompletionTokens)
 	}

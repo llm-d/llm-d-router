@@ -617,3 +617,114 @@ func TestSGLangGRPCParser_ParseResponse(t *testing.T) {
 		require.Nil(t, res.Usage)
 	})
 }
+
+func terminalStreamItem(index uint32, prompt uint32, completion uint64, cached uint32) *sglangapiv1.GenerateStreamItem {
+	return &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+		Index: proto.Uint32(index),
+		MetaInfo: &sglangapiv1.GenerateMetaInfo{
+			PromptTokens:     prompt,
+			CompletionTokens: completion,
+			CachedTokens:     cached,
+			FinishReason:     &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}}},
+		},
+	}}}
+}
+
+func scanOversized(parser *SGLangGRPCParser, payload []byte) *fwkrh.ParsedResponse {
+	scanner := parser.NewOversizedGRPCUsageScanner()
+	half := len(payload) / 2
+	scanner.Feed(payload[:half])
+	scanner.Feed(payload[half:])
+	return scanner.Finish()
+}
+
+func TestSGLangGRPCParser_OversizedUsageScannerMatchesParseResponse(t *testing.T) {
+	parser := NewSGLangGRPCParser()
+	tests := []struct {
+		name string
+		item *sglangapiv1.GenerateStreamItem
+		want *fwkrh.ParsedResponse
+	}{
+		{
+			name: "terminal_frame",
+			item: terminalStreamItem(0, 7132, 64, 12),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 1,
+				Usage: &fwkrequest.Usage{
+					PromptTokens: 7132, CompletionTokens: 64, TotalTokens: 7196,
+					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 12},
+				},
+				SampleCompletionTokens: map[int]int{0: 64},
+			},
+		},
+		{
+			name: "terminal_frame_for_second_sample",
+			item: terminalStreamItem(1, 7132, 4, 0),
+			want: &fwkrh.ParsedResponse{
+				StreamedEvents: 1,
+				Usage: &fwkrequest.Usage{
+					PromptTokens: 7132, CompletionTokens: 4, TotalTokens: 7136,
+					PromptTokenDetails: &fwkrequest.PromptTokenDetails{},
+				},
+				SampleCompletionTokens: map[int]int{1: 4},
+			},
+		},
+		{
+			name: "non_terminal_frame",
+			item: &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+				Text:     "hi",
+				MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 7132, CompletionTokens: 1},
+			}}},
+			want: &fwkrh.ParsedResponse{StreamedEvents: 1},
+		},
+		{
+			name: "terminal_frame_without_counts",
+			item: terminalStreamItem(0, 0, 0, 0),
+			want: &fwkrh.ParsedResponse{StreamedEvents: 1},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			framed, err := grpcframe.MarshalProto(tc.item)
+			require.NoError(t, err)
+			parsed, err := parser.ParseResponse(t.Context(), framed, nil, false)
+			require.NoError(t, err)
+			require.Empty(t, cmp.Diff(tc.want, parsed))
+			require.Empty(t, cmp.Diff(tc.want, scanOversized(parser, framed[grpcframe.HeaderLen:])))
+		})
+	}
+}
+
+func TestSGLangGRPCParser_OversizedUsageScannerReturnsNilWithoutFrame(t *testing.T) {
+	parser := NewSGLangGRPCParser()
+	errorItem, err := grpcframe.MarshalProto(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+		Error: &sglangapiv1.ErrorBody{Message: "aborted", Code: 499},
+	}}})
+	require.NoError(t, err)
+	parsed, err := parser.ParseResponse(t.Context(), errorItem, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, &fwkrh.ParsedResponse{}, parsed)
+	require.Nil(t, scanOversized(parser, errorItem[grpcframe.HeaderLen:]))
+
+	require.Nil(t, scanOversized(parser, nil))
+}
+
+func TestSGLangGRPCParser_OversizedUsageScannerReturnsNilOnInvalidWire(t *testing.T) {
+	parser := NewSGLangGRPCParser()
+	terminal, err := proto.Marshal(terminalStreamItem(0, 7132, 64, 12))
+	require.NoError(t, err)
+	group := protowire.AppendTag(protowire.AppendTag(nil, 1000, protowire.StartGroupType), 1000, protowire.EndGroupType)
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "truncated_terminal_frame", payload: terminal[:len(terminal)-1]},
+		{name: "reserved_wire_type", payload: append(append([]byte{}, terminal...), protowire.AppendVarint(nil, 1000<<3|6)...)},
+		{name: "group_wire_type", payload: append(append([]byte{}, terminal...), group...)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Nil(t, scanOversized(parser, tc.payload))
+		})
+	}
+}
