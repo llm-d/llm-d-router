@@ -31,6 +31,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 )
 
 var (
@@ -77,6 +78,14 @@ func (p *declaringPlugin) ResponseHeader(_ context.Context, request *fwksched.In
 }
 
 func (p *declaringPlugin) ResponseBody(_ context.Context, request *fwksched.InferenceRequest, _ *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.visit(request, nil)
+}
+
+// abandoningPlugin adds RequestAbandoned to declaringPlugin. It is kept
+// separate so declaringPlugin's error-path tests see no extra visits.
+type abandoningPlugin struct{ *declaringPlugin }
+
+func (p abandoningPlugin) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	p.visit(request, nil)
 }
 
@@ -202,6 +211,16 @@ func TestDirector_ScopesPluginsToTheirDeclarations(t *testing.T) {
 			},
 			wantCalls: 1,
 		},
+		{
+			name: fwkrh.RequestAbandonedExtensionPoint,
+			configure: func(c *Config, p *declaringPlugin) *Config {
+				return c.WithRequestHeaderPlugins(abandoningPlugin{p})
+			},
+			run: func(ctx context.Context, d *Director, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) {
+				d.releaseProducerState(ctx, request)
+			},
+			wantCalls: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -301,4 +320,61 @@ func TestRunScreeners_ReturnsUnderlyingEndpoints(t *testing.T) {
 	for i := range endpoints {
 		assert.Same(t, endpoints[i], result[i])
 	}
+}
+
+// abandoningProducer is a DataProducer with a RequestAbandoned hook. Producers
+// run after admission, so only HandleRequest allocates the request's attribute
+// store before flow control shares the request.
+type abandoningProducer struct{ abandoningPlugin }
+
+func (abandoningProducer) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	return nil
+}
+
+// pickAfterRejectAdmission rejects the request while a fairness pick that
+// still holds it writes an attribute, as flow control does when a queued
+// request's context is cancelled mid-pick.
+type pickAfterRejectAdmission struct {
+	picked chan struct{}
+	err    error
+}
+
+func (a *pickAfterRejectAdmission) Admit(_ context.Context, reqCtx *RequestContext, _ int) error {
+	request := reqCtx.SchedulingRequest
+	go func() {
+		defer close(a.picked)
+		request.PutAttribute(scopeDeclaredKey, "enqueue-time")
+	}()
+	return a.err
+}
+
+// Scoping the request for RequestAbandoned must not race a fairness pick that
+// still holds the rejected request. Meaningful under go test -race.
+func TestDirector_RequestAbandonedDoesNotRaceQueuedPick(t *testing.T) {
+	dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{})
+	abandoned := 0
+	producer := abandoningProducer{abandoningPlugin{&declaringPlugin{
+		name:  "abandoning-producer",
+		visit: func(*fwksched.InferenceRequest, []fwksched.Endpoint) { abandoned++ },
+	}}}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
+	dir.requestControlPlugins = *NewConfig().WithDataProducerPlugins(producer)
+	admission := &pickAfterRejectAdmission{
+		picked: make(chan struct{}),
+		err:    errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "cancelled while queued"},
+	}
+	dir.admissionController = admission
+
+	body := []byte(`{"model":"m","prompt":"p"}`)
+	headers := map[string]string{":path": "/v1/completions"}
+	reqCtx := &RequestContext{
+		Request: &Request{ID: "queued", Headers: headers, RawBody: body},
+		Parser:  openai.NewOpenAIParser(),
+	}
+	parsed, err := reqCtx.Parser.ParseRequest(ctx, body, headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
+	require.ErrorContains(t, err, "cancelled while queued", "the pick must start before the request fails")
+	<-admission.picked
+	require.Equal(t, 1, abandoned, "a rejected request must release producer state")
 }
