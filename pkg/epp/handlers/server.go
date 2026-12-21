@@ -241,7 +241,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}()
 
-	sessDone := sess.Context().Done()
+	var sessDone <-chan struct{}
 
 	for {
 		var req *extProcPb.ProcessingRequest
@@ -394,6 +394,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					sess.MarkAnswered()
 					logger.V(logutil.DEFAULT).Info("Answered request without forwarding", "status", sess.AnswerStatus, "reason", sess.AnswerReason)
 					return nil
+				}
+				if !decision.SkipResponseProcessing {
+					sessDone = sess.Context().Done()
 				}
 				st.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
 				bodyToSend := decision.MutatedBody
