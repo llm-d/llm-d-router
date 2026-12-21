@@ -208,6 +208,8 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if model, ok := bodyMap[reqcommon.FieldModel].(string); ok {
 		extractedBody.Model = model
 	}
+	extractedBody.TruncatePromptTokens = bodyMap[reqcommon.FieldTruncatePromptTokens] != nil ||
+		(apiType == responsesAPI && hasResponsesTruncation(bodyMap))
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
@@ -232,6 +234,18 @@ var envelopeRawFields = map[string][]string{
 	// can be a large inline data URI, and the object and array conditioning
 	// fields stay raw on their own shape.
 	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
+}
+
+// hasResponsesTruncation reports whether a Responses payload sets "truncation"
+// to anything other than "disabled" (including explicit null, which vLLM treats
+// as automatic truncation).
+func hasResponsesTruncation(bodyMap request.PayloadMap) bool {
+	val, present := bodyMap["truncation"]
+	if !present {
+		return false
+	}
+	s, ok := val.(string)
+	return !ok || s != "disabled"
 }
 
 // isStreamingRequest also reports streaming for a speech request whose

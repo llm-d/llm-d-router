@@ -74,9 +74,13 @@ func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32
 	return nil, "malformed or empty"
 }
 
-// hasTruncatePromptTokens reports whether the request payload carries a
-// non-null truncate_prompt_tokens parameter.
+// hasTruncatePromptTokens reports whether the request carries a non-null
+// truncate_prompt_tokens parameter, either parsed onto InferenceRequestBody or
+// present in a PayloadMap.
 func hasTruncatePromptTokens(body *fwkrequest.InferenceRequestBody) bool {
+	if body.TruncatePromptTokens {
+		return true
+	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	return ok && payload[reqcommon.FieldTruncatePromptTokens] != nil
 }
