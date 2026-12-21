@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -127,7 +128,7 @@ featureGates:
 			endpointCandidates := contracts.EndpointCandidates(
 				requestcontrol.NewDatastoreEndpointCandidates(ds))
 			admissionController, controlPlane, _, startPublisher, err := initAdmissionControl(
-				ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, eppConfig, handle, cfg.AllowExperimentalPlugins, endpointCandidates, "", "", logr.Discard())
+				ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, cfg.RequestBodyMemoryLimit, eppConfig, handle, cfg.AllowExperimentalPlugins, endpointCandidates, "", "", logr.Discard())
 			require.NoError(t, err)
 
 			if wantEnabled {
@@ -145,6 +146,49 @@ featureGates:
 					"no priority band control plane should exist when the gate is off")
 				require.Nil(t, startPublisher)
 			}
+		})
+	}
+}
+
+func TestFlowControlMaxBytesDefaultsToHalfTheRequestBodyBudget(t *testing.T) {
+	const bodyLimit = 64 << 20
+	testCases := []struct {
+		name         string
+		flowControl  string
+		wantMaxBytes uint64
+	}{
+		{name: "unset", wantMaxBytes: bodyLimit / 2},
+		{name: "zero", flowControl: "flowControl:\n  maxBytes: \"0\"\n", wantMaxBytes: bodyLimit / 2},
+		{name: "explicit_value", flowControl: "flowControl:\n  maxBytes: \"1Gi\"\n", wantMaxBytes: 1 << 30},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			cfg := Config{
+				ConfigText:                "apiVersion: llm-d.ai/v1\nkind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n" + tc.flowControl,
+				PoolName:                  "test-pool",
+				RefreshMetricsInterval:    50 * time.Millisecond,
+				MetricsStalenessThreshold: time.Second,
+				RequestBodyMemoryLimit:    bodyLimit,
+			}
+			loaded, err := LoadRawConfig(ctx, &cfg)
+			require.NoError(t, err)
+			dlRuntime := datalayer.NewRuntime(cfg.RefreshMetricsInterval)
+			ds := datastore.NewDatastore(ctx, dlRuntime)
+			eppConfig, handle, _, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, cfg.RefreshMetricsInterval, nil, nil)
+			require.NoError(t, err)
+
+			_, controlPlane, _, _, err := initAdmissionControl(ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold,
+				cfg.RequestBodyMemoryLimit, eppConfig, handle, cfg.AllowExperimentalPlugins,
+				contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds)), "", "", logr.Discard())
+			require.NoError(t, err)
+
+			flowRegistry, ok := controlPlane.(*fcregistry.FlowRegistry)
+			require.True(t, ok, "the flow registry is the priority band control plane")
+			require.Equal(t, tc.wantMaxBytes, flowRegistry.Stats().Global.CapacityBytes)
 		})
 	}
 }

@@ -337,7 +337,7 @@ func TestInitAdmissionControl_EvictionStabilityGate(t *testing.T) {
 		cfg, eppConfig, handle, ds := loadAndInstantiateForTest(t, evictionEnabledConfigYAML, false)
 		candidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
 		_, _, requestEvictor, _, err := initAdmissionControl(
-			t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold,
+			t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, cfg.RequestBodyMemoryLimit,
 			eppConfig, handle, cfg.AllowExperimentalPlugins, candidates, cfg.PoolName, "", logr.Discard())
 		require.Nil(t, requestEvictor)
 		require.ErrorContains(t, err, errAlphaFlagMissing)
@@ -378,7 +378,7 @@ func TestInitAdmissionControl_EvictionStabilityGate(t *testing.T) {
 			cfg, eppConfig, handle, ds := loadAndInstantiateForTest(t, tc.configText, tc.allowAlpha)
 			candidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(ds))
 			admissionController, _, requestEvictor, _, err := initAdmissionControl(
-				t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold,
+				t.Context(), cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, cfg.RequestBodyMemoryLimit,
 				eppConfig, handle, cfg.AllowExperimentalPlugins, candidates, cfg.PoolName, "", logr.Discard())
 			require.NoError(t, err)
 			require.IsType(t, tc.wantController, admissionController)

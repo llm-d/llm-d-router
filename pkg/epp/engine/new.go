@@ -389,6 +389,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		ctx,
 		cfg.RefreshMetricsInterval,
 		cfg.MetricsStalenessThreshold,
+		cfg.RequestBodyMemoryLimit,
 		eppConfig,
 		handle,
 		cfg.AllowExperimentalPlugins,
