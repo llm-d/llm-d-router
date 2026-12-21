@@ -344,7 +344,6 @@ OOM kills during large or concurrent uploads.
 | `router.epp.metricsDataSource.insecureSkipVerify` | Skip TLS certificate verification when `router.epp.metricsDataSource.scheme` is `https`. | `true` |
 | `router.epp.replicas` | Number of EPP replicas. Set > 1 to enable multi-replica EPP. Ignored when `router.epp.autoscaling.enabled` is `true`. | `1` |
 | `router.epp.haMode` | `leader-elected` or `all-active`. Empty preserves automatic election for fixed replicas > 1, except when `crossReplica.enabled` is true without an active-passive mode. Explicit modes must agree with the leader-election flag and cannot be combined with priority routing or GKE preferred backends. | `""` |
-| `router.epp.discoveryService.enabled` | Render the `<release>-epp-discovery` headless Service over the Ready EPP pods, and EPP's gRPC health service, without this release's own Envoy proxy: for a proxy outside the release that balances over the EPP pods itself, such as a coordinator release's `router.coordinator.profileRouters`. The Service is rendered anyway for an all-active EPP behind this release's service-mode Envoy proxy. | `false` |
 | `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Defaults to `all-active` mode unless an active-passive mode (`leader-elected`, `priorityRouting`, or GKE `preferredBackends`) is configured. | `false` |
 | `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
 | `router.epp.crossReplica.syncInterval` | Endpoint publication tick interval. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
@@ -738,7 +737,7 @@ router:
     secretName: caller-auth
 ```
 
-The chart mounts the key `secret` of the Secret at `/etc/llm-d/caller-auth/secret` in the EPP and sets `requestHandler.trustedCallerAuth.secretFile` in the built-in EPP configs. The value cannot be combined with `router.epp.bodyFieldsSanitizationPolicy: trustCaller`. Give the Coordinator the same key in `gateway.auth_secret_file` or `gateway.auth_secret_env` of its config. The Coordinator signs each call, and the EPP keeps the fields only on a signed call. On a call without a valid signature, the EPP removes the fields under the default `strip` policy, and the response is still `200`. With `router.epp.bodyFieldsSanitizationPolicy: reject`, the EPP returns `400` when such a call carries the fields. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.trustedCallerAuth.secretFile: /etc/llm-d/caller-auth/secret` in that config.
+The chart mounts the key `secret` of the Secret at `/etc/llm-d/caller-auth/secret` in the EPP and, with `router.coordinator.enabled`, in the Coordinator. It sets `gateway.auth_secret_file` in the Coordinator config and `requestHandler.trustedCallerAuth.secretFile` in the built-in EPP configs. The value cannot be combined with `router.epp.bodyFieldsSanitizationPolicy: trustCaller`. The Coordinator signs each call, and the EPP keeps the fields only on a signed call. On a call without a valid signature, the EPP removes the fields under the default `strip` policy, and the response is still `200`. With `router.epp.bodyFieldsSanitizationPolicy: reject`, the EPP returns `400` when such a call carries the fields. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.trustedCallerAuth.secretFile: /etc/llm-d/caller-auth/secret` in that config.
 
 The Secret value can hold more than one key, one on each line: the Coordinator signs with the first line, and the EPP accepts each line. The EPP and the Coordinator read the Secret at startup, so restart them after a change of the Secret.
 
@@ -1218,12 +1217,14 @@ router:
 
 #### Coordinator for Disaggregated Serving (`router.coordinator.*`)
 
-`router.coordinator.enabled: true` deploys the [coordinator](../../cmd/coordinator) next to the service-mode Envoy proxy. The coordinator splits each client request into legs (for example prefill, then decode with the prefill's KV transfer parameters) and sends every leg back through the proxy, which picks the leg's endpoint with an EPP. The proxy then has two listeners:
+`router.coordinator.enabled: true` deploys the [coordinator](../../cmd/coordinator) next to the service-mode Envoy proxy. The coordinator splits each client request into calls (for example prefill, then decode with the prefill's KV transfer parameters) and sends every call back through the proxy, which picks the call's endpoint with the EPP. The proxy then has two listeners:
 
-- `http` (8081), for clients: every request goes to the coordinator, without EPP. `router.proxy.extraRoutes` stay on this listener, without their `ext_proc` settings.
-- `gateway` (`router.coordinator.gatewayPort`), for the coordinator's legs: `ext_proc` against this release's EPP or, when the leg's `router.coordinator.profileHeader` names a `profileRouters` entry, against that entry's EPP. The proxy Service gets a port named `gateway`, and the coordinator's `gateway.address` defaults to it.
+- `vllm` (8081), for clients: every request goes to the coordinator, without EPP. `router.proxy.extraRoutes` stay on this listener, without their `ext_proc` settings.
+- `gateway` (`router.coordinator.gatewayPort`), for the coordinator's calls: `ext_proc` against the EPP of the release. The proxy Service gets a port named `gateway`, and the coordinator's `gateway.address` defaults to it.
 
-The coordinator requires `router.proxy.enabled=true`, `proxyType=envoy`, `mode=service` and `failOpen=false`: a leg that skipped EPP would reach a model server without its scheduling profile. The chart renders a Deployment, a ConfigMap and a headless Service named `<release>-coordinator`; the proxy resolves the Ready coordinator pods through that Service. The coordinator pods do not call the Kubernetes API and run without a ServiceAccount token unless `serviceAccountName` is set.
+The coordinator requires `router.proxy.enabled=true`, `proxyType=envoy`, `mode=service` and `failOpen=false`: a call that skipped EPP would reach a model server without its scheduling profile. The chart renders a Deployment, a ConfigMap and a headless Service named `<release>-coordinator`; the proxy resolves the Ready coordinator pods through that Service. The coordinator pods do not call the Kubernetes API and run without a ServiceAccount token unless `serviceAccountName` is set.
+
+The EPP must keep the body fields that the coordinator writes, as [EPP behind a Coordinator](#epp-behind-a-coordinator) describes. The chart fails to render when the EPP drops them. Set `router.callerAuth.secretName`. The `gateway` port is on the proxy Service, so a client in the cluster can send a request to it with a profile header. Use `trustCaller` only when a `NetworkPolicy` or an equal control lets only the coordinator pods reach that port.
 
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
@@ -1231,61 +1232,59 @@ The coordinator requires `router.proxy.enabled=true`, `proxyType=envoy`, `mode=s
 | `router.coordinator.replicas` | Coordinator replicas. | `2` |
 | `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
 | `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8081` |
-| `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. | `9090` |
-| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The proxy connects with TLS without verifying the certificate, and the probes use HTTPS. | `true` |
-| `router.coordinator.gatewayPort` | Proxy listener for the coordinator's legs, and the `gateway` port of the proxy Service. | `8082` |
-| `router.coordinator.profileHeader` | Header that names a leg's scheduling profile; the coordinator sets it on every leg. | `x-llm-d-epp-profile` |
-| `router.coordinator.profileRouters` | EPPs outside this release, by profile: `[{profile, service, port}]`. A leg whose profile header equals `profile` is processed by the EPP pods behind `service` (a Service name in the release namespace, or a full host name) on `port` (default `9002`); every other leg by this release's EPP. For another release of this chart, name its `<release>-epp-discovery` Service (`router.epp.discoveryService.enabled=true`). The EPP must serve like this release's (same `secure-serving` and gRPC health port). | `[]` |
+| `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
+| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` |
+| `router.coordinator.gatewayPort` | Proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
+| `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). `decode` is required. | `false` for `encode`, `true` for `prefill` and `decode` |
+| `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
+| `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. | `queue-scorer` |
 | `router.coordinator.upstreamIdleTimeout` | How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's `server.read_timeout`. | `25s` |
-| `router.coordinator.config` | The coordinator config (`coordinator.yaml`), rendered as YAML; see [config/coordinator/coordinator.yaml](../coordinator/coordinator.yaml). `server.listen_addr`, `server.metrics_port` and `server.secure_serving` are set by the chart; `gateway.address` defaults to this release's proxy, port `gatewayPort`. | prefill and decode steps over `kv-nixl` |
+| `router.coordinator.config` | The coordinator config (`coordinator.yaml`), rendered as YAML; see [config/coordinator/coordinator.yaml](../coordinator/coordinator.yaml). `server.listen_addr`, `server.metrics_port` and `server.secure_serving` are set by the chart; `gateway.address` defaults to this release's proxy, port `gatewayPort`, and `gateway.auth_secret_file` to the `router.callerAuth` Secret when one is set. | prefill and decode steps over `kv-nixl` |
 | `router.coordinator.terminationGracePeriodSeconds` | Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's `server.drain_timeout` and `server.shutdown_timeout`. | `70` |
 | `router.coordinator.lifecycle` | Container lifecycle, rendered verbatim. Unset renders a 15-second preStop sleep on Kubernetes >= 1.30, so the proxy drops a terminating pod from DNS before it stops taking requests; `{}` renders none. | `null` |
 | `router.coordinator.deploymentStrategy`, `minReadySeconds`, `podDisruptionBudget` | As the `router.proxy.*` settings of the same names. | unset |
 | `router.coordinator.serviceAccountName`, `extraArgs`, `env`, `resources`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `podSecurityContext`, `securityContext` | Coordinator pod and container settings. Topology spread constraints select `llm-d-router-coordinator: <release>-coordinator`. | see `values.yaml` |
 
-A common layout is two releases over one set of model servers: the prefill release with the proxy and the coordinator, and a decode release with only an EPP, named as the decode profile router.
+##### Roles and the EPP config
+
+The coordinator sets the `x-llm-d-epp-profile` header to the role of each call: `encode`, `prefill` or `decode`. The EPP of the release takes every call and runs the scheduling profile that the header names. A call without the header runs the `decode` profile. One pool, `router.modelServers.matchLabels`, holds the pods of every role, and each profile keeps the pods whose `llm-d.ai/role` label fits its role.
+
+The built-in EPP config, `default-plugins.yaml`, has one profile for each enabled role, built from `router.coordinator.roles.<role>.plugins` and `profile`. It adds a role filter to each profile and the `header-profile-handler` plugin, which has Alpha stability and requires `router.epp.flags.allow-experimental-plugins=true`. Plugins that every role needs, such as a rollout screener, go in `router.epp.sharedPlugins`. The built-in config does not support `router.latencyPredictor.enabled`. A config set in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig` replaces the built-in config.
+
+The example schedules prefill by queue depth and decode by prefix cache, then by queue depth.
 
 ```yaml
-# Release my-model: prefill EPP, proxy and coordinator
 router:
+  callerAuth:
+    secretName: caller-auth
   inferencePool:
     create: false
   modelServers:
     matchLabels:
       app: my-model
   epp:
-    haMode: all-active
-    replicas: 2
-    pluginsConfigFile: prefill.yaml   # with prefill.yaml in pluginsCustomConfig
+    flags:
+      allow-experimental-plugins: true   # header-profile-handler is Alpha
   proxy:
     enabled: true
     mode: service
     failOpen: false
   coordinator:
     enabled: true
-    profileRouters:
-      - profile: decode
-        service: my-model-decode-epp-discovery
+    roles:
+      decode:
+        plugins:
+          prefix-cache-scorer:
+            type: prefix-cache-scorer
+        profile:
+          - pluginRef: prefix-cache-scorer
+            weight: 3
+          - pluginRef: queue-scorer
+            weight: 1
     config:
       pipeline:
         kv_connector: kv-nixl
         steps:
           - type: prefill
           - type: decode
----
-# Release my-model-decode: decode EPP only
-router:
-  inferencePool:
-    create: false
-  modelServers:
-    matchLabels:
-      app: my-model
-  epp:
-    haMode: all-active
-    replicas: 2
-    discoveryService:
-      enabled: true
-    pluginsConfigFile: decode.yaml    # with decode.yaml in pluginsCustomConfig
-  proxy:
-    enabled: false
 ```

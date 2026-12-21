@@ -7,9 +7,9 @@ cluster, and metrics scraping) and an optional PodDisruptionBudget.
 {{- if $coord.enabled -}}
 {{- $name := include "llm-d-router.coordinatorName" . -}}
 {{- $config := include "llm-d-router.coordinator.config" . -}}
-{{- $port := int ($coord.port | default 8081) -}}
-{{- $metricsPort := int ($coord.metricsPort | default 9090) -}}
-{{- $scheme := ternary "HTTP" "HTTPS" (eq (toString $coord.secureServing) "false") -}}
+{{- $port := include "llm-d-router.coordinator.port" . | int -}}
+{{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
+{{- $scheme := ternary "HTTPS" "HTTP" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -31,7 +31,7 @@ metadata:
     {{- include "llm-d-router.labels" . | nindent 4 }}
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
 spec:
-  replicas: {{ $coord.replicas | default 2 }}
+  replicas: {{ include "llm-d-router.coordinator.replicas" . }}
   {{- if not (kindIs "invalid" $coord.minReadySeconds) }}
   minReadySeconds: {{ $coord.minReadySeconds }}
   {{- end }}
@@ -72,7 +72,7 @@ spec:
       {{- else }}
       automountServiceAccountToken: false
       {{- end }}
-      terminationGracePeriodSeconds: {{ $coord.terminationGracePeriodSeconds | default 70 }}
+      terminationGracePeriodSeconds: {{ dig "terminationGracePeriodSeconds" 70 $coord }}
       containers:
         - name: coordinator
           image: {{ include "llm-d-router.image" (dict "image" $coord.image "path" "router.coordinator.image") }}
@@ -88,7 +88,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           ports:
-            - name: http
+            - name: {{ lower $scheme }}
               containerPort: {{ $port }}
             {{- if gt $metricsPort 0 }}
             - name: metrics
@@ -143,10 +143,16 @@ spec:
             - name: config
               mountPath: /etc/coordinator
               readOnly: true
+            {{- with include "llm-d-router.callerAuth.volumeMount" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ $name }}
+        {{- with include "llm-d-router.callerAuth.volume" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
       {{- with $coord.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -178,7 +184,7 @@ spec:
   selector:
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
   ports:
-    - name: http
+    - name: {{ lower $scheme }}
       protocol: TCP
       port: {{ $port }}
       targetPort: {{ $port }}
@@ -196,6 +202,10 @@ spec:
 {{- end -}}
 {{- if not (or (hasKey $pdb "minAvailable") (hasKey $pdb "maxUnavailable")) -}}
 {{- fail ".Values.router.coordinator.podDisruptionBudget: set minAvailable or maxUnavailable when the budget is enabled" -}}
+{{- end }}
+{{- $replicas := include "llm-d-router.coordinator.replicas" . | int -}}
+{{- if and (hasKey $pdb "minAvailable") (or (kindIs "int" $pdb.minAvailable) (kindIs "int64" $pdb.minAvailable) (kindIs "float64" $pdb.minAvailable)) (lt $replicas 2) -}}
+{{- fail (printf ".Values.router.coordinator.podDisruptionBudget: minAvailable %d requires at least 2 replicas (got %d); with a single replica the budget blocks all voluntary disruptions, including node drains" (int $pdb.minAvailable) $replicas) -}}
 {{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
