@@ -358,6 +358,16 @@ func TestOffloadingKV_PrefillPeer_NoInfoLog(t *testing.T) {
 	}
 }
 
+func TestBuildSGLangPreservesParams(t *testing.T) {
+	params := map[string]any{"bootstrap_port": "9200"}
+	if _, err := Build(SGLang, params); err != nil {
+		t.Fatal(err)
+	}
+	if got := params["bootstrap_port"]; got != "9200" {
+		t.Fatalf("Build mutated bootstrap_port to %#v", got)
+	}
+}
+
 // TestBuild_KVConnectorParams builds each connector from a
 // kv_connector_params map: kv-sglang decodes bootstrap_port strictly and
 // advertises it to prefill pods; every other connector takes no parameters.

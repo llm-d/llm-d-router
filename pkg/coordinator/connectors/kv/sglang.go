@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"strconv"
@@ -71,6 +72,7 @@ func newSGLangKV(params map[string]any) (Connector, error) {
 		if err != nil {
 			return nil, fmt.Errorf("kv_connector_params.bootstrap_port: %w", err)
 		}
+		params = maps.Clone(params)
 		params[reqcommon.FieldBootstrapPort] = port
 	}
 
