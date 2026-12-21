@@ -616,7 +616,8 @@ In standalone service mode (`router.proxy.mode: service`), the proxy runs as an 
 
 - **Service Mode Required**: Proxy autoscaling is supported only when `router.proxy.mode: service` and `router.proxy.enabled: true`. In `sidecar` mode, the proxy lifecycle and replica count are tied to the EPP pod.
 - **Replica Count Configuration**: When autoscaling is enabled, `router.proxy.replicas` is ignored. Replica counts are managed by `router.proxy.autoscaling.minReplicas` and `router.proxy.autoscaling.maxReplicas`.
-- **Drain and Termination Grace Period**: Envoy drains in-flight connections over a 60-second window (`--drain-time-s 60`). The proxy pod defaults `terminationGracePeriodSeconds: 70` and includes a 5-second `preStop` delay on Kubernetes 1.30+ to allow Service endpoint deregistration before Envoy terminates listeners.
+- **Drain and Termination Grace Period**: The proxy pod defaults to a 70-second shutdown budget. On Kubernetes 1.30+, the default `preStop` hook waits 5 seconds for Service endpoint removal. That wait does not instruct Envoy to drain.
+- **Graceful Drain for the Standalone Envoy Proxy**: In service mode with the built-in Envoy configuration, set `router.proxy.gracefulDrain.enabled: true` and use an Envoy image with `bash`, `timeout`, `awk`, `date`, `sleep`, and `cat` (for example, `docker.io/envoyproxy/envoy:v1.40.2`). The hook marks the proxy unready, starts listener draining through its loopback admin API, and waits for active inference requests. The hook leaves normal connection reuse unchanged. Set `router.proxy.terminationGracePeriodSeconds` to cover the longest requests you want to keep during a rollout, plus time for the hook and shutdown. This setting replaces the default sleep hook and cannot be used with a custom `router.proxy.lifecycle`.
 
 #### Helm Configuration
 

@@ -2,7 +2,24 @@
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict -}}
 {{- $proxyType := include "llm-d-router.proxyType" . | trim -}}
 {{- $proxyConfigMapName := include "llm-d-router.proxyConfigMapName" . -}}
-{{- if and $proxy.enabled (eq (include "llm-d-router.proxyMode" .) "service") -}}
+{{- $serviceMode := eq (include "llm-d-router.proxyMode" .) "service" -}}
+{{- $gracePeriod := dig "terminationGracePeriodSeconds" 70 .Values.router.proxy -}}
+{{- $gracefulDrain := dig "gracefulDrain" "enabled" false $proxy -}}
+{{- if $gracefulDrain -}}
+  {{- if not (and $proxy.enabled $serviceMode (eq $proxyType "envoy") (eq (include "llm-d-router.isStandaloneChart" .) "true")) -}}
+    {{- fail "router.proxy.gracefulDrain requires a standalone Envoy proxy in service mode" -}}
+  {{- end -}}
+  {{- if kindIs "map" $proxy.lifecycle -}}
+    {{- fail "router.proxy.gracefulDrain cannot be combined with router.proxy.lifecycle" -}}
+  {{- end -}}
+  {{- if contains "distroless" $proxy.image -}}
+    {{- fail "router.proxy.gracefulDrain requires an Envoy image with bash, timeout, awk, date, sleep, and cat" -}}
+  {{- end -}}
+  {{- if lt (int $gracePeriod) 15 -}}
+    {{- fail "router.proxy.gracefulDrain requires a proxy termination grace period of at least 15 seconds" -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $proxy.enabled $serviceMode -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -57,7 +74,7 @@ spec:
       {{- with $proxy.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
-      terminationGracePeriodSeconds: {{ dig "terminationGracePeriodSeconds" 70 .Values.router.proxy }}
+      terminationGracePeriodSeconds: {{ $gracePeriod }}
       containers:
         - name: {{ $proxy.name }}
           image: {{ $proxy.image }}
@@ -92,7 +109,36 @@ spec:
           startupProbe:
           {{- toYaml . | nindent 12 }}
         {{- end }}
-        {{- if kindIs "map" $proxy.lifecycle }}
+        {{- if $gracefulDrain }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/bash
+                  - -ec
+                  - |
+                    admin() {
+                      timeout 2 bash -ec '
+                        exec 3<>/dev/tcp/127.0.0.1/19000
+                        printf "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" "$1" "$2" >&3
+                        read -r proto code rest <&3
+                        [[ "$proto" == HTTP/* && "$code" == 2[0-9][0-9] ]]
+                        cat <&3
+                      ' -- "$@"
+                    }
+                    deadline=$(( $(date +%s) + {{ sub (int $gracePeriod) 5 }} ))
+                    sleep 5
+                    admin POST /healthcheck/fail >/dev/null
+                    admin POST '/drain_listeners?graceful' >/dev/null
+                    while [ "$(date +%s)" -lt "$deadline" ]; do
+                      if stats=$(admin GET "/stats?filter=downstream_rq_active"); then
+                        active=$(printf '%s\n' "$stats" | awk '$1 == "http.http-8081.downstream_rq_active:" && $2 ~ /^[0-9]+$/ {print $2}')
+                        [ "$active" != 0 ] || exit 0
+                      fi
+                      sleep 1
+                    done
+                    echo "Envoy proxy drain timed out waiting for active requests" >&2
+        {{- else if kindIs "map" $proxy.lifecycle }}
           lifecycle:
           {{- toYaml $proxy.lifecycle | nindent 12 }}
         {{- else if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
