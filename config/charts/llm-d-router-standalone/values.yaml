@@ -25,7 +25,7 @@ router:
   # release therefore need router.inferencePool.create=false.
   fullnameOverride: ""
 
-  modelServers:
+  modelServers: {}
     # matchLabels: # REQUIRED
     #   app: vllm-qwen3-32b
 
@@ -799,5 +799,4 @@ router:
 
     # Optional explicit proxy overrides applied on top of the selected
     # preset. For example, set proxy.image to replace the preset image.
-
 
