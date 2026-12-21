@@ -28,12 +28,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -771,6 +773,69 @@ func TestPassthrough_StreamsChunksAsTheyArrive(t *testing.T) {
 	}
 	if got := rec.Body.String(); got != body {
 		t.Fatalf("body: got %q want %q", got, body)
+	}
+}
+
+type passthroughRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f passthroughRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type syncWaitBody struct {
+	io.ReadCloser
+}
+
+func (b syncWaitBody) Read(p []byte) (int, error) {
+	synctest.Wait()
+	return b.ReadCloser.Read(p)
+}
+
+func TestPassthrough_GRPCFlushBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength int64
+		grpcStatus    string
+		wantFlushed   bool
+	}{
+		{
+			name:          "trailers_only_not_flushed",
+			contentLength: 0,
+			grpcStatus:    "14",
+			wantFlushed:   false,
+		},
+		{
+			name:          "streaming_flushed",
+			contentLength: -1,
+			wantFlushed:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				gw := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					h := make(http.Header)
+					h.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+					if tc.grpcStatus != "" {
+						h.Set(grpcframe.HeaderStatus, tc.grpcStatus)
+					}
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        h,
+						Body:          syncWaitBody{http.NoBody},
+						ContentLength: tc.contentLength,
+						Request:       r,
+					}, nil
+				}), "http://gw")
+				srv, err := New(config.ServerConfig{GRPCAllowedMethods: []string{vllmpb.Inference_Generate_FullMethodName}}, pipeline.New(nil), gw)
+				require.NoError(t, err)
+
+				req := httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, nil)
+				req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				rec := doPassthrough(t, srv, req)
+
+				require.Equal(t, tc.wantFlushed, rec.Flushed)
+			})
+		})
 	}
 }
 
