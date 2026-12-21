@@ -14,6 +14,7 @@ Plugins for disaggregated inference scheduling: a profile handler that selects t
   - [KVCompatPDDecider](#kvcompatpddecider)
 - [Filter Plugins](#filter-plugins)
   - [KVCompatFilter](#kvcompatfilter)
+  - [ECCompatFilter](#eccompatfilter)
 
 ---
 
@@ -372,6 +373,77 @@ Reads the decode endpoint that `disagg-profile-handler` publishes before it runs
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `decider` | `string` | Yes | | Name of the `kv-compat-pd-decider` whose rule the filter applies. |
+
+### ECCompatFilter
+
+**Type:** `ec-compat-filter` (Alpha)
+
+Keeps the candidates that can exchange encoder cache with the endpoints picked earlier in the cycle, so a request does not pair an encode endpoint with an endpoint that cannot read its encoder cache, for example during a rollout of the encode pool.
+
+#### What it does
+
+Each endpoint carries a [`Compat`](../../../datalayer/attribute/compat/README.md) attribute, which holds its encoder-cache compatibility key and the keys it accepts. [`compat-extractor`](../../../datalayer/extractor/compat/README.md) sets the attribute from pod labels. An endpoint can read the encoder cache of an encode endpoint when their keys are equal, or when the reading endpoint accepts the key of the encode endpoint.
+
+The filter reads the endpoints that `disagg-profile-handler` publishes for the profile it runs in:
+
+| Profile | Published endpoints | Candidates kept |
+|---------|---------------------|-----------------|
+| Profile of the stage that reads the encoder cache, when it runs after encode | The encode picks | Candidates that can read the encoder cache of every encode pick. |
+| Encode, when the reading endpoint is already picked | The reading endpoint | Encode candidates whose encoder cache the reading endpoint can read. |
+
+The prefill pick reads the encoder cache when a prefill stage runs, and the decode pick reads it otherwise. Add the filter to the profile of each stage that takes part in the transfer:
+
+| Stage order | Deployment | Profile for the filter |
+|-------------|------------|------------------------|
+| `decode-first` | E/P/D | `prefill` |
+| `decode-first` | E/PD | `encode` |
+| `prefill-first` | E/P/D | `encode` |
+| `prefill-first` | E/PD | `decode` |
+
+When no endpoints were published, the filter keeps every candidate. When neither the published endpoints nor the candidates carry a key, it also keeps every candidate. Otherwise an endpoint without a key is incompatible with every other endpoint. The filter never keeps an incompatible candidate, so an empty result means no candidate can exchange encoder cache with the published endpoints.
+
+#### Inputs consumed
+
+- The endpoints published by `disagg-profile-handler` for the encoder-cache transfer (optional).
+- The `Compat` attribute (`compat-extractor`) of the candidates and of the published endpoints. The attribute is a required data dependency: the configuration must have a `compat-extractor` that writes it.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `compatAttributeKey` | `string` | No | `ec-compat` | `attributeKey` of the `Compat` attribute that holds the encoder-cache compatibility. |
+| `compatProducerName` | `string` | No | `compat-extractor` | Name of the `compat-extractor` instance that writes the attribute. |
+
+##### Example
+
+E/P/D in `decode-first` order:
+
+```yaml
+plugins:
+  - type: compat-extractor
+    parameters:
+      keys:
+        - attributeKey: ec-compat
+          keyLabel: llm-d.ai/ec-compat-key
+          acceptLabelPrefix: accept.ec-compat.llm-d.ai/
+  - type: ec-compat-filter
+  - type: disagg-profile-handler
+    parameters:
+      deciders:
+        prefill: always-disagg-pd-decider
+        encode: always-disagg-multimodal-decider
+schedulingProfiles:
+  - name: prefill
+    plugins:
+      - pluginRef: prefill-filter
+      - pluginRef: ec-compat-filter
+      - pluginRef: max-score-picker
+```
+
+#### Limitations
+
+- In `decode-first` order with a prefill decider, the decode endpoint is picked before the encode stage and the prefill decision is made after it. When the decider declines prefill for a request, the decode endpoint reads the encoder cache and the filter does not check that pair.
 
 ---
 

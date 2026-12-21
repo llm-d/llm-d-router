@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrcompat "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/compat"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	attrgpu "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/gpu"
@@ -34,6 +35,7 @@ import (
 	discoveryfile "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/file"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/attribute"
+	extcompat "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/compat"
 	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
 	extenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/enginecapacity"
 	labelproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/label"
@@ -204,6 +206,7 @@ func registerInTreePlugins() {
 	fwkplugin.Register(labelproducer.LabelProducerType, fwkplugin.StabilityAlpha, labelproducer.Factory)
 	fwkplugin.Register(attribute.AttributeProducerType, fwkplugin.StabilityAlpha, attribute.Factory)
 	fwkplugin.Register(attrtopology.TopologyExtractorType, fwkplugin.StabilityAlpha, exttopology.Factory)
+	fwkplugin.Register(attrcompat.CompatExtractorType, fwkplugin.StabilityAlpha, extcompat.Factory)
 	fwkplugin.Register(attrenginecapacity.EngineCapacityExtractorType, fwkplugin.StabilityAlpha, extenginecapacity.Factory)
 
 	// cross-replica syncers
@@ -231,6 +234,7 @@ func registerInTreePlugins() {
 		disagg.KVCompatPDDeciderPluginFactory, disagg.KVCompatPDDeciderConfigParser)
 	fwkplugin.RegisterWithPluginDependencies(disagg.KVCompatFilterPluginType, fwkplugin.StabilityAlpha,
 		disagg.KVCompatFilterPluginFactory, disagg.KVCompatFilterConfigParser)
+	fwkplugin.Register(disagg.ECCompatFilterPluginType, fwkplugin.StabilityAlpha, disagg.ECCompatFilterPluginFactory)
 	fwkplugin.Register(disagg.AlwaysDisaggMulimodalPluginType, fwkplugin.StabilityBeta, disagg.AlwaysDisaggMulimodalDeciderPluginFactory)
 	fwkplugin.RegisterDeprecated(kvcacheutilization.KvCacheUtilizationScorerType, fwkplugin.StabilityBeta, kvcacheutilization.KvCacheUtilizationScorerFactory, "v1.2.0", "v1.4.0", endpointattribute.EndpointAttributeScorerType)
 	fwkplugin.RegisterDeprecated(queuedepth.QueueScorerType, fwkplugin.StabilityBeta, queuedepth.QueueScorerFactory, "v1.2.0", "v1.4.0", endpointattribute.EndpointAttributeScorerType)
