@@ -1390,10 +1390,8 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`
 *   **Description:** Fraction of the global request-count capacity currently occupied across all
-    priority bands (0.0-1.0). A global request capacity applies when `flowControl.maxRequests` is
-    configured or when the live intake capacity is reported (an unset `maxRequests` follows it);
-    without either, the series is absent, not 0, and it is deleted when a previously applied
-    capacity goes away.
+    priority bands (0.0-1.0). A global request capacity applies only when `flowControl.maxRequests`
+    is configured; without it, the series is absent, not 0.
 *   **Usage:** The rollup companion to the per-band ratio. It lives in its own metric family so that
     aggregations over the per-band family (`sum`, `max`, `topk`) do not double count or rank against
     the rollup.

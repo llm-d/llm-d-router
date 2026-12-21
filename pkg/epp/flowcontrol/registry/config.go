@@ -80,9 +80,7 @@ type Config struct {
 
 	// MaxRequests defines an optional, global maximum total request count aggregated across all priority bands.
 	// The `controller.FlowController` enforces this limit in addition to per-band capacity limits.
-	// A value of 0 signifies that this global limit follows the pool's live intake request
-	// capacity reported by the saturation detector; without a published capacity, only per-band
-	// limits apply.
+	// A value of 0 signifies that this global limit is ignored, and only per-band limits apply.
 	// Optional: Defaults to 0.
 	MaxRequests uint64
 

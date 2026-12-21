@@ -26,11 +26,10 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
   per-pod engine limits), falling back to 5000 when no capacity is reported, and an explicit value
   is authoritative. `defaultPriorityBand` sets both as a template for bands you do not list; budget
   for the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses,
-  on top of the inflight-request sizing above. The global `flowControl.maxRequests` follows the same
-  live capacity when unset (unlimited when no capacity is reported), and `flowControl.maxBytes`
-  defaults to unlimited, so set a global `maxBytes` under the container memory limit: at the
-  per-band request default, a handful of bands clears the sizing guidance below before any band
-  cap engages. Lower
+  on top of the inflight-request sizing above. The global `flowControl.maxRequests` and
+  `flowControl.maxBytes` caps default to unlimited, so set a global `maxBytes` under the
+  container memory limit: at the per-band request default, a handful of bands clears the sizing
+  guidance below before any band cap engages. Lower
   these limits (or set a shorter `defaultRequestTTL`) to trade queueing for earlier shedding. A
   `noEndpointRequestTTL` sized for a cold start holds bodies for that whole budget while the pool is
   empty, so the band caps, not the budget, become what bounds queue memory during a scale-from-zero.
