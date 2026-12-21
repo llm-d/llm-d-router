@@ -26,31 +26,9 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/labels"
 
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
-
-func TestValidateKubernetesDiscoveryFlags(t *testing.T) {
-	opts := runserver.NewOptions()
-	require.ErrorContains(t, validateKubernetesDiscoveryFlags(opts), "either pool-name or endpoint-selector must be set")
-
-	opts.PoolName = "pool"
-	require.NoError(t, validateKubernetesDiscoveryFlags(opts))
-
-	selector, err := labels.Parse("app=vllm")
-	require.NoError(t, err)
-	opts = runserver.NewOptions()
-	opts.EndpointSelector = selector
-	require.NoError(t, validateKubernetesDiscoveryFlags(opts))
-
-	opts.PoolName = "pool"
-	require.ErrorContains(t, validateKubernetesDiscoveryFlags(opts), "cannot both be set")
-
-	opts.EndpointSelector = nil
-	opts.ObjectivesFile = "/etc/epp/objectives.yaml"
-	require.ErrorIs(t, validateKubernetesDiscoveryFlags(opts), errObjectivesFileRequiresFileDiscovery)
-}
 
 func TestRun_LogsCompleteFlagsError(t *testing.T) {
 	prevFlagSet := pflag.CommandLine
@@ -81,4 +59,41 @@ func TestRun_LogsCompleteFlagsError(t *testing.T) {
 	assert.Contains(t, logs, "Failed to complete flags")
 	assert.Contains(t, logs, "invalid tls-min-version")
 	assert.Contains(t, logs, "unknown TLS version")
+}
+
+func TestResolveEnvDefaults(t *testing.T) {
+	t.Run("populates_from_env_when_unset", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "env-ns")
+		t.Setenv("POD_NAME", "epp-7d9f8b6c5-x2k4p")
+		opts := runserver.NewOptions()
+
+		resolveEnvDefaults(opts)
+
+		assert.Equal(t, "env-ns", opts.PoolNamespace)
+		assert.Equal(t, "epp-7d9f8b6c5-x2k4p", opts.PodName)
+	})
+
+	t.Run("preserves_explicit_values", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "env-ns")
+		t.Setenv("POD_NAME", "env-pod-0")
+		opts := runserver.NewOptions()
+		opts.PoolNamespace = "explicit-ns"
+		opts.PodName = "explicit-pod-0"
+
+		resolveEnvDefaults(opts)
+
+		assert.Equal(t, "explicit-ns", opts.PoolNamespace)
+		assert.Equal(t, "explicit-pod-0", opts.PodName)
+	})
+
+	t.Run("leaves_empty_when_env_unset", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "")
+		t.Setenv("POD_NAME", "")
+		opts := runserver.NewOptions()
+
+		resolveEnvDefaults(opts)
+
+		assert.Empty(t, opts.PoolNamespace)
+		assert.Empty(t, opts.PodName)
+	})
 }

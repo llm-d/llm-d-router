@@ -366,6 +366,63 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 	}
 }
 
+// A client that disconnects while an encoder holds the request makes the
+// encoder reverse proxy answer 502 itself; that 502 is not an encode failure.
+func TestHandleECEncodeClientCancel(t *testing.T) {
+	connectors := []struct {
+		name   string
+		handle func(s *Server) ecConnectorHandler
+	}{
+		{name: "ec-nixl", handle: func(s *Server) ecConnectorHandler { return s.handleECNIXL }},
+		{name: "ec-shared-storage", handle: func(s *Server) ecConnectorHandler { return s.handleECSharedStorage }},
+		{name: "ec-mooncake", handle: func(s *Server) ecConnectorHandler { return s.handleECMooncake }},
+	}
+
+	for _, c := range connectors {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// The encoder holds the request until the client goes away.
+			encoder := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancel()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+			}))
+			defer encoder.Close()
+			encoderURL, err := url.Parse(encoder.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "10.0.0.9"})
+			var mu sync.Mutex
+			var logged []string
+			s.logger = funcr.New(func(prefix, args string) {
+				mu.Lock()
+				defer mu.Unlock()
+				logged = append(logged, prefix+" "+args)
+			}, funcr.Options{Verbosity: logging.TRACE})
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("decode must not run after the client disconnected")
+			})
+
+			ctx, summary := withRequestSummary(ctx)
+			req := chatRequest(t, userMessageRequest(imageURLItem("https://example.com/img.jpg"))).WithContext(ctx)
+			before := snapshotStageMetrics(t)
+			c.handle(s)(httptest.NewRecorder(), withContextLogger(s, req), "", []string{encoderURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, stageMetrics{}, snapshotStageMetrics(t).delta(before))
+			assert.Empty(t, summary.failedStage)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, entry := range logged {
+				assert.NotContains(t, entry, "encoder processing failed")
+			}
+		})
+	}
+}
+
 func TestECToolCallingMetrics(t *testing.T) {
 	const fields = `"tools":[{"type":"function","function":{"name":"example","parameters":{"z":9007199254740993,"a":1}}}],"tool_choice":"auto","parallel_tool_calls":false,"response_format":{"type":"json_object"}`
 	handlers := map[string]func(*Server, http.ResponseWriter, *http.Request, string, []string, p2pRouting, reqcommon.APIType){

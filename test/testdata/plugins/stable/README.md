@@ -44,7 +44,7 @@ and breaking the "these paths never move" property this directory depends on.
 
 ## Adding a newly promoted plugin
 
-1. Flip the plugin's registration in `cmd/epp/runner/runner.go` from
+1. Change the plugin's registration in `engine.RegisterInTreePlugins` (`pkg/epp/engine/plugins.go`) from
    `plugin.StabilityBeta` to `plugin.StabilityStable`.
 2. Add `v1/<plugin-type>.yaml` here — a minimal config that instantiates the
    plugin and sets every parameter it accepts, with values a real deployment

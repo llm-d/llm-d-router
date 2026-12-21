@@ -181,6 +181,25 @@
               containerPort: {{ $grpcHealthPort }}
             - name: metrics
               containerPort: {{ $metricsPort }}
+        {{- $crossReplica := .Values.router.epp.crossReplica | default dict }}
+        {{- $crossReplicaType := "" }}
+        {{- if $crossReplica.enabled }}
+          {{- $crossReplicaType = include "llm-d-router.crossReplica.type" . }}
+        {{- end }}
+        {{- if eq $crossReplicaType "p2p" }}
+          {{- $p2pPort := include "llm-d-router.crossReplica.p2pPort" . | int }}
+          {{- $hasP2PPort := false }}
+          {{- range .Values.router.epp.extraContainerPorts }}
+            {{- if or (eq (toString .name) "p2p") (eq (int .containerPort) $p2pPort) }}
+              {{- $hasP2PPort = true }}
+            {{- end }}
+          {{- end }}
+          {{- if not $hasP2PPort }}
+            - name: p2p
+              containerPort: {{ $p2pPort }}
+              protocol: TCP
+          {{- end }}
+        {{- end }}
         {{- if .Values.router.epp.extraContainerPorts }}
             {{- toYaml .Values.router.epp.extraContainerPorts | nindent 12 }}
         {{- end }}
@@ -227,6 +246,20 @@
         {{- range .Values.router.epp.env }}
         {{- $eppEnvNames = append $eppEnvNames .name }}
         {{- end }}
+        {{- $predictorEnv := include "llm-d-router.latencyPredictor.env" . }}
+        {{- if .Values.router.epp.watchConfigFile }}
+          {{- $revisionEnvName := "EPP_STARTUP_CONFIG_REVISION" }}
+          {{- $userEnvNames := $eppEnvNames }}
+          {{- /* Check the rendered names because YAML can normalize predictor keys. */}}
+          {{- range $predictorEnv | fromYamlArray }}
+            {{- $userEnvNames = append $userEnvNames .name }}
+          {{- end }}
+          {{- if has $revisionEnvName $userEnvNames }}
+            {{- fail (printf "%s is reserved when router.epp.watchConfigFile is enabled" $revisionEnvName) }}
+          {{- end }}
+            - name: {{ $revisionEnvName }}
+              value: {{ include "llm-d-epp.startup-config-revision" . | quote }}
+        {{- end }}
         {{- if and (dig "limits" "memory" "" (.Values.router.epp.resources | default dict)) (not (has "GOMEMLIMIT" $eppEnvNames)) }}
             # Without a soft limit the Go GC lets garbage grow to twice the live heap,
             # which can pass the container limit and get the EPP OOM-killed.
@@ -236,8 +269,13 @@
                   resource: limits.memory
                   divisor: "1"
         {{- end }}
-        {{- $crossReplica := .Values.router.epp.crossReplica | default dict }}
-        {{- if $crossReplica.enabled }}
+        {{- if and (eq $crossReplicaType "p2p") (not (has "POD_IP" $eppEnvNames)) }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+        {{- end }}
+        {{- if eq $crossReplicaType "redis" }}
         {{- with ($crossReplica.redis | default dict).passwordSecretRef }}
             - name: {{ include "llm-d-router.crossReplica.passwordEnv" $ }}
               valueFrom:
@@ -246,7 +284,7 @@
                   key: {{ .key | quote }}
         {{- end }}
         {{- end }}
-        {{- include "llm-d-router.latencyPredictor.env" . | nindent 12 }}
+        {{- $predictorEnv | nindent 12 }}
         {{- if .Values.router.tracing.enabled }}
             - name: OTEL_SERVICE_NAME
               value: "llm-d-router/epp"
@@ -277,6 +315,9 @@
           volumeMounts:
             - name: plugins-config-volume
               mountPath: "/config"
+        {{- with include "llm-d-router.callerAuth.volumeMount" . }}
+        {{- . | nindent 12 }}
+        {{- end }}
         {{- if .Values.router.epp.volumeMounts }}
         {{- toYaml .Values.router.epp.volumeMounts | nindent 12 }}
         {{- end }}
@@ -358,6 +399,9 @@
         - name: plugins-config-volume
           configMap:
             name: {{ include "llm-d-router.name" . }}
+      {{- with include "llm-d-router.callerAuth.volume" . }}
+      {{- . | nindent 8 }}
+      {{- end }}
       {{- include "llm-d-router.latencyPredictor.volumes" . | nindent 8 }}
       {{- with .Values.router.epp.nodeSelector }}
       nodeSelector:
@@ -391,6 +435,16 @@ metadata:
     {{- include "llm-d-router.modeLabels" . | nindent 4 }}
 spec:
   replicas: {{ $stsReplicas | int }}
+  {{- $eppMinReadySeconds := .Values.router.epp.minReadySeconds }}
+  {{- if not (kindIs "invalid" $eppMinReadySeconds) }}
+  {{- $seconds := toJson $eppMinReadySeconds | trimAll `"` }}
+  {{- if or (not (regexMatch "^(0|[1-9][0-9]{0,9})$" $seconds)) (gt (int64 $seconds) 2147483647) }}
+  {{- fail "router.epp.minReadySeconds must be a non-negative int32 for a StatefulSet" }}
+  {{- end }}
+  minReadySeconds: {{ $seconds }}
+  {{- else if $isPriorityRouting }}
+  minReadySeconds: 10
+  {{- end }}
   serviceName: {{ if $isPriorityRouting }}{{ printf "%s-headless" (include "llm-d-router.name" .) }}{{ else }}{{ include "llm-d-router.name" . }}{{ end }}
   podManagementPolicy: Parallel
   selector:

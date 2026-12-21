@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -385,6 +386,93 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 	})
 }
 
+// TestRequestAbandonedRollback checks that abandonment before PreRequest
+// leaves the index intact and abandonment afterward undoes the optimistic update.
+func TestRequestAbandonedRollback(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+	cfg := config{
+		BlockSizeTokens:        1,
+		MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+		LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+	}
+	decode, prefill := namedEndpoint("decode"), namedEndpoint("prefill")
+	decodeID := ServerID(decode.GetMetadata().ID)
+	prefillID := ServerID(prefill.GetMetadata().ID)
+	candidates := []ServerID{decodeID, prefillID}
+
+	newProducer := func(t *testing.T, handle plugin.Handle) *dataProducer {
+		t.Helper()
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, handle)
+		require.NoError(t, err)
+		return p
+	}
+
+	t.Run("abandon_after_async_add_removes_the_entries", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		require.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"both endpoints hold the prompt after PreRequest")
+
+		p.RequestAbandoned(t.Context(), req)
+		// The handler still forces an end of stream because the target pod is set.
+		p.ResponseBody(t.Context(), req, failedResponse(req.RequestID), nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"a request rejected after PreRequest leaves no cached prefix on either endpoint")
+		_, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.PluginState(), req.RequestID, indexUpdateStateKey)
+		assert.Error(t, err, "the index-update record is released")
+	})
+
+	t.Run("abandonment_races_the_queued_add", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{7, 8})
+		p.RequestAbandoned(t.Context(), req)
+		p.wg.Wait()
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
+	})
+
+	t.Run("abandon_keeps_blocks_an_earlier_request_contributed", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		_, hashesA := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		reqB, hashesB := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 9})
+		p.wg.Wait()
+
+		p.RequestAbandoned(t.Context(), reqB)
+
+		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashesA[0], candidates),
+			"the earlier request's full prefix stays indexed")
+		assert.Equal(t, []int{2, 2}, p.indexerInst.MatchLongestPrefix(hashesB[0], candidates),
+			"only the abandoned request's own block is removed")
+	})
+
+	t.Run("abandon_drops_the_prompt_from_the_synced_recent_window", func(t *testing.T) {
+		p := newProducer(t, testHandleWithSyncer())
+		req, _ := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		require.NotEmpty(t, p.recent.snapshot(decodeID.String()))
+
+		p.RequestAbandoned(t.Context(), req)
+
+		assert.Empty(t, p.recent.snapshot(decodeID.String()), "an abandoned request stops being published to peers")
+		assert.Empty(t, p.recent.snapshot(prefillID.String()))
+	})
+
+	t.Run("abandon_before_pre_request_keeps_the_index", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		_, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		abandoned := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model1", Body: tokenizedBody([]uint32{1, 2, 3})}
+		require.NoError(t, p.Produce(t.Context(), abandoned, []fwksched.Endpoint{decode, prefill}))
+		p.RequestAbandoned(t.Context(), abandoned)
+
+		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
+	})
+}
+
 func TestDataProducerValidation(t *testing.T) {
 	validConfigs := []config{{
 		AutoTune:        false,
@@ -635,6 +723,65 @@ func TestPrefixPluginAutoTune(t *testing.T) {
 
 	// Check indexer state - should be in tracked pods
 	assert.Contains(t, p.indexer().Pods(), ServerID(endpoint.GetMetadata().ID))
+}
+
+// TestProduceAutoTuneBlockSizeIgnoresCandidateOrder verifies that an endpoint
+// whose metrics have not been scraped yet does not change the block size used
+// to hash the prompt when it happens to be the first candidate. See #5491.
+func TestProduceAutoTuneBlockSizeIgnoresCandidateOrder(t *testing.T) {
+	// 2048 tokens at the engine block size of 256 -> 8 blocks.
+	tokenIDs := make([]uint32, 2048)
+	for i := range tokenIDs {
+		tokenIDs[i] = uint32(i + 1)
+	}
+
+	tests := []struct {
+		name         string
+		unscrapedIdx int
+	}{
+		{name: "warm_endpoint_first", unscrapedIdx: 1},
+		{name: "unscraped_endpoint_first", unscrapedIdx: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config{
+				AutoTune:               true,
+				BlockSizeTokens:        defaultBlockSizeTokens,
+				MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+				LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+			}
+			p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
+			require.NoError(t, err)
+
+			warm := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "warm"}},
+				&fwkdl.Metrics{CacheBlockSize: 256, CacheNumBlocks: 1000}, fwkdl.NewAttributes())
+			unscraped := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "unscraped"}},
+				fwkdl.NewMetrics(), fwkdl.NewAttributes())
+
+			// Seed the index: the prompt is served by the warm endpoint.
+			seed := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
+			require.NoError(t, p.Produce(t.Context(), seed, []fwksched.Endpoint{warm}))
+			require.NoError(t, p.PreRequest(t.Context(), seed, &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{warm}},
+				},
+			}))
+			p.wg.Wait()
+
+			candidates := []fwksched.Endpoint{warm}
+			candidates = slices.Insert(candidates, tc.unscrapedIdx, unscraped)
+			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
+			require.NoError(t, p.Produce(t.Context(), req, candidates))
+
+			key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(ApproxPrefixCachePluginType)
+			info, ok := warm.Get(key)
+			require.True(t, ok)
+			matchInfo := info.(*attrprefix.PrefixCacheMatchInfo)
+			assert.Equal(t, 8, matchInfo.MatchBlocks(), "warm endpoint should match the whole prompt")
+			assert.Equal(t, 8, matchInfo.TotalBlocks(), "prompt should be hashed at the warm endpoint's block size")
+		})
+	}
 }
 
 // TestMakeserver_AutotuneCapacityInRouterBlocks verifies that the autotuned LRU

@@ -539,7 +539,7 @@ func topScoredEndpoints(scored []*fwksched.ScoredEndpoint, limit int) ([]string,
 }
 
 func enforceScoreRange(score float64) float64 {
-	if score < 0 {
+	if !(score >= 0) { // NaN also fails this comparison.
 		return 0
 	}
 	if score > 1 {

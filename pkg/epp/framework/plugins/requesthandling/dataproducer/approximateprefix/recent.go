@@ -20,25 +20,45 @@ import (
 	"encoding/binary"
 	"slices"
 	"sync"
+
+	"github.com/llm-d/llm-d-router/pkg/common/clamp"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
+// windowSlot is one sequenced element. A drop slot retracts dropGen.
+// Empty hashes are a withdrawn prompt.
+type windowSlot struct {
+	hashes  []uint64
+	drop    bool
+	dropGen uint64
+}
+
+// endpointWindow holds one endpoint's sequenced elements. slots[start:] are
+// live. Trimmed elements stay in front of start until compaction moves the live
+// tail to the front, so trimming is amortized constant per element.
+type endpointWindow struct {
+	slots []windowSlot
+	start int
+	// total is the hash count of live content slots.
+	total int
+	// base is the generation of slots[start]. It advances by one for each
+	// element trimmed, so a generation always names the same element.
+	base uint64
+}
+
 // recentWindow buffers recently recorded prompt hash sequences per endpoint.
-// Each inner slice is one prompt's hashes starting at block 0. Cap is on total
-// hashes across prompts so cross-replica publish payloads stay small.
+// Each content slot is one prompt's hashes starting at block 0. max caps both
+// total hashes across live prompts and total slots (including withdrawn and
+// drop slots) so cross-replica publish payloads stay bounded.
 //
 // A stored prompt is never modified. record and replace store a fresh copy,
 // and eviction, compaction, and removal change only the outer slice. keySet
-// relies on this to read prompts after releasing mu.
+// and sequenced rely on this to read prompts after releasing mu.
 type recentWindow struct {
 	mu      sync.Mutex
 	pending map[string]*endpointWindow
+	minBase uint64
 	max     int
-}
-
-type endpointWindow struct {
-	prompts [][]blockHash
-	start   int
-	total   int
 }
 
 func newRecentWindow(max int) *recentWindow {
@@ -51,41 +71,36 @@ func newRecentWindow(max int) *recentWindow {
 	}
 }
 
-// record appends one prompt's hashes for endpointID and trims oldest prompts
-// until the total hash count is at most max. A single oversized prompt is
-// head-capped to max so matching still anchors at block 0. It returns the
-// stored entry, which replace identifies by its backing array.
-func (w *recentWindow) record(endpointID string, hashes []blockHash) []blockHash {
+// record appends one prompt's hashes for endpointID and trims oldest slots
+// until both the total hash count and the total slot count are at most max. A
+// single oversized prompt is head-capped to max so matching still anchors at
+// block 0. It returns the stored entry, which replace identifies by its backing
+// array.
+func (w *recentWindow) record(endpointID string, hashes []blockHash) []uint64 {
 	if len(hashes) == 0 {
 		return nil
 	}
+	cp := w.headCopy(hashes)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	cp := w.headCopy(hashes)
 	buf := w.pending[endpointID]
 	if buf == nil {
-		buf = &endpointWindow{}
+		buf = &endpointWindow{base: w.minBase}
 		w.pending[endpointID] = buf
 	}
-	buf.evict(w.max - len(cp))
-	// Compact only after enough evictions to amortize copying the retained records.
-	if buf.start > 0 && buf.start >= len(buf.prompts)-buf.start {
-		n := copy(buf.prompts, buf.prompts[buf.start:])
-		clear(buf.prompts[n:])
-		buf.prompts = buf.prompts[:n]
-		buf.start = 0
-	}
-	buf.prompts = append(buf.prompts, cp)
+	buf.slots = append(buf.slots, windowSlot{hashes: cp})
 	buf.total += len(cp)
+	buf.trim(w.max)
 	return cp
 }
 
-// replace swaps the entry that record returned as entry for hashes, keeping its
-// position. It does nothing when the entry has already been trimmed or the
-// endpoint forgotten, so entries recorded since, including an equal prompt of
-// another request, are left as they are.
-func (w *recentWindow) replace(endpointID string, entry, hashes []blockHash) {
+// replace swaps the entry that record returned as entry for hashes. A stream
+// element is published once, so the old slot is withdrawn and the new hashes
+// are appended as the newest slot. It does nothing when the entry has already
+// been withdrawn or trimmed, or the endpoint forgotten, so entries recorded
+// since, including an equal prompt of another request, are left as they are.
+func (w *recentWindow) replace(endpointID string, entry []uint64, hashes []blockHash) {
 	if len(entry) == 0 || len(hashes) == 0 {
 		return
 	}
@@ -96,57 +111,81 @@ func (w *recentWindow) replace(endpointID string, entry, hashes []blockHash) {
 	if buf == nil {
 		return
 	}
-	for i := buf.start; i < len(buf.prompts); i++ {
-		if p := buf.prompts[i]; &p[0] == &entry[0] {
-			cp := w.headCopy(hashes)
-			buf.prompts[i] = cp
-			buf.total += len(cp) - len(p)
-			buf.evict(w.max)
-			return
+	for j := len(buf.slots) - 1; j >= buf.start; j-- {
+		slot := &buf.slots[j]
+		if slot.drop || len(slot.hashes) == 0 || &slot.hashes[0] != &entry[0] {
+			continue
 		}
+		cp := w.headCopy(hashes)
+		gen := buf.base + clamp.Uint64(j-buf.start)
+		buf.total -= len(slot.hashes)
+		slot.hashes = nil
+		if j > buf.start {
+			buf.slots = append(buf.slots, windowSlot{drop: true, dropGen: gen})
+		}
+		buf.slots = append(buf.slots, windowSlot{hashes: cp})
+		buf.total += len(cp)
+		buf.trim(w.max)
+		return
 	}
 }
 
-// evict drops the oldest prompts until the total hash count is at most limit.
-func (b *endpointWindow) evict(limit int) {
-	for b.total > limit {
-		b.total -= len(b.prompts[b.start])
-		b.prompts[b.start] = nil
-		b.start++
-	}
-}
-
-func (w *recentWindow) headCopy(hashes []blockHash) []blockHash {
+// headCopy copies hashes as uint64, capped to max so matching still anchors at
+// block 0.
+func (w *recentWindow) headCopy(hashes []blockHash) []uint64 {
 	if len(hashes) > w.max {
 		hashes = hashes[:w.max]
 	}
-	cp := make([]blockHash, len(hashes))
-	copy(cp, hashes)
+	cp := make([]uint64, len(hashes))
+	for i, h := range hashes {
+		cp[i] = uint64(h)
+	}
 	return cp
 }
 
-// snapshot returns a deep copy of pending prompts for endpointID without clearing.
-// The syncer replaces each replica field on every Set, so draining would wipe
-// peer-visible hashes on the next idle publish tick.
-func (w *recentWindow) snapshot(endpointID string) [][]blockHash {
+// sequenced is the value incremental replication publishes for endpointID.
+func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	buf := w.pending[endpointID]
-	if buf == nil {
-		return nil
+	var base uint64
+	var slots []windowSlot
+	if buf := w.pending[endpointID]; buf != nil {
+		base = buf.base
+		slots = slices.Clone(buf.slots[buf.start:])
 	}
-	return copyPromptHashes(buf.prompts[buf.start:])
+	w.mu.Unlock()
+	if len(slots) == 0 {
+		return &attrprefix.PrefixHashSet{Base: base}
+	}
+	set := &attrprefix.PrefixHashSet{Base: base, Prompts: make([][]uint64, 0, len(slots))}
+	for _, slot := range slots {
+		if slot.drop {
+			set.AppendRetract(slot.dropGen)
+			continue
+		}
+		if len(slot.hashes) == 0 {
+			set.AppendContent([]uint64{})
+			continue
+		}
+		set.AppendContent(slot.hashes)
+	}
+	return set
 }
 
-// keySet returns the promptKey of each prompt buffered for endpointID, encoding
-// through scratch and returning the grown buffer for reuse. The caller owns the
-// map. It is nil when the endpoint has no prompts. Only the outer slice is
-// copied under mu, so encoding does not block other endpoints.
+// keySet returns the promptKey of each live content slot buffered for
+// endpointID, encoding through scratch and returning the grown buffer for
+// reuse. The caller owns the map. It is nil when the endpoint has no prompts.
+// Only the outer slice is copied under mu, so encoding does not block other
+// endpoints.
 func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
 	w.mu.Lock()
-	var prompts [][]blockHash
+	var prompts [][]uint64
 	if buf := w.pending[endpointID]; buf != nil {
-		prompts = slices.Clone(buf.prompts[buf.start:])
+		prompts = make([][]uint64, 0, len(buf.slots)-buf.start)
+		for _, slot := range buf.slots[buf.start:] {
+			if !withdrawnSlot(slot) {
+				prompts = append(prompts, slot.hashes)
+			}
+		}
 	}
 	w.mu.Unlock()
 	if len(prompts) == 0 {
@@ -159,23 +198,27 @@ func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]str
 	scratch = slices.Grow(scratch[:0], 8+8*longest)
 	keys := make(map[string]struct{}, len(prompts))
 	for _, p := range prompts {
-		scratch = appendPromptKey(scratch[:0], p)
+		scratch = appendPromptKeyUint64(scratch[:0], p)
 		keys[string(scratch)] = struct{}{}
 	}
 	return keys, scratch
 }
 
 // forget drops the buffer for endpointID when the endpoint leaves the pool.
+// minBase advances past the endpoint's tip so a recreated endpoint with the
+// same ID does not reuse generations a peer still holds.
 func (w *recentWindow) forget(endpointID string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.pending, endpointID)
+	if buf := w.pending[endpointID]; buf != nil {
+		w.minBase = max(w.minBase, buf.base+clamp.Uint64(len(buf.slots)-buf.start))
+		delete(w.pending, endpointID)
+	}
 }
 
-// removePrompt drops one prompt's hashes from endpointID's buffer so a request
-// that failed stops being published to peers. hashes are normalized with the
-// same head-cap record applies, so a recording that was capped is still
-// matched. A prompt already trimmed out by a later record is a no-op.
+// removePrompt empties a matching prompt and appends a retraction of its
+// generation, then trims. Hashes use the same head cap as record. A prompt
+// already trimmed out is a no-op.
 func (w *recentWindow) removePrompt(endpointID string, hashes []blockHash) {
 	if len(hashes) == 0 {
 		return
@@ -184,51 +227,91 @@ func (w *recentWindow) removePrompt(endpointID string, hashes []blockHash) {
 	if len(prompt) > w.max {
 		prompt = prompt[:w.max]
 	}
-	key := promptKey(prompt)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	buf := w.pending[endpointID]
 	if buf == nil {
 		return
 	}
-	out := make([][]blockHash, 0, len(buf.prompts)-buf.start)
-	for _, p := range buf.prompts[buf.start:] {
-		if promptKey(p) != key {
-			out = append(out, p)
-		} else {
-			buf.total -= len(p)
+	matched := false
+	leading := true
+	end := len(buf.slots)
+	for j := buf.start; j < end; j++ {
+		slot := &buf.slots[j]
+		if withdrawnSlot(*slot) {
+			continue
 		}
+		if !equalHashes(slot.hashes, prompt) {
+			leading = false
+			continue
+		}
+		gen := buf.base + clamp.Uint64(j-buf.start)
+		buf.total -= len(slot.hashes)
+		slot.hashes = nil
+		if !leading {
+			buf.slots = append(buf.slots, windowSlot{drop: true, dropGen: gen})
+		}
+		matched = true
 	}
-	buf.prompts = out
-	buf.start = 0
+	if !matched {
+		return
+	}
+	buf.trim(w.max)
 }
 
-func copyPromptHashes(prompts [][]blockHash) [][]blockHash {
-	if len(prompts) == 0 {
-		return nil
+func equalHashes(stored []uint64, prompt []blockHash) bool {
+	if len(stored) != len(prompt) {
+		return false
 	}
-	out := make([][]blockHash, len(prompts))
-	for i, p := range prompts {
-		cp := make([]blockHash, len(p))
-		copy(cp, p)
-		out[i] = cp
+	for i, h := range prompt {
+		if stored[i] != uint64(h) {
+			return false
+		}
 	}
-	return out
+	return true
 }
 
-func promptsToUint64(prompts [][]blockHash) [][]uint64 {
-	if len(prompts) == 0 {
-		return nil
+// trim drops the oldest slots until the hash count and the slot count are each
+// at most max, then drops a leading run of withdrawn slots. Those hold no
+// hashes, so the hash cap alone does not bound them.
+func (e *endpointWindow) trim(max int) {
+	for e.total > max && len(e.slots)-e.start > 1 {
+		e.dropFront()
 	}
-	out := make([][]uint64, len(prompts))
-	for i, p := range prompts {
-		cp := make([]uint64, len(p))
-		for j, h := range p {
-			cp[j] = uint64(h)
-		}
-		out[i] = cp
+	for len(e.slots)-e.start > max {
+		e.dropFront()
 	}
-	return out
+	for len(e.slots)-e.start > 0 && withdrawnSlot(e.slots[e.start]) {
+		e.dropFront()
+	}
+	e.compact()
+}
+
+func (e *endpointWindow) dropFront() {
+	slot := e.slots[e.start]
+	if !slot.drop {
+		e.total -= len(slot.hashes)
+	}
+	e.slots[e.start] = windowSlot{}
+	e.start++
+	e.base++
+}
+
+// compact moves the live slots to the front once the trimmed prefix is at
+// least as long as the live part.
+func (e *endpointWindow) compact() {
+	live := len(e.slots) - e.start
+	if e.start == 0 || e.start < live {
+		return
+	}
+	n := copy(e.slots, e.slots[e.start:])
+	clear(e.slots[n:])
+	e.slots = e.slots[:n]
+	e.start = 0
+}
+
+func withdrawnSlot(slot windowSlot) bool {
+	return slot.drop || len(slot.hashes) == 0
 }
 
 func uint64sToBlockHashes(prompt []uint64) []blockHash {

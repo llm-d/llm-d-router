@@ -31,6 +31,9 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// repoRootFromRunner locates the repository root from cmd/epp/runner.
+const repoRootFromRunner = "../../.."
+
 // stableConfigsRelGlob matches every frozen plugin config relative to the repo root.
 const stableConfigsRelGlob = "test/testdata/plugins/stable/v*/*.yaml"
 

@@ -18,6 +18,8 @@ package vllmwire
 
 import (
 	"fmt"
+	"math"
+	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -29,8 +31,8 @@ import (
 
 // ResponseInfo holds the fields scanned from a GenerateResponse message.
 // ScanGenerateResponse fills it without allocating on canonical frames. It
-// holds sub-slices of the scanned payload, so call KVTransferParams and
-// ECTransferParams while the payload is alive and unchanged.
+// holds sub-slices of the scanned payload, so call its accessors while the
+// payload is alive and unchanged.
 type ResponseInfo struct {
 	HasPromptInfo   bool
 	NumPromptTokens uint32
@@ -42,6 +44,7 @@ type ResponseInfo struct {
 	HasCachedTokens bool
 	NumCachedTokens uint32
 
+	promptInfoRaw           []byte
 	hasKVTransferParams     bool
 	kvTransferRaw           []byte
 	hasKVTransferParamsJSON bool
@@ -53,8 +56,50 @@ type ResponseInfo struct {
 
 	outputsCount    int
 	finishInfoCount int
+	promptCopied    bool
 	kvCopied        bool
 	ecCopied        bool
+}
+
+// PreparedPrompt owns the token IDs and media an encoder returned in PromptInfo.
+type PreparedPrompt struct {
+	TokenIDsPacked []byte   // packed varints for TokenIds.ids
+	MediaBodies    [][]byte // MediaItem bodies in wire order
+}
+
+// PreparedPrompt extracts prompt_info.token_ids and prompt_info.media.
+func (info *ResponseInfo) PreparedPrompt() (PreparedPrompt, error) {
+	var out PreparedPrompt
+	err := protoscan.ForEachField(info.promptInfoRaw, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
+		switch num {
+		case promptTokenIDs:
+			if wt != protowire.BytesType && wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			out.TokenIDsPacked = slices.Grow(out.TokenIDsPacked, len(value))
+			for len(value) > 0 {
+				v, n := protowire.ConsumeVarint(value)
+				if n < 0 || v > math.MaxUint32 {
+					return ErrMalformed
+				}
+				out.TokenIDsPacked = protowire.AppendVarint(out.TokenIDsPacked, v)
+				value = value[n:]
+			}
+		case promptMedia:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			if _, err := parseMediaItem(value); err != nil {
+				return err
+			}
+			out.MediaBodies = append(out.MediaBodies, slices.Clone(value))
+		}
+		return nil
+	})
+	if err != nil {
+		return PreparedPrompt{}, err
+	}
+	return out, nil
 }
 
 // KVTransferParams decodes finish_info.kv_transfer_params_json when present,
@@ -101,6 +146,7 @@ func ScanGenerateResponse(payload []byte) (ResponseInfo, error) {
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
+			info.promptInfoRaw = mergeRaw(info.promptInfoRaw, value, info.HasPromptInfo, &info.promptCopied)
 			info.HasPromptInfo = true
 			return scanPromptInfo(value, &info)
 		case respOutputs:

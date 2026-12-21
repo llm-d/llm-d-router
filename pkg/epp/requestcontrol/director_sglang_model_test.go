@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 // TestDirector_ModelRewriteIfNeeded_SGLangGenerate covers the director half of
@@ -45,8 +44,8 @@ func TestDirector_ModelRewriteIfNeeded_SGLangGenerate(t *testing.T) {
 
 	// HandleRequest seeds IncomingModelName from the parsed body before resolving
 	// the target.
-	reqCtx := &handlers.RequestContext{
-		Request:           &handlers.Request{RawBody: raw},
+	reqCtx := &RequestContext{
+		Request:           &Request{RawBody: raw},
 		Parser:            parser,
 		IncomingModelName: parsed.Body.Model,
 	}

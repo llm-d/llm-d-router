@@ -17,7 +17,7 @@ Applying uniform deprecation shims and artifact requirements to brand-new plugin
 
 # Outcome
 
-Plugins follow a three-tier graduation path enforced by `TestPluginMaturity` in `cmd/epp/runner/plugin_maturity_test.go`:
+Plugins follow a three-tier graduation path enforced by `TestPluginMaturity` in `pkg/epp/engine/plugin_maturity_test.go`:
 
 1. **New plugins (`StabilityAlpha`)**: Every new plugin starts at `Alpha` (`plugin.StabilityAlpha`), carrying no backward-compatibility guarantee and requiring `--allow-experimental-plugins` at runtime.
 2. **`Alpha` to `Beta` promotion (`StabilityBeta`)**: `Beta` guarantees backward compatibility across two minor versions. Promoting a plugin from `Alpha` to `Beta` requires registering four artifacts in `test/testdata/plugins/beta_maturity.yaml`:

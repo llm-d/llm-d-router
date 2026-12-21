@@ -1,5 +1,13 @@
 {{- define "llm-d-epp.config" -}}
-{{ include "llm-d-epp.router-config" (dict "root" .) }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- $startupRevision := "" -}}
+{{- if .Values.router.epp.watchConfigFile -}}
+  {{- $startupRevision = include "llm-d-epp.startup-config-revision" . -}}
+{{- end -}}
+{{ include "llm-d-epp.router-config" (dict "root" . "startupRevision" $startupRevision) }}{{ include "llm-d-epp.latency-predictor-config" . }}
+{{- end -}}
+
+{{- define "llm-d-epp.startup-config-revision" -}}
+{{- include "llm-d-epp.router-config-map" (dict "root" . "checksum" true) | sha256sum -}}
 {{- end -}}
 
 {{/*
@@ -8,6 +16,10 @@ requestHandler fields that chart values add to the built-in EPP configs.
 {{- define "llm-d-epp.request-handler-settings" -}}
 {{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
 bodyFieldsSanitizationPolicy: {{ . | quote }}
+{{- end }}
+{{- if include "llm-d-router.callerAuth.secretName" . }}
+trustedCallerAuth:
+  secretFile: {{ include "llm-d-router.callerAuth.secretFile" . }}
 {{- end }}
 {{- with .Values.router.clientHTTPAdditionalPaths }}
 httpAllowedPaths:
@@ -56,8 +68,24 @@ grpcAllowedMethods:
     apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
-    - type: queue-scorer
-    - type: kv-cache-utilization-scorer
+    - name: queue-scorer
+      type: endpoint-attribute-scorer
+      parameters:
+        attributeKey: WaitingQueueSize
+        algorithm:
+          type: linear_lower_is_better
+          normalization:
+            adaptiveRange: {}
+    - name: kv-cache-utilization-scorer
+      type: endpoint-attribute-scorer
+      parameters:
+        attributeKey: KVCacheUsagePercent
+        algorithm:
+          type: linear_lower_is_better
+          normalization:
+            fixedRange:
+              min: 0
+              max: 1
     - type: prefix-cache-scorer
     - type: metrics-data-source
       parameters:
@@ -74,6 +102,12 @@ grpcAllowedMethods:
         {{- fail (printf ".Values.router.epp.metricsDataSource.port must be between 1 and 65535, got %d" $metricsPort) }}
         {{- end }}
         port: {{ $metricsPort }}
+        {{- end }}
+        {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+        {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+        {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+        {{- end }}
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
         {{- end }}
         {{- /* default treats false as empty, so hasKey keeps an explicit false. */}}
         insecureSkipVerify: {{ ternary $metricsDataSource.insecureSkipVerify true (hasKey $metricsDataSource "insecureSkipVerify") }}
@@ -155,6 +189,16 @@ grpcAllowedMethods:
     - type: passthrough-parser
     - type: active-request-scorer
     - type: session-affinity-scorer
+    {{- $metricsDataSource := .Values.router.epp.metricsDataSource | default dict }}
+    {{- if and (hasKey $metricsDataSource "filterByQueryParam") (not (kindIs "invalid" $metricsDataSource.filterByQueryParam)) }}
+    {{- if not (kindIs "bool" $metricsDataSource.filterByQueryParam) }}
+    {{- fail (printf ".Values.router.epp.metricsDataSource.filterByQueryParam must be a boolean, got %T" $metricsDataSource.filterByQueryParam) }}
+    {{- end }}
+    {{- /* The loader adds this source with empty parameters, so only the set value is rendered. */}}
+    - type: metrics-data-source
+      parameters:
+        filterByQueryParam: {{ $metricsDataSource.filterByQueryParam }}
+    {{- end }}
     requestHandler:
       parsers:
       - pluginRef: passthrough-parser
@@ -192,7 +236,7 @@ grpcAllowedMethods:
 {{- end -}}
 {{- end -}}
 
-{{- define "llm-d-epp.router-config" -}}
+{{- define "llm-d-epp.router-config-map" -}}
 {{- with .root -}}
 apiVersion: v1
 kind: ConfigMap
@@ -228,12 +272,21 @@ data:
     {{- $config := include "llm-d-router.crossReplica.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica }}
+  {{- if $.startupRevision }}
+    {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
+  {{- end }}
+  {{- if or $sharedPlugins $crossReplica $.startupRevision }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}
 {{- $data }}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-epp.router-config" -}}
+{{ include "llm-d-epp.router-config-map" . }}
 ---
+{{- with .root -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
 {{- if and $proxy.enabled $proxy.configMap }}
 apiVersion: v1
