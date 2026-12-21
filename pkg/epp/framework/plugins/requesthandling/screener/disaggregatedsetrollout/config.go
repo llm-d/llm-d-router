@@ -98,6 +98,10 @@ type TrafficSplit struct {
 	Routes []TrafficRoute `json:"routes,omitempty"`
 }
 
+// percentRoundoff bounds the float error in a sum of Percent values: Percent
+// is a map, so the addition order, and with it the sum's last bits, varies.
+const percentRoundoff = 1e-9
+
 // TrafficRoute sends requests whose Header value is in Values to To.
 type TrafficRoute struct {
 	// To is the class, such as a DisaggregatedSet name. Empty targets every
@@ -351,7 +355,7 @@ func (c *Config) Validate() error {
 			}
 			sum += percent
 		}
-		if sum > 100 {
+		if sum > 100+percentRoundoff {
 			return fmt.Errorf("revisionGating.trafficSplit.percent sums to %v, more than 100", sum)
 		}
 	}
