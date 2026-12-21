@@ -517,7 +517,7 @@ Standalone uses proxy presets merged with explicit proxy overrides.
     {{- $_ := set $resolved "ports" $resolvedPorts -}}
   {{- end -}}
 {{- end -}}
-{{- if and (eq (include "llm-d-router.coordinator.enabled" .) "true") (eq (include "llm-d-router.proxyType" .) "envoy") -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
   {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
   {{- $ports := index $resolved "ports" | default list -}}
   {{- $present := false -}}
@@ -803,6 +803,7 @@ true
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
 {{- include "llm-d-router.validations.epp.podLabels" . }}
 {{- include "llm-d-router.validations.epp.requestHandler" . }}
+{{- include "llm-d-router.validations.coordinator" . }}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
 {{- if and $isPriorityRouting (ne (include "llm-d-router.proxyMode" .) "service") -}}
 {{- fail "priorityRouting is only supported when proxy mode is set to 'service' (router.proxy.mode=service)" -}}
@@ -1068,13 +1069,6 @@ llm-d-router-coordinator: {{ include "llm-d-router.coordinatorName" . }}
 {{- end -}}
 
 {{/*
-The header that names the scheduling profile of a call. The coordinator sets it on every call.
-*/}}
-{{- define "llm-d-router.coordinator.profileHeader" -}}
-x-llm-d-epp-profile
-{{- end -}}
-
-{{/*
 The coordinator replica count. dig keeps an explicit 0.
 */}}
 {{- define "llm-d-router.coordinator.replicas" -}}
@@ -1104,7 +1098,7 @@ enabled role. Empty without a coordinator.
 {{- define "llm-d-router.coordinator.eppRoles" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
 {{- $roles := list -}}
-{{- if $coord.enabled -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
 {{- range $name := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
   {{- $role := index $coord.roles $name -}}
   {{- $roles = append $roles (dict "name" $name "plugins" ($role.plugins | default dict) "profile" ($role.profile | default list)) -}}
@@ -1142,7 +1136,11 @@ Coordinator validations.
 */}}
 {{- define "llm-d-router.validations.coordinator" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
-{{- if $coord.enabled -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+  {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" -}}
+    {{- fail ".Values.router.coordinator.enabled is supported only in the llm-d-router-standalone chart" -}}
+  {{- end -}}
+  {{- $cfg := $coord.config | default dict -}}
   {{- $proxy := .Values.router.proxy | default dict -}}
   {{- if not (and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service")) -}}
     {{- fail ".Values.router.coordinator.enabled requires the Envoy proxy in service mode (router.proxy.enabled=true, proxyType=envoy, mode=service): the coordinator sends its calls through the proxy's gateway listener" -}}
@@ -1184,7 +1182,7 @@ Coordinator validations.
   {{- if not (has "decode" $roleNames) -}}
     {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
   {{- end -}}
-  {{- $gatewayConfig := index ($coord.config | default dict) "gateway" | default dict -}}
+  {{- $gatewayConfig := index $cfg "gateway" | default dict -}}
   {{- $signs := or (include "llm-d-router.callerAuth.secretName" .) (index $gatewayConfig "auth_secret_env") (index $gatewayConfig "auth_secret_file") -}}
   {{- $mode := include "llm-d-router.epp.callerFieldsMode" . -}}
   {{- if not $mode -}}
@@ -1193,12 +1191,12 @@ Coordinator validations.
   {{- if and (eq $mode "auth") (not $signs) -}}
     {{- fail ".Values.router.coordinator.enabled: the EPP verifies a caller signature, but the coordinator does not sign. Set router.callerAuth.secretName, or gateway.auth_secret_env or gateway.auth_secret_file in router.coordinator.config" -}}
   {{- end -}}
+  {{- $ownedLabels := merge (include "llm-d-router.labels" . | fromYaml) (include "llm-d-router.coordinatorSelectorLabels" . | fromYaml) -}}
   {{- range $k, $_ := ($coord.podLabels | default dict) -}}
-    {{- if or (eq $k "llm-d-router-coordinator") (eq $k "app.kubernetes.io/name") (eq $k "app.kubernetes.io/version") -}}
+    {{- if hasKey $ownedLabels $k -}}
       {{- fail (printf ".Values.router.coordinator.podLabels must not set chart-owned label %q" $k) -}}
     {{- end -}}
   {{- end -}}
-  {{- $cfg := $coord.config | default dict -}}
   {{- $server := index $cfg "server" | default dict -}}
   {{- range $k := list "listen_addr" "metrics_port" "secure_serving" -}}
     {{- if hasKey $server $k -}}

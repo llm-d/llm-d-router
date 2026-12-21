@@ -370,7 +370,7 @@ router:
                                       json_format:
                                         {{- $accessLogFormat | toYaml | nindent 26 }}
                   # The coordinator's calls: ext_proc against this release's EPP, which selects the profile
-                  # that the call's {{ include "llm-d-router.coordinator.profileHeader" $ }} header names.
+                  # that the call's x-llm-d-epp-profile header names.
                   {{- end }}
                   - name: {{ $extProcListenerName }}
                     address:

@@ -135,8 +135,6 @@ grpcAllowedMethods:
     - type: {{ $role.name }}-filter
     {{- end }}
     - type: header-profile-handler
-      parameters:
-        headerName: {{ include "llm-d-router.coordinator.profileHeader" . | quote }}
     {{- $declared := dict }}
     {{- range $role := $coordRoles }}
     {{- range $name, $plugin := $role.plugins }}

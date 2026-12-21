@@ -4,7 +4,7 @@ cluster, and metrics scraping) and an optional PodDisruptionBudget.
 */}}
 {{- define "llm-d-router.coordinator" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
-{{- if $coord.enabled -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
 {{- $name := include "llm-d-router.coordinatorName" . -}}
 {{- $config := include "llm-d-router.coordinator.config" . -}}
 {{- $port := include "llm-d-router.coordinator.port" . | int -}}

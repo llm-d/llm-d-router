@@ -416,8 +416,10 @@ test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=
 test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
-test_cases_llm_d_router_standalone["coordinator"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.coordinator.enabled=true --set router.callerAuth.secretName=caller-auth --set router.epp.flags.allow-experimental-plugins=true --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
-test_cases_llm_d_router_standalone["coordinator-trust-caller"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].route.cluster=original_destination_cluster --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
+# The values that each coordinator render needs: a fail-closed service-mode Envoy proxy and the Alpha header-profile-handler.
+coordinator_base_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true"
+test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.callerAuth.secretName=caller-auth --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
+test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].route.cluster=original_destination_cluster --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -482,7 +484,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}")"
     if [ "$("${YQ}" '[.schedulingProfiles[].name] | join(",")' <<<"${epp_config}")" != "prefill,decode" ] \
       || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,queue-scorer" ] \
-      || [ "$("${YQ}" '.plugins[] | select(.type == "header-profile-handler") | .parameters.headerName' <<<"${epp_config}")" != "x-llm-d-epp-profile" ] \
+      || [ "$("${YQ}" '[.plugins[] | select(.type == "header-profile-handler")] | length' <<<"${epp_config}")" != "1" ] \
       || [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-epp release-name-proxy " ]; then
       echo "Validation failed: the coordinator release did not render one EPP with a profile for each role for test: ${key}"
       exit 1
@@ -774,10 +776,7 @@ verify_coordinator_validation_failure() {
   shift
   local output
   if output=$("${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
-      --namespace coordinator-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
-      --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false \
-      --set router.coordinator.enabled=true --set router.callerAuth.secretName=caller-auth \
-      --set router.epp.flags.allow-experimental-plugins=true "$@" 2>&1); then
+      --namespace coordinator-test ${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth "$@" 2>&1); then
     echo "Coordinator validation failed to reject: ${description}"
     exit 1
   fi
@@ -823,9 +822,12 @@ verify_coordinator_validation_failure "a disruption budget with minAvailable and
   --set router.coordinator.podDisruptionBudget.minAvailable=1 --set router.coordinator.podDisruptionBudget.maxUnavailable=1
 verify_coordinator_validation_failure "a disruption budget without a disruption field" \
   --set router.coordinator.podDisruptionBudget.enabled=true
+verify_coordinator_validation_failure "a chart-owned pod label" \
+  --set router.coordinator.podLabels.llm-d-router-coordinator=other
 # The gateway chart has no proxy for the coordinator's calls.
 if output=$("${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" \
-    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true 2>&1); then
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+    --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true 2>&1); then
   echo "Coordinator validation failed to reject: the gateway chart"
   exit 1
 fi

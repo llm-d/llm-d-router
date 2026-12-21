@@ -1,6 +1,5 @@
 {{ include "llm-d-router.validations.epp" $ }}
 {{ include "llm-d-router.validations.standalone" . }}
-{{ include "llm-d-router.validations.coordinator" . }}
 {{ include "llm-d-epp.config" . }}
 {{ include "llm-d-epp.deployment" . }}
 {{ include "llm-d-epp.hpa" . }}
