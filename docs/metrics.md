@@ -593,7 +593,7 @@ To alert on a syncer that is failing for this replica (`timeout` points at a slo
 sum by (pod, state_key) (rate(llm_d_epp_cross_replica_publishes_total{outcome=~"error|timeout"}[5m])) > 0
 ```
 
-A publish cycle that takes longer than `crossReplicaSyncInterval` delays the next one, so
+A publish cycle that takes longer than `dataLayer.crossReplica.syncInterval` delays the next one, so
 peers see older state than the interval suggests. Compare the cycle duration with the interval:
 
 ```promql

@@ -360,8 +360,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			writer := &strings.Builder{}
-			logger := logging.NewTestLoggerWithWriter(writer)
+			logger := logging.NewTestLogger()
 
 			got, featureGates, err := LoadRawConfig([]byte(tc.configText), logger)
 
@@ -380,8 +379,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 				diff = cmp.Diff(tc.wantFeatures, featureGates)
 				require.Empty(t, diff, "Config feature gates mismatch (-want +got):\n%s", diff)
 			}
-
-			require.NotContains(t, writer.String(), "deprecated", "Valid configuration was marked as deprecated")
 		})
 	}
 }

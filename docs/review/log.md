@@ -3,6 +3,7 @@
 ## 2026-12-21
 
 * **Update**: Routed `cmd/router/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `cmd/epp/**` and `cmd/coordinator/**` when adding the `cmd/router` binary (`#5559`).
+* **Update**: Dropped the `v1alpha1` test clause from the N+2 deprecation consequence in [`provenance.json`](provenance.json) and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).
 
 ## 2026-12-20
 
