@@ -226,6 +226,7 @@ func WithReadinessCheck(check func() error) Option {
 
 type Server struct {
 	frontendProxy                *httputil.ReverseProxy
+	frontendTransport            *http.Transport
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -313,7 +314,20 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			ReadTimeout: cfg.ReadTimeout,
 			Protocols:   protocols,
 		}
-		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, gwClient.Transport())
+		frontendTransport := gwClient.Transport()
+		if gwClient.IsInProcess() {
+			// An in-process gateway transport rewrites the destination to a
+			// scheduled worker pod, so the pod-local frontend needs its own
+			// direct HTTP transport.
+			t := gateway.NewTransport(config.GatewayConfig{
+				MaxIdleConnsPerHost: config.DefaultGatewayMaxIdleConnsPerHost,
+				IdleConnTimeout:     config.DefaultGatewayIdleConnTimeout,
+				Timeout:             config.DefaultGatewayTimeout,
+			})
+			s.frontendTransport = t
+			frontendTransport = otelhttp.NewTransport(t)
+		}
+		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, frontendTransport)
 	}
 
 	r := chi.NewRouter()
@@ -492,6 +506,9 @@ func (w *drainResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWr
 
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.httpServer.Shutdown(ctx)
+	if s.frontendTransport != nil {
+		s.frontendTransport.CloseIdleConnections()
+	}
 	if s.callbackServer != nil {
 		// Close also releases the long-lived health watch.
 		return errors.Join(err, s.callbackServer.Close())

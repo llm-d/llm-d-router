@@ -33,7 +33,7 @@ func TestNewTransportSetsTCPUserTimeout(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = ln.Close() }()
 
-	conn, err := newTransport(config.GatewayConfig{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	conn, err := NewTransport(config.GatewayConfig{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
 
