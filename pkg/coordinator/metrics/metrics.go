@@ -227,6 +227,7 @@ func allCollectors() []resettableCollector {
 		mirrorEvalEvictedTotal,
 		mirrorInflight,
 		eppSplitTotal,
+		configReloadTotal,
 	}
 }
 

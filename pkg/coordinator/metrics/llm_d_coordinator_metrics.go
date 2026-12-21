@@ -374,7 +374,8 @@ var (
 	)
 )
 
-// EPP split, recorded by the epp-split step.
+// EPP split and config reload. epp_split_total is recorded by the epp-split
+// step, config_reload_total by the config file watch.
 var (
 	eppSplitTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -383,5 +384,14 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Total number of requests the epp-split step sent to each EPP version, by what keyed the pick (route, session, prefix, random, single).", compbasemetrics.ALPHA),
 		},
 		[]string{"model_name", "version", "source"},
+	)
+
+	configReloadTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "config_reload_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of changed configuration files the coordinator read with --watch-config-file, by result (success, invalid, restart_required).", compbasemetrics.ALPHA),
+		},
+		[]string{"result"},
 	)
 )

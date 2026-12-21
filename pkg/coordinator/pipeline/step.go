@@ -32,3 +32,12 @@ type Step interface {
 // parameters. Steps that issue upstream requests store the client at
 // construction; steps that do not need it ignore the argument.
 type StepFactory func(gwClient *gateway.Client, params map[string]any) (Step, error)
+
+// Reconfigurable is a step whose params can change while the coordinator
+// runs, applied by the coordinator's config reload (--watch-config-file).
+// PrepareReconfigure validates params, as the step's factory receives them,
+// without changing the step, and returns a function that applies them. The
+// reload applies every prepared step or none.
+type Reconfigurable interface {
+	PrepareReconfigure(params map[string]any) (apply func(), err error)
+}

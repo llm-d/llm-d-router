@@ -71,6 +71,7 @@ func main() {
 	certPath := pflag.String("cert-path", "", "Directory with tls.crt and tls.key for secure serving. Empty generates a self-signed certificate, which is only suitable for testing. Overrides server.cert_path.")
 	tlsMinVersion := pflag.String("tls-min-version", "", "Minimum TLS version for secure serving (e.g., VersionTLS12, VersionTLS13). Empty uses VersionTLS12. Overrides server.tls_min_version.")
 	tlsCipherSuites := pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suites for secure serving (Go crypto/tls names, e.g., TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). Empty uses the crypto/tls default. Only effective for TLS 1.2 and below; TLS 1.3 cipher suites are not configurable. Overrides server.tls_cipher_suites.")
+	watchConfigFile := pflag.Bool("watch-config-file", false, "Reload the config file when it changes. Only the params of reconfigurable steps, such as epp-split, apply without a restart; any other change is logged and ignored.")
 	tracingEnabled := pflag.Bool("tracing", false, "Export OpenTelemetry spans. Exporter, sampler, and endpoint come from the standard OTEL_* environment variables. Overrides tracing.")
 
 	logOpts := logutil.NewOptions()
@@ -83,11 +84,16 @@ func main() {
 
 	log.Info("coordinator build", "commit-sha", version.CommitSHA, "build-ref", version.BuildRef)
 
+	// Read before Load, so the config reload sees any edit made after it.
+	configBytes, _ := os.ReadFile(*configPath)
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Error(err, "failed to load config")
 		os.Exit(1)
 	}
+	// The config as the file states it, before flag overrides, for the config
+	// reload to compare against.
+	loaded := *cfg
 	for _, key := range cfg.DeprecatedKeys {
 		log.Info("config key is deprecated and ignored", "key", key)
 	}
@@ -191,6 +197,11 @@ func main() {
 		} else {
 			shutdownTracing = shutdown
 		}
+	}
+
+	if *watchConfigFile {
+		log.Info("watching config file", "path", *configPath, "interval", configWatchInterval)
+		go watchConfig(ctx, log, *configPath, configWatchInterval, configBytes, &loaded, p)
 	}
 
 	err = run(ctx, srv, cfg.Server, nil)

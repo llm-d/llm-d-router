@@ -380,7 +380,7 @@ pipeline:
     # -------------------------------------------------------------------
     # - type: epp-split
     #   params:
-    #     percent: {canary: 5}
+    #     percent: {canary: 5}   # applied live with --watch-config-file
     #     # routes: [{values: [team-dev], to: canary}]
 
     # -------------------------------------------------------------------

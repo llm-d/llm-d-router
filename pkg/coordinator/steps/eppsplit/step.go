@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -55,7 +56,7 @@ func init() {
 	pipeline.Register(StepName, New)
 }
 
-// state is the step's configuration.
+// state is one configuration of the step, replaced whole on reconfigure.
 type state struct {
 	header         string
 	sessionHeaders []string
@@ -64,7 +65,7 @@ type state struct {
 
 // Step picks the EPP version of each request.
 type Step struct {
-	state *state
+	state atomic.Pointer[state]
 }
 
 // New builds the step from its params.
@@ -73,7 +74,9 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Step{state: st}, nil
+	s := &Step{}
+	s.state.Store(st)
+	return s, nil
 }
 
 func newState(params map[string]any) (*state, error) {
@@ -85,12 +88,22 @@ func newState(params map[string]any) (*state, error) {
 	return &state{header: cfg.Header, sessionHeaders: cfg.SessionHeaders, split: &split}, nil
 }
 
+// PrepareReconfigure validates new params and returns a function that
+// switches the step to them, for the coordinator's config reload.
+func (s *Step) PrepareReconfigure(params map[string]any) (func(), error) {
+	st, err := newState(params)
+	if err != nil {
+		return nil, err
+	}
+	return func() { s.state.Store(st) }, nil
+}
+
 // Name returns the step name.
 func (s *Step) Name() string { return StepName }
 
 // Execute sets the version header, replacing any value the client sent.
 func (s *Step) Execute(_ context.Context, reqCtx *pipeline.RequestContext) error {
-	st := s.state
+	st := s.state.Load()
 	version, source := st.pick(reqCtx)
 	reqCtx.OriginalHeaders.Set(st.header, version)
 	coordmetrics.IncEPPSplit(reqCtx.Model, version, source)

@@ -316,11 +316,50 @@ func TestCustomVersionNamesAndHeader(t *testing.T) {
 	}
 }
 
+// Reconfigure validates new params without touching the step, and the
+// returned apply switches every later pick to them.
+func TestReconfigureAppliesValidParamsAndRejectsInvalid(t *testing.T) {
+	step := newStep(t, map[string]any{"percent": map[string]any{"canary": 100}})
+	pick := func() string { return versionOf(t, step, chatRequest(nil, msg("user", "q"))) }
+	if _, err := step.PrepareReconfigure(map[string]any{"routes": []any{map[string]any{"values": []any{"x"}}}}); err == nil {
+		t.Fatal("a route without to was accepted")
+	}
+	apply, err := step.PrepareReconfigure(map[string]any{"default": "v2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pick(); got != "canary" {
+		t.Fatalf("version = %q before apply, want canary", got)
+	}
+	apply()
+	if got := pick(); got != "v2" {
+		t.Fatalf("version = %q after apply, want v2", got)
+	}
+}
+
 // With no percent and no routes there is no split: every request goes to
 // default, with no key needed.
 func TestNoSplitSendsAllToDefault(t *testing.T) {
 	step := newStep(t, map[string]any{})
-	if version, source := step.state.pick(chatRequest(nil, msg("user", "q"))); version != DefaultVersion || source != sourceSingle {
-		t.Fatalf("pick = %q by %q, want %q by %q", version, source, DefaultVersion, sourceSingle)
+	check := func(when string) {
+		t.Helper()
+		if version, source := step.state.Load().pick(chatRequest(nil, msg("user", "q"))); version != DefaultVersion || source != sourceSingle {
+			t.Fatalf("%s: pick = %q by %q, want %q by %q", when, version, source, DefaultVersion, sourceSingle)
+		}
 	}
+	check("no split")
+	apply, err := step.PrepareReconfigure(map[string]any{"percent": map[string]any{"canary": 100}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	if v := versionOf(t, step, chatRequest(nil, msg("user", "q"))); v != "canary" {
+		t.Fatalf("version = %q, want canary", v)
+	}
+	apply, err = step.PrepareReconfigure(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	check("split removed")
 }

@@ -190,6 +190,14 @@ Recorded by the `epp-split` step.
 *   **Labels:** `model_name`, `version`, `source`
 *   **Description:** Requests the step sent to each EPP version. `source` is what decided the pick: `route`, `session`, `prefix`, `random`, or `single` (only one version has a share). `version` is bounded by the configured versions.
 
+### Config reload
+
+Recorded with `--watch-config-file`.
+
+#### `config_reload_total` (Counter)
+*   **Labels:** `result` (`success`, `invalid` or `restart_required`)
+*   **Description:** Changed `coordinator.yaml` contents the Coordinator read. Only the params of steps that support it (today `epp-split`) apply live; `invalid` and `restart_required` apply nothing.
+
 ## Relationship to EPP metrics
 
 | Coordinator metric | EPP counterpart | Difference |

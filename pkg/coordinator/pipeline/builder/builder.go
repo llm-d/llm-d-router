@@ -136,6 +136,20 @@ func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map
 	return out
 }
 
+// stepParams returns the params a step is built or reconfigured with: its own
+// params plus the pipeline defaults it inherits.
+func stepParams(stepCfg config.StepConfig, p config.PipelineConfig, workerFormat string) map[string]any {
+	params := mergePipelineDefaults(stepCfg.Params, p)
+	if usesWorkerFormatParam(stepCfg.Type) {
+		_, hasFormat := params[config.ParamWorkerFormat]
+		_, hasLegacy := params[config.ParamUseOpenAIFormat]
+		if !hasFormat && !hasLegacy {
+			params[config.ParamWorkerFormat] = workerFormat
+		}
+	}
+	return params
+}
+
 // Build validates cfg.Pipeline and constructs its pipeline.
 func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, error) {
 	if err := validatePipeline(cfg.Pipeline); err != nil {
@@ -149,15 +163,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
 	for _, stepCfg := range cfg.Pipeline.Steps {
-		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
-		if usesWorkerFormatParam(stepCfg.Type) {
-			_, hasFormat := params[config.ParamWorkerFormat]
-			_, hasLegacy := params[config.ParamUseOpenAIFormat]
-			if !hasFormat && !hasLegacy {
-				params[config.ParamWorkerFormat] = workerFormat
-			}
-		}
-		step, err := pipeline.Build(stepCfg.Type, gwClient, params)
+		step, err := pipeline.Build(stepCfg.Type, gwClient, stepParams(stepCfg, cfg.Pipeline, workerFormat))
 		if err != nil {
 			return nil, err
 		}

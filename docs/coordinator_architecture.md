@@ -1256,7 +1256,7 @@ produces are in [communication.md](communication.md).
 #### EPP rollout (`epp-split`)
 
 Sends a share of conversations to a canary EPP, to compare it with the current EPP on live traffic and roll it
-back. The step picks a version once per request and sets a version header on every gateway hop, so
+back in seconds. The step picks a version once per request and sets a version header on every gateway hop, so
 prefill and decode reach the same EPP. It gives control over:
 
 - Which tenants go to the canary.
@@ -1284,7 +1284,12 @@ Sessions keep their version, so their KV cache stays warm.
 - A caller can pick its route by setting `routes[].header`: set or strip that header at the gateway.
 - Not for looser shared limits or pool-wide effects such as KV balance. For new vLLM versions, use the
   rollout screener.
-- Change or roll back the split (percent 0) by editing `coordinator.yaml` and restarting the Coordinator.
+
+Live changes:
+
+- With `--watch-config-file`, `epp-split` changes apply live; any other change needs a restart
+  (`config_reload_total`).
+- Annotate the Coordinator pods after a ConfigMap change to apply it in seconds. Rollback: set the percent to 0.
 
 Gateway and canary EPPs:
 
