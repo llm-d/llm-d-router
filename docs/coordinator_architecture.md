@@ -236,7 +236,8 @@ completions prompt is already a token array). See
 
 ### Pod-local vLLM frontend
 
-With `server.loopback.engine: vllm` and `pipeline.worker_protocol: grpc`,
+With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
+least one entry in `pipeline.steps`,
 the coordinator validates and sanitizes text requests to `/v1/chat/completions`,
 `/v1/completions`, `/v1/responses` and `/v1/messages` before forwarding them
 to the [vLLM Rust frontend](../config/manifests/vllm/patch-vllm-frontend.yaml)
@@ -1085,13 +1086,14 @@ pipeline:             # connector defaults, force-stream settings + ordered step
 `pipeline.steps` is an ordered list. Steps run top to bottom, exactly as written. The
 order in the file is the execution order; there is no implicit reordering.
 
-With `steps: []` and no `server.loopback`, the coordinator registers no inference or
+With `steps: []`, the coordinator registers no inference or
 gRPC route. Every request except `/healthz` and `/readyz` goes to the
 [passthrough](api-routing.md#client-http-paths), which applies the client path allowlist and
 the gRPC method allowlist (`server.grpc_allowed_methods`). The gRPC inference methods
 (`/vllm.Inference/Generate`, `/vllm.Inference/GenerateStream`,
 `/sglang.api.v1.SglangService/Generate`) are not in the default allowlist, so a gRPC
-deployment must list them there.
+deployment must list them there. Startup rejects `server.loopback` when `pipeline.steps`
+is empty. Use at least one step (such as `decode` with `kv-none`) instead.
 
 ### Environment overrides
 

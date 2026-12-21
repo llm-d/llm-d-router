@@ -94,6 +94,11 @@ func loopbackConfig(frontend string) config.ServerConfig {
 
 func newLoopbackServer(t *testing.T, cfg config.ServerConfig, steps ...pipeline.Step) *Server {
 	t.Helper()
+	// server.loopback requires at least one pipeline step. Supply a placeholder
+	// when the test exercises only the frontend proxy or callback listener.
+	if len(steps) == 0 {
+		steps = []pipeline.Step{stubStep{name: "decode"}}
+	}
 	gw := gateway.New(config.GatewayConfig{Address: stubGatewayURL})
 	srv, err := New(cfg, pipeline.New(steps), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 	require.NoError(t, err)
@@ -118,6 +123,7 @@ func TestNew_RejectsInvalidLoopback(t *testing.T) {
 		{"same_port", "vllm", "127.0.0.1:8000", "127.0.0.1:8000", "grpc", "distinct"},
 		{"frontend_on_metrics_port", "vllm", "127.0.0.1:9090", "127.0.0.1:8081", "grpc", "metrics_port"},
 		{"http_workers", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "http", "worker_protocol"},
+		{"no_steps", "vllm", "127.0.0.1:8000", "127.0.0.1:8081", "grpc", "pipeline step"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.ServerConfig{
@@ -146,7 +152,7 @@ func TestNew_LoopbackPublicListener(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := loopbackConfig("127.0.0.1:8080")
 			cfg.ListenAddr = tc.listenAddr
-			_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+			_, err := New(cfg, pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 			if tc.conflict {
 				require.ErrorContains(t, err, "server.listen_addr")
 				return
@@ -317,7 +323,7 @@ func TestLoopbackExcludesFrontendTimeFromOverhead(t *testing.T) {
 			return nil, net.ErrClosed
 		}}
 		gw := gateway.NewWithTransport(transport, stubGatewayURL)
-		srv, err := New(loopbackConfig("127.0.0.1:8000"), pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+		srv, err := New(loopbackConfig("127.0.0.1:8000"), pipeline.New([]pipeline.Step{stubStep{name: "decode"}}), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 		require.NoError(t, err)
 
 		require.Equal(t, http.StatusBadGateway, postInference(t, srv).Code)
@@ -506,11 +512,12 @@ func TestLoopbackInProcessGatewayRequiresFrontendTransport(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
 	}), "http://epp.local")
 	cfg := loopbackConfig(frontend.Listener.Addr().String())
+	p := pipeline.New([]pipeline.Step{stubStep{name: "decode"}})
 
-	_, err := New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
+	_, err := New(cfg, p, gw, WithWorkerProtocol(config.WorkerProtocolGRPC))
 	require.ErrorContains(t, err, "WithFrontendTransport")
 
-	_, err = New(cfg, pipeline.New(nil), gw, WithWorkerProtocol(config.WorkerProtocolGRPC), WithFrontendTransport(nil))
+	_, err = New(cfg, p, gw, WithWorkerProtocol(config.WorkerProtocolGRPC), WithFrontendTransport(nil))
 	require.ErrorContains(t, err, "WithFrontendTransport")
 }
 
@@ -537,7 +544,7 @@ func TestLoopbackInProcessGatewayUsesFrontendTransport(t *testing.T) {
 
 	srv, err := New(
 		loopbackConfig(frontend.Listener.Addr().String()),
-		pipeline.New(nil),
+		pipeline.New([]pipeline.Step{stubStep{name: "decode"}}),
 		gw,
 		WithWorkerProtocol(config.WorkerProtocolGRPC),
 		WithFrontendTransport(frontendRT),
