@@ -269,6 +269,7 @@ type deferredCommitWriter struct {
 	// ReverseProxy trailer writes.
 	trailers http.Header
 	buffer   bytes.Buffer
+	onFinish func() error
 }
 
 func newDeferredCommitWriter() *deferredCommitWriter {
@@ -409,6 +410,13 @@ func (w *deferredCommitWriter) flushTrailers() {
 // a fast-succeeding prefill never clobbers decode's status/headers with a
 // synthesized default. Returns false if the writer had already been aborted.
 func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
+	return w.commitWithFinish(dst, nil)
+}
+
+// commitWithFinish behaves like commit and registers onFinish to be invoked by
+// finishCommitted only if this call is the one that transitions the writer into
+// the committed state.
+func (w *deferredCommitWriter) commitWithFinish(dst http.ResponseWriter, onFinish func() error) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.aborted {
@@ -419,12 +427,26 @@ func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
 	}
 	w.committed = true
 	w.dst = dst
+	w.onFinish = onFinish
 	// Only flush now if decode already emitted its header/body; otherwise wait
 	// for decode's WriteHeader/Write so we relay its real status and headers.
 	if w.wroteHeader || w.buffer.Len() > 0 {
 		w.flushCommitLocked()
 	}
 	return true
+}
+
+// finishCommitted runs the flush hook registered by the winning commit call,
+// if any. Call only after the decode goroutine exits so no writes remain in flight.
+func (w *deferredCommitWriter) finishCommitted() error {
+	w.mu.Lock()
+	fn := w.onFinish
+	w.onFinish = nil
+	w.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // abort discards buffered output and drops all future writes. It is a no-op
