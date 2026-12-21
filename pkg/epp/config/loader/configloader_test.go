@@ -178,39 +178,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 	kvCacheUtilizationScorerWeight := 2.0
 	prefixCacheScorerWeight := 3.0
 
-	// The deprecated v1alpha1 document must converge on this v1 configuration.
-	wantDeprecated := &configapiv1.EndpointPickerConfig{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "EndpointPickerConfig",
-			APIVersion: configapiv1.GroupVersion.String(),
-		},
-		Plugins: []configapiv1.PluginSpec{
-			{Name: "test1", Type: testPluginType, Parameters: json.RawMessage(`{"threshold":10}`)},
-			{Name: "profileHandler", Type: testProfileHandler},
-			{Name: testScorerType, Type: testScorerType, Parameters: json.RawMessage(`{"blockSize":32}`)},
-			{Name: "testPicker", Type: testPickerType},
-		},
-		SchedulingProfiles: []configapiv1.SchedulingProfile{
-			{
-				Name: "default",
-				Plugins: []configapiv1.SchedulingPlugin{
-					{PluginRef: "test1"},
-					{PluginRef: testScorerType, Weight: ptr.To(50.0)},
-					{PluginRef: "testPicker"},
-				},
-			},
-		},
-		FeatureGates: configapiv1.FeatureGates{
-			testFeatureGate,
-			flowcontrol.FeatureGate,
-		},
-		FlowControl: &configapiv1.FlowControlConfig{
-			SaturationDetector: &configapiv1.SaturationDetectorConfig{
-				PluginRef: "utilization-detector",
-			},
-		},
-	}
-
 	tests := []struct {
 		name         string
 		configText   string
@@ -218,7 +185,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 		wantFeatures map[string]bool
 		wantErr      bool
 		wantErrMsg   string
-		deprecated   bool
 	}{
 		{
 			name:       "Success - Full Configuration",
@@ -258,8 +224,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         true,
 				flowcontrol.FeatureGate: true,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
 			name:       "Error - already removed Groupname",
@@ -268,11 +233,10 @@ func TestLoadRawConfiguration(t *testing.T) {
 			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "inference.networking.x-k8s.io/v1alpha1"`,
 		},
 		{
-			name:       "Success - using deprecated API version v1alpha1",
-			configText: successDeprecatedV1alpha1Text,
-			want:       wantDeprecated,
-			wantErr:    false,
-			deprecated: true,
+			name:       "Error - removed API version v1alpha1",
+			configText: errorRemovedV1alpha1Text,
+			wantErr:    true,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "llm-d.ai/v1alpha1"`,
 		},
 		{
 			name:       "Success - No Profiles",
@@ -293,8 +257,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         false,
 				flowcontrol.FeatureGate: false,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
 			name:       "Success - Default configuration",
@@ -363,40 +326,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         true,
 				flowcontrol.FeatureGate: false,
 			},
-			wantErr:    false,
-			deprecated: false,
-		},
-		{
-			name:       "Success - Deprecated discovery.pluginRef",
-			configText: successDeprecatedDiscoveryPluginRefText,
-			want: &configapiv1.EndpointPickerConfig{
-				TypeMeta: metav1.TypeMeta{
-					Kind:       "EndpointPickerConfig",
-					APIVersion: configapiv1.GroupVersion.String(),
-				},
-				Plugins: []configapiv1.PluginSpec{
-					{Name: "maxScore", Type: "max-score-picker"},
-					{Name: "my-disc", Type: "file-discovery"},
-				},
-				SchedulingProfiles: []configapiv1.SchedulingProfile{
-					{
-						Name: "default",
-						Plugins: []configapiv1.SchedulingPlugin{
-							{PluginRef: "maxScore"},
-						},
-					},
-				},
-				FeatureGates: configapiv1.FeatureGates{},
-				DataLayer: &configapiv1.DataLayerConfig{
-					Discovery: &configapiv1.DiscoveryConfig{
-						Endpoints: &configapiv1.EndpointDiscoveryConfig{
-							PluginRef: "my-disc",
-						},
-					},
-				},
-			},
-			wantErr:    false,
-			deprecated: true,
+			wantErr: false,
 		},
 		{
 			name:       "Error - Removed Top-level SaturationDetector",
@@ -414,19 +344,16 @@ func TestLoadRawConfiguration(t *testing.T) {
 			name:       "Error - Invalid YAML",
 			configText: errorBadYamlText,
 			wantErr:    true,
-			deprecated: false,
 		},
 		{
 			name:       "Error - Unknown Feature Gate",
 			configText: errorUnknownFeatureGateText,
 			wantErr:    true,
-			deprecated: false,
 		},
 		{
 			name:       "Error - Bad Feature Gate",
 			configText: errorBadFeatureGateText,
 			wantErr:    true,
-			deprecated: false,
 		},
 	}
 
@@ -454,11 +381,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				require.Empty(t, diff, "Config feature gates mismatch (-want +got):\n%s", diff)
 			}
 
-			if strings.Contains(writer.String(), "deprecated") {
-				require.True(t, tc.deprecated, "Deprecated configuration wasn't marked as deprecated")
-			} else {
-				require.False(t, tc.deprecated, "Valid configuration was marked as deprecated")
-			}
+			require.NotContains(t, writer.String(), "deprecated", "Valid configuration was marked as deprecated")
 		})
 	}
 }

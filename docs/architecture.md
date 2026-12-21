@@ -247,14 +247,12 @@ The first two lines of the configuration are constant and must appear as is.
 
 ### API versions
 
-The EPP accepts two configuration API versions:
-
 | `apiVersion` | Status |
 |---|---|
 | `llm-d.ai/v1` | Current. |
-| `llm-d.ai/v1alpha1` | Deprecated, reported on startup. Support ends in a later release. |
+| `llm-d.ai/v1alpha1` | Removed. A `v1alpha1` configuration is rejected. |
 
-The deprecated version is read as `v1` and yields the same configuration as the equivalent `v1` document for shared fields. `metrics`, `requestHandler.dataProducers`, and `flowControl.crossReplica` exist only in `llm-d.ai/v1` and are rejected by strict decoding under `llm-d.ai/v1alpha1`. The field placements that differ are all under `dataLayer`:
+The field placements that differ between `v1alpha1` and `v1` are all under `dataLayer`:
 
 | `v1alpha1` | `v1` |
 |---|---|
@@ -263,7 +261,7 @@ The deprecated version is read as `v1` and yields the same configuration as the 
 | `crossReplicaPublishTimeout` | `crossReplica.publishTimeout` |
 | `discovery.pluginRef` | `discovery.endpoints.pluginRef` |
 
-Moving a configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
+Moving a `v1alpha1` configuration to `v1` means changing the `apiVersion` line, and, where these fields are set, writing them in their `v1` placement:
 
 ```yaml
 # v1alpha1
