@@ -955,7 +955,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			LocalReply: &LocalReply{
 				StatusCode: s.AnswerStatus,
 				GRPCCode:   codes.FailedPrecondition,
-				Headers:    s.withCorrelationHeaders(nil),
+				Headers:    s.withCorrelationHeaders(s.AnswerHeaders),
 			},
 		}, nil
 	}

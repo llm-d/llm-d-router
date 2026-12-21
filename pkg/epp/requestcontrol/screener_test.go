@@ -18,20 +18,27 @@ package requestcontrol
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
+	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 )
 
 type mockScreener struct {
@@ -243,4 +250,85 @@ func candidateEndpoint(name string) fwksched.Endpoint {
 		ID:   types.NamespacedName{Namespace: "default", Name: name},
 		Name: name,
 	}, nil, nil)
+}
+
+func TestDisaggregatedSetRolloutScreener_ImmediateResponseRevisionHeader(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	const (
+		revisionHeader = "x-llm-d-disagg-revision"
+		revisionLabel  = "disaggregatedset.x-k8s.io/revision"
+	)
+	params := `{
+		"scope": {"labelSelector": "disaggregatedset.x-k8s.io/name=my-set"},
+		"revisionGating": {
+			"revisionHeaderName": "x-llm-d-disagg-revision",
+			"revisionLabelKey": "disaggregatedset.x-k8s.io/revision",
+			"roleLabelKey": "disaggregatedset.x-k8s.io/role",
+			"mode": "disabled"
+		}
+	}`
+	screenerPlugin, err := disaggregatedsetrollout.Factory("rollout", json.NewDecoder(strings.NewReader(params)), fwkplugin.NewEppHandle(ctx, nil))
+	require.NoError(t, err)
+
+	scheduleResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {
+				TargetEndpoints: []fwksched.Endpoint{
+					&fwksched.ScoredEndpoint{
+						Endpoint: fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+							Address: "192.168.1.100",
+							Port:    "8000",
+							ID:      types.NamespacedName{Name: "decode-rev-b", Namespace: "default"},
+							Labels:  map[string]string{revisionLabel: "rev-b"},
+						}, nil, nil),
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("204_conditional_decode_miss_stamps_revision", func(t *testing.T) {
+		gate := &mockPreRequestPlugin{
+			name: "gate",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeMiss)
+			},
+			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+		}
+		cfg := NewConfig()
+		cfg.AddPlugins(screenerPlugin, gate)
+		dir := &Director{requestControlPlugins: *cfg}
+
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-204-rollout", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, reqCtx.AnswerStatus)
+		assert.Equal(t, AnswerReasonCacheMiss, reqCtx.AnswerReason)
+		assert.Equal(t, "rev-b", reqCtx.AnswerHeaders[revisionHeader])
+	})
+
+	t.Run("412_default_deny_stamps_revision", func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.AddPlugins(screenerPlugin)
+		dir := &Director{requestControlPlugins: *cfg}
+
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-412-rollout", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		var e errcommon.Error
+		require.ErrorAs(t, err, &e)
+		assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+		assert.Equal(t, "rev-b", e.Headers[revisionHeader])
+	})
 }
