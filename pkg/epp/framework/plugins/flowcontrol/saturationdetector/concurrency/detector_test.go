@@ -2145,6 +2145,23 @@ func TestDetector_EndpointCapacity(t *testing.T) {
 		require.Zero(t, tokensBySource[flowcontrol.CapacitySourceDefault])
 	})
 
+	t.Run("tokens mode reports no request capacity", func(t *testing.T) {
+		t.Parallel()
+		mode := modeTokens
+		cfg, err := buildConfig(&apiConfig{
+			ConcurrencyMode:     &mode,
+			MaxTokenConcurrency: ptr.To[int64](1000),
+		})
+		require.NoError(t, err)
+		d := newDetector("capacity-reporter-tokens", *cfg, logr.Discard())
+
+		requests, tokensBySource := d.EndpointCapacity([]datalayer.Endpoint{newFakeEndpoint(newLocalRegistry(), "plain")})
+		for _, sum := range requests {
+			require.Zero(t, sum, "tokens mode evaluates no request limit")
+		}
+		require.Equal(t, int64(1000), tokensBySource[flowcontrol.CapacitySourceConfig])
+	})
+
 	t.Run("empty pool reports zero for every source", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := buildConfig(&apiConfig{})
