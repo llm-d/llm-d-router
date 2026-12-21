@@ -37,6 +37,10 @@ var errPrefillAborted = errors.New("prefill response interrupted")
 
 var errPrefillResponseTooLarge = errors.New("prefill response exceeds size limit")
 
+// errDecodeHeaderTimeout ends a decode request whose response headers did not
+// arrive within Config.DecodeHeaderTimeout.
+var errDecodeHeaderTimeout = errors.New("decode response headers timed out")
+
 // JSON errors can contain payload values and client-supplied field paths.
 func jsonErrorForLog(err error) error {
 	var syntaxError *json.SyntaxError
