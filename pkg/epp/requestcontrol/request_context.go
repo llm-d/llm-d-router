@@ -45,6 +45,10 @@ type RequestContext struct {
 	// AnswerReason says why the EPP answers. It is the reason label of the
 	// deferred outcome on llm_d_epp_request_outcome_total.
 	AnswerReason string
+	// AnswerHeaders carries plugin-stamped headers for a HasAnswer immediate
+	// response (for example the rollout revision selected for a conditional-decode
+	// probe). Nil when no plugin stamped headers.
+	AnswerHeaders map[string]string
 
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string

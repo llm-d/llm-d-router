@@ -72,15 +72,16 @@ var chatBody = []byte(`{"model":"client-model","messages":[{"role":"user","conte
 
 // director routes every call to pod and records what the session reports.
 type director struct {
-	pod       *fwkdl.EndpointMetadata
-	answer    int
-	err       error
-	incoming  string
-	target    string
-	set       map[string]string
-	drop      string
-	waitQueue bool
-	evictions *eviction.EvictionRegistry
+	pod           *fwkdl.EndpointMetadata
+	answer        int
+	answerHeaders map[string]string
+	err           error
+	incoming      string
+	target        string
+	set           map[string]string
+	drop          string
+	waitQueue     bool
+	evictions     *eviction.EvictionRegistry
 
 	mu         sync.Mutex
 	trusted    bool
@@ -118,6 +119,7 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 	reqCtx.TargetPod = d.pod
 	reqCtx.TargetEndpoint = net.JoinHostPort(d.pod.Address, d.pod.Port)
 	reqCtx.AnswerStatus = d.answer
+	reqCtx.AnswerHeaders = d.answerHeaders
 	reqCtx.IncomingModelName = d.incoming
 	reqCtx.TargetModelName = d.target
 	reqCtx.FlowControlAdmitted = true
@@ -281,22 +283,32 @@ func TestRoundTrip_LocalReplies(t *testing.T) {
 		Msg:     "no endpoints",
 		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
 	}
+	const revisionHeader = "x-llm-d-disagg-revision"
+	condDecodeDeny := errcommon.Error{
+		Code:    errcommon.PreconditionFailed,
+		Msg:     "conditional-decode request received but no gate plugin is configured",
+		Headers: map[string]string{revisionHeader: "rev-b"},
+	}
 	tests := []struct {
-		name        string
-		grpc        bool
-		models      bool
-		answer      int
-		err         error
-		wantStatus  int
-		wantGRPC    codes.Code
-		wantDropped errcommon.RequestDroppedReason
-		wantBody    string
+		name          string
+		grpc          bool
+		models        bool
+		answer        int
+		answerHeaders map[string]string
+		err           error
+		wantStatus    int
+		wantGRPC      codes.Code
+		wantDropped   errcommon.RequestDroppedReason
+		wantRevision  string
+		wantBody      string
 	}{
 		{name: "models_get_http", models: true, wantStatus: http.StatusOK, wantBody: `{"data":[]}`},
-		{name: "gate_miss_http", answer: http.StatusNoContent, wantStatus: http.StatusNoContent},
+		{name: "gate_miss_http", answer: http.StatusNoContent, answerHeaders: map[string]string{revisionHeader: "rev-b"}, wantStatus: http.StatusNoContent, wantRevision: "rev-b"},
 		{name: "unclaimed_http", answer: http.StatusPreconditionFailed, wantStatus: http.StatusPreconditionFailed},
-		{name: "gate_miss_grpc", grpc: true, answer: http.StatusNoContent, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition},
+		{name: "gate_miss_grpc", grpc: true, answer: http.StatusNoContent, answerHeaders: map[string]string{revisionHeader: "rev-b"}, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition, wantRevision: "rev-b"},
 		{name: "unclaimed_grpc", grpc: true, answer: http.StatusPreconditionFailed, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition},
+		{name: "cond_decode_deny_http", err: condDecodeDeny, wantStatus: http.StatusPreconditionFailed, wantRevision: "rev-b"},
+		{name: "cond_decode_deny_grpc", grpc: true, err: condDecodeDeny, wantStatus: http.StatusOK, wantGRPC: codes.FailedPrecondition, wantRevision: "rev-b"},
 		{name: "saturated_http", err: saturated, wantStatus: http.StatusTooManyRequests, wantDropped: errcommon.RequestDroppedReasonSaturated},
 		{name: "saturated_grpc", grpc: true, err: saturated, wantStatus: http.StatusOK, wantGRPC: codes.ResourceExhausted, wantDropped: errcommon.RequestDroppedReasonSaturated},
 		{name: "no_endpoints_http", err: noEndpoints, wantStatus: http.StatusServiceUnavailable, wantDropped: errcommon.RequestDroppedReasonNoEndpoints},
@@ -305,7 +317,7 @@ func TestRoundTrip_LocalReplies(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, answer: tc.answer, err: tc.err}
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, answer: tc.answer, answerHeaders: tc.answerHeaders, err: tc.err}
 			pods := &countingTransport{}
 			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pods})
 
@@ -328,6 +340,7 @@ func TestRoundTrip_LocalReplies(t *testing.T) {
 			assert.Same(t, req, resp.Request)
 			assert.Zero(t, pods.calls.Load())
 			assert.Equal(t, string(tc.wantDropped), resp.Header.Get(errcommon.RequestDroppedReasonHeaderKey))
+			assert.Equal(t, tc.wantRevision, resp.Header.Get(revisionHeader))
 			if tc.grpc {
 				assert.Equal(t, grpcframe.MediaType, resp.Header.Get(reqcommon.HeaderContentType))
 				assert.Equal(t, strconv.Itoa(int(tc.wantGRPC)), resp.Header.Get(grpcframe.HeaderStatus))

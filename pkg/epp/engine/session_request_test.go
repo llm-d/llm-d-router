@@ -1960,10 +1960,12 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 	t.Run("has_answer_local_reply_and_mark_answered", func(t *testing.T) {
 		t.Parallel()
 		var gotCause fwkrh.TerminationCause
+		answerHeaders := map[string]string{"x-llm-d-disagg-revision": "rev-b"}
 		director := &hookDirector{
 			onRequest: func(_ context.Context, reqCtx *requestcontrol.RequestContext) {
 				reqCtx.AnswerStatus = http.StatusPreconditionFailed
 				reqCtx.AnswerReason = "cache_miss"
+				reqCtx.AnswerHeaders = answerHeaders
 			},
 			onResponseBody: func(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) {
 				gotCause = reqCtx.TerminationCause
@@ -1971,13 +1973,14 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		}
 		ctx := t.Context()
 		sess := NewSession(ctx, SessionDeps{
-			Director:       director,
-			ParserRegistry: newTestParserRegistry(),
+			Director:                director,
+			ParserRegistry:          newTestParserRegistry(),
+			RequestIDResponseHeader: true,
 		})
 		_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
 			Method:  http.MethodPost,
 			Path:    reqcommon.PathCompletions,
-			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions},
+			Headers: map[string]string{":method": http.MethodPost, ":path": reqcommon.PathCompletions, reqcommon.RequestIDHeaderKey: "req-answer-1"},
 			HasBody: true,
 		})
 		require.NoError(t, err)
@@ -1988,6 +1991,9 @@ func TestSessionOnRequestBody_LifecycleAndErrors(t *testing.T) {
 		require.NotNil(t, decision.LocalReply)
 		assert.Equal(t, http.StatusPreconditionFailed, decision.LocalReply.StatusCode)
 		assert.Equal(t, codes.FailedPrecondition, decision.LocalReply.GRPCCode)
+		assert.Equal(t, "rev-b", decision.LocalReply.Headers["x-llm-d-disagg-revision"])
+		assert.Equal(t, "req-answer-1", decision.LocalReply.Headers[reqcommon.RequestIDHeaderKey])
+		assert.NotContains(t, answerHeaders, reqcommon.RequestIDHeaderKey, "AnswerHeaders map must not be mutated")
 
 		sess.MarkAnswered()
 		sess.Close(ctx)
