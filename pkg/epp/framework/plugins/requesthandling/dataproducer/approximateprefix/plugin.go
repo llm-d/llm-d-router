@@ -816,21 +816,23 @@ func (p *dataProducer) rollbackIndexUpdate(record *indexUpdateRecord) {
 }
 
 // responseFailed reports whether the response says the request did not run to
-// completion on the model server. An error status counts however the stream
-// ended, including the status of an error event or error item that followed
-// output. Without one, a non-natural termination counts only when the stream
-// ended before the model server produced a chunk: the director sets
+// completion on the model server. A non-natural termination counts only when
+// the stream ended before the model server produced a chunk: the director sets
 // StartOfStream on the final call only when no body chunk preceded it, and
 // once output exists the pod keeps the prefilled blocks, so the entries stay.
+// An error status counts however the stream ended, including the status of an
+// error event or error item that followed output: the request failed, and a
+// retry of it is not routed as cached.
 func responseFailed(response *fwkrh.Response) bool {
+	if response.StartOfStream && response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
+		return true
+	}
 	status := response.Headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
 		status = response.Headers[reqcommon.HeaderStatus]
 	}
-	if code, err := strconv.Atoi(status); err == nil && code >= 400 {
-		return true
-	}
-	return response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural && response.StartOfStream
+	code, err := strconv.Atoi(status)
+	return err == nil && code >= 400
 }
 
 // bestAmongScored returns the highest prediction the picker could have chosen.
