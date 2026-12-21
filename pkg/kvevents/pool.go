@@ -590,6 +590,12 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		if podID == "" {
 			podID = p.adapter.ShardingKey(msg)
 		}
+		if msg.retire {
+			// An endpoint that comes back at this address is a different pod and
+			// reports its own clock. Dropping the entry also keeps the map from
+			// holding every address that has ever been retired.
+			p.loggedSkewedPods.Delete(podID)
+		}
 		if p.consumer != nil {
 			source := EventSource{
 				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,

@@ -3966,40 +3966,79 @@ func TestProcessRawMessage_FutureTimestampRecordsNoFreshness(t *testing.T) {
 // A clock ahead of this host leaves every batch from that pod unobserved, so
 // an empty lag series and absent index freshness have a cause an operator can
 // find, reported once per pod rather than once per batch.
+// The subscribing pool carries the skew log in both wirings: with a consumer
+// it is the only place the condition is reported, since the consumer applies
+// the batch to its own index and records freshness there.
 func TestProcessRawMessage_LogsClockSkewOncePerPod(t *testing.T) {
-	// The default funcr verbosity drops V(1) and above, so a captured line
-	// was logged at the level operators see without raising verbosity.
-	var skewLogs []string
-	logger := funcr.New(func(_, args string) {
-		if strings.Contains(args, "stamped ahead of this host's clock") {
-			skewLogs = append(skewLogs, args)
-		}
-	}, funcr.Options{})
-	ctx := log.IntoContext(context.Background(), logger)
+	for _, tc := range []struct {
+		name     string
+		consumer bool
+	}{
+		{name: "owned_index"},
+		{name: "consumer", consumer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default funcr verbosity drops V(1) and above, so a captured line
+			// was logged at the level operators see without raising verbosity.
+			var skewLogs []string
+			logger := funcr.New(func(_, args string) {
+				if strings.Contains(args, "stamped ahead of this host's clock") {
+					skewLogs = append(skewLogs, args)
+				}
+			}, funcr.Options{})
+			ctx := log.IntoContext(context.Background(), logger)
 
-	pool, _, _ := newTestPool(t, 16)
-	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9}
-	pool.SetEventFreshness(kvcache.NewEventFreshness(0))
-	t.Cleanup(func() {
-		metrics.CleanupSubscriber("ns/pod-a")
-		metrics.CleanupSubscriber("ns/pod-b")
-	})
+			adapter := &timestampAdapter{timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9}
+			// The index, the token processor and the tracker belong to the pool
+			// that applies the batch, which is the consumer where there is one.
+			// newTestPool supplies them here; its own pool serves the other mode.
+			pool, idx, tp := newTestPool(t, 16)
+			if tc.consumer {
+				consumer := NewIndexConsumer(idx, tp)
+				consumer.SetEventFreshness(kvcache.NewEventFreshness(0))
+				var err error
+				pool, err = NewConsumerPool(DefaultConfig(), adapter, consumer)
+				require.NoError(t, err)
+			} else {
+				pool.adapter = adapter
+				pool.SetEventFreshness(kvcache.NewEventFreshness(0))
+			}
+			t.Cleanup(func() {
+				metrics.CleanupSubscriber("ns/pod-a")
+				metrics.CleanupSubscriber("ns/pod-b")
+			})
 
-	// SourceEndpoint overrides the adapter's pod, and the effective pod is the
-	// identity the tracker is keyed by, so the line names that one.
-	first := &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a", SourceEndpoint: "192.0.2.1:8000"}
-	pool.processRawMessage(ctx, first)
-	pool.processRawMessage(ctx, first)
+			// SourceEndpoint overrides the adapter's pod, and the effective pod is
+			// the identity the tracker is keyed by, so the line names that one.
+			first := &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a", SourceEndpoint: "192.0.2.1:8000"}
+			pool.processRawMessage(ctx, first)
+			pool.processRawMessage(ctx, first)
 
-	require.Len(t, skewLogs, 1, "a pod's clock is reported once, not once per batch")
-	assert.Contains(t, skewLogs[0], `"podIdentifier"="192.0.2.1:8000"`)
-	assert.Contains(t, skewLogs[0], `"modelName"="test-model"`)
-	assert.Contains(t, skewLogs[0], `"skewSeconds"=`, "the line carries how far ahead the engine is")
+			require.Len(t, skewLogs, 1, "a pod's clock is reported once, not once per batch")
+			assert.Contains(t, skewLogs[0], `"podIdentifier"="192.0.2.1:8000"`)
+			assert.Contains(t, skewLogs[0], `"modelName"="test-model"`)
+			assert.Contains(t, skewLogs[0], `"skewSeconds"=`, "the line carries how far ahead the engine is")
 
-	pool.processRawMessage(ctx, &RawMessage{
-		Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b", SourceEndpoint: "192.0.2.2:8000",
-	})
-	assert.Len(t, skewLogs, 2, "each pod reports its own clock")
+			second := &RawMessage{Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b", SourceEndpoint: "192.0.2.2:8000"}
+			pool.processRawMessage(ctx, second)
+			require.Len(t, skewLogs, 2, "each pod reports its own clock")
+
+			// A publisher restart leaves the same pod behind the same clock.
+			pool.processRawMessage(ctx, &RawMessage{
+				Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b",
+				SourceEndpoint: "192.0.2.2:8000", reset: true,
+			})
+			pool.processRawMessage(ctx, second)
+			require.Len(t, skewLogs, 2, "a reset that keeps the endpoint does not report the clock again")
+
+			pool.processRawMessage(ctx, &RawMessage{
+				Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a",
+				SourceEndpoint: "192.0.2.1:8000", reset: true, retire: true,
+			})
+			pool.processRawMessage(ctx, first)
+			assert.Len(t, skewLogs, 3, "an endpoint that comes back at a retired address reports its own clock")
+		})
+	}
 }
 
 // The consumer path reaches the same tracker, so a skewed batch is dropped
