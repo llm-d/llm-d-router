@@ -24,6 +24,8 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 )
 
 // asyncClassification mirrors the redis-quota gate's reserved/overflow
@@ -51,8 +53,7 @@ type asyncQuotaClassifier struct {
 // after this deadline.
 const quotaCallTimeout = 30 * time.Second
 
-// quotaRollbackTimeout limits the retry budget for synchronous best-effort
-// cleanup after a failed acquire.
+// quotaRollbackTimeout bounds best-effort rollback cleanup after a failed acquire.
 const quotaRollbackTimeout = 2 * time.Second
 
 // quotaCallGuardTTL outlasts the retries of one script call. The last attempt
@@ -82,13 +83,8 @@ local current = redis.call("GET", KEYS[1])
 if current and tonumber(current) >= tonumber(ARGV[1]) then
 	return 0
 end
+redis.call("INCR", KEYS[1])
 redis.call("SET", KEYS[2], "1", "PX", ARGV[3])
-local count = redis.pcall("INCR", KEYS[1])
-if type(count) == "table" then
-	-- A failed increment must not be mistaken for a grant.
-	redis.call("SET", KEYS[2], "0", "PX", ARGV[3])
-	return count
-end
 redis.call("EXPIRE", KEYS[1], ARGV[2])
 return 1
 `)
@@ -96,9 +92,6 @@ return 1
 //nolint:dupword // Each Lua "end" closes its own nested block.
 var quotaRollbackScript = redis.NewScript(`
 local guard = redis.call("GET", KEYS[2])
-if guard == "0" then
-	return 0
-end
 local remaining = redis.call("PTTL", KEYS[2])
 -- Fence a delayed acquire with the same token, even if it has not run.
 redis.call("SET", KEYS[2], "0", "PX", ARGV[2])
@@ -148,7 +141,7 @@ func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asy
 	}
 	res, err := quotaAcquireScript.Run(callCtx, q.rdb, keys, limit, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Result()
 	if err != nil {
-		q.rollbackAcquire(keys, tenant)
+		go q.rollbackAcquire(keys, tenant)
 		return asyncClassificationReserved, nil, fmt.Errorf("quota check failed (failing open): %w", err)
 	}
 	if v, ok := res.(int64); !ok || v == 0 {
@@ -177,6 +170,6 @@ func (q *asyncQuotaClassifier) rollbackAcquire(keys []string, tenant string) {
 	callCtx, cancel := context.WithTimeout(context.Background(), quotaRollbackTimeout)
 	defer cancel()
 	if err := quotaRollbackScript.Run(callCtx, q.rdb, keys, q.cfg.WindowSeconds, quotaCallGuardTTL.Milliseconds()).Err(); err != nil {
-		q.logger.Error(err, "quota rollback failed, counter may stay elevated until the window ttl", "tenant", tenant)
+		q.logger.V(logutil.DEBUG).Info("quota rollback failed, counter may stay elevated until the window ttl", "tenant", tenant, "error", err)
 	}
 }
