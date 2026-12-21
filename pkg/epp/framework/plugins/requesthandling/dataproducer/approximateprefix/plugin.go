@@ -436,7 +436,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 			matchedCount++
 			bestAvailable = max(bestAvailable, cachedTokens[j])
 		}
-		scratch.Reset(mb, totalBlocks, blockSize)
+		scratch.Reset(mb, totalBlocks, blockSize).WithCachedTokens(cachedTokens[j])
 		slot.Put(pod, &scratch)
 	}
 
