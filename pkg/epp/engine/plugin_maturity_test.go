@@ -458,10 +458,6 @@ func snapshotInTreeRegistryMetadata(t *testing.T) map[string]fwkplugin.PluginMet
 	fwkplugin.PluginsWithPluginDependencies = map[string]fwkplugin.ConfigParserFunc{}
 
 	registerInTreePlugins()
-	for _, pluginType := range slices.Sorted(maps.Keys(fwkplugin.Registry)) {
-		require.Contains(t, fwkplugin.RegistryMetadata, pluginType,
-			"plugin %q registered in fwkplugin.Registry without fwkplugin.RegistryMetadata entry", pluginType)
-	}
 	errs := validateRegistryMetadataCoverage(fwkplugin.Registry, fwkplugin.RegistryMetadata)
 	require.Empty(t, errs, "in-tree registry metadata coverage checks failed:\n%s", strings.Join(errs, "\n"))
 	return maps.Clone(fwkplugin.RegistryMetadata)
