@@ -514,10 +514,13 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 	tests := []struct {
 		name     string
 		yaml     string
+		envPort  string
 		wantPort int // 0: no bootstrap_port on the prefill request
 		wantErr  string
 	}{
 		{name: "pipeline_bootstrap_port", yaml: sglang("\n    bootstrap_port: 9100"), wantPort: 9100},
+		{name: "env_overrides_yaml_port", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "9200", wantPort: 9200},
+		{name: "env_port_out_of_range", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "65536", wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535"},
 		{name: "default_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
 		{name: "null_params_same_as_absent", yaml: sglang(""), wantPort: 8998},
 		{name: "empty_params_same_as_absent", yaml: sglang(" {}"), wantPort: 8998},
@@ -526,7 +529,7 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 			yaml: "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {bootstrap_port: 9100}\n  steps:\n" +
 				"    - type: prefill\n      params: {kv_connector: kv-nixl}\n    - type: decode\n      params: {kv_connector: kv-nixl}\n",
 		},
-		{name: "quoted_numeric_port_rejected", yaml: sglang("\n    bootstrap_port: \"9100\""), wantErr: "pipeline: kv_connector_params"},
+		{name: "quoted_numeric_port", yaml: sglang("\n    bootstrap_port: \"9100\""), wantPort: 9100},
 		{
 			name:    "params_with_kv_nixl_rejected",
 			yaml:    "pipeline:\n  kv_connector: kv-nixl\n  kv_connector_params:\n    bootstrap_port: 9100\n" + prefillDecode,
@@ -548,6 +551,7 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("SGLANG_BOOTSTRAP_PORT", "")
+			t.Setenv("COORDINATOR_PIPELINE_KV_CONNECTOR_PARAMS_BOOTSTRAP_PORT", tt.envPort)
 
 			var mu sync.Mutex
 			var prefillKV map[string]any

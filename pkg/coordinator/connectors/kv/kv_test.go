@@ -384,7 +384,7 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 		{name: "sglang_port_0_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": 0}, errContains: "kv_connector_params.bootstrap_port must be 1-65535"},
 		{name: "sglang_negative_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": -1}, errContains: "kv_connector_params.bootstrap_port must be 1-65535"},
 		{name: "sglang_port_65536_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": 65536}, errContains: "kv_connector_params.bootstrap_port must be 1-65535"},
-		{name: "sglang_string_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": "9100"}, errContains: "kv_connector_params"},
+		{name: "sglang_nonnumeric_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": "abc"}, errContains: "kv_connector_params"},
 		{name: "sglang_fractional_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": 9100.5}, errContains: "kv_connector_params"},
 		{name: "sglang_bool_port_rejected", connector: SGLang, params: map[string]any{"bootstrap_port": true}, errContains: "kv_connector_params"},
 		{name: "sglang_unknown_key_rejected", connector: SGLang, params: map[string]any{"bootstrap_prot": 9100}, errContains: `unknown field "bootstrap_prot"`},
