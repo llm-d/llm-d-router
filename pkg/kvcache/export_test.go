@@ -35,3 +35,11 @@ func NewIndexerForTestWithoutMetrics(tp kvblock.TokenProcessor, idx kvblock.Inde
 // Rotate retires the current hint generation and drops the previous one, as
 // Run does once per TTL.
 func (s *SpeculativeIndex) Rotate() { s.rotate() }
+
+// NewSampledIndexerForTest is NewIndexerForTest with the matcher's request-key
+// sampling modulus set, matching an index configured with the same modulus.
+func NewSampledIndexerForTest(tp kvblock.TokenProcessor, idx kvblock.Index, backends []*KVCacheBackendConfig, sampleModulus int) *Indexer {
+	k := newIndexer(tp, idx, backends, true)
+	k.sampleModulus = sampleModulus
+	return k
+}
