@@ -2,6 +2,7 @@
 exclude = [
   "^https://www.gnu.org/software/make(/.*)?$",
   "^https://www.envoyproxy.io/",
+  "^https://kubernetes\\.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-readiness-gate$",
   "^https://llm-d\\.slack\\.com/",
   "^https://meet\\.google\\.com/",
   "^https://docs\\.google\\.com/",
