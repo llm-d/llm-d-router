@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"mime/multipart"
 	"net/textproto"
 	"slices"
@@ -114,28 +115,38 @@ func TestNewOpenAIParser(t *testing.T) {
 }
 
 func TestOpenAIParser_RewritePriority(t *testing.T) {
+	vllmCtx := fwkrh.PriorityRewriteContext{TargetEndpoint: &fwkdl.EndpointMetadata{
+		Labels: map[string]string{fwkplugins.EngineTypeLabelKey: "vllm"},
+	}}
+	sglangCtx := fwkrh.PriorityRewriteContext{TargetEndpoint: &fwkdl.EndpointMetadata{
+		Labels: map[string]string{fwkplugins.EngineTypeLabelKey: "sglang"},
+	}}
 	tests := []struct {
 		name        string
 		ctx         fwkrh.PriorityRewriteContext
+		priority    int
 		want        map[string]any
 		wantMutated bool
 		payload     request.MarshalablePayload
 	}{
 		{
 			name:        "strips client priority and writes resolved priority",
+			priority:    2,
 			payload:     request.PayloadMap{"model": "test", "priority": 100},
 			want:        map[string]any{"model": "test", "priority": 2},
 			wantMutated: true,
 		},
 		{
 			name:        "writes priority when none supplied",
+			priority:    2,
 			payload:     request.PayloadMap{"model": "test"},
 			want:        map[string]any{"model": "test", "priority": 2},
 			wantMutated: true,
 		},
 		{
-			name:    "negates priority for vllm target",
-			payload: request.PayloadMap{"model": "test"},
+			name:     "negates priority for vllm target",
+			priority: 2,
+			payload:  request.PayloadMap{"model": "test"},
 			ctx: fwkrh.PriorityRewriteContext{TargetEndpoint: &fwkdl.EndpointMetadata{
 				Labels: map[string]string{fwkplugins.EngineTypeLabelKey: "vllm"},
 			}},
@@ -143,8 +154,9 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 			wantMutated: true,
 		},
 		{
-			name:    "ignores legacy GAIE vllm target label",
-			payload: request.PayloadMap{"model": "test"},
+			name:     "ignores legacy GAIE vllm target label",
+			priority: 2,
+			payload:  request.PayloadMap{"model": "test"},
 			ctx: fwkrh.PriorityRewriteContext{TargetEndpoint: &fwkdl.EndpointMetadata{
 				Labels: map[string]string{"inference.networking.k8s.io/engine-type": "vllm"},
 			}},
@@ -153,16 +165,21 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 		},
 		{
 			name:        "leaves decisions request unchanged",
+			priority:    2,
 			payload:     request.PayloadMap{"model": "test", "priority": 100},
 			ctx:         fwkrh.PriorityRewriteContext{RequestPath: "/v1/decisions"},
 			want:        map[string]any{"model": "test", "priority": 100},
 			wantMutated: false,
 		},
+		{name: "clamps_min_int32_for_vllm", priority: math.MinInt32, ctx: vllmCtx, payload: request.PayloadMap{"model": "test"}, want: map[string]any{"model": "test", "priority": math.MaxInt32}, wantMutated: true},
+		{name: "vllm_zero_omitted_is_noop", priority: 0, ctx: vllmCtx, payload: request.PayloadMap{"model": "test"}, want: map[string]any{"model": "test"}},
+		{name: "vllm_zero_overwrites_client_priority", priority: 0, ctx: vllmCtx, payload: request.PayloadMap{"model": "test", "priority": 5}, want: map[string]any{"model": "test", "priority": 0}, wantMutated: true},
+		{name: "sglang_zero_omitted_is_written", priority: 0, ctx: sglangCtx, payload: request.PayloadMap{"model": "test"}, want: map[string]any{"model": "test", "priority": 0}, wantMutated: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, mutated, err := NewOpenAIParser().RewritePriority(tt.ctx, tt.payload, 2)
+			got, mutated, err := NewOpenAIParser().RewritePriority(tt.ctx, tt.payload, tt.priority)
 			if err != nil {
 				t.Fatalf("RewritePriority() error = %v", err)
 			}

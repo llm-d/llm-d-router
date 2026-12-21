@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
@@ -95,24 +96,46 @@ func ComposeSGLangCacheSalt(extraKey, cacheSalt string) (string, error) {
 	return string(pair), nil
 }
 
-// RewritePriority strips any client-supplied priority from a JSON-map payload and
-// writes the EPP-resolved priority; it reports whether the payload changed.
-// Non-map payloads are returned unchanged. Callers decide whether priority
-// propagation is enabled (see requestHandler.propagatePriority); this helper
-// always injects when invoked. EPP priority follows SGLang semantics (higher =
-// more urgent), matching the InferenceObjective convention; vLLM's native
-// scheduler is the opposite (lower = more urgent), so the value is negated for
-// vLLM targets to keep the same relative ordering across backends.
+// ToVLLMPriority negates EPP priority (higher is more urgent) into vLLM's int32
+// priority (lower is more urgent), clamping values <= math.MinInt32 to math.MaxInt32.
+func ToVLLMPriority(priority int) int32 {
+	if priority <= math.MinInt32 {
+		return math.MaxInt32
+	}
+	return -int32(priority) //#nosec G115 -- InferenceObjective.Spec.Priority is int32
+}
+
+// RewritePriority replaces any client-supplied priority in a JSON-map payload
+// with the EPP-resolved priority (higher is more urgent) and reports whether it
+// changed. Non-map payloads are returned unchanged. For endpoints labeled
+// llm-d.ai/engine-type=vllm, it delegates to RewritePriorityForVLLM; other
+// targets still receive 0 (for example, SGLang's --default-priority-value).
 func RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
+	if isVLLMTarget(ctx) {
+		return RewritePriorityForVLLM(payload, priority)
+	}
 	m, ok := payload.(fwkrequest.PayloadMap)
 	if !ok {
 		return payload, false, nil
 	}
-	delete(m, "priority")
-	if isVLLMTarget(ctx) {
-		priority = -priority
+	m[reqcommon.FieldPriority] = priority
+	return m, true, nil
+}
+
+// RewritePriorityForVLLM is RewritePriority for vLLM targets regardless of
+// endpoint labels. It converts priority with ToVLLMPriority and leaves the
+// payload unchanged when priority is absent and the resolved value is 0.
+func RewritePriorityForVLLM(payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
+	m, ok := payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return payload, false, nil
 	}
-	m["priority"] = priority
+	if priority == 0 {
+		if _, ok := m[reqcommon.FieldPriority]; !ok {
+			return payload, false, nil
+		}
+	}
+	m[reqcommon.FieldPriority] = int(ToVLLMPriority(priority))
 	return m, true, nil
 }
 

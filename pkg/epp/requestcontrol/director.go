@@ -67,6 +67,9 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
@@ -214,6 +217,10 @@ type Director struct {
 	// dropped routing headers, ensuring each reason logs at most once per
 	// Director.
 	warnedCoordinatorStrip atomic.Uint32
+
+	// warnedMissingEngineType limits the missing llm-d.ai/engine-type warning
+	// during priority propagation to once per Director.
+	warnedMissingEngineType atomic.Bool
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -1070,10 +1077,10 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	if !d.requestControlPlugins.propagatePriority {
 		return nil
 	}
-	// EPP owns priority here. vLLM reads this header ahead of the body field,
-	// so a client copy would override it, including on routes where the parser
-	// leaves the body unchanged.
+	// vLLM and SGLang read these headers ahead of the body field, so remove
+	// client copies even when the parser leaves the body unchanged.
 	delete(reqCtx.Request.Headers, requtil.VllmPriorityHeader)
+	delete(reqCtx.Request.Headers, requtil.SGLangOverridePriorityHeader)
 	rewriter, ok := reqCtx.Parser.(fwkrh.PriorityRewriter)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("parser does not implement PriorityRewriter, skipping priority rewrite")
@@ -1095,6 +1102,13 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 		// Store the result back so repackage serializes the mutated payload.
 		inferenceRequestBody.Payload = mutatedPayload
 		inferenceRequestBody.Mutated = true
+		if parserType := reqCtx.Parser.TypedName().Type; (parserType == openai.OpenAIParserType || parserType == systemone.SystemOneParserType) &&
+			!d.warnedMissingEngineType.Load() &&
+			(reqCtx.TargetPod == nil || reqCtx.TargetPod.Labels[fwkplugins.EngineTypeLabelKey] == "") &&
+			d.warnedMissingEngineType.CompareAndSwap(false, true) {
+			logger.Info("WARNING: propagating priority without "+fwkplugins.EngineTypeLabelKey+" label; assuming higher values are more urgent. Label vLLM pods "+fwkplugins.EngineTypeLabelKey+"=vllm to negate priority.",
+				"parser", parserType)
+		}
 	}
 	return nil
 }

@@ -20,8 +20,10 @@ The embeddings endpoint also accepts vLLM's chat-style input: `messages` holding
 > enabled, the EPP injects the resolved request priority into the outgoing request
 > body's `priority` field (client-supplied `priority` is replaced so backend-native
 > priority scheduling is governed by EPP). When disabled, the request body is
-> forwarded unchanged. When enabled, EPP also removes a client `X-Vllm-Priority`
-> header, which vLLM would otherwise read ahead of the body `priority` field.
+> forwarded unchanged. When enabled, EPP also removes client `X-Vllm-Priority`
+> and `X-Override-Priority` headers (read ahead of body `priority` by vLLM and
+> by SGLang when `SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES` is set), and negates
+> `priority` only for endpoints labeled `llm-d.ai/engine-type=vllm`.
 
 > [!NOTE]
 > Requesting usage in chat completions and completions streams is controlled by the global switch
