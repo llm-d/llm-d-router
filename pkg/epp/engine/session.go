@@ -167,6 +167,10 @@ type RequestHeadersInput struct {
 	IsWebSocket   bool // takes precedence over HasBody == false
 	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
 	TrustedCaller bool // true when the transport adapter vouches for caller trust
+
+	// OmitRoutingTargets leaves RoutingDecision.Targets nil for adapters
+	// that route using the destination header.
+	OmitRoutingTargets bool
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -304,6 +308,7 @@ type Session struct {
 
 	// Pack 1-byte fields together to keep Session compact.
 	headersReceived                bool
+	omitRoutingTargets             bool
 	bodyReceived                   bool
 	answered                       bool
 	answeredLocal                  bool
@@ -592,6 +597,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 		s.synthesizedReqPath = in.Path
 	}
 	s.TrustedCaller = in.TrustedCaller
+	s.omitRoutingTargets = in.OmitRoutingTargets
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
 	if in.Metadata != nil {
@@ -982,13 +988,17 @@ func sameSlice(a, b []byte) bool {
 }
 
 func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.EndpointMetadata, mutatedBody []byte, skipResponse bool) RoutingDecision {
+	var targets []EndpointTarget
+	if !s.omitRoutingTargets {
+		targets = s.routingTargets(targetPod)
+	}
 	var endpointScores map[string]float64
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
 	}
 	return RoutingDecision{
 		Kind:                   DecisionRoute,
-		Targets:                s.routingTargets(targetPod),
+		Targets:                targets,
 		EndpointScores:         endpointScores,
 		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
