@@ -460,12 +460,16 @@ func TestSpeculativeIndexRelease_RemovesSingleRequestAndIsIdempotent(t *testing.
 
 	s.Release("req-1")
 	assert.Nil(t, s.Match(keys, nil))
-	assert.Equal(t, 0, s.Len())
 
 	// Second release and unknown/empty IDs are no-ops.
 	s.Release("req-1")
 	s.Release("unknown")
 	s.Release("")
+	assert.Nil(t, s.Match(keys, nil))
+
+	// Released hints remain counted in Len until two rotations drop the generation.
+	s.Rotate()
+	s.Rotate()
 	assert.Equal(t, 0, s.Len())
 }
 
@@ -481,11 +485,13 @@ func TestSpeculativeIndexRelease_SharedPrefixRefcountingAndAsymmetricLengths(t *
 	// Releasing req-long withdraws [3,4] while preserving [1,2] for req-short.
 	s.Release("req-long")
 	assert.Equal(t, map[string]int{hintPodA: 2}, s.Match(keys, nil))
-	assert.Equal(t, 2, s.Len())
 
 	// Releasing req-short clears the remaining shared prefix.
 	s.Release("req-short")
 	assert.Nil(t, s.Match(keys, nil))
+
+	s.Rotate()
+	s.Rotate()
 	assert.Equal(t, 0, s.Len())
 }
 
@@ -760,5 +766,51 @@ func TestSpeculativeIndexRelease_ReusedRequestIDAfterRelease(t *testing.T) {
 	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
 
 	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ConcurrentMatchAndReleaseMultiLeaseChain(t *testing.T) {
+	const numLeases = 64
+	const numReaders = 8
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := make([]kvblock.BlockHash, 16)
+	for i := range keys {
+		keys[i] = kvblock.BlockHash(i + 1)
+	}
+
+	// Seed a multi-lease chain on the same prefix, keeping lease 0 live at the tail.
+	for i := range numLeases {
+		s.AddForRequest(fmt.Sprintf("chain-req-%d", i), keys, hintPodA)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range numReaders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				got := s.Match(keys, nil)
+				assert.Equal(t, map[string]int{hintPodA: len(keys)}, got)
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := numLeases - 1; i >= 1; i-- {
+			s.Release(fmt.Sprintf("chain-req-%d", i))
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+
+	// Tail lease 0 must still be live after concurrent path compression.
+	assert.Equal(t, map[string]int{hintPodA: len(keys)}, s.Match(keys, nil))
+	s.Release("chain-req-0")
 	assert.Nil(t, s.Match(keys, nil))
 }

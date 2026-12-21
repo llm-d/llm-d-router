@@ -58,11 +58,13 @@ type speculativeLease struct {
 	next         *speculativeLease
 }
 
-// leaseNode forms an immutable, singly-linked fallback chain of prior live
-// leases on a (key, pod) pair, shared across keys of the same request renewal.
+// leaseNode forms a singly-linked fallback chain of prior live leases on a
+// (key, pod) pair, shared across keys of the same request renewal. prev uses
+// an atomic pointer so concurrent Match readers can path-compress released
+// nodes with CompareAndSwap under s.mu.RLock().
 type leaseNode struct {
 	lease *speculativeLease
-	prev  *leaseNode
+	prev  atomic.Pointer[leaseNode]
 }
 
 // speculativeHint is one pod's hint for a block.
@@ -171,9 +173,6 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease
 				break
 			}
 
-			if hints[i].untrackedExp <= nowNanos {
-				hints[i].untrackedExp = 0
-			}
 			oldLease := hints[i].lease
 			if oldLease == nil {
 				hints[i].lease = lease
@@ -188,26 +187,31 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease
 				break
 			}
 			if oldLease.released.Load() {
-				prev := hints[i].prev
-				for prev != nil {
-					if prev.lease.expiresNanos <= nowNanos {
-						prev = nil
-						break
+				origPrev := hints[i].prev
+				stop := origPrev
+				for stop != nil && stop.lease.expiresNanos > nowNanos && stop.lease.released.Load() {
+					stop = stop.prev.Load()
+				}
+				for cur := origPrev; cur != stop; {
+					next := cur.prev.Load()
+					if next != stop {
+						cur.prev.Store(stop)
 					}
-					if !prev.lease.released.Load() {
-						break
-					}
-					prev = prev.prev
+					cur = next
+				}
+				if stop != nil && stop.lease.expiresNanos <= nowNanos {
+					stop = nil
 				}
 				hints[i].lease = lease
-				hints[i].prev = prev
+				hints[i].prev = stop
 				break
 			}
 			oldPrev := hints[i].prev
 			if cachedNode == nil || cachedLease != oldLease || cachedPrev != oldPrev {
 				cachedLease = oldLease
 				cachedPrev = oldPrev
-				cachedNode = &leaseNode{lease: oldLease, prev: oldPrev}
+				cachedNode = &leaseNode{lease: oldLease}
+				cachedNode.prev.Store(oldPrev)
 			}
 			hints[i].prev = cachedNode
 			hints[i].lease = lease
@@ -260,33 +264,22 @@ func (h *speculativeHint) isLive(nowNanos int64) bool {
 	if !h.lease.released.Load() {
 		return true
 	}
-	for n := h.prev; n != nil; n = n.prev {
-		if n.lease.expiresNanos <= nowNanos {
-			return false
-		}
-		if !n.lease.released.Load() {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *speculativeHint) hasUnreleased() bool {
-	if h.untrackedExp > 0 {
-		return true
-	}
-	if h.lease == nil {
+	first := h.prev
+	if first == nil || first.lease.expiresNanos <= nowNanos {
 		return false
 	}
-	if !h.lease.released.Load() {
+	if !first.lease.released.Load() {
 		return true
 	}
-	for n := h.prev; n != nil; n = n.prev {
-		if !n.lease.released.Load() {
-			return true
-		}
+	origNext := first.prev.Load()
+	n := origNext
+	for n != nil && n.lease.expiresNanos > nowNanos && n.lease.released.Load() {
+		n = n.prev.Load()
 	}
-	return false
+	if n != origNext {
+		first.prev.CompareAndSwap(origNext, n)
+	}
+	return n != nil && n.lease.expiresNanos > nowNanos
 }
 
 // Match returns, per pod, the number of leading keys it is hinted for.
@@ -303,12 +296,16 @@ func (s *SpeculativeIndex) Match(keys []kvblock.BlockHash, podFilter sets.Set[st
 	defer s.mu.RUnlock()
 	var chains map[string]int
 	for _, generation := range [...]map[kvblock.BlockHash][]speculativeHint{s.current, s.previous} {
-		for i := range generation[keys[0]] {
-			h := &generation[keys[0]][i]
-			if !h.isLive(nowNanos) || (podFilter.Len() > 0 && !podFilter.Has(h.pod)) {
+		hints := generation[keys[0]]
+		for i := range hints {
+			h := &hints[i]
+			if podFilter.Len() > 0 && !podFilter.Has(h.pod) {
 				continue
 			}
 			if _, matched := chains[h.pod]; matched {
+				continue
+			}
+			if !h.isLive(nowNanos) {
 				continue
 			}
 			if chains == nil {
@@ -382,24 +379,11 @@ func (s *SpeculativeIndex) Run(ctx context.Context) {
 	}
 }
 
-// Len reports the number of block keys held in the two generations that still
-// have at least one unreleased hint. A key hinted in both counts twice, and an
-// expired unreleased hint counts until its generation is dropped.
+// Len reports the number of block keys held in the two generations. A key
+// hinted in both counts twice, and expired or released hints count until their
+// generation is dropped.
 func (s *SpeculativeIndex) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return countUnreleasedKeys(s.current) + countUnreleasedKeys(s.previous)
-}
-
-func countUnreleasedKeys(gen map[kvblock.BlockHash][]speculativeHint) int {
-	n := 0
-	for _, hints := range gen {
-		for i := range hints {
-			if hints[i].hasUnreleased() {
-				n++
-				break
-			}
-		}
-	}
-	return n
+	return len(s.current) + len(s.previous)
 }

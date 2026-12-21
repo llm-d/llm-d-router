@@ -38,7 +38,8 @@ func (s *SpeculativeIndex) Rotate() { s.rotate() }
 
 // ResetReleasedLeases clears the released tombstone on every tracked lease so
 // benchmarks can repeatedly measure false->true Release transitions on a fixed
-// request pool.
+// request pool. Callers must not call Match or AddForRequest between Release
+// and ResetReleasedLeases, because path compression may unlink released nodes.
 func (s *SpeculativeIndex) ResetReleasedLeases() {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
