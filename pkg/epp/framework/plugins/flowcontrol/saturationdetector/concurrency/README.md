@@ -95,9 +95,9 @@ A replica stops at its share even while another replica is idle, so traffic spre
 - Syncers that do not implement `ReplicaCounter`, such as `p2p-syncer`, never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
 
 > [!WARNING]
-> A replica that is shutting down keeps publishing until it exits, and its state stays in the syncer for up to `stateTTL` afterwards, so during a rolling update every replica divides by more replicas than serve traffic and admits less than the capacity. Do not enable `dynamicBudget` on Deployments that roll replicas while serving until drain handling lands ([#4965](https://github.com/llm-d/llm-d-router/issues/4965)).
->
 > Standby replicas in an active-passive deployment also publish, so they count toward `LiveReplicas`. With one active and one standby, the active replica would only use half the capacity. Prefer active-active for `dynamicBudget`, or set `expectedReplicas` to the number of replicas that take traffic.
+>
+> A replica that crashes without draining drops out of the count after `stateTTL`. During a graceful shutdown the syncer publishes a draining marker so peers stop dividing by it while its in-flight load still reaches the aggregate.
 
 ```yaml
 - type: concurrency-detector

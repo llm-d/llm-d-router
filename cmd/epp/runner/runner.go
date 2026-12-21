@@ -242,7 +242,22 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	if leaderElection {
 		elected = r.isLeader
 	}
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+}
+
+// drainPlugins tells every plugin that implements fwkplugin.Drainer that this
+// replica stopped taking new requests.
+func (r *Runner) drainPlugins() {
+	if r.PluginHandle == nil {
+		return
+	}
+	for _, p := range r.PluginHandle.GetAllPlugins() {
+		if d, ok := p.(fwkplugin.Drainer); ok {
+			d.StartDrain()
+		}
+	}
 }
 
 // extProcReadiness keeps readiness NOT_SERVING until the ext_proc server has
@@ -721,6 +736,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return err
 	}
 	r.syncFromEngine(eng, nil)
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	ds := eng.Datastore()
 	disc := eng.EndpointDiscovery()
 	gknn := eng.GKNN()
