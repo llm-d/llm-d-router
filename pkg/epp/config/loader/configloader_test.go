@@ -66,9 +66,8 @@ import (
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
 	sessionaffinityscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -308,12 +307,14 @@ func TestLoadRawConfiguration(t *testing.T) {
 				FeatureGates: configapiv1.FeatureGates{}, // Empty means datalayer enabled (default behavior)
 				Plugins: []configapiv1.PluginSpec{
 					{
-						Name: queuedepth.QueueScorerType,
-						Type: queuedepth.QueueScorerType,
+						Name:       defaultQueueScorerName,
+						Type:       endpointattribute.EndpointAttributeScorerType,
+						Parameters: json.RawMessage(defaultQueueScorerParameters),
 					},
 					{
-						Name: kvcacheutilization.KvCacheUtilizationScorerType,
-						Type: kvcacheutilization.KvCacheUtilizationScorerType,
+						Name:       defaultKVCacheScorerName,
+						Type:       endpointattribute.EndpointAttributeScorerType,
+						Parameters: json.RawMessage(defaultKVCacheScorerParameters),
 					},
 					{
 						Name: prefix.PrefixCacheScorerPluginType,
@@ -333,11 +334,11 @@ func TestLoadRawConfiguration(t *testing.T) {
 						Name: "default",
 						Plugins: []configapiv1.SchedulingPlugin{
 							{
-								PluginRef: queuedepth.QueueScorerType,
+								PluginRef: defaultQueueScorerName,
 								Weight:    &queueScorerWeight,
 							},
 							{
-								PluginRef: kvcacheutilization.KvCacheUtilizationScorerType,
+								PluginRef: defaultKVCacheScorerName,
 								Weight:    &kvCacheUtilizationScorerWeight,
 							},
 							{
@@ -1236,9 +1237,8 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// plugins the default profile depends on so the test exercises the same
 	// implementations the EPP runs, then restore the registry for the other tests.
 	useRealFactories(t, map[string]fwkplugin.FactoryFunc{
-		utilization.UtilizationDetectorType:             utilization.UtilizationDetectorFactory,
-		queuedepth.QueueScorerType:                      queuedepth.QueueScorerFactory,
-		kvcacheutilization.KvCacheUtilizationScorerType: kvcacheutilization.KvCacheUtilizationScorerFactory,
+		utilization.UtilizationDetectorType:           utilization.UtilizationDetectorFactory,
+		endpointattribute.EndpointAttributeScorerType: endpointattribute.EndpointAttributeScorerFactory,
 	})
 
 	logger := logging.NewTestLogger()
@@ -1271,8 +1271,8 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	profile := rawConfig.SchedulingProfiles[0]
 	require.Equal(t, "default", profile.Name)
 	wantProfilePlugins := []configapiv1.SchedulingPlugin{
-		{PluginRef: queuedepth.QueueScorerType, Weight: ptr.To(2.0)},
-		{PluginRef: kvcacheutilization.KvCacheUtilizationScorerType, Weight: ptr.To(2.0)},
+		{PluginRef: defaultQueueScorerName, Weight: ptr.To(2.0)},
+		{PluginRef: defaultKVCacheScorerName, Weight: ptr.To(2.0)},
 		{PluginRef: prefix.PrefixCacheScorerPluginType, Weight: ptr.To(3.0)},
 		{PluginRef: maxscore.MaxScorePickerType},
 		{PluginRef: utilization.UtilizationDetectorType},
@@ -1287,8 +1287,8 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// classified into their roles.
 	schedulerConfig := cfg.SchedulerConfig.String()
 	for _, want := range []string{
-		queuedepth.QueueScorerType,
-		kvcacheutilization.KvCacheUtilizationScorerType,
+		defaultQueueScorerName,
+		defaultKVCacheScorerName,
 		prefix.PrefixCacheScorerPluginType,
 		maxscore.MaxScorePickerType,
 		utilization.UtilizationDetectorType,

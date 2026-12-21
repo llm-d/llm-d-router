@@ -536,3 +536,38 @@ func TestSourceRankEndpointUsesRankOffsetAndRankIdentifier(t *testing.T) {
 	require.Contains(t, rec.operations, "batch:127.0.0.1:8000/rank-3")
 	rec.mu.Unlock()
 }
+
+func TestSourceExtractCancelsGRPCRetryOnDelete(t *testing.T) {
+	info, port := startRetryServer(t)
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.GrpcBasePort = port - 1
+	s, err := New(t.Context(), "events", cfg)
+	require.NoError(t, err)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:        types.NamespacedName{Namespace: "ns", Name: "pod-a-rank-1"},
+		Address:   "127.0.0.1",
+		Port:      "30001",
+		RankIndex: 1,
+	}, nil)
+
+	queryCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, s.Extract(queryCtx, fwkdl.EndpointEvent{
+		Type: fwkdl.EventAddOrUpdate, Endpoint: ep,
+	}))
+	info.waitForRetry(t)
+	_, endpoints := s.subscribers.GetActiveSubscribers()
+	require.Empty(t, endpoints)
+
+	require.NoError(t, s.Extract(t.Context(), fwkdl.EndpointEvent{
+		Type: fwkdl.EventDelete, Endpoint: ep,
+	}))
+	select {
+	case <-info.retryCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("gRPC retry was not cancelled")
+	}
+	ids, _ := s.subscribers.GetActiveSubscribers()
+	require.Empty(t, ids)
+}

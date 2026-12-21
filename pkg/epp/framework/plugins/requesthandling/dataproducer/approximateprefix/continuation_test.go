@@ -617,19 +617,24 @@ func TestContinuationSkipsRecentWindowAfterPromptTrimmed(t *testing.T) {
 	assert.Equal(t, nextTurnBlocks(), decode, "local indexer still credits the continuation")
 }
 
+func TestAbandonedPromptStaysOutOfRecentWindowAfterLateCompletion(t *testing.T) {
+	f := newSyncedContinuationFixture(t, 100)
+	req := completionsRequest(contPrompt)
+	f.schedule(t, req)
+	f.p.RequestAbandoned(t.Context(), req)
+	f.endStream(t, req, &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseNatural)
+	assert.Nil(t, f.window(f.decode))
+}
+
 func TestContinuationLeavesRecentWindowWhenNotIndexed(t *testing.T) {
 	tests := []struct {
 		name string
 		end  func(*continuationFixture, *fwksched.InferenceRequest)
 	}{
-		{name: "abandoned", end: func(f *continuationFixture, req *fwksched.InferenceRequest) {
-			f.p.RequestAbandoned(context.Background(), req)
-			f.endStream(t, req, &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseNatural)
-		}},
-		{name: "client disconnect", end: func(f *continuationFixture, req *fwksched.InferenceRequest) {
+		{name: "client_disconnect", end: func(f *continuationFixture, req *fwksched.InferenceRequest) {
 			f.endStream(t, req, &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseClientDisconnect)
 		}},
-		{name: "late response after release", end: func(f *continuationFixture, req *fwksched.InferenceRequest) {
+		{name: "late_response_after_release", end: func(f *continuationFixture, req *fwksched.InferenceRequest) {
 			f.endStream(t, req, nil, fwkrh.TerminationCauseNatural)
 			f.endStream(t, req, &fwkrh.Completion{Text: contCompletion, FinishReason: "stop"}, fwkrh.TerminationCauseNatural)
 		}},

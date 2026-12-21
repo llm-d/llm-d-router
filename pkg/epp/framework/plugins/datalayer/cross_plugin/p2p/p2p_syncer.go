@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -106,6 +107,10 @@ type p2pConfig struct {
 	Port            string `json:"port"`
 	StateTTL        string `json:"stateTTL"`
 	RefreshInterval string `json:"refreshInterval"`
+	// AcceptAnyAddress accepts connections from addresses outside the
+	// discovered peer set, for networks where the listener sees a proxy's
+	// address instead of the peer's.
+	AcceptAnyAddress bool `json:"acceptAnyAddress"`
 }
 
 // P2PSyncer is a CrossReplicaSyncer that exchanges endpoint state directly
@@ -120,6 +125,8 @@ type P2PSyncer struct {
 	port            string
 	stateTTL        time.Duration
 	refreshInterval time.Duration
+	// acceptAnyAddress turns off the peer address check on the listener.
+	acceptAnyAddress bool
 
 	ctx       context.Context
 	stop      context.CancelFunc
@@ -128,6 +135,9 @@ type P2PSyncer struct {
 	listener  net.Listener
 	server    *grpc.Server
 	source    atomic.Pointer[fwkdl.PeerSource]
+	// peerAddrs is the set of peer IPs from the last reconcileLinks, nil
+	// before the first. The listener accepts only connections from these.
+	peerAddrs atomic.Pointer[map[netip.Addr]struct{}]
 
 	linksMu sync.Mutex
 	links   map[types.NamespacedName]*peerLink
@@ -144,7 +154,7 @@ type P2PSyncer struct {
 	recvMu   sync.Mutex
 	specs    map[fwkdl.StateKey]*keySpec
 	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
-	// peers holds the replicas heard from within stateTTL, at most maxPeers.
+	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
 	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
 	version uint64
@@ -160,11 +170,14 @@ type P2PSyncer struct {
 	newPeerLog   rate.Sometimes
 	lostPeerLog  rate.Sometimes
 	peerLimitLog rate.Sometimes
+	refusedLog   rate.Sometimes
+	addressLog   rate.Sometimes
 }
 
 type keySpec struct {
 	prototype any
 	aggregate func([]any) any
+	ttl       time.Duration
 }
 
 type sentValue struct {
@@ -284,7 +297,9 @@ func P2PSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Handle
 	if podName == "" {
 		podName = "unknown"
 	}
-	return newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval), nil
+	s := newP2PSyncer(ctx, name, podName, ":"+cfg.Port, cfg.Port, stateTTL, refreshInterval)
+	s.acceptAnyAddress = cfg.AcceptAnyAddress
+	return s, nil
 }
 
 // newP2PSyncer returns a syncer that listens on listenAddress once Start is
@@ -314,6 +329,8 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		newPeerLog:      rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
 		lostPeerLog:     rate.Sometimes{First: maxPeers, Interval: errorLogPeriod},
 		peerLimitLog:    rate.Sometimes{Interval: errorLogPeriod},
+		refusedLog:      rate.Sometimes{Interval: errorLogPeriod},
+		addressLog:      rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
 	s.server = grpc.NewServer(
@@ -353,10 +370,45 @@ func (s *P2PSyncer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("p2p-syncer: listen on %s: %w", s.listenAddress, err)
 	}
+	if !s.acceptAnyAddress {
+		listener = peerListener{Listener: listener, syncer: s}
+	}
 	s.listener = netutil.LimitListener(listener, maxPeers)
 	go func() { _ = s.server.Serve(s.listener) }()
 	go s.maintain()
 	return nil
+}
+
+// peerListener closes each accepted connection whose remote IP is not a
+// discovered peer's. It sits inside the LimitListener and returns only peer
+// connections, so a refused connection never holds a slot of its own.
+type peerListener struct {
+	net.Listener
+	syncer *P2PSyncer
+}
+
+func (l peerListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		peers := l.syncer.peerAddrs.Load()
+		addr, _ := conn.RemoteAddr().(*net.TCPAddr)
+		if addr != nil && peers != nil {
+			if _, ok := (*peers)[addr.AddrPort().Addr().Unmap()]; ok {
+				return conn, nil
+			}
+		}
+		// Refusals before the first reconcile are expected and not logged.
+		if peers != nil {
+			l.syncer.refusedLog.Do(func() {
+				ctrl.LoggerFrom(l.syncer.ctx).Info("p2p-syncer: closed an incoming connection from an address outside the peer set; "+
+					"expected while a replica starts or is not Ready; if it persists for Ready EPP replicas, see the acceptAnyAddress parameter", "remote", conn.RemoteAddr().String())
+			})
+		}
+		_ = conn.Close()
+	}
 }
 
 func (s *P2PSyncer) TypedName() fwkplugin.TypedName {
@@ -369,8 +421,9 @@ func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {
 	s.source.Store(&source)
 }
 
-func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) string {
-	return string(key) + ":" + endpointID
+// Either component can contain a colon. Keep them separate for membership checks.
+func (s *P2PSyncer) cacheKey(key fwkdl.StateKey, endpointID string) [2]string {
+	return [2]string{string(key), endpointID}
 }
 
 func (s *P2PSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {
@@ -385,32 +438,49 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	if len(endpointIDs) == 0 {
 		return failures
 	}
-	s.registerSpec(spec, endpointIDs)
 
+	// Published bytes are immutable. Capture only the slice headers so a slow
+	// contributor or a large comparison cannot block other publishers.
 	now := time.Now()
-	values := make(map[string][]byte)
+	recent := make([][]byte, len(endpointIDs))
 	s.sendMu.Lock()
 	resends := s.resends
 	sent := s.sent[spec.StateKey]
-	for _, endpointID := range endpointIDs {
+	for i, endpointID := range endpointIDs {
+		if prev := sent[endpointID]; prev != nil && now.Sub(prev.sentAt) < s.refreshInterval {
+			recent[i] = prev.data
+		}
+	}
+	s.sendMu.Unlock()
+
+	values := make(map[string][]byte)
+	var prototype fwkdl.Cloneable
+	for i, endpointID := range endpointIDs {
 		if err := ctx.Err(); err != nil {
 			failures[endpointID] = err
 			continue
 		}
-		data, err := crossreplica.EncodeValue(spec.Read(endpointID))
+		value := spec.Read(endpointID)
+		data, err := crossreplica.EncodeValue(value)
 		if err != nil {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: encode: %w", err)
 			continue
 		}
-		if prev, ok := sent[endpointID]; ok && now.Sub(prev.sentAt) < s.refreshInterval && bytes.Equal(prev.data, data) {
+		if bytes.Equal(recent[i], data) {
 			continue
+		}
+		if prototype == nil {
+			prototype = value
 		}
 		values[endpointID] = data
 	}
-	s.sendMu.Unlock()
 
 	if len(values) == 0 {
 		return failures
+	}
+	// recordSent creates the key's sent map only after registration.
+	if sent == nil {
+		s.registerSpec(spec, prototype)
 	}
 	s.sendValues(spec.StateKey, values, failures)
 	queued := s.recordSent(spec.StateKey, values, failures, now, resends)
@@ -547,7 +617,7 @@ func (s *P2PSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID string)
 }
 
 // Delete stops publishing endpointID and tells peers to drop this replica's
-// value for it. A peer that misses the message drops the value after stateTTL.
+// value for it. A peer that misses the message drops the value at expiry.
 func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID string) error {
 	s.recvMu.Lock()
 	s.sendMu.Lock()
@@ -575,18 +645,14 @@ func (s *P2PSyncer) CheckCoordination() error {
 	return fwkdl.ErrCoordinationUnsupported
 }
 
-// registerSpec records the value type and aggregate for key, taking the type
-// from the first endpoint that has a value.
-func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, endpointIDs []string) {
+func (s *P2PSyncer) registerSpec(spec fwkdl.CrossReplicaSpec, prototype fwkdl.Cloneable) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	if _, ok := s.specs[spec.StateKey]; ok {
-		return
-	}
-	for _, endpointID := range endpointIDs {
-		if prototype := spec.Read(endpointID); prototype != nil {
-			s.specs[spec.StateKey] = &keySpec{prototype: prototype, aggregate: spec.Aggregate}
-			return
+	if s.specs[spec.StateKey] == nil {
+		s.specs[spec.StateKey] = &keySpec{
+			prototype: prototype,
+			aggregate: spec.Aggregate,
+			ttl:       max(s.stateTTL, spec.StateTTL),
 		}
 	}
 }
@@ -643,16 +709,12 @@ func (s *P2PSyncer) apply(key fwkdl.StateKey, env envelope, now time.Time) {
 		byEndpoint = make(map[string]map[string]*receivedValue)
 		s.received[key] = byEndpoint
 	}
-	s.sendMu.Lock()
-	sent := s.sent[key]
-	accepted := make(map[string][]byte, len(env.Values))
 	for endpointID, raw := range env.Values {
-		if _, ok := sent[endpointID]; ok {
-			accepted[endpointID] = raw
+		// recordSent creates even an empty snapshot. Delete removes it under
+		// recvMu, so this check stays valid until we finish the update.
+		if _, ok := s.cache.Load(s.cacheKey(key, endpointID)); !ok {
+			continue
 		}
-	}
-	s.sendMu.Unlock()
-	for endpointID, raw := range accepted {
 		byReplica := byEndpoint[endpointID]
 		rawHash := xxhash.Sum64(raw)
 		if existing := byReplica[env.Replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
@@ -737,19 +799,23 @@ func (s *P2PSyncer) maintain() {
 	}
 }
 
-// expire drops peer values not refreshed within stateTTL. A peer that stops
-// sending, whether it exited or is unreachable, stops counting stateTTL after
-// its last message.
+// Each value expires independently of peer heartbeats. A silent peer must
+// keep its slot while any of its values count toward the aggregate.
 func (s *P2PSyncer) expire(now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
+	retained := make(map[string]struct{})
 	for key, byEndpoint := range s.received {
+		ttl := s.specs[key].ttl
 		for endpointID, byReplica := range byEndpoint {
 			expired := false
 			for replica, rv := range byReplica {
-				if now.Sub(rv.receivedAt) > s.stateTTL {
+				age := now.Sub(rv.receivedAt)
+				if age > ttl {
 					delete(byReplica, replica)
 					expired = true
+				} else if age > s.stateTTL {
+					retained[replica] = struct{}{}
 				}
 			}
 			if len(byReplica) == 0 {
@@ -761,7 +827,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 		}
 	}
 	for replica, peer := range s.peers {
-		if now.Sub(peer.heardAt) > s.stateTTL {
+		if _, keep := retained[replica]; !keep && now.Sub(peer.heardAt) > s.stateTTL {
 			delete(s.peers, replica)
 			s.lostPeerLog.Do(func() {
 				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: no message from peer for stateTTL", "pod", peer.pod, "replica", replica,
@@ -774,19 +840,39 @@ func (s *P2PSyncer) expire(now time.Time) {
 // reconcileLinks opens a link to each discovered peer and closes links to
 // peers that left the peer set. Peer values are not dropped with the link: a
 // replica that leaves the set while it drains keeps sending, and its values
-// expire stateTTL after its last message.
+// expire according to each state key's TTL.
 func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	source := s.source.Load()
 	if source == nil {
 		return
 	}
 	desired := make(map[types.NamespacedName]string)
+	// Only peerListener reads peerAddrs, and Start omits it when acceptAnyAddress is set.
+	var peerAddrs map[netip.Addr]struct{}
+	if !s.acceptAnyAddress {
+		peerAddrs = make(map[netip.Addr]struct{})
+	}
 	for _, peer := range (*source).Peers() {
 		port := peer.Port
 		if port == "" {
 			port = s.port
 		}
 		desired[peer.ID] = net.JoinHostPort(peer.Address, port)
+		if s.acceptAnyAddress {
+			continue
+		}
+		addr, err := netip.ParseAddr(peer.Address)
+		if err != nil {
+			s.addressLog.Do(func() {
+				ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer address is not an IP; connections from this peer are refused",
+					"peer", peer.ID.String(), "address", peer.Address)
+			})
+			continue
+		}
+		peerAddrs[addr.Unmap()] = struct{}{}
+	}
+	if !s.acceptAnyAddress {
+		s.peerAddrs.Store(&peerAddrs)
 	}
 
 	s.linksMu.Lock()

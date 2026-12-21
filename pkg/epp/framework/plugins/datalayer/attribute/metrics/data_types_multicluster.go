@@ -72,3 +72,11 @@ type MultiClusterFlowControl map[int]FlowControlBand
 func (m MultiClusterFlowControl) Clone() fwkdl.Cloneable {
 	return MultiClusterFlowControl(maps.Clone(map[int]FlowControlBand(m)))
 }
+
+// MultiClusterNoReadyEndpoints reports whether a cluster endpoint's pool reports zero ready pods.
+// Its pool aggregates then read 0 and say nothing about load, so the multicluster scorers leave it
+// unscored. An unset or unreported (-1) count is not zero.
+func MultiClusterNoReadyEndpoints(attrs fwkdl.AttributeMap) bool {
+	ready, ok := ReadScalarMetricValue(attrs, MultiClusterReadyEndpointsDataKey)
+	return ok && ready == 0
+}

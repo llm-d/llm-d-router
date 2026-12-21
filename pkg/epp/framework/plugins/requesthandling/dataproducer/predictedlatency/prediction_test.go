@@ -57,6 +57,8 @@ func TestValidatePrediction_StreamingMode(t *testing.T) {
 		wantTPOTOk      bool
 		wantValid       bool
 		wantHeadroomPos bool // headroom > 0
+		// wantHeadrooms, when set, is the exact {ttftHeadroom, tpotHeadroom}.
+		wantHeadrooms *[2]float64
 	}{
 		{
 			name:            "both within SLO",
@@ -97,6 +99,53 @@ func TestValidatePrediction_StreamingMode(t *testing.T) {
 			wantValid:       false,
 			wantHeadroomPos: false,
 		},
+		{
+			name:          "TTFT SLO only, TTFT within it",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 999},
+			ttftSLO:       100,
+			wantTTFTOk:    true,
+			wantTPOTOk:    true,
+			wantValid:     true,
+			wantHeadrooms: &[2]float64{50, 0},
+		},
+		{
+			name:          "TTFT SLO only, TTFT exceeds it",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 150, TPOT: 20},
+			ttftSLO:       100,
+			wantTTFTOk:    false,
+			wantTPOTOk:    true,
+			wantValid:     false,
+			wantHeadrooms: &[2]float64{-50, 0},
+		},
+		{
+			name:          "TTFT SLO only, within the TPOT SLO of the running requests",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 15},
+			ttftSLO:       100,
+			podMinTPOTSLO: 20,
+			wantTTFTOk:    true,
+			wantTPOTOk:    true,
+			wantValid:     true,
+			wantHeadrooms: &[2]float64{50, 5},
+		},
+		{
+			name:          "TTFT SLO only, exceeds the TPOT SLO of the running requests",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 25},
+			ttftSLO:       100,
+			podMinTPOTSLO: 20,
+			wantTTFTOk:    true,
+			wantTPOTOk:    false,
+			wantValid:     false,
+			wantHeadrooms: &[2]float64{50, -5},
+		},
+		{
+			name:          "no SLO keeps headroom = 0 - predicted",
+			pred:          &latencypredictor.PredictionResponse{TTFT: 50, TPOT: 20},
+			podMinTPOTSLO: 30,
+			wantTTFTOk:    false,
+			wantTPOTOk:    false,
+			wantValid:     false,
+			wantHeadrooms: &[2]float64{-50, -20},
+		},
 	}
 
 	for _, tt := range tests {
@@ -111,6 +160,9 @@ func TestValidatePrediction_StreamingMode(t *testing.T) {
 			assert.Equal(t, tt.wantValid, valid, "isValid")
 			if tt.wantTTFTOk {
 				assert.Greater(t, ttftHeadroom, 0.0, "ttftHeadroom should be positive when TTFT valid")
+			}
+			if tt.wantHeadrooms != nil {
+				assert.Equal(t, *tt.wantHeadrooms, [2]float64{ttftHeadroom, headroom}, "{ttftHeadroom, tpotHeadroom}")
 			}
 			if tt.wantHeadroomPos {
 				assert.Greater(t, headroom, 0.0, "headroom should be positive")
@@ -232,4 +284,30 @@ func TestUpdateRequestContextWithPredictions(t *testing.T) {
 	assert.Len(t, ctx.predictionsForScheduling, 2)
 	assert.Equal(t, 50.0, ctx.predictionsForScheduling["pod1"].TTFT)
 	assert.Equal(t, 80.0, ctx.predictionsForScheduling["pod2"].TTFT)
+}
+
+// TestServesDecode verifies that the endpoints judged on TPOT alone for a TPOT-only request are
+// the ones decode-filter keeps.
+func TestServesDecode(t *testing.T) {
+	tests := []struct {
+		name      string
+		roleLabel string
+		labels    map[string]string
+		want      bool
+	}{
+		{name: "role label not configured", labels: map[string]string{"role": bylabel.RolePrefill}, want: true},
+		{name: "no role label", roleLabel: "role", want: true},
+		{name: "empty role", roleLabel: "role", labels: map[string]string{"role": ""}, want: false},
+		{name: "decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleDecode}, want: true},
+		{name: "prefill-decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RolePrefillDecode}, want: true},
+		{name: "encode-prefill-decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncodePrefillDecode}, want: true},
+		{name: "prefill", roleLabel: "role", labels: map[string]string{"role": bylabel.RolePrefill}, want: false},
+		{name: "encode-prefill", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncodePrefill}, want: false},
+		{name: "encode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncode}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, servesDecode(tt.roleLabel, createTestEndpointWithLabels("ep", 0.1, 0, 0, tt.labels)))
+		})
+	}
 }

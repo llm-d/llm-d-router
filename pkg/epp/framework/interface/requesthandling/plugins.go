@@ -101,11 +101,13 @@ type Screener interface {
 // the failure to the intended HTTP status; any other error type is reported to the client
 // as an Internal error.
 //
-// Every registered plugin runs even when a peer has already failed the request, so any
-// side effect published here outlives the failure. Plugins must ensure such state is
-// cleaned up by HandleResponseBody, which the director invokes on abort for every
-// request that picked a pod but never marked the response complete. Otherwise the
-// plugin must not have side effects at this extension point.
+// Every registered plugin runs even when a peer has already failed the request.
+// Plugins must ensure side effects are cleaned up on abort by the end of
+// HandleResponseBody, which the handler forces for incomplete requests that
+// picked a pod. Otherwise the plugin must not have side effects at this
+// extension point. A plugin whose PreRequest side effects outlive a later
+// rejection must undo them in RequestAbandoned, which runs before the forced
+// end of stream.
 type PreRequest interface {
 	plugin.Plugin
 	PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error
@@ -144,6 +146,17 @@ type ResponseBodyProcessor interface {
 	ResponseBody(ctx context.Context, request *fwksched.InferenceRequest, response *Response, targetEndpoint *datalayer.EndpointMetadata)
 }
 
+// ResponseBodyEndOfStreamOnly is an optional capability interface a
+// ResponseBodyProcessor may implement to declare that it only acts on
+// EndOfStream callbacks. When every registered ResponseBodyProcessor returns
+// true, the director skips creating the per-request async queue and goroutine
+// on intermediate chunks and invokes plugins synchronously at EndOfStream.
+// The return value is evaluated at plugin registration time and must remain
+// constant for the lifetime of the plugin.
+type ResponseBodyEndOfStreamOnly interface {
+	ResponseBodyEndOfStreamOnly() bool
+}
+
 // DataProducer is implemented by data producers which produce data from different sources.
 // Produce is called by the director before scheduling requests, in the phase
 // the producer is assigned to; see DataProducerPhase.
@@ -176,17 +189,14 @@ type TimeoutAwareProducer interface {
 }
 
 // RequestAbandoned is an optional interface for DataProducer and
-// RequestHeaderProcessor implementations that keep per-request state between
-// RequestHeader or Produce and PreRequest. The Director calls it when a request
-// leaves HandleRequest after RequestHeader without reaching PreRequest,
-// including a flow-control rejection, so the plugin can release that state
-// immediately instead of waiting for the staleness janitor. A request that
-// reaches PreRequest has been dispatched, and its end of stream, which the
-// handler forces when the stream ends early, is where the state is released.
+// RequestHeaderProcessor implementations that keep per-request state.
+// The director calls it when HandleRequest exits during or after RequestHeader
+// without successfully completing prepareRequest. This includes flow-control
+// rejections and failures after PreRequest plugins ran. If a target pod was
+// selected, the handler still forces end-of-stream processing after abandonment.
 type RequestAbandoned interface {
-	// RequestAbandoned releases any per-request state written by RequestHeader or
-	// Produce for the given request. It must be safe to call when no state exists,
-	// and may be called more than once for a request.
+	// RequestAbandoned releases state for an undispatched request. It must be
+	// safe to call more than once and when no state exists.
 	RequestAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
 }
 
@@ -212,6 +222,13 @@ type Admitter interface {
 type RequestHeaderProcessor interface {
 	plugin.Plugin
 	RequestHeader(ctx context.Context, request *fwksched.InferenceRequest) error
+}
+
+// PriorityDeclarer is implemented by a plugin that produces PriorityKey from a fixed set of
+// priorities known when the configuration loads. Flow control provisions a priority band for each
+// declared priority at startup and keeps it for the life of the registry.
+type PriorityDeclarer interface {
+	DeclaredPriorities() []int
 }
 
 // RequestLine identifies a request before any endpoint has been selected. It carries what

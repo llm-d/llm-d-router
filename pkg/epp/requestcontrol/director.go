@@ -28,6 +28,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -38,7 +39,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
-	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
@@ -71,9 +71,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
 const (
@@ -213,7 +213,7 @@ type Director struct {
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
-func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *handlers.RequestContext) *apixv1.InferenceObjective {
+func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestContext) *apixv1.InferenceObjective {
 	infObjective := d.datastore.ObjectiveGet(reqCtx.ObjectiveKey)
 	if infObjective == nil {
 		log.FromContext(ctx).V(logutil.VERBOSE).Info("No associated InferenceObjective found, using default", "objectiveKey", reqCtx.ObjectiveKey)
@@ -234,7 +234,7 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *handlers.R
 
 // HandleRequest orchestrates the request lifecycle.
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
-func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *handlers.RequestContext, err error) {
+func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
 	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
@@ -315,10 +315,10 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 
 	// Producers may hold per-request state between RequestHeader or Produce and
 	// PreRequest, where they normally release it. Release it here for every path
-	// that leaves HandleRequest without reaching PreRequest: a RequestHeader
-	// error, a flow-control rejection, no endpoint candidates, screeners
-	// eliminating every candidate, an Admitter denial, a scheduler error, or a
-	// prepareRequest failure.
+	// that leaves HandleRequest before prepareRequest succeeds, including a
+	// RequestHeader error, a flow-control rejection, no endpoint candidates,
+	// screeners eliminating every candidate, an Admitter denial, a scheduler
+	// error, or a prepareRequest failure even after PreRequest plugins ran.
 	reachedPreRequest := false
 	defer func() {
 		if !reachedPreRequest {
@@ -534,21 +534,36 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	if err := d.priorityRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
+	if err := d.dataParallelRankRewriteIfNeeded(reqCtx, inferenceRequestBody); err != nil {
+		return reqCtx, err
+	}
 	if err := d.repackage(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 	return reqCtx, nil
 }
 
+// callerTrusted reports whether the request bypasses body-field and protected
+// routing-header sanitization without HMAC verification. Requests marked with
+// x-llm-d-unsanitized-body: true are never trusted.
+func (d *Director) callerTrusted(reqCtx *RequestContext) bool {
+	if !reqCtx.TrustedCaller &&
+		d.requestControlPlugins.BodyFieldsSanitizationPolicy() != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		return false
+	}
+	return !hasUnsanitizedBodyHeader(reqCtx.Request.Headers)
+}
+
 // sanitizeClientFields removes request fields that only a trusted caller may
 // set, before token-producer or PreRequest plugins run. An EPP behind a
-// Coordinator preserves Coordinator-written fields when
-// requestHandler.trustedCallerAuth verifies x-llm-d-trusted-caller-auth, while
-// keeping sanitization active for direct clients. Alternatively,
+// Coordinator preserves Coordinator-written fields when the transport adapter
+// sets RequestContext.TrustedCaller or when requestHandler.trustedCallerAuth
+// verifies x-llm-d-trusted-caller-auth, while keeping sanitization active for
+// untrusted callers. Alternatively,
 // requestHandler.bodyFieldsSanitizationPolicy: trustCaller disables
-// sanitization globally when clients cannot reach the EPP directly. Under both
-// modes, requests marked with x-llm-d-unsanitized-body: true (passthrough) are
-// always sanitized.
+// sanitization globally when clients cannot reach the EPP directly. Under all
+// three modes, requests marked with x-llm-d-unsanitized-body: true (passthrough)
+// are always sanitized.
 //
 // On external text routes it strips the client-supplied prompt-token,
 // fingerprint, KV-transfer, and EC-transfer fields, or rejects the request
@@ -561,12 +576,12 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 // kv.ec_transfer_params_json, and kv_hints on vllm.Inference, and bootstrap_host,
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
-func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
-	headers := reqCtx.Request.Headers
-	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
-	if policy == reqcommon.BodyFieldsSanitizationPolicyTrustCaller && !hasUnsanitizedBodyHeader(headers) {
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+	if d.callerTrusted(reqCtx) {
 		return nil
 	}
+	headers := reqCtx.Request.Headers
+	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	route, ok := externalTextRouteName(body)
 	if !ok {
 		return d.dropTransferParams(ctx, reqCtx, body)
@@ -596,12 +611,12 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *handlers.Re
 	return nil
 }
 
-func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *handlers.RequestContext) {
-	headers := reqCtx.Request.Headers
-	unsanitized := hasUnsanitizedBodyHeader(headers)
-	if !unsanitized && d.requestControlPlugins.BodyFieldsSanitizationPolicy() == reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext) {
+	if d.callerTrusted(reqCtx) {
 		return
 	}
+	headers := reqCtx.Request.Headers
+	unsanitized := hasUnsanitizedBodyHeader(headers)
 
 	var verified url.Values
 	auth := d.requestControlPlugins.TrustedCallerAuth()
@@ -660,7 +675,7 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *handlers.
 // profile and unmodified wire body when trustedCallerAuth is configured and the
 // caller did not mark the body as unsanitized passthrough traffic. It runs only
 // after protected fields are detected so clean client requests pay no HMAC cost.
-func (d *Director) verifyTrustedCaller(reqCtx *handlers.RequestContext) (bool, error) {
+func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
 	auth := d.requestControlPlugins.TrustedCallerAuth()
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
@@ -815,7 +830,7 @@ type httpBodyCarrier interface {
 // the director strips fields from a PayloadMap only. It therefore rejects the
 // request under both strip and reject unless the request carries a valid
 // trusted caller signature.
-func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *handlers.RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {
 		return nil
@@ -884,7 +899,7 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator. A payload that is not a
 // map goes to the parser when it implements TransferFieldsDropper.
-func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
 	if body == nil || body.RenderRequest {
 		return nil
 	}
@@ -911,7 +926,7 @@ func (d *Director) dropTransferParams(ctx context.Context, reqCtx *handlers.Requ
 
 // dropWireTransferFields removes the client's transfer fields from a native
 // gRPC generate request through the parser that owns its wire format.
-func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *handlers.RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
 	dropper, ok := reqCtx.Parser.(fwkrh.TransferFieldsDropper)
 	if !ok {
 		return nil
@@ -978,7 +993,7 @@ func boundFairnessID(id string) string {
 // modelRewriteIfNeeded rewrites the model name in the payload when the resolved target
 // differs from the model the parser read out of the body, marking the body Mutated so
 // repackage can skip re-marshaling when nothing changed.
-func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
 	if reqCtx.TargetModelName == "" {
 		reqCtx.TargetModelName = reqCtx.IncomingModelName
 	}
@@ -1019,7 +1034,7 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *handlers.Re
 // streamUsageRequestIfNeeded asks for usage in a streamed response whose client
 // did not ask for it, when requestHandler.requestStreamUsage is enabled, and
 // marks the request so the usage-only frame is removed from the response.
-func (d *Director) streamUsageRequestIfNeeded(reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) {
+func (d *Director) streamUsageRequestIfNeeded(reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) {
 	if !d.requestControlPlugins.requestStreamUsage {
 		return
 	}
@@ -1040,13 +1055,17 @@ func (d *Director) streamUsageRequestIfNeeded(reqCtx *handlers.RequestContext, i
 	reqCtx.StreamUsageRequested = true
 }
 
-func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
 	logger := log.FromContext(ctx)
 	// Priority propagation is an explicit opt-in policy; when disabled the request
 	// body is forwarded unchanged.
 	if !d.requestControlPlugins.propagatePriority {
 		return nil
 	}
+	// EPP owns priority here. vLLM reads this header ahead of the body field,
+	// so a client copy would override it, including on routes where the parser
+	// leaves the body unchanged.
+	delete(reqCtx.Request.Headers, requtil.VllmPriorityHeader)
 	rewriter, ok := reqCtx.Parser.(fwkrh.PriorityRewriter)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("parser does not implement PriorityRewriter, skipping priority rewrite")
@@ -1072,10 +1091,37 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *handlers
 	return nil
 }
 
+// dataParallelRankRewriteIfNeeded writes the rank of a data-parallel rank
+// endpoint into a body whose model server reads the rank only from the body.
+// The P/D sidecar sets the rank on each leg itself, so a request through its
+// prefill or encode stage is not rewritten.
+func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+	if reqCtx.TargetPod == nil || !reqCtx.TargetPod.RankByHeader || sidecarRouted(reqCtx.Request.Headers) {
+		return nil
+	}
+	rewriter, ok := reqCtx.Parser.(fwkrh.DataParallelRankRewriter)
+	if !ok {
+		return nil
+	}
+	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		return nil
+	}
+	rewritten, mutated, err := rewriter.RewriteDataParallelRank(payload, reqCtx.TargetPod.RankIndex)
+	if err != nil {
+		return err
+	}
+	if mutated {
+		inferenceRequestBody.Payload = rewritten
+		inferenceRequestBody.Mutated = true
+	}
+	return nil
+}
+
 // repackage re-serializes the request body when inferenceRequestBody was mutated since
 // parsing (see InferenceRequestBody.Mutated), skipping the marshal otherwise so the
 // originally received bytes are forwarded unchanged.
-func (d *Director) repackage(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+func (d *Director) repackage(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
 	if !inferenceRequestBody.Mutated {
 		reqCtx.RequestSize = len(reqCtx.Request.RawBody)
 		return nil
@@ -1096,7 +1142,7 @@ func (d *Director) repackage(ctx context.Context, reqCtx *handlers.RequestContex
 	return nil
 }
 
-func (d *Director) applyWeightedModelRewrite(ctx context.Context, reqCtx *handlers.RequestContext) {
+func (d *Director) applyWeightedModelRewrite(ctx context.Context, reqCtx *RequestContext) {
 	rewriteRule, modelRewriteName := d.datastore.ModelRewriteGet(reqCtx.IncomingModelName)
 	if rewriteRule == nil {
 		return
@@ -1202,7 +1248,7 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
 // for allowing plugging customized logic based on the scheduling result.
-func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestContext, result *fwksched.SchedulingResult) (*handlers.RequestContext, error) {
+func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, result *fwksched.SchedulingResult) (*RequestContext, error) {
 	logger := log.FromContext(ctx)
 	if result == nil || len(result.ProfileResults) == 0 {
 		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: "results must be greater than zero"}
@@ -1310,7 +1356,17 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 				}
 			}
 		}
-		reqCtx.Request.Headers[routing.DataParallelRankHeader] = strconv.Itoa(reqCtx.TargetPod.RankIndex)
+		rank := strconv.Itoa(reqCtx.TargetPod.RankIndex)
+		reqCtx.Request.Headers[routing.DataParallelRankHeader] = rank
+		// SGLang's native /generate reads only the override, not
+		// x-data-parallel-rank. The P/D sidecar writes the rank into each leg's
+		// body, and a sidecar that copies the override onto the prefill request
+		// would send it the decode rank.
+		if sidecarRouted(reqCtx.Request.Headers) {
+			delete(reqCtx.Request.Headers, reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
+		} else {
+			reqCtx.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
+		}
 	}
 
 	// Default-deny for "Prefer: if-available" when no PreRequest plugin
@@ -1326,13 +1382,13 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 		}
 		if decision == fwkrh.ConditionalDecodeMiss {
 			// An answered request is not forwarded, so it is not tracked for eviction.
-			reqCtx.AnswerStatus = envoyTypePb.StatusCode_NoContent
-			reqCtx.AnswerReason = handlers.AnswerReasonCacheMiss
+			reqCtx.AnswerStatus = http.StatusNoContent
+			reqCtx.AnswerReason = AnswerReasonCacheMiss
 			return reqCtx, nil
 		}
 	}
 
-	if d.requestEvictor != nil {
+	if d.requestEvictor != nil && !reqCtx.SkipResponseProcessing {
 		// A tracking failure only costs evictability, so the request still proceeds.
 		if err := d.requestEvictor.PreRequest(ctx, reqCtx.SchedulingRequest, result); err != nil {
 			log.FromContext(ctx).Error(err, "Failed to track request for in-flight eviction")
@@ -1340,6 +1396,21 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 	}
 
 	return reqCtx, nil
+}
+
+// sidecarStageHeaders are the headers that send a request through the P/D
+// sidecar's prefill or encode stage.
+var sidecarStageHeaders = routing.HeaderNames(routing.PrefillEndpointHeader, routing.EncoderEndpointsHeader)
+
+// sidecarRouted reports whether headers send the request through the P/D
+// sidecar's prefill or encode stage.
+func sidecarRouted(headers map[string]string) bool {
+	for _, name := range sidecarStageHeaders {
+		if headers[name] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // SetRequestEvictor wires the in-flight eviction tracker into the request lifecycle.
@@ -1358,7 +1429,7 @@ func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.E
 }
 
 // HandleResponseHeader is called when the response headers are received.
-func (d *Director) HandleResponseHeader(ctx context.Context, reqCtx *handlers.RequestContext) *handlers.RequestContext {
+func (d *Director) HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext {
 	if len(d.requestControlPlugins.responseReceivedPlugins) == 0 {
 		return reqCtx
 	}
@@ -1381,7 +1452,7 @@ func (d *Director) HandleResponseHeader(ctx context.Context, reqCtx *handlers.Re
 // chunk ordering. For the final chunk (endOfStream=true), the queue is drained first, then
 // plugins run synchronously because they may produce DynamicMetadata that must be attached
 // to the ext_proc response sent back to Envoy.
-func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.RequestContext, endOfStream bool) *handlers.RequestContext {
+func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
 	// Resolved once so every end-of-stream Response carries the same cause.
 	var cause fwkrh.TerminationCause
 	if endOfStream {
@@ -1393,8 +1464,8 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	// The eviction tracker must observe stream termination even when no streaming plugins are
 	// registered, so this runs before the early return below. It does not track an answered
-	// request.
-	if endOfStream && d.requestEvictor != nil && !reqCtx.HasAnswer() {
+	// or skipped-response request.
+	if endOfStream && d.requestEvictor != nil && !reqCtx.HasAnswer() && !reqCtx.SkipResponseProcessing {
 		d.requestEvictor.ResponseBody(ctx, reqCtx.SchedulingRequest, &fwkrh.Response{
 			RequestID:        reqCtx.Request.ID,
 			EndOfStream:      true,
@@ -1408,7 +1479,11 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 
 	startOfStream := !reqCtx.ResponseBodyStarted
 	reqCtx.ResponseBodyStarted = true
+	if !endOfStream && len(d.requestControlPlugins.perChunkResponseStreamingIdx) == 0 {
+		return reqCtx
+	}
 	response := &fwkrh.Response{
+		BatchPrefill:   reqCtx.TakeBatchPrefillProgress(endOfStream),
 		RequestID:      reqCtx.Request.ID,
 		Headers:        reqCtx.Response.Headers,
 		ReqMetadata:    reqCtx.Request.Metadata,
@@ -1429,11 +1504,14 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 		// Drain the async queue: close the channel and wait for the goroutine to finish
 		// processing all previously queued chunks before running the final chunk synchronously.
 		var plugins []scopedResponseStreamingPlugin
-		if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
-			q := val.(*responseBodyQueue)
-			q.closeAndWait()
-			plugins = q.plugins
-		} else {
+		if len(d.requestControlPlugins.perChunkResponseStreamingIdx) > 0 {
+			if val, ok := d.responseBodyQueues.LoadAndDelete(reqCtx); ok {
+				q := val.(*responseBodyQueue)
+				q.closeAndWait()
+				plugins = q.plugins
+			}
+		}
+		if plugins == nil {
 			plugins = d.scopeResponseStreamingPlugins(ctx, reqCtx.SchedulingRequest)
 		}
 		// A gRPC response's final status arrives in trailers, after the headers
@@ -1479,7 +1557,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *handlers.Requ
 	return reqCtx
 }
 
-func (d *Director) loadOrCreateResponseBodyQueue(ctx context.Context, reqCtx *handlers.RequestContext) *responseBodyQueue {
+func (d *Director) loadOrCreateResponseBodyQueue(ctx context.Context, reqCtx *RequestContext) *responseBodyQueue {
 	if val, ok := d.responseBodyQueues.Load(reqCtx); ok {
 		return val.(*responseBodyQueue)
 	}
@@ -1803,18 +1881,30 @@ func (d *Director) scopeResponseStreamingPlugins(ctx context.Context, request *f
 func (d *Director) runResponseBodyPlugins(ctx context.Context, scoped []scopedResponseStreamingPlugin, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	loggerTrace := log.FromContext(ctx).V(logutil.TRACE)
 	traceEnabled := loggerTrace.Enabled()
+	if !response.EndOfStream {
+		for _, i := range d.requestControlPlugins.perChunkResponseStreamingIdx {
+			d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, d.requestControlPlugins.responseStreamingPlugins[i], scoped[i], response, targetEndpoint)
+		}
+		return
+	}
 	for i, plugin := range d.requestControlPlugins.responseStreamingPlugins {
-		var name fwkplugin.TypedName
-		if traceEnabled {
-			name = plugin.TypedName()
-			loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
-		}
-		before := time.Now()
-		plugin.ResponseBody(ctx, scoped[i].request, response, targetEndpoint)
-		scoped[i].latencyObserver.Observe(time.Since(before).Seconds())
-		if traceEnabled {
-			loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
-		}
+		d.runResponseBodyPlugin(ctx, loggerTrace, traceEnabled, plugin, scoped[i], response, targetEndpoint)
+	}
+}
+
+func (d *Director) runResponseBodyPlugin(ctx context.Context, loggerTrace logr.Logger, traceEnabled bool,
+	plugin fwkrh.ResponseBodyProcessor, scoped scopedResponseStreamingPlugin,
+	response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+	var name fwkplugin.TypedName
+	if traceEnabled {
+		name = plugin.TypedName()
+		loggerTrace.Info("Running ResponseStreaming plugin", "plugin", name)
+	}
+	before := time.Now()
+	plugin.ResponseBody(ctx, scoped.request, response, targetEndpoint)
+	scoped.latencyObserver.Observe(time.Since(before).Seconds())
+	if traceEnabled {
+		loggerTrace.Info("Completed running ResponseStreaming plugin successfully", "plugin", name)
 	}
 }
 

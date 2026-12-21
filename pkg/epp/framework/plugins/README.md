@@ -4,7 +4,7 @@ This directory contains the available plugins. For detailed information on indiv
 
 ## Plugin Stability Levels
 
-Every plugin in `llm-d-router` is assigned a **Stability Level** upon registration (`cmd/epp/runner/runner.go` is the single source of truth for in-tree plugin stability):
+Every plugin in `llm-d-router` has a **Stability Level** assigned at registration (`engine.RegisterInTreePlugins` in `pkg/epp/engine/plugins.go` is the single source of truth for in-tree plugin stability):
 
 | Stability Level | Lifecycle & Backwards Compatibility Guarantees | Command Line Flag Requirement |
 |---|---|---|

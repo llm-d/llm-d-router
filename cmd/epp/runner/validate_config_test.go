@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -87,13 +88,18 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: ` + ref + "\n"
 	}
 
-	kubernetesDiscoveryConfig := editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
-		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
-			"\n- type: approx-prefix-cache-producer") + `dataLayer:
-  discovery:
-    endpoints:
-      pluginRef: slices
-`
+	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
+
+	evictionConfig := func(enableFlowControlGate bool) string {
+		var sb strings.Builder
+		if enableFlowControlGate {
+			sb.WriteString(editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n"))
+		} else {
+			sb.WriteString(validateConfigBase)
+		}
+		sb.WriteString("flowControl:\n  enableEviction: true\n")
+		return sb.String()
+	}
 
 	tests := []struct {
 		name                string
@@ -180,8 +186,65 @@ func TestValidateConfig(t *testing.T) {
 			// A Kubernetes-backed discovery plugin runs under the controller
 			// manager, so validation accepts it without pool-name.
 			name:       "kubernetes_backed_discovery_plugin",
-			configText: kubernetesDiscoveryConfig,
+			configText: k8sDiscoveryConfig,
 			allowAlpha: true,
+		},
+		{
+			name:       "eviction_enabled_without_allow_experimental_plugins",
+			configText: evictionConfig(true),
+			poolName:   "epp",
+			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
+		{
+			name:       "eviction_enabled_with_allow_experimental_plugins",
+			configText: evictionConfig(true),
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name:       "eviction_enabled_with_flow_control_gate_off",
+			configText: evictionConfig(false),
+			poolName:   "epp",
+		},
+		{
+			name: "eviction_enabled_with_colliding_user_plugin_name",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: sheddable-eviction-filter
+  type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: sheddable-eviction-filter
+flowControl:
+  enableEviction: true
+`,
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name: "eviction_enabled_with_colliding_user_plugin_name_without_flag",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- name: sheddable-eviction-filter
+  type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: sheddable-eviction-filter
+flowControl:
+  enableEviction: true
+`,
+			poolName: "epp",
+			wantErr:  "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
 		},
 	}
 
@@ -222,15 +285,29 @@ func TestValidateConfig(t *testing.T) {
 // into the exit code: a nil error exits 0 and any error exits 1.
 func TestRunValidateConfig(t *testing.T) {
 	tests := []struct {
-		name       string
-		configText string
-		args       []string
-		wantErr    string
+		name         string
+		configText   string
+		fileRevision string
+		args         []string
+		wantErr      string
 	}{
 		{
 			name:       "valid config",
 			configText: validateConfigBase,
 			args:       []string{"--pool-name=epp"},
+		},
+		{
+			name:         "matching_startup_revision",
+			configText:   validateConfigBase,
+			fileRevision: "expected",
+			args:         []string{"--pool-name=epp", "--watch-config-file"},
+		},
+		{
+			name:         "stale_startup_revision",
+			configText:   validateConfigBase,
+			fileRevision: "stale",
+			args:         []string{"--pool-name=epp", "--watch-config-file"},
+			wantErr:      `expected startup config revision "expected", found revision "stale"`,
 		},
 		{
 			name:       "invalid config",
@@ -243,6 +320,22 @@ func TestRunValidateConfig(t *testing.T) {
 			configText: validateConfigBase,
 			wantErr:    "either pool-name or endpoint-selector must be set",
 		},
+		{
+			name:       "endpointslice_discovery_with_leader_election_without_pool_name",
+			configText: kubernetesDiscoveryConfig(t),
+			args:       []string{"--allow-experimental-plugins", "--ha-enable-leader-election"},
+		},
+		{
+			name:       "eviction_enabled_without_allow_experimental_plugins",
+			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
+			args:       []string{"--pool-name=epp"},
+			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
+		},
+		{
+			name:       "eviction_enabled_with_allow_experimental_plugins",
+			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
+			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -251,10 +344,22 @@ func TestRunValidateConfig(t *testing.T) {
 			// gets its own arguments and a fresh flag set.
 			origArgs, origFlags := os.Args, pflag.CommandLine
 			t.Cleanup(func() { os.Args, pflag.CommandLine = origArgs, origFlags })
-			os.Args = append([]string{"epp", "--validate-config", "--tracing=false", "--config-text=" + tc.configText}, tc.args...)
+			ctx := t.Context()
+			configArg := "--config-text=" + tc.configText
+			if tc.fileRevision != "" {
+				t.Setenv("EPP_STARTUP_CONFIG_REVISION", "expected")
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				config := "# llm-d-startup-config-revision: " + tc.fileRevision + "\n" + tc.configText
+				require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+				configArg = "--config-file=" + path
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+			}
+			os.Args = append([]string{"epp", "--validate-config", "--tracing=false", configArg}, tc.args...)
 			pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
 
-			err := NewRunner().Run(context.Background())
+			err := NewRunner().Run(ctx)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -285,6 +390,18 @@ func TestRunValidateConfigP2PSyncerPortInUse(t *testing.T) {
 	pflag.CommandLine = pflag.NewFlagSet("epp", pflag.ContinueOnError)
 
 	require.NoError(t, NewRunner().Run(context.Background()))
+}
+
+// kubernetesDiscoveryConfig returns a valid config using endpointslice-discovery.
+func kubernetesDiscoveryConfig(t *testing.T) string {
+	t.Helper()
+	return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+		"plugins:\n- name: slices\n  type: endpointslice-discovery\n  parameters:\n    namespace: default\n    selector: kubernetes.io/service-name=model-server\n    portName: http"+
+			"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: slices
+`
 }
 
 // editBase replaces old in validateConfigBase, which must contain it exactly once.

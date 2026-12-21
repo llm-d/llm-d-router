@@ -20,10 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 
@@ -35,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -101,9 +104,41 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logger.V(logutil.DEFAULT).Info("replaced invalid client request ID", "rejectedLength", len(clientRequestID))
 	}
 	logger.V(logutil.DEFAULT).Info("received request", "method", r.Method, "path", r.URL.Path)
+	// Clean the path as Envoy's merge_slashes, normalize_path and
+	// path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT do, before the
+	// allowlist and EPP see it, so the forwarded path does not depend on a
+	// gateway doing the same. EscapedPath encodes a literal backslash as %5C, so
+	// it counts as an encoded separator. An HTTP path with one is never
+	// forwarded: the client is redirected to the decoded, cleaned path, and the
+	// follow-up request takes it through the allowlist. The target is cleaned
+	// here because http.Redirect treats a leading "//" as a scheme-relative URL
+	// to another host. gRPC clients do not follow redirects, so a gRPC path
+	// with one is checked as sent and the method allowlist rejects it.
+	if hasEncodedSeparator(r.URL.EscapedPath()) {
+		if !isGRPCRequest(r) {
+			target := url.URL{Path: cleanPassthroughPath(strings.ReplaceAll(r.URL.Path, `\`, "/")), RawQuery: r.URL.RawQuery}
+			logger.V(logutil.DEFAULT).Info("redirected encoded path separator", "location", target.String())
+			http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
+			return
+		}
+	} else if c := cleanPassthroughPath(r.URL.Path); c != r.URL.Path || (r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path) {
+		// Go sets RawPath equal to Path for unescaped !, ', (, and ). When
+		// RawPath is empty, EscapedPath encodes them and fails the literal
+		// allowlist. Paths that mix those characters with percent-escapes
+		// (such as /v1/items(42)%41) have RawPath != Path, so withPath clears
+		// RawPath and the allowlist returns 403.
+		rawMatchesPath := r.URL.RawPath != "" && r.URL.RawPath == r.URL.Path
+		r = withPath(r, c)
+		// Restore RawPath only when those four characters remain. EscapedPath
+		// encodes no other allowlisted character, and strings.ContainsAny
+		// avoids allocating an escaped string.
+		if rawMatchesPath && strings.ContainsAny(c, "!'()") {
+			r.URL.RawPath = c
+		}
+	}
 
 	if isGRPCRequest(r) {
-		if !h.grpcMethods.Allows(r.URL.Path) {
+		if !h.grpcMethods.Allows(r.URL.EscapedPath()) {
 			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
 			return
@@ -119,6 +154,30 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 
+// cleanPassthroughPath merges repeated slashes and resolves dot segments, and
+// keeps a trailing slash, which the gateway normalization also keeps.
+func cleanPassthroughPath(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		return p
+	}
+	c := path.Clean(p)
+	if c != "/" && strings.HasSuffix(p, "/") {
+		if c == p[:len(p)-1] {
+			return p
+		}
+		c += "/"
+	}
+	return c
+}
+
+func hasEncodedSeparator(escapedPath string) bool {
+	if strings.IndexByte(escapedPath, '%') < 0 {
+		return false
+	}
+	p := strings.ToUpper(escapedPath)
+	return strings.Contains(p, "%2F") || strings.Contains(p, "%5C")
+}
+
 var forwardedHeaderKeys = []struct {
 	canonical string
 	lower     string
@@ -127,6 +186,18 @@ var forwardedHeaderKeys = []struct {
 	{canonical: "X-Forwarded-Host", lower: "x-forwarded-host"},
 	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
 }
+
+// trailersOnlyResponse carries a trailers-only gRPC response from
+// ModifyResponse to ErrorHandler. Such a response holds grpc-status in its
+// header block and ends there. ReverseProxy flushes the header block as soon
+// as it starts to copy the body, so the block can leave without END_STREAM,
+// and a gRPC client then reports INTERNAL in place of the status.
+// ErrorHandler writes the block and returns, which ends the stream with it.
+type trailersOnlyResponse struct {
+	resp *http.Response
+}
+
+func (*trailersOnlyResponse) Error() string { return "trailers-only gRPC response" }
 
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound URL to the gateway address, strips the
@@ -171,6 +242,9 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
 			pr.Out.Header.Set(reqcommon.EPPProfileHeaderKey, gateway.PhaseDecode)
 			if markUnsanitizedBody {
+				if !isGRPCRequest(pr.In) {
+					pr.Out.Header.Del(routing.DataParallelRankHeader)
+				}
 				pr.Out.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "true")
 			}
 		},
@@ -179,6 +253,11 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			if grpcframe.IsContentType(resp.Header.Get(reqcommon.HeaderContentType)) {
+				if _, ok := grpcframe.Status(resp.Header); ok {
+					return &trailersOnlyResponse{resp: resp}
+				}
+			}
 			if isOpenAIPassthroughPath(clientPath) {
 				return gateway.CheckServerErrorBody(resp)
 			}
@@ -188,6 +267,12 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			var trailersOnly *trailersOnlyResponse
+			if errors.As(err, &trailersOnly) {
+				maps.Copy(w.Header(), trailersOnly.resp.Header)
+				w.WriteHeader(trailersOnly.resp.StatusCode)
+				return
+			}
 			isGRPC := isGRPCRequest(req)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {

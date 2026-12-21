@@ -34,6 +34,7 @@ import (
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -223,6 +224,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
 	headers.Del(reqcommon.RenderFingerprintHeaderKey)
+	// SGLang prefers this header over routed_dp_rank, so both use the same trust policy.
+	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
+		headers.Del(routing.DataParallelRankHeader)
+	}
 
 	reqCtx = &pipeline.RequestContext{
 		RequestID:        requestID,
@@ -437,6 +442,14 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("draining"))
 		return
+	}
+	for _, check := range s.readinessChecks {
+		if err := check(); err != nil {
+			log.FromContext(r.Context()).V(logutil.DEFAULT).Info("not ready", "error", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("not ready"))
+			return
+		}
 	}
 	s.handleHealth(w, r)
 }

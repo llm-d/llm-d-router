@@ -31,7 +31,7 @@ A model server that runs several engines in one Pod exposes one series per engin
 -   `KvCacheMaxTokenCapacity` is the maximum over the matching series, in line with the block count, which is read from one series: each engine's offload tier is sized for that engine, and the prefix cache index is sized per engine's cache.
 -   The tiered offloading attributes are the sum over the matching series, so they cover every engine rank of the Pod. Series of the primary tier (`tier="0:primary"`) are never included.
 -   The NIXL failure counters are the sum over the matching series, so they cover every engine of the Pod.
--   The SGLang decode prealloc queue attribute (`sglang_decode_prealloc_queue_reqs`) is the sum over the matching series, so it covers every engine rank of the Pod.
+-   The SGLang disaggregated queue attributes (`sglang_decode_prealloc_queue_reqs`, `sglang_prefill_bootstrap_queue_reqs`, and `sglang_prefill_inflight_queue_reqs`) are the sum over the matching series, so they cover every engine rank of the Pod. Under `--enable-metrics-for-all-schedulers` with intra-shard parallelism (`TP > 1` or `PP > 1`), custom metrics use plain `sum` aggregation rather than intra-shard replica deduplication.
 
 An endpoint that is one of several data-parallel ranks behind its Pod's port (see [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)) reads only its own rank's series. The extractor drops every series whose rank label names a different rank than the endpoint's data-parallel rank, then applies the rules above to the series left, which is the rank's own value for each per-engine family. Series without the rank label are kept. The engine config's `rankLabelName` sets the rank label; the built-in `vllm` config uses `engine` and the `sglang` config uses `dp_rank`, and the other built-in configs set none, so their rank endpoints read the combined Pod values.
 
@@ -91,6 +91,15 @@ The built-in `vllm` config stores the number of open WebSocket connections as th
 
 The built-in `sglang` config stores the number of decode requests waiting on KV preallocation as the `sglang_decode_prealloc_queue_reqs` scalar attribute (`SGLangDecodePreallocQueueReqsDataKey`), read from `sglang:num_decode_prealloc_queue_reqs{priority=""}` with `aggregation: sum` and `optional: true`. SGLang reports this metric only on disaggregated decode workers; unified and prefill-only workers omit it without an extraction error, and an endpoint that has never reported it has no `sglang_decode_prealloc_queue_reqs` attribute. Consumers can read it via `endpoint-attribute-scorer` (`attributeKey: sglang_decode_prealloc_queue_reqs`) or `endpoint-attribute-filter` (`attribute: sglang_decode_prealloc_queue_reqs`).
 
+Similarly, the built-in `sglang` config stores two disaggregated prefill queue gauges as optional scalar attributes (both with `aggregation: sum` and `optional: true`):
+
+| Attribute | SGLang metric | Reported on |
+|---|---|---|
+| `sglang_prefill_bootstrap_queue_reqs` | `sglang:num_prefill_bootstrap_queue_reqs{priority=""}` | Disaggregated prefill workers (bootstrap handshake queue). |
+| `sglang_prefill_inflight_queue_reqs` | `sglang:num_prefill_inflight_queue_reqs{priority=""}` | Disaggregated prefill workers (in-flight KV transfer queue). |
+
+Unified and decode-only workers omit both gauges without an extraction error, and an endpoint that has never reported them carries neither attribute. Consumers can read them via `endpoint-attribute-scorer` or `endpoint-attribute-filter`.
+
 ## Configuration
 
 The plugin config supports:
@@ -110,6 +119,7 @@ The plugin config supports:
     `customMetrics` entry sets `optional: true`, which skips that entry for
     the scrape.
     A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
+    As in PromQL, a value may be double-, single- or backtick-quoted, and a quoted value may contain `,`, `=` or `}`. Double- and single-quoted values take Go escape sequences (so `"C:\\temp"` is needed for a literal backslash) and cannot span lines; backtick-quoted values are raw. An unquoted value that starts with `=` or `~` must be quoted.
     Configuration fails to load if a selector repeats the same label and operator with different values.
     As in PromQL, a series without the label has the value `""`, so `label=""` selects it.
     Without `aggregation`, the extractor reads the latest matching series.

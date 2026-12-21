@@ -21,29 +21,17 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/model"
 
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 )
-
-// metricSpecRE handles structural parsing: extracts the metric name token and optional label block.
-// Field validation (metric name syntax) is delegated to model.LegacyValidation.IsValidMetricName.
-var metricSpecRE = regexp.MustCompile(`^\s*(\S+?)\s*(?:\{([^}]*)\})?\s*$`)
-
-// labelPairRE handles structural parsing: extracts the key, operator, and
-// value from a key="value" or key!="value" label matcher (after
-// addQuotesToLabelValues normalisation). Field validation (label name syntax)
-// is delegated to model.LegacyValidation.IsValidLabelName.
-var labelPairRE = regexp.MustCompile(`^\s*(\S+?)\s*(!=|=)\s*"([^"]*)"\s*$`)
-
-// addQuotesRE is the compiled form of the pattern used by addQuotesToLabelValues.
-var addQuotesRE = regexp.MustCompile(`(\w+)\s*(!=|=)\s*([^",}\s]+)`)
 
 // Spec represents a single metric's specification.
 type Spec struct {
@@ -52,54 +40,150 @@ type Spec struct {
 	NotLabels map[string]string // maps metric's label name to excluded value
 }
 
+// asciiSpace is the ASCII whitespace set of regexp \s.
+const asciiSpace = " \t\n\f\r"
+
 // parseStringToSpec converts a string to a metrics.Spec.
 // Inputs are expected in PromQL Instant Vector Selector syntax:
-// metric_name{label1=value1,label2=value2}, where labels are optional.
+// metric_name{label1="value1",label2!='value2'}, where labels are optional.
+// Values may be double-, single- or backtick-quoted as in PromQL, or left
+// unquoted ({label1=value1}).
 func parseStringToSpec(spec string) (*Spec, error) {
 	if spec == "" {
 		// allow empty string to represent the nil Spec
 		return nil, nil //nolint:nilnil
 	}
 
-	// Normalise unquoted label values so {label=value} and {label="value"} both work.
-	quoted := addQuotesToLabelValues(spec)
-	m := metricSpecRE.FindStringSubmatch(quoted)
-	if m == nil || !model.LegacyValidation.IsValidMetricName(m[1]) {
+	name, rest, hasLabels := strings.Cut(strings.Trim(spec, asciiSpace), "{")
+	name = strings.Trim(name, asciiSpace)
+	if !model.LegacyValidation.IsValidMetricName(name) {
 		return nil, fmt.Errorf("not a valid metric specification: %q", spec)
 	}
 
 	metricLabels := make(map[string]string)
 	var metricNotLabels map[string]string
-	if labelBlock := strings.TrimSpace(m[2]); labelBlock != "" {
-		for _, pair := range strings.Split(labelBlock, ",") {
-			lm := labelPairRE.FindStringSubmatch(pair)
-			if lm == nil || !model.LegacyValidation.IsValidLabelName(lm[1]) {
-				return nil, fmt.Errorf("invalid label pair %q in specification: %q", pair, spec)
+	// Any Unicode space just inside '{' and '}' is skipped;
+	// between matchers only asciiSpace is.
+	rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
+	for hasLabels {
+		rest = strings.TrimLeft(rest, asciiSpace)
+		if after, ok := strings.CutPrefix(rest, "}"); ok {
+			if after != "" {
+				return nil, fmt.Errorf("not a valid metric specification: %q", spec)
 			}
-			if lm[2] == "!=" {
-				if metricNotLabels == nil {
-					metricNotLabels = make(map[string]string)
-				}
-				if prev, ok := metricNotLabels[lm[1]]; ok && prev != lm[3] {
-					return nil, fmt.Errorf("multiple excluded values for label %q in specification: %q", lm[1], spec)
-				}
-				metricNotLabels[lm[1]] = lm[3]
-			} else {
-				if prev, ok := metricLabels[lm[1]]; ok && prev != lm[3] {
-					return nil, fmt.Errorf("multiple required values for label %q in specification: %q", lm[1], spec)
-				}
-				metricLabels[lm[1]] = lm[3]
+			break
+		}
+		label, op, value, tail, err := nextLabelMatcher(rest)
+		if err != nil {
+			return nil, fmt.Errorf("invalid label pair %q in specification: %q: %w", rest, spec, err)
+		}
+		if op == "!=" {
+			if metricNotLabels == nil {
+				metricNotLabels = make(map[string]string)
+			}
+			if prev, ok := metricNotLabels[label]; ok && prev != value {
+				return nil, fmt.Errorf("multiple excluded values for label %q in specification: %q", label, spec)
+			}
+			metricNotLabels[label] = value
+		} else {
+			if prev, ok := metricLabels[label]; ok && prev != value {
+				return nil, fmt.Errorf("multiple required values for label %q in specification: %q", label, spec)
+			}
+			metricLabels[label] = value
+		}
+		rest = strings.TrimLeft(tail, asciiSpace)
+		if t := strings.TrimLeftFunc(rest, unicode.IsSpace); strings.HasPrefix(t, "}") {
+			rest = t
+		} else {
+			var ok bool
+			if rest, ok = strings.CutPrefix(rest, ","); !ok {
+				return nil, fmt.Errorf("expected ',' or '}' after label %q in specification: %q", label, spec)
 			}
 		}
 	}
 
-	return &Spec{Name: m[1], Labels: metricLabels, NotLabels: metricNotLabels}, nil
+	return &Spec{Name: name, Labels: metricLabels, NotLabels: metricNotLabels}, nil
 }
 
-// addQuotesToLabelValues wraps label values with quotes, if missing,
-// allowing both {label=value} and {label="value"} inputs.
-func addQuotesToLabelValues(input string) string {
-	return addQuotesRE.ReplaceAllString(input, `$1$2"$3"`)
+// nextLabelMatcher reads one label="value" or label!="value" matcher from the
+// start of s and returns the text after it. The value is a PromQL string
+// literal or an unquoted token, so ',', '=' and '}' may appear inside quotes.
+func nextLabelMatcher(s string) (label, op, value, rest string, err error) {
+	i := strings.IndexAny(s, "!=")
+	if i < 0 {
+		return "", "", "", "", errors.New("missing '=' or '!='")
+	}
+	label = strings.Trim(s[:i], asciiSpace)
+	if !model.LegacyValidation.IsValidLabelName(label) {
+		return "", "", "", "", fmt.Errorf("invalid label name %q", label)
+	}
+	if strings.HasPrefix(s[i:], "!~") {
+		return "", "", "", "", errors.New("unsupported matcher operator")
+	}
+	op = "="
+	if s[i] == '!' {
+		op = "!="
+	}
+	if !strings.HasPrefix(s[i:], op) {
+		return "", "", "", "", errors.New("missing '=' or '!='")
+	}
+	s = strings.TrimLeft(s[i+len(op):], asciiSpace)
+	if s != "" && strings.ContainsRune("\"'`", rune(s[0])) {
+		value, rest, err = unquoteLabelValue(s)
+		return label, op, value, rest, err
+	}
+	if s != "" && (s[0] == '=' || s[0] == '~') {
+		return "", "", "", "", errors.New("unsupported matcher operator")
+	}
+	end := strings.IndexAny(s, `",}`+asciiSpace)
+	if end < 0 {
+		end = len(s)
+	}
+	if end == 0 {
+		return "", "", "", "", errors.New("missing label value")
+	}
+	return label, op, s[:end], s[end:], nil
+}
+
+// unquoteLabelValue decodes the PromQL string literal at the start of s and
+// returns the text after it. Backtick strings are raw. strconv.Unquote cannot
+// be used for '...' strings, which Go reads as a single rune.
+func unquoteLabelValue(s string) (value, rest string, err error) {
+	quote := s[0]
+	if quote == '`' {
+		end := strings.IndexByte(s[1:], '`')
+		if end < 0 {
+			return "", "", errors.New("unterminated quoted value")
+		}
+		if raw := s[1 : 1+end]; !utf8.ValidString(raw) || strings.ContainsRune(raw, utf8.RuneError) {
+			return "", "", errors.New("invalid UTF-8 or literal U+FFFD in quoted value")
+		}
+		return s[1 : 1+end], s[2+end:], nil
+	}
+	var b strings.Builder
+	for s = s[1:]; s != ""; {
+		switch s[0] {
+		case quote:
+			return b.String(), s[1:], nil
+		case '\n': // PromQL rejects a raw newline inside "..." and '...'.
+			return "", "", errors.New("unterminated quoted value")
+		}
+		// UnquoteChar turns a malformed byte into U+FFFD; PromQL rejects it.
+		if r, _ := utf8.DecodeRuneInString(s); r == utf8.RuneError {
+			return "", "", errors.New("invalid UTF-8 or literal U+FFFD in quoted value")
+		}
+		r, multibyte, tail, err := strconv.UnquoteChar(s, quote)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid escape sequence in quoted value: %w", err)
+		}
+		if r < utf8.RuneSelf || !multibyte {
+			b.WriteByte(byte(r)) //nolint:gosec // G115: a single-byte escape (\x, octal) is at most 0xFF
+		} else {
+			b.WriteRune(r)
+		}
+		s = tail
+	}
+	return "", "", errors.New("unterminated quoted value")
 }
 
 // extract the metric family is common to standard and LoRA spec's.

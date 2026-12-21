@@ -155,6 +155,11 @@ func TestFactory_Errors(t *testing.T) {
 			wantErr: `stages entry a has unsupported stage "encode"`,
 		},
 		{
+			name:    "unsupported_required_stage",
+			params:  `{"detectors":["a"],"requiredStages":["encode"]}`,
+			wantErr: `requiredStages has unsupported stage "encode"`,
+		},
+		{
 			name:    "malformed parameters",
 			params:  `{"detectors":"not-a-list"}`,
 			wantErr: "failed to unmarshal",
@@ -422,4 +427,27 @@ func TestReservationsBoundSaturation_EmptyComposite(t *testing.T) {
 
 	d := newDetector("empty", nil, nil, nil, logr.Discard())
 	assert.False(t, d.ReservationsBoundSaturation())
+}
+
+func TestFactory_RequiredStages(t *testing.T) {
+	t.Parallel()
+	h := newHandle(t)
+	h.AddPlugin("a", mockDetector("a", 0.5))
+
+	inner, err := MaxSaturationDetectorFactory("inner", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a"],"stages":{"a":["prefill"]},"requiredStages":["decode"]}`)), h)
+	require.NoError(t, err)
+	assert.Equal(t, []string{flowcontrol.SaturationStageDecode}, inner.(flowcontrol.RequiredStagesDetector).RequiredStages(),
+		"scoping a child to a stage does not make the pool require it")
+
+	h.AddPlugin("inner", inner)
+	outer, err := MaxSaturationDetectorFactory("outer", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a","inner"],"requiredStages":["prefill"]}`)), h)
+	require.NoError(t, err)
+	assert.Equal(t, []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode},
+		outer.(flowcontrol.RequiredStagesDetector).RequiredStages(), "a nested composite contributes its required stages")
+
+	none, err := MaxSaturationDetectorFactory("none", fwkplugin.StrictDecoder([]byte(`{"detectors":["a"]}`)), h)
+	require.NoError(t, err)
+	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
 }

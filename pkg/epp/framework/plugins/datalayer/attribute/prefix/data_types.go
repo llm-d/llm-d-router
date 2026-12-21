@@ -45,6 +45,12 @@ var PrefixHashSetDataKey = plugin.NewDataKey("PrefixHashSetDataKey", approxprefi
 // are ordered oldest to newest.
 type PrefixHashSet struct {
 	Prompts [][]uint64
+	// Base is the generation of Prompts[0]. Prompts[i] is at generation Base+i.
+	// A retraction element occupies a slot too, so later generations stay put.
+	Base uint64
+	// drops[i].on means Prompts[i] retracts generation drops[i].gen. Not
+	// serialized. Callers must not resize Prompts directly after AppendRetract.
+	drops []dropSlot
 	// digest caches ContentDigest for the Produce hot path. Not serialized.
 	digest       uint64
 	digestCached bool
@@ -97,7 +103,7 @@ func (s *PrefixHashSet) Clone() fwkdl.Cloneable {
 	if s == nil {
 		return nil
 	}
-	out := &PrefixHashSet{Prompts: make([][]uint64, len(s.Prompts))}
+	out := &PrefixHashSet{Prompts: make([][]uint64, len(s.Prompts)), Base: s.Base, drops: append([]dropSlot(nil), s.drops...)}
 	for i, p := range s.Prompts {
 		cp := make([]uint64, len(p))
 		copy(cp, p)
@@ -158,6 +164,7 @@ type PrefixCacheMatchInfo struct {
 	// the prefix-based PD decider) get an accurate cached-token figure rather
 	// than a tier-attenuated one. Defaults to matchBlocks when not set.
 	cachedBlockCount int
+	cachedTokens     int
 	// unweighted count of contiguous cached prefix blocks confirmed by the
 	// engine. Speculative index entries are excluded, while confirmed blocks
 	// can move between device tiers across the prefix. Defaults to
@@ -171,6 +178,7 @@ type PrefixCacheMatchInfo struct {
 	specBlocks         int32
 	tierMask           uint8
 	hasMM              bool
+	hasCachedTokens    bool
 	cachedBlocksByTier map[string]int
 	// optional multimodal block-match attribution
 	mmVal MMMatchInfo
@@ -241,6 +249,22 @@ func (p *PrefixCacheMatchInfo) MM() *MMMatchInfo {
 // blocks on the endpoint.
 func (p *PrefixCacheMatchInfo) CachedBlockCount() int {
 	return p.cachedBlockCount
+}
+
+// WithCachedTokens sets the producer's token estimate across all prompts.
+func (p *PrefixCacheMatchInfo) WithCachedTokens(tokens int) *PrefixCacheMatchInfo {
+	p.cachedTokens = tokens
+	p.hasCachedTokens = true
+	return p
+}
+
+// CachedTokens returns the producer's estimate, or the unweighted block count
+// in tokens when the producer supplies only block counts.
+func (p *PrefixCacheMatchInfo) CachedTokens() int {
+	if p.hasCachedTokens {
+		return p.cachedTokens
+	}
+	return p.cachedBlockCount * p.blockSizeTokens
 }
 
 // WithConfirmedCachedBlockCount sets the unweighted contiguous count of

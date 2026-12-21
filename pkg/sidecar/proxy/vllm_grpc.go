@@ -457,9 +457,8 @@ func (w *vllmCachedTokensResponseWriter) finish(r *http.Request) {
 		delete(w.dst.Header(), http.TrailerPrefix+canonicalStatus)
 		delete(w.dst.Header(), http.TrailerPrefix+grpcframe.HeaderStatus)
 
-		reqID := r.Header.Get(reqcommon.RequestIDHeaderKey)
 		w.dst.Header().Set(http.TrailerPrefix+canonicalStatus, strconv.Itoa(int(grpccodes.Unavailable)))
-		w.dst.Header().Set(http.TrailerPrefix+http.CanonicalHeaderKey(grpcframe.HeaderMessage), grpcframe.EncodeStatusMessage(reqcommon.InternalErrorMessage(reqID)))
+		w.dst.Header().Set(http.TrailerPrefix+http.CanonicalHeaderKey(grpcframe.HeaderMessage), grpcframe.EncodeStatusMessage(reqcommon.InternalErrorMessage(errorRequestID(r))))
 	}
 }
 
@@ -726,7 +725,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
 		reqcommon.SetSegmentedBody(prefillReq, psegs)
 		reqcommon.SetSegmentedBody(decodeReq, dsegs)
-	}, nil)
+	}, nil, false)
 }
 
 type vllmSequentialPDLeg struct {
@@ -1109,6 +1108,12 @@ func (s *Server) handleECSharedStorageVLLMGRPC(
 		}
 		encodeStart := time.Now()
 		if err := s.fanoutVLLMEncoder(r.Context(), r, scanned, plan, encodeEndPoints, requestID, nil, nil, nil, nil); err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers gRPC Unavailable itself.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(err, "gRPC encoder primer failed", "requestID", requestID)
 			_ = errorBadGateway(w, r)
@@ -1180,6 +1185,12 @@ func (s *Server) handleECNIXLVLLMGRPC(
 			collect,
 		)
 		if err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers gRPC Unavailable itself.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(err, "gRPC EC-NIXL encoder failed", "requestID", requestID)
 			_ = errorBadGateway(w, r)
@@ -1321,6 +1332,12 @@ func (s *Server) handleECMooncakeVLLMGRPC(
 
 		encodeStart := time.Now()
 		if err := s.fanoutVLLMEncoder(r.Context(), r, scanned, plan, encodeEndPoints, requestID, prepareItemEC, prepareBatchEC, perItem, onBatch); err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers gRPC Unavailable itself.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(err, "gRPC EC-Mooncake encoder failed", "requestID", requestID)
 			_ = errorBadGateway(w, r)

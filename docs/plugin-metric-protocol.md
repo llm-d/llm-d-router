@@ -12,13 +12,14 @@ decisions. The model servers MUST provide the following metrics via a Prometheus
 metric names don't necessarily need to be the same as the recommended names here, however the
 metric types and semantics MUST follow this doc.
 
-Each metric below lists the plugins that need it under **Required by**. You only need to expose metrics for plugins you are using.
+Each metric below lists the plugins that need it under **Required by**, and the plugins that read it when present under **Read by**: an `endpoint-attribute-scorer` scores an endpoint that does not expose the metric 0. You only need to expose metrics for plugins you are using.
 
 ### TotalQueuedRequests
 
 The current total number of requests in the queue.
 
 - **Type:** Gauge
+- **Read by:** `endpoint-attribute-scorer` on `WaitingQueueSize` (in the default configuration)
 - **Required by:** `queue-scorer`, `load-aware-scorer`, `latency-scorer` (via `predicted-latency`)
 
 | Model server | Metric |
@@ -34,6 +35,7 @@ The current total number of requests in the queue.
 The current total number of requests actively being served on the model server.
 
 - **Type:** Gauge
+- **Read by:** `endpoint-attribute-scorer` on `RunningRequestsSize`
 - **Required by:** `running-requests-size-scorer`, `latency-scorer` (via `predicted-latency`)
 
 | Model server | Metric |
@@ -49,6 +51,7 @@ The current total number of requests actively being served on the model server.
 The current KV cache utilization in percentage.
 
 - **Type:** Gauge
+- **Read by:** `endpoint-attribute-scorer` on `KVCacheUsagePercent` (in the default configuration)
 - **Required by:** `kv-cache-utilization-scorer`, `latency-scorer` (via `predicted-latency`)
 
 | Model server | Metric |
@@ -94,6 +97,12 @@ With trtllm-serve's default KV cache manager, `trtllm_kv_cache_max_blocks` count
 host tier. With `use_kv_cache_manager_v2` the gauge counts GPU blocks only and the host tier is not
 reported (NVIDIA/TensorRT-LLM#21395); set `lruCapacityPerServer` with `autoTune: false` on such
 deployments.
+
+With vLLM's TurboQuant KV cache (for example `--kv-cache-dtype turboquant_k8v4`),
+`vllm:cache_config_info` also carries `cache_dtype` and a `kv_cache_dtype_skip_layers` list. The
+router ignores both labels and reads `block_size` and `num_gpu_blocks` as the engine reports them.
+With `autoTune: false`, `lruCapacityPerServer` keeps its configured value after a dtype change,
+so re-check it against the new reported capacity.
 
 ### TotalKVCacheTokens (optional)
 

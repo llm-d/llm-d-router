@@ -73,6 +73,12 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+
+	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
+	reqcommon.SGLangOverrideBootstrapRoomHeaderKey:       true,
+	reqcommon.SGLangOverrideRoutedDPRankHeaderKey:        true,
+	reqcommon.SGLangOverrideDisaggPrefillDPRankHeaderKey: true,
 }
 
 func isForwardableHeader(name string) bool {
@@ -240,6 +246,11 @@ type RequestContext struct {
 
 	TokenIDs          []uint32
 	MultimodalEntries []MultimodalEntry
+	// PreTokenized caches the immutable full-prompt PromptTokens built from
+	// TokenIDs and MultimodalEntries so conditional-decode, prefill, and decode
+	// share one value across outbound calls. Steps that overwrite TokenIDs or
+	// MultimodalEntries (render, replace-media-urls) clear this cache.
+	PreTokenized *reqcommon.PromptTokens
 	// MMPayload is the render step's mm_payload when render returned no
 	// kwargs_data for the entries: "none". Empty when the entries
 	// carry kwargs_data or render did not populate them.
@@ -254,6 +265,9 @@ type RequestContext struct {
 	// decode step. Populated by PrefillStep from the prefill response; consumed
 	// by the KV connector when building the decode request.
 	KVTransferParams map[string]any
+	// PrefillRan reports whether PrefillStep ran on this request,
+	// distinguishing P/D handoff from decode-only or encode->decode.
+	PrefillRan bool
 	// OmniStageInput is the opaque handoff token the previous omni-stage step
 	// returned; the next omni-stage step sends it as stage_input. Empty before
 	// the first downstream stage.
@@ -378,12 +392,11 @@ type VLLMGRPCRequest struct {
 	// HTTP is non-nil when Req was translated from an inbound HTTP POST
 	// /inference/v1/generate request rather than a native gRPC RPC.
 	HTTP *HTTPGenerateReply
-	// EncodeRan reports whether EncodeStep ran on this request, so downstream
-	// legs strip preprocessed media bytes to metadata-only.
+	// EncodeRan reports whether EncodeStep completed, even without a prepared prompt.
 	EncodeRan bool
-	// PrefillRan reports whether PrefillStep ran on this request,
-	// distinguishing P/D handoff from decode-only or encode->decode.
-	PrefillRan bool
+	// PreparedPrompt owns the expanded token IDs and media from EncodeStep.
+	// It is nil when encode did not run or either field was empty.
+	PreparedPrompt *vllmwire.PreparedPrompt
 	// PrefillPromptTokens holds prefill's PromptInfo.num_prompt_tokens when
 	// reported, so DecodeStep can run the prompt_token_parity check.
 	PrefillPromptTokens *uint32

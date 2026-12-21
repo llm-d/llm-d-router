@@ -93,6 +93,7 @@ func (s *SGLangAdapter) ShardingKey(msg *kvevents.RawMessage) string {
 // and decodes the msgpack payload into an EventBatch.
 func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, kvevents.EventBatch, error) {
 	podID, modelName := topicIdentity(msg)
+	modelName = stripOwnerSuffix(modelName)
 
 	batch := msgpackTypedEventBatch{schema: &sglangWireSchema}
 	if err := msgpack.Unmarshal(msg.Payload, &batch); err != nil {
@@ -105,6 +106,29 @@ func (s *SGLangAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string, 
 	}
 
 	return podID, modelName, eventBatch, nil
+}
+
+// SGLang appends ownerSuffix and a lowercase hex SHA-256 digest of the cache
+// owner to the configured topic when a storage backend publishes under a cache
+// owner. The digest changes with each engine incarnation.
+const (
+	ownerSuffix    = "/owner/"
+	ownerDigestLen = 64 // hex length of a SHA-256 digest
+)
+
+// stripOwnerSuffix removes a trailing SGLang owner suffix from a model name.
+// Only that exact shape is removed, and never down to an empty model.
+func stripOwnerSuffix(model string) string {
+	cut := len(model) - len(ownerSuffix) - ownerDigestLen
+	if cut <= 0 || model[cut:cut+len(ownerSuffix)] != ownerSuffix {
+		return model
+	}
+	for _, c := range model[cut+len(ownerSuffix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return model
+		}
+	}
+	return model[:cut]
 }
 
 type sglangMMRoutingSpan struct {
