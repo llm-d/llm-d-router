@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -186,6 +187,18 @@ var forwardedHeaderKeys = []struct {
 	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
 }
 
+// trailersOnlyResponse carries a trailers-only gRPC response from
+// ModifyResponse to ErrorHandler. Such a response holds grpc-status in its
+// header block and ends there. ReverseProxy flushes the header block as soon
+// as it starts to copy the body, so the block can leave without END_STREAM,
+// and a gRPC client then reports INTERNAL in place of the status.
+// ErrorHandler writes the block and returns, which ends the stream with it.
+type trailersOnlyResponse struct {
+	resp *http.Response
+}
+
+func (*trailersOnlyResponse) Error() string { return "trailers-only gRPC response" }
+
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound URL to the gateway address, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
@@ -240,6 +253,11 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		// envelope; elsewhere a bare 502 would carry no more than the reply.
 		ModifyResponse: func(resp *http.Response) error {
 			pipeline.StripInternalHeaders(resp.Header)
+			if grpcframe.IsContentType(resp.Header.Get(reqcommon.HeaderContentType)) {
+				if _, ok := grpcframe.Status(resp.Header); ok {
+					return &trailersOnlyResponse{resp: resp}
+				}
+			}
 			if isOpenAIPassthroughPath(clientPath) {
 				return gateway.CheckServerErrorBody(resp)
 			}
@@ -249,6 +267,12 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		Transport:     transport,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			var trailersOnly *trailersOnlyResponse
+			if errors.As(err, &trailersOnly) {
+				maps.Copy(w.Header(), trailersOnly.resp.Header)
+				w.WriteHeader(trailersOnly.resp.StatusCode)
+				return
+			}
 			isGRPC := isGRPCRequest(req)
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
