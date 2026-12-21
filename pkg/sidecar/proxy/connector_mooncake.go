@@ -87,6 +87,8 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 
 	// Build decode request body
 	decodeData := maps.Clone(requestData)
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(decodeData, reqcommon.FieldECTransferParams)
 	decodeData[reqcommon.FieldKVTransferParams] = decodeKV
 	setPromptTokenIDs(decodeKV, promptTokenIDs)
 
@@ -109,7 +111,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 		// Route prefill to the same DP rank whose engine_id was given to decode, so the
 		// KV it produces lands on the engine decode pulls from. No-op for a single rank.
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
-	}, toolFields)
+	}, toolFields, true)
 }
 
 // failMooncakeBootstrap answers a request whose engine_id lookup on the prefill

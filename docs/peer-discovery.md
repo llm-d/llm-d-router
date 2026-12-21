@@ -84,7 +84,7 @@ type PeerNotifier interface {
 | Field | Type | Description |
 |---|---|---|
 | `ID` | `types.NamespacedName` | Stable identity of the peer, unique across the peer set. |
-| `Address` | `string` | IP address of the peer replica. |
+| `Address` | `string` | IP address of the peer replica. Consumers may identify the peer's inbound connections by it, which fails when a proxy or NAT rewrites the source address of the peer's traffic. |
 | `Port` | `string` | Port the peer listens on for state sync. Empty when the discovery source does not expose a port. |
 
 ### Ordering contract

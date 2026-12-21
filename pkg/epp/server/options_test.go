@@ -167,6 +167,22 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	require.True(t, opts.EnableToolCallingTelemetry)
 }
 
+// The request ID returns to the client unless an operator turns it off, and the
+// trace context only when one turns it on.
+func TestCorrelationResponseHeaderOptions(t *testing.T) {
+	opts := NewOptions()
+	require.True(t, opts.EnableRequestIDResponseHeader)
+	require.False(t, opts.EnableTraceparentResponseHeader)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{
+		"--enable-request-id-response-header=false",
+		"--enable-traceparent-response-header",
+	}))
+	require.False(t, opts.EnableRequestIDResponseHeader)
+	require.True(t, opts.EnableTraceparentResponseHeader)
+}
+
 func TestTraceBaggageKeysOption(t *testing.T) {
 	opts := NewOptions()
 	require.Empty(t, opts.TraceBaggageKeys)
@@ -222,6 +238,14 @@ func TestEndpointTargetPorts(t *testing.T) {
 			},
 			expectError:   true,
 			expectedPorts: []int{8080, -1},
+		},
+		{
+			name: "Invalid zero port",
+			args: []string{
+				"--endpoint-target-ports", "0",
+			},
+			expectError:   true,
+			expectedPorts: []int{0},
 		},
 		{
 			name: "Invalid over max port range",
@@ -508,6 +532,59 @@ func TestPortFlags(t *testing.T) {
 			require.Equal(t, tt.expectedHealthPort, opts.GRPCHealthPort)
 		})
 	}
+}
+
+func TestMetricsBindAddressFlag(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		expectedAddr string
+	}{
+		{name: "default", args: []string{}, expectedAddr: ":9090"},
+		{name: "ipv4_loopback", args: []string{"--metrics-bind-address", "127.0.0.1"}, expectedAddr: "127.0.0.1:9090"},
+		{name: "ipv6_loopback", args: []string{"--metrics-bind-address", "::1"}, expectedAddr: "[::1]:9090"},
+		{name: "unspecified_ipv4", args: []string{"--metrics-bind-address", "0.0.0.0"}, expectedAddr: "0.0.0.0:9090"},
+		{name: "ipv6_link_local_with_zone", args: []string{"--metrics-bind-address", "fe80::1%eth0"}, expectedAddr: "[fe80::1%eth0]:9090"},
+		{name: "ephemeral_metrics_port", args: []string{"--metrics-bind-address", "127.0.0.1", "--metrics-port", "0"}, expectedAddr: "127.0.0.1:0"},
+		{name: "explicit_empty", args: []string{"--metrics-bind-address", ""}, expectedAddr: ":9090"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parseMetricsBindAddressFlags(t, tt.args)
+			require.NoError(t, opts.Validate())
+			require.Equal(t, tt.expectedAddr, opts.MetricsAddr())
+		})
+	}
+}
+
+func TestMetricsBindAddressFlagRejectsNonIP(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "hostname", value: "localhost"},
+		{name: "bracketed_ipv6", value: "[::1]"},
+		{name: "host_port", value: "127.0.0.1:9090"},
+		{name: "cidr", value: "127.0.0.0/8"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parseMetricsBindAddressFlags(t, []string{"--metrics-bind-address", tt.value})
+			require.ErrorContains(t, opts.Validate(), "metrics-bind-address")
+		})
+	}
+}
+
+func parseMetricsBindAddressFlags(t *testing.T, args []string) *Options {
+	t.Helper()
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts := NewOptions()
+	opts.AddFlags(fs)
+	argv := append([]string{"--pool-name", testPoolName, "--config-file", testConfigFile}, args...)
+	require.NoError(t, fs.Parse(argv), "flag parsing failed unexpectedly")
+	return opts
 }
 
 func TestValidateDirectValues(t *testing.T) {

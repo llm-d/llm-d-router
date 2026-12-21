@@ -116,7 +116,7 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 	}
 
 	var messagesReq request.MessagesRequest
-	if err := json.Unmarshal(body, &messagesReq); err != nil {
+	if err := request.UnmarshalExactCase(body, &messagesReq); err != nil {
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) && typeErr.Field != "" {
 			err = &fwkrh.RequestFieldError{Field: typeErr.Field, Err: err}

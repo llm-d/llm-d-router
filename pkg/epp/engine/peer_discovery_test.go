@@ -1,0 +1,221 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
+)
+
+type addOnlyManager struct {
+	manager.Manager
+	added []manager.Runnable
+}
+
+func (m *addOnlyManager) Add(r manager.Runnable) error {
+	m.added = append(m.added, r)
+	return nil
+}
+
+type stubPeerDiscovery struct {
+	mu       sync.Mutex
+	notifier fwkdl.PeerNotifier
+	ready    chan struct{}
+	started  chan struct{}
+}
+
+func newStubPeerDiscovery() *stubPeerDiscovery {
+	return &stubPeerDiscovery{ready: make(chan struct{}), started: make(chan struct{})}
+}
+
+func (s *stubPeerDiscovery) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "stub-peer-discovery", Name: "stub"}
+}
+
+func (s *stubPeerDiscovery) Start(ctx context.Context, notifier fwkdl.PeerNotifier) error {
+	s.mu.Lock()
+	s.notifier = notifier
+	s.mu.Unlock()
+	close(s.started)
+	close(s.ready)
+	<-ctx.Done()
+	return nil
+}
+
+func (s *stubPeerDiscovery) Ready() <-chan struct{} { return s.ready }
+
+type peerConsumingSyncer struct {
+	source fwkdl.PeerSource
+}
+
+func (s *peerConsumingSyncer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "p2p-syncer", Name: "p2p"}
+}
+
+func (s *peerConsumingSyncer) SetPeerSource(source fwkdl.PeerSource) { s.source = source }
+
+type nonConsumingSyncer struct{}
+
+func (s *nonConsumingSyncer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "redis-syncer", Name: "redis"}
+}
+
+func peersRawConfig(ref string) *configapiv1.EndpointPickerConfig {
+	return &configapiv1.EndpointPickerConfig{
+		DataLayer: &configapiv1.DataLayerConfig{
+			Discovery: &configapiv1.DiscoveryConfig{
+				Peers: &configapiv1.PeerDiscoveryConfig{PluginRef: ref},
+			},
+		},
+	}
+}
+
+func TestSetupPeerDiscovery(t *testing.T) {
+	t.Run("connects_store_to_consumer_and_adds_runnable", func(t *testing.T) {
+		disc := newStubPeerDiscovery()
+		syncer := &peerConsumingSyncer{}
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("my-peers", disc)
+		h.SetCrossReplicaSyncer(syncer)
+		mgr := &addOnlyManager{}
+
+		require.NoError(t, SetupPeerDiscovery(mgr, h, peersRawConfig("my-peers"), "pool-ns", logr.Discard()))
+		require.Len(t, mgr.added, 1)
+		require.NotNil(t, syncer.source)
+		assert.Empty(t, syncer.source.Peers())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() { errCh <- mgr.added[0].Start(ctx) }()
+		<-disc.started
+
+		disc.mu.Lock()
+		notifier := disc.notifier
+		disc.mu.Unlock()
+		notifier.Upsert(&fwkdl.PeerMetadata{
+			ID:      types.NamespacedName{Namespace: "pool-ns", Name: "epp-1"},
+			Address: "10.0.0.1",
+			Port:    "9002",
+		})
+		require.Len(t, syncer.source.Peers(), 1)
+		assert.Equal(t, "10.0.0.1", syncer.source.Peers()[0].Address)
+
+		cancel()
+		require.NoError(t, <-errCh)
+	})
+
+	t.Run("nil_config_and_non_consumer_syncer", func(t *testing.T) {
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.SetCrossReplicaSyncer(&nonConsumingSyncer{})
+		mgr := &addOnlyManager{}
+
+		require.NoError(t, SetupPeerDiscovery(mgr, h, nil, "pool-ns", logr.Discard()))
+		assert.Empty(t, mgr.added)
+	})
+
+	t.Run("consumer_without_peers_config_rejected", func(t *testing.T) {
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.SetCrossReplicaSyncer(&peerConsumingSyncer{})
+		mgr := &addOnlyManager{}
+
+		err := SetupPeerDiscovery(mgr, h, &configapiv1.EndpointPickerConfig{}, "pool-ns", logr.Discard())
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+		assert.Empty(t, mgr.added)
+	})
+
+	t.Run("missing_or_wrong_plugin_rejected", func(t *testing.T) {
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("other", &nonConsumingSyncer{})
+
+		_, err := ResolvePeerDiscovery(nil, peersRawConfig("missing"), "pool-ns")
+		require.ErrorContains(t, err, "missing")
+
+		_, err = ResolvePeerDiscovery(h, peersRawConfig("other"), "pool-ns")
+		require.ErrorContains(t, err, "PeerDiscovery")
+	})
+
+	t.Run("k8s_peer_namespace_check", func(t *testing.T) {
+		t.Setenv("NAMESPACE", "other-ns")
+		params, err := json.Marshal(map[string]string{
+			"selector":  "app=epp",
+			"port":      "9002",
+			"namespace": "other-ns",
+		})
+		require.NoError(t, err)
+		p, err := k8speer.Factory("peer-disc", fwkplugin.StrictDecoder(params), nil)
+		require.NoError(t, err)
+
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("peer-disc", p)
+
+		_, err = ResolvePeerDiscovery(h, peersRawConfig("peer-disc"), "pool-ns")
+		require.ErrorContains(t, err, "must match pool namespace")
+
+		disc, err := ResolvePeerDiscovery(h, peersRawConfig("peer-disc"), "other-ns")
+		require.NoError(t, err)
+		assert.Same(t, p, disc)
+	})
+
+	t.Run("extra_syncer_peer_consumer_requires_and_receives_peers", func(t *testing.T) {
+		disc := newStubPeerDiscovery()
+		fcSyncer := &peerConsumingSyncer{}
+		h := fwkplugin.NewEppHandle(t.Context(), nil)
+		h.AddPlugin("my-peers", disc)
+		mgr := &addOnlyManager{}
+
+		// Flow-control-only PeerConsumer requires dataLayer.discovery.peers.
+		err := SetupPeerDiscovery(mgr, h, &configapiv1.EndpointPickerConfig{}, "pool-ns", logr.Discard(), fcSyncer)
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+		assert.Empty(t, mgr.added)
+
+		// When peers are configured, the flow-control-only PeerConsumer receives the peer store.
+		require.NoError(t, SetupPeerDiscovery(mgr, h, peersRawConfig("my-peers"), "pool-ns", logr.Discard(), fcSyncer))
+		require.Len(t, mgr.added, 1)
+		assert.NotNil(t, fcSyncer.source)
+	})
+}
+
+type dynamicUncomparablePlugin struct {
+	extra any
+}
+
+func (dynamicUncomparablePlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "dynamic-uncomparable", Name: "dynamic-uncomparable"}
+}
+
+func TestSamePlugin_DynamicUncomparableValue(t *testing.T) {
+	a := dynamicUncomparablePlugin{extra: []int{1}}
+	b := dynamicUncomparablePlugin{extra: []int{1}}
+	assert.NotPanics(t, func() {
+		assert.False(t, samePlugin(a, b))
+	})
+	c := dynamicUncomparablePlugin{extra: 1}
+	assert.True(t, samePlugin(c, dynamicUncomparablePlugin{extra: 1}))
+}

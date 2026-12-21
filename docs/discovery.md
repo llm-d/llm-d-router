@@ -471,11 +471,18 @@ dataLayer:
         - pluginRef: precise-prefix-cache-producer
 ```
 
-The producer dials `tcp://<address>:<socketPort + rankIndex>`. An entry whose
-socket is on another port sets `zmqPort`, which is used as the exact port.
-`snapshotSocketPort` uses the configured port plus `rankIndex`, so a `zmqPort`
-entry runs without snapshot and indexes live events only. `podLabelSelector`
+By default, the producer dials `tcp://<address>:<socketPort + rankIndex>`
+and adds `rankIndex` to `snapshotSocketPort` if configured. `podLabelSelector`
 filters endpoints by their `labels`.
+
+In multi-node SGLang deployments, rank numbering can restart on each node
+while KV-event publishers use global data-parallel ranks. Set
+`podDiscoveryConfig.grpcBasePort` to query `GetServerInfo` at
+`grpcBasePort + rankIndex` and use the reported global rank to offset the
+KV-event and snapshot ports. The default (`0`) disables gRPC discovery.
+
+An explicit `zmqPort` skips gRPC discovery and uses that exact port for
+live events only, without snapshots.
 
 ```yaml
 endpoints:
@@ -521,12 +528,13 @@ but is absent from the new file.  Reload errors are logged but do not
 terminate the plugin -- the datastore retains its previous state.
 
 Atomic file replacement (write to a temp file then rename) triggers a
-`Create` event and is handled correctly.
+`Create` event and is handled correctly. The plugin also re-reads the file
+every 10 seconds, which picks up changes the watch misses, such as the file
+being moved aside or deleted and recreated.
 
 On Docker Desktop for macOS, a host-side atomic replace of a bind-mounted
-endpoints file does not reach the watch inside the container, and later
-changes to the file are not reloaded until the EPP restarts. Edit the file in
-place, or restart the EPP after replacing it.
+endpoints file does not reach the watch inside the container. The change is
+picked up by the next periodic re-read, within 10 seconds.
 
 ### Validation rules
 
@@ -669,7 +677,15 @@ plugins:
       watchFile: true
 
   - name: kv-cache-scorer
-    type: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
 
   - name: random-picker
     type: random-picker

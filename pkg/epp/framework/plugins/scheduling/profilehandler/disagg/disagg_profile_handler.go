@@ -496,16 +496,22 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 }
 
 // hasPDRoute reports whether the request targets a route served with
-// disaggregated prefill. When a parser unwrapped an envelope protocol (such as
-// Vertex AI gRPC PredictionService methods, which a downstream proxy unwraps
-// before reaching the P/D sidecar) onto a standard inference route, inspect
-// Body.ParsedPath first because the wire :path header keeps the envelope method
-// name for Envoy routing (and an empty :path otherwise defaults to /v1/completions).
+// disaggregated prefill.
 func hasPDRoute(request *scheduling.InferenceRequest) bool {
+	return routing.HasPDRoute(inferencePath(request))
+}
+
+// inferencePath returns the inference route of the request. When a parser
+// unwrapped an envelope protocol (such as Vertex AI gRPC PredictionService
+// methods, which a downstream proxy unwraps before reaching the P/D sidecar)
+// onto a standard inference route, Body.ParsedPath wins because the wire :path
+// header keeps the envelope method name for Envoy routing (and an empty :path
+// otherwise defaults to /v1/completions).
+func inferencePath(request *scheduling.InferenceRequest) string {
 	if request.Body != nil && request.Body.ParsedPath != "" {
-		return routing.HasPDRoute(request.Body.ParsedPath)
+		return request.Body.ParsedPath
 	}
-	return routing.HasPDRoute(fwkrequest.GetRequestPath(request.Headers))
+	return fwkrequest.GetRequestPath(request.Headers)
 }
 
 // prefillRequiredButFailed reports whether the prefill profile was picked to

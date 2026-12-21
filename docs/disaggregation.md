@@ -84,6 +84,9 @@ omits `disagg_prefill_dp_rank` and prefill `routed_dp_rank`. Without
 `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1`), SGLang's prefill
 defaults to rank `bootstrap_room % dp_size`, and its decode reads
 `disagg_prefill_dp_rank` to find the prefill rank.
+The sidecar removes `x-override-routed-dp-rank` from a request with a prefill
+or encode stage, because SGLang applies it ahead of the body and every stage
+request is copied from the client request.
 
 The sidecar sends no `x-data-parallel-rank` to Encode Workers. The header on
 the client request is the rank of the Decode Worker.
@@ -478,7 +481,7 @@ PD deciders determine whether prefill should be offloaded to a separate worker, 
 The `prefix-based-pd-decider` plugin compares the request's non-cached suffix on the selected decode endpoint against a threshold. Which role the plugin fills depends on the deployment topology:
 
 - **Sidecar-based P/D deployments** wire the plugin as a `disagg-profile-handler` decider — it routes prefill remotely when the threshold is met (see [Profile Handler Configuration](#profile-handler-configuration)). Sidecar deployments do not emit `Prefer: if-available`, so the conditional-decode gate is dormant here.
-- **Coordinator-based deployments** use the default profile handler and declare the plugin at the top level. Only its `PreRequest` hook runs, enforcing the conditional-decode gate — `Prefer: if-available` requests are rejected with HTTP 412 when the same threshold would trigger remote prefill.
+- **Coordinator-based deployments** use the default profile handler and declare the plugin at the top level. Only its `PreRequest` hook runs, enforcing the conditional-decode gate: `Prefer: if-available` requests are answered with HTTP 204 and not forwarded when the same threshold would trigger remote prefill.
 
 Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declaring **two named instances** of this plugin in the same config (e.g., one wired as a decider, another as a standalone gate) with different parameters is not supported: the plugin memoizes its per-request decision keyed by plugin type, so the first instance to evaluate a given request populates the cache and the second reads that cached decision — its own parameters silently do not apply.
 
@@ -503,17 +506,17 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 
 **Parameter:**
 
-- `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires — triggering disaggregation for normal requests, or returning HTTP 412 Precondition Failed for `Prefer: if-available` requests. `0` disables both.
-- `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the 412 gate honors the same shortcut. `0` disables it.
-- `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode 412 gate. If unspecified, the `approx-prefix-cache-producer` is used.
+- `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires: it triggers disaggregation for normal requests, or answers HTTP 204 No Content for `Prefer: if-available` requests. `0` disables both.
+- `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the conditional-decode gate honors the same shortcut. `0` disables it.
+- `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode gate. If unspecified, the `approx-prefix-cache-producer` is used.
 
-**Conditional-decode 412 gate**
+**Conditional-decode gate**
 
-Requests carrying `Prefer: if-available` (used by the coordinator's speculative early-decode step, see [coordinator_architecture.md](coordinator_architecture.md)) are gated by the plugin using the same `promptTokens` / `nonCachedTokens` thresholds as the disaggregation decision: when the chosen decode endpoint's non-cached suffix would trigger remote prefill, the plugin returns HTTP 412 Precondition Failed so the coordinator restarts the pipeline at encode/prefill/decode. Cache state is read as unweighted contiguous blocks, so a RAM-cached prefix contributes its full token count.
+Requests carrying `Prefer: if-available` (used by the coordinator's speculative early-decode step, see [coordinator_architecture.md](coordinator_architecture.md)) are gated by the plugin using the same `promptTokens` / `nonCachedTokens` thresholds as the disaggregation decision: when the chosen decode endpoint's non-cached suffix would trigger remote prefill, the plugin answers HTTP 204 No Content so the coordinator continues the pipeline at encode/prefill/decode. The router does not count this answer as an error (see [metrics.md](metrics.md#request-outcomes)). Cache state is read as unweighted contiguous blocks, so a RAM-cached prefix contributes its full token count.
 
-Deployments that do not declare any conditional-decode gate plugin still reject `Prefer: if-available` requests: the director rejects unclaimed conditional-decode requests with 412 by default so a missing gate plugin surfaces as the coordinator's cache-miss fallback rather than a silent forward.
+Deployments that do not declare any conditional-decode gate plugin still reject `Prefer: if-available` requests: the director rejects unclaimed conditional-decode requests with 412 Precondition Failed by default so a missing gate plugin surfaces as the coordinator's cache-miss fallback rather than a silent forward. The router counts this 412 as an error.
 
-Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router rejects gets the status `FAILED_PRECONDITION` in place of the HTTP 412.
+Envoy answers a gRPC request with HTTP 200 and a gRPC status. A `Prefer: if-available` gRPC request that the router answers with 204 or 412 gets the status `FAILED_PRECONDITION` in place of the HTTP status.
 
 A minimal coordinator-topology configuration:
 
@@ -800,11 +803,10 @@ decode worker receives the client method path and streams or returns the
 response.
 
 For multimodal requests, the sidecar forwards full media items on encode
-requests and on prefill requests when encode does not run. After encode runs,
-the sidecar strips pixel bytes and preprocessed kwargs from media items on
-prefill requests and on decoder-only requests. Decode requests behind a
-prefiller carry no media items because the decode worker reads KV cache from the
-prefiller.
+requests, and on prefill and decode requests when encode does not run. After
+encode runs, the sidecar strips pixel bytes and preprocessed kwargs on prefill
+and decoder-only requests, and strips all media items on decode requests behind
+a prefiller.
 
 With `shared-storage` over gRPC, the sidecar always runs prefill before decode
 because `GenerateRequest` has no `cache_hit_threshold` field. For sequential
@@ -856,6 +858,7 @@ The exporter is configured with the standard OpenTelemetry environment variables
 | `OTEL_TRACES_EXPORTER` | `otlp` | `otlp`, `console` (pretty-printed spans on stdout), or `none`. |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. |
 | `OTEL_TRACES_SAMPLER_ARG` | `0.1` | Sampling ratio in `[0, 1]` for the `traceidratio` samplers. |
+| `OTEL_TRACES_ENABLED_SCOPES` | unset (all scopes) | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | — | Override the service name and add resource attributes such as `k8s.pod.name`. |
 
 ### SSRF Protection

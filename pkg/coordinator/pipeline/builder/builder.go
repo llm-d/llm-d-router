@@ -23,6 +23,7 @@ import (
 	"fmt"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
@@ -35,7 +36,9 @@ import (
 // must precede routing), so it is only valid in first position. The tokens-in
 // format (worker_format=tokens) and forward_prompt_token_ids send token IDs
 // that only the render step produces, so both require a render step in the
-// pipeline.
+// pipeline. With a prefill step, a prefill or decode step under kv-none would
+// leave prefill's KV unread while decode still reports prefill's cache counts,
+// so that pairing is rejected.
 func validatePipeline(p config.PipelineConfig) error {
 	if err := config.ValidateWorkerProtocol(p.WorkerProtocol); err != nil {
 		return err
@@ -47,14 +50,32 @@ func validatePipeline(p config.PipelineConfig) error {
 	if p.MaxStepReruns < 0 {
 		return fmt.Errorf("pipeline.max_step_reruns must not be negative, got %d", p.MaxStepReruns)
 	}
-	hasRender := false
+	// Built once here so a bad map fails even when no step uses the connector.
+	if _, err := kv.Build(p.KVConnector, p.KVConnectorParams); err != nil {
+		return fmt.Errorf("pipeline: %w", err)
+	}
+	hasRender, hasPrefill := false, false
+	kvNoneStep := ""
 	for i, s := range p.Steps {
+		if _, ok := s.Params[steps.ParamKVConnectorParams]; ok {
+			return fmt.Errorf("%s: %s is not a step parameter; set pipeline.%s", s.Type, steps.ParamKVConnectorParams, steps.ParamKVConnectorParams)
+		}
 		if s.Type == asyncbroker.StepName && i > 0 {
 			return fmt.Errorf("the %q step must be the first pipeline step, found it at position %d", asyncbroker.StepName, i+1)
 		}
-		if s.Type == steps.RenderStepName {
+		switch s.Type {
+		case steps.RenderStepName:
 			hasRender = true
+		case steps.PrefillStepName, steps.DecodeStepName:
+			hasPrefill = hasPrefill || s.Type == steps.PrefillStepName
+			if name, _ := mergePipelineDefaults(s.Params, p)[steps.ParamKVConnector].(string); name == kv.None && kvNoneStep == "" {
+				kvNoneStep = s.Type
+			}
 		}
+	}
+	if hasPrefill && kvNoneStep != "" {
+		return fmt.Errorf("the %q step cannot use %s=%s in a pipeline with a %q step: no KV moves from prefill to decode",
+			kvNoneStep, steps.ParamKVConnector, kv.None, steps.PrefillStepName)
 	}
 	if hasRender {
 		return nil
@@ -98,6 +119,11 @@ func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map
 	if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
 		out[steps.ParamKVConnector] = cfg.KVConnector
 	}
+	// The params belong to the pipeline's connector; a step that overrides
+	// kv_connector builds its own connector without them.
+	if len(cfg.KVConnectorParams) > 0 && out[steps.ParamKVConnector] == any(cfg.KVConnector) {
+		out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
+	}
 	if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
 		out[steps.ParamECConnector] = cfg.ECConnector
 	}
@@ -132,13 +158,13 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 		pipelineSteps = append(pipelineSteps, step)
 	}
-	// The sizes are validated with force_stream off too, so a mistyped size fails
-	// config load rather than when the flag is turned on.
+	// The sizes and the delivery are validated with force_stream off too, so a
+	// mistyped value fails config load rather than when the flag is turned on.
 	var forceStreamSteps []pipeline.Step
 	if cfg.Pipeline.ForceStream {
 		forceStreamSteps = pipelineSteps
 	}
-	if err := steps.EnableForceStream(forceStreamSteps, cfg.Pipeline.ForceStreamBufferSize, cfg.Pipeline.ForceStreamMaxRequestSize); err != nil {
+	if err := steps.EnableForceStream(forceStreamSteps, cfg.Pipeline.ForceStreamBufferSize, cfg.Pipeline.ForceStreamMaxRequestSize, cfg.Pipeline.ForceStreamDelivery); err != nil {
 		return nil, fmt.Errorf("pipeline: %w", err)
 	}
 	p, err := pipeline.NewWithForwardResponseHeaders(pipelineSteps, cfg.Pipeline.ForwardResponseHeaders)

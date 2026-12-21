@@ -59,11 +59,24 @@ func errorJSONInvalid(w http.ResponseWriter, r *http.Request, err error) error {
 // as dial addresses, so callers log it and the client gets the fixed message
 // the coordinator answers upstream connection failures with.
 func errorBadGateway(w http.ResponseWriter, r *http.Request) error {
-	reqID := ""
-	if r != nil {
-		reqID = r.Header.Get(reqcommon.RequestIDHeaderKey)
+	return sendError(w, r, http.StatusBadGateway, reqcommon.InternalErrorMessage(errorRequestID(r)))
+}
+
+// canonicalRequestIDHeader is the key http.Header stores x-request-id under.
+// Reading through the canonical spelling skips the canonicalization, and its
+// allocation, that Header.Get performs on a lowercase key.
+var canonicalRequestIDHeader = http.CanonicalHeaderKey(reqcommon.RequestIDHeaderKey)
+
+// errorRequestID returns the x-request-id of r for an error response or a span
+// attribute, or "" if it is missing or fails reqcommon.ValidRequestID.
+func errorRequestID(r *http.Request) string {
+	if r == nil {
+		return ""
 	}
-	return sendError(w, r, http.StatusBadGateway, reqcommon.InternalErrorMessage(reqID))
+	if id := r.Header.Get(canonicalRequestIDHeader); reqcommon.ValidRequestID(id) {
+		return id
+	}
+	return ""
 }
 
 func errorInternalServerError(w http.ResponseWriter, r *http.Request, err error) error {

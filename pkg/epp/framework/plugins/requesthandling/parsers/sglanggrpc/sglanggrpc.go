@@ -48,9 +48,10 @@ const (
 var sglangGeneratePath = strings.TrimPrefix(sglangapiv1.SglangService_Generate_FullMethodName, "/")
 
 var (
-	_ fwkrh.Parser                = &SGLangGRPCParser{}
-	_ fwkrh.PriorityRewriter      = &SGLangGRPCParser{}
-	_ fwkrh.TransferFieldsDropper = &SGLangGRPCParser{}
+	_ fwkrh.Parser                   = &SGLangGRPCParser{}
+	_ fwkrh.PriorityRewriter         = &SGLangGRPCParser{}
+	_ fwkrh.DataParallelRankRewriter = &SGLangGRPCParser{}
+	_ fwkrh.TransferFieldsDropper    = &SGLangGRPCParser{}
 )
 
 // SGLangGRPCParser implements fwkrh.Parser for SGLang's native gRPC Generate RPC.
@@ -182,6 +183,7 @@ func convertGenerateRequest(scan *sglangwire.RequestFields) (*fwkrequest.Inferen
 		},
 		MaxOutputTokens: maxTokens,
 		Stream:          scan.Stream,
+		HasMedia:        scan.ImageData.Present || scan.VideoData.Present || scan.AudioData.Present,
 	}, nil
 }
 
@@ -248,6 +250,20 @@ func (p *SGLangGRPCParser) RewritePriority(_ fwkrh.PriorityRewriteContext, paylo
 	framed, err := sglangwire.RewritePriority(raw, int64(priority))
 	if err != nil {
 		return nil, false, fmt.Errorf("rewriting priority: %w", err)
+	}
+	return fwkrequest.PayloadBytes(framed), true, nil
+}
+
+// RewriteDataParallelRank sets routed_dp_rank on the raw GenerateRequest
+// frame. SGLang's gRPC server reads the rank only from the body.
+func (p *SGLangGRPCParser) RewriteDataParallelRank(payload fwkrequest.MarshalablePayload, rank int) (fwkrequest.MarshalablePayload, bool, error) {
+	raw, ok := payload.(fwkrequest.PayloadBytes)
+	if !ok {
+		return payload, false, nil
+	}
+	framed, err := sglangwire.RewriteRoutedDPRank(raw, int64(rank))
+	if err != nil {
+		return nil, false, fmt.Errorf("rewriting routed_dp_rank: %w", err)
 	}
 	return fwkrequest.PayloadBytes(framed), true, nil
 }

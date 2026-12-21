@@ -59,7 +59,8 @@ type Runtime struct {
 	endpoint     *endpointManager
 	extractors   *extractorMap
 
-	crossReplicaPub *crossReplicaPublisher
+	crossReplicaSyncer fwkdl.CrossReplicaSyncer
+	crossReplicaPub    *crossReplicaPublisher
 
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
@@ -283,7 +284,11 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	}
 
 	if cfg != nil {
+		r.crossReplicaSyncer = cfg.Syncer
 		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
+	} else {
+		r.crossReplicaSyncer = nil
+		r.crossReplicaPub = nil
 	}
 
 	logger.Info("Datalayer runtime configured",
@@ -439,6 +444,21 @@ func (r *Runtime) findSourceByType(sourceType string, gvkFilter *schema.GroupVer
 	return matched.name, matched.src, nil
 }
 
+// StartPollingSources starts polling sources' background work (e.g. cert reload).
+func (r *Runtime) StartPollingSources(ctx context.Context) error {
+	for _, d := range r.dispatchers.Dispatchers() {
+		if id, ok := d.(*intervalDispatcher); ok {
+			d = id.PollingDispatcher
+		}
+		if s, ok := d.(fwkdl.StartablePollingSource); ok {
+			if err := s.Start(ctx); err != nil {
+				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
+			}
+		}
+	}
+	return nil
+}
+
 // Start is called to enable the Runtime to start processing data collection. It wires
 // Kubernetes notifications into the manager, starts cross-replica syncing and starts
 // the background work of polling sources that have any.
@@ -450,16 +470,8 @@ func (r *Runtime) Start(ctx context.Context, mgr ctrl.Manager) error {
 	if err := r.StartCrossReplicaSync(ctx); err != nil {
 		return err
 	}
-
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = id.PollingDispatcher
-		}
-		if s, ok := d.(fwkdl.StartablePollingSource); ok {
-			if err := s.Start(ctx); err != nil {
-				return fmt.Errorf("failed to start polling source %s: %w", d.TypedName(), err)
-			}
-		}
+	if err := r.StartPollingSources(ctx); err != nil {
+		return err
 	}
 
 	notificationSyncs := make([]*notificationInitialSync, 0, r.notification.Count())
@@ -512,15 +524,18 @@ func (*Runtime) TypedName() fwkplugin.TypedName {
 // StartCrossReplicaSync starts the configured cross-replica syncer, when it
 // implements CrossReplicaStarter, and the shared cross-replica publishing loop.
 func (r *Runtime) StartCrossReplicaSync(ctx context.Context) error {
-	if r.crossReplicaPub == nil {
-		return nil
+	syncer := r.crossReplicaSyncer
+	if syncer == nil && r.crossReplicaPub != nil {
+		syncer = r.crossReplicaPub.syncer
 	}
-	if starter, ok := r.crossReplicaPub.syncer.(fwkdl.CrossReplicaStarter); ok {
+	if starter, ok := syncer.(fwkdl.CrossReplicaStarter); ok {
 		if err := starter.Start(ctx); err != nil {
 			return fmt.Errorf("failed to start cross-replica syncer: %w", err)
 		}
 	}
-	r.crossReplicaPub.start(ctx)
+	if r.crossReplicaPub != nil {
+		r.crossReplicaPub.start(ctx)
+	}
 	return nil
 }
 

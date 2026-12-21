@@ -55,9 +55,10 @@ const (
 )
 
 var (
-	_ plugin.ConsumerPlugin                   = &Plugin{}
-	_ requesthandling.ResponseHeaderProcessor = &Plugin{}
-	_ requesthandling.ResponseBodyProcessor   = &Plugin{}
+	_ plugin.ConsumerPlugin                       = &Plugin{}
+	_ requesthandling.ResponseHeaderProcessor     = &Plugin{}
+	_ requesthandling.ResponseBodyProcessor       = &Plugin{}
+	_ requesthandling.ResponseBodyEndOfStreamOnly = &Plugin{}
 )
 
 // Parameters is the plugin configuration.
@@ -164,6 +165,11 @@ func (p *Plugin) ResponseHeader(_ context.Context, request *scheduling.Inference
 	p.statuses.Store(request.RequestID, status)
 }
 
+// ResponseBodyEndOfStreamOnly implements requesthandling.ResponseBodyEndOfStreamOnly.
+func (p *Plugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
+}
+
 // ResponseBody records the request's outcome and latency at end of stream.
 func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRequest, response *requesthandling.Response, _ *datalayer.EndpointMetadata) {
 	if request == nil || response == nil || !response.EndOfStream {
@@ -176,7 +182,9 @@ func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRe
 		status = end
 	}
 	// llm_d_epp_request_outcome_total leaves out a request whose ending the EPP did not see.
-	if response.TerminationCause == requesthandling.TerminationCauseNotObserved {
+	// A request the EPP answered itself was not dispatched, so it has no latency to report.
+	if response.TerminationCause == requesthandling.TerminationCauseNotObserved ||
+		response.TerminationCause == requesthandling.TerminationCauseAnswered {
 		return
 	}
 

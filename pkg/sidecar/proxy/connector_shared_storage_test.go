@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,11 @@ func TestSharedStorage_StreamingDecodeFirstHeaders(t *testing.T) {
 	}{
 		{name: "decode-first response", firstEvents: roleEvent + stopEvent, wantAttempt: "decode-first"},
 		{name: "cache_threshold fallback", firstEvents: roleEvent + thresholdEvent, wantAttempt: "after-prefill"},
+		{
+			name:        "multiline_threshold",
+			firstEvents: roleEvent + "data: {\r\ndata:" + strings.TrimPrefix(thresholdEvent, "data: {"),
+			wantAttempt: "after-prefill",
+		},
 	}
 
 	for _, tt := range tests {
@@ -629,4 +635,82 @@ func TestSharedStorage_ReportsPrefillCachedTokens(t *testing.T) {
 			require.Contains(t, body, fmt.Sprintf(`"prompt_tokens_details":{"cached_tokens":%d,"created_cache_tokens":%d}`, tt.wantCached, tt.wantCreated))
 		})
 	}
+}
+
+func TestSharedStorageStreamingProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+	}{
+		{"heartbeat", ": ping\n\ndata: {}\n\n", "data: {}\n\n"},
+		{"blank_and_metadata", "\n\nevent: start\nid: 1\n\ndata: {}\n\n", "data: {}\n\n"},
+		{"empty_data", "data: \n\nevent: message\ndata: {}\n\n", "data: {}\n\n"},
+		{"multiline_event", "data: {\ndata: }\n\n", "data:{}\n\n"},
+		{"crlf", "data:{}\r\n\r\n", "data:{}\r\n\r\n"},
+		{"mixed", "data:{}\n\n", ": ping\r\n\r\ndata: [DONE]\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := httptest.NewRecorder()
+			w := newResponseWriterWithBuffer(dst)
+			stream := tc.first + tc.second
+			for i := range len(stream) {
+				_, err := w.Write([]byte{stream[i]})
+				require.NoError(t, err)
+				w.Flush()
+				select {
+				case <-w.firstChunkReady():
+					require.Equal(t, len(stream), i+1, "probe released an incomplete response")
+				default:
+					require.Less(t, i+1, len(stream), "probe stalled after the second event")
+				}
+			}
+			require.Empty(t, dst.Body.String())
+			require.NoError(t, w.flushBufferAndGoDirect())
+			require.Equal(t, stream, dst.Body.String())
+		})
+	}
+}
+
+func TestSharedStorageStreamingHeartbeatBeforeThreshold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dst := httptest.NewRecorder()
+		srv := &Server{decoderProxy: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Decode-Attempt", "first")
+			_, _ = io.WriteString(w, ": ping\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			// Let the probe process the first write before the threshold arrives.
+			synctest.Wait()
+			_, _ = io.WriteString(w, "data:{\"choices\":[{\"finish_reason\":\"cache_threshold\"}]}\r\n\r\n")
+		})}
+		req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(streamingDecodeFirstBody))
+		prefill, err := srv.tryDecodeStreaming(newResponseWriterWithBuffer(dst), req)
+		require.NoError(t, err)
+		require.True(t, prefill)
+		require.Empty(t, dst.Header())
+		require.Empty(t, dst.Body.String())
+		require.False(t, dst.Flushed)
+	})
+}
+
+func TestSharedStorageStreamingProbeLimit(t *testing.T) {
+	dst := httptest.NewRecorder()
+	w := newResponseWriterWithBuffer(dst)
+	comment := ":" + strings.Repeat("x", maxDecodeProbeBytes-1)
+	_, err := io.WriteString(w, comment[:len(comment)-1])
+	require.NoError(t, err)
+	select {
+	case <-w.firstChunkReady():
+		t.Fatal("probe released before reaching its byte limit")
+	default:
+	}
+	_, err = io.WriteString(w, comment[len(comment)-1:])
+	require.NoError(t, err)
+	select {
+	case <-w.firstChunkReady():
+	default:
+		t.Fatal("probe still waiting for an event after reaching its byte limit")
+	}
+	_, err = io.WriteString(w, "\n\n")
+	require.NoError(t, err)
+	require.NoError(t, w.flushBufferAndGoDirect())
+	require.Equal(t, comment+"\n\n", dst.Body.String())
 }

@@ -128,6 +128,36 @@ type SaturationDetector interface {
 	Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64
 }
 
+// CapacitySource names where a saturation detector resolved an endpoint's capacity from.
+type CapacitySource string
+
+const (
+	// CapacitySourceOverride is capacity set by a matched endpointOverrides entry.
+	CapacitySourceOverride CapacitySource = "override"
+	// CapacitySourceEngine is capacity derived from the serving engine's own configuration.
+	CapacitySourceEngine CapacitySource = "engine"
+	// CapacitySourceConfig is capacity the operator explicitly configured at the pool level.
+	CapacitySourceConfig CapacitySource = "config"
+	// CapacitySourceDefault is the detector's built-in default, used when no override
+	// matches, no capacity is explicitly configured, and the engine's configuration is
+	// unknown.
+	CapacitySourceDefault CapacitySource = "default"
+)
+
+// EndpointCapacityReporter is an optional interface for a SaturationDetector that can report
+// the per-endpoint capacity it resolves. The FlowController exports the breakdown as the
+// pool-level flow_control_pool_capacity_requests and flow_control_pool_capacity_tokens gauges,
+// labeled by CapacitySource, and uses the request total for queue capacity limits left unset.
+//
+// Implementations MUST be goroutine-safe.
+type EndpointCapacityReporter interface {
+	// EndpointCapacity returns the sum of the resolved request and token capacity of the given
+	// endpoints, bucketed by the source each limit resolved from. Every capacity source is
+	// present in the returned maps, zero when no endpoint resolved from it. The returned maps
+	// are owned by the caller.
+	EndpointCapacity(endpoints []datalayer.Endpoint) (requests, tokens map[CapacitySource]int64)
+}
+
 // Pipeline stages named by WithSaturationStage.
 const (
 	SaturationStagePrefill = "prefill"
@@ -179,6 +209,20 @@ type ReservationBoundedDetector interface {
 	// ReservationsBoundSaturation reports whether a reservation taken by ReserveDispatch is
 	// reflected, before ReserveDispatch returns, in every signal Saturation reports.
 	ReservationsBoundSaturation() bool
+}
+
+// RequiredStagesDetector is an optional interface for a SaturationDetector configured with the
+// stages the pool cannot serve requests without.
+//
+// The flow controller skips a stage that has no endpoints, because a pool that is not split by
+// role has an empty prefill stage. While a stage returned by RequiredStages has no endpoints and
+// the pool has others, the flow controller treats the pool as it treats an empty pool: dispatch is
+// gated and queued requests wait on the no-endpoint budget. RequiredStages is queried once at
+// processor initialization.
+type RequiredStagesDetector interface {
+	// RequiredStages returns the required stages, each SaturationStagePrefill or
+	// SaturationStageDecode.
+	RequiredStages() []string
 }
 
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.

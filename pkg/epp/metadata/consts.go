@@ -42,6 +42,10 @@ const (
 	DestinationEndpointServedKey = "x-gateway-destination-endpoint-served"
 	// FlowFairnessIDKey is the header key used to pass the fairness ID to be used in Flow Control.
 	FlowFairnessIDKey = "x-llm-d-inference-fairness-id"
+
+	// FlowUserIDKey is the header key carrying the user identity inside the tenant that
+	// FlowFairnessIDKey names. Heavy-hitter tracking keys on the pair.
+	FlowUserIDKey = "x-llm-d-user-id"
 	// InferenceTTLHeaderKey is the header key used to set a request-specific flow control queue TTL.
 	InferenceTTLHeaderKey = "x-llm-d-inference-ttl"
 	// OldFlowFairnessIDKey is the deprecated alias for FlowFairnessIDKey.
@@ -73,11 +77,6 @@ const (
 	// Any priority below zero is already sheddable. Every over-quota request shares this one band,
 	// so the control plane keeps it provisioned even when no InferenceObjective uses it.
 	SheddableAdmissionPriority = -1
-
-	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
-	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
-	// system.
-	DefaultFairnessID = "default-flow"
 	// VideoFPSHeaderKey is the header key used to specify a request's source video frame rate (frames per second).
 	VideoFPSHeaderKey = "x-llm-d-video-fps"
 	// VideoDurationHeaderKey is the header key used to specify a request's video length in seconds.
