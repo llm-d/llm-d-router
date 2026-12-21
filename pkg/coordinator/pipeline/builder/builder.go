@@ -132,7 +132,9 @@ func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map
 
 // Build validates cfg.Pipeline and constructs its pipeline.
 func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, error) {
-	if err := validatePipeline(cfg.Pipeline); err != nil {
+	pipelineCfg := cfg.Pipeline
+	pipelineCfg.KVConnectorParams = kv.PipelineParams(pipelineCfg.KVConnector, pipelineCfg.KVConnectorParams)
+	if err := validatePipeline(pipelineCfg); err != nil {
 		return nil, err
 	}
 
@@ -143,7 +145,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
 	for _, stepCfg := range cfg.Pipeline.Steps {
-		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
+		params := mergePipelineDefaults(stepCfg.Params, pipelineCfg)
 		if usesWorkerFormatParam(stepCfg.Type) {
 			_, hasFormat := params[config.ParamWorkerFormat]
 			_, hasLegacy := params[config.ParamUseOpenAIFormat]

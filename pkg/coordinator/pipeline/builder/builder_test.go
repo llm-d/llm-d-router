@@ -520,6 +520,13 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 	}{
 		{name: "pipeline_bootstrap_port", yaml: sglang("\n    bootstrap_port: 9100"), wantPort: 9100},
 		{name: "env_overrides_yaml_port", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "9200", wantPort: 9200},
+		{name: "env_port_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, envPort: "9200", wantPort: 9200},
+		{
+			name: "env_port_does_not_apply_to_step_override",
+			yaml: "pipeline:\n  kv_connector: kv-nixl\n  steps:\n" +
+				"    - type: prefill\n      params: {kv_connector: kv-sglang}\n    - type: decode\n      params: {kv_connector: kv-sglang}\n",
+			envPort: "9200", wantPort: 8998,
+		},
 		{name: "env_port_out_of_range", yaml: sglang("\n    bootstrap_port: 9100"), envPort: "65536", wantErr: "pipeline: kv_connector_params.bootstrap_port must be 1-65535"},
 		{name: "default_without_params", yaml: "pipeline:\n  kv_connector: kv-sglang\n" + prefillDecode, wantPort: 8998},
 		{name: "null_params_same_as_absent", yaml: sglang(""), wantPort: 8998},
