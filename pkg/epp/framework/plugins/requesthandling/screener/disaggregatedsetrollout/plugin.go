@@ -195,6 +195,9 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split
+	// One entry per route before the first Pod notification, so a routed
+	// request at startup finds no revision instead of an index out of range.
+	screener.distribution.routeShares = routeShares(nil, nil, screener.split)
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
 		screener.prefixMatchDataKey = attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(screener.prefixCache.ProducerName)

@@ -648,3 +648,13 @@ func TestApplyTrafficSplitPercentsSummingTo100AreExact(t *testing.T) {
 		}
 	}
 }
+
+// A routed request can arrive before the first Pod notification, at startup
+// or while the scope has no Pods.
+func TestScreenerRoutedRequestBeforeFirstPodNotification(t *testing.T) {
+	screener := newTestScreener(routesConfig(nil, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	request := &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-a"}}
+	if got := screenCandidates(t, screener, request, splitCandidates(4, 2)); len(got) != 0 {
+		t.Fatalf("got %d endpoints before any Pod is known, want none", len(got))
+	}
+}
