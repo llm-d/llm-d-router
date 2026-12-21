@@ -206,7 +206,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			// this decode endpoint.
 			markStageFailed(r.Context(), routing.StageDecode)
 			logger.Error(err, "decoder sent no response headers in time",
-				"decoderURL", s.config.DecoderURL.String())
+				"decoderURL", decoderURL.String())
 			writeError = sendError(res, r, http.StatusGatewayTimeout, err.Error())
 
 		case errors.Is(err, syscall.ECONNREFUSED):
@@ -279,6 +279,12 @@ func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, er
 		// The timer fired before the headers arrived.
 		if err == nil {
 			_ = resp.Body.Close()
+		}
+		// A caller that went away as the timer fired is not a decode timeout.
+		// The transport returns the cause of ctx, errDecodeHeaderTimeout once
+		// the timer fired, so the caller's error is returned instead of err.
+		if parentErr := req.Context().Err(); parentErr != nil {
+			return nil, parentErr
 		}
 		return nil, fmt.Errorf("%w after %v", errDecodeHeaderTimeout, d)
 	}

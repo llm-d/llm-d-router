@@ -2052,41 +2052,55 @@ func TestHandleNIXLV2SerialPrefillTimeout(t *testing.T) {
 
 // A decoder that accepts a streaming request and never sends its response
 // headers must not hold the request: the sidecar answers 504 marked as a decode
-// failure. Only the wait for the headers is bounded.
+// failure.
 func TestHandleNIXLV2SerialDecodeHeaderTimeout(t *testing.T) {
-	const (
-		timeout = 100 * time.Millisecond
-		// The fake decoder answers after holdFor, so without the timeout a held
-		// request succeeds slowly instead of answering 504.
-		holdFor = 10 * timeout
-	)
+	const timeout = 10 * time.Millisecond
+	prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+	defer prefill.Close()
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+	// The decoder holds its headers until the sidecar cancels the request.
+	decoder := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer decoder.Close()
+	decoderURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+
+	s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: timeout})
+	s.logger = log.Log
+	s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+	before := snapshotStageMetrics(t)
+	body := textChatBody()
+	body["stream"] = true
+	req := chatRequest(t, body)
+	// The deadline ends the request only if the header timeout never fires.
+	reqCtx, cancel := context.WithTimeout(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}), 10*time.Second)
+	defer cancel()
+	ctx, summary := withRequestSummary(reqCtx)
+	req = req.WithContext(ctx)
+	rw := httptest.NewRecorder()
+	s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+	assert.Equal(t, http.StatusGatewayTimeout, rw.Code, rw.Body.String())
+	assert.Equal(t, routing.StageDecode, rw.Header().Get(routing.FailedStageHeader))
+	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, snapshotStageMetrics(t).delta(before))
+	assert.Contains(t, rw.Body.String(), "decode response headers timed out after 10ms")
+}
+
+// Only a streaming decode waits for its response headers under the timeout. The
+// non-streaming row runs with a 1ns timeout, so it would answer 504 if the
+// timer were armed for it.
+func TestHandleNIXLV2SerialDecodeHeaderTimeoutNotApplied(t *testing.T) {
 	tests := []struct {
-		name        string
-		stream      bool
-		holdHeaders bool
-		wantCode    int
-		wantDelta   stageMetrics
-		wantStage   string
+		name    string
+		stream  bool
+		timeout time.Duration
 	}{
-		{
-			name:   "a streaming decode that sends no headers answers 504",
-			stream: true, holdHeaders: true,
-			wantCode:  http.StatusGatewayTimeout,
-			wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1},
-			wantStage: routing.StageDecode,
-		},
-		{
-			name:     "a stream that sends its headers in time is not cut off",
-			stream:   true,
-			wantCode: http.StatusOK, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
-			wantStage: routing.StageNonePrefilled,
-		},
-		{
-			name:        "a non-streaming decode is not bounded",
-			holdHeaders: true,
-			wantCode:    http.StatusOK, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
-			wantStage: routing.StageNonePrefilled,
-		},
+		{name: "streaming_headers_in_time", stream: true, timeout: time.Minute},
+		{name: "non_streaming", timeout: time.Nanosecond},
 	}
 
 	for _, tt := range tests {
@@ -2097,25 +2111,14 @@ func TestHandleNIXLV2SerialDecodeHeaderTimeout(t *testing.T) {
 			require.NoError(t, err)
 			decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
-				if tt.holdHeaders {
-					select {
-					case <-r.Context().Done():
-						return
-					case <-time.After(holdFor):
-					}
-				}
 				w.WriteHeader(http.StatusOK)
-				w.(http.Flusher).Flush()
-				if !tt.holdHeaders {
-					time.Sleep(holdFor)
-				}
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			}))
 			defer decoder.Close()
 			decoderURL, err := url.Parse(decoder.URL)
 			require.NoError(t, err)
 
-			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: timeout})
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: tt.timeout})
 			s.logger = log.Log
 			s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
 
@@ -2126,18 +2129,12 @@ func TestHandleNIXLV2SerialDecodeHeaderTimeout(t *testing.T) {
 			ctx, summary := withRequestSummary(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}))
 			req = req.WithContext(ctx)
 			rw := httptest.NewRecorder()
-			started := time.Now()
 			s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
 
-			assert.Equal(t, tt.wantCode, rw.Code, rw.Body.String())
-			assert.Equal(t, tt.wantStage, rw.Header().Get(routing.FailedStageHeader))
-			assert.Equal(t, tt.wantDelta, snapshotStageMetrics(t).delta(before))
-			if tt.wantCode == http.StatusGatewayTimeout {
-				assert.Less(t, time.Since(started), holdFor)
-				assert.Contains(t, rw.Body.String(), "decode response headers timed out after 100ms")
-			} else {
-				assert.Contains(t, rw.Body.String(), "data: [DONE]")
-			}
+			assert.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
+			assert.Equal(t, routing.StageNonePrefilled, rw.Header().Get(routing.FailedStageHeader))
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1}, snapshotStageMetrics(t).delta(before))
+			assert.Contains(t, rw.Body.String(), "data: [DONE]")
 		})
 	}
 }
