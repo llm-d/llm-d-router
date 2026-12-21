@@ -3963,6 +3963,45 @@ func TestProcessRawMessage_FutureTimestampRecordsNoFreshness(t *testing.T) {
 	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
 }
 
+// A clock ahead of this host leaves every batch from that pod unobserved, so
+// an empty lag series and absent index freshness have a cause an operator can
+// find, reported once per pod rather than once per batch.
+func TestProcessRawMessage_LogsClockSkewOncePerPod(t *testing.T) {
+	// The default funcr verbosity drops V(1) and above, so a captured line
+	// was logged at the level operators see without raising verbosity.
+	var skewLogs []string
+	logger := funcr.New(func(_, args string) {
+		if strings.Contains(args, "stamped ahead of this host's clock") {
+			skewLogs = append(skewLogs, args)
+		}
+	}, funcr.Options{})
+	ctx := log.IntoContext(context.Background(), logger)
+
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9}
+	pool.SetEventFreshness(kvcache.NewEventFreshness(0))
+	t.Cleanup(func() {
+		metrics.CleanupSubscriber("ns/pod-a")
+		metrics.CleanupSubscriber("ns/pod-b")
+	})
+
+	// SourceEndpoint overrides the adapter's pod, and the effective pod is the
+	// identity the tracker is keyed by, so the line names that one.
+	first := &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a", SourceEndpoint: "192.0.2.1:8000"}
+	pool.processRawMessage(ctx, first)
+	pool.processRawMessage(ctx, first)
+
+	require.Len(t, skewLogs, 1, "a pod's clock is reported once, not once per batch")
+	assert.Contains(t, skewLogs[0], `"podIdentifier"="192.0.2.1:8000"`)
+	assert.Contains(t, skewLogs[0], `"modelName"="test-model"`)
+	assert.Contains(t, skewLogs[0], `"skewSeconds"=`, "the line carries how far ahead the engine is")
+
+	pool.processRawMessage(ctx, &RawMessage{
+		Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b", SourceEndpoint: "192.0.2.2:8000",
+	})
+	assert.Len(t, skewLogs, 2, "each pod reports its own clock")
+}
+
 // The consumer path reaches the same tracker, so a skewed batch is dropped
 // there on the same terms as on the owned pool.
 func TestIndexConsumer_FutureTimestampRecordsNoFreshness(t *testing.T) {

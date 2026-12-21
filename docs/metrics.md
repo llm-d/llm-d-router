@@ -1531,7 +1531,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
-| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. |
+| `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |
 | `llm_d_epp_kv_cache_index_clear_duration_seconds` | Histogram | - | Index Clear call duration. |
@@ -1548,6 +1548,12 @@ first event with that tag is skipped. The EPP also logs
 `Skipping KV events with an unknown tag` at INFO level the first time it skips each `tag` value,
 with the pod and model of that event. A rising count for a tag means the engine sends an event type
 that this router version ignores.
+
+An engine whose clock runs ahead of the router stamps every batch in the future, which leaves the
+lag series empty and the freshness attributes below absent for that pod. The EPP logs
+`KV event batch is stamped ahead of this host's clock` at INFO level the first time it sees such a
+batch from a pod, with how far ahead the stamp is, so an empty series can be told apart from a pod
+that has published nothing.
 
 #### Explaining a routing decision from a trace
 

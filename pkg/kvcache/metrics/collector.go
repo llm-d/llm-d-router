@@ -240,8 +240,12 @@ var (
 	// index is for the pod the batch came from. Labeled by engine type and pod
 	// identifier; CleanupSubscriber drops a pod's series with the subscriber.
 	//
-	// Buckets reach further than DefBuckets: a backlogged engine or a ZMQ
-	// reconnect puts lag well past 10s, and those are the cases worth seeing.
+	// This is the only histogram here carrying a pod identity, so the ladder is
+	// sized for that: 14 boundaries are 17 series per pod and engine, where
+	// metricsutil.GeneralLatencyBuckets would be 38. It still reaches 120s,
+	// which DefBuckets does not, for a backlogged engine or a ZMQ reconnect.
+	// The identity comes from the fleet, so the series count follows the fleet
+	// size rather than anything a client sends.
 	EventsProcessingLag = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_processing_lag_seconds",
 		Help: metricsutil.HelpMsgWithStability(

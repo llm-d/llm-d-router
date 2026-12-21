@@ -24,10 +24,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-// DefaultEventFreshnessPods caps how many pods EventFreshness tracks. Entries
+// defaultEventFreshnessPods caps how many pods EventFreshness tracks. Entries
 // are dropped when a subscriber goes away, so the cap only has to survive pod
 // churn between those cleanups.
-const DefaultEventFreshnessPods = 1024
+const defaultEventFreshnessPods = 1024
 
 // maxFreshnessLinks caps the links one Observe call returns. Matching reads a
 // filtered candidate set, so the cap bounds a span's size in configurations
@@ -69,10 +69,10 @@ type FreshnessObservation struct {
 }
 
 // NewEventFreshness returns a tracker holding at most limit pods. A limit of
-// zero or less selects DefaultEventFreshnessPods.
+// zero or less selects defaultEventFreshnessPods.
 func NewEventFreshness(limit int) *EventFreshness {
 	if limit <= 0 {
-		limit = DefaultEventFreshnessPods
+		limit = defaultEventFreshnessPods
 	}
 	return &EventFreshness{
 		pods:  make(map[string]podFreshness),
@@ -182,10 +182,10 @@ func (f *EventFreshness) Observe(podIdentifiers sets.Set[string]) FreshnessObser
 	return obs
 }
 
-// AgeFor reports how old the newest applied event for podIdentifier is. The
+// ageFor reports how old the newest applied event for podIdentifier is. The
 // second result is false when the pod has not applied one, which scoring
 // reports as a missing attribute rather than as an age of zero.
-func (f *EventFreshness) AgeFor(podIdentifier string) (time.Duration, bool) {
+func (f *EventFreshness) ageFor(podIdentifier string) (time.Duration, bool) {
 	if f == nil {
 		return 0, false
 	}

@@ -252,7 +252,7 @@ func (k *Indexer) ScoreTokens(
 	// and links of the candidate set are reported by MatchBlockKeys, which
 	// every caller of the index reaches.
 	if top, ok := topScoringPod(podScores); ok {
-		if age, known := k.eventFreshness.AgeFor(top); known {
+		if age, known := k.eventFreshness.ageFor(top); known {
 			span.SetAttributes(semconv.LLMDKVCacheIndexFreshnessTopPodAgeSeconds(age.Seconds()))
 		}
 	}

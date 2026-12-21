@@ -343,6 +343,10 @@ type Pool struct {
 	// loggedUnknownTags holds the tag label values already logged, so each
 	// is logged once per pool.
 	loggedUnknownTags sync.Map
+
+	// loggedSkewedPods holds the pods whose batches arrived stamped ahead of
+	// this host's clock, so that is logged once per pod rather than per batch.
+	loggedSkewedPods sync.Map
 }
 
 // NewPool creates a Pool with a sharded worker setup.
@@ -462,6 +466,10 @@ func (p *Pool) addQueueDepth(delta int64) {
 
 // SetEventFreshness wires the tracker the index reports from. The indexer owns
 // it because it is constructed first; the pool is the only writer.
+//
+// Set it on whichever pool indexes. A subscribing pool that hands batches to a
+// consumer indexes into the consumer's index and the consumer records there,
+// so setting it on both would record one batch twice, under two spans.
 func (p *Pool) SetEventFreshness(freshness *kvcache.EventFreshness) {
 	p.eventFreshness = freshness
 }
@@ -671,7 +679,17 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	// the snapshot, not of live indexing.
 	if applied && !msg.replayed {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
-			if lag, measured := p.observeApplyLag(eventTime, msg); measured && tracingActive {
+			lag, measured := p.observeApplyLag(eventTime, msg)
+			if !measured {
+				// A clock ahead of this host leaves every batch from that pod
+				// unobserved, so the empty lag series and the absent index
+				// freshness have a cause an operator can find. Logged once per
+				// pod, since the condition holds until a clock moves.
+				if _, logged := p.loggedSkewedPods.LoadOrStore(podID, struct{}{}); !logged {
+					logger.Info("KV event batch is stamped ahead of this host's clock, leaving its apply lag and index freshness unobserved",
+						"podIdentifier", podID, "modelName", modelName, "skewSeconds", -lag)
+				}
+			} else if tracingActive {
 				span.SetAttributes(semconv.LLMDKVCacheEventsApplyLagSeconds(lag))
 			}
 			// Freshness describes the index, which the matcher reports with
@@ -1030,8 +1048,9 @@ func subscriberLabel(msg *RawMessage) string {
 // A batch with no timestamp and one from a clock ahead of this host are both
 // dropped rather than recorded as zero: a zero observation claims a fresh index
 // and would pull a latency quantile down, which is worse than a gap in the
-// series. Clock skew between the engine and the router is the usual cause, so
-// the condition is reported where an operator can see it.
+// series. The second result separates the two for the caller, which logs the
+// skew once per pod so an empty series has a cause. The first result carries
+// the negative lag with it.
 //
 // The observation goes through the receiver's metrics registration, which
 // holds the series open for the write: the worker queue can hand a batch over
@@ -1041,7 +1060,7 @@ func subscriberLabel(msg *RawMessage) string {
 func (p *Pool) observeApplyLag(eventTime time.Time, msg *RawMessage) (float64, bool) {
 	lag := time.Since(eventTime).Seconds()
 	if lag < 0 {
-		return 0, false
+		return lag, false
 	}
 	if msg.subscriberMetrics != nil {
 		msg.subscriberMetrics.RecordProcessingLag(p.engineType, lag)

@@ -60,11 +60,11 @@ func TestEventFreshnessObserveReportsStalestPod(t *testing.T) {
 	assert.Equal(t, 2, obs.Known)
 	assert.Equal(t, 9*time.Second, obs.MaxAge)
 
-	age, known := f.AgeFor("pod-a")
+	age, known := f.ageFor("pod-a")
 	assert.True(t, known)
 	assert.Equal(t, 2*time.Second, age)
 
-	_, known = f.AgeFor("pod-missing")
+	_, known = f.ageFor("pod-missing")
 	assert.False(t, known, "a pod that applied nothing has no age")
 }
 
@@ -102,7 +102,7 @@ func TestEventFreshnessKeepsNewestTimestamp(t *testing.T) {
 	f.Record("pod-a", now.Add(-time.Second), trace.SpanContext{})
 	f.Record("pod-a", now.Add(-time.Minute), trace.SpanContext{})
 
-	age, known := f.AgeFor("pod-a")
+	age, known := f.ageFor("pod-a")
 	require.True(t, known)
 	assert.Equal(t, time.Second, age, "an older batch must not age the entry")
 }
@@ -115,7 +115,7 @@ func TestEventFreshnessForgetDropsPod(t *testing.T) {
 	f.Record("pod-a", now.Add(-time.Second), trace.SpanContext{})
 	f.Forget("pod-a")
 
-	_, known := f.AgeFor("pod-a")
+	_, known := f.ageFor("pod-a")
 	assert.False(t, known)
 	assert.Zero(t, f.Observe(sets.New("pod-a")).Known)
 }
@@ -168,16 +168,16 @@ func TestEventFreshnessEvictsOldestAtLimit(t *testing.T) {
 	f.Record("pod-recent", now.Add(-time.Second), trace.SpanContext{})
 	f.Record("pod-new", now, trace.SpanContext{})
 
-	_, known := f.AgeFor("pod-old")
+	_, known := f.ageFor("pod-old")
 	assert.False(t, known, "the stalest entry is evicted at the limit")
-	_, known = f.AgeFor("pod-recent")
+	_, known = f.ageFor("pod-recent")
 	assert.True(t, known)
-	_, known = f.AgeFor("pod-new")
+	_, known = f.ageFor("pod-new")
 	assert.True(t, known)
 
 	// Updating a pod already held is not a new entry, so it evicts nothing.
 	f.Record("pod-recent", now, trace.SpanContext{})
-	_, known = f.AgeFor("pod-new")
+	_, known = f.ageFor("pod-new")
 	assert.True(t, known)
 }
 
@@ -201,7 +201,7 @@ func TestEventFreshnessNilIsUsable(t *testing.T) {
 	obs := f.Observe(sets.New("pod-a"))
 	assert.Zero(t, obs.Known)
 	assert.Empty(t, obs.Links)
-	_, known := f.AgeFor("pod-a")
+	_, known := f.ageFor("pod-a")
 	assert.False(t, known)
 }
 
@@ -218,7 +218,7 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 
 		f.Record("pod-a", now.Add(10*time.Second), sampledSpanContext(t, 1, 1))
 
-		_, known := f.AgeFor("pod-a")
+		_, known := f.ageFor("pod-a")
 		assert.False(t, known, "a skewed batch is not an applied batch")
 		obs := f.Observe(sets.New("pod-a"))
 		assert.Zero(t, obs.Known, "scoring must not read an age of zero for it")
@@ -233,7 +233,7 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 		f.Record("pod-a", now.Add(-3*time.Second), sampledSpanContext(t, 1, 1))
 		f.Record("pod-a", now.Add(10*time.Second), sampledSpanContext(t, 2, 2))
 
-		age, known := f.AgeFor("pod-a")
+		age, known := f.ageFor("pod-a")
 		require.True(t, known)
 		assert.Equal(t, 3*time.Second, age, "the last valid batch still describes the index")
 
@@ -251,7 +251,7 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 		f.Record("pod-a", now.Add(10*time.Second), sampledSpanContext(t, 2, 2))
 		f.Record("pod-a", now.Add(-2*time.Second), sampledSpanContext(t, 1, 1))
 
-		age, known := f.AgeFor("pod-a")
+		age, known := f.ageFor("pod-a")
 		require.True(t, known, "a skewed batch must not block the batches behind it")
 		assert.Equal(t, 2*time.Second, age)
 
@@ -271,9 +271,9 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 		f.Record("pod-a", now.Add(-time.Hour), trace.SpanContext{})
 		f.Record("pod-b", now.Add(10*time.Second), trace.SpanContext{})
 
-		_, known := f.AgeFor("pod-a")
+		_, known := f.ageFor("pod-a")
 		assert.True(t, known)
-		_, known = f.AgeFor("pod-b")
+		_, known = f.ageFor("pod-b")
 		assert.False(t, known)
 	})
 }
@@ -287,7 +287,7 @@ func TestEventFreshnessRecordsTheCurrentInstant(t *testing.T) {
 
 	f.Record("pod-a", now, trace.SpanContext{})
 
-	age, known := f.AgeFor("pod-a")
+	age, known := f.ageFor("pod-a")
 	require.True(t, known)
 	assert.Zero(t, age)
 }
