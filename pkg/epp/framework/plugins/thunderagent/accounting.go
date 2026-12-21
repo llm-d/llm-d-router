@@ -93,7 +93,6 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 	// is in flight.
 	estimate := max(estimateTokens(request.RequestSizeBytes), 1)
 	s.inflightTokens += estimate
-	s.turnCount++
 	s.lastActivity = now
 	m.mu.Unlock()
 
