@@ -221,6 +221,7 @@ func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.Reque
 		return err
 	}
 	reqCtx.TokenIDs = tokenIDs
+	reqCtx.PreTokenized = nil
 
 	if rawSampling := reqCtx.Body["sampling_params"]; rawSampling != nil {
 		if _, ok := rawSampling.(map[string]any); !ok {
@@ -291,10 +292,13 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		}
 		tokenIDs := renderResp[0].TokenIDs
 		reqCtx.TokenIDs = tokenIDs
+		reqCtx.PreTokenized = nil
 		if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 			return err
 		}
-		reqCtx.Body["prompt"] = tokenIDs
+		if forwardsCompletionsTokenIDs(reqCtx) {
+			reqCtx.Body[reqcommon.FieldPrompt] = tokenIDs
+		}
 		logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
 		return nil
 
@@ -305,6 +309,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		// because RequestContext.TokenIDs holds one sequence.
 		if len(p) == 0 {
 			reqCtx.TokenIDs = []uint32{}
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is empty array, skipping render", "token_ids_len", 0)
 			return nil
 		}
@@ -324,6 +329,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 				return fmt.Errorf("render: %w", err)
 			}
 			reqCtx.TokenIDs = tokenIDs
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
 			return nil
 		case string:
@@ -397,6 +403,7 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
 	reqCtx.TokenIDs = renderResp.TokenIDs
+	reqCtx.PreTokenized = nil
 	if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 		return err
 	}
@@ -519,18 +526,24 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 // The server keeps both fields as json.RawMessage, so an explicit JSON null
 // arrives as the bytes "null" rather than a nil value.
 func bodySetsProcessorKwargs(body map[string]any) bool {
-	for _, field := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
-		switch v := body[field].(type) {
-		case nil:
-		case json.RawMessage:
-			if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return true
-			}
-		default:
-			return true
-		}
+	return bodyFieldSet(body, reqcommon.FieldMMProcessorKwargs) || bodyFieldSet(body, reqcommon.FieldMediaIOKwargs)
+}
+
+// bodyFieldSet reports whether body sets field to a non-null value. The server
+// keeps uninspected fields as json.RawMessage, so an explicit JSON null arrives
+// as the bytes "null" rather than a nil value.
+func bodyFieldSet(body map[string]any, field string) bool {
+	if body == nil {
+		return false
 	}
-	return false
+	switch v := body[field].(type) {
+	case nil:
+		return false
+	case json.RawMessage:
+		return !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+	default:
+		return true
+	}
 }
 
 // postRender marshals reqCtx.Body, asking for no tensors unless mm_payload is

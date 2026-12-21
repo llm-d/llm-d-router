@@ -256,10 +256,14 @@ func TestStripInternalHeaders(t *testing.T) {
 		"X-Llm-D-Trusted-Caller-Auth":            {"v1=1764878400.deadbeef"},
 		"X-Request-Id":                           {"abc-123"},
 	}
+	for _, name := range reqcommon.SGLangOverrideHeaderKeys {
+		headers.Set(name, "client-value")
+	}
 
 	StripInternalHeaders(headers)
 
-	for _, name := range []string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey} {
+	stripped := append([]string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey}, reqcommon.SGLangOverrideHeaderKeys...)
+	for _, name := range stripped {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s should be stripped: %v", name, headers)
 		}
@@ -341,5 +345,30 @@ func TestStripHopByHopHeaders_RemovesConnectionNominatedHeaders(t *testing.T) {
 	}
 	if got := headers.Get("x-keep"); got != "kept" {
 		t.Errorf("X-Keep = %q, want %q", got, "kept")
+	}
+}
+
+func TestForwardedHeaders_ExcludesClientOverrides(t *testing.T) {
+	names := []string{
+		"x-override-bootstrap-host",
+		"x-override-bootstrap-port",
+		"x-override-bootstrap-room",
+		"x-override-routed-dp-rank",
+		"x-override-disagg-prefill-dp-rank",
+	}
+	rc := &RequestContext{OriginalHeaders: http.Header{"X-Keep": {"kept"}}}
+	for _, name := range names {
+		rc.OriginalHeaders.Set(name, "client-value")
+	}
+
+	out := rc.ForwardedHeaders()
+
+	for _, name := range names {
+		if _, ok := out[name]; ok {
+			t.Errorf("%s should not be forwarded: %v", name, out)
+		}
+	}
+	if got := out["x-keep"]; got != "kept" {
+		t.Errorf("x-keep = %q, want %q", got, "kept")
 	}
 }

@@ -521,6 +521,14 @@ func RewritePriority(frame []byte, priority int64) ([]byte, error) {
 	return protoscan.ReplaceVarintField(frame, reqPriority, int64Varint(priority), false)
 }
 
+// RewriteRoutedDPRank returns frame with every routed_dp_rank field removed
+// and rank set, in one allocation. Other fields, including bootstrap_* and
+// disagg_prefill_dp_rank, are kept. frame is a full gRPC frame, as is the
+// result. routed_dp_rank is optional, so rank 0 is still written.
+func RewriteRoutedDPRank(frame []byte, rank int64) ([]byte, error) {
+	return protoscan.ReplaceVarintField(frame, reqRoutedDPRank, int64Varint(rank), false)
+}
+
 // DropBootstrap returns a new frame without bootstrap_host, bootstrap_port,
 // bootstrap_room, routed_dp_rank, or disagg_prefill_dp_rank, along with the
 // canonical names of the dropped fields in schema order. When the request

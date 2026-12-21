@@ -129,17 +129,15 @@ func (s *SchedulingContextState) Clone() plugin.StateData {
 	}
 }
 
-// updateCell coordinates the asynchronous indexer Add queued in PreRequest
-// with a rollback in ResponseBody that can run before the queued Add does.
+// updateCell orders the asynchronous indexer Add queued in PreRequest
+// against rollback by RequestAbandoned or ResponseBody.
 type updateCell struct {
 	mu         sync.Mutex
 	rolledBack bool
 }
 
-// indexUpdateRecord is the set of indexer entries PreRequest added for one
-// request: the prompt hashes and the servers they were recorded for. It
-// survives until the response reports whether the request ran, so a failed
-// response can remove entries no pod computed.
+// indexUpdateRecord tracks the prompt hashes and servers for one request
+// so the producer can undo its optimistic index update.
 type indexUpdateRecord struct {
 	servers         []server
 	perPromptHashes [][]blockHash
@@ -234,17 +232,12 @@ type config struct {
 	// SyncCrossReplicaState controls whether recent per-prompt prefix hashes are
 	// published through a configured CrossReplicaSyncer. Unset defaults to true.
 	SyncCrossReplicaState *bool `json:"syncCrossReplicaState,omitempty"`
-	// MaxSyncedTokens caps total tokens across prompts in each replica's
-	// per-endpoint recent window (converted to hashes via blockSizeTokens).
-	// Aggregate does not re-apply this cap to the union of replicas. Unset or
-	// <= 0 defaults to defaultMaxSyncedTokens.
+	// MaxSyncedTokens caps both the per-replica and merged recent windows
+	// for each endpoint. Non-positive values use defaultMaxSyncedTokens.
 	MaxSyncedTokens int `json:"maxSyncedTokens,omitempty"`
-	// CrossReplicaStateTTL keeps this replica's published recent window in
-	// redis-syncer for at least this long after its last refresh, so an EPP
-	// restarted in place can still import the window of the process it
-	// replaced. Other syncers ignore it. Values at or below the syncer's state
-	// TTL have no effect. Unset keeps the syncer's TTL. Set it only after every
-	// EPP replica supports it.
+	// CrossReplicaStateTTL extends the syncer's TTL for recent windows.
+	// redis-syncer applies it to published windows. Each p2p-syncer applies
+	// its local setting to received windows. A shorter TTL has no effect.
 	CrossReplicaStateTTL *metav1.Duration `json:"crossReplicaStateTTL,omitempty"`
 	// ExcludeDecodeWhenDisaggregated records a disaggregated request on the prefill endpoint only,
 	// for hybrid Mamba/GDN models whose decode endpoints cannot reuse KV received over the P/D

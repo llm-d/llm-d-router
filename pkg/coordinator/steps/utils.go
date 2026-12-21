@@ -847,3 +847,19 @@ func sendsPromptTokenIDs(enabled bool, reqCtx *pipeline.RequestContext, apiType 
 		return false
 	}
 }
+
+// forwardsCompletionsTokenIDs reports whether a /v1/completions step may
+// replace prompt with reqCtx.TokenIDs. Echo and suffix requests keep the client
+// prompt because the engine needs its text to echo or fill in the middle.
+func forwardsCompletionsTokenIDs(reqCtx *pipeline.RequestContext) bool {
+	if len(reqCtx.TokenIDs) == 0 {
+		return false
+	}
+	if reqcommon.BoolFieldEnabled(reqCtx.Body, reqcommon.FieldEcho) {
+		return false
+	}
+	if _, set := reqcommon.FieldValue(reqCtx.Body, reqcommon.FieldSuffix); set {
+		return false
+	}
+	return true
+}

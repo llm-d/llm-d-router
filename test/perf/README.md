@@ -99,10 +99,12 @@ run status; the target: its ID, its setup with file paths relative to the
 repository root, a digest of that setup and of the contents of the files it
 references other than the router config, and the SHA-256 of the router config;
 the EPP commit from the `llm_d_epp_info` metric; the container
-image digests; every container's idle and peak CPU and memory; and the
-scheduler latency percentiles and mean. Records are written under the same
-condition as the markdown row and sync to GCS with the rest of the results
-folder.
+image digests; every container's idle and peak CPU and memory; the
+scheduler latency percentiles and mean; and client-side `inference-perf`
+metrics (TTFT, TPOT, ITL, request latency, throughput, success rate, and
+goodput when configured) extracted from the job's `summary_lifecycle_metrics`
+report. Records are written under the same condition as the markdown row and
+sync to GCS with the rest of the results folder.
 
 ### Trend check
 

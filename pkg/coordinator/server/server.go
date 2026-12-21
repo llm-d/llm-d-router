@@ -143,15 +143,22 @@ func canonicalizeInferencePath(routes chi.Routes) func(http.Handler) http.Handle
 				next.ServeHTTP(w, r)
 				return
 			}
-			r2 := new(http.Request)
-			*r2 = *r
-			r2.URL = new(url.URL)
-			*r2.URL = *r.URL
-			r2.URL.Path = c
-			r2.URL.RawPath = ""
-			next.ServeHTTP(w, r2)
+			next.ServeHTTP(w, withPath(r, c))
 		})
 	}
+}
+
+// withPath returns a copy of r with its decoded path set to p and no raw
+// path, as http.StripPrefix copies, so middleware outside keeps the client's
+// path.
+func withPath(r *http.Request, p string) *http.Request {
+	r2 := new(http.Request)
+	*r2 = *r
+	r2.URL = new(url.URL)
+	*r2.URL = *r.URL
+	r2.URL.Path = p
+	r2.URL.RawPath = ""
+	return r2
 }
 
 // routeSpanName names the server span after the matched route template and
@@ -197,6 +204,26 @@ func WithWorkerProtocol(protocol string) Option {
 	}
 }
 
+// WithRealIP sets whether the server takes the client address from the
+// X-Forwarded-For and X-Real-IP headers (default true). Enable it only behind
+// a trusted L7 hop that sets those headers; behind an L4 load balancer the
+// client sets them itself.
+func WithRealIP(enabled bool) Option {
+	return func(s *Server) {
+		s.realIP = enabled
+	}
+}
+
+// WithReadinessCheck adds a check that /readyz runs after the drain check. A
+// check that returns an error makes /readyz answer 503.
+func WithReadinessCheck(check func() error) Option {
+	return func(s *Server) {
+		if check != nil {
+			s.readinessChecks = append(s.readinessChecks, check)
+		}
+	}
+}
+
 type Server struct {
 	frontendProxy                *httputil.ReverseProxy
 	httpServer                   *http.Server
@@ -210,6 +237,8 @@ type Server struct {
 	certPath                     string
 	tls                          tlsProfile
 	draining                     atomic.Bool
+	realIP                       bool
+	readinessChecks              []func() error
 }
 
 func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client, opts ...Option) (*Server, error) {
@@ -258,6 +287,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		secureServing:                cfg.SecureServing,
 		certPath:                     cfg.CertPath,
 		tls:                          profile,
+		realIP:                       true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -290,23 +320,29 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	// Outside Recoverer, so a request whose handler panicked is still renamed.
 	r.Use(routeSpanName)
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP) //nolint:staticcheck // coordinator runs behind a trusted gateway that sets the forwarded-IP headers
+	if s.realIP {
+		r.Use(middleware.RealIP) //nolint:staticcheck // enabled only behind a trusted hop that sets the forwarded-IP headers
+	}
 	r.Use(middleware.Recoverer)
 	r.Use(logRequestResponse)
 	// After logRequestResponse, so the log keeps the path the client sent.
 	r.Use(canonicalizeInferencePath(r))
 
-	r.Post(reqcommon.PathChatCompletions, s.handleInference)
-	r.Post(reqcommon.PathCompletions, s.handleInference)
-	r.Post(reqcommon.PathResponses, s.handleInference)
-	r.Post(reqcommon.PathMessages, s.handleInference)
-	r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-	// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
-	for _, gr := range grpcRoutes {
-		scan := gr.scan
-		r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
-			s.serveGRPC(w, req, scan, true)
-		})
+	// With no steps and no loopback frontend, every non-probe request reaches
+	// the passthrough.
+	if len(p.Steps()) > 0 || s.frontendProxy != nil {
+		r.Post(reqcommon.PathChatCompletions, s.handleInference)
+		r.Post(reqcommon.PathCompletions, s.handleInference)
+		r.Post(reqcommon.PathResponses, s.handleInference)
+		r.Post(reqcommon.PathMessages, s.handleInference)
+		r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
+		// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		for _, gr := range grpcRoutes {
+			scan := gr.scan
+			r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
+				s.serveGRPC(w, req, scan, true)
+			})
+		}
 	}
 	r.Get(pathHealthz, s.handleHealth)
 	r.Get(pathReadyz, s.handleReady)

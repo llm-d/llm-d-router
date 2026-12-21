@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
@@ -148,7 +149,6 @@ outer:
 func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	groups := map[string][]*entry{}
 	order := []string{}
-	var replicas []fwksched.Endpoint
 	for _, e := range entries {
 		key := groupKey(e.hashes)
 		if key == "" {
@@ -158,17 +158,16 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			order = append(order, key)
 		}
 		groups[key] = append(groups[key], e)
-		if replicas == nil {
-			replicas = e.pods
-		}
-	}
-	if len(replicas) == 0 {
-		return
 	}
 
 	shared := sharedPrefixKeys(groups, order, minColocateBlocks)
 	var groupUnits, singleUnits []string
 	counts := map[string]int{} // prefix-block count per placed unit, computed once
+	// Screeners narrow candidates per request, so a unit is split into parts
+	// whose members share a candidate, and each part is placed only on those.
+	// The fair share spans the candidates of every part.
+	parts := map[string][]unitPart{}
+	seen := map[fwkdl.ID]bool{}
 	for _, key := range order {
 		switch {
 		case len(groups[key]) >= 2:
@@ -179,8 +178,14 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			continue
 		}
 		counts[key] = totalBlocks(groups[key][0].hashes)
+		parts[key] = splitByReach(groups[key])
+		for _, part := range parts[key] {
+			for _, r := range part.candidates {
+				seen[r.id] = true
+			}
+		}
 	}
-	if len(groupUnits) == 0 && len(singleUnits) == 0 {
+	if len(seen) == 0 {
 		return
 	}
 
@@ -200,18 +205,58 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 			total += len(groups[key])
 		}
 	}
-	maxShare := (total + len(replicas) - 1) / len(replicas) // ceil: fair share per replica
+	maxShare := (total + len(seen) - 1) / len(seen) // ceil: fair share per replica
 
 	idx := newBatchIndex()
 	load := map[string]int{} // per-replica load in the balancing unit (requests or blocks)
 	// Groups first, then prefix-sharing singletons: same order as before, without
 	// allocating a combined slice.
 	for _, key := range groupUnits {
-		placeGroup(groups[key], replicas, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		perReplica := map[string]int{} // shared by the unit's parts so they share k
+		for _, part := range parts[key] {
+			placeGroup(part.members, part.candidates, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
+		}
 	}
 	for _, key := range singleUnits {
-		placeGroup(groups[key], replicas, k, minColocateBlocks, maxShare, counts[key], idx, load, byTokens)
+		perReplica := map[string]int{} // shared by the unit's parts so they share k
+		for _, part := range parts[key] {
+			placeGroup(part.members, part.candidates, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
+		}
 	}
+}
+
+// unitPart is a set of a unit's members with the same candidate endpoints.
+type unitPart struct {
+	key        string // the sorted candidate IDs
+	members    []*entry
+	candidates []candidate
+}
+
+// splitByReach groups a unit's members by their exact candidate set. Parts are
+// ordered narrowest first (ties by candidates), so a narrowed member takes its
+// few endpoints before members that can go elsewhere fill them, and the result
+// does not depend on arrival order.
+func splitByReach(members []*entry) []unitPart {
+	var parts []unitPart
+	index := map[string]int{}
+	for _, m := range members {
+		ids := make([]string, len(m.candidates))
+		for i, c := range m.candidates {
+			ids[i] = c.id.String()
+		}
+		slices.Sort(ids)
+		key := strings.Join(ids, "\x00")
+		if i, ok := index[key]; ok {
+			parts[i].members = append(parts[i].members, m)
+			continue
+		}
+		index[key] = len(parts)
+		parts = append(parts, unitPart{key: key, members: []*entry{m}, candidates: m.candidates})
+	}
+	slices.SortFunc(parts, func(a, b unitPart) int {
+		return cmp.Or(cmp.Compare(len(a.candidates), len(b.candidates)), cmp.Compare(a.key, b.key))
+	})
+	return parts
 }
 
 // sortByPrefixLen orders keys by descending prefix-block count (stable).
@@ -225,8 +270,9 @@ func sortByPrefixLen(keys []string, counts map[string]int) {
 // request). The first (primary) replica is chosen with the inter-unit prefix
 // preference bounded by the fair-share cap; remaining samples (when k caps the
 // group) spill to least-loaded replicas. The unit's blocks are then recorded so
-// later units can match against it.
-func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load map[string]int, byTokens bool) {
+// later units can match against it. perReplica counts the unit's requests
+// already on each replica, across all of its parts.
+func placeGroup(members []*entry, replicas []candidate, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load, perReplica map[string]int, byTokens bool) {
 	if len(replicas) == 0 {
 		return
 	}
@@ -241,11 +287,11 @@ func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBl
 		matches = idx.longestPrefix(hashes)
 	}
 
-	perReplica := map[string]int{} // requests of this unit already on a replica
 	i := 0
 	for i < len(members) {
 		target := pickReplica(replicas, perReplica, k, load, matches, minColocateBlocks, maxShare, preferMatch)
-		name := target.GetMetadata().ID.String()
+		id := target.id
+		name := id.String()
 
 		run := len(members) - i
 		if k != unlimitedPerReplica {
@@ -258,7 +304,7 @@ func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBl
 			}
 		}
 		for j := 0; j < run; j++ {
-			members[i+j].assigned = target
+			members[i+j].assigned = &id
 		}
 		firstTouch := perReplica[name] == 0
 		perReplica[name] += run
@@ -280,7 +326,7 @@ func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBl
 
 	for _, m := range members {
 		if m.assigned != nil {
-			idx.add(hashes, m.assigned.GetMetadata().ID.String())
+			idx.add(hashes, m.assigned.String())
 		}
 	}
 }
@@ -291,13 +337,13 @@ func placeGroup(members []*entry, replicas []fwksched.Endpoint, k, minColocateBl
 // its fair share of the batch; otherwise, or when no such replica exists, it
 // falls back to the least batch-loaded replica. The fair-share bound is what
 // keeps many prefix-sharing groups from stampeding onto a single replica.
-func pickReplica(replicas []fwksched.Endpoint, perReplica map[string]int, k int, load, matches map[string]int, minColocateBlocks, maxShare int, preferMatch bool) fwksched.Endpoint {
+func pickReplica(replicas []candidate, perReplica map[string]int, k int, load, matches map[string]int, minColocateBlocks, maxShare int, preferMatch bool) candidate {
 	if preferMatch {
-		var best fwksched.Endpoint
+		bestIdx := -1
 		var bestName string
 		bestMatch := 0
-		for _, r := range replicas {
-			name := r.GetMetadata().ID.String()
+		for i, r := range replicas {
+			name := r.id.String()
 			if k != unlimitedPerReplica && perReplica[name] >= k {
 				continue
 			}
@@ -308,12 +354,12 @@ func pickReplica(replicas []fwksched.Endpoint, perReplica map[string]int, k int,
 			if m < minColocateBlocks {
 				continue
 			}
-			if best == nil || m > bestMatch || (m == bestMatch && less(r, name, load, best, bestName)) {
-				best, bestName, bestMatch = r, name, m
+			if bestIdx < 0 || m > bestMatch || (m == bestMatch && less(r, name, load, replicas[bestIdx], bestName)) {
+				bestIdx, bestName, bestMatch = i, name, m
 			}
 		}
-		if best != nil {
-			return best
+		if bestIdx >= 0 {
+			return replicas[bestIdx]
 		}
 	}
 	return pickLeastLoaded(replicas, perReplica, k, load)
@@ -322,28 +368,28 @@ func pickReplica(replicas []fwksched.Endpoint, perReplica map[string]int, k int,
 // pickLeastLoaded returns the least batch-loaded replica with capacity for this
 // group, falling back to the overall least-loaded replica when all are at the
 // cap.
-func pickLeastLoaded(replicas []fwksched.Endpoint, perReplica map[string]int, k int, load map[string]int) fwksched.Endpoint {
-	var best fwksched.Endpoint
+func pickLeastLoaded(replicas []candidate, perReplica map[string]int, k int, load map[string]int) candidate {
+	bestIdx := -1
 	var bestName string
-	for _, r := range replicas {
-		name := r.GetMetadata().ID.String()
+	for i, r := range replicas {
+		name := r.id.String()
 		if k != unlimitedPerReplica && perReplica[name] >= k {
 			continue
 		}
-		if best == nil || less(r, name, load, best, bestName) {
-			best, bestName = r, name
+		if bestIdx < 0 || less(r, name, load, replicas[bestIdx], bestName) {
+			bestIdx, bestName = i, name
 		}
 	}
-	if best != nil {
-		return best
+	if bestIdx >= 0 {
+		return replicas[bestIdx]
 	}
-	for _, r := range replicas {
-		name := r.GetMetadata().ID.String()
-		if best == nil || less(r, name, load, best, bestName) {
-			best, bestName = r, name
+	for i, r := range replicas {
+		name := r.id.String()
+		if bestIdx < 0 || less(r, name, load, replicas[bestIdx], bestName) {
+			bestIdx, bestName = i, name
 		}
 	}
-	return best
+	return replicas[bestIdx]
 }
 
 // less reports whether replica a should be preferred over replica b: lower
@@ -353,15 +399,25 @@ func pickLeastLoaded(replicas []fwksched.Endpoint, perReplica map[string]int, k 
 // deliberately differ from the load-aware-scorer's WaitingQueueSize signal, since
 // placement balances work already committed in this window rather than queue depth
 // observed downstream.
-func less(a fwksched.Endpoint, aName string, load map[string]int, b fwksched.Endpoint, bName string) bool {
+func less(a candidate, aName string, load map[string]int, b candidate, bName string) bool {
 	if load[aName] != load[bName] {
 		return load[aName] < load[bName]
 	}
-	ra, rb := runningRequests(a), runningRequests(b)
-	if ra != rb {
-		return ra < rb
+	if a.running != b.running {
+		return a.running < b.running
 	}
 	return aName < bName
+}
+
+func snapshotCandidates(pods []fwksched.Endpoint) []candidate {
+	out := make([]candidate, len(pods))
+	for i, p := range pods {
+		out[i] = candidate{
+			id:      p.GetMetadata().ID,
+			running: runningRequests(p),
+		}
+	}
+	return out
 }
 
 // runningRequests returns the endpoint's running-request count, or 0 when

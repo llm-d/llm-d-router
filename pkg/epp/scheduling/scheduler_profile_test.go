@@ -20,6 +20,7 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -43,6 +44,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 )
 
 func TestSchedulePlugins(t *testing.T) {
@@ -514,6 +516,65 @@ func TestRunWithOutOfRangeScores(t *testing.T) {
 			}
 			if picker.WinnerEndpointScore != test.wantTotal {
 				t.Errorf("winner score = %v, want %v", picker.WinnerEndpointScore, test.wantTotal)
+			}
+		})
+	}
+}
+
+// TestRunWithNonFiniteScores verifies that Run maps NaN and negative
+// infinity to zero and positive infinity to one before weighting.
+func TestRunWithNonFiniteScores(t *testing.T) {
+	tests := []struct {
+		name      string
+		endpoints []string
+		scores    map[string]float64
+		wantPick  string
+		wantScore float64
+	}{
+		{name: "nan_scored_endpoint_loses_to_scored_endpoint", endpoints: []string{"pod-a", "pod-b"},
+			scores: map[string]float64{"pod-a": math.NaN(), "pod-b": 0.9}, wantPick: "pod-b", wantScore: 0.9},
+		{name: "nan_score_clamped_to_zero", endpoints: []string{"pod-a"},
+			scores: map[string]float64{"pod-a": math.NaN()}, wantPick: "pod-a", wantScore: 0},
+		{name: "positive_infinity_clamped_to_one", endpoints: []string{"pod-a", "pod-b"},
+			scores: map[string]float64{"pod-a": math.Inf(1), "pod-b": 0.9}, wantPick: "pod-a", wantScore: 1},
+		{name: "negative_infinity_clamped_to_zero", endpoints: []string{"pod-a"},
+			scores: map[string]float64{"pod-a": math.Inf(-1)}, wantPick: "pod-a", wantScore: 0},
+		{name: "in_range_scores_unchanged", endpoints: []string{"pod-a", "pod-b"},
+			scores: map[string]float64{"pod-a": 0.3, "pod-b": 0.7}, wantPick: "pod-b", wantScore: 0.7},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			profile := NewSchedulerProfile().
+				WithScorers(NewWeightedScorer(&fixedScoresScorer{typedName: fwkplugin.TypedName{Type: "fixed", Name: "fixed"}, scores: test.scores}, 1)).
+				WithPicker(maxscore.NewMaxScorePicker(1))
+			input := make([]fwksched.Endpoint, 0, len(test.endpoints))
+			for _, name := range test.endpoints {
+				input = append(input, fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}}, nil, nil))
+			}
+			request := &fwksched.InferenceRequest{TargetModel: "test-model", RequestID: uuid.NewString()}
+
+			result, err := profile.Run(t.Context(), request, input)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(result.TargetEndpoints) != 1 {
+				t.Fatalf("got %d target endpoints, want 1", len(result.TargetEndpoints))
+			}
+			if got := result.TargetEndpoints[0].GetMetadata().ID.Name; got != test.wantPick {
+				t.Errorf("picked %q, want %q (scores %v)", got, test.wantPick, test.scores)
+			}
+			found := false
+			for _, c := range result.ScoredCandidates {
+				if c.GetMetadata().ID.Name != test.wantPick {
+					continue
+				}
+				found = true
+				if c.Score != test.wantScore {
+					t.Errorf("picked endpoint score = %v, want %v", c.Score, test.wantScore)
+				}
+			}
+			if !found {
+				t.Errorf("no scored candidate for %q", test.wantPick)
 			}
 		})
 	}
