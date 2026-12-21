@@ -674,12 +674,18 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-offloading` | `offloading` | vLLM `OffloadingConnector` P2P tier: prefill stores KV in its P2P tier under `remote_decoder.kv_request_id`; decode pulls it with `remote_prefiller` (`kv_request_id`, `remote_host`, `remote_port`). |
 | `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
 
-The `kv-sglang` `bootstrap_port` advertised to prefill pods defaults to 8998 and can be
-overridden process-wide with the `SGLANG_BOOTSTRAP_PORT` environment variable. Under
-`SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API HTTP port
-instead of 8998, so set `SGLANG_BOOTSTRAP_PORT` to match `--port`. The value
-is read once on the first prefill request that uses the connector; a non-integer value is
-rejected in favor of the default and logged at error level.
+The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
+`pipeline.kv_connector_params.bootstrap_port`, an integer in 1-65535; any other value or
+an unknown key under `kv_connector_params` fails startup. The other connectors take no
+parameters and fail startup on a non-empty `kv_connector_params` (an empty or null map is
+accepted). It is a pipeline setting, one port per pipeline: a step that sets
+`kv_connector_params` in its `params` fails startup, and a step that overrides
+`kv_connector` builds its connector without the pipeline's params. When the key is unset, the
+`SGLANG_BOOTSTRAP_PORT` environment variable is read when the pipeline is built; a
+non-integer value there is rejected in favor of the default 8998 and logged at error
+level. Under `SGLANG_RUST_SERVER=1`, SGLang serves the KV bootstrap registry on its API
+HTTP port instead of 8998, so set `bootstrap_port` (or `SGLANG_BOOTSTRAP_PORT`) to
+match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
@@ -1091,8 +1097,9 @@ deployment must list them there.
 
 Any key can be overridden by an environment variable prefixed `COORDINATOR_`, with `.`
 replaced by `_` (viper `AutomaticEnv`). The env value wins over the YAML value. The
-documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. The CLI flag `-v` overrides
-`log_level`.
+documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. Keys under
+`pipeline.kv_connector_params` cannot be overridden this way; the `kv-sglang` port falls back to
+`SGLANG_BOOTSTRAP_PORT` instead. The CLI flag `-v` overrides `log_level`.
 
 ### Connector selection
 
@@ -1103,6 +1110,7 @@ connector. They must agree with the connector configured on the vLLM pods.
 | Key | Values | Default |
 | :---- | :---- | :---- |
 | `kv_connector` | `kv-nixl`, `kv-shared-storage`, `kv-sglang`, `kv-offloading`, `kv-none` | `kv-shared-storage` |
+| `kv_connector_params.bootstrap_port` | 1-65535, `kv-sglang` only | `SGLANG_BOOTSTRAP_PORT`, then 8998 |
 | `ec_connector` | `ec-nixl`, `ec-shared-storage` | `ec-shared-storage` |
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A

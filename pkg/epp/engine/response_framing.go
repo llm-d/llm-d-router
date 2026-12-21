@@ -21,7 +21,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"strings"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -453,8 +455,77 @@ func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
 	}
 }
 
+const (
+	responseRewriteUnset uint8 = iota
+	responseRewriteAllow
+	responseRewriteAllowUnlessGRPC
+	responseRewriteDeny
+)
+
+func (s *Session) evalResponseRewriteState(duplicates sets.Set[string]) uint8 {
+	if duplicates.Has(reqcommon.HeaderContentEncoding) || duplicates.Has(reqcommon.HeaderContentType) {
+		return responseRewriteDeny
+	}
+	if s.Response != nil {
+		if enc := strings.TrimSpace(s.Response.Headers[reqcommon.HeaderContentEncoding]); enc != "" && !strings.EqualFold(enc, "identity") {
+			return responseRewriteDeny
+		}
+		if ct := s.Response.Headers[reqcommon.HeaderContentType]; ct != "" {
+			if isModelNameRewritableContentType(ct) {
+				return responseRewriteAllow
+			}
+			return responseRewriteDeny
+		}
+	}
+	if s.requestIsGRPC {
+		return responseRewriteDeny
+	}
+	return responseRewriteAllowUnlessGRPC
+}
+
+// canRewriteResponseModelName reports whether the response body can safely undergo
+// JSON model-name byte replacement.
+func (s *Session) canRewriteResponseModelName() bool {
+	if s.TargetModelName == "" || s.IncomingModelName == "" || s.TargetModelName == s.IncomingModelName {
+		return false
+	}
+	state := s.responseRewriteState
+	if state == responseRewriteUnset {
+		state = s.evalResponseRewriteState(nil)
+	}
+	return state == responseRewriteAllow || (state == responseRewriteAllowUnlessGRPC && s.ResponseGRPCStatus == "")
+}
+
+// isModelNameRewritableContentType reports whether contentType is a JSON
+// (including +json subtypes) or SSE media type. Length-prefixed RPC framing
+// (gRPC, gRPC-Web, Connect) and binary media types are excluded so frame
+// headers and opaque payloads stay intact.
+func isModelNameRewritableContentType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.TrimSpace(mediaType)
+	if strings.EqualFold(mediaType, reqcommon.ContentTypeJSON) || strings.EqualFold(mediaType, reqcommon.MediaTypeEventStream) {
+		return true
+	}
+	const jsonSuffix = "+json"
+	if len(mediaType) <= len(jsonSuffix) || !strings.EqualFold(mediaType[len(mediaType)-len(jsonSuffix):], jsonSuffix) {
+		return false
+	}
+	slash := strings.IndexByte(mediaType, '/')
+	if slash <= 0 || slash >= len(mediaType)-len(jsonSuffix)-1 ||
+		strings.LastIndexByte(mediaType, '/') != slash ||
+		strings.ContainsAny(mediaType, ", \t") {
+		return false
+	}
+	if len(mediaType) > len(grpcframe.MediaType) &&
+		strings.EqualFold(mediaType[:len(grpcframe.MediaType)], grpcframe.MediaType) &&
+		(mediaType[len(grpcframe.MediaType)] == '+' || mediaType[len(grpcframe.MediaType)] == '-') {
+		return false
+	}
+	return !strings.EqualFold(mediaType, "application/connect+json")
+}
+
 func (s *Session) rewriteModelName(body []byte) ([]byte, bool) {
-	if s.TargetModelName == "" || s.IncomingModelName == "" || s.TargetModelName == s.IncomingModelName || len(body) == 0 {
+	if len(body) == 0 || !s.canRewriteResponseModelName() {
 		return body, false
 	}
 	if s.modelRewriter == nil {
@@ -482,7 +553,12 @@ func (r *modelNameRewriter) carryLen(body []byte, targetModel, incomingModel str
 // rewriteStreamedModelName applies the model-name rewrite to one streamed response chunk,
 // holding back any trailing prefix that could straddle a chunk boundary.
 func (s *Session) rewriteStreamedModelName(chunk []byte, endOfStream bool) []byte {
-	if s.TargetModelName == "" || s.IncomingModelName == "" || s.TargetModelName == s.IncomingModelName {
+	if !s.canRewriteResponseModelName() {
+		if len(s.modelNameRewriteCarry) > 0 {
+			out := s.modelNameRewriteCarry
+			s.modelNameRewriteCarry = nil
+			return append(out, chunk...)
+		}
 		return chunk
 	}
 	body := chunk
@@ -490,11 +566,17 @@ func (s *Session) rewriteStreamedModelName(chunk []byte, endOfStream bool) []byt
 		body = append(append([]byte(nil), s.modelNameRewriteCarry...), chunk...)
 		s.modelNameRewriteCarry = nil
 	}
-	rewritten, _ := s.rewriteModelName(body)
+	if len(body) == 0 {
+		return body
+	}
+	if s.modelRewriter == nil {
+		s.modelRewriter = &modelNameRewriter{}
+	}
+	rewritten, _ := s.modelRewriter.rewrite(body, s.TargetModelName, s.IncomingModelName)
 	if endOfStream {
 		return rewritten
 	}
-	if len(rewritten) > 0 && s.modelRewriter != nil {
+	if len(rewritten) > 0 {
 		if carry := s.modelRewriter.carryLen(rewritten, s.TargetModelName, s.IncomingModelName); carry > 0 {
 			s.modelNameRewriteCarry = append([]byte(nil), rewritten[len(rewritten)-carry:]...)
 			return rewritten[:len(rewritten)-carry]

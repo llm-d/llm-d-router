@@ -215,8 +215,8 @@ Fixed shares have these costs:
 `dynamicBudget: true` on `concurrency-detector` computes the request share at runtime from the live
 replica count that the cross-replica syncer reports, and compares it against each replica's own
 in-flight requests, so it needs neither a second producer nor a configuration change when the
-replica count changes. Token capacity is not divided. Rolling updates over-divide the share until
-replica drain is handled ([#4965](https://github.com/llm-d/llm-d-router/issues/4965)). See
+replica count changes. Token capacity is not divided. A replica that is draining on SIGTERM is
+excluded from the live count while its in-flight load still reaches peers. See
 [Dynamic budget](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md#dynamic-budget).
 
 #### Publishing priority band demand

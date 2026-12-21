@@ -89,6 +89,15 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			semconv.LLMDPDProxyRequestPath(requestPath),
 			openAIAPIAttr(apiType),
 		)
+		// The same attribute, and the same validated value, the EPP sets on its
+		// request span, so one request ID finds the trace across both components.
+		// The lookup is behind the recording check because this handler runs on
+		// every sidecar request and an unsampled span discards the attribute.
+		if span.IsRecording() {
+			if requestID := errorRequestID(r); requestID != "" {
+				span.SetAttributes(semconv.GenAIRequestID(requestID))
+			}
+		}
 
 		prefillHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.PrefillEndpointHeader)
 

@@ -116,7 +116,7 @@ Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixture
 
 ### N+2 deprecation for shipped surfaces and zero shims for unshipped surfaces
 
-When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
+When changing CLI flags, config APIs/fields, plugin types, headers, or metrics: keep `N+2` shims and startup warnings on shipped surfaces (check Viper `IsSet`), use `llm-d.ai/v1` in configs/tests, pair `llm-d/llm-d` `main` default changes with a guide PR, and drop unshipped shims.
 
 - **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.
 - **Reviewers accept:** Failing closed behind an opt-in flag for a shipped security exposure ([#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144), [#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274)).
@@ -125,16 +125,16 @@ When adding, renaming, or removing CLI flags, config API versions, fields, plugi
 
 ### Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
 
-When registering plugins, changing params/interfaces, or editing `apix/config/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/` and feature fields out of `v1alpha1/`, keep two minor versions at `Beta` (defer no-op params; extend Beta/Stable interfaces via optional interfaces), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
+When registering plugins, changing params/interfaces, or editing `apix/config/` or `test/testdata/plugins/`: start at `Alpha`, keep unsettled fields out of `apix/config/v1/` and feature fields out of `v1alpha1/`, hold `Beta` two minors (defer no-op params; extend Beta/Stable interfaces via optional interfaces), promote replacements before switching defaults, and freeze `Stable` fixtures. Non-grandfathered `Beta` registrations (incl. direct-to-`Beta` parsers) require [graduation artifacts](review/decisions/plugin_graduation_tiers.md) in `test/testdata/plugins/beta_maturity.yaml`, and plugin edits need regression-free micro-benchmarks.
 
-- **Why it matters:** Putting Alpha fields in apix/config/v1/, expanding deprecated v1alpha1/ with feature fields, shipping no-op params on Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.
-- **Reviewers accept:** Registering parameterless or sibling model-server parsers at `Beta` when they parallel `Beta` parsers or default charts wire them ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
+- **Why it matters:** Putting Alpha fields in apix/config/v1/, expanding deprecated v1alpha1/ with feature fields, shipping no-op params or missing beta_maturity.yaml artifacts for Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.
+- **Reviewers accept:** Parameterless or sibling parsers registered at `Beta` matching `Beta` parsers or default charts (still requires `beta_maturity.yaml`) ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
 - **Settled decision:** [Plugin graduation path across Alpha, Beta, and Stable tiers](review/decisions/plugin_graduation_tiers.md).
 - **Examples:** Observed in 20 PRs: [#5155](https://github.com/llm-d/llm-d-router/pull/5155#discussion_r4890241412), [#5055](https://github.com/llm-d/llm-d-router/pull/5055#discussion_r4842737438), [#4298](https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877)
 
 ### Unmerged upstream engine contracts and versioned GIE CRDs
 
-When targeting engine flags, endpoints, transports, or wire formats, or updating GIE CRDs/protos: hold or split router changes coupled to unmerged upstream contracts (no temporary config workarounds), and consume versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
+When targeting engine flags, endpoints, transports, or wire formats, or GIE CRDs/protos: hold or split changes coupled to unmerged upstream contracts (no temporary config workarounds), and use versioned GIE CRDs/protos without vendoring (`test/e2e/artifacts/components/crds-istio` is the sole local-dev exception).
 
 - **Why it matters:** Merging router code against unmerged upstream engine transports or wire formats creates dead or incompatible wire behavior when upstream changes before merge, and temporary config-parameter workarounds add N+2 deprecation debt.
 - **Settled decisions:** [Remote buf generation without vendoring upstream engine proto trees](review/decisions/remote_buf_proto_generation_without_vendoring.md), [vLLM Coord-Text-Tok Loopback frontend over dropped StageRPC UDS path](review/decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md).
@@ -143,10 +143,10 @@ When targeting engine flags, endpoints, transports, or wire formats, or updating
 
 ### Helm charts in config/charts/ and local Kustomize in test/e2e/artifacts/
 
-When changing deployment manifests or flags under `config/charts/` or `test/e2e/artifacts/`: ship end-user deployment surfaces solely via `config/charts/` Helm charts and structured config, keeping `test/e2e/artifacts/` Kustomize for local kind and E2E only.
+When changing manifests or flags under `config/charts/` or `test/e2e/artifacts/`: ship user deployments via `config/charts/` Helm charts and structured config, keeping `test/e2e/artifacts/` Kustomize for local kind/E2E only.
 
 - **Why it matters:** Shipping production flags only in test/e2e/artifacts/ Kustomize overlays leaves Helm chart installations missing supported configuration.
-- **Reviewers accept:** Updating `test/e2e/artifacts/` Kustomize manifests for local kind and E2E suites ([Helm charts for end-user releases and test/e2e/artifacts Kustomize manifests for local kind and E2E](review/decisions/helm_release_charts_with_dev_kustomize_manifests.md), [#1177](https://github.com/llm-d/llm-d-router/issues/1177#issuecomment-4478503514), [#2048](https://github.com/llm-d/llm-d-router/pull/2048#discussion_r3596786577)).
+- **Reviewers accept:** Updating `test/e2e/artifacts/` Kustomize for local kind/E2E ([Helm charts for end-user releases and test/e2e/artifacts Kustomize manifests for local kind and E2E](review/decisions/helm_release_charts_with_dev_kustomize_manifests.md), [#1177](https://github.com/llm-d/llm-d-router/issues/1177#issuecomment-4478503514), [#2048](https://github.com/llm-d/llm-d-router/pull/2048#discussion_r3596786577)).
 - **Examples:** Observed in 31 PRs: [#3804](https://github.com/llm-d/llm-d-router/pull/3804#discussion_r4433555812), [#1550](https://github.com/llm-d/llm-d-router/pull/1550#issuecomment-4656209920), [#634](https://github.com/llm-d/llm-d-router/issues/634)
 
 ## Settled architectural boundaries

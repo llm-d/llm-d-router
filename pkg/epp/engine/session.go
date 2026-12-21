@@ -153,6 +153,8 @@ type SessionDeps struct {
 	EmitEndpointScores          bool
 	ToolCallingTelemetryEnabled bool
 	ForwardInputControlHeaders  bool
+	RequestIDResponseHeader     bool
+	TraceparentResponseHeader   bool
 }
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
@@ -167,6 +169,10 @@ type RequestHeadersInput struct {
 	IsWebSocket   bool // takes precedence over HasBody == false
 	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
 	TrustedCaller bool // true when the transport adapter vouches for caller trust
+
+	// OmitRoutingTargets leaves RoutingDecision.Targets nil for adapters
+	// that route using the destination header.
+	OmitRoutingTargets bool
 }
 
 // HeaderAction reports whether the session needs the request body before routing.
@@ -245,7 +251,8 @@ type ResponseHeaderAction struct {
 }
 
 // Session is the transport-neutral state machine for one inference request.
-// Only one goroutine may call methods on a Session at a time.
+// Only one goroutine may call methods on a Session at a time. Create one with
+// Engine.NewSession or NewSession; the zero value is not usable.
 type Session struct {
 	requestcontrol.RequestContext
 
@@ -253,7 +260,8 @@ type Session struct {
 	req  requestcontrol.Request
 	resp requestcontrol.Response
 
-	deps SessionDeps
+	// deps is shared by every Session of an Engine and is never written.
+	deps *SessionDeps
 
 	ctx         context.Context
 	cancelCause context.CancelCauseFunc
@@ -302,6 +310,7 @@ type Session struct {
 
 	// Pack 1-byte fields together to keep Session compact.
 	headersReceived                bool
+	omitRoutingTargets             bool
 	bodyReceived                   bool
 	answered                       bool
 	answeredLocal                  bool
@@ -322,13 +331,24 @@ type Session struct {
 	toolCallingResponseRecorded    bool
 	hasInboundToolSnapshot         bool
 	opaqueResponse                 bool
+	requestIsGRPC                  bool
+	responseRewriteState           uint8
 }
 
 // NewSession creates a Session whose Context derives from ctx. When
 // deps.EvictionLookup is non-nil, Context is cancelled on eviction or when
 // Close runs; otherwise Context returns ctx directly to avoid per-stream
 // cancelCtx overhead.
+//
+// NewSession copies deps to the heap. On a request path use
+// Engine.NewSession, which shares the engine's copy.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
+	return newSession(ctx, &deps)
+}
+
+// newSession creates a Session that reads deps in place. The caller must not
+// change deps afterwards.
+func newSession(ctx context.Context, deps *SessionDeps) *Session {
 	sessCtx := ctx
 	var cancelCause context.CancelCauseFunc
 	if deps.EvictionLookup != nil {
@@ -581,6 +601,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 		s.synthesizedReqPath = in.Path
 	}
 	s.TrustedCaller = in.TrustedCaller
+	s.omitRoutingTargets = in.OmitRoutingTargets
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
 	if in.Metadata != nil {
@@ -635,7 +656,14 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 		if attrs := baggageAttributes(ctx, s.deps.TraceBaggageKeys); len(attrs) > 0 {
 			span.SetAttributes(attrs...)
 		}
-		span.SetAttributes(semconv.LLMDEPPAPISurface(s.apiSurface.String()))
+		// The request ID lands on the root span, not only on the scheduling
+		// children, so searching it in a trace backend reaches the trace. It is
+		// the validated ID, the one a reply and an error body quote; a client
+		// header that fails validation stays on the children alone.
+		span.SetAttributes(
+			semconv.LLMDEPPAPISurface(s.apiSurface.String()),
+			semconv.GenAIRequestID(s.RequestID()),
+		)
 		tracing.AttributeRequest(ctx, span)
 	}
 	if enrichedCtx := tracing.LoggerWithSpanContext(ctx, span); enrichedCtx != ctx {
@@ -665,6 +693,7 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 	isGRPC := in.IsGRPC ||
 		grpcframe.IsContentType(s.Request.Headers[reqcommon.HeaderContentType]) ||
 		(grpcframe.HasTETrailers(s.Request.Headers[grpcframe.HeaderTE]) && grpcframe.HasPackageQualifiedMethodPath(path))
+	s.requestIsGRPC = isGRPC
 	if isGRPC && !s.deps.ParserRegistry.AllowsGRPCMethod(path) {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist", "path", path)
 		return HeaderAction{}, errcommon.Error{Code: errcommon.Forbidden, Msg: "gRPC method is not allowed"}
@@ -757,7 +786,7 @@ func (s *Session) tryRespondLocally(ctx context.Context) (*LocalReply, bool, err
 			"responder", responder.TypedName(), "path", reqLine.Path)
 		return &LocalReply{
 			StatusCode: statusCode,
-			Headers:    resp.Headers,
+			Headers:    s.withCorrelationHeaders(resp.Headers),
 			Body:       resp.Body,
 		}, true, nil
 	}
@@ -926,6 +955,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			LocalReply: &LocalReply{
 				StatusCode: s.AnswerStatus,
 				GRPCCode:   codes.FailedPrecondition,
+				Headers:    s.withCorrelationHeaders(nil),
 			},
 		}, nil
 	}
@@ -971,13 +1001,17 @@ func sameSlice(a, b []byte) bool {
 }
 
 func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.EndpointMetadata, mutatedBody []byte, skipResponse bool) RoutingDecision {
+	var targets []EndpointTarget
+	if !s.omitRoutingTargets {
+		targets = s.routingTargets(targetPod)
+	}
 	var endpointScores map[string]float64
 	if s.deps.EmitEndpointScores {
 		endpointScores = s.TargetEndpointScores
 	}
 	return RoutingDecision{
 		Kind:                   DecisionRoute,
-		Targets:                s.routingTargets(targetPod),
+		Targets:                targets,
 		EndpointScores:         endpointScores,
 		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
 		MutatedBody:            mutatedBody,
@@ -1243,6 +1277,12 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus)
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
 
+	if s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName {
+		s.responseRewriteState = s.evalResponseRewriteState(in.Duplicates)
+	} else {
+		s.responseRewriteState = responseRewriteUnset
+	}
+
 	action := ResponseHeaderAction{
 		Mutations: mutations,
 	}
@@ -1254,8 +1294,8 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	default:
 		action.BodyMode = BodyModeBuffer
 	}
-	modelRewrite := s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName
-	action.LengthChanges = modelRewrite || (s.StreamUsageRequested && isEventStream)
+	action.LengthChanges = action.BodyMode != BodyModeOpaque &&
+		(s.canRewriteResponseModelName() || (s.StreamUsageRequested && isEventStream))
 
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
@@ -1270,7 +1310,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 // buildResponseHeaderMutations computes response header additions and removals
 // relative to the given inbound response header snapshot.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
-	set := make(map[string]string, 2)
+	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
 		set[metadata.FlowQueueDurationHeaderKey] = strconv.FormatInt(s.FlowControlQueueDuration.Milliseconds(), 10)
@@ -1290,6 +1330,11 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 			continue
 		}
 		set[key] = value
+	}
+	// After the upstream headers, so a request ID the model server set in its own
+	// response is replaced by the one the EPP returns.
+	if requestID, traceparent := s.CorrelationHeaders(); requestID != "" || traceparent != "" {
+		setCorrelationHeaders(set, requestID, traceparent)
 	}
 	var remove []string
 	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
@@ -1561,7 +1606,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 		return &LocalReply{
 			StatusCode: http.StatusTooManyRequests,
 			GRPCCode:   codes.ResourceExhausted,
-			Headers:    headers,
+			Headers:    s.withCorrelationHeaders(headers),
 			Body:       []byte(evicted.Msg),
 		}
 	}
@@ -1573,7 +1618,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 	return &LocalReply{
 		StatusCode: formatted.StatusCode,
 		GRPCCode:   formatted.GRPCCode,
-		Headers:    headers,
+		Headers:    s.withCorrelationHeaders(headers),
 		Body:       formatted.Body,
 	}
 }

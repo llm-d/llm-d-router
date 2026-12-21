@@ -296,7 +296,9 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 			return err
 		}
-		reqCtx.Body["prompt"] = tokenIDs
+		if forwardsCompletionsTokenIDs(reqCtx) {
+			reqCtx.Body[reqcommon.FieldPrompt] = tokenIDs
+		}
 		logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
 		return nil
 

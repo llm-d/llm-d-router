@@ -213,7 +213,7 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
-		if len(reqCtx.TokenIDs) > 0 {
+		if forwardsCompletionsTokenIDs(reqCtx) {
 			reqCtx.Body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
 	default:

@@ -217,6 +217,9 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			"model":                         reqCtx.Model,
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
+		if len(reqCtx.TokenIDs) == 0 {
+			copyGeneratePromptFields(body, reqCtx.Body)
+		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
 		if err := s.applyGenerateMMInputs(ctx, reqCtx, ecParams, body); err != nil {
@@ -312,6 +315,18 @@ func copyCompletionsPromptFields(dst, src map[string]any) {
 	}
 	if v, _ := reqcommon.FieldValue(src, reqcommon.FieldTruncatePromptTokens); isMinusOne(v) {
 		delete(dst, reqcommon.FieldTruncatePromptTokens)
+	}
+}
+
+// copyGeneratePromptFields copies the client's generate prompt fields. Render
+// is the only step that sets RequestContext.TokenIDs and MultimodalEntries for
+// generate; without it, prefill sends the prompt fields decode forwards so its
+// KV matches.
+func copyGeneratePromptFields(dst, src map[string]any) {
+	for _, field := range []string{"token_ids", "features", "content_parts"} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
 	}
 }
 

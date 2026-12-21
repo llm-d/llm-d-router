@@ -371,9 +371,9 @@
         "apix/config/**",
         "pkg/epp/framework/interface/**",
         "pkg/epp/framework/plugins/**",
-        "test/testdata/plugins/stable/**"
+        "test/testdata/plugins/**"
       ],
-      "consequence": "Putting Alpha fields in apix/config/v1/, expanding deprecated v1alpha1/ with feature fields, shipping no-op params on Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.",
+      "consequence": "Putting Alpha fields in apix/config/v1/, expanding deprecated v1alpha1/ with feature fields, shipping no-op params or missing beta_maturity.yaml artifacts for Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.",
       "observed_prs": 20,
       "examples": [
         {

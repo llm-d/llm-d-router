@@ -962,7 +962,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesClientControlHeaders(t *testi
 func TestSessionBuildRequestHeaderMutations_RemovesDeletedClientHeaders(t *testing.T) {
 	t.Parallel()
 
-	baseRemoved := (&Session{}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
+	baseRemoved := (&Session{deps: &SessionDeps{}}).buildRequestHeaderMutations(t.Context(), nil, nil).Remove
 
 	tests := []struct {
 		name        string
@@ -1074,6 +1074,7 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 				assert.Equal(t, tc.wantTargetEndpoint, action.Decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
 				require.Len(t, action.Decision.Targets, 1)
 				assert.Equal(t, tc.wantTargetEndpoint, action.Decision.Targets[0].HostPort)
+				assert.Same(t, tc.endpoint, action.Decision.Targets[0].Metadata)
 			})
 		}
 	})
@@ -1150,6 +1151,38 @@ func TestSessionFallbackToRandomEndpoint(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSessionOnRequestHeaders_OmitRoutingTargets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		webSocket bool
+	}{
+		{name: "bodyless"},
+		{name: "websocket", webSocket: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}})
+			defer sess.Close(ctx)
+
+			action, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+				Method:             http.MethodGet,
+				IsWebSocket:        tc.webSocket,
+				OmitRoutingTargets: true,
+			})
+			require.NoError(t, err)
+			require.False(t, action.NeedBody)
+			require.NotNil(t, action.Decision)
+			assert.Nil(t, action.Decision.Targets)
+			assert.Equal(t, "1.2.3.4:80", action.Decision.HeaderMutations.Set[metadata.DestinationEndpointKey])
+			assert.Equal(t, tc.webSocket, action.Decision.SkipResponseProcessing)
+		})
+	}
 }
 
 func TestSessionOnRequestHeaders_Allowlists(t *testing.T) {

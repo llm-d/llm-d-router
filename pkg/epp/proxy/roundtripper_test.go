@@ -700,3 +700,82 @@ func TestRoundTrip_EvictionBeforeResponseHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestReadBody_BufferCapacity(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		size          int
+		maxBodySize   int
+		unknownLength bool
+		wantCap       int
+	}{
+		{name: "declared_length", size: 3 << 20, wantCap: 3 << 20},
+		{name: "unknown_length_fills_buffer", size: 2 << 20, unknownLength: true, wantCap: 2 << 20},
+		{name: "unknown_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, unknownLength: true, wantCap: 3<<20 + 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: tc.maxBodySize}})
+			data := make([]byte, tc.size)
+			for i := range data {
+				data[i] = byte(i % 251)
+			}
+			req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.size)}
+			if tc.unknownLength {
+				req.ContentLength = -1
+			}
+
+			r := readBody(t.Context(), eng, req)
+			require.NoError(t, r.engineErr)
+			require.NoError(t, r.readErr)
+
+			assert.Len(t, r.body, tc.size)
+			assert.True(t, bytes.Equal(data, r.body), "body contents differ")
+			assert.Equal(t, tc.wantCap, cap(r.body))
+		})
+	}
+}
+
+func TestReadBody_DeclaredLengthOverSizeLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 2 << 20
+	eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: limit}})
+	req := &http.Request{Body: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("x"), 3<<20))), ContentLength: 3 << 20}
+
+	r := readBody(t.Context(), eng, req)
+	var engineErr errcommon.Error
+	require.ErrorAs(t, r.engineErr, &engineErr)
+	assert.Equal(t, errcommon.PayloadTooLarge, engineErr.Code)
+	assert.Equal(t, limit+1, cap(r.body))
+}
+
+func BenchmarkReadBody(b *testing.B) {
+	for _, tc := range []struct {
+		name          string
+		size          int
+		unknownLength bool
+	}{
+		{name: "declared_16mib", size: 16 << 20},
+		{name: "declared_64mib", size: 64 << 20},
+		{name: "unknown_64mib", size: 64 << 20, unknownLength: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			eng := engine.NewWithDependencies(engine.Dependencies{Config: engine.Config{MaxRequestBodySize: 128 << 20, RequestBodyMemoryLimit: 256 << 20}})
+			data := bytes.Repeat([]byte("x"), tc.size)
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.size)}
+				if tc.unknownLength {
+					req.ContentLength = -1
+				}
+				r := readBody(b.Context(), eng, req)
+				if r.engineErr != nil || r.readErr != nil || len(r.body) != tc.size {
+					b.Fatalf("readBody: %v %v %d", r.engineErr, r.readErr, len(r.body))
+				}
+				eng.RequestBodyBudget().Release(r.reserved)
+			}
+		})
+	}
+}

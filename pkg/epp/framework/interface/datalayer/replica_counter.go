@@ -18,12 +18,14 @@ package datalayer
 
 // ReplicaCounter is an optional interface for a CrossReplicaSyncer that can
 // count the EPP replicas currently sharing state. A replica counts as live while
-// the store still holds a value it published within the syncer's state TTL.
-// Consumers use the count to divide a deployment-wide limit across replicas.
+// the store still holds a value it published within the syncer's state TTL and
+// it has not published a draining marker. Consumers use the count to divide a
+// deployment-wide limit across replicas.
 type ReplicaCounter interface {
 	// ActiveReplicas returns the number of live replicas, this one included,
 	// and whether a count has been observed. It does not access the store.
 	// After the store becomes unreachable it keeps returning the last observed
-	// count. ok is false until the first successful publication.
+	// count. ok is false until the first successful publication. A peer that
+	// has published a draining marker is not counted.
 	ActiveReplicas() (count int, ok bool)
 }

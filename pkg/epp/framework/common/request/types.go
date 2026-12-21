@@ -24,6 +24,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,6 +179,14 @@ type InferenceRequestBody struct {
 	// true themselves; it is not inferred or enforced -- see MutatePayloadMap for the one
 	// in-place-edit case the codebase needs today.
 	Mutated bool
+	// TruncatePromptTokens reports that the parsed request specifies a non-null
+	// truncate_prompt_tokens parameter, including on parsers that keep Payload
+	// as PayloadBytes or PayloadProto rather than PayloadMap.
+	TruncatePromptTokens bool `json:"-"`
+	// HasMedia reports that the parsed request carries multimodal inputs even
+	// when no content hash or UUID could be extracted into MultiModalFeatures
+	// (for example raw image_data on native generate endpoints).
+	HasMedia bool `json:"-"`
 }
 
 // WirePayload is the body used for both rendering and forwarding.
@@ -238,6 +247,13 @@ type TokenizedRequest struct {
 	// thinking, reasoning and tool_choice), so consumers must not forward the
 	// IDs as authoritative.
 	LegacyTranslated bool
+	// PromptTokenScale maps byte-estimated pseudo-tokens in Prompts to estimated
+	// real engine prompt tokens when token-producer's estimate calibration is
+	// enabled. Non-positive or non-finite values mean both unscaled (1.0) and
+	// ineligible for calibration observation (for example pre-tokenized,
+	// multimodal, truncated, or non-LLM requests). Read via
+	// EffectivePromptTokenScale.
+	PromptTokenScale float64
 }
 
 // PromptTokens bundles the token IDs and multimodal features for a single
@@ -278,6 +294,15 @@ func (tp *TokenizedRequest) MaxPromptTokenCount() int {
 		n = max(n, len(p.TokenIDs))
 	}
 	return n
+}
+
+// EffectivePromptTokenScale returns PromptTokenScale when finite and positive,
+// or 1.0 otherwise.
+func (tp *TokenizedRequest) EffectivePromptTokenScale() float64 {
+	if tp == nil || tp.PromptTokenScale <= 0 || math.IsNaN(tp.PromptTokenScale) || math.IsInf(tp.PromptTokenScale, 0) {
+		return 1.0
+	}
+	return tp.PromptTokenScale
 }
 
 // MultiModalFeature holds all data needed for prefix-cache scoring of a single
@@ -1120,6 +1145,16 @@ type ConversationItem struct {
 	Content any `json:"content,omitempty"`
 }
 
+// NonEmptyJSON reports whether a JSON field is present, non-null, and not "".
+type NonEmptyJSON bool
+
+// UnmarshalJSON inspects b in place without copying the underlying slice.
+func (n *NonEmptyJSON) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	*n = NonEmptyJSON(len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`)))
+	return nil
+}
+
 // Message represents a single message in a chat-completions request.
 type Message struct {
 	// Role is the message Role, optional values are 'user', 'assistant', ...
@@ -1128,6 +1163,10 @@ type Message struct {
 	Content Content `json:"content"`
 	// ToolCalls contains assistant tool calls for chat template rendering.
 	ToolCalls []any `json:"tool_calls,omitempty"`
+	// ReasoningContent and Reasoning record whether optional replayed reasoning
+	// fields are present and non-empty without copying their payloads.
+	ReasoningContent NonEmptyJSON `json:"reasoning_content,omitempty"`
+	Reasoning        NonEmptyJSON `json:"reasoning,omitempty"`
 }
 
 type Content struct {
@@ -1168,6 +1207,18 @@ var exactCaseOptions = jsonv2.JoinOptions(
 	jsontext.AllowDuplicateNames(true),
 	jsontext.AllowInvalidUTF8(true),
 )
+
+// exactCaseV1Options keep encoding/json semantics and error types but match
+// object keys with exact case.
+var exactCaseV1Options = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false))
+
+// UnmarshalExactCase decodes data into v as encoding/json does, with the same
+// error types and fields, except that object keys match struct fields with
+// exact case, as vLLM reads them. With encoding/json a case-variant key such
+// as "Messages" after "messages" would replace the value vLLM serves.
+func UnmarshalExactCase(data []byte, v any) error {
+	return jsonv2.Unmarshal(data, v, exactCaseV1Options)
+}
 
 // UnmarshalJSON reads the keys of a part with exact case, as vLLM does.
 // encoding/json matches keys case-insensitively, so a part with both "type"
@@ -1337,7 +1388,7 @@ type AnthropicContent struct {
 func (ac *AnthropicContent) UnmarshalJSON(data []byte) error {
 	if trimmed := bytes.TrimLeft(data, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
 		var blocks []AnthropicContentBlock
-		if err := json.Unmarshal(data, &blocks); err != nil {
+		if err := UnmarshalExactCase(data, &blocks); err != nil {
 			return err
 		}
 		ac.Structured = blocks
@@ -1416,7 +1467,7 @@ func (b AnthropicContentBlock) ImageSource() *AnthropicImageSource {
 		return nil
 	}
 	var src *AnthropicImageSource
-	if err := json.Unmarshal(b.Source, &src); err != nil {
+	if err := UnmarshalExactCase(b.Source, &src); err != nil {
 		return nil
 	}
 	return src

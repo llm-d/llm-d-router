@@ -54,7 +54,8 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 
 ## Behavior
 
-- Keep only endpoints with prefix cache score >= `affinityThreshold`
+- Keep only endpoints with prefix cache score >= `affinityThreshold`. The score is the share of the
+  prompt's blocks cached on the endpoint, counted without device-tier weights
 - If no endpoints pass, all are kept (no-op)
 - With probability `explorationProbability` (default 0, disabled), skip the gate entirely for exploration
 - TTFT load gate: if best sticky endpoint's TTFT exceeds best eligible non-sticky by more than
