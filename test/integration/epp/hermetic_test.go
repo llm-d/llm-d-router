@@ -96,8 +96,24 @@ func TestFullDuplexStreamed_KubeInferenceObjectiveRequest(t *testing.T) {
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: passthrough-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -317,7 +333,9 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					// No EndOfStream: the upgraded stream stays open with no body.
+					// The scheduled response carries the destination; unchanged
+					// single-line headers stay with Envoy's original request.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -327,6 +345,21 @@ dataLayer:
 					}),
 					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
 					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+				},
+
+				{
+					// The rejection must carry the no-endpoints dropped-reason,
+					// like the body path's.
+					name: "protocol: websocket upgrade with no backend pods",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints(),
+					ignoreErrorMessage: true,
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---

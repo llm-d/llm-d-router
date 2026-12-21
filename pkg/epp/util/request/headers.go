@@ -29,11 +29,17 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
+// VllmPriorityHeader is vLLM's per-request priority header. vLLM reads it ahead
+// of the body "priority" field, so EPP removes a client copy whenever
+// requestHandler.propagatePriority is on.
+const VllmPriorityHeader = "x-vllm-priority"
+
 var (
 	// InputControlHeaders are sent by the Gateway/User to control EPP behavior.
 	// We must extract these, then strip them so they don't leak to the backend.
 	InputControlHeaders = lowerHeaderNames(
 		metadata.FlowFairnessIDKey,
+		metadata.FlowUserIDKey,
 		metadata.InferenceTTLHeaderKey,
 		metadata.ObjectiveKey,
 		metadata.ModelNameRewriteKey,
@@ -63,10 +69,12 @@ var (
 	)
 
 	// InternalRoutingHeaders carry worker addresses and ports that the P/D
-	// sidecar connects to or forwards to the model server. Only EPP plugins may
-	// set them: client values are dropped on ingress and removed from the
-	// forwarded request when no plugin sets them. Deprecated aliases and retired
-	// names are included, so no spelling can be supplied by a client.
+	// sidecar connects to or forwards to the model server, and the SGLang
+	// headers that override the bootstrap and rank fields of the request body.
+	// Only EPP plugins may set them: client values are dropped on ingress and
+	// removed from the forwarded request when no plugin sets them. Deprecated
+	// aliases and retired names are included, so no spelling can be supplied by
+	// a client.
 	InternalRoutingHeaders = sets.New(routing.AllHeaderNames(
 		routing.PrefillEndpointHeader,
 		routing.KVCachePrefillHeader,
@@ -74,7 +82,7 @@ var (
 		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
-	)...)
+	)...).Insert(reqcommon.SGLangOverrideHeaderKeys...)
 
 	// ScreeningHeaders are client headers that screener plugins read. They stay
 	// on the request on ingress, unlike InternalRoutingHeaders. EPP does not
@@ -90,6 +98,7 @@ var (
 	// is enabled on a multi-cluster hub.
 	CallerAuthHeaders = sets.New(
 		reqcommon.TrustedCallerAuthHeaderKey,
+		reqcommon.TrustedRoutingAuthHeaderKey,
 	)
 
 	// TracePropagationHeaders are the W3C Trace Context and Baggage headers.

@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -60,8 +59,7 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	r = r.WithContext(context.WithValue(r.Context(), toolCallingBaselineKey, toolFields))
 
-	// Generate unique request UUID
-	reqUUID, err := uuid.NewUUID()
+	requestID, err := requestIDFor(r)
 	if err != nil {
 		logger.Error(err, "failed to generate request ID")
 		if err := errorBadGateway(w, r); err != nil {
@@ -69,13 +67,19 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 		}
 		return
 	}
-	requestID := reqUUID.String()
 
 	// Step 1: Process through Encoder cluster (if has MM input)
 	if len(encodeEndPoints) > 0 {
 		encodeStart := time.Now()
 		total, err := s.fanoutEncoderPrimer(r.Context(), r, body, encodeEndPoints, requestID, apiType)
 		if err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers 502 itself before the
+			// response headers and aborts the body copy after them.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			observeStageError(r.Context(), routing.StageEncode)
 			logger.Error(jsonErrorForLog(err), "encoder processing failed", "requestID", requestID)
 			if err := errorBadGateway(w, r); err != nil {
@@ -84,6 +88,7 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 		if total > 0 {
+			p2p.encodeRan = true
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 		}
 	}

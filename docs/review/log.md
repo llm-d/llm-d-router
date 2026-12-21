@@ -1,5 +1,15 @@
 # Update Log
 
+## 2026-12-20
+
+* **Update**: Routed `pkg/epp/proxy/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/handlers/**` when adding the in-process proxy adapter over `engine.Session` (`#5559`).
+
+## 2026-12-19
+
+* **Update**: Updated `objectives_file.go` references in [non_kubernetes_objectives_schema.md](decisions/non_kubernetes_objectives_schema.md) to `pkg/epp/engine/objectives.go` when moving objectives file loading into `pkg/epp/engine` (`#5196`).
+* **Update**: Updated `usage_salvage.go` references in [parser_owned_wire_schemas_and_salvage_boundary.md](decisions/parser_owned_wire_schemas_and_salvage_boundary.md) from `pkg/epp/handlers/` to `pkg/epp/engine/` when introducing `engine.Session` (`#5196`).
+* **Update**: Routed `pkg/epp/engine/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `pkg/epp/server/**` and `pkg/epp/controller/**` when splitting transport-neutral EPP options out of `pkg/epp/server` (`#5196`).
+
 ## 2026-12-14
 
 * **Update**: Mined maintainer review threads and issues from `2026-12-07` through `2026-12-14` (185 pull requests with new review threads, 743 review threads, 76 issues, 150 issue comments). Refined 3 existing Stage-1 rules and reinforced 1 across `rules/*.md` (21 rules total): [No locks held across network calls](rules/unencoded_runtime_hazards.md#no-locks-held-across-network-calls), [Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures](rules/governance_and_compatibility_policy.md#plugin-alpha-beta-and-stable-graduation-and-frozen-v1-fixtures), [Unmerged upstream engine contracts and versioned GIE CRDs](rules/governance_and_compatibility_policy.md#unmerged-upstream-engine-contracts-and-versioned-gie-crds), and [Ingress-only header stripping](rules/settled_architectural_boundaries.md#ingress-only-header-stripping). Added 3 decisions (41 total in [decisions/index.md](decisions/index.md)), added 3 open questions and updated [Multimodal E/P/D failure recovery and M-RoPE decode metadata](open_questions/multimodal_epd_failure_recovery.md), [Disaggregated serving stage modeling in EPP flow control](open_questions/disaggregated_flow_control_stage_modeling.md), and [Prefix-cache affinity decode hotspot release formula](open_questions/prefix_cache_affinity_hotspot_release.md) (19 total in [open_questions/index.md](open_questions/index.md)), advanced [`provenance.json`](provenance.json) watermarks (`mined_through_pr` `3587`, `mined_through_issue` `5281`, `mined_through_date` `2026-12-14`) and `stale_after` timestamps to `2027-06-14T00:00:00Z`, and regenerated [`docs/review_playbook.md`](../review_playbook.md).

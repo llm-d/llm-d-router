@@ -56,6 +56,7 @@ type Client struct {
 	httpClient        *http.Client
 	baseURL           string
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
+	inProcess         bool
 }
 
 // New creates a Client from a GatewayConfig, constructing an http.Transport
@@ -100,9 +101,22 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		// stays fixed per method: the passthrough forwards arbitrary paths.
 		rt = otelhttp.NewTransport(baseRT)
 	}
+	return newClient(rt, baseURL, false, opts...)
+}
+
+// NewWithRoundTripper creates a Client that sends every request through rt
+// unwrapped: it adds no h2c or otelhttp layer, so rt owns protocol selection,
+// trace injection, connection pooling, and timeouts. A nil interface value
+// selects http.DefaultTransport.
+func NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client {
+	return newClient(rt, baseURL, rt != nil, opts...)
+}
+
+func newClient(rt http.RoundTripper, baseURL string, inProcess bool, opts ...Option) *Client {
 	c := &Client{
 		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
+		inProcess:  inProcess,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -112,16 +126,35 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 	return c
 }
 
-// SignRequest sets x-llm-d-trusted-caller-auth on req when trusted caller
-// authentication is configured, binding req's x-llm-d-epp-profile header and
-// wire body bytes. When unconfigured, it removes any pre-existing auth header.
+// IsInProcess reports whether c routes requests through an in-process
+// RoundTripper (created via NewWithRoundTripper with a non-nil transport)
+// rather than a remote HTTP gateway. Callers use this to avoid attaching
+// in-process-only context values on remote gateway calls.
+func (c *Client) IsInProcess() bool {
+	return c != nil && c.inProcess
+}
+
+// SignRequest authenticates the profile and wire body, and signs captured
+// routing metadata when present. Without a signer it removes both auth headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
+	c.signRoutingHeaders(req, bodySegments...)
 	if c.trustedCallerAuth == nil {
 		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
 		return
 	}
 	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
+}
+
+func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
+	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
+	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
+	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
+	// rather than routing metadata from PhaseRequestHeaders.
+	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
+		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
+		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeaders(profile, routing, bodySegments...))
+	}
 }
 
 // Request sends an HTTP request to the gateway at the given path. The returned
@@ -225,10 +258,8 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 	return c.streamGRPC(ctx, path, headers, true, segments...)
 }
 
-// StreamGRPCUnsigned sends a gRPC POST request without computing a trusted
-// caller signature, stripping any pre-existing auth header. Use this for legs
-// that carry no router-owned transfer fields (such as encode with raw media or
-// conditional-decode probes) to avoid hashing large media payloads.
+// StreamGRPCUnsigned skips the body-fields signature for legs without
+// router-owned transfer fields. It still signs any captured routing metadata.
 func (c *Client) StreamGRPCUnsigned(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, false, segments...)
 }
@@ -249,6 +280,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 		c.SignRequest(req, segments...)
 	} else {
 		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		c.signRoutingHeaders(req, segments...)
 	}
 
 	req.Header.Set("TE", "trailers")

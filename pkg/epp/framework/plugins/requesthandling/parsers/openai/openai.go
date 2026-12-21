@@ -214,7 +214,11 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
 	}
 	extractedBody.Stream = stream
-	return &fwkrh.ParseResult{Body: extractedBody, JSONValidated: true, SkipResponseProcessing: false}, nil
+	result := &fwkrh.ParseResult{Body: extractedBody, JSONValidated: true}
+	if stream && apiType == completionsAPI {
+		result.ObserveBatchPrefill = batchObserver(extractedBody.Completions, bodyMap)
+	}
+	return result, nil
 }
 
 // envelopeRawFields lists the APIs whose payload map holds only the routing
@@ -633,12 +637,12 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		}, nil
 
 	case embeddingsAPI:
-		validationErr := errors.New("invalid embeddings request: must have input field")
+		validationErr := errors.New("invalid embeddings request: must have input or messages field")
 		var embeddings request.EmbeddingsRequest
 		if err := json.Unmarshal(rawBody, &embeddings); err != nil {
 			return nil, requestBodyDecodeError(err, "embeddings", validationErr)
 		}
-		if embeddings.Input.IsEmpty() {
+		if embeddings.IsEmpty() {
 			return nil, validationErr
 		}
 		return &request.InferenceRequestBody{Embeddings: &embeddings}, nil
@@ -900,7 +904,12 @@ func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.Pa
 			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 	}
-	if req.Prompt.IsEmpty() && bodyMap["prompt_embeds"] == nil {
+	embeds := bodyMap["prompt_embeds"]
+	req.HasPromptEmbeds = embeds != nil
+	if raw, ok := embeds.(json.RawMessage); ok && len(raw) >= 2 && raw[0] == '[' {
+		req.HasPromptEmbeds = len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0
+	}
+	if req.Prompt.IsEmpty() && !req.HasPromptEmbeds {
 		return errInvalidCompletionsPrompt
 	}
 	return nil

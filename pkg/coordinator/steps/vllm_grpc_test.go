@@ -47,11 +47,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -119,129 +121,298 @@ func TestVLLMGRPC_JSONStepsSkipVLLMRequests(t *testing.T) {
 	require.Zero(t, renderCalls.Load())
 }
 
-func TestVLLMGRPC_EncodeSkipsTextOnlyAndForwardsECOnDirectEncodeDecode(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	var (
-		mu          sync.Mutex
-		encodeCalls int
-		encodeReq   *vllmpb.GenerateRequest
-		decodeReq   *vllmpb.GenerateRequest
-	)
-
-	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var genReq vllmpb.GenerateRequest
-		grpctest.ReadRequest(t, r, &genReq)
-
-		switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
-		case gateway.PhaseEncode:
-			mu.Lock()
-			encodeCalls++
-			encodeReq = proto.Clone(&genReq).(*vllmpb.GenerateRequest)
-			mu.Unlock()
-			ecStruct, err := structpb.NewStruct(map[string]any{
-				"hash-img-1": map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555},
-			})
-			require.NoError(t, err)
-			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-				Outputs: &vllmpb.SequenceOutput{
-					FinishInfo: &vllmpb.FinishInfo{
-						FinishReason:     vllmpb.FinishInfo_LENGTH,
-						NumOutputTokens:  1,
-						EcTransferParams: ecStruct,
-					},
-				},
-			})
-		case gateway.PhaseDecode:
-			mu.Lock()
-			decodeReq = proto.Clone(&genReq).(*vllmpb.GenerateRequest)
-			mu.Unlock()
-			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 12},
-				Outputs: &vllmpb.SequenceOutput{
-					TokenIds: []uint32{42},
-					FinishInfo: &vllmpb.FinishInfo{
-						FinishReason:    vllmpb.FinishInfo_STOP,
-						NumOutputTokens: 1,
-						NumCachedTokens: proto.Uint32(4),
-					},
-				},
-			})
-		default:
-			t.Errorf("unexpected phase %q", r.Header.Get(reqcommon.EPPProfileHeaderKey))
-		}
-	}))
-
-	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
-	encodeStep, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
+func TestVLLMGRPC_EncodeSkipsTextOnly(t *testing.T) {
+	gw := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	step, err := NewEncodeStep(gateway.New(config.GatewayConfig{Address: gw.URL()}), nil)
 	require.NoError(t, err)
-	decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
-	require.NoError(t, err)
-
-	// 1. Text-only request skips EncodeStep with 0 fanout.
-	textCtx := &pipeline.RequestContext{
-		RequestID:        "req-text",
-		KVTransferParams: map[string]any{},
-		ResponseWriter:   httptest.NewRecorder(),
+	reqCtx := &pipeline.RequestContext{
 		GRPC: &pipeline.VLLMGRPCRequest{
 			Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
 				Prompt: &vllmpb.GenerateRequest_Text{Text: "text only"},
 			}),
 		},
 	}
-	require.NoError(t, encodeStep.Execute(ctx, textCtx))
-	require.Zero(t, textCtx.EncodeFanout)
-	mu.Lock()
-	require.Zero(t, encodeCalls)
-	mu.Unlock()
-
-	// 2. Multimodal request in an encode -> decode pipeline (no prefill)
-	// caps encode to 1 token, sends full media to encode, strips raw media
-	// payloads to metadata-only on decode, and forwards ec_transfer_params.
-	mmCtx := &pipeline.RequestContext{
-		RequestID:        "req-mm",
-		KVTransferParams: map[string]any{},
-		ResponseWriter:   httptest.NewRecorder(),
-		GRPC: &pipeline.VLLMGRPCRequest{
-			Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
-				Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 32000, 2}}},
-				Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 50, MinNewTokens: 10},
-				Media: []*vllmpb.MediaItem{
-					{
-						Modality: vllmpb.Modality_MODALITY_IMAGE,
-						Uuid:     "hash-img-1",
-						Source:   &vllmpb.MediaItem_DataUri{DataUri: "data:image/png;base64,AAAA"},
-					},
-				},
-			}),
-		},
-	}
-	require.NoError(t, encodeStep.Execute(ctx, mmCtx))
-	require.Equal(t, 1, mmCtx.EncodeFanout)
-	require.NoError(t, decodeStep.Execute(ctx, mmCtx))
-
-	mu.Lock()
-	defer mu.Unlock()
-	require.Equal(t, 1, encodeCalls)
-	require.Equal(t, uint32(1), encodeReq.GetStopping().GetMaxNewTokens())
-	require.Zero(t, encodeReq.GetStopping().GetMinNewTokens())
-	require.Len(t, encodeReq.GetMedia(), 1)
-	require.Equal(t, "data:image/png;base64,AAAA", encodeReq.GetMedia()[0].GetDataUri())
-
-	require.Equal(t, uint32(50), decodeReq.GetStopping().GetMaxNewTokens())
-	require.Equal(t, uint32(10), decodeReq.GetStopping().GetMinNewTokens())
-	require.Len(t, decodeReq.GetMedia(), 1)
-	require.Equal(t, "hash-img-1", decodeReq.GetMedia()[0].GetUuid())
-	require.Equal(t, vllmpb.Modality_MODALITY_IMAGE, decodeReq.GetMedia()[0].GetModality())
-	require.Empty(t, decodeReq.GetMedia()[0].GetDataUri(), "decode after encode must strip raw media source")
-	require.Nil(t, decodeReq.GetKv().GetKvTransferParams())
-	require.Equal(t, map[string]any{
-		"hash-img-1": map[string]any{"remote_host": "10.9.0.1", "remote_port": float64(5555)},
-	}, decodeReq.GetKv().GetEcTransferParams().AsMap())
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+	require.Zero(t, reqCtx.EncodeFanout)
+	require.Empty(t, gw.Calls())
 }
 
-func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
+func requireVLLMPrompt(t *testing.T, want, got *vllmpb.GenerateRequest) {
+	t.Helper()
+	require.Empty(t, cmp.Diff(want.GetTokenIds(), got.GetTokenIds(), protocmp.Transform()))
+	require.Empty(t, cmp.Diff(want.GetMedia(), got.GetMedia(), protocmp.Transform()))
+	require.Empty(t, cmp.Diff(want.GetMediaIoKwargs(), got.GetMediaIoKwargs(), protocmp.Transform()))
+}
+
+// preparedPromptFixture holds a client request, the prompt an encoder prepares
+// for it, and the transfer params the legs report.
+type preparedPromptFixture struct {
+	client, expanded                    *vllmpb.GenerateRequest
+	prompt, legacy, repeated, mediaOnly *vllmpb.PromptInfo
+	endsInMedia, endsInEmbed            *vllmpb.PromptInfo
+	endsInNonEmbed, crossedKeys         *vllmpb.PromptInfo
+	single, full, partial, partialSent  *structpb.Struct
+	crossedEC, blocks, noBlocks         *structpb.Struct
+}
+
+func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
+	t.Helper()
+	kwargs, err := structpb.NewStruct(map[string]any{"video": map[string]any{"fps": 1}})
+	require.NoError(t, err)
+	ids := []uint32{1, 32000, 32000, 32000, 2}
+	media := []*vllmpb.MediaItem{
+		{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: "image-1", MmHash: proto.String("hash-1"), Offset: 1, Length: 2, Kwargs: []byte{0x81, 0xa3, 'c', 'p', 'u', 1},
+		}}},
+		{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: "hash-2", Offset: 3, Length: 1, Kwargs: []byte{0x80},
+		}}},
+	}
+	f := preparedPromptFixture{
+		client: &vllmpb.GenerateRequest{
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 32000, 32000, 2}}},
+			Media: []*vllmpb.MediaItem{
+				{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "client-image", Source: &vllmpb.MediaItem_DataUri{DataUri: "data:image/png;base64,AAAA"}},
+				{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("pixels")}},
+			},
+			MediaIoKwargs: kwargs,
+			Stopping:      &vllmpb.StoppingCriteria{MaxNewTokens: 50, MinNewTokens: 10},
+			Response:      &vllmpb.ResponseOptions{OutputTokenIds: true},
+		},
+		expanded:  &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: ids}}, Media: media},
+		prompt:    &vllmpb.PromptInfo{TokenIds: ids, Media: media},
+		legacy:    &vllmpb.PromptInfo{TokenIds: ids},
+		mediaOnly: &vllmpb.PromptInfo{Media: media},
+	}
+	f.repeated = proto.CloneOf(f.prompt)
+	f.repeated.Media[1].GetFeatures().Identifier = "image-1"
+	// The last prompt token falls inside the second item.
+	f.endsInMedia = proto.CloneOf(f.prompt)
+	f.endsInMedia.Media[1].GetFeatures().Length = 2
+	f.endsInNonEmbed = proto.CloneOf(f.endsInMedia)
+	f.endsInNonEmbed.Media[1].GetFeatures().IsEmbed = []bool{true, false}
+	f.endsInEmbed = proto.CloneOf(f.endsInMedia)
+	f.endsInEmbed.Media[1].GetFeatures().IsEmbed = []bool{false, true}
+	// The second item's identifier equals the first item's mm_hash.
+	f.crossedKeys = proto.CloneOf(f.prompt)
+	f.crossedKeys.Media[1].GetFeatures().Identifier = "hash-1"
+	newStruct := func(m map[string]any) *structpb.Struct {
+		s, err := structpb.NewStruct(m)
+		require.NoError(t, err)
+		return s
+	}
+	desc := map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555}
+	f.single = newStruct(map[string]any{"image-1": desc})
+	f.full = newStruct(map[string]any{"image-1": desc, "hash-2": desc})
+	f.partial = newStruct(map[string]any{"image-1": desc, "other": desc, "hash-2": map[string]any{}})
+	// PreparePrefillECParams drops the empty hash-2 descriptor.
+	f.partialSent = newStruct(map[string]any{"image-1": desc, "other": desc})
+	f.crossedEC = newStruct(map[string]any{"hash-1": desc})
+	f.blocks = newStruct(map[string]any{"remote_block_ids": []any{[]any{1}}})
+	f.noBlocks = newStruct(map[string]any{"remote_host": "10.0.0.2"})
+	return f
+}
+
+// newPreparedPromptGateway answers encode with prompt and ecOut, and prefill
+// with kvOut.
+func newPreparedPromptGateway(t *testing.T, kvName string, prompt *vllmpb.PromptInfo, ecOut, kvOut *structpb.Struct) (*gateway.Client, *rerunGateway) {
+	t.Helper()
+	return newRerunGateway(t, func(w http.ResponseWriter, phase string, _ int) {
+		resp := grpctest.DefaultVLLMResponse()
+		resp.PromptInfo.NumPromptTokens = 5
+		switch phase {
+		case gateway.PhaseEncode:
+			resp.PromptInfo = prompt
+			resp.Outputs.FinishInfo.EcTransferParams = ecOut
+		case gateway.PhasePrefill:
+			resp.Outputs.FinishInfo.KvTransferParams = kvOut
+			if kvName == kv.Offloading {
+				w.Header().Set(routing.KVCachePrefillHeader, "10.0.0.2:5002")
+			}
+		}
+		grpctest.WriteFrames(t, w, resp)
+	})
+}
+
+// requireEncodeLeg checks that encode ran once on the client prompt and media
+// and requested only the prepared prompt.
+func requireEncodeLeg(t *testing.T, client *vllmpb.GenerateRequest, reqCtx *pipeline.RequestContext, gw *rerunGateway) {
+	t.Helper()
+	require.Equal(t, 1, reqCtx.EncodeFanout)
+	encodes := gw.requests(gateway.PhaseEncode)
+	require.Len(t, encodes, 1)
+	requireVLLMPrompt(t, client, encodes[0])
+	require.Equal(t, uint32(1), encodes[0].GetStopping().GetMaxNewTokens())
+	require.Zero(t, encodes[0].GetStopping().GetMinNewTokens())
+	require.Empty(t, cmp.Diff(&vllmpb.ResponseOptions{PromptTokenIds: true, PromptMedia: true}, encodes[0].GetResponse(), protocmp.Transform()))
+}
+
+// requireDecodeLeg checks the single decode request against want and the
+// client's stopping and response options, and returns it.
+func requireDecodeLeg(t *testing.T, client, want *vllmpb.GenerateRequest, gw *rerunGateway) *vllmpb.GenerateRequest {
+	t.Helper()
+	decodes := gw.requests(gateway.PhaseDecode)
+	require.Len(t, decodes, 1)
+	requireVLLMPrompt(t, want, decodes[0])
+	require.Empty(t, cmp.Diff(client.GetStopping(), decodes[0].GetStopping(), protocmp.Transform()))
+	require.Empty(t, cmp.Diff(client.GetResponse(), decodes[0].GetResponse(), protocmp.Transform()))
+	return decodes[0]
+}
+
+func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
+	f := newPreparedPromptFixture(t)
+	tests := []struct {
+		name                    string
+		ecName, kvName          string
+		prompt                  *vllmpb.PromptInfo
+		ecOut, kvOut            *structpb.Struct
+		wantPrefill, wantDecode *vllmpb.GenerateRequest
+		wantEC                  *structpb.Struct
+		wantKV                  bool
+	}{
+		{
+			name: "nixl", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: f.expanded, wantDecode: f.expanded, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "legacy_encoder", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.legacy, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: f.client, wantDecode: f.client, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "missing_blocks", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, ecOut: f.full, kvOut: f.noBlocks,
+			wantPrefill: f.expanded, wantDecode: f.client, wantEC: f.full,
+		},
+		{
+			name: "missing_ec", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, kvOut: f.blocks,
+			wantPrefill: f.client, wantDecode: f.expanded, wantKV: true,
+		},
+		{
+			name: "partial_ec", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, ecOut: f.partial, kvOut: f.blocks,
+			wantPrefill: f.client, wantDecode: f.expanded, wantEC: f.partialSent, wantKV: true,
+		},
+		{
+			name: "ends_in_media", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInMedia, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInMedia.Media},
+			wantDecode:  f.client, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "ends_in_embed", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInEmbed, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInEmbed.Media},
+			wantDecode:  f.client, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "ends_in_non_embed", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInNonEmbed, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInNonEmbed.Media},
+			wantDecode:  &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInNonEmbed.Media}, wantEC: f.full, wantKV: true,
+		},
+		{
+			name: "shared_storage", ecName: ec.SharedStorage, kvName: kv.SharedStorage, prompt: f.prompt, kvOut: f.blocks,
+			wantPrefill: f.expanded, wantDecode: f.client, wantKV: true,
+		},
+		{
+			name: "offloading", ecName: ec.NIXL, kvName: kv.Offloading, prompt: f.prompt, ecOut: f.full, kvOut: f.blocks,
+			wantPrefill: f.expanded, wantDecode: f.client, wantEC: f.full, wantKV: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+			gwClient, gw := newPreparedPromptGateway(t, tc.kvName, tc.prompt, tc.ecOut, tc.kvOut)
+			params := map[string]any{ParamECConnector: tc.ecName, ParamKVConnector: tc.kvName}
+			encode, err := NewEncodeStep(gwClient, params)
+			require.NoError(t, err)
+			prefill, err := NewPrefillStep(gwClient, params)
+			require.NoError(t, err)
+			decode, err := NewDecodeStep(gwClient, params)
+			require.NoError(t, err)
+			reqCtx := &pipeline.RequestContext{
+				GRPC:           &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, f.client)},
+				ResponseWriter: httptest.NewRecorder(),
+			}
+			require.NoError(t, encode.Execute(t.Context(), reqCtx))
+			require.NoError(t, prefill.Execute(t.Context(), reqCtx))
+			require.NoError(t, decode.Execute(t.Context(), reqCtx))
+			require.Zero(t, counterValue(t, reg, parityMetric, nil))
+
+			requireEncodeLeg(t, f.client, reqCtx, gw)
+			prefills := gw.requests(gateway.PhasePrefill)
+			require.Len(t, prefills, 1)
+			requireVLLMPrompt(t, tc.wantPrefill, prefills[0])
+			require.Nil(t, prefills[0].GetResponse())
+			require.Empty(t, cmp.Diff(tc.wantEC, prefills[0].GetKv().GetEcTransferParams(), protocmp.Transform()))
+			dec := requireDecodeLeg(t, f.client, tc.wantDecode, gw)
+			require.Equal(t, tc.wantKV, dec.GetKv().GetKvTransferParams() != nil)
+			require.Nil(t, dec.GetKv().GetEcTransferParams())
+		})
+	}
+}
+
+func TestVLLMGRPC_PreparedPromptEncodeDecode(t *testing.T) {
+	f := newPreparedPromptFixture(t)
+	tests := []struct {
+		name       string
+		ecName     string
+		prompt     *vllmpb.PromptInfo
+		ecOut      *structpb.Struct
+		wantDecode *vllmpb.GenerateRequest
+		wantEC     *structpb.Struct
+	}{
+		{name: "nixl", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.full, wantDecode: f.expanded, wantEC: f.full},
+		{
+			name: "repeated_identifier", ecName: ec.NIXL, prompt: f.repeated, ecOut: f.single,
+			wantDecode: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.repeated.Media}, wantEC: f.single,
+		},
+		{name: "legacy_encoder", ecName: ec.NIXL, prompt: f.legacy, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
+		{name: "missing_ids", ecName: ec.NIXL, prompt: f.mediaOnly, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
+		{name: "partial_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.partial, wantDecode: f.client, wantEC: f.partialSent},
+		{name: "crossed_keys", ecName: ec.NIXL, prompt: f.crossedKeys, ecOut: f.crossedEC, wantDecode: f.client, wantEC: f.crossedEC},
+		{name: "shared_storage", ecName: ec.SharedStorage, prompt: f.prompt, wantDecode: f.expanded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+			gwClient, gw := newPreparedPromptGateway(t, "", tc.prompt, tc.ecOut, nil)
+			params := map[string]any{ParamECConnector: tc.ecName}
+			encode, err := NewEncodeStep(gwClient, params)
+			require.NoError(t, err)
+			decode, err := NewDecodeStep(gwClient, params)
+			require.NoError(t, err)
+			reqCtx := &pipeline.RequestContext{
+				GRPC:           &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, f.client)},
+				ResponseWriter: httptest.NewRecorder(),
+			}
+			require.NoError(t, encode.Execute(t.Context(), reqCtx))
+			require.NoError(t, decode.Execute(t.Context(), reqCtx))
+			require.Zero(t, counterValue(t, reg, parityMetric, nil))
+
+			requireEncodeLeg(t, f.client, reqCtx, gw)
+			dec := requireDecodeLeg(t, f.client, tc.wantDecode, gw)
+			require.Nil(t, dec.GetKv().GetKvTransferParams())
+			require.Empty(t, cmp.Diff(tc.wantEC, dec.GetKv().GetEcTransferParams(), protocmp.Transform()))
+		})
+	}
+}
+
+func TestVLLMGRPC_OnlyEncodeParsesPromptMedia(t *testing.T) {
+	item := &vllmpb.MediaItem{}
+	item.ProtoReflect().SetUnknown([]byte{0x80}) // Truncated field tag.
+	gw, _ := newRerunGateway(t, func(w http.ResponseWriter, _ string, _ int) {
+		grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+			PromptInfo: &vllmpb.PromptInfo{Media: []*vllmpb.MediaItem{item}},
+		})
+	})
+	encode, err := NewEncodeStep(gw, nil)
+	require.NoError(t, err)
+	prefill, err := NewPrefillStep(gw, nil)
+	require.NoError(t, err)
+
+	reqCtx, _ := newRerunRequest(t, nil, false)
+	require.ErrorIs(t, encode.Execute(t.Context(), reqCtx), vllmwire.ErrMalformed)
+	reqCtx, _ = newRerunRequest(t, nil, false)
+	require.NoError(t, prefill.Execute(t.Context(), reqCtx))
+}
+
+func TestVLLMGRPC_FullMediaWithoutEncode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -271,105 +442,6 @@ func TestVLLMGRPC_MediaStrippingAcrossAllPipelineTopologies(t *testing.T) {
 			},
 		})
 	}
-
-	t.Run("encode -> prefill -> decode strips media bytes after encode and all media on decode", func(t *testing.T) {
-		var (
-			mu         sync.Mutex
-			encodeReq  *vllmpb.GenerateRequest
-			prefillReq *vllmpb.GenerateRequest
-			decodeReq  *vllmpb.GenerateRequest
-		)
-		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var genReq vllmpb.GenerateRequest
-			grpctest.ReadRequest(t, r, &genReq)
-			switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
-			case gateway.PhaseEncode:
-				mu.Lock()
-				encodeReq = proto.Clone(&genReq).(*vllmpb.GenerateRequest)
-				mu.Unlock()
-				ecOut, err := structpb.NewStruct(map[string]any{
-					"mm-hash-42": map[string]any{"remote_host": "10.0.0.1", "remote_port": 5001},
-				})
-				require.NoError(t, err)
-				grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-					Outputs: &vllmpb.SequenceOutput{
-						FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1, EcTransferParams: ecOut},
-					},
-				})
-			case gateway.PhasePrefill:
-				mu.Lock()
-				prefillReq = proto.Clone(&genReq).(*vllmpb.GenerateRequest)
-				mu.Unlock()
-				kvOut, err := structpb.NewStruct(map[string]any{
-					"do_remote_prefill": true,
-					"remote_host":       "10.0.0.2",
-					"remote_port":       5002,
-				})
-				require.NoError(t, err)
-				grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
-					Outputs: &vllmpb.SequenceOutput{
-						FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1, KvTransferParams: kvOut},
-					},
-				})
-			case gateway.PhaseDecode:
-				mu.Lock()
-				decodeReq = proto.Clone(&genReq).(*vllmpb.GenerateRequest)
-				mu.Unlock()
-				grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
-					Outputs: &vllmpb.SequenceOutput{
-						TokenIds:   []uint32{9},
-						FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
-					},
-				})
-			}
-		}))
-
-		gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
-		encStep, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
-		require.NoError(t, err)
-		preStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
-		require.NoError(t, err)
-		decStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL})
-		require.NoError(t, err)
-
-		reqCtx := &pipeline.RequestContext{
-			RequestID:        "req-epd",
-			KVTransferParams: map[string]any{},
-			ResponseWriter:   httptest.NewRecorder(),
-			GRPC:             &pipeline.VLLMGRPCRequest{Req: makeMediaReq()},
-		}
-		require.NoError(t, encStep.Execute(ctx, reqCtx))
-		require.NoError(t, preStep.Execute(ctx, reqCtx))
-		require.NoError(t, decStep.Execute(ctx, reqCtx))
-
-		mu.Lock()
-		defer mu.Unlock()
-		// Encode receives MediaAll.
-		require.Len(t, encodeReq.GetMedia(), 2)
-		require.Equal(t, []byte("ipc-tensor-payload"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Equal(t, []byte("raw-pixel-payload"), encodeReq.GetMedia()[1].GetRawBytes())
-
-		// Prefill after encode receives MediaMetadataOnly.
-		require.Len(t, prefillReq.GetMedia(), 2)
-		pm := prefillReq.GetMedia()[0]
-		require.Equal(t, vllmpb.Modality_MODALITY_IMAGE, pm.GetModality())
-		require.Equal(t, "uuid-img-42", pm.GetUuid())
-		require.Equal(t, "mm-hash-42", pm.GetFeatures().GetIdentifier())
-		require.Equal(t, uint64(1), pm.GetFeatures().GetOffset())
-		require.Equal(t, uint64(2), pm.GetFeatures().GetLength())
-		require.Equal(t, "mm-hash-42", pm.GetFeatures().GetMmHash())
-		require.Empty(t, pm.GetFeatures().GetKwargs())
-		pmRaw := prefillReq.GetMedia()[1]
-		require.Equal(t, "uuid-raw-43", pmRaw.GetUuid())
-		require.Empty(t, pmRaw.GetRawBytes())
-		require.Empty(t, pmRaw.GetDataUri())
-		require.Empty(t, pmRaw.GetUrl())
-
-		// Decode after encode and prefill receives MediaNone.
-		require.Empty(t, decodeReq.GetMedia())
-	})
 
 	t.Run("prefill_then_decode_without_encode_sends_full_media_to_both", func(t *testing.T) {
 		var (
@@ -582,7 +654,7 @@ func TestVLLMGRPC_FrameSegmentsWithTransferParamsAllocationBudget(t *testing.T) 
 	})
 	decodeAllocs := testing.AllocsPerRun(100, func() {
 		segs, err := req.FrameSegments(vllmwire.LegOptions{
-			Media:            vllmwire.MediaNone,
+			Media:            vllmwire.MediaAll,
 			KVTransferParams: nixlKV,
 		})
 		if err != nil || len(segs) == 0 {
@@ -1015,7 +1087,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 			case "decode":
 				s, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.SharedStorage})
 				require.NoError(t, err)
-				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize, ""))
 				if execErr := s.Execute(ctx, reqCtx); tc.wantErr {
 					require.Error(t, execErr)
 					if tc.wantErrIs != nil {
@@ -1034,7 +1106,7 @@ func TestUnaryTokenClientGetsMergedStreamedResponse(t *testing.T) {
 			case "conditional-decode":
 				s, err := NewConditionalDecodeStep(gwClient, nil)
 				require.NoError(t, err)
-				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize))
+				require.NoError(t, EnableForceStream([]pipeline.Step{s}, mergeBufferSize, mergeMaxRequestSize, ""))
 				if execErr := s.Execute(ctx, reqCtx); tc.wantDeferred {
 					require.NoError(t, execErr)
 				} else {
@@ -1161,7 +1233,7 @@ func TestUnaryTokenClientGetsInternalWhenMergedStreamIsMalformed(t *testing.T) {
 			coordmetrics.Reset()
 			s, err := NewConditionalDecodeStep(gateway.New(config.GatewayConfig{Address: upURL}), nil)
 			require.NoError(t, err)
-			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB"))
+			require.NoError(t, EnableForceStream([]pipeline.Step{s}, "1GiB", "128MiB", ""))
 
 			rec := httptest.NewRecorder()
 			vllmReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, textReq)}
@@ -1343,6 +1415,30 @@ func TestUnaryVLLMResponseRejectsOversizedHeader(t *testing.T) {
 	require.NoError(t, grpcframe.PutHeader(header, reqcommon.MaxPrefillResponseBytes-grpcframe.HeaderLen+1))
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(header))}
 	defer resp.Body.Close()
-	_, err := readUnaryVLLMResponse(t.Context(), logr.Discard(), PrefillStepName, &pipeline.RequestContext{}, resp)
+	_, err := readUnaryVLLMResponse(t.Context(), logr.Discard(), PrefillStepName, &pipeline.RequestContext{}, resp, false)
 	require.ErrorIs(t, err, grpcframe.ErrTooLarge)
+}
+
+func TestNewVLLMParityIDsForwarded(t *testing.T) {
+	textReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+	})}
+	idsReq := &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+	})}
+	for _, tc := range []struct {
+		name             string
+		req              *pipeline.VLLMGRPCRequest
+		preparedTokenIDs bool
+		want             bool
+	}{
+		{name: "text_without_prepared_prompt", req: textReq, preparedTokenIDs: false, want: false},
+		{name: "text_with_prepared_prompt", req: textReq, preparedTokenIDs: true, want: true},
+		{name: "token_ids_without_prepared_prompt", req: idsReq, preparedTokenIDs: false, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newVLLMParity(promptTokenParityWarn, tc.req, tc.preparedTokenIDs)
+			require.Equal(t, tc.want, got.idsForwarded)
+		})
+	}
 }

@@ -336,7 +336,9 @@ func TestDiscoveredEndpointPicker_ReleasesLockBeforeLoadBalancing(t *testing.T) 
 		if locked {
 			picker.mu.Unlock()
 		}
-		assert.True(t, locked, "picker lock must not cover the pluggable load balancer")
+		require.True(t, locked, "picker lock must not cover the pluggable load balancer")
+		require.NoError(t, picker.Upsert(discoveredEndpoint("rank-a", "10.0.0.2", "8000").GetMetadata()))
+		assert.Equal(t, "http://10.0.0.1:8000", endpoints[0])
 		return endpoints[0], nil
 	})
 
@@ -974,5 +976,65 @@ func TestPluginFactory_EndpointDiscoveryValidation(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 			assert.Nil(t, p)
 		})
+	}
+}
+
+func TestDiscoveredEndpointPicker_StaticLimits(t *testing.T) {
+	picker, err := newDiscoveredEndpointPicker(&endpointDiscoveryConfig{ContextLimitLabel: "limit", MinModelLen: 8192})
+	require.NoError(t, err)
+	a := discoveredEndpointWithRank("a", "shared", "8000", 0, map[string]string{"limit": "4096"}).GetMetadata()
+	b := discoveredEndpointWithRank("b", "other", "8000", 0, map[string]string{"limit": "8192"}).GetMetadata()
+	c := discoveredEndpointWithRank("c", "shared", "8000", 1, map[string]string{"limit": "8192"}).GetMetadata()
+	for _, ep := range []*fwkdl.EndpointMetadata{a, b, c} {
+		require.NoError(t, picker.Upsert(ep))
+	}
+
+	// The first identity fixes the URL's position even when only a later rank qualifies.
+	got, err := picker.Pick("")
+	require.NoError(t, err)
+	require.Equal(t, "http://shared:8000", got)
+	excluded := map[string]struct{}{"http://other:8000": {}}
+	allocs := testing.AllocsPerRun(50, func() {
+		got, err = picker.PickExcluding("", excluded)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Equal(t, "http://shared:8000", got)
+	require.Zero(t, allocs)
+
+	picker.Delete(c)
+	got, err = picker.Pick("")
+	require.NoError(t, err)
+	require.Equal(t, "http://other:8000", got)
+	_, err = picker.PickExcluding("", excluded)
+	require.ErrorIs(t, err, errNoRenderEndpoints)
+	a.Labels["limit"] = "8192"
+	require.NoError(t, picker.Upsert(a))
+	got, err = picker.PickExcluding("", excluded)
+	require.NoError(t, err)
+	require.Equal(t, "http://shared:8000", got)
+}
+
+func BenchmarkDiscoveredEndpointPick(b *testing.B) {
+	for _, policy := range []string{roundRobinLoadBalancerType, sessionAffinityLoadBalancerType} {
+		for _, size := range []int{8, 64, 512} {
+			b.Run(strings.ReplaceAll(policy, "-", "_")+"_"+strconv.Itoa(size), func(b *testing.B) {
+				picker, err := newDiscoveredEndpointPicker(&endpointDiscoveryConfig{
+					LoadBalancer: &loadBalancerConfig{Type: policy},
+				})
+				require.NoError(b, err)
+				for i := range size {
+					name := "pod-" + strconv.Itoa(i)
+					require.NoError(b, picker.Upsert(discoveredEndpoint(name, name, "8000").GetMetadata()))
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := picker.Pick("session"); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }

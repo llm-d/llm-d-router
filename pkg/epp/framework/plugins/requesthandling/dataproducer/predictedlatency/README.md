@@ -6,7 +6,7 @@ Trains XGBoost models via a sidecar and generates per-endpoint TTFT/TPOT predict
 
 ## Interfaces
 
-DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, StateDumper, ProducerPlugin, ConsumerPlugin
+DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, RequestAbandoned, StateDumper, ProducerPlugin, ConsumerPlugin
 
 ## Responsibilities
 
@@ -34,6 +34,8 @@ DataProducer, PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, StateD
 | `endpointRoleLabel` | `""` | Label key for disaggregated serving roles |
 | `predictInProduce` | `true` | Enable/disable bulk predictions. Set false for training-only mode |
 | `useEncoderCacheFeatures` | `false` | Feed multimodal encoder-cache sizes (`encoder_input_size`, `encoder_matched_size`) to the predictor. Requires (and auto-creates) a multimodal encoder-cache producer |
+| `prefixMatchInfoProducerName` | `""` | Prefix cache producer to read `PrefixCacheMatchInfo` from. Empty reads `approx-prefix-cache-producer` (auto-created when absent) |
+| `inFlightLoadProducerName` | `""` | `inflight-load-producer` to read the in-flight load from. Empty reads `inflight-load-producer` (auto-created when absent) |
 | `encoderCacheMatchInfoProducerName` | `""` | Multimodal encoder-cache producer to read match data from. Empty defaults to the auto-created producer |
 
 ## Default Behavior (`streamingMode: false`)
@@ -72,7 +74,7 @@ ensuring TPOT doesn't affect scoring, admission, or tier classification for pref
 | File | Purpose |
 |------|---------|
 | `plugin.go` | Struct, factory, config, per-request context, queue helpers |
-| `requestcontrol_hooks.go` | PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor hooks |
+| `requestcontrol_hooks.go` | PreRequest, ResponseHeaderProcessor, ResponseBodyProcessor, RequestAbandoned hooks |
 | `dataproducer_hooks.go` | Produce, Produces, Consumes |
 | `training.go` | buildTrainingEntry, buildPredictionRequest, bulkPredict |
 | `prediction.go` | generatePredictions, validatePrediction, TPOT neutralization |

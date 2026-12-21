@@ -48,11 +48,12 @@ func RewriteLoraName(frame []byte, name string) ([]byte, error) {
 }
 
 // DropTransferParams returns a new frame without kv.kv_transfer_params,
-// kv.ec_transfer_params, kv.kv_transfer_params_json, or
-// kv.ec_transfer_params_json, along with the canonical names of the dropped
-// fields in schema order. A kv message that held only these fields is removed.
-// When the request carries none of them, it returns frame and a nil slice
-// without allocating.
+// kv.ec_transfer_params, kv.kv_transfer_params_json,
+// kv.ec_transfer_params_json, or kv_hints, along with the canonical names of
+// the dropped fields in schema order. A kv message that held only transfer
+// params is removed. Every kv_hints occurrence is dropped, since the engine
+// merges repeated fields. When the request carries none of them, it returns
+// frame and a nil slice without allocating.
 func DropTransferParams(frame []byte) ([]byte, []string, error) {
 	payload, err := grpcframe.ParsePayload(frame)
 	if err != nil {
@@ -63,7 +64,12 @@ func DropTransferParams(frame []byte) ([]byte, []string, error) {
 	}
 	size := 0
 	var seen uint
+	hints := false
 	err = protoscan.ForEachField(payload, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
+		if num == reqKVHints {
+			hints = true
+			return nil
+		}
 		if num != reqKV || wt != protowire.BytesType {
 			size += len(field)
 			return nil
@@ -85,11 +91,14 @@ func DropTransferParams(frame []byte) ([]byte, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if seen == 0 {
+	if seen == 0 && !hints {
 		return frame, nil, nil
 	}
 	out := make([]byte, grpcframe.HeaderLen, grpcframe.HeaderLen+size)
 	err = protoscan.ForEachField(payload, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
+		if num == reqKVHints {
+			return nil
+		}
 		if num != reqKV || wt != protowire.BytesType {
 			out = append(out, field...)
 			return nil
@@ -121,7 +130,7 @@ func DropTransferParams(frame []byte) ([]byte, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return out, droppedTransferParamNames(seen), nil
+	return out, droppedTransferParamNames(seen, hints), nil
 }
 
 func scanKVWithoutTransferParams(kvBody []byte) (kept int, seen uint, err error) {
@@ -136,12 +145,19 @@ func scanKVWithoutTransferParams(kvBody []byte) (kept int, seen uint, err error)
 	return kept, seen, err
 }
 
-func droppedTransferParamNames(seen uint) []string {
-	dropped := make([]string, 0, bits.OnesCount(seen))
+func droppedTransferParamNames(seen uint, hints bool) []string {
+	n := bits.OnesCount(seen)
+	if hints {
+		n++
+	}
+	dropped := make([]string, 0, n)
 	for i, f := range clientTransferParamFields {
 		if seen&(1<<i) != 0 {
 			dropped = append(dropped, f.name)
 		}
+	}
+	if hints {
+		dropped = append(dropped, kvHintsName)
 	}
 	return dropped
 }

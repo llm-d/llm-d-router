@@ -99,7 +99,7 @@ func sampleGenerateRequest(t testing.TB) *vllmpb.GenerateRequest {
 		Decoding: &vllmpb.DecodingParameters{
 			PresencePenalty:        proto.Float32(0.1),
 			FrequencyPenalty:       proto.Float32(0.2),
-			RepetitionPenalty:      1.05,
+			RepetitionPenalty:      proto.Float32(1.05),
 			AllowedTokenIds:        []uint32{1, 2, 3},
 			LegacyStructuredOutput: &vllmpb.DecodingParameters_JsonObject{JsonObject: true},
 		},
@@ -354,6 +354,188 @@ func TestScanGenerateRequestStripsClientTransferParams(t *testing.T) {
 	require.NotNil(t, decodeRequestFrame(t, emptyFramed).Kv)
 }
 
+func TestScanGenerateRequestClientTransferParamsJSON(t *testing.T) {
+	orig := sampleGenerateRequest(t)
+	orig.Kv.KvTransferParamsEncoding = &vllmpb.KVCacheParameters_KvTransferParamsJson{
+		KvTransferParamsJson: `{"spoofed_kv":"evil","port":5557}`,
+	}
+	orig.Kv.EcTransferParamsEncoding = &vllmpb.KVCacheParameters_EcTransferParamsJson{
+		EcTransferParamsJson: `{"spoofed_ec":"evil"}`,
+	}
+
+	req, err := ScanGenerateRequest(mustMarshal(t, orig))
+	require.NoError(t, err)
+	require.True(t, req.HadClientTransferParams())
+	kvMap, ok, err := req.ClientKVTransferParams()
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, map[string]any{"spoofed_kv": "evil", "port": float64(5557)}, kvMap)
+
+	framed, err := req.Frame(LegOptions{})
+	require.NoError(t, err)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+
+	onlyJSONCases := []struct {
+		name   string
+		kv     *vllmpb.KVCacheParameters
+		wantOK bool
+		wantKV map[string]any
+	}{
+		{
+			name: "only_kv_transfer_params_json",
+			kv: &vllmpb.KVCacheParameters{
+				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{
+					KvTransferParamsJson: `{"do_remote_decode":true}`,
+				},
+			},
+			wantOK: true,
+			wantKV: map[string]any{"do_remote_decode": true},
+		},
+		{
+			name: "empty_json_object",
+			kv: &vllmpb.KVCacheParameters{
+				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{
+					KvTransferParamsJson: `{}`,
+				},
+			},
+			wantOK: true,
+			wantKV: map[string]any{},
+		},
+		{
+			name: "only_ec_transfer_params_json",
+			kv: &vllmpb.KVCacheParameters{
+				EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParamsJson{
+					EcTransferParamsJson: `{"mm_hash":"abc"}`,
+				},
+			},
+			wantOK: false,
+		},
+	}
+	for _, tc := range onlyJSONCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+				Kv:     tc.kv,
+			}
+			scanned, err := ScanGenerateRequest(mustMarshal(t, in))
+			require.NoError(t, err)
+			require.True(t, scanned.HadClientTransferParams())
+
+			gotKV, ok, err := scanned.ClientKVTransferParams()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantKV, gotKV)
+
+			out, err := scanned.Frame(LegOptions{})
+			require.NoError(t, err)
+			requireProtoEqual(t, &vllmpb.GenerateRequest{
+				Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			}, decodeRequestFrame(t, out))
+		})
+	}
+
+	// Oneof merge rules across repeated kv messages: the later branch wins.
+	structPart1 := mustMarshal(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "m"},
+		Kv: &vllmpb.KVCacheParameters{
+			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{
+				KvTransferParams: mustStruct(t, map[string]any{"a": 1, "k": "struct-1"}),
+			},
+		},
+	})
+	structPart2 := mustMarshal(t, &vllmpb.GenerateRequest{
+		Kv: &vllmpb.KVCacheParameters{
+			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{
+				KvTransferParams: mustStruct(t, map[string]any{"b": 2, "k": "struct-2"}),
+			},
+		},
+	})
+	jsonPart1 := mustMarshal(t, &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "m"},
+		Kv: &vllmpb.KVCacheParameters{
+			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{
+				KvTransferParamsJson: `{"j":1,"k":"json-1"}`,
+			},
+		},
+	})
+	jsonPart2 := mustMarshal(t, &vllmpb.GenerateRequest{
+		Kv: &vllmpb.KVCacheParameters{
+			KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParamsJson{
+				KvTransferParamsJson: `{"k":"json-2"}`,
+			},
+		},
+	})
+
+	mergeCases := []struct {
+		name    string
+		payload []byte
+		want    map[string]any
+	}{
+		{
+			name:    "struct_then_json",
+			payload: concat(structPart1, jsonPart1),
+			want:    map[string]any{"j": float64(1), "k": "json-1"},
+		},
+		{
+			name:    "json_then_merged_structs",
+			payload: concat(jsonPart1, structPart1, structPart2),
+			want:    map[string]any{"a": float64(1), "b": float64(2), "k": "struct-2"},
+		},
+		{
+			name:    "struct_then_json_then_struct",
+			payload: concat(structPart1, jsonPart1, structPart2),
+			want:    map[string]any{"b": float64(2), "k": "struct-2"},
+		},
+		{
+			name:    "json_then_json_last_wins",
+			payload: concat(jsonPart1, jsonPart2),
+			want:    map[string]any{"k": "json-2"},
+		},
+	}
+	for _, tc := range mergeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scanned, err := ScanGenerateRequest(tc.payload)
+			require.NoError(t, err)
+			require.True(t, scanned.HadClientTransferParams())
+
+			gotKV, ok, err := scanned.ClientKVTransferParams()
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, tc.want, gotKV)
+		})
+	}
+
+	invalidJSONCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "empty_string", raw: nil},
+		{name: "truncated_json", raw: []byte("{")},
+		{name: "json_array", raw: []byte("[1]")},
+		{name: "json_null", raw: []byte("null")},
+		{name: "trailing_tokens", raw: []byte("{} {}")},
+		{name: "invalid_utf8", raw: []byte("{\"k\":\"\xff\"}")},
+	}
+	for _, tc := range invalidJSONCases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvBody := protowire.AppendBytes(protowire.AppendTag(nil, kvTransferParamsJSON, protowire.BytesType), tc.raw)
+			payload := protowire.AppendBytes(protowire.AppendTag(nil, reqKV, protowire.BytesType), kvBody)
+
+			scanned, err := ScanGenerateRequest(payload)
+			require.NoError(t, err)
+			require.True(t, scanned.HadClientTransferParams())
+
+			out, err := scanned.Frame(LegOptions{})
+			require.NoError(t, err)
+			require.Nil(t, decodeRequestFrame(t, out).Kv)
+
+			_, ok, err := scanned.ClientKVTransferParams()
+			require.False(t, ok)
+			require.ErrorIs(t, err, ErrMalformed)
+		})
+	}
+}
+
 func TestScanGenerateRequestMergedMessages(t *testing.T) {
 	part1 := mustMarshal(t, &vllmpb.GenerateRequest{
 		RequestId: "first",
@@ -480,29 +662,31 @@ func TestScanGenerateRequestMalformed(t *testing.T) {
 		return protowire.AppendBytes(protowire.AppendTag(nil, reqKV, protowire.BytesType), inner)
 	}
 	cases := map[string][]byte{
-		"bad tag":             {0xff, 0xff, 0xff, 0xff, 0xff, 0x0f},
-		"truncated tag":       {0x80},
-		"truncated bytes":     {0x0a, 0x08, 'a', 'b'},
-		"stopping varint":     protowire.AppendVarint(protowire.AppendTag(nil, reqStopping, protowire.VarintType), 1),
-		"kv varint":           protowire.AppendVarint(protowire.AppendTag(nil, reqKV, protowire.VarintType), 1),
-		"request_id varint":   protowire.AppendVarint(protowire.AppendTag(nil, reqRequestID, protowire.VarintType), 1),
-		"model varint":        protowire.AppendVarint(protowire.AppendTag(nil, reqModel, protowire.VarintType), 1),
-		"text varint":         protowire.AppendVarint(protowire.AppendTag(nil, reqText, protowire.VarintType), 1),
-		"token_ids varint":    protowire.AppendVarint(protowire.AppendTag(nil, reqTokenIDs, protowire.VarintType), 1),
-		"media varint":        protowire.AppendVarint(protowire.AppendTag(nil, reqMedia, protowire.VarintType), 1),
-		"sampling varint":     protowire.AppendVarint(protowire.AppendTag(nil, reqSampling, protowire.VarintType), 1),
-		"lora varint":         protowire.AppendVarint(protowire.AppendTag(nil, reqLoraName, protowire.VarintType), 1),
-		"priority bytes":      protowire.AppendString(protowire.AppendTag(nil, reqPriority, protowire.BytesType), "x"),
-		"truncated kv body":   append(protowire.AppendTag(nil, reqKV, protowire.BytesType), 5, 0x08),
-		"max_new_tokens type": wrapStopping(protowire.AppendString(protowire.AppendTag(nil, stopMaxNewTokens, protowire.BytesType), "bad")),
-		"min_new_tokens type": wrapStopping(protowire.AppendString(protowire.AppendTag(nil, stopMinNewTokens, protowire.BytesType), "bad")),
-		"kv transfer varint":  wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, kvTransferParams, protowire.VarintType), 1)),
-		"ec transfer varint":  wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, ecTransferParams, protowire.VarintType), 1)),
-		"cache_salt varint":   wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, kvCacheSalt, protowire.VarintType), 1)),
-		"bypass bytes":        wrapKV(protowire.AppendString(protowire.AppendTag(nil, kvBypassPrefixCache, protowire.BytesType), "x")),
-		"kv transfer body":    wrapKV(protowire.AppendBytes(protowire.AppendTag(nil, kvTransferParams, protowire.BytesType), []byte{0x80})),
-		"token_ids body":      protowire.AppendBytes(protowire.AppendTag(nil, reqTokenIDs, protowire.BytesType), []byte{0x80}),
-		"media body":          protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType), []byte{0x80}),
+		"bad tag":                 {0xff, 0xff, 0xff, 0xff, 0xff, 0x0f},
+		"truncated tag":           {0x80},
+		"truncated bytes":         {0x0a, 0x08, 'a', 'b'},
+		"stopping varint":         protowire.AppendVarint(protowire.AppendTag(nil, reqStopping, protowire.VarintType), 1),
+		"kv varint":               protowire.AppendVarint(protowire.AppendTag(nil, reqKV, protowire.VarintType), 1),
+		"request_id varint":       protowire.AppendVarint(protowire.AppendTag(nil, reqRequestID, protowire.VarintType), 1),
+		"model varint":            protowire.AppendVarint(protowire.AppendTag(nil, reqModel, protowire.VarintType), 1),
+		"text varint":             protowire.AppendVarint(protowire.AppendTag(nil, reqText, protowire.VarintType), 1),
+		"token_ids varint":        protowire.AppendVarint(protowire.AppendTag(nil, reqTokenIDs, protowire.VarintType), 1),
+		"media varint":            protowire.AppendVarint(protowire.AppendTag(nil, reqMedia, protowire.VarintType), 1),
+		"sampling varint":         protowire.AppendVarint(protowire.AppendTag(nil, reqSampling, protowire.VarintType), 1),
+		"lora varint":             protowire.AppendVarint(protowire.AppendTag(nil, reqLoraName, protowire.VarintType), 1),
+		"priority bytes":          protowire.AppendString(protowire.AppendTag(nil, reqPriority, protowire.BytesType), "x"),
+		"truncated kv body":       append(protowire.AppendTag(nil, reqKV, protowire.BytesType), 5, 0x08),
+		"max_new_tokens type":     wrapStopping(protowire.AppendString(protowire.AppendTag(nil, stopMaxNewTokens, protowire.BytesType), "bad")),
+		"min_new_tokens type":     wrapStopping(protowire.AppendString(protowire.AppendTag(nil, stopMinNewTokens, protowire.BytesType), "bad")),
+		"kv transfer varint":      wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, kvTransferParams, protowire.VarintType), 1)),
+		"kv transfer json varint": wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, kvTransferParamsJSON, protowire.VarintType), 1)),
+		"ec transfer varint":      wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, ecTransferParams, protowire.VarintType), 1)),
+		"ec transfer json varint": wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, ecTransferParamsJSON, protowire.VarintType), 1)),
+		"cache_salt varint":       wrapKV(protowire.AppendVarint(protowire.AppendTag(nil, kvCacheSalt, protowire.VarintType), 1)),
+		"bypass bytes":            wrapKV(protowire.AppendString(protowire.AppendTag(nil, kvBypassPrefixCache, protowire.BytesType), "x")),
+		"kv transfer body":        wrapKV(protowire.AppendBytes(protowire.AppendTag(nil, kvTransferParams, protowire.BytesType), []byte{0x80})),
+		"token_ids body":          protowire.AppendBytes(protowire.AppendTag(nil, reqTokenIDs, protowire.BytesType), []byte{0x80}),
+		"media body":              protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType), []byte{0x80}),
 		// A malformed features body is rejected at scan time, so the
 		// MediaMetadataOnly rewrite, which re-encodes features, never
 		// meets one.
@@ -718,6 +902,150 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 	})
 }
 
+func TestFrameSegmentsPromptResponse(t *testing.T) {
+	client := mustMarshal(t, &vllmpb.ResponseOptions{OutputLogprobs: true})
+	client = protowire.AppendVarint(protowire.AppendTag(client, respOptPromptMedia, protowire.VarintType), 0)
+	req, err := ScanGenerateRequest(protowire.AppendBytes(protowire.AppendTag(nil, reqResponse, protowire.BytesType), client))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		opts LegOptions
+		want *vllmpb.ResponseOptions
+	}{
+		{
+			name: "capped_prompt",
+			opts: LegOptions{CapSingleToken: true, RequestPromptTokenIDs: true, RequestPromptMedia: true},
+			want: &vllmpb.ResponseOptions{PromptTokenIds: true, PromptMedia: true},
+		},
+		{
+			name: "capped_media_only",
+			opts: LegOptions{CapSingleToken: true, RequestPromptMedia: true},
+			want: &vllmpb.ResponseOptions{PromptMedia: true},
+		},
+		{
+			name: "merge_prompt",
+			opts: LegOptions{RequestPromptTokenIDs: true, RequestPromptMedia: true},
+			want: &vllmpb.ResponseOptions{OutputLogprobs: true, PromptTokenIds: true, PromptMedia: true},
+		},
+		{
+			name: "merge_tokens_only",
+			opts: LegOptions{RequestPromptTokenIDs: true},
+			want: &vllmpb.ResponseOptions{OutputLogprobs: true, PromptTokenIds: true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, err := req.Frame(tc.opts)
+			require.NoError(t, err)
+			requireProtoEqual(t, tc.want, decodeRequestFrame(t, frame).Response)
+		})
+	}
+}
+
+func TestFrameSegmentsPreparedPrompt(t *testing.T) {
+	client := &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{7, 8}}}
+	expanded := &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 300}}}
+	raw := []*vllmpb.MediaItem{{Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("image")}}}
+	kwargs := mustStruct(t, map[string]any{"image": "rgb"})
+	media := promptMediaItems()
+	prepared := &PreparedPrompt{
+		TokenIDsPacked: []byte{1, 0xac, 2},
+		MediaBodies:    [][]byte{mustMarshal(t, media[0]), mustMarshal(t, media[1])},
+	}
+	tests := []struct {
+		name string
+		base *vllmpb.GenerateRequest
+		opts LegOptions
+		want *vllmpb.GenerateRequest
+	}{
+		{
+			name: "encode_keeps_media_io_kwargs",
+			base: &vllmpb.GenerateRequest{Prompt: client},
+			opts: LegOptions{CapSingleToken: true, RequestPromptTokenIDs: true, RequestPromptMedia: true},
+			want: &vllmpb.GenerateRequest{
+				Prompt: client, Media: raw, MediaIoKwargs: kwargs,
+				Response: &vllmpb.ResponseOptions{PromptTokenIds: true, PromptMedia: true},
+				Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 1},
+			},
+		},
+		{
+			name: "replace_text_and_media",
+			base: &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"}},
+			opts: LegOptions{PreparedPrompt: prepared, CapSingleToken: true},
+			want: &vllmpb.GenerateRequest{Prompt: expanded, Media: media, Stopping: &vllmpb.StoppingCriteria{MaxNewTokens: 1}},
+		},
+		{
+			name: "replace_token_ids_and_media",
+			base: &vllmpb.GenerateRequest{Prompt: client},
+			opts: LegOptions{PreparedPrompt: prepared},
+			want: &vllmpb.GenerateRequest{Prompt: expanded, Media: media},
+		},
+	}
+	// Every client request also carries raw media, media_io_kwargs, prompt
+	// truncation, and an unknown field. Every leg keeps the last two.
+	unknown := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 7)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base, want := proto.CloneOf(tc.base), proto.CloneOf(tc.want)
+			base.Media, base.MediaIoKwargs, base.TruncatePromptTokens = raw, kwargs, 512
+			base.ProtoReflect().SetUnknown(unknown)
+			want.TruncatePromptTokens = base.TruncatePromptTokens
+			want.ProtoReflect().SetUnknown(unknown)
+			req, err := ScanGenerateRequest(mustMarshal(t, base))
+			require.NoError(t, err)
+
+			segs, err := req.FrameSegments(tc.opts)
+			require.NoError(t, err)
+			// FrameSegments leaves req unchanged for later legs.
+			fallback, err := req.Frame(LegOptions{Media: MediaAll})
+			require.NoError(t, err)
+			requireProtoEqual(t, base, decodeRequestFrame(t, fallback))
+			frame, err := req.Frame(tc.opts)
+			require.NoError(t, err)
+			require.Equal(t, concat(segs...), frame)
+			requireProtoEqual(t, want, decodeRequestFrame(t, frame))
+			// A later token_ids oneof would hide a retained text field.
+			payload := frame[grpcframe.HeaderLen:]
+			kept, err := protoscan.SizeWithout(payload, reqText)
+			require.NoError(t, err)
+			require.Equal(t, len(payload), kept)
+		})
+	}
+}
+
+func TestFrameSegmentsPreparedPromptTooLarge(t *testing.T) {
+	req, err := ScanGenerateRequest(nil)
+	require.NoError(t, err)
+	body := make([]byte, 1<<20)
+	prepared := &PreparedPrompt{
+		TokenIDsPacked: []byte{1},
+		MediaBodies:    slices.Repeat([][]byte{body}, grpcframe.MaxPayloadLen/len(body)+1),
+	}
+	_, err = req.FrameSegments(LegOptions{PreparedPrompt: prepared})
+	require.ErrorIs(t, err, grpcframe.ErrTooLarge)
+}
+
+func TestFrameSegmentsPreparedPromptInvalid(t *testing.T) {
+	ids, media := []byte{1}, [][]byte{mustMarshal(t, promptMediaItems()[0])}
+	tests := []struct {
+		name string
+		opts LegOptions
+	}{
+		{name: "token_ids_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids}}},
+		{name: "media_only", opts: LegOptions{PreparedPrompt: &PreparedPrompt{MediaBodies: media}}},
+		{name: "media_none", opts: LegOptions{PreparedPrompt: &PreparedPrompt{TokenIDsPacked: ids, MediaBodies: media}, Media: MediaNone}},
+	}
+	req, err := ScanGenerateRequest(nil)
+	require.NoError(t, err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := req.FrameSegments(tc.opts)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestFrameSegmentsMediaOverride(t *testing.T) {
 	orig := sampleGenerateRequest(t)
 	scanned, err := ScanGenerateRequest(mustMarshal(t, orig))
@@ -789,6 +1117,11 @@ func TestFrameSegmentsAllocations(t *testing.T) {
 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
 		_, _ = req.FrameSegments(LegOptions{Media: MediaMetadataOnly, CapSingleToken: true})
 	}), 2.0, "MediaMetadataOnly: the media segment is counted in the segments slice")
+
+	prepared := &PreparedPrompt{TokenIDsPacked: []byte{1, 2}, MediaBodies: [][]byte{mustMarshal(t, promptMediaItems()[0])}}
+	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
+		_, _ = req.FrameSegments(LegOptions{PreparedPrompt: prepared, CapSingleToken: true})
+	}), 2.0, "prepared prompt: segments slice plus scratch buffer")
 
 	// Every scratch-buffer segment is capped so a caller append cannot write
 	// into the next segment.
@@ -1013,6 +1346,20 @@ func TestRewritePriority(t *testing.T) {
 	require.Error(t, err)
 }
 
+// kvFetchHints returns a one-action KVHintsEnvelope naming source.
+func kvFetchHints(t testing.TB, source string) *vllmpb.KVHintsEnvelope {
+	t.Helper()
+	return &vllmpb.KVHintsEnvelope{
+		ProtocolVersion: "1",
+		MessageId:       "msg-" + source,
+		Actions: []*vllmpb.KVHintAction{{
+			ActionId:        "fetch-0",
+			ActionType:      "kv.fetch",
+			PayloadEncoding: &vllmpb.KVHintAction_Payload{Payload: mustStruct(t, map[string]any{"source": source})},
+		}},
+	}
+}
+
 func TestRewriteModelAndLoraName(t *testing.T) {
 	base, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
 		Model: "old-model", LoraName: "old-lora", Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}, Priority: 99,
@@ -1138,6 +1485,33 @@ func TestDropTransferParams(t *testing.T) {
 		Kv:     &vllmpb.KVCacheParameters{CacheSalt: "tenant-a"},
 	}, decodeRequestFrame(t, scannedFrame))
 
+	// kv_hints names a peer the engine connects to, so it is dropped with the
+	// transfer params and reported after them in schema order.
+	withHints := sampleGenerateRequest(t)
+	withHints.KvHints = kvFetchHints(t, "203.0.113.7:7000")
+	hinted, err := grpcframe.MarshalProto(withHints)
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(hinted)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv.kv_transfer_params", "kv.ec_transfer_params", "kv_hints"}, dropped)
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropTransferParams(hinted) }))
+
+	// The engine merges repeated kv_hints fields, so every one is dropped and
+	// the name is reported once.
+	hintsOnly := cleanSample(t)
+	hintsOnly.KvHints = kvFetchHints(t, "203.0.113.7:7000")
+	repeatedHints, err := grpcframe.FramePayload(concat(
+		mustMarshal(t, hintsOnly),
+		mustMarshal(t, &vllmpb.GenerateRequest{KvHints: kvFetchHints(t, "198.51.100.1:7000")}),
+	))
+	require.NoError(t, err)
+	framed, dropped, err = DropTransferParams(repeatedHints)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kv_hints"}, dropped)
+	require.Equal(t, len(framed), cap(framed), "pass 1 and pass 2 sizing must match")
+	requireProtoEqual(t, cleanSample(t), decodeRequestFrame(t, framed))
+
 	framed, dropped, err = DropTransferParams([]byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'})
 	require.ErrorIs(t, err, ErrMalformed)
 	require.Nil(t, framed)
@@ -1164,7 +1538,7 @@ func TestScanGenerateResponse(t *testing.T) {
 		{
 			name: "first stream chunk with prompt info and token delta",
 			resp: &vllmpb.GenerateResponse{
-				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 512, TokenIds: []uint32{1, 2, 3}},
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 512, TokenIds: []uint32{1, 2, 3}, Media: promptMediaItems()},
 				Outputs:    &vllmpb.SequenceOutput{Index: 0, Text: "Hey", NumTokens: 1, TokenIds: []uint32{9906}},
 			},
 			want: ResponseInfo{HasPromptInfo: true, NumPromptTokens: 512, HasOutputs: true},
@@ -1209,7 +1583,7 @@ func TestScanGenerateResponse(t *testing.T) {
 			payload := mustMarshal(t, tc.resp)
 			got, err := ScanGenerateResponse(payload)
 			require.NoError(t, err)
-			got.kvTransferRaw, got.ecTransferRaw = nil, nil
+			got.promptInfoRaw, got.kvTransferRaw, got.ecTransferRaw = nil, nil, nil
 			got.outputsCount, got.finishInfoCount = 0, 0
 			require.Equal(t, tc.want, got)
 			require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = ScanGenerateResponse(payload) }))
@@ -1269,7 +1643,9 @@ func TestScanGenerateResponse(t *testing.T) {
 		"num_output bytes":   wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumOutputTokens, protowire.BytesType), "x")),
 		"cached bytes":       wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumCachedTokens, protowire.BytesType), "x")),
 		"kv varint":          wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParams, protowire.VarintType), 1)),
+		"kv json varint":     wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParamsJSON, protowire.VarintType), 1)),
 		"ec varint":          wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishECTransferParams, protowire.VarintType), 1)),
+		"ec json varint":     wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishECTransferParamsJSON, protowire.VarintType), 1)),
 	} {
 		_, err := ScanGenerateResponse(bad)
 		require.ErrorIs(t, err, ErrMalformed, name)
@@ -1279,6 +1655,220 @@ func TestScanGenerateResponse(t *testing.T) {
 	require.NoError(t, err)
 	_, err = info.KVTransferParams()
 	require.ErrorIs(t, err, ErrMalformed)
+}
+
+func TestScanGenerateResponseTransferParamsJSON(t *testing.T) {
+	successCases := []struct {
+		name   string
+		resp   *vllmpb.GenerateResponse
+		wantKV map[string]any
+		wantEC map[string]any
+	}{
+		{
+			name: "json_only",
+			resp: &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						NumOutputTokens:      1,
+						FinishReason:         vllmpb.FinishInfo_LENGTH,
+						KvTransferParamsJson: proto.String(`{"remote_host":"10.0.0.1","remote_port":5557}`),
+						EcTransferParamsJson: proto.String(`{"mm_hash":{"transfer_id":"ec-1"}}`),
+					},
+				},
+			},
+			wantKV: map[string]any{"remote_host": "10.0.0.1", "remote_port": float64(5557)},
+			wantEC: map[string]any{"mm_hash": map[string]any{"transfer_id": "ec-1"}},
+		},
+		{
+			name: "json_preferred_over_struct",
+			resp: &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						NumOutputTokens:      1,
+						FinishReason:         vllmpb.FinishInfo_LENGTH,
+						KvTransferParams:     mustStruct(t, map[string]any{"source": "struct"}),
+						KvTransferParamsJson: proto.String(`{"source":"json"}`),
+						EcTransferParams:     mustStruct(t, map[string]any{"source": "struct"}),
+						EcTransferParamsJson: proto.String(`{"source":"json"}`),
+					},
+				},
+			},
+			wantKV: map[string]any{"source": "json"},
+			wantEC: map[string]any{"source": "json"},
+		},
+		{
+			name: "empty_json_object",
+			resp: &vllmpb.GenerateResponse{
+				Outputs: &vllmpb.SequenceOutput{
+					FinishInfo: &vllmpb.FinishInfo{
+						NumOutputTokens:      1,
+						FinishReason:         vllmpb.FinishInfo_STOP,
+						KvTransferParamsJson: proto.String(`{}`),
+						EcTransferParamsJson: proto.String(`{}`),
+					},
+				},
+			},
+			wantKV: map[string]any{},
+			wantEC: map[string]any{},
+		},
+	}
+
+	for _, tc := range successCases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := mustMarshal(t, tc.resp)
+			require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = ScanGenerateResponse(payload) }))
+
+			info, err := ScanGenerateResponse(payload)
+			require.NoError(t, err)
+			kv, err := info.KVTransferParams()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantKV, kv)
+			ec, err := info.ECTransferParams()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEC, ec)
+		})
+	}
+
+	// Repeated FinishInfo optional string fields keep the last value.
+	part1 := mustMarshal(t, &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
+		KvTransferParamsJson: proto.String(`{"a":1,"k":"one"}`),
+		EcTransferParamsJson: proto.String(`{"e":1}`),
+	}}})
+	part2 := mustMarshal(t, &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
+		KvTransferParamsJson: proto.String(`{"k":"two"}`),
+		EcTransferParamsJson: proto.String(`{"f":2}`),
+	}}})
+	info, err := ScanGenerateResponse(concat(part1, part2))
+	require.NoError(t, err)
+	kv, err := info.KVTransferParams()
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"k": "two"}, kv)
+	ec, err := info.ECTransferParams()
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"f": float64(2)}, ec)
+
+	wrapFinish := func(inner []byte) []byte {
+		seq := protowire.AppendBytes(protowire.AppendTag(nil, seqFinishInfo, protowire.BytesType), inner)
+		return protowire.AppendBytes(protowire.AppendTag(nil, respOutputs, protowire.BytesType), seq)
+	}
+	errorCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "empty_string", raw: nil},
+		{name: "truncated_json", raw: []byte("{")},
+		{name: "json_array", raw: []byte("[1]")},
+		{name: "json_null", raw: []byte("null")},
+		{name: "trailing_tokens", raw: []byte("{} {}")},
+		{name: "invalid_utf8", raw: []byte("{\"k\":\"\xff\"}")},
+	}
+	for _, tc := range errorCases {
+		t.Run("invalid_kv_"+tc.name, func(t *testing.T) {
+			// Malformed kv_transfer_params_json fails even when Struct is also set.
+			finBody := protowire.AppendBytes(protowire.AppendTag(nil, finishKVTransferParams, protowire.BytesType), mustMarshal(t, mustStruct(t, map[string]any{"ok": true})))
+			finBody = protowire.AppendBytes(protowire.AppendTag(finBody, finishKVTransferParamsJSON, protowire.BytesType), tc.raw)
+
+			got, err := ScanGenerateResponse(wrapFinish(finBody))
+			require.NoError(t, err)
+			_, err = got.KVTransferParams()
+			require.ErrorIs(t, err, ErrMalformed)
+		})
+		t.Run("invalid_ec_"+tc.name, func(t *testing.T) {
+			finBody := protowire.AppendBytes(protowire.AppendTag(nil, finishECTransferParams, protowire.BytesType), mustMarshal(t, mustStruct(t, map[string]any{"ok": true})))
+			finBody = protowire.AppendBytes(protowire.AppendTag(finBody, finishECTransferParamsJSON, protowire.BytesType), tc.raw)
+
+			got, err := ScanGenerateResponse(wrapFinish(finBody))
+			require.NoError(t, err)
+			_, err = got.ECTransferParams()
+			require.ErrorIs(t, err, ErrMalformed)
+		})
+	}
+}
+
+func promptMediaItems() []*vllmpb.MediaItem {
+	return []*vllmpb.MediaItem{
+		{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: "image-1", Offset: 1, Length: 2, Kwargs: []byte{0x81, 0xa3, 'c', 'p', 'u', 1},
+		}}},
+		{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: "image-2", Offset: 3, Length: 1, Kwargs: []byte{0x80},
+		}}},
+	}
+}
+
+func TestPreparedPrompt(t *testing.T) {
+	media := promptMediaItems()
+	bodies := [][]byte{mustMarshal(t, media[0]), mustMarshal(t, media[1])}
+	packed := mustMarshal(t, &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{
+		NumPromptTokens: 2, TokenIds: []uint32{0, 300}, Media: media[:1],
+	}})
+	unpacked := protowire.AppendTag(nil, promptTokenIDs, protowire.VarintType)
+	unpacked = append(unpacked, 0x81, 0) // Non-canonical 1.
+	unpacked = protowire.AppendVarint(protowire.AppendTag(unpacked, promptTokenIDs, protowire.VarintType), 128)
+	unpacked = protowire.AppendBytes(protowire.AppendTag(unpacked, promptMedia, protowire.BytesType), bodies[1])
+	unpacked = protowire.AppendBytes(protowire.AppendTag(nil, respPromptInfo, protowire.BytesType), unpacked)
+	tests := []struct {
+		name    string
+		payload []byte
+		want    PreparedPrompt
+	}{
+		{name: "no_prompt_info"},
+		{
+			name:    "media_only",
+			payload: mustMarshal(t, &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{Media: media}}),
+			want:    PreparedPrompt{MediaBodies: bodies},
+		},
+		{
+			name:    "packed",
+			payload: packed,
+			want:    PreparedPrompt{TokenIDsPacked: []byte{0, 0xac, 2}, MediaBodies: bodies[:1]},
+		},
+		{
+			name:    "unpacked",
+			payload: unpacked,
+			want:    PreparedPrompt{TokenIDsPacked: []byte{1, 0x80, 1}, MediaBodies: bodies[1:]},
+		},
+		{
+			name:    "merged_prompt_info",
+			payload: concat(packed, unpacked),
+			want:    PreparedPrompt{TokenIDsPacked: []byte{0, 0xac, 2, 1, 0x80, 1}, MediaBodies: bodies},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			info, err := ScanGenerateResponse(tc.payload)
+			require.NoError(t, err)
+			got, err := info.PreparedPrompt()
+			require.NoError(t, err)
+			clear(tc.payload)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestPreparedPromptMalformed(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"token_ids_fixed32": protowire.AppendFixed32(protowire.AppendTag(nil, promptTokenIDs, protowire.Fixed32Type), 1),
+		"truncated_packed":  protowire.AppendBytes(protowire.AppendTag(nil, promptTokenIDs, protowire.BytesType), []byte{1, 0x80}),
+		"token_id_overflow": protowire.AppendVarint(protowire.AppendTag(nil, promptTokenIDs, protowire.VarintType), math.MaxUint32+1),
+		"media_varint":      protowire.AppendVarint(protowire.AppendTag(nil, promptMedia, protowire.VarintType), 1),
+		"media_body":        protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType), []byte{0x80}),
+		"media_features": protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType),
+			protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType), []byte{0x80})),
+		"media_modality_bytes": protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType),
+			protowire.AppendBytes(protowire.AppendTag(nil, mediaModality, protowire.BytesType), nil)),
+		"features_identifier_varint": protowire.AppendBytes(protowire.AppendTag(nil, promptMedia, protowire.BytesType),
+			protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType),
+				protowire.AppendVarint(protowire.AppendTag(nil, featIdentifier, protowire.VarintType), 1))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload := protowire.AppendBytes(protowire.AppendTag(nil, respPromptInfo, protowire.BytesType), body)
+			info, err := ScanGenerateResponse(payload)
+			require.NoError(t, err)
+			_, err = info.PreparedPrompt()
+			require.ErrorIs(t, err, ErrMalformed)
+		})
+	}
 }
 
 func TestRewriteTerminalCachedTokens(t *testing.T) {
@@ -1565,6 +2155,7 @@ func TestRequestsPerTokenExtras(t *testing.T) {
 		{name: "no response options", want: false},
 		{name: "text and token ids only", resp: &vllmpb.ResponseOptions{OutputText: proto.Bool(true), OutputTokenIds: true, SkipSpecialTokens: proto.Bool(false)}, want: false},
 		{name: "prompt token ids", resp: &vllmpb.ResponseOptions{PromptTokenIds: true}, want: true},
+		{name: "prompt_media", resp: &vllmpb.ResponseOptions{PromptMedia: true}, want: true},
 		{name: "prompt logprobs", resp: &vllmpb.ResponseOptions{PromptLogprobs: true}, want: true},
 		{name: "prompt candidates", resp: &vllmpb.ResponseOptions{PromptCandidates: topN}, want: true},
 		{name: "output logprobs", resp: &vllmpb.ResponseOptions{OutputLogprobs: true}, want: true},
@@ -1580,4 +2171,39 @@ func TestRequestsPerTokenExtras(t *testing.T) {
 			require.Equal(t, tc.want, req.RequestsPerTokenExtras())
 		})
 	}
+}
+
+func TestPreparedPromptMediaItems(t *testing.T) {
+	body := mustMarshal(t, &vllmpb.MediaItem{
+		Modality: vllmpb.Modality_MODALITY_IMAGE,
+		Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: "uuid:a", MmHash: proto.String("hash-a"), Offset: 1, Length: 2, Kwargs: []byte{0x80},
+		}},
+	})
+	tests := []struct {
+		name     string
+		prepared *PreparedPrompt
+		want     [][2]string // identifier, mm_hash
+	}{
+		{name: "nil"},
+		{name: "no_media", prepared: &PreparedPrompt{TokenIDsPacked: []byte{1}}},
+		{name: "features", prepared: &PreparedPrompt{MediaBodies: [][]byte{body}}, want: [][2]string{{"uuid:a", "hash-a"}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			items, err := tc.prepared.MediaItems()
+			require.NoError(t, err)
+			var got [][2]string
+			for _, item := range items {
+				got = append(got, [2]string{string(item.Identifier), string(item.MMHash)})
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestPreparedPromptMediaItemsMalformed(t *testing.T) {
+	prepared := &PreparedPrompt{MediaBodies: [][]byte{{0x12, 0x05, 'a'}}}
+	_, err := prepared.MediaItems()
+	require.ErrorIs(t, err, ErrMalformed)
 }

@@ -14,7 +14,8 @@ For each candidate endpoint, the scorer reads the pod's current waiting-queue si
 - Pods with requests queued score between `0.5` and `0.0` — the more queued, the lower the score.
 - Pods with queue depth at or beyond `threshold` score `0.0`.
 
-Endpoints with no written metrics (nil metrics, or a zero `UpdateTime`) are left unscored.
+Endpoints whose latest scrape did not report the waiting queue are left unscored. This covers
+endpoints that were never scraped and scrapes that reported other metrics but no queue size.
 The scheduler treats an omitted score as a zero contribution from this plugin.
 An endpoint that has reported an empty waiting queue still scores `0.5`.
 
@@ -64,7 +65,7 @@ schedulingProfiles:
 
 - Its maximum of 0.5 (vs. the usual 1.0 ceiling of other scorers) means its effective pull under weighted aggregation is roughly half its configured weight — raise weight to compensate.
 - Treats all queued requests equally regardless of size or remaining work — a queue of one long request scores the same as a queue of one short request.
-- Depends on accurate, fresh `WaitingQueueSize` metrics; a stale value is scored like a current one.
+- Depends on accurate `WaitingQueueSize` metrics. A value from an older scrape is skipped, but when polls stop succeeding the last value keeps being scored, because the scorer does not age samples.
 
 ## Related Documentation
 

@@ -146,14 +146,23 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		// No deprecated inference_extension twin: new flow control metrics are emitted under the
 		// llm_d_epp prefix only.
 		metrics.Registry.MustRegister(llmdFlowControlStaleEndpoints)
+		metrics.Registry.MustRegister(llmdUtilizationDetectorFilterFailOpenTotal)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorSaturation)
 		metrics.Registry.MustRegister(llmdFlowControlDetectorCapacity)
+		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityRequests)
+		metrics.Registry.MustRegister(llmdFlowControlPoolCapacityTokens)
+		metrics.Registry.MustRegister(llmdFlowControlEffectiveRequestBudget)
+		metrics.Registry.MustRegister(llmdFlowControlBudgetReplicas)
+		metrics.Registry.MustRegister(llmdFlowControlLocalInflightRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationRequests)
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlRequestEnqueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlResumedQueueSize)
+		metrics.Registry.MustRegister(llmdFlowControlResumedRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlResumedRequestQueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlReclaimTarget)
@@ -235,8 +244,14 @@ func Reset() {
 	llmdFlowControlPoolSaturation.Reset()
 	llmdFlowControlPeerQueuedRequests.Reset()
 	llmdFlowControlStaleEndpoints.Reset()
+	llmdUtilizationDetectorFilterFailOpenTotal.Reset()
 	llmdFlowControlDetectorSaturation.Reset()
 	llmdFlowControlDetectorCapacity.Reset()
+	llmdFlowControlPoolCapacityRequests.Reset()
+	llmdFlowControlPoolCapacityTokens.Reset()
+	llmdFlowControlEffectiveRequestBudget.Reset()
+	llmdFlowControlBudgetReplicas.Reset()
+	llmdFlowControlLocalInflightRequests.Reset()
 	llmdFlowControlCapacityUtilizationRequests.Reset()
 	llmdFlowControlCapacityUtilizationBytes.Reset()
 	llmdFlowControlGlobalCapacityUtilizationRequests.Reset()
@@ -244,6 +259,9 @@ func Reset() {
 	llmdFlowControlRequestEnqueueDuration.Reset()
 	llmdFlowControlDispatchCycleDuration.Reset()
 	llmdFlowControlRequestsTotal.Reset()
+	llmdFlowControlResumedQueueSize.Reset()
+	llmdFlowControlResumedRequestsTotal.Reset()
+	llmdFlowControlResumedRequestQueueDuration.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
 	llmdFlowControlReclaimTarget.Reset()
@@ -325,11 +343,29 @@ const (
 	TrustedCallerAuthFailureUnknown   = "unknown"
 )
 
+// Bounded check label values for trusted_caller_auth_failures_total.
+const (
+	// TrustedCallerAuthCheckBodyFields identifies x-llm-d-trusted-caller-auth
+	// verification of router-owned body fields.
+	TrustedCallerAuthCheckBodyFields = "body_fields"
+	// TrustedCallerAuthCheckRoutingHeaders identifies
+	// x-llm-d-trusted-routing-auth verification of protected routing headers.
+	TrustedCallerAuthCheckRoutingHeaders = "routing_headers"
+	// TrustedCallerAuthCheckUnknown bounds unrecognized check values.
+	TrustedCallerAuthCheckUnknown = "unknown"
+)
+
 // RecordTrustedCallerAuthFailure increments trusted_caller_auth_failures_total
-// when a request carrying router-owned body fields fails trusted caller
-// authentication. Unrecognized reasons map to TrustedCallerAuthFailureUnknown
-// to bound series cardinality.
-func RecordTrustedCallerAuthFailure(reason string) {
+// when a trusted caller authentication check (router-owned body fields or
+// protected routing headers) fails. Unrecognized checks map to
+// TrustedCallerAuthCheckUnknown and unrecognized reasons map to
+// TrustedCallerAuthFailureUnknown to bound series cardinality.
+func RecordTrustedCallerAuthFailure(check, reason string) {
+	switch check {
+	case TrustedCallerAuthCheckBodyFields, TrustedCallerAuthCheckRoutingHeaders:
+	default:
+		check = TrustedCallerAuthCheckUnknown
+	}
 	switch reason {
 	case TrustedCallerAuthFailureMissing,
 		TrustedCallerAuthFailureMalformed,
@@ -338,7 +374,7 @@ func RecordTrustedCallerAuthFailure(reason string) {
 	default:
 		reason = TrustedCallerAuthFailureUnknown
 	}
-	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(reason).Inc()
+	llmdTrustedCallerAuthFailuresTotal.WithLabelValues(check, reason).Inc()
 }
 
 // RecordRequestSizes records the request sizes.
@@ -866,6 +902,12 @@ func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 	llmdFlowControlStaleEndpoints.WithLabelValues(detector, stage).Set(float64(count))
 }
 
+// RecordUtilizationDetectorFilterFailOpen counts a utilization detector Filter call that returned
+// its input unchanged because no candidate endpoint passed.
+func RecordUtilizationDetectorFilterFailOpen(detector string) {
+	llmdUtilizationDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
+}
+
 // DeleteFlowControlStaleEndpointsStage removes the stale-endpoints gauge series of every
 // detector for a pipeline stage.
 func DeleteFlowControlStaleEndpointsStage(stage string) {
@@ -896,6 +938,37 @@ func DeleteFlowControlDetectorCapacityStage(stage string) {
 	llmdFlowControlDetectorCapacity.DeletePartialMatch(prometheus.Labels{"stage": stage})
 }
 
+// RecordFlowControlPoolCapacityRequests sets the pool's live intake request capacity, summed
+// over the endpoints whose resolved capacity came from the given source.
+func RecordFlowControlPoolCapacityRequests(inferencePool, source string, capacity int64) {
+	llmdFlowControlPoolCapacityRequests.WithLabelValues(inferencePool, source).Set(float64(capacity))
+}
+
+// RecordFlowControlPoolCapacityTokens sets the pool's live intake token capacity, summed over
+// the endpoints whose resolved capacity came from the given source.
+func RecordFlowControlPoolCapacityTokens(inferencePool, source string, capacity int64) {
+	llmdFlowControlPoolCapacityTokens.WithLabelValues(inferencePool, source).Set(float64(capacity))
+}
+
+// RecordFlowControlRequestBudget records the per-endpoint request capacity a concurrency detector
+// enforces after dividing maxConcurrency across replicas, and the replica count it divided by.
+func RecordFlowControlRequestBudget(detector string, budget int64, replicas int) {
+	llmdFlowControlEffectiveRequestBudget.WithLabelValues(detector).Set(float64(budget))
+	llmdFlowControlBudgetReplicas.WithLabelValues(detector).Set(float64(replicas))
+}
+
+// RecordFlowControlLocalInflightRequests records the requests this replica has in flight on the
+// endpoints a concurrency detector evaluated for a pipeline stage.
+func RecordFlowControlLocalInflightRequests(detector, stage string, requests int64) {
+	llmdFlowControlLocalInflightRequests.WithLabelValues(detector, stage).Set(float64(requests))
+}
+
+// DeleteFlowControlLocalInflightRequestsStage removes the local in-flight request series of every
+// detector for a pipeline stage.
+func DeleteFlowControlLocalInflightRequestsStage(stage string) {
+	llmdFlowControlLocalInflightRequests.DeletePartialMatch(prometheus.Labels{"stage": stage})
+}
+
 // RecordFlowControlCapacityUtilizationRequests sets the request-count capacity utilization ratio
 // (occupancy/effective capacity, 0.0-1.0) for a single priority band. The band denominator falls back to a default
 // when unconfigured, so every configured band reports a series.
@@ -917,6 +990,12 @@ func RecordFlowControlGlobalCapacityUtilizationRequests(inferencePool string, ra
 	llmdFlowControlGlobalCapacityUtilizationRequests.WithLabelValues(inferencePool).Set(ratio)
 }
 
+// DeleteFlowControlGlobalCapacityUtilizationRequests removes the all-bands request-count
+// capacity utilization series of a pool, for when no global request capacity applies.
+func DeleteFlowControlGlobalCapacityUtilizationRequests(inferencePool string) {
+	llmdFlowControlGlobalCapacityUtilizationRequests.DeleteLabelValues(inferencePool)
+}
+
 // RecordFlowControlGlobalCapacityUtilizationBytes sets the all-bands byte-size capacity utilization ratio
 // (occupancy/global capacity, 0.0-1.0). Global capacity is optional, so callers only invoke this when one is
 // configured; otherwise no series is emitted rather than a misleading 0.
@@ -924,9 +1003,43 @@ func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio
 	llmdFlowControlGlobalCapacityUtilizationBytes.WithLabelValues(inferencePool).Set(ratio)
 }
 
+// DeleteFlowControlGlobalCapacityUtilizationBytes removes the all-bands byte-size capacity
+// utilization series of a pool, for when no global byte capacity applies.
+func DeleteFlowControlGlobalCapacityUtilizationBytes(inferencePool string) {
+	llmdFlowControlGlobalCapacityUtilizationBytes.DeleteLabelValues(inferencePool)
+}
+
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.
 func IncFlowControlRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// IncFlowControlResumedQueueSize increments the resumed Flow Control queue size gauge.
+func IncFlowControlResumedQueueSize(priority, inferencePool string) {
+	llmdFlowControlResumedQueueSize.WithLabelValues(priority, inferencePool).Inc()
+}
+
+// DecFlowControlResumedQueueSize decrements the resumed Flow Control queue size gauge.
+func DecFlowControlResumedQueueSize(priority, inferencePool string) {
+	llmdFlowControlResumedQueueSize.WithLabelValues(priority, inferencePool).Dec()
+}
+
+// IncFlowControlResumedRequestsTotal increments the resumed request counter for a given outcome.
+func IncFlowControlResumedRequestsTotal(outcome, priority, inferencePool string) {
+	llmdFlowControlResumedRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// RecordFlowControlResumedRequestQueueDuration records the queue residency duration of a resumed request.
+func RecordFlowControlResumedRequestQueueDuration(
+	ctx context.Context,
+	priority, outcome, inferencePool string,
+	duration time.Duration,
+) {
+	metricsutil.ObserveWithTraceExemplar(
+		ctx,
+		llmdFlowControlResumedRequestQueueDuration.WithLabelValues(priority, outcome, inferencePool),
+		duration.Seconds(),
+	)
 }
 
 // Terminal revocation outcomes for the flow control revocations counter. Every issued revocation

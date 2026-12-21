@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net/http"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -44,8 +45,10 @@ type ConditionalDecodeStep struct {
 	gwClient          *gateway.Client
 	promptTokenParity string
 	forwardTokenIDs   bool
-	// budget is set when the pipeline enables force-streaming.
-	budget *forceStreamBudget
+	// budget is set when the pipeline enables force-streaming, with the
+	// delivery its forced replies take.
+	budget   *forceStreamBudget
+	delivery forceStreamDelivery
 }
 
 func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -71,7 +74,9 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 
 func (s *ConditionalDecodeStep) Name() string { return ConditionalDecodeStepName }
 
-func (s *ConditionalDecodeStep) enableForceStream(budget *forceStreamBudget) { s.budget = budget }
+func (s *ConditionalDecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
+	s.budget, s.delivery = budget, delivery
+}
 
 func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
@@ -88,8 +93,8 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	}
 
 	// A served probe is checked as decode's reply is; body is a clone, so an
-	// injected include_usage does not reach the decode step after a cache miss.
-	// On a cache miss nothing is written, so the writer stays idle.
+	// injected include_usage does not reach the decode step on a miss. On a
+	// miss nothing is written, so the writer stays idle.
 	parity, injectedUsage := setupParity(ConditionalDecodeStepName, s.promptTokenParity, logger, reqCtx, body)
 
 	probeHeaders := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
@@ -106,6 +111,8 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		}
 		return nil
 	}
+
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
 
 	// A non-streaming request the worker serves is force-streamed as decode
 	// would serve it. A decline or a fallback re-sends body through the probe
@@ -126,15 +133,16 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 					return deferOnCacheMiss(reqCtx, resp)
 				},
 			}
-			result, _, err := tryForceStream(ctx, logger, s.gwClient, s.budget, leg, reqCtx, body, shape, parity)
+			result, _, err := tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, body, shape, parity)
 			if errors.Is(err, errCacheMiss) {
-				logger.V(logutil.DEFAULT).Info("probe deferred, continuing pipeline", "status", forcedStatus)
+				logCacheMiss(logger, forcedStatus)
 				return nil
 			}
 			if result == "" {
 				if probe := forcedProbeResult(forcedStatus, err); probe != "" {
 					coordmetrics.IncConditionalDecodeProbes(probe)
 				}
+				abortCommitted(err)
 				if err != nil {
 					return err
 				}
@@ -147,7 +155,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath)
 
-	proxyReq, err := newDecodeProxyRequest(ctx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
+	proxyReq, err := newDecodeProxyRequest(callCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}
@@ -160,7 +168,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	}
 
 	if cacheMiss {
-		logger.V(logutil.DEFAULT).Info("probe deferred, continuing pipeline", "status", out.Status)
+		logCacheMiss(logger, out.Status)
 		return nil
 	}
 	// A transport error after the worker answered was counted by
@@ -177,16 +185,15 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 }
 
 // isCacheMiss reports whether status is EPP's answer that no decode worker can
-// serve the probe from its KV cache: 412, or 204 from an EPP that answers a
-// miss without an error status.
+// serve the probe from its KV cache. The conditional-decode gate answers 204.
+// EPP answers 412 when no gate plugin is configured.
 func isCacheMiss(status int) bool {
 	return status == http.StatusNoContent || status == http.StatusPreconditionFailed
 }
 
-// deferOnCacheMiss returns errCacheMiss when the worker defers the probe with
-// a cache-miss status, after capturing the response headers the later steps
-// forward and recording the deferred result. It returns nil for any other
-// status.
+// deferOnCacheMiss returns errCacheMiss when the router answers the probe with
+// a cache miss, after capturing the response headers the later steps forward
+// and recording the deferred result. It returns nil for any other status.
 func deferOnCacheMiss(reqCtx *pipeline.RequestContext, resp *http.Response) error {
 	if !isCacheMiss(resp.StatusCode) {
 		return nil
@@ -196,9 +203,21 @@ func deferOnCacheMiss(reqCtx *pipeline.RequestContext, resp *http.Response) erro
 	return errCacheMiss
 }
 
-// probeResult is the probe result for a status that is not a cache miss: a
-// worker error for any other 4xx/5xx, whose response still reaches the client,
-// and served otherwise.
+// logCacheMiss logs a cache miss answered with status. A 412 is logged as a
+// warning because the router answers it only when it has no conditional-decode
+// gate plugin configured.
+func logCacheMiss(logger logr.Logger, status int) {
+	if status == http.StatusPreconditionFailed {
+		logger.V(logutil.DEFAULT).Info("warning: cache miss from a router with no conditional-decode gate plugin configured, "+
+			"continuing pipeline", "status", status)
+		return
+	}
+	logger.V(logutil.DEFAULT).Info("cache miss, continuing pipeline", "status", status)
+}
+
+// probeResult is the probe result for a status other than a cache miss: a worker
+// error for any 4xx/5xx, whose response still reaches the client, and served
+// otherwise.
 func probeResult(status int) string {
 	if status >= http.StatusBadRequest {
 		return coordmetrics.ProbeResultError

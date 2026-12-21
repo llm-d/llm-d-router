@@ -38,7 +38,9 @@ for the legacy EPP names that remain available.
 ### Router pod / EPP
 
 The EPP serves its controller-runtime registry at `/metrics` on the metrics port (default `9090`,
-configurable with `--metrics-port`). This endpoint contains the EPP metrics and all collectors
+configurable with `--metrics-port`). It listens on all interfaces unless `--metrics-bind-address`
+names an IP address such as `127.0.0.1`. Prometheus and the metrics Service reach the pod IP, so a
+loopback address hides the endpoint from them. This endpoint contains the EPP metrics and all collectors
 registered by EPP plugins, including the embedded KV-cache collectors. Metric authentication is
 configurable via `--metrics-endpoint-auth` (default `true`). TLS is a separate setting, configurable
 via `--metrics-cert-dir`; mutual TLS additionally requires `--metrics-client-ca-file`.
@@ -161,7 +163,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_streaming_tpot_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time per output token for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
-| `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `reason` | Requests carrying router-owned body fields that failed `x-llm-d-trusted-caller-auth` verification (`missing`, `malformed`, `expired`, or `invalid`). |
+| `llm_d_epp_trusted_caller_auth_failures_total` | Counter | `check`, `reason` | Failed trusted caller authentication checks. `check` is `body_fields` for `x-llm-d-trusted-caller-auth` verification of router-owned body fields, or `routing_headers` for `x-llm-d-trusted-routing-auth` verification of protected routing headers. `reason` is `missing`, `malformed`, `expired`, or `invalid`. |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in
 `llm_d_epp_request_total` or `llm_d_epp_request_size_bytes`. A responder error is counted in
@@ -274,6 +276,7 @@ whose body reached the EPP and whose ending the EPP observes.
 | `rejected` | Dropped before it reached a model server. | The `x-llm-d-request-dropped-reason` value sent to the client, for example `rejected-saturated` or `rejected-flow-limit`. |
 | `evicted` | Dispatched, then evicted to free capacity. | The dropped-reason value, for example `evicted`. |
 | `cancelled` | The stream was torn down before the response finished, usually because the client disconnected, either while queued or after dispatch. | `rejected-context-cancelled` if the client left while queued, otherwise empty. |
+| `deferred` | The EPP answered 204 without forwarding the request. The conditional-decode gate does this on a cache miss. Not counted in `llm_d_epp_request_error_total` or `llm_d_epp_request_total`. | Why the EPP answered: `cache_miss` for the conditional-decode gate. |
 | `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event in a streamed response, classified by the status the event names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
 
 When more than one applies, `evicted` wins over the error that ends the stream, and an error or a
@@ -613,6 +616,19 @@ endpoint that returned no response body bytes while requests waited on it.
 | `llm_d_epp_endpoint_health_ejections_total` | Counter | `plugin_name`, `reason` | Endpoints marked unhealthy. |
 | `llm_d_epp_endpoint_health_readmissions_total` | Counter | `plugin_name`, `reason` | Unhealthy marks cleared. An endpoint is readmitted once no reason marks it. |
 | `llm_d_epp_endpoint_health_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate was unhealthy and all were kept. Alert on a non-zero rate. |
+
+### Retry avoidance
+
+These metrics belong to `retry-avoidance-filter`. They are registered when the filter is configured.
+The `reason` label is `status` for a response status in `failureCodes`, and `disconnect` for a
+client disconnect before any response body arrived.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_retry_avoidance_failures_total` | Counter | `plugin_name`, `reason` | Failed attempts recorded against the endpoint that served them. |
+| `llm_d_epp_retry_avoidance_exclusions_total` | Counter | `plugin_name` | Candidates removed because an earlier attempt of the request failed on them. |
+| `llm_d_epp_retry_avoidance_keys_exhausted_total` | Counter | `plugin_name` | Retry keys whose attempts failed on more than `maxExcludedEndpoints` endpoints, after which the filter stopped excluding for them. |
+| `llm_d_epp_retry_avoidance_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate had failed an earlier attempt of the request and all were kept. |
 
 ### Models responder
 
@@ -1015,7 +1031,7 @@ keeps its InferenceObjective priority.
 
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
-| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size`, `rejected_daily` or `rejected_rate`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily`, `concurrency` or `rate`) and is empty within the contract. `served_class` is empty for rejections. |
+| `llm_d_epp_qos_contract_decisions_total` | Counter | `team`, `class`, `served_class`, `decision`, `reason`, `mode` | `decision` is `within_contract`, `downgraded`, `rejected_concurrency`, `rejected_size`, `rejected_daily`, `rejected_rate`, `rejected_input_rate` or `rejected_uncached_rate`. `reason` is the limit a downgraded or rejected request exceeded (`size`, `daily`, `concurrency`, `rate`, `input_rate` or `uncached_rate`) and is empty within the contract. `served_class` is empty for rejections. |
 | `llm_d_epp_qos_contract_charged_tokens_total` | Counter | `team`, `served_class` | Weighted tokens charged after refunds. |
 | `llm_d_epp_qos_contract_inflight_requests` | Gauge | `team` | Requests counted against the concurrency commit. |
 
@@ -1037,6 +1053,27 @@ of attainment ratios over that histogram. `streaming` has the same meaning as on
 `llm_d_epp_request_outcome_total`; the plugin counts only dispatched requests, so its totals are not
 expected to match that counter's. The plugin README carries PromQL for percentiles, threshold
 fractions and failure ratios.
+
+### Heavy hitters
+
+These metrics are owned by the `heavy-hitter-tracker` response plugin and are registered only when
+it is configured. They report the fairness IDs carrying the highest token-weighted load over a
+sliding window, per EPP replica.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_heavy_hitter_weight` | Gauge | `plugin_name`, `fairness_id` | Estimated windowed load of each reported tracking key: every heavy key when `heavyThreshold` is set, otherwise the heaviest `metricTopK`. |
+| `llm_d_epp_heavy_hitter_weight_error` | Gauge | `plugin_name`, `fairness_id` | Lower-bound correction of that load: the true load is at least `weight - error`. And `weight` is within `window total / slots per slice` of the true load. |
+| `llm_d_epp_heavy_hitter_window_weight` | Gauge | `plugin_name` | Exact windowed load of all fairness IDs. |
+| `llm_d_epp_heavy_hitter_evictions_total` | Counter | `plugin_name` | Cumulative slot takeovers; a nonzero rate means the reported loads are approximate. |
+
+The `fairness_id` label carries the plugin's tracking key, built from the raw identity headers. It
+can differ from the `fairness_id` on request and flow-control series, so do not join those series
+with these on that label. These series are outside the shared `fairness_id` cap the request and
+flow-control families use: their count is bounded by the plugin's own sizing instead, every heavy
+key when `heavyThreshold` is set and `metricTopK` otherwise. The plugin README carries the cost
+function, accuracy bounds, sizing
+guidance, and the PromQL for a key's share of window load.
 
 ### Predicted latency and SLO
 
@@ -1174,13 +1211,22 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_peer_queued_requests` | Gauge | `priority`, `inference_pool` | Requests queued per priority band on peer EPP replicas, including dispatched ones not yet on an endpoint, as last read. |
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
+| `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
-| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. |
+| `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
+| `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
+| `llm_d_epp_flow_control_pool_capacity_tokens` | Gauge | `inference_pool`, `capacity_source` | Live intake token capacity of the pool, summed across endpoints and grouped by `capacity_source`. `override` is a matched `endpointOverrides` entry, `engine` is the serving engine's own limit (`--max-num-seqs`, request unit only, so always zero here), `config` is the detector's explicitly configured pool-level value, and `default` is the detector's built-in default. A nonzero `config` or `default` series means some endpoints resolved without engine data. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
+| `llm_d_epp_flow_control_effective_request_budget` | Gauge | `detector` | Per-endpoint request capacity a `concurrency-detector` with `dynamicBudget` enforces on this replica: `ceil(maxConcurrency / budget_replicas * budgetOversubscription)` for the pool-level `maxConcurrency`. Reported only with `dynamicBudget`. |
+| `llm_d_epp_flow_control_budget_replicas` | Gauge | `detector` | EPP replica count, this replica included, a `concurrency-detector` with `dynamicBudget` divides request capacity by when a count or `expectedReplicas` is known. `1` when neither is known (full limit, aggregate load). Reported only with `dynamicBudget`. |
+| `llm_d_epp_flow_control_local_inflight_requests` | Gauge | `detector`, `stage` | Requests this replica has in flight on the endpoints a `concurrency-detector` with `dynamicBudget` evaluated, from its most recent evaluation, excluding peer replicas. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Reported only with `dynamicBudget`. |
 | `llm_d_epp_flow_control_capacity_utilization_requests` | Gauge | `priority`, `inference_pool` | Per-priority-band request capacity use. |
 | `llm_d_epp_flow_control_capacity_utilization_bytes` | Gauge | `priority`, `inference_pool` | Per-priority-band byte capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_queue_size` | Gauge | `priority`, `inference_pool` | Resumed requests currently held in the queue. |
+| `llm_d_epp_flow_control_resumed_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Resumed requests by terminal outcome. |
+| `llm_d_epp_flow_control_resumed_request_queue_duration_seconds` | Histogram | `priority`, `outcome`, `inference_pool` | Time resumed requests spend from queue entry to terminal outcome. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
@@ -1256,6 +1302,16 @@ These metrics are owned by the EPP Flow Control layer.
     fail-closed stale-metrics or an empty pool rather than genuine overload (which typically reads
     above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
 
+#### `llm_d_epp_utilization_detector_filter_fail_open_total`
+
+*   **Type:** Counter
+*   **Labels:** `detector`
+*   **Description:** Number of `utilization-detector` `Filter` calls in which every candidate endpoint
+    was over its limits or had missing or stale metrics, so the filter returned its input unchanged.
+    It also counts calls from a `prefix-cache-aware` admitter that references the detector. Recorded
+    with flow control on or off; emitted under the `llm_d_epp` prefix only.
+*   **Usage:** A rising value means requests are being routed although no candidate had room.
+
 #### `llm_d_epp_flow_control_stale_endpoints`
 
 *   **Type:** Gauge
@@ -1269,6 +1325,36 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Usage:** A nonzero value during a dispatch stall indicates a model server metrics collection
     problem (endpoint path, port, TLS, or authentication) rather than genuine overload. Check the
     `stage` label to localize the collection problem to one pipeline stage.
+
+#### `llm_d_epp_flow_control_pool_capacity_requests`
+
+*   **Type:** Gauge
+*   **Labels:** `inference_pool`, `capacity_source`
+*   **Description:** Live intake request capacity of the pool, sampled at startup and on each dispatch
+    tick. Each series sums endpoint request capacities by the
+    `capacity_source` label. `override` is a matched `endpointOverrides` entry, `engine` is the
+    serving engine's own limit (`--max-num-seqs`), `config` is the detector's explicitly
+    configured pool-level value, and `default` is the detector's built-in default. An empty
+    pool reports zero for every source. Emitted only when the active saturation detector
+    reports endpoint capacity, which the concurrency detector does.
+*   **Usage:** The denominator behind `llm_d_epp_flow_control_pool_saturation`, readable without
+    mirroring the configuration. It tracks replica scaling: the series moves when endpoints are
+    added or removed, with no EPP restart. A nonzero `config` or `default` series means some
+    endpoints resolved without engine data; alert on it to catch engines whose limits the
+    router cannot see.
+
+#### `llm_d_epp_flow_control_pool_capacity_tokens`
+
+*   **Type:** Gauge
+*   **Labels:** `inference_pool`, `capacity_source`
+*   **Description:** Live intake token capacity of the pool, sampled at startup and on each dispatch
+    tick. Each series sums endpoint token capacities by the
+    `capacity_source` label, with the same source values as
+    `llm_d_epp_flow_control_pool_capacity_requests`. The token limit does not resolve from the
+    engine, so the `engine` series is always zero. An empty pool reports zero for every source.
+    Emitted only when the active saturation detector reports endpoint capacity, which the
+    concurrency detector does.
+*   **Usage:** As for the request-count gauge, for token-mode and hybrid-mode pools.
 
 #### `llm_d_epp_flow_control_capacity_utilization_requests`
 
@@ -1304,8 +1390,10 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`
 *   **Description:** Fraction of the global request-count capacity currently occupied across all
-    priority bands (0.0-1.0). Global capacity is optional and unset by default, so this series is
-    emitted only when it is configured — absent, not 0.
+    priority bands (0.0-1.0). A global request capacity applies when `flowControl.maxRequests` is
+    configured or when the live intake capacity is reported (an unset `maxRequests` follows it);
+    without either, the series is absent, not 0, and it is deleted when a previously applied
+    capacity goes away.
 *   **Usage:** The rollup companion to the per-band ratio. It lives in its own metric family so that
     aggregations over the per-band family (`sum`, `max`, `topk`) do not double count or rank against
     the rollup.
@@ -1315,7 +1403,7 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`
 *   **Description:** Byte-size counterpart of `llm_d_epp_flow_control_global_capacity_utilization_requests`,
-    with the same optional-and-omitted-when-unset behaviour.
+    emitted while a global byte capacity is configured and deleted when it goes away.
 *   **Usage:** Shows whether the global byte ceiling, rather than any single band, is what is
     bounding admission.
 
@@ -1347,6 +1435,35 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_resumed_queue_size`
+
+*   **Type:** Gauge
+*   **Labels:** `priority`, `inference_pool`
+*   **Description:** Current number of resumed requests actively held in the Flow Control queue.
+*   **Usage:** Tracks backlog in the resumed tier per priority band. Compare against
+    `llm_d_epp_flow_control_queue_size` to see how much queued work is waiting to resume.
+
+#### `llm_d_epp_flow_control_resumed_requests_total`
+
+*   **Type:** Counter
+*   **Labels:** `outcome` (same values as `llm_d_epp_flow_control_requests_total`), `priority`,
+    `inference_pool`
+*   **Description:** Total resumed requests processed by the Flow Control layer, incremented once per
+    resumed request after its terminal outcome is determined.
+*   **Usage:** Measures resume dispatch rate vs. capacity rejections and TTL expiries. Rising
+    `outcome="RejectedCapacity"` or `outcome="EvictedTTL"` indicates resumed traffic is saturating
+    its band before capacity reopens.
+
+#### `llm_d_epp_flow_control_resumed_request_queue_duration_seconds`
+
+*   **Type:** Histogram
+*   **Labels:** `priority`, `outcome`, `inference_pool`
+*   **Description:** Total time a resumed request spends in the Flow Control layer, from enqueue to
+    final outcome. Carries a trace exemplar when the request span is sampled.
+*   **Usage:** Compare against `llm_d_epp_flow_control_request_queue_duration_seconds` to verify
+    resumed requests drain faster than fresh arrivals and stay within KV prefix-cache residency
+    windows.
 
 ### EPP ext_proc streams
 
@@ -1447,6 +1564,7 @@ opts in.
 | `llm_d_epp_kv_cache_index_lookup_latency_seconds` | Histogram | - | Index lookup latency. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_kv_cache_events_dedup_removed_hashes_suppressed_total` | Counter | - | Deduplicated removal hashes suppressed. |
 | `llm_d_epp_kv_cache_events_dedup_removed_hashes_forwarded_total` | Counter | - | Deduplicated removal hashes forwarded. |
+| `llm_d_epp_kv_cache_events_dedup_filter_entries` | Gauge | - | Block hash counts held by the KV-event dedup filters, one per hash and pod scope, summed across filters; updated when a filter changes. |
 | `llm_d_epp_kv_cache_events_stores_skipped_total` | Counter | `cache_kind`, `reason` | KV store events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_removals_skipped_total` | Counter | `cache_kind`, `reason` | KV removal events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_unknown_tags_skipped_total` | Counter | `tag` | KV events skipped because the engine adapter does not know their tag. |
@@ -1458,7 +1576,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_snapshot_load_duration_seconds` | Histogram | - | Successful snapshot loads, from the request until the batches are queued for indexing. Failed and unavailable snapshots are counted in `llm_d_epp_kv_cache_events_zmq_errors_total` with `operation="snapshot"`. |
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
-| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream (`seq > lastSeq + 1`). |
+| `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream. Each gap counts once, also when later frames are dropped during the snapshot cooldown. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
 | `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`). Decode failures without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
 | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | - | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to event-pool processing for live batches, clamped at zero under clock skew. Snapshot rebuild batches are excluded. |

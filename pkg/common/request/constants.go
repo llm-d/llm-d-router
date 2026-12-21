@@ -50,6 +50,18 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
+	// RenderFingerprintHeaderKey carries the render-input digest that a
+	// Loopback frontend sidecar sends on its callback calls. Workers and EPP
+	// read it, so the coordinator drops a client copy on public ingress.
+	RenderFingerprintHeaderKey = "x-render-fingerprint"
+
+	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
+	SGLangOverrideBootstrapPortHeaderKey       = "x-override-bootstrap-port"
+	SGLangOverrideBootstrapRoomHeaderKey       = "x-override-bootstrap-room"
+	SGLangOverrideRoutedDPRankHeaderKey        = "x-override-routed-dp-rank"
+	SGLangOverrideDisaggPrefillDPRankHeaderKey = "x-override-disagg-prefill-dp-rank"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
@@ -95,6 +107,9 @@ const (
 	FieldContinuousUsageStats = "continuous_usage_stats" // stream_options field: vLLM emits usage on every frame
 	FieldEcho                 = "echo"
 	FieldTruncatePromptTokens = "truncate_prompt_tokens" //#nosec G101 -- request field name, not a credential
+	FieldTruncationSide       = "truncation_side"
+	FieldAddSpecialTokens     = "add_special_tokens"
+	FieldPromptEmbeds         = "prompt_embeds"
 	FieldTools                = "tools"
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"
@@ -144,12 +159,14 @@ const (
 	FieldOutput                = "output"
 	FieldFunctions             = "functions"
 	FieldLogprobs              = "logprobs"
+	FieldLogprobTokenIDs       = "logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
 	FieldTopLogprobs           = "top_logprobs"
 	FieldReturnTokenIDs        = "return_token_ids"
 	FieldUseBeamSearch         = "use_beam_search"
 	FieldReturnPromptText      = "return_prompt_text"
 	FieldPromptLogprobTokenIDs = "prompt_logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
 	FieldPromptLogprobs        = "prompt_logprobs"
+	FieldPromptLogprobStart    = "prompt_logprob_start"
 	FieldReasoningEffort       = "reasoning_effort"
 	FieldChatTemplateKwargs    = "chat_template_kwargs"
 	FieldEnableThinking        = "enable_thinking"
@@ -165,6 +182,8 @@ const (
 	// FieldRoutedDPRank is the SGLang request field naming the target
 	// data-parallel rank of a request leg.
 	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDataParallelRank is SGLang's deprecated alias for routed_dp_rank.
+	FieldDataParallelRank = "data_parallel_rank"
 	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
 	// rank of the prefill worker in a P/D pair.
 	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"

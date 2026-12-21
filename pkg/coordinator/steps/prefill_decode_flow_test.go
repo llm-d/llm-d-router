@@ -27,65 +27,124 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// TestECTransferParams_NotForwardedToDecodeBackend verifies that ec_transfer_params
-// accumulated by the encode step are never included in the decode request body.
-// The prefill step uses a copy of reqCtx.Body, so it cannot contaminate the shared
-// body map; this test guards against regressions where that isolation breaks.
+// TestECTransferParams_NotForwardedToDecodeBackend verifies that
+// ec_transfer_params sent to prefill are never forwarded to the decode backend
+// on HTTP E -> P -> D pipelines across KV connectors, including when prefill
+// returns empty kv_transfer_params.
 func TestECTransferParams_NotForwardedToDecodeBackend(t *testing.T) {
-	var decodeBody map[string]any
-
-	gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhaseDecode {
-			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &decodeBody)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": "ok"}},
+	tests := []struct {
+		name            string
+		kvConnector     string
+		prefillResponse map[string]any
+		prefillHeader   string
+	}{
+		{
+			name:        "kv_nixl",
+			kvConnector: kv.NIXL,
+			prefillResponse: map[string]any{
+				reqcommon.FieldKVTransferParams: map[string]any{"block_id": "blk-1", "remote_block_ids": []any{float64(1)}},
 			},
+		},
+		{
+			name:            "kv_shared_storage",
+			kvConnector:     kv.SharedStorage,
+			prefillResponse: map[string]any{},
+		},
+		{
+			name:            "kv_offloading",
+			kvConnector:     kv.Offloading,
+			prefillResponse: map[string]any{},
+			prefillHeader:   "10.0.0.7:7779",
+		},
+		{
+			name:            "kv_nixl_empty_prefill_kv",
+			kvConnector:     kv.NIXL,
+			prefillResponse: map[string]any{reqcommon.FieldKVTransferParams: map[string]any{}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var prefillBody, decodeBody map[string]any
+
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request body: %v", err)
+					http.Error(w, "read failed", http.StatusInternalServerError)
+					return
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Errorf("unmarshal request body: %v", err)
+					http.Error(w, "bad json", http.StatusBadRequest)
+					return
+				}
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhasePrefill:
+					prefillBody = parsed
+					if tc.prefillHeader != "" {
+						w.Header().Set(routing.KVCachePrefillHeader, tc.prefillHeader)
+					}
+					_ = json.NewEncoder(w).Encode(tc.prefillResponse)
+				case gateway.PhaseDecode:
+					decodeBody = parsed
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{
+							{"message": map[string]any{"role": "assistant", "content": "ok"}},
+						},
+					})
+				default:
+					http.Error(w, "unexpected phase", http.StatusNotFound)
+				}
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			stepParams := map[string]any{ParamKVConnector: tc.kvConnector, ParamECConnector: ec.NIXL}
+			prefillStep, err := NewPrefillStep(gwClient, stepParams)
+			require.NoError(t, err)
+			decodeStep, err := NewDecodeStep(gwClient, stepParams)
+			require.NoError(t, err)
+
+			wantEC := map[string]any{
+				"img-hash-1": map[string]any{"peer_host": "10.0.0.5", "peer_port": float64(5500)},
+			}
+			reqCtx := &pipeline.RequestContext{
+				RequestID:        "test-no-ec-" + tc.name,
+				OriginalPath:     reqcommon.PathChatCompletions,
+				Model:            "llama-3",
+				Stream:           false,
+				ECTransferParams: []map[string]any{wantEC},
+				KVTransferParams: map[string]any{},
+				Body: map[string]any{
+					"model":    "llama-3",
+					"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+				},
+				ResponseWriter: httptest.NewRecorder(),
+			}
+
+			require.NoError(t, prefillStep.Execute(t.Context(), reqCtx))
+			require.True(t, reqCtx.PrefillRan)
+			require.Equal(t, wantEC, prefillBody[reqcommon.FieldECTransferParams])
+
+			require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
+			require.NotNil(t, decodeBody)
+			_, present := decodeBody[reqcommon.FieldECTransferParams]
+			require.False(t, present, "ec_transfer_params must not be forwarded to the decode backend, got %v", decodeBody[reqcommon.FieldECTransferParams])
 		})
-	}))
-	defer gwServer.Close()
-
-	gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
-	decodeStep, _ := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
-
-	reqCtx := &pipeline.RequestContext{
-		RequestID:    "test-no-ec",
-		OriginalPath: reqcommon.PathChatCompletions,
-		Model:        "llama-3",
-		Stream:       false,
-		// Simulate encode step having populated ECTransferParams.
-		ECTransferParams: []map[string]any{
-			{"img-hash-1": map[string]any{"peer_host": "10.0.0.5", "peer_port": float64(5500)}},
-		},
-		KVTransferParams: map[string]any{"block_id": "blk-1"},
-		Body: map[string]any{
-			"model":    "llama-3",
-			"messages": []any{map[string]any{"role": "user", "content": "hello"}},
-		},
-	}
-
-	recorder := httptest.NewRecorder()
-	reqCtx.ResponseWriter = recorder
-
-	if err := decodeStep.Execute(context.Background(), reqCtx); err != nil {
-		t.Fatalf("decode failed: %v", err)
-	}
-	if decodeBody == nil {
-		t.Fatal("decode step did not reach the backend")
-	}
-	if _, present := decodeBody["ec_transfer_params"]; present {
-		t.Errorf("ec_transfer_params must not be forwarded to the decode backend, got: %v", decodeBody["ec_transfer_params"])
 	}
 }
 
@@ -802,7 +861,7 @@ func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevis
 		t.Fatalf("build decode step: %v", err)
 	}
 	if forceStream {
-		if err := EnableForceStream([]pipeline.Step{conditionalDecodeStep, prefillStep, decodeStep}, "", ""); err != nil {
+		if err := EnableForceStream([]pipeline.Step{conditionalDecodeStep, prefillStep, decodeStep}, "", "", ""); err != nil {
 			t.Fatalf("enable force-stream: %v", err)
 		}
 	}
@@ -1049,4 +1108,171 @@ func usageBlockForCounts(responses bool, cachedTokens, createdCacheTokens int) m
 // client received, under either field name the routes report.
 func clientCreatedCacheTokens(t *testing.T, body string) int {
 	return clientUsageCount(t, body, usage.CreatedCacheTokens)
+}
+
+func TestEncodeToDecode_ECTransferParamsFlow(t *testing.T) {
+	noRemoteKV := map[string]any{
+		reqcommon.FieldDoRemoteDecode:  false,
+		reqcommon.FieldDoRemotePrefill: false,
+	}
+	wantEC := map[string]any{
+		"img-hash-1": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+		"img-hash-2": map[string]any{"peer_host": "10.0.0.2", "peer_port": float64(5502)},
+	}
+
+	tests := []struct {
+		name   string
+		path   string
+		stream bool
+		body   map[string]any
+	}{
+		{
+			name: "chat_completions_non_streaming",
+			path: reqcommon.PathChatCompletions,
+			body: map[string]any{
+				"model":  "llama-3",
+				"stream": false,
+				"messages": []any{
+					map[string]any{
+						"role": reqcommon.RoleUser,
+						"content": []any{
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,aW1nMQ=="}},
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,aW1nMg=="}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:   "chat_completions_streaming",
+			path:   reqcommon.PathChatCompletions,
+			stream: true,
+			body: map[string]any{
+				"model":  "llama-3",
+				"stream": true,
+				"messages": []any{
+					map[string]any{
+						"role": reqcommon.RoleUser,
+						"content": []any{
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,aW1nMQ=="}},
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,aW1nMg=="}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "responses_non_streaming",
+			path: reqcommon.PathResponses,
+			body: map[string]any{
+				"model": "llama-3",
+				"input": []any{
+					map[string]any{
+						"role": reqcommon.RoleUser,
+						"content": []any{
+							map[string]any{"type": "input_image", "image_url": "data:image/png;base64,aW1nMQ=="},
+							map[string]any{"type": "input_image", "image_url": "data:image/png;base64,aW1nMg=="},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "messages_non_streaming",
+			path: reqcommon.PathMessages,
+			body: map[string]any{
+				"model":      "llama-3",
+				"max_tokens": 32,
+				"messages": []any{
+					map[string]any{
+						"role": reqcommon.RoleUser,
+						"content": []any{
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aW1nMQ=="}},
+							map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "aW1nMg=="}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var decodeBody map[string]any
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request body: %v", err)
+					http.Error(w, "read failed", http.StatusInternalServerError)
+					return
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Errorf("unmarshal request body: %v", err)
+					http.Error(w, "bad json", http.StatusBadRequest)
+					return
+				}
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhaseEncode:
+					if strings.Contains(string(raw), "aW1nMQ==") {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							reqcommon.FieldECTransferParams: map[string]any{
+								"img-hash-1": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+							},
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						reqcommon.FieldECTransferParams: map[string]any{
+							"img-hash-2": map[string]any{"peer_host": "10.0.0.2", "peer_port": float64(5502)},
+						},
+					})
+				case gateway.PhaseDecode:
+					decodeBody = parsed
+					if tc.stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{}})
+				default:
+					http.Error(w, "unexpected phase", http.StatusNotFound)
+				}
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			encodeStep, err := NewEncodeStep(gwClient, map[string]any{
+				config.ParamWorkerFormat: config.WorkerFormatPassthrough,
+				ParamECConnector:         ec.NIXL,
+			})
+			require.NoError(t, err)
+			decodeStep, err := NewDecodeStep(gwClient, map[string]any{
+				ParamKVConnector: kv.None,
+				ParamECConnector: ec.NIXL,
+			})
+			require.NoError(t, err)
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID:    "ed-flow-" + tc.name,
+				OriginalPath: tc.path,
+				Model:        "llama-3",
+				Stream:       tc.stream,
+				MultimodalEntries: []pipeline.MultimodalEntry{
+					{Modality: reqcommon.ModalityImage, Hash: "img-hash-1", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
+					{Modality: reqcommon.ModalityImage, Hash: "img-hash-2", Placeholder: pipeline.PlaceholderRange{Offset: 2, Length: 1}},
+				},
+				KVTransferParams: make(map[string]any),
+				Body:             tc.body,
+				ResponseWriter:   httptest.NewRecorder(),
+			}
+
+			require.NoError(t, encodeStep.Execute(t.Context(), reqCtx))
+			require.Len(t, reqCtx.ECTransferParams, 2)
+			require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
+			require.NotNil(t, decodeBody)
+			require.Equal(t, wantEC, decodeBody[reqcommon.FieldECTransferParams])
+			require.Equal(t, noRemoteKV, decodeBody[reqcommon.FieldKVTransferParams])
+		})
+	}
 }

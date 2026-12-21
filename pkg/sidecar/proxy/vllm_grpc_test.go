@@ -785,7 +785,10 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 					}
 				}
 
-				mdPairs := []string{routing.PrefillEndpointHeader, prefillAddr}
+				mdPairs := []string{
+					routing.PrefillEndpointHeader, prefillAddr,
+					reqcommon.SGLangOverrideRoutedDPRankHeaderKey, "3",
+				}
 				if tc.extraHeaders != nil {
 					for k, v := range tc.extraHeaders(prefillAddr) {
 						mdPairs = append(mdPairs, k, v)
@@ -820,6 +823,9 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				require.Len(t, pCalls, 1)
 				require.Len(t, dCalls, 1)
 
+				assert.Empty(t, pCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+				assert.Empty(t, dCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+
 				// Prefill always uses unary /vllm.Inference/Generate even when client called GenerateStream.
 				assert.False(t, pCalls[0].Stream)
 				assert.Equal(t, vllmpb.Inference_Generate_FullMethodName, pCalls[0].Path)
@@ -838,11 +844,12 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				assert.Equal(t, uint32(64), dReq.GetStopping().GetMaxNewTokens())
 				assert.Equal(t, uint32(12), dReq.GetStopping().GetMinNewTokens())
 
-				// When no EC ran, prefill receives MediaAll while decode behind prefill receives MediaNone.
+				// When no EC ran, both prefill and decode receive MediaAll.
 				if !tc.promptIsText {
 					require.Len(t, pReq.GetMedia(), 1)
 					assert.Equal(t, []byte("pd-pixels"), pReq.GetMedia()[0].GetRawBytes())
-					assert.Empty(t, dReq.GetMedia())
+					require.Len(t, dReq.GetMedia(), 1)
+					assert.Equal(t, []byte("pd-pixels"), dReq.GetMedia()[0].GetRawBytes())
 				}
 
 				// Both legs must preserve kv.cache_salt, kv.bypass_prefix_cache, lora_name, priority, and strip untrusted keys.
@@ -1125,6 +1132,8 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			mdPairs := []string{
 				routing.EncoderEndpointsHeader, encSrv0.Addr() + "," + encSrv1.Addr(),
 				routing.DataParallelRankHeader, "3",
+				reqcommon.SGLangOverrideRoutedDPRankHeaderKey, "3",
+				reqcommon.RequestIDHeaderKey, testInboundRequestID,
 			}
 			if tc.withPrefill {
 				mdPairs = append(mdPairs, routing.PrefillEndpointHeader, prefillSrv.Addr())
@@ -1149,6 +1158,7 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			// of its own, or reject a rank it does not have.
 			for _, call := range append(append([]grpctest.VLLMCall{}, e0Calls...), e1Calls...) {
 				assert.Empty(t, call.Header.Get(routing.DataParallelRankHeader), "encoder request carries the decode rank")
+				assert.Empty(t, call.Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 			}
 			if tc.useFeatures {
 				// Preprocessed features fan out one unary sub-request per item across encoders.
@@ -1182,6 +1192,7 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 			require.Len(t, dCalls, 1)
 			assert.True(t, dCalls[0].Stream)
 			assert.Equal(t, "3", dCalls[0].Header.Get(routing.DataParallelRankHeader))
+			assert.Empty(t, dCalls[0].Header.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 
 			if tc.withPrefill {
 				pCalls := prefillSrv.Calls()
@@ -1202,6 +1213,12 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 				assert.Empty(t, dCalls[0].Request.GetMedia())
 				assert.Nil(t, dCalls[0].Request.GetKv().GetEcTransferParams())
 				assert.Equal(t, uint32(14), frames[1].GetOutputs().GetFinishInfo().GetNumCachedTokens())
+				// Each stage carries the inbound x-request-id once, and its message
+				// request_id matches it.
+				assert.Equal(t, []string{testInboundRequestID}, pCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
+				assert.Equal(t, testInboundRequestID, pCalls[0].Request.GetRequestId())
+				assert.Equal(t, []string{testInboundRequestID}, dCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
+				assert.Equal(t, testInboundRequestID, dCalls[0].Request.GetRequestId())
 			} else {
 				// Without a prefiller, decode is the EC consumer: it receives MediaMetadataOnly and ec_transfer_params.
 				require.Len(t, dCalls[0].Request.GetMedia(), 2)
@@ -1209,6 +1226,8 @@ func TestVLLMGRPCECDisaggregationConnectors(t *testing.T) {
 					assert.Empty(t, m.GetRawBytes(), "decode media[%d] must strip raw_bytes after encode", i)
 					assert.Empty(t, m.GetFeatures().GetKwargs(), "decode media[%d] must strip features.kwargs after encode", i)
 				}
+				// Decode carries the inbound x-request-id once.
+				assert.Equal(t, []string{testInboundRequestID}, dCalls[0].Header.Values(reqcommon.RequestIDHeaderKey))
 				if tc.ecConnector != constants.ECExampleConnector {
 					require.NotNil(t, dCalls[0].Request.GetKv().GetEcTransferParams())
 					ecMap := dCalls[0].Request.GetKv().GetEcTransferParams().AsMap()
@@ -1869,7 +1888,8 @@ func TestVLLMGRPCDataParallelDecodeRoutingWithCachedTokens(t *testing.T) {
 	dpCalls := dpRankDecodeSrv.Calls()
 	require.Len(t, dpCalls, 2)
 	for _, c := range dpCalls {
-		assert.Empty(t, c.Request.GetMedia())
+		require.Len(t, c.Request.GetMedia(), 1)
+		assert.Equal(t, []byte("dp-pixels"), c.Request.GetMedia()[0].GetRawBytes())
 		assert.Equal(t, "dp-prefill-1", c.Request.GetKv().GetKvTransferParams().AsMap()["remote_engine_id"])
 	}
 
@@ -2193,58 +2213,182 @@ func TestVLLMGRPCClientCancellationPropagatesToWorkers(t *testing.T) {
 // gRPC Unavailable itself; that status is not a prefill failure and is not
 // retried.
 func TestVLLMGRPCClientCancelDuringPrefillIsNotAPrefillFailure(t *testing.T) {
-	var attempts atomic.Int32
-	received := make(chan struct{}, 1)
-	prefillH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
-		_, _ = io.Copy(io.Discard, r.Body)
-		select {
-		case received <- struct{}{}:
-		default:
-		}
-		<-r.Context().Done()
-	}))
-	prefillURL, err := url.Parse(prefillH2C.URL)
-	require.NoError(t, err)
+	tests := []struct {
+		name      string
+		connector string
+		handle    func(s *Server, w http.ResponseWriter, r *http.Request, prefillHostPort string)
+	}{
+		{
+			name:      "nixlv2",
+			connector: constants.KVConnectorNIXLV2,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, prefillHostPort string) {
+				s.handleNIXLV2VLLMGRPC(w, r, prefillHostPort, p2pRouting{})
+			},
+		},
+		{
+			name:      "p2p",
+			connector: constants.KVConnectorOffloading,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, prefillHostPort string) {
+				s.handleP2PVLLMGRPC(w, r, prefillHostPort, p2pRouting{prefill: &p2pPeer{host: routing.ExtractHost(prefillHostPort), port: p2pConnectorPort}})
+			},
+		},
+		{
+			name:      "shared_storage",
+			connector: constants.KVConnectorSharedStorage,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, prefillHostPort string) {
+				s.handleSharedStorageVLLMGRPC(w, r, prefillHostPort, p2pRouting{})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			received := make(chan struct{}, 1)
+			prefillH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+			}))
+			prefillURL, err := url.Parse(prefillH2C.URL)
+			require.NoError(t, err)
 
-	s := NewProxy(Config{Port: "0", KVConnector: constants.KVConnectorNIXLV2, PrefillMaxRetries: 2, PrefillRetryBackoff: time.Millisecond})
-	s.logger = log.Log
-	s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Error("decode must not run after the client disconnected")
-	})
-	handled := make(chan struct{})
-	sidecar := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(handled)
-		s.handleNIXLV2VLLMGRPC(w, withContextLogger(s, r), prefillURL.Host, p2pRouting{})
-	}))
-	client := newVLLMGRPCClient(t, strings.TrimPrefix(sidecar.URL, "http://"))
+			s := NewProxy(Config{Port: "0", KVConnector: tt.connector, PrefillMaxRetries: 2, PrefillRetryBackoff: time.Millisecond})
+			s.logger = log.Log
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("decode must not run after the client disconnected")
+			})
+			handled := make(chan struct{})
+			sidecar := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handled)
+				tt.handle(s, w, withContextLogger(s, r), prefillURL.Host)
+			}))
+			client := newVLLMGRPCClient(t, strings.TrimPrefix(sidecar.URL, "http://"))
 
-	before := snapshotStageMetrics(t)
-	callCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	errCh := make(chan error, 1)
-	go func() {
-		_, rpcErr := client.Generate(callCtx, &vllmpb.GenerateRequest{
-			Model:  "m",
-			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+			before := snapshotStageMetrics(t)
+			callCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() {
+				_, rpcErr := client.Generate(callCtx, &vllmpb.GenerateRequest{
+					Model:  "m",
+					Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
+				})
+				errCh <- rpcErr
+			}()
+
+			select {
+			case <-received:
+			case <-time.After(5 * time.Second):
+				t.Fatal("prefill did not receive the request")
+			}
+			cancel()
+			select {
+			case <-handled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("sidecar handler did not return after the client disconnected")
+			}
+			require.Error(t, <-errCh)
+			assert.Equal(t, int32(1), attempts.Load())
+			assert.Equal(t, stageMetrics{prefillCount: 1}, snapshotStageMetrics(t).delta(before))
 		})
-		errCh <- rpcErr
-	}()
+	}
+}
 
-	select {
-	case <-received:
-	case <-time.After(5 * time.Second):
-		t.Fatal("prefill did not receive the request")
+// A client that disconnects while an encoder holds the request makes the
+// encoder proxy answer gRPC Unavailable itself; that status is not an encode
+// failure.
+func TestVLLMGRPCClientCancelDuringEncodeIsNotAnEncodeFailure(t *testing.T) {
+	tests := []struct {
+		name   string
+		handle func(s *Server, w http.ResponseWriter, r *http.Request, encoderHostPort string)
+	}{
+		{
+			name: "ec_nixl",
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, encoderHostPort string) {
+				s.handleECNIXLVLLMGRPC(w, r, "", []string{encoderHostPort}, p2pRouting{})
+			},
+		},
+		{
+			name: "ec_shared_storage",
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, encoderHostPort string) {
+				s.handleECSharedStorageVLLMGRPC(w, r, "", []string{encoderHostPort}, p2pRouting{})
+			},
+		},
+		{
+			name: "ec_mooncake",
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, encoderHostPort string) {
+				s.handleECMooncakeVLLMGRPC(w, r, "", []string{encoderHostPort}, p2pRouting{})
+			},
+		},
 	}
-	cancel()
-	select {
-	case <-handled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("sidecar handler did not return after the client disconnected")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			received := make(chan struct{}, 1)
+			encoderH2C := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+			}))
+			encoderURL, err := url.Parse(encoderH2C.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", ECMooncakePodIP: "10.0.0.9"})
+			s.logger = log.Log
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("decode must not run after the client disconnected")
+			})
+			var summary *requestSummary
+			handled := make(chan struct{})
+			sidecar := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handled)
+				var ctx context.Context
+				ctx, summary = withRequestSummary(r.Context())
+				tt.handle(s, w, withContextLogger(s, r.WithContext(ctx)), encoderURL.Host)
+			}))
+			client := newVLLMGRPCClient(t, strings.TrimPrefix(sidecar.URL, "http://"))
+
+			before := snapshotStageMetrics(t)
+			callCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() {
+				_, rpcErr := client.Generate(callCtx, &vllmpb.GenerateRequest{
+					Model:  "m",
+					Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 151655, 151655, 42}}},
+					Media: []*vllmpb.MediaItem{{
+						Modality: vllmpb.Modality_MODALITY_IMAGE,
+						Uuid:     "img-0",
+						Source: &vllmpb.MediaItem_Features{
+							Features: &vllmpb.PreprocessedMediaFeatures{Offset: 1, Length: 2},
+						},
+					}},
+				})
+				errCh <- rpcErr
+			}()
+
+			select {
+			case <-received:
+			case <-time.After(5 * time.Second):
+				t.Fatal("encoder did not receive the request")
+			}
+			cancel()
+			select {
+			case <-handled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("sidecar handler did not return after the client disconnected")
+			}
+			require.Error(t, <-errCh)
+			assert.Equal(t, stageMetrics{}, snapshotStageMetrics(t).delta(before))
+			assert.Empty(t, summary.failedStage)
+		})
 	}
-	require.Error(t, <-errCh)
-	assert.Equal(t, int32(1), attempts.Load())
-	assert.Equal(t, stageMetrics{prefillCount: 1}, snapshotStageMetrics(t).delta(before))
 }
 
 func TestVLLMGRPCEncodedPathRedirectOverH2C(t *testing.T) {

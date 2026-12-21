@@ -48,6 +48,25 @@ func splitJSONObject(data []byte) (map[string]json.RawMessage, bool) {
 	return fields, true
 }
 
+func TestVisitJSONObjectBytes(t *testing.T) {
+	data := []byte(`{"choices":[1,2],"ind\u0065x":3,"a\"b":"c"}`)
+	want, valid := splitJSONObject(data)
+	got := make(map[string]json.RawMessage)
+	ok, err := VisitJSONObjectBytes(data, func(key []byte, raw json.RawMessage) error {
+		if cap(key) != len(key) || cap(raw) != len(raw) {
+			t.Errorf("uncapped member %q", key)
+		}
+		got[string(key)] = raw
+		return nil
+	})
+	if err != nil || !ok || !valid {
+		t.Fatalf("unexpected parse result %v, %v", ok, err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("fields (-want +got)\n%s", diff)
+	}
+}
+
 func TestVisitJSONObjectCallbackErrorStops(t *testing.T) {
 	t.Parallel()
 	sentinel := errors.New("stop")

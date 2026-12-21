@@ -538,9 +538,11 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 }
 
 // Produce derives the request's TokenizedRequest via the configured backend and
-// stores it on the body. Skips when one is already present or the request
-// carries prompt token IDs of its own (see clientPromptTokenIDs); errors
-// propagate to the Director, which logs and continues.
+// stores it on the body. Skips when one is already present, when the vllm
+// backend receives an in-process PromptTokens on ctx (for example from the
+// Coordinator render step), or when the request carries prompt token IDs of its
+// own (see clientPromptTokenIDs); errors propagate to the Director, which logs
+// and continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
@@ -551,6 +553,10 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	if request.Body.RenderRequest {
 		return nil
 	}
+	if completion := request.Body.Completions; completion != nil && completion.HasPromptEmbeds {
+		// Text token IDs only describe part of a mixed completion request.
+		return nil
+	}
 	if request.Body.TokenizedRequest != nil {
 		// A parser (e.g. vLLM gRPC) may pre-populate tokens without a salt;
 		// ensure cache-salt isolation still applies on the skip path.
@@ -558,6 +564,23 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 			request.Body.TokenizedRequest.CacheSalt = CacheSaltFromBody(request.Body)
 		}
 		return nil
+	}
+	// Restrict context-carried rendered prompts to the vllm backend so estimate
+	// (byte-packed pseudo-tokens) and passthrough (wire-only tokens) keep exact
+	// routing parity with remote-gateway mode.
+	if p.backendName == BackendVLLM {
+		if preTokenized := reqcommon.PreTokenizedPromptFromContext(ctx); preTokenized != nil {
+			tp := &fwkrequest.TokenizedRequest{
+				Prompts:   []fwkrequest.PromptTokens{*preTokenized},
+				CacheSalt: CacheSaltFromBody(request.Body),
+			}
+			request.Body.TokenizedRequest = tp
+			if v := log.FromContext(ctx).V(logging.DEBUG); v.Enabled() {
+				v.Info("using context-carried pre-tokenized prompt",
+					"tokenCount", tp.TokenCount(), "mmFeatures", len(preTokenized.MultiModalFeatures))
+			}
+			return nil
+		}
 	}
 	arrays, ignored := clientPromptTokenIDs(request.Body)
 	if arrays != nil {
