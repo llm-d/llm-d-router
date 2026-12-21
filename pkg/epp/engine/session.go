@@ -326,6 +326,7 @@ type Session struct {
 	closed                         bool
 	evictionBound                  bool
 	sseLineDiscarding              bool
+	sseOpening                     reqcommon.SSEOpening
 	grpcStreamCorrupted            bool
 	toolCallingRequest             bool
 	toolCallingResponseEventStream bool
@@ -1448,27 +1449,18 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 
 	s.ResponseSize += len(responseBytes)
-	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		s.FirstTokenTimestamp = now
-	}
-
-	if s.ModelServerStreaming && len(responseBytes) > 0 {
-		if !s.lastChunkReceivedTimestamp.IsZero() {
-			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
-			if itl >= 0 && s.itlObserver == nil {
-				fairnessID, priority := s.extractFairnessAndPriority()
-				s.itlObserver = metrics.InterTokenLatencyObserver(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
-			}
-			metrics.ObserveInterTokenLatency(ctx, s.itlObserver, itl)
-		}
-		s.lastChunkReceivedTimestamp = now
-	}
 
 	parser, err := s.getOrResolveParser()
 	var parsedResp *fwkrh.ParsedResponse
 	parseBytes := responseBytes
+	// openingComments reports a chunk that holds only the SSE comment lines a
+	// stream opens with, such as the keepalives the P/D sidecar sends while
+	// prefill runs. Such a chunk carries no response content, so it is not the
+	// first response byte.
+	openingComments := false
 	contentType := s.Response.Headers[reqcommon.HeaderContentType]
 	if reqcommon.IsEventStream(contentType) {
+		openingComments = s.sseOpening.OnlyComments(responseBytes)
 		parseBytes = completeSSELines(ctx, s, responseBytes, endOfStream)
 		if len(parseBytes) > 0 && !endOfStream {
 			s.AdvanceBatchPrefill(parseBytes)
@@ -1498,6 +1490,22 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 				s.responseStatusFromTrailer = false
 			}
 		}
+	}
+
+	if !openingComments && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+		s.FirstTokenTimestamp = now
+	}
+
+	if !openingComments && s.ModelServerStreaming && len(responseBytes) > 0 {
+		if !s.lastChunkReceivedTimestamp.IsZero() {
+			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
+			if itl >= 0 && s.itlObserver == nil {
+				fairnessID, priority := s.extractFairnessAndPriority()
+				s.itlObserver = metrics.InterTokenLatencyObserver(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
+			}
+			metrics.ObserveInterTokenLatency(ctx, s.itlObserver, itl)
+		}
+		s.lastChunkReceivedTimestamp = now
 	}
 
 	if err != nil {
@@ -1553,7 +1561,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		metrics.RecordRequestTPOT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), s, ttftRecorded)
 	}
-	if !endOfStream && len(responseBytes) == 0 {
+	// Plugins treat their first body call as the first response byte, so a
+	// frame with only the comments a stream opens with reaches them only when
+	// it ends the stream.
+	if !endOfStream && (len(responseBytes) == 0 || openingComments) {
 		return
 	}
 	s.apply(s.deps.Director.HandleResponseBody(ctx, &s.RequestContext, endOfStream))
