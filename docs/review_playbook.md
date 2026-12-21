@@ -116,7 +116,7 @@ Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixture
 
 ### N+2 deprecation for shipped surfaces and zero shims for unshipped surfaces
 
-When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
+When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
 
 - **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.
 - **Reviewers accept:** Failing closed behind an opt-in flag for a shipped security exposure ([#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144), [#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274)).

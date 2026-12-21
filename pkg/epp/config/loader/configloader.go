@@ -245,7 +245,7 @@ func flowControlSettingsConfigured(fc *configapiv1.FlowControlConfig) bool {
 		fc.CrossReplica != nil
 }
 
-// decodeRawConfig decodes a configuration and rejects any apiVersion other than llm-d.ai/v1.
+// decodeRawConfig strictly decodes an llm-d.ai/v1 EndpointPickerConfig and rejects any other apiVersion or kind.
 func decodeRawConfig(configBytes []byte) (*configapiv1.EndpointPickerConfig, error) {
 	codecs := serializer.NewCodecFactory(scheme, serializer.EnableStrict)
 	obj, gvk, err := codecs.UniversalDeserializer().Decode(configBytes, nil, nil)

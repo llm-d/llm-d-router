@@ -250,7 +250,7 @@ The first two lines of the configuration are constant and must appear as is.
 | `apiVersion` | Status |
 |---|---|
 | `llm-d.ai/v1` | Current. |
-| `llm-d.ai/v1alpha1` | Removed. A `v1alpha1` configuration is rejected. |
+| `llm-d.ai/v1alpha1` | Rejected. |
 
 The field placements that differ between `v1alpha1` and `v1` are all under `dataLayer`:
 

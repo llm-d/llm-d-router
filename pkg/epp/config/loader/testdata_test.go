@@ -214,6 +214,8 @@ dataLayer:
     publishTimeout: 2s
 flowControl:
   bandSelectionPolicyPluginRef: band-selector
+  priorityBands:
+  - {priority: 1, maxBytes: 1Ki}
 requestHandler:
   propagatePriority: true
 `

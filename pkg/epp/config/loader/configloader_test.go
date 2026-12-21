@@ -30,6 +30,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -346,6 +347,9 @@ func TestLoadRawConfiguration(t *testing.T) {
 				},
 				FlowControl: &configapiv1.FlowControlConfig{
 					BandSelectionPolicyPluginRef: "band-selector",
+					PriorityBands: []configapiv1.PriorityBandConfig{
+						{Priority: 1, MaxBytes: ptr.To(resource.MustParse("1Ki"))},
+					},
 				},
 				RequestHandler: &configapiv1.RequestHandlerConfig{
 					PropagatePriority: true,
