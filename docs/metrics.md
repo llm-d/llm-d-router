@@ -833,6 +833,15 @@ The `lmcache-residency-producer` emits these metrics, labelled by the producer i
 | `llm_d_epp_lmcache_residency_index_servers` | Gauge | `plugin_name` | LMCache servers in the residency index. |
 | `llm_d_epp_lmcache_residency_config_missing` | Gauge | `plugin_name`, `kind` | Configured names that the last directory snapshot does not contain, by `kind` (`model`, `l2_adapter`). A value above zero is a configuration that matches no chunk. |
 
+### Tier TTFT scorer
+
+The `tier-ttft-scorer` emits these metrics, labelled by the scorer instance.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_tier_ttft_decisions_total` | Counter | `plugin_name`, `result` | Scoring results: `scored`, `scored_no_tiers` (no endpoint has tier data, ranked by the load only), `scored_over_budget` or `neutral_no_data` (no prompt length, all scores are `0`). |
+| `llm_d_epp_tier_ttft_score_duration_seconds` | Histogram | `plugin_name` | Time to score all candidate endpoints of one request. |
+
 ### Prefix-cache affinity filter and P2P
 
 A `prefix-cache-affinity-filter` with `p2pSourceProducerName` set emits this counter, labelled by the

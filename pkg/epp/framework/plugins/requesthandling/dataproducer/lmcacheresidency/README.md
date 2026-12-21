@@ -161,3 +161,4 @@ See [LMCache residency](../../../../../../../docs/metrics.md#lmcache-residency).
 ## Related Documentation
 
 - [Precise Prefix Cache Producer](../preciseprefixcache/README.md)
+- [Tier TTFT Scorer](../../../scheduling/scorer/tierttft/README.md)
