@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-22
+
+* **Update**: Added purging on a lost publisher connection whose reconnect fails, and keeping pod state on reconnects the publisher accepts, to [ZMQ KV-events sequence gaps and worker epoch resets](rules/external_wire_and_engine_contracts.md#zmq-kv-events-sequence-gaps-and-worker-epoch-resets) and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#5754`).
+
 ## 2026-12-21
 
 * **Update**: Routed `cmd/router/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `cmd/epp/**` and `cmd/coordinator/**` when adding the `cmd/router` binary (`#5559`).

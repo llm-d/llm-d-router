@@ -113,6 +113,13 @@ before the load, so a failed load after a gap leaves the pod to rebuild from
 live events. A snapshot that loads replaces that state. `replaySocketPort` is
 deprecated and ignored.
 
+When a per-pod subscription's connection ends and the publisher refuses the
+next connection attempt, about 5 seconds later, the EPP clears the pod's
+indexed state. The engine has exited, and a restarted engine publishes its
+first event only after the first request routed to it. A publisher that
+accepts the next attempt keeps the pod's state. With `snapshotSocketPort`, a
+publisher that returns after the clear is rebuilt from its snapshot.
+
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
 for a slot, and a snapshot's timeout starts once it holds one.

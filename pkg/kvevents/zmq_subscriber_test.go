@@ -418,6 +418,40 @@ func TestZMQSubscriber_SequenceResetWithoutSnapshotClearsPod(t *testing.T) {
 		"restart must drop the pod's stale blocks without a snapshot endpoint")
 }
 
+func TestZMQSubscriber_PublisherGoneClearsPod(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	index, _, pool := newTestPool(t, ctx)
+
+	pub := zmq4.NewPub(ctx)
+	pubEndpoint := listenEphemeral(t, pub)
+	subManager := kvevents.NewSubscriberManager(pool)
+	t.Cleanup(func() { shutdownSubscriberManager(ctx, subManager) })
+	require.NoError(t, subManager.EnsureSubscriber(
+		ctx, t.Name(), "10.0.0.1:8000", pubEndpoint, "", "kv@", true))
+	require.Eventually(t, func() bool {
+		return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
+	}, 5*time.Second, 10*time.Millisecond, "the subscriber never subscribed")
+
+	topic := []byte("kv@10.0.0.1:8000@TestModel")
+	require.NoError(t, pub.Send(zmq4.NewMsgFrom(topic, seqFrame(0), buildDistinctBlockStoredPayload(t, 100))))
+	require.Eventually(t, func() bool {
+		_, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
+		return err == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	requestKey, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
+	require.NoError(t, err)
+
+	// The engine exits and its port refuses connections while it restarts.
+	require.NoError(t, pub.Close())
+	require.Eventually(t, func() bool {
+		hits, lookupErr := index.Lookup(ctx, []kvblock.BlockHash{requestKey}, nil)
+		return lookupErr == nil && len(hits[requestKey]) == 0
+	}, 20*time.Second, 100*time.Millisecond,
+		"a publisher that is gone must not leave its blocks indexed")
+}
+
 // snapshotServer answers snapshot requests with its current cut and batches.
 type snapshotServer struct {
 	mu        sync.Mutex
