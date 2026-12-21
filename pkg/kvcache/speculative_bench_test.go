@@ -50,20 +50,27 @@ func BenchmarkSpeculativeIndexAdd(b *testing.B) {
 			s := kvcache.NewSpeculativeIndex(time.Hour)
 			s.Add(keys, hintPodA)
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				s.Add(keys, hintPodA)
 			}
 		})
 
 		b.Run(fmt.Sprintf("mode=AddForRequest/keys=%d", numKeys), func(b *testing.B) {
+			const poolSize = 4096
 			s := kvcache.NewSpeculativeIndex(time.Hour)
 			s.AddForRequest("seed", keys, hintPodA)
-			reqIDs := makeReqIDs("req", b.N)
+			reqIDs := makeReqIDs("req", poolSize)
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				s.AddForRequest(reqIDs[i], keys, hintPodA)
+			i := 0
+			for b.Loop() {
+				if i > 0 && i%poolSize == 0 {
+					b.StopTimer()
+					s = kvcache.NewSpeculativeIndex(time.Hour)
+					s.AddForRequest("seed", keys, hintPodA)
+					b.StartTimer()
+				}
+				s.AddForRequest(reqIDs[i%poolSize], keys, hintPodA)
+				i++
 			}
 		})
 	}
@@ -93,7 +100,7 @@ func BenchmarkSpeculativeIndexRetainedHeap(b *testing.B) {
 				mode = "AddForRequest"
 			}
 			b.Run(fmt.Sprintf("workload=shared64/mode=%s/keys=%d", mode, numKeys), func(b *testing.B) {
-				for i := 0; i < b.N; i++ {
+				for b.Loop() {
 					runtime.GC()
 					runtime.GC()
 					var m0, m1, m2 runtime.MemStats
@@ -153,8 +160,7 @@ func BenchmarkSpeculativeIndexRelease(b *testing.B) {
 				s.AddForRequest(fmt.Sprintf("live-%d", i), keys, hintPodA)
 			}
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				s.Release("unknown-req")
 			}
 		})
@@ -167,14 +173,15 @@ func BenchmarkSpeculativeIndexRelease(b *testing.B) {
 				s.AddForRequest(reqIDs[i], keys, hintPodA)
 			}
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			i := 0
+			for b.Loop() {
 				if i > 0 && i%poolSize == 0 {
 					b.StopTimer()
 					s.ResetReleasedLeases()
 					b.StartTimer()
 				}
 				s.Release(reqIDs[i%poolSize])
+				i++
 			}
 		})
 
@@ -187,14 +194,15 @@ func BenchmarkSpeculativeIndexRelease(b *testing.B) {
 				s.AddForRequest(reqIDs[i], reqKeys, hintPodA)
 			}
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			i := 0
+			for b.Loop() {
 				if i > 0 && i%poolSize == 0 {
 					b.StopTimer()
 					s.ResetReleasedLeases()
 					b.StartTimer()
 				}
 				s.Release(reqIDs[i%poolSize])
+				i++
 			}
 		})
 	}

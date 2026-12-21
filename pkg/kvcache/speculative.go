@@ -189,7 +189,14 @@ func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease
 			}
 			if oldLease.released.Load() {
 				prev := hints[i].prev
-				for prev != nil && (prev.lease.released.Load() || prev.lease.expiresNanos <= nowNanos) {
+				for prev != nil {
+					if prev.lease.expiresNanos <= nowNanos {
+						prev = nil
+						break
+					}
+					if !prev.lease.released.Load() {
+						break
+					}
 					prev = prev.prev
 				}
 				hints[i].lease = lease

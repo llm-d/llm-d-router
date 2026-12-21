@@ -720,3 +720,45 @@ func TestSpeculativeIndexRelease_DuplicateKeysInSingleCallPreservesFallback(t *t
 	// req-A's fallback lease on key 1 must survive req-B's duplicate key and release.
 	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
 }
+
+func TestSpeculativeIndexRelease_CompactionPreservesLiveFallback(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.AddForRequest("req-B", keys, hintPodA)
+	s.Release("req-B")
+	// Adding req-C compacts released req-B out of the chain while keeping live req-A.
+	s.AddForRequest("req-C", keys, hintPodA)
+	s.Release("req-C")
+
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+	s.Release("req-A")
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_UntrackedAddOverwritesTracked(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.Add(keys, hintPodA)
+	s.Release("req-A")
+
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ReusedRequestIDAfterRelease(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-reuse", keys, hintPodA)
+	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+
+	s.AddForRequest("req-reuse", keys, hintPodA)
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+
+	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+}
