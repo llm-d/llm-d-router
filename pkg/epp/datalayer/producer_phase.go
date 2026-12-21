@@ -17,21 +17,49 @@ limitations under the License.
 package datalayer
 
 import (
+	"slices"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
 // ResolveDataProducerPhases assigns every DataProducer among plugins to a
 // phase and returns the phases keyed by plugin name. A producer listed in
-// explicit keeps that phase. Any other producer runs in
-// DataProducerPhaseRequestHandling when a screener or a RequestHandling
-// producer consumes a key it produces, Required or Optional, directly or
-// through other producers, and in DataProducerPhaseScheduling otherwise.
+// explicit keeps that phase.
+//
+// Any other producer runs in DataProducerPhaseRequestHandling when it writes a
+// key at its DataProducer extension point that a screener reads at Screen, or
+// that a RequestHandling producer reads at its own Produce, directly or
+// through other producers. It runs in DataProducerPhaseScheduling otherwise.
+//
+// Both sides are read per extension point, so a key a producer writes only in
+// PreRequest, or that a consumer reads only in PreRequest, leaves the producer
+// where it is. PreRequest runs after scheduling, so nothing it exchanges can
+// require a producer to run before the screeners.
 //
 // An explicit DataProducerPhaseScheduling is never overridden; a screener that
 // consumes such a producer's key fails ValidateAndOrderDataDependencies.
 func ResolveDataProducerPhases(plugins []plugin.Plugin, explicit map[string]fwkrh.DataProducerPhase) map[string]fwkrh.DataProducerPhase {
-	producersByKey := map[plugin.DataKey][]fwkrh.DataProducer{}
+	resolved := make(map[string]keyExtensionPoints, len(plugins))
+	for _, p := range plugins {
+		// A declaration this rejects is reported by
+		// ValidateAndOrderDataDependencies, which names the plugin and the key.
+		// Resolving what it can here keeps phase assignment from depending on
+		// the order the two run in.
+		points, err := resolveKeyExtensionPoints(p)
+		if err != nil {
+			points = keyExtensionPoints{
+				produces:    map[plugin.DataKey][]string{},
+				consumes:    map[plugin.DataKey][]string{},
+				implemented: implementedExtensionPoints(p),
+			}
+		}
+		resolved[p.TypedName().String()] = points
+	}
+
+	// Producers of each key, by the key they write at their Produce hook. A key
+	// a producer writes from another hook cannot be what makes it run early.
+	producersByProducedKey := map[plugin.DataKey][]fwkrh.DataProducer{}
 	var producers []fwkrh.DataProducer
 	for _, p := range plugins {
 		producer, ok := p.(fwkrh.DataProducer)
@@ -39,8 +67,11 @@ func ResolveDataProducerPhases(plugins []plugin.Plugin, explicit map[string]fwkr
 			continue
 		}
 		producers = append(producers, producer)
-		for key := range producer.Produces() {
-			producersByKey[key] = append(producersByKey[key], producer)
+		produces := resolved[p.TypedName().String()].produces
+		for key, points := range produces {
+			if slices.Contains(points, fwkrh.DataProducerExtensionPoint) {
+				producersByProducedKey[key] = append(producersByProducedKey[key], producer)
+			}
 		}
 	}
 
@@ -51,35 +82,40 @@ func ResolveDataProducerPhases(plugins []plugin.Plugin, explicit map[string]fwkr
 		}
 	}
 
-	var pending []plugin.Plugin
+	// A pending entry is a consumer whose reads at readAt can pull a producer
+	// into the RequestHandling phase.
+	type pending struct {
+		plugin plugin.Plugin
+		readAt string
+	}
+	var queue []pending
 	for _, p := range plugins {
 		if _, ok := p.(fwkrh.Screener); ok {
-			pending = append(pending, p)
+			queue = append(queue, pending{plugin: p, readAt: fwkrh.ScreenerExtensionPoint})
 		}
 	}
 	for _, producer := range producers {
 		if phases[producer.TypedName().Name] == fwkrh.DataProducerPhaseRequestHandling {
-			pending = append(pending, producer)
+			queue = append(queue, pending{plugin: producer, readAt: fwkrh.DataProducerExtensionPoint})
 		}
 	}
-	for len(pending) > 0 {
-		next := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		consumer, ok := next.(plugin.ConsumerPlugin)
-		if !ok {
+	for len(queue) > 0 {
+		next := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if _, ok := next.plugin.(plugin.ConsumerPlugin); !ok {
 			continue
 		}
-		deps := consumer.Consumes()
-		for _, keys := range []map[plugin.DataKey]any{deps.Required, deps.Optional} {
-			for key := range keys {
-				for _, producer := range producersByKey[key] {
-					name := producer.TypedName().Name
-					if _, assigned := phases[name]; assigned {
-						continue
-					}
-					phases[name] = fwkrh.DataProducerPhaseRequestHandling
-					pending = append(pending, producer)
+		for key, points := range resolved[next.plugin.TypedName().String()].consumes {
+			if !slices.Contains(points, next.readAt) {
+				continue
+			}
+			for _, producer := range producersByProducedKey[key] {
+				name := producer.TypedName().Name
+				if _, assigned := phases[name]; assigned {
+					continue
 				}
+				phases[name] = fwkrh.DataProducerPhaseRequestHandling
+				queue = append(queue, pending{plugin: producer, readAt: fwkrh.DataProducerExtensionPoint})
 			}
 		}
 	}

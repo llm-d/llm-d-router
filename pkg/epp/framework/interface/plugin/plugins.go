@@ -161,6 +161,13 @@ type ProducedData struct {
 	// requested by consumers, bypassing specific attribute key/value matching.
 	// Must be set explicitly; an empty Attributes map with AllAttributes == false does NOT match all.
 	AllAttributes bool
+
+	// ExtensionPoints names the extension points that write this key, from the
+	// *ExtensionPoint constants of the interface packages. A plugin that writes
+	// one key from several hooks lists each. Empty resolves to the plugin's sole
+	// extension point, and for a plugin implementing several it resolves to all
+	// of them, with the earliest deciding ordering and phase promotion.
+	ExtensionPoints []string
 }
 
 // ConsumedData optionally wraps a consumed value-type witness with a Level-2
@@ -174,6 +181,34 @@ type ConsumedData struct {
 	// Returning a non-nil error fails startup validation with a descriptive message.
 	// If nil, any producer of the DataKey (regardless of its Attributes) is accepted.
 	Matches func(attrs map[string]string) error
+
+	// ExtensionPoints names the extension points that read this key, under the
+	// same rules as ProducedData.ExtensionPoints.
+	ExtensionPoints []string
+}
+
+// DataExtensionPoints returns the extension points declared on v, unwrapping
+// ProducedData or ConsumedData (or pointers to them). A bare value-type witness
+// declares none, which leaves resolution to the plugin's implemented hooks.
+func DataExtensionPoints(v any) []string {
+	switch d := v.(type) {
+	case ProducedData:
+		return d.ExtensionPoints
+	case *ProducedData:
+		if d == nil {
+			return nil
+		}
+		return d.ExtensionPoints
+	case ConsumedData:
+		return d.ExtensionPoints
+	case *ConsumedData:
+		if d == nil {
+			return nil
+		}
+		return d.ExtensionPoints
+	default:
+		return nil
+	}
 }
 
 // UnwrapDataType returns the underlying Go value-type witness from v,
