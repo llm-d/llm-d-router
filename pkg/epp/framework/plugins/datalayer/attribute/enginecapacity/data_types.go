@@ -38,9 +38,10 @@ var EngineCapacityAttributeKey = plugin.NewDataKey("EngineCapacity", EngineCapac
 // with, parsed from the serving container's command line. A nil field means
 // the engine's command line did not set the limit.
 type EngineCapacity struct {
-	// MaxNumSeqs is the engine's --max-num-seqs: the maximum number of
-	// sequences it runs concurrently. It is the engine-derived request
-	// capacity of the endpoint.
+	// MaxNumSeqs is the engine-derived request capacity of the endpoint: the
+	// engine's --max-num-seqs, the maximum number of sequences one
+	// data-parallel engine runs concurrently, times the engines behind the
+	// endpoint's port when the endpoint carries every rank of that port.
 	MaxNumSeqs *int64
 }
 
