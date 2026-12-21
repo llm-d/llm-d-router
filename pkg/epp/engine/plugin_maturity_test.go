@@ -371,6 +371,22 @@ func TestValidatePluginMaturity(t *testing.T) {
 		require.Len(t, errs, 1)
 		require.Contains(t, errs[0], "both")
 	})
+
+	t.Run("registry_metadata_coverage", func(t *testing.T) {
+		reg := map[string]fwkplugin.FactoryFunc{
+			"covered-plugin": nil,
+			"direct-plugin":  nil,
+		}
+		meta := map[string]fwkplugin.PluginMetadata{
+			"covered-plugin": {Type: "covered-plugin", Stability: fwkplugin.StabilityAlpha},
+		}
+		errs := validateRegistryMetadataCoverage(reg, meta)
+		require.Len(t, errs, 1)
+		require.Contains(t, errs[0], "direct-plugin")
+
+		meta["direct-plugin"] = fwkplugin.PluginMetadata{Type: "direct-plugin", Stability: fwkplugin.StabilityAlpha}
+		require.Empty(t, validateRegistryMetadataCoverage(reg, meta))
+	})
 }
 
 func TestLoadBetaMaturityManifest(t *testing.T) {
@@ -442,7 +458,23 @@ func snapshotInTreeRegistryMetadata(t *testing.T) map[string]fwkplugin.PluginMet
 	fwkplugin.PluginsWithPluginDependencies = map[string]fwkplugin.ConfigParserFunc{}
 
 	registerInTreePlugins()
+	for _, pluginType := range slices.Sorted(maps.Keys(fwkplugin.Registry)) {
+		require.Contains(t, fwkplugin.RegistryMetadata, pluginType,
+			"plugin %q registered in fwkplugin.Registry without fwkplugin.RegistryMetadata entry", pluginType)
+	}
+	errs := validateRegistryMetadataCoverage(fwkplugin.Registry, fwkplugin.RegistryMetadata)
+	require.Empty(t, errs, "in-tree registry metadata coverage checks failed:\n%s", strings.Join(errs, "\n"))
 	return maps.Clone(fwkplugin.RegistryMetadata)
+}
+
+func validateRegistryMetadataCoverage(registry map[string]fwkplugin.FactoryFunc, metadata map[string]fwkplugin.PluginMetadata) []string {
+	var errs []string
+	for _, pluginType := range slices.Sorted(maps.Keys(registry)) {
+		if _, ok := metadata[pluginType]; !ok {
+			errs = append(errs, fmt.Sprintf("plugin %q is registered in fwkplugin.Registry without fwkplugin.RegistryMetadata", pluginType))
+		}
+	}
+	return errs
 }
 
 func loadPluginList(path string) ([]string, error) {

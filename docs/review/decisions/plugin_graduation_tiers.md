@@ -20,7 +20,7 @@ Applying uniform deprecation shims and artifact requirements to brand-new plugin
 Plugins follow a three-tier graduation path enforced by `TestPluginMaturity` in `pkg/epp/engine/plugin_maturity_test.go`:
 
 1. **New plugins (`StabilityAlpha`)**: Every new plugin starts at `Alpha` (`plugin.StabilityAlpha`), carrying no backward-compatibility guarantee and requiring `--allow-experimental-plugins` at runtime.
-2. **`Alpha` to `Beta` promotion (`StabilityBeta`)**: `Beta` guarantees backward compatibility across two minor versions. Promoting a plugin from `Alpha` to `Beta` requires registering four artifacts in `test/testdata/plugins/beta_maturity.yaml`:
+2. **`Beta` registration and `Alpha`-to-`Beta` promotion (`StabilityBeta`)**: `Beta` guarantees backward compatibility across two minor versions. Every non-grandfathered `Beta` registration (whether promoted from `Alpha` or registered directly at `Beta`, such as a sibling model-server parser) requires registering four artifacts in `test/testdata/plugins/beta_maturity.yaml`:
    - Micro-benchmark (`func Benchmark*`) covering the plugin's execution path.
    - User guide documentation.
    - Behavioral test (`func Test*`) validating the documented user-guide behavior.
