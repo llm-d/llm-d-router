@@ -654,6 +654,64 @@ func TestVideoGenerationRequest_String(t *testing.T) {
 	assert.Equal(t, nilStr, (*VideoGenerationRequest)(nil).String())
 }
 
+// TestUnmarshalJSONInvalidTokenIDErrors pins that an array which opens with a
+// number and holds an invalid element is rejected with the error the []any
+// fallback produces, without that decode, and that payloads the scanner does
+// not own keep the fallback's errors: the json syntax error for a bare token,
+// and the type error for a non-number element.
+func TestUnmarshalJSONInvalidTokenIDErrors(t *testing.T) {
+	owners := map[string]struct {
+		prefix string
+		decode func(data []byte) error
+	}{
+		"prompt": {"prompt: ", func(data []byte) error {
+			var p Prompt
+			return p.UnmarshalJSON(data)
+		}},
+		"embeddings input": {"embeddings input: ", func(data []byte) error {
+			var e EmbeddingsInput
+			return e.UnmarshalJSON(data)
+		}},
+		"generate request": {"token_ids: ", func(data []byte) error {
+			var g GenerateRequest
+			return g.UnmarshalJSON([]byte(`{"token_ids":` + string(data) + `}`))
+		}},
+	}
+	tests := []struct {
+		name     string
+		input    string
+		wantErr  string
+		prefixed bool
+	}{
+		{"fraction", `[1,2.5,3]`, "token id at index 1: expected non-negative integer, got 2.5", true},
+		{"negative", `[-1]`, "token id at index 0: expected non-negative integer, got -1", true},
+		{"above uint32", `[4294967296]`, "token id at index 0 is above the uint32 range: 4294967296", true},
+		{"negative zero is zero", `[-0.0]`, "", false},
+		{"json error for a bare token", `[1,NaN]`, "invalid character 'N' looking for beginning of value", false},
+		{"fallback error for a string element", `[1,"a, b"]`, "token id at index 1: expected number, got string", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for owner, o := range owners {
+				t.Run(owner, func(t *testing.T) {
+					err := o.decode([]byte(tt.input))
+					if tt.wantErr == "" {
+						require.NoError(t, err)
+						return
+					}
+					require.Error(t, err)
+					if tt.prefixed {
+						assert.Contains(t, err.Error(), o.prefix+tt.wantErr)
+					} else {
+						assert.Contains(t, err.Error(), tt.wantErr)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestGenerateRequest_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		name        string
