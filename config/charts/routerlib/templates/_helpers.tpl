@@ -1182,6 +1182,24 @@ Coordinator validations.
   {{- if not (has "decode" $roleNames) -}}
     {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
   {{- end -}}
+  {{- $eppFile := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+  {{- $builtinEPPConfig := and (has $eppFile (list "default-plugins.yaml" "payload-agnostic.yaml")) (not .Values.router.epp.pluginsConfig) (not (hasKey (.Values.router.epp.pluginsCustomConfig | default dict) $eppFile)) -}}
+  {{- if and $builtinEPPConfig (ne $eppFile "default-plugins.yaml") -}}
+    {{- fail (printf ".Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in %s has no profile for each role" $eppFile) -}}
+  {{- end -}}
+  {{- if $builtinEPPConfig -}}
+    {{- range $step := (index (index $cfg "pipeline" | default dict) "steps" | default list) -}}
+      {{- $stepType := toString (index $step "type") -}}
+      {{- if and (has $stepType (list "encode" "prefill")) (not (has $stepType $roleNames)) -}}
+        {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has the step type %s, but .Values.router.coordinator.roles.%s is not enabled: the EPP has no %s profile for its calls" $stepType $stepType $stepType) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $route := ($proxy.extraRoutes | default list) -}}
+    {{- if eq (toString (dig "route" "cluster" "" $route)) "original_destination_cluster" -}}
+      {{- fail ".Values.router.proxy.extraRoutes must not route to original_destination_cluster when .Values.router.coordinator.enabled: the client listener has no EPP to pick the destination" -}}
+    {{- end -}}
+  {{- end -}}
   {{- $gatewayConfig := index $cfg "gateway" | default dict -}}
   {{- $signs := or (include "llm-d-router.callerAuth.secretName" .) (index $gatewayConfig "auth_secret_env") (index $gatewayConfig "auth_secret_file") -}}
   {{- $mode := include "llm-d-router.epp.callerFieldsMode" . -}}

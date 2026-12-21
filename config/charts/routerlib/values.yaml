@@ -534,7 +534,8 @@ coordinator:
   # (default-plugins.yaml) has one profile for each enabled role, uses the Alpha
   # header-profile-handler plugin and requires router.epp.flags.allow-experimental-plugins=true. A
   # config set in router.epp.pluginsConfig or pluginsCustomConfig replaces it.
-  #   enabled      schedule the role. decode is required.
+  #   enabled      schedule the role. decode is required, and each encode or prefill step in
+  #                config.pipeline.steps requires its role.
   #   plugins      plugins the role declares, as name: {type, parameters}. A plugin that two roles
   #                declare must be equal in both. Set a name to null to drop a default.
   #   profile      the role's scheduling profile: a list of {pluginRef, weight} that names filters,

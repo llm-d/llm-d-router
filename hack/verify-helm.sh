@@ -419,7 +419,8 @@ test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServer
 # The values that each coordinator render needs: a fail-closed service-mode Envoy proxy and the Alpha header-profile-handler.
 coordinator_base_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true"
 test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.callerAuth.secretName=caller-auth --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
-test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].route.cluster=original_destination_cluster --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
+test_cases_llm_d_router_standalone["coordinator-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.coordinator.config.pipeline.kv_connector=kv-sglang"
+test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].direct_response.status=200 --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -485,6 +486,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     if [ "$("${YQ}" '[.schedulingProfiles[].name] | join(",")' <<<"${epp_config}")" != "prefill,decode" ] \
       || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,queue-scorer" ] \
       || [ "$("${YQ}" '[.plugins[] | select(.type == "header-profile-handler")] | length' <<<"${epp_config}")" != "1" ] \
+      || [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill"}' ] \
       || [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-epp release-name-proxy " ]; then
       echo "Validation failed: the coordinator release did not render one EPP with a profile for each role for test: ${key}"
       exit 1
@@ -496,6 +498,15 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       || [ "$(grep -c 'secretName: "caller-auth"' "${epp_yaml}")" -ne 2 ] \
       || [ "$(grep -c "mountPath: /etc/llm-d/caller-auth" "${epp_yaml}")" -ne 2 ]; then
       echo "Validation failed: router.callerAuth Secret not wired into the coordinator and the EPP for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-sglang" ]; then
+    # The SGLang gRPC prefill step reads the prefill pod and its rank from the prefill response.
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
+    if [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill","reportPrefillRank":true}' ]; then
+      echo "Validation failed: header-profile-handler does not report the prefill pod and rank for test: ${key}"
       exit 1
     fi
   fi
@@ -824,6 +835,17 @@ verify_coordinator_validation_failure "a disruption budget without a disruption 
   --set router.coordinator.podDisruptionBudget.enabled=true
 verify_coordinator_validation_failure "a chart-owned pod label" \
   --set router.coordinator.podLabels.llm-d-router-coordinator=other
+verify_coordinator_validation_failure "an encode step without the encode role" \
+  --set 'router.coordinator.config.pipeline.steps[0].type=encode' \
+  --set 'router.coordinator.config.pipeline.steps[1].type=prefill' \
+  --set 'router.coordinator.config.pipeline.steps[2].type=decode'
+verify_coordinator_validation_failure "a prefill step without the prefill role" \
+  --set router.coordinator.roles.prefill.enabled=false
+verify_coordinator_validation_failure "the built-in payload-agnostic.yaml" \
+  --set router.epp.pluginsConfigFile=payload-agnostic.yaml
+verify_coordinator_validation_failure "an extra route to original_destination_cluster" \
+  --set 'router.proxy.extraRoutes[0].match.prefix=/extra' \
+  --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
 # The gateway chart has no proxy for the coordinator's calls.
 if output=$("${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
