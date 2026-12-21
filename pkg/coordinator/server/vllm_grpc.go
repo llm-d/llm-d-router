@@ -143,6 +143,15 @@ var (
 		reqcommon.FieldReturnTokenIDs:       {},
 		reqcommon.FieldECTransferParams:     {},
 		reqcommon.FieldKVTransferParams:     {},
+		// vLLM's render output; token_offsets and parse_context have no gRPC field and are dropped.
+		"token_offsets":           {},
+		"reasoning_ended":         {},
+		"reasoning_parser_kwargs": {},
+		"parse_context":           {},
+	}
+
+	allowedReasoningParserKwargsFields = map[string]struct{}{
+		reqcommon.FieldChatTemplateKwargs: {},
 	}
 
 	allowedStreamOptionsFields = map[string]struct{}{
@@ -185,6 +194,13 @@ var (
 		reqcommon.FieldPromptLogprobTokenIDs: {},
 		reqcommon.FieldTruncatePromptTokens:  {},
 		"vllm_xargs":                         {},
+		// vLLM's render output; output_kind, skip_clone and output_text_buffer_length have no
+		// gRPC field and are dropped. The worker derives output_text_buffer_length from stop.
+		"output_kind":                         {},
+		"skip_clone":                          {},
+		reqcommon.FieldSkipReadingPrefixCache: {},
+		"output_text_buffer_length":           {},
+		"stream_interval":                     {},
 	}
 
 	allowedStructuredOutputsFields = map[string]struct{}{
@@ -302,6 +318,10 @@ func prepareVLLMGenerateFromHTTP(parsed map[string]any, fallbackRequestID string
 		return httpVLLMGenerateResult{}, err
 	} else if ok {
 		pbReq.Watermarking = &watermarking
+	}
+
+	if err := applyHTTPReasoningGate(&pbReq, parsed); err != nil {
+		return httpVLLMGenerateResult{}, err
 	}
 
 	includeUsage, err := extractHTTPStreamIncludeUsage(parsed)
@@ -653,6 +673,22 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			promptTokenIDsOpt = true
 		}
 
+		if skip, ok, err := decodeOptionalBoolField(sp, reqcommon.FieldSkipReadingPrefixCache); err != nil {
+			return false, err
+		} else if ok && skip {
+			bypassPrefixCache = true
+			hasKV = true
+		}
+
+		if interval, ok, err := decodeOptionalUint32Field(sp, "stream_interval"); err != nil {
+			return false, err
+		} else if ok {
+			if interval == 0 {
+				return false, errors.New("sampling_params.stream_interval must be at least 1")
+			}
+			pbReq.StreamInterval = &interval
+		}
+
 		if rawXargs, present := sp["vllm_xargs"]; present && rawXargs != nil {
 			xargs, ok, err := decodeOptionalObjectField(sp, "vllm_xargs")
 			if err != nil || !ok {
@@ -720,6 +756,45 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		SkipSpecialTokens: skipSpecial,
 	}
 	return droppedTransfer, nil
+}
+
+// applyHTTPReasoningGate maps the reasoning_ended and reasoning_parser_kwargs
+// fields of vLLM's render output to engine_reasoning_gate and leaves it unset
+// when both are absent or null.
+func applyHTTPReasoningGate(pbReq *vllmpb.GenerateRequest, parsed map[string]any) error {
+	var gate vllmpb.EngineReasoningGate
+	hasGate := false
+	if ended, ok, err := decodeOptionalBoolField(parsed, "reasoning_ended"); err != nil {
+		return err
+	} else if ok {
+		gate.ReasoningEnded = &ended
+		hasGate = true
+	}
+	kwargs, ok, err := decodeOptionalObjectField(parsed, "reasoning_parser_kwargs")
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := validateKnownKeys(kwargs, "reasoning_parser_kwargs", allowedReasoningParserKwargsFields); err != nil {
+			return err
+		}
+		chatKwargs, ok, err := decodeOptionalObjectField(kwargs, reqcommon.FieldChatTemplateKwargs)
+		if err != nil {
+			return err
+		}
+		if ok && len(chatKwargs) > 0 {
+			encoded, err := json.Marshal(chatKwargs)
+			if err != nil {
+				return errors.New("reasoning_parser_kwargs.chat_template_kwargs must be a JSON object")
+			}
+			gate.ChatTemplateKwargsEncoding = &vllmpb.EngineReasoningGate_ChatTemplateKwargsJson{ChatTemplateKwargsJson: string(encoded)}
+			hasGate = true
+		}
+	}
+	if hasGate {
+		pbReq.EngineReasoningGate = &gate
+	}
+	return nil
 }
 
 func extractHTTPStreamIncludeUsage(parsed map[string]any) (bool, error) {

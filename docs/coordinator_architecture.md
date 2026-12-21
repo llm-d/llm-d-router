@@ -1189,6 +1189,13 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
 `allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+It also accepts the extra fields of vLLM's chat render output for text prompts:
+`sampling_params.skip_reading_prefix_cache` maps to `bypass_prefix_cache`,
+`sampling_params.stream_interval` maps to `stream_interval`, `reasoning_ended`
+and `reasoning_parser_kwargs` map to `engine_reasoning_gate` (the worker must
+build from the pinned `vllm.Inference` proto), and `token_offsets`,
+`parse_context`, `sampling_params.output_kind`, `sampling_params.skip_clone`, and
+`sampling_params.output_text_buffer_length` are dropped.
 Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
 
 With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use

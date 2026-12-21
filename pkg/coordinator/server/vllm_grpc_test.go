@@ -2116,6 +2116,216 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	}
 }
 
+// renderSampling is sampling_params as vLLM's /v1/chat/completions/render returns it.
+func renderSampling() string {
+	return `{"temperature":0.7,"top_p":0.8,"top_k":20,"max_tokens":64,"stop":[],"stop_token_ids":[],"bad_words":[],` +
+		`"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":false}`
+}
+
+// renderV031 is a text-only chat render body from vLLM v0.31.0.
+func renderV031(sampling, tokenOffsets string) string {
+	return `{"request_id":"chatcmpl-1","token_ids":[151644,872,198,151645],` +
+		`"token_offsets":` + tokenOffsets + `,"features":null,"content_parts":null,` +
+		`"sampling_params":` + sampling + `,"model":"Qwen/Qwen3-8B",` +
+		`"return_token_ids":null,"stream":false,"stream_options":null,"cache_salt":null,` +
+		`"priority":0,"kv_transfer_params":null,"ec_transfer_params":null}`
+}
+
+// renderV031Stream is renderV031 with stream true; vLLM sets output_kind to 1 (DELTA) for streamed requests.
+func renderV031Stream(samplingTail string) string {
+	sampling := `{"temperature":0.7,"max_tokens":64,"skip_clone":true,"skip_reading_prefix_cache":false,` + samplingTail + `}`
+	return strings.Replace(renderV031(sampling, "null"), `"stream":false`, `"stream":true`, 1)
+}
+
+// renderV035 is a text-only chat render body from vLLM v0.35.0.
+func renderV035(sampling, reasoningEnded, reasoningParserKwargs string) string {
+	return `{"request_id":"chatcmpl-1","token_ids":[151644,872,198,151645],` +
+		`"token_offsets":null,"features":null,"content_parts":null,` +
+		`"sampling_params":` + sampling + `,"model":"Qwen/Qwen3-8B",` +
+		`"reasoning_ended":` + reasoningEnded + `,"reasoning_parser_kwargs":` + reasoningParserKwargs +
+		`,"return_token_ids":null,"output_mode":"tokens",` +
+		`"parse_context":{"tools":null,"tool_choice":"none","parallel_tool_calls":true,"include_reasoning":true,` +
+		`"chat_template_kwargs":{},"history_tool_call_cnt":0},` +
+		`"stream":false,"stream_options":null,"cache_salt":null,"priority":0,` +
+		`"kv_transfer_params":null,"ec_transfer_params":null}`
+}
+
+func TestVLLMHTTPGenerate_AcceptsVLLMRenderOutput(t *testing.T) {
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			return []*vllmpb.GenerateResponse{{
+				Outputs: &vllmpb.SequenceOutput{
+					TokenIds:   []uint32{99},
+					NumTokens:  1,
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+				},
+			}}, nil
+		},
+	})
+	gwClient := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	decodeStep, err := steps.NewDecodeStep(gwClient, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+	require.NoError(t, err)
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{decodeStep}), gwClient,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+	postJSON := func(t *testing.T, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		respBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(respBody)
+	}
+
+	accepted := []struct {
+		name                   string
+		body                   string
+		wantBypassPrefixCache  bool
+		wantStopStrings        []string
+		wantStream             bool
+		wantReasoningGate      bool
+		wantReasoningEnded     *bool
+		wantChatTemplateKwargs string
+		wantStreamInterval     *uint32
+	}{
+		{name: "v0_31_0_render", body: renderV031(renderSampling(), "null")},
+		{name: "v0_31_0_render_with_token_offsets", body: renderV031(renderSampling(), "[[0,2],[2,5],[5,6],[6,8]]")},
+		{name: "v0_31_0_render_stream", body: renderV031Stream(`"output_kind":1`), wantStream: true},
+		{
+			name:               "stream_interval_forwards_stream_interval",
+			body:               renderV031Stream(`"output_kind":1,"stream_interval":4`),
+			wantStream:         true,
+			wantStreamInterval: proto.Uint32(4),
+		},
+		{
+			name:                  "skip_reading_prefix_cache_bypasses_prefix_cache",
+			body:                  renderV031(`{"max_tokens":64,"prompt_logprobs":1,"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":true}`, "null"),
+			wantBypassPrefixCache: true,
+		},
+		{name: "v0_35_0_render", body: renderV035(renderSampling(), "null", "null")},
+		{
+			name:                   "reasoning_ended_and_chat_template_kwargs_forward_reasoning_gate",
+			body:                   renderV035(renderSampling(), "true", `{"chat_template_kwargs":{"enable_thinking":false}}`),
+			wantReasoningGate:      true,
+			wantReasoningEnded:     proto.Bool(true),
+			wantChatTemplateKwargs: `{"enable_thinking":false}`,
+		},
+		{
+			name:               "reasoning_ended_false_alone_forwards_reasoning_gate",
+			body:               renderV035(renderSampling(), "false", "null"),
+			wantReasoningGate:  true,
+			wantReasoningEnded: proto.Bool(false),
+		},
+		{
+			name: "empty_chat_template_kwargs_leaves_reasoning_gate_unset",
+			body: renderV035(renderSampling(), "null", `{"chat_template_kwargs":{}}`),
+		},
+		{
+			name:                   "nested_chat_template_kwargs_forward_unchanged",
+			body:                   renderV035(renderSampling(), "null", `{"chat_template_kwargs":{"a":{"b":[1,2.5,9007199254740993]}}}`),
+			wantReasoningGate:      true,
+			wantChatTemplateKwargs: `{"a":{"b":[1,2.5,9007199254740993]}}`,
+		},
+		{
+			name:            "stop_strings_with_output_text_buffer_length_forward_stop_strings",
+			body:            renderV031(`{"max_tokens":64,"stop":["END"],"output_text_buffer_length":2,"output_kind":2,"skip_clone":true}`, "null"),
+			wantStopStrings: []string{"END"},
+		},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := postJSON(t, tc.body)
+			require.Equal(t, http.StatusOK, code, body)
+
+			call, ok := upstream.LastCall()
+			require.True(t, ok)
+			got := call.Request
+			require.Equal(t, []uint32{151644, 872, 198, 151645}, got.GetTokenIds().GetIds())
+			require.Equal(t, tc.wantStream, call.Stream)
+			require.Equal(t, tc.wantStreamInterval, got.StreamInterval)
+			if tc.wantBypassPrefixCache {
+				require.True(t, got.GetKv().GetBypassPrefixCache())
+			} else {
+				require.Nil(t, got.GetKv())
+			}
+			if tc.wantStopStrings != nil {
+				require.Equal(t, tc.wantStopStrings, got.GetStopping().GetStopStrings())
+			}
+			gate := got.GetEngineReasoningGate()
+			if !tc.wantReasoningGate {
+				require.Nil(t, gate)
+				return
+			}
+			require.NotNil(t, gate)
+			require.Equal(t, tc.wantReasoningEnded, gate.ReasoningEnded)
+			if tc.wantChatTemplateKwargs == "" {
+				require.Nil(t, gate.GetChatTemplateKwargsEncoding())
+				return
+			}
+			// Exact match: number literals must survive unchanged, beyond what JSONEq checks.
+			require.Equal(t, tc.wantChatTemplateKwargs, gate.GetChatTemplateKwargsJson())
+		})
+	}
+
+	rejected := []struct {
+		name    string
+		body    string
+		errText string
+	}{
+		{
+			name:    "unknown_top_level_key",
+			body:    `{"token_ids":[1],"sampling_params":` + renderSampling() + `,"not_a_vllm_field":1}`,
+			errText: "not_a_vllm_field",
+		},
+		{
+			name:    "unknown_sampling_params_key",
+			body:    `{"token_ids":[1],"sampling_params":{"max_tokens":4,"not_a_sampling_field":1}}`,
+			errText: "not_a_sampling_field",
+		},
+		{
+			name:    "non_boolean_reasoning_ended",
+			body:    renderV035(renderSampling(), `"yes"`, "null"),
+			errText: "reasoning_ended",
+		},
+		{
+			name:    "non_object_reasoning_parser_kwargs",
+			body:    renderV035(renderSampling(), "null", `"x"`),
+			errText: "reasoning_parser_kwargs",
+		},
+		{
+			name:    "non_object_chat_template_kwargs",
+			body:    renderV035(renderSampling(), "null", `{"chat_template_kwargs":[]}`),
+			errText: "chat_template_kwargs",
+		},
+		{
+			name:    "unknown_reasoning_parser_kwargs_key",
+			body:    renderV035(renderSampling(), "null", `{"not_a_kwargs_field":1}`),
+			errText: "not_a_kwargs_field",
+		},
+		{
+			name:    "non_boolean_skip_reading_prefix_cache",
+			body:    renderV031(`{"max_tokens":64,"skip_reading_prefix_cache":"yes"}`, "null"),
+			errText: "skip_reading_prefix_cache",
+		},
+		{
+			name:    "zero_stream_interval",
+			body:    renderV031Stream(`"output_kind":1,"stream_interval":0`),
+			errText: "stream_interval",
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := postJSON(t, tc.body)
+			require.Equal(t, http.StatusBadRequest, code)
+			require.Contains(t, body, tc.errText)
+		})
+	}
+}
+
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {
 	t.Run("conditional-decode cache hit serves HTTP unary and SSE directly", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
