@@ -152,6 +152,8 @@ type ResponseBodyProcessor interface {
 // Produce implementations must treat request.Headers and request.Body.Payload as
 // read-only. Producers publish data through declared attributes; PreRequest
 // plugins edit headers and payloads for forwarding.
+// Do not retain the pods slice or its Endpoint elements after Produce returns.
+// The framework may reuse them across invocations.
 type DataProducer interface {
 	plugin.ProducerPlugin
 	Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error

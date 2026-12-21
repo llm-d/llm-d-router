@@ -118,9 +118,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 		select {
 		case err := <-errCh:
 			if err != nil {
-				if timeoutCtx.Err() != nil {
-					*scopeBuf = datalayer.ScopeBuffer{}
-				}
+				*scopeBuf = datalayer.ScopeBuffer{}
 				return err
 			}
 		case <-timeoutCtx.Done():

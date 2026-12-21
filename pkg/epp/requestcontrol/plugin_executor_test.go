@@ -1179,7 +1179,7 @@ func TestRunDataProducers_ReusesScopeBuffer(t *testing.T) {
 	}
 }
 
-func TestRunDataProducers_DetachesScopeBufferOnTimeout(t *testing.T) {
+func TestRunDataProducers_DetachesScopeBufferOnFailure(t *testing.T) {
 	t.Run("abandoned_goroutine_reads_endpoints_after_timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			keyA := fwkplugin.NewDataKey("detach_a", "scope-inspect")
@@ -1189,6 +1189,7 @@ func TestRunDataProducers_DetachesScopeBufferOnTimeout(t *testing.T) {
 			}
 
 			var p1Wrapper, p2Wrapper *datalayer.ScopedEndpoint
+			release := make(chan struct{})
 			p1Done := make(chan struct{})
 			p1 := &scopeInspectProducer{
 				name:     "slow-reader",
@@ -1202,6 +1203,7 @@ func TestRunDataProducers_DetachesScopeBufferOnTimeout(t *testing.T) {
 						_ = eps[0].GetMetadata()
 						_, _ = eps[0].Get(keyA)
 					}
+					<-release
 					return ctx.Err()
 				},
 			}
@@ -1219,8 +1221,10 @@ func TestRunDataProducers_DetachesScopeBufferOnTimeout(t *testing.T) {
 			d := &Director{}
 			err := d.runDataProducers(t.Context(), fwkrh.DataProducerExtensionPoint,
 				[]fwkrh.DataProducer{p1, p2}, &fwksched.InferenceRequest{}, endpoints, map[string]struct{}{})
+			close(release)
 			<-p1Done
 
+			require.ErrorContains(t, err, "DataProducer execution timed out")
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.NotNil(t, p1Wrapper)
 			require.NotNil(t, p2Wrapper)
@@ -1230,67 +1234,59 @@ func TestRunDataProducers_DetachesScopeBufferOnTimeout(t *testing.T) {
 		})
 	})
 
-	t.Run("cancelled_producer_retaining_endpoints_on_early_return", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			keyB := fwkplugin.NewDataKey("detach_early_b", "scope-inspect")
-			endpoints := []fwksched.Endpoint{
-				fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, fwkdl.NewAttributes()),
-			}
+	t.Run("producer_error_detaches_scope_buffer", func(t *testing.T) {
+		keyB := fwkplugin.NewDataKey("detach_err_b", "scope-inspect")
+		endpoints := []fwksched.Endpoint{
+			fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, fwkdl.NewAttributes()),
+		}
 
-			release := make(chan struct{})
-			p1Done := make(chan struct{})
-			readerDone := make(chan struct{})
-			var p1Wrapper, p2Wrapper *datalayer.ScopedEndpoint
+		errBoom := errors.New("producer failed")
+		release := make(chan struct{})
+		readerDone := make(chan struct{})
+		var p1Wrapper, p2Wrapper *datalayer.ScopedEndpoint
 
-			// Models a producer (such as burstprefix) that hands its scoped
-			// endpoints slice to a background timer and returns ctx.Err() on
-			// cancellation before the timer finishes reading the slice.
-			p1 := &scopeInspectProducer{
-				name:    "early-return-retainer",
-				timeout: 20 * time.Millisecond,
-				fn: func(ctx context.Context, eps []fwksched.Endpoint) error {
-					defer close(p1Done)
-					p1Wrapper = eps[0].(*datalayer.ScopedEndpoint)
-					go func() {
-						defer close(readerDone)
-						<-release
-						for range 100 {
-							_ = eps[0].GetMetadata()
-						}
-					}()
-					<-ctx.Done()
-					return ctx.Err()
-				},
-			}
-			p2 := &scopeInspectProducer{
-				name:     "post-cancel-producer",
-				produces: map[fwkplugin.DataKey]any{keyB: nil},
-				fn: func(_ context.Context, eps []fwksched.Endpoint) error {
-					p2Wrapper = eps[0].(*datalayer.ScopedEndpoint)
-					eps[0].Put(keyB, testCloneable("b"))
-					return nil
-				},
-			}
-			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{p1, p2})
+		p1 := &scopeInspectProducer{
+			name:    "error-retainer",
+			timeout: time.Second,
+			fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+				p1Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+				go func() {
+					defer close(readerDone)
+					<-release
+					for range 100 {
+						_ = eps[0].GetMetadata()
+					}
+				}()
+				return errBoom
+			},
+		}
+		p2 := &scopeInspectProducer{
+			name:     "post-error-producer",
+			produces: map[fwkplugin.DataKey]any{keyB: nil},
+			fn: func(_ context.Context, eps []fwksched.Endpoint) error {
+				p2Wrapper = eps[0].(*datalayer.ScopedEndpoint)
+				eps[0].Put(keyB, testCloneable("b"))
+				return nil
+			},
+		}
+		datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{p1, p2})
 
-			var scopeBuf datalayer.ScopeBuffer
-			req := &fwksched.InferenceRequest{}
-			err := dataProducerPluginsWithTimeout(t.Context(), logr.Discard(), fwkrh.DataProducerExtensionPoint,
-				p1.ProduceTimeout(), &scopeBuf, []fwkrh.DataProducer{p1}, req, endpoints)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
+		var scopeBuf datalayer.ScopeBuffer
+		req := &fwksched.InferenceRequest{}
+		err := dataProducerPluginsWithTimeout(t.Context(), logr.Discard(), fwkrh.DataProducerExtensionPoint,
+			p1.ProduceTimeout(), &scopeBuf, []fwkrh.DataProducer{p1}, req, endpoints)
+		require.ErrorIs(t, err, errBoom)
 
-			close(release)
-			err = dataProducerPluginsWithTimeout(t.Context(), logr.Discard(), fwkrh.DataProducerExtensionPoint,
-				time.Second, &scopeBuf, []fwkrh.DataProducer{p2}, req, endpoints)
-			<-p1Done
-			<-readerDone
+		close(release)
+		err = dataProducerPluginsWithTimeout(t.Context(), logr.Discard(), fwkrh.DataProducerExtensionPoint,
+			time.Second, &scopeBuf, []fwkrh.DataProducer{p2}, req, endpoints)
+		<-readerDone
 
-			require.NoError(t, err)
-			require.NotNil(t, p1Wrapper)
-			require.NotNil(t, p2Wrapper)
-			assert.NotSame(t, p1Wrapper, p2Wrapper, "early return after context expiry must detach ScopeBuffer")
-			_, okB := endpoints[0].Get(keyB)
-			assert.True(t, okB)
-		})
+		require.NoError(t, err)
+		require.NotNil(t, p1Wrapper)
+		require.NotNil(t, p2Wrapper)
+		assert.NotSame(t, p1Wrapper, p2Wrapper, "producer error must detach ScopeBuffer")
+		_, okB := endpoints[0].Get(keyB)
+		assert.True(t, okB)
 	})
 }
