@@ -269,10 +269,11 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
 	if engineKeys != nil {
 		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		var members []redis.Z
 		for ek, rks := range mappings {
-			members := make([]redis.Z, len(rks))
+			members = members[:0]
 			for j, rk := range rks {
-				members[j] = redis.Z{Score: float64(j), Member: rk.String()}
+				members = append(members, redis.Z{Score: float64(j), Member: rk.String()})
 			}
 			pipe.ZAdd(ctx, redisEngineKey(ek), members...)
 		}

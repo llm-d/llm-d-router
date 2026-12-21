@@ -343,6 +343,8 @@ func TestRedisIndexEngineEvictBetweenHSetAndZAddPreservesMapping(t *testing.T) {
 	require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podA}))
 
 	reached, release := make(chan struct{}), make(chan struct{})
+	releaseHook := sync.OnceFunc(func() { close(release) })
+	defer releaseHook()
 	var once sync.Once
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
 		if command == "ZADD" && len(args) > 0 && args[0] == "engine:"+engineKey.String() {
@@ -367,7 +369,7 @@ func TestRedisIndexEngineEvictBetweenHSetAndZAddPreservesMapping(t *testing.T) {
 	require.NoError(t, err, "engine key mapping removed while pod B's HSET was already present")
 	require.Equal(t, requestKey, got)
 
-	close(release)
+	releaseHook()
 	require.NoError(t, <-added)
 
 	result, err := index.Lookup(ctx, []BlockHash{requestKey}, nil)
