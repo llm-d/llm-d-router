@@ -29,6 +29,8 @@ The following plugins produce this attribute:
   with external load balancing (`--data-parallel-rank`,
   `--data-parallel-external-lb`, or `--data-parallel-multi-port-external-lb`).
   Hybrid load balancing without `--data-parallel-size-local` counts one engine.
+  As in vLLM, a long flag may spell its name with underscores
+  (`--max_num_seqs`).
   An engine whose command line does not set `--max-num-seqs` yields no
   attribute.
 

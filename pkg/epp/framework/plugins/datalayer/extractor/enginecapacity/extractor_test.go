@@ -345,6 +345,11 @@ func TestDataParallelCapacity(t *testing.T) {
 		{name: "pod_endpoint_internal_lb", args: []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}, want: 256},
 		{name: "pod_endpoint_hybrid_lb", args: []string{"-dph", "-dp", "16", "-dpl", "8", "--max-num-seqs", "64"}, want: 512},
 		{name: "pod_endpoint_external_lb", args: []string{"-dp", "4", "-dpn", "2", "--max-num-seqs", "64"}, want: 64},
+		{name: "pod_endpoint_external_lb_dashed", args: []string{"-dp", "4", "--data-parallel-rank=0", "--max-num-seqs", "64"}, want: 64},
+		{name: "pod_endpoint_external_lb_underscored", args: []string{"-dp", "4", "--data_parallel_rank=0", "--max-num-seqs", "64"}, want: 64},
+		{name: "pod_endpoint_hybrid_lb_underscored", args: []string{"--data_parallel_hybrid_lb", "-dp", "16", "-dpl", "8", "--max-num-seqs", "64"}, want: 512},
+		{name: "pod_endpoint_hybrid_lb_negated_underscored", args: []string{"-dph", "--no-data_parallel_hybrid_lb", "-dp", "16", "-dpl", "8", "--max-num-seqs", "64"}, want: 1024},
+		{name: "pod_endpoint_internal_lb_underscored", args: []string{"--data_parallel_size", "4", "--max_num_seqs=64"}, want: 256},
 		{name: "rank_endpoint", args: []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}, rankByHeader: true, want: 64},
 		{name: "pod_endpoint_overflow_saturates", args: []string{"-dp", "2", "--max-num-seqs", strconv.FormatInt(math.MaxInt64, 10)}, want: math.MaxInt64},
 	}
@@ -379,6 +384,43 @@ func TestDataParallelCapacity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDataParallelCapacity_EndpointBecomesRank covers a pod annotated with
+// llm-d.ai/data-parallel-size-local while it runs: the datastore keeps the
+// endpoint's ID, updates its metadata in place and sends an update event.
+func TestDataParallelCapacity_EndpointBecomesRank(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+
+	ep := newRankEndpoint("dp-pod-flip", 0)
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	pod := makePod("dp-pod-flip", true, container(nil, []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}))
+	if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	got, ok := readCapacity(ep)
+	if !ok {
+		t.Fatal("expected EngineCapacity attribute")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 256 {
+		t.Fatalf("pod-level endpoint: MaxNumSeqs = %v, want 256", ptrStr(got.MaxNumSeqs))
+	}
+
+	meta := ep.GetMetadata().Clone()
+	meta.RankByHeader = true
+	ep.UpdateMetadata(meta)
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	got, ok = readCapacity(ep)
+	if !ok {
+		t.Fatal("expected EngineCapacity attribute")
+	}
+	if got.MaxNumSeqs == nil || *got.MaxNumSeqs != 64 {
+		t.Errorf("rank endpoint: MaxNumSeqs = %v, want 64", ptrStr(got.MaxNumSeqs))
 	}
 }
 

@@ -250,15 +250,13 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
+	// Stamping under the lock orders this write against the endpoint handler's,
+	// which runs after a metadata update (rank endpoint or not) and so stamps
+	// last with the endpoint's current metadata.
 	h.ext.mu.Lock()
+	defer h.ext.mu.Unlock()
 	h.ext.capacities[key] = capacity
-	eps := make([]fwkdl.Endpoint, 0, len(h.ext.endpoints[key]))
 	for _, ep := range h.ext.endpoints[key] {
-		eps = append(eps, ep)
-	}
-	h.ext.mu.Unlock()
-
-	for _, ep := range eps {
 		h.ext.slot.Put(ep.GetAttributes(), capacity.forEndpoint(ep))
 	}
 	return nil
@@ -279,7 +277,9 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 		for _, field := range []string{"command", "args"} {
 			raw, _, _ := unstructured.NestedStringSlice(container, field)
 			for _, entry := range raw {
-				tokens = append(tokens, strings.Fields(entry)...)
+				for _, token := range strings.Fields(entry) {
+					tokens = append(tokens, normalizeFlagName(token))
+				}
 			}
 		}
 		maxNumSeqs := parseMaxNumSeqs(tokens)
@@ -293,6 +293,21 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 		return capacity, true
 	}
 	return podCapacity{}, false
+}
+
+// normalizeFlagName rewrites underscores in the name of a "--" flag to dashes,
+// as vLLM's argument parser does, so "--max_num_seqs=64" reads as
+// "--max-num-seqs=64". Values and single-dash flags are unchanged.
+func normalizeFlagName(token string) string {
+	if !strings.HasPrefix(token, "--") {
+		return token
+	}
+	name, value, hasValue := strings.Cut(token, "=")
+	name = strings.ReplaceAll(name, "_", "-")
+	if !hasValue {
+		return name
+	}
+	return name + "=" + value
 }
 
 // parseMaxNumSeqs scans a command line for --max-num-seqs.
