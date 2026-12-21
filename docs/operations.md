@@ -608,6 +608,12 @@ See `router.epp.autoscaling` in `config/charts/routerlib/values.yaml` for all fi
 
 In standalone sidecar mode, the proxy container includes a five-second native `lifecycle.preStop.sleep` hook on Kubernetes 1.30+ with `PodLifecycleSleepAction` enabled. The delay allows Service endpoint removal to propagate before the proxy receives SIGTERM.
 
+### Standalone Envoy Proxy Graceful Drain
+
+The proxy pod defaults to a 70-second shutdown budget. On Kubernetes 1.30+, the default `preStop` hook waits 5 seconds for Service endpoint removal. That wait does not instruct Envoy to drain.
+
+In service mode with the built-in Envoy configuration, set `router.proxy.gracefulDrain.enabled: true` and use an Envoy image with `bash`, GNU `timeout`, `awk`, `sleep`, and `cat` (for example, `docker.io/envoyproxy/envoy:v1.40.2`). The hook asks Envoy to fail its health checks, retries the listener drain request through the loopback admin API, then waits for active inference requests within the same time budget. The hook leaves normal connection reuse unchanged. Set `router.proxy.terminationGracePeriodSeconds` to cover the longest requests you want to keep during a rollout, plus time for the hook and shutdown. This setting replaces the default sleep hook and cannot be used with a custom `router.proxy.lifecycle`.
+
 ### Standalone Proxy Autoscaling (Service Mode)
 
 In standalone service mode (`router.proxy.mode: service`), the proxy runs as an independent Deployment and Service that can be autoscaled using Kubernetes HorizontalPodAutoscaler (HPA v2). When enabled via `router.proxy.autoscaling.enabled: true`, Helm omits `spec.replicas` on the proxy Deployment and generates an HPA targeting the proxy Deployment.
@@ -616,7 +622,6 @@ In standalone service mode (`router.proxy.mode: service`), the proxy runs as an 
 
 - **Service Mode Required**: Proxy autoscaling is supported only when `router.proxy.mode: service` and `router.proxy.enabled: true`. In `sidecar` mode, the proxy lifecycle and replica count are tied to the EPP pod.
 - **Replica Count Configuration**: When autoscaling is enabled, `router.proxy.replicas` is ignored. Replica counts are managed by `router.proxy.autoscaling.minReplicas` and `router.proxy.autoscaling.maxReplicas`.
-- **Drain and Termination Grace Period**: Envoy drains in-flight connections over a 60-second window (`--drain-time-s 60`). The proxy pod defaults `terminationGracePeriodSeconds: 70` and includes a 5-second `preStop` delay on Kubernetes 1.30+ to allow Service endpoint deregistration before Envoy terminates listeners.
 
 #### Helm Configuration
 

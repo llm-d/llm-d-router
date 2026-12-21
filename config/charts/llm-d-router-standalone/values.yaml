@@ -48,9 +48,13 @@ router:
     # Replica count for the proxy Deployment when mode=service. Ignored when autoscaling is enabled.
     replicas: 2
 
-    # Grace period (seconds) before SIGKILL on proxy pod teardown. Gives Envoy's 60s
-    # draining window time to complete and allows in-flight connections to drain.
+    # Pod shutdown budget, including preStop, before kubelet force-stops the proxy.
     terminationGracePeriodSeconds: 70
+
+    # Opt in to listener draining for the built-in Envoy configuration in service mode.
+    # Set router.proxy.image to an Envoy image with bash, GNU timeout, awk, sleep, and cat.
+    gracefulDrain:
+      enabled: false
 
     # Rollout settings for the proxy Deployment when mode=service. deploymentStrategy
     # overrides spec.strategy (unset = the Kubernetes default of RollingUpdate with 25%
