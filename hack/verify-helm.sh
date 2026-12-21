@@ -1998,8 +1998,15 @@ expect_container_probe() {
     exit 1
   fi
 }
-envoy_liveness='{"failureThreshold":3,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"initialDelaySeconds":10,"periodSeconds":10,"successThreshold":1,"timeoutSeconds":2}'
-for file in "${envoy_default_output}" "${proxy_service_render_output}"; do
+envoy_liveness='{"failureThreshold":3,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"initialDelaySeconds":10,"periodSeconds":10,"successThreshold":1,"terminationGracePeriodSeconds":10,"timeoutSeconds":2}'
+for c in "${envoy_default_output}:130" "${proxy_service_render_output}:70"; do
+  IFS=: read -r file pod_grace <<< "${c}"
+  got=$("${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec
+    | select(.containers | any_c(.name == "envoy-proxy")) | .terminationGracePeriodSeconds' "${file}") || exit 1
+  if [ "${got}" != "${pod_grace}" ]; then
+    echo "${file}: expected Envoy Pod terminationGracePeriodSeconds=${pod_grace}, got ${got}"
+    exit 1
+  fi
   expect_container_probe "${file}" envoy-proxy .livenessProbe "${envoy_liveness}"
   expect_container_probe "${file}" envoy-proxy .readinessProbe \
     '{"failureThreshold":1,"httpGet":{"path":"/ready","port":19001,"scheme":"HTTP"},"periodSeconds":5,"successThreshold":1,"timeoutSeconds":1}'
