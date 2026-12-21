@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // DefaultEventFreshnessPods caps how many pods EventFreshness tracks. Entries
@@ -28,15 +29,16 @@ import (
 // churn between those cleanups.
 const DefaultEventFreshnessPods = 1024
 
-// maxFreshnessLinks caps the links one Observe call returns. Scoring reads a
+// maxFreshnessLinks caps the links one Observe call returns. Matching reads a
 // filtered candidate set, so the cap bounds a span's size in configurations
-// that score most of the fleet.
+// that consider most of the fleet.
 const maxFreshnessLinks = 32
 
 // EventFreshness records, per pod, the engine timestamp of the newest KV event
-// batch applied to the index and the span that applied it. Scoring reads it to
-// report how stale the index was for the pods it scored, and to link a request
-// trace to the event processing that produced the blocks it matched.
+// batch applied to the index and the span that applied it. Matching reads it to
+// report how stale the index was for the pods it was asked to match, and to
+// link a request trace to the event processing that produced the blocks it
+// matched; scoring reads the age of the pod that scored highest.
 //
 // The KV event pipeline is the only writer and the indexer the only reader.
 type EventFreshness struct {
@@ -54,7 +56,7 @@ type podFreshness struct {
 	spanCtx   trace.SpanContext
 }
 
-// FreshnessObservation is what scoring reports for one candidate set.
+// FreshnessObservation is what matching reports for one candidate set.
 type FreshnessObservation struct {
 	// MaxAge is the age of the stalest pod in the set, so a single number
 	// bounds how far behind the index could have been for the decision.
@@ -140,12 +142,12 @@ func (f *EventFreshness) Forget(podIdentifier string) {
 	delete(f.pods, podIdentifier)
 }
 
-// Observe reports the freshness of podIdentifiers. An empty set means scoring
-// did not restrict the pods, in which case the whole tracker is the set.
+// Observe reports the freshness of podIdentifiers. An empty set means the
+// caller did not restrict the pods, in which case the whole tracker is the set.
 //
 // Callers read this before opening the span the links belong to, since OTel
 // takes links at span creation.
-func (f *EventFreshness) Observe(podIdentifiers []string) FreshnessObservation {
+func (f *EventFreshness) Observe(podIdentifiers sets.Set[string]) FreshnessObservation {
 	if f == nil {
 		return FreshnessObservation{}
 	}
@@ -166,13 +168,13 @@ func (f *EventFreshness) Observe(podIdentifiers []string) FreshnessObservation {
 		}
 	}
 
-	if len(podIdentifiers) == 0 {
+	if podIdentifiers.Len() == 0 {
 		for _, entry := range f.pods {
 			visit(entry)
 		}
 		return obs
 	}
-	for _, pod := range podIdentifiers {
+	for pod := range podIdentifiers {
 		if entry, ok := f.pods[pod]; ok {
 			visit(entry)
 		}

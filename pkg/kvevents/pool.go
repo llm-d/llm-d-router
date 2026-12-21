@@ -460,8 +460,8 @@ func (p *Pool) addQueueDepth(delta int64) {
 	metrics.PoolQueueDepth.Set(float64(p.queueDepth.Add(delta)))
 }
 
-// SetEventFreshness wires the tracker scoring reads. The indexer owns it
-// because it is constructed first; the pool is the only writer.
+// SetEventFreshness wires the tracker the index reports from. The indexer owns
+// it because it is constructed first; the pool is the only writer.
 func (p *Pool) SetEventFreshness(freshness *kvcache.EventFreshness) {
 	p.eventFreshness = freshness
 }
@@ -674,8 +674,9 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 			if lag, measured := p.observeApplyLag(eventTime, msg); measured && tracingActive {
 				span.SetAttributes(semconv.LLMDKVCacheEventsApplyLagSeconds(lag))
 			}
-			// Freshness describes the index, which scoring reports with event
-			// tracing off too, so it is recorded outside the tracing guard.
+			// Freshness describes the index, which the matcher reports with
+			// event tracing off too, so it is recorded outside the tracing
+			// guard.
 			// The span context is linkable only when the span is sampled,
 			// which EventFreshness.Record tests for.
 			p.eventFreshness.Record(podID, eventTime, span.SpanContext())
@@ -708,7 +709,7 @@ func (p *Pool) decode(ctx context.Context, msg *RawMessage) (string, string, Eve
 func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) {
 	// The pod's blocks leave the index on both paths below, so its recorded
 	// freshness goes with them: an entry left behind reports an age that only
-	// grows, for blocks scoring can no longer match.
+	// grows, for blocks the index can no longer match.
 	p.eventFreshness.Forget(podIdentifier)
 
 	if p.consumer != nil {

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 // fixedNow pins the tracker's clock so ages are exact rather than racing the
@@ -55,7 +56,7 @@ func TestEventFreshnessObserveReportsStalestPod(t *testing.T) {
 	// Outside the candidate set, so it must not raise the reported age.
 	f.Record("pod-c", now.Add(-time.Hour), trace.SpanContext{})
 
-	obs := f.Observe([]string{"pod-a", "pod-b"})
+	obs := f.Observe(sets.New("pod-a", "pod-b"))
 	assert.Equal(t, 2, obs.Known)
 	assert.Equal(t, 9*time.Second, obs.MaxAge)
 
@@ -86,7 +87,7 @@ func TestEventFreshnessObserveEmptySetReadsEveryPod(t *testing.T) {
 // scoring from reporting an age of zero for an index it never heard about.
 func TestEventFreshnessObserveSkipsUnknownPods(t *testing.T) {
 	f := NewEventFreshness(0)
-	obs := f.Observe([]string{"pod-a"})
+	obs := f.Observe(sets.New("pod-a"))
 	assert.Zero(t, obs.Known)
 	assert.Zero(t, obs.MaxAge)
 	assert.Empty(t, obs.Links)
@@ -116,7 +117,7 @@ func TestEventFreshnessForgetDropsPod(t *testing.T) {
 
 	_, known := f.AgeFor("pod-a")
 	assert.False(t, known)
-	assert.Zero(t, f.Observe([]string{"pod-a"}).Known)
+	assert.Zero(t, f.Observe(sets.New("pod-a")).Known)
 }
 
 // Only a sampled span can be linked to, so an unsampled one is not kept and
@@ -133,7 +134,7 @@ func TestEventFreshnessLinksOnlySampledSpans(t *testing.T) {
 	f.Record("pod-a", now.Add(-time.Second), unsampled)
 	f.Record("pod-b", now.Add(-time.Second), sampledSpanContext(t, 2, 2))
 
-	obs := f.Observe([]string{"pod-a", "pod-b"})
+	obs := f.Observe(sets.New("pod-a", "pod-b"))
 	assert.Equal(t, 2, obs.Known, "both pods report an age")
 	require.Len(t, obs.Links, 1, "only the sampled span is linkable")
 	assert.Equal(t, sampledSpanContext(t, 2, 2).SpanID(), obs.Links[0].SpanContext.SpanID())
@@ -144,10 +145,10 @@ func TestEventFreshnessCapsLinks(t *testing.T) {
 	f := NewEventFreshness(0)
 	fixedNow(f, now)
 
-	pods := make([]string, 0, maxFreshnessLinks+10)
+	pods := sets.New[string]()
 	for i := range maxFreshnessLinks + 10 {
 		pod := fmt.Sprintf("pod-%d", i)
-		pods = append(pods, pod)
+		pods.Insert(pod)
 		f.Record(pod, now.Add(-time.Second), sampledSpanContext(t, byte(i+1), byte(i+1)))
 	}
 
@@ -197,7 +198,7 @@ func TestEventFreshnessNilIsUsable(t *testing.T) {
 		f.Record("pod-a", time.Now(), trace.SpanContext{})
 		f.Forget("pod-a")
 	})
-	obs := f.Observe([]string{"pod-a"})
+	obs := f.Observe(sets.New("pod-a"))
 	assert.Zero(t, obs.Known)
 	assert.Empty(t, obs.Links)
 	_, known := f.AgeFor("pod-a")
@@ -219,7 +220,7 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 
 		_, known := f.AgeFor("pod-a")
 		assert.False(t, known, "a skewed batch is not an applied batch")
-		obs := f.Observe([]string{"pod-a"})
+		obs := f.Observe(sets.New("pod-a"))
 		assert.Zero(t, obs.Known, "scoring must not read an age of zero for it")
 		assert.Zero(t, obs.MaxAge)
 		assert.Empty(t, obs.Links)
@@ -236,7 +237,7 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 		require.True(t, known)
 		assert.Equal(t, 3*time.Second, age, "the last valid batch still describes the index")
 
-		obs := f.Observe([]string{"pod-a"})
+		obs := f.Observe(sets.New("pod-a"))
 		assert.Equal(t, 3*time.Second, obs.MaxAge)
 		require.Len(t, obs.Links, 1)
 		assert.Equal(t, sampledSpanContext(t, 1, 1).SpanID(), obs.Links[0].SpanContext.SpanID(),
@@ -254,7 +255,7 @@ func TestEventFreshnessIgnoresFutureTimestamps(t *testing.T) {
 		require.True(t, known, "a skewed batch must not block the batches behind it")
 		assert.Equal(t, 2*time.Second, age)
 
-		obs := f.Observe([]string{"pod-a"})
+		obs := f.Observe(sets.New("pod-a"))
 		assert.Equal(t, 1, obs.Known)
 		assert.Equal(t, 2*time.Second, obs.MaxAge, "the age is the valid batch's, not zero")
 		require.Len(t, obs.Links, 1)

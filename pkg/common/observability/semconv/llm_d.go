@@ -166,7 +166,7 @@ const (
 	LLMDKVCacheIndexEvictKeyTypeKey = attribute.Key("llm_d.kv_cache.index.evict.key_type")
 	// LLMDKVCacheIndexEvictPodEntryCountKey: KV cache index evicted pod entries count.
 	LLMDKVCacheIndexEvictPodEntryCountKey = attribute.Key("llm_d.kv_cache.index.evict.pod_entry_count")
-	// LLMDKVCacheIndexFreshnessMaxAgeSecondsKey: Age in seconds of the newest applied KV event for the least recently updated scored pod.
+	// LLMDKVCacheIndexFreshnessMaxAgeSecondsKey: Age in seconds of the newest applied KV event for the least recently updated candidate pod.
 	LLMDKVCacheIndexFreshnessMaxAgeSecondsKey = attribute.Key("llm_d.kv_cache.index.freshness.max_age_seconds")
 	// LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey: Age in seconds of the newest applied KV event for the top-scoring pod.
 	LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey = attribute.Key("llm_d.kv_cache.index.freshness.top_pod_age_seconds")
@@ -647,7 +647,7 @@ func LLMDKVCacheIndexEvictPodEntryCount(value int) attribute.KeyValue {
 	return LLMDKVCacheIndexEvictPodEntryCountKey.Int(value)
 }
 
-// LLMDKVCacheIndexFreshnessMaxAgeSeconds: Age in seconds of the newest applied KV event for the least recently updated scored pod.
+// LLMDKVCacheIndexFreshnessMaxAgeSeconds: Age in seconds of the newest applied KV event for the least recently updated candidate pod.
 func LLMDKVCacheIndexFreshnessMaxAgeSeconds(value float64) attribute.KeyValue {
 	return LLMDKVCacheIndexFreshnessMaxAgeSecondsKey.Float64(value)
 }

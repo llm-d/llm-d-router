@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -61,8 +60,9 @@ type Indexer struct {
 	// recordHits enables the contiguous-chain hit metrics, under the same
 	// option that instruments the index.
 	recordHits bool
-	// eventFreshness is written by the KV event pipeline and read by scoring.
-	// Nil leaves the freshness attributes off the scoring span.
+	// eventFreshness is written by the KV event pipeline and read when the
+	// index is matched or scored. Nil leaves the freshness attributes off
+	// both spans.
 	eventFreshness *EventFreshness
 }
 
@@ -198,15 +198,9 @@ func (k *Indexer) ScoreTokens(
 	podIdentifiers []string,
 	extraFeatures []*kvblock.BlockExtraFeatures,
 ) (map[string]float64, error) {
-	// Read freshness before the span opens: OTel takes links at span creation,
-	// so a link to the event processing that filled the index for these pods
-	// cannot be added once scoring is under way.
-	freshness := k.eventFreshness.Observe(podIdentifiers)
-
 	tracer := tracing.Tracer(TracerScope)
 	ctx, span := tracer.Start(ctx, "score_tokens",
 		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithLinks(freshness.Links...),
 	)
 	defer span.End()
 
@@ -221,18 +215,12 @@ func (k *Indexer) ScoreTokens(
 		return nil, fmt.Errorf("blockKey conversion failed: %w", err)
 	}
 
-	attrs := []attribute.KeyValue{
+	span.SetAttributes(
 		semconv.GenAIRequestModel(modelName),
 		semconv.LLMDKVCachePodCount(len(podIdentifiers)),
 		semconv.LLMDKVCacheTokenCount(len(tokens)),
 		semconv.LLMDKVCacheBlockKeysCount(len(blockKeys)),
-	}
-	// A pod that has never applied an event has no age to report, so the
-	// attribute is absent rather than zero, which would read as a fresh index.
-	if freshness.Known > 0 {
-		attrs = append(attrs, semconv.LLMDKVCacheIndexFreshnessMaxAgeSeconds(freshness.MaxAge.Seconds()))
-	}
-	span.SetAttributes(attrs...)
+	)
 
 	if len(blockKeys) == 0 {
 		traceLogger.Info("no block keys found, returning empty scores")
@@ -260,7 +248,9 @@ func (k *Indexer) ScoreTokens(
 		semconv.LLMDKVCacheBlocksFound(blocksFound),
 	)
 	// The top-scoring pod is the one whose staleness explains where the
-	// request goes, and it is only known once the pods are scored.
+	// request goes, and it is only known once the pods are scored. The age
+	// and links of the candidate set are reported by MatchBlockKeys, which
+	// every caller of the index reaches.
 	if top, ok := topScoringPod(podScores); ok {
 		if age, known := k.eventFreshness.AgeFor(top); known {
 			span.SetAttributes(semconv.LLMDKVCacheIndexFreshnessTopPodAgeSeconds(age.Seconds()))

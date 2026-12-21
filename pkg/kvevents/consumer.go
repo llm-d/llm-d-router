@@ -89,7 +89,7 @@ func (p *Pool) ProcessEvents(ctx context.Context, source EventSource, batch Even
 	p.processEventBatch(ctx, &batch, source.Endpoint, source.ModelName)
 	// A consumer indexes into its own index, so it records the freshness of
 	// that index rather than of the subscribing pool's. The caller's span is
-	// the one that applied the batch, which is what scoring links to.
+	// the one that applied the batch, which is what a request trace links to.
 	if !source.Replayed {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
 			p.eventFreshness.Record(source.Endpoint, eventTime, trace.SpanContextFromContext(ctx))

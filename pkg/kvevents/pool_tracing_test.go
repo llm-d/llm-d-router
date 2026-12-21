@@ -30,6 +30,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
@@ -439,7 +440,7 @@ func TestIndexConsumer_LinksCallerSpan(t *testing.T) {
 	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
 	caller.End()
 
-	obs := freshness.Observe([]string{"pod-a"})
+	obs := freshness.Observe(sets.New("pod-a"))
 	assert.Equal(t, 1, obs.Known)
 	require.Len(t, obs.Links, 1)
 	assert.Equal(t, caller.SpanContext().SpanID(), obs.Links[0].SpanContext.SpanID())
@@ -459,7 +460,7 @@ func TestProcessRawMessage_RecordsFreshnessSpanContext(t *testing.T) {
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
 
 	process := findEventSpan(t, recorder, "events_process")
-	obs := freshness.Observe([]string{"pod-a"})
+	obs := freshness.Observe(sets.New("pod-a"))
 	assert.Equal(t, 1, obs.Known)
 	require.Len(t, obs.Links, 1)
 	assert.Equal(t, process.SpanContext().SpanID(), obs.Links[0].SpanContext.SpanID())

@@ -462,7 +462,7 @@ groups:
           go.name: LLMDKVCacheIndexEvictPodEntryCount
       - id: llm_d.kv_cache.index.freshness.max_age_seconds
         type: double
-        brief: "Age in seconds of the newest applied KV event for the least recently updated scored pod."
+        brief: "Age in seconds of the newest applied KV event for the least recently updated candidate pod."
         stability: development
         annotations:
           go.name: LLMDKVCacheIndexFreshnessMaxAgeSeconds

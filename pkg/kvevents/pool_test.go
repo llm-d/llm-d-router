@@ -33,6 +33,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -3931,7 +3932,7 @@ func TestProcessRawMessage_RecordsFreshnessWithoutTracing(t *testing.T) {
 
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
 
-	obs := freshness.Observe([]string{"pod-a"})
+	obs := freshness.Observe(sets.New("pod-a"))
 	require.Equal(t, 1, obs.Known)
 	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
 	assert.Empty(t, obs.Links, "no span to link to with event tracing off")
@@ -3952,12 +3953,12 @@ func TestProcessRawMessage_FutureTimestampRecordsNoFreshness(t *testing.T) {
 
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
 	t.Cleanup(func() { metrics.CleanupSubscriber("ns/pod-a") })
-	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known, "a skewed batch reports no age")
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known, "a skewed batch reports no age")
 
 	adapter.timestamp = float64(time.Now().Add(-2*time.Second).UnixNano()) / 1e9
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
 
-	obs := freshness.Observe([]string{"pod-a"})
+	obs := freshness.Observe(sets.New("pod-a"))
 	require.Equal(t, 1, obs.Known)
 	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
 }
@@ -3978,14 +3979,14 @@ func TestIndexConsumer_FutureTimestampRecordsNoFreshness(t *testing.T) {
 		Timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9,
 		Events:    events,
 	}))
-	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known, "a skewed batch reports no age")
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known, "a skewed batch reports no age")
 
 	require.NoError(t, consumer.ProcessEvents(ctx, source, EventBatch{
 		Timestamp: float64(time.Now().Add(-2*time.Second).UnixNano()) / 1e9,
 		Events:    events,
 	}))
 
-	obs := freshness.Observe([]string{"pod-a"})
+	obs := freshness.Observe(sets.New("pod-a"))
 	require.Equal(t, 1, obs.Known)
 	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
 }
@@ -4046,7 +4047,7 @@ func TestProcessRawMessage_ReplayedBatchRecordsNoFreshness(t *testing.T) {
 
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
 
-	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }
 
 // A kv-events source subscribes with its own pool and hands each batch to the
@@ -4067,7 +4068,7 @@ func TestIndexConsumer_RecordsFreshness(t *testing.T) {
 	}
 	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
 
-	obs := freshness.Observe([]string{"pod-a"})
+	obs := freshness.Observe(sets.New("pod-a"))
 	require.Equal(t, 1, obs.Known)
 	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
 }
@@ -4089,7 +4090,7 @@ func TestIndexConsumer_ReplayedBatchRecordsNoFreshness(t *testing.T) {
 	}
 	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
 
-	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }
 
 // The pod's blocks leave the index when it is cleared, so an entry left
@@ -4103,8 +4104,8 @@ func TestClearPod_ForgetsFreshness(t *testing.T) {
 	pool.SetEventFreshness(freshness)
 
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	require.Equal(t, 1, freshness.Observe([]string{"pod-a"}).Known)
+	require.Equal(t, 1, freshness.Observe(sets.New("pod-a")).Known)
 
 	pool.clearPod(ctx, "pod-a", true)
-	assert.Zero(t, freshness.Observe([]string{"pod-a"}).Known)
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }

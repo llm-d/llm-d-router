@@ -1552,16 +1552,19 @@ that this router version ignores.
 #### Explaining a routing decision from a trace
 
 `llm_d_epp_kv_cache_events_processing_lag_seconds` reports how far behind the index runs across all
-pods. To see what the index looked like for one request, the `score_tokens` span carries
+pods. To see what the index looked like for one request, the `match_block_keys` span carries
 `llm_d.kv_cache.index.freshness.max_age_seconds`, the age of the newest applied event for the
-stalest pod it scored, and `llm_d.kv_cache.index.freshness.top_pod_age_seconds` for the pod that
-scored highest. Both are absent when no scored pod has applied an event, which is the state of a
-router whose engines have not published yet; an age of zero would instead read as a current index.
-A batch stamped ahead of the router's clock does not count as applied for either attribute, on the
-same terms as for the lag histogram above. These need neither event tracing nor `enableMetrics`.
+stalest pod it was asked to match. Every caller reaches the index through that span, including the
+EPP request path, which matches block keys without scoring tokens. A `score_tokens` call adds
+`llm_d.kv_cache.index.freshness.top_pod_age_seconds` for the pod that scored highest, which is
+known only once the scores are in. Either is absent when the pods it covers have applied no event,
+which is the state of a router whose engines have not published yet; an age of zero would instead
+read as a current index. A batch stamped ahead of the router's clock does not count as applied for
+either attribute, on the same terms as for the lag histogram above. These need neither event
+tracing nor `enableMetrics`.
 
-With event tracing on (`kvEventsConfig.tracing`), `score_tokens` also links to the `events_process`
-spans that last updated the pods it scored, and those spans carry
+With event tracing on (`kvEventsConfig.tracing`), `match_block_keys` also links to the
+`events_process` spans that last updated the pods it matched against, and those spans carry
 `llm_d.kv_cache.events.apply_lag_seconds`. KV events are not owned by one request, so the relation
 is a span link rather than a parent: following it from a request trace in Jaeger or Tempo reaches
 the batch that filled the index for that decision. Links are capped per span, and a pod's entry is
