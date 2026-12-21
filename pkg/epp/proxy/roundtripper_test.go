@@ -720,12 +720,14 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 		name          string
 		size          int
 		maxBodySize   int
-		unknownLength bool
+		contentLength int64
 		wantCap       int
 	}{
-		{name: "declared_length", size: 3 << 20, wantCap: 3 << 20},
-		{name: "unknown_length_fills_buffer", size: 2 << 20, unknownLength: true, wantCap: 2 << 20},
-		{name: "unknown_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, unknownLength: true, wantCap: 3<<20 + 1},
+		{name: "declared_length", size: 3 << 20, contentLength: 3 << 20, wantCap: 3 << 20},
+		{name: "unknown_length_fills_buffer", size: 2 << 20, contentLength: -1, wantCap: 2 << 20},
+		{name: "unknown_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, contentLength: -1, wantCap: 3<<20 + 1},
+		{name: "zero_length_fills_buffer", size: 2 << 20, contentLength: 0, wantCap: 2 << 20},
+		{name: "zero_length_at_size_limit", size: 3 << 20, maxBodySize: 3 << 20, contentLength: 0, wantCap: 3<<20 + 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -735,10 +737,7 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 			for i := range data {
 				data[i] = byte(i % 251)
 			}
-			req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.size)}
-			if tc.unknownLength {
-				req.ContentLength = -1
-			}
+			req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: tc.contentLength}
 
 			r := readBody(t.Context(), eng, req)
 			require.NoError(t, r.engineErr)
@@ -749,6 +748,53 @@ func TestReadBody_BufferCapacity(t *testing.T) {
 			assert.Equal(t, tc.wantCap, cap(r.body))
 		})
 	}
+}
+
+type singleReadEOFBody struct {
+	data []byte
+	done bool
+}
+
+func (b *singleReadEOFBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	b.done = true
+	return copy(p, b.data), io.EOF
+}
+
+func (*singleReadEOFBody) Close() error { return nil }
+
+func TestReadBody_LazyProbeAllocation(t *testing.T) {
+	eng := engine.NewWithDependencies(engine.Dependencies{})
+	data := bytes.Repeat([]byte("x"), 4<<10)
+	body := &singleReadEOFBody{data: data}
+	req := http.Request{Body: body, ContentLength: int64(len(data))}
+	ctx := t.Context()
+
+	var got bodyRead
+	allocs := testing.AllocsPerRun(100, func() {
+		body.done = false
+		got = readBody(ctx, eng, &req)
+	})
+	require.NoError(t, got.engineErr)
+	require.NoError(t, got.readErr)
+	require.Len(t, got.body, len(data))
+	assert.Equal(t, 1.0, allocs)
+
+	// Three probe reads (at 0, readChunk, and 2*readChunk) share one 1-byte
+	// slice alongside the readChunk and 2*readChunk buffer allocations.
+	chunked := bytes.Repeat([]byte("x"), 2*readChunk)
+	br := bytes.NewReader(chunked)
+	chunkReq := http.Request{Body: io.NopCloser(br), ContentLength: -1}
+	reuseAllocs := testing.AllocsPerRun(100, func() {
+		br.Reset(chunked)
+		got = readBody(ctx, eng, &chunkReq)
+	})
+	require.NoError(t, got.engineErr)
+	require.NoError(t, got.readErr)
+	require.Len(t, got.body, len(chunked))
+	assert.Equal(t, 3.0, reuseAllocs)
 }
 
 func TestReadBody_DeclaredLengthOverSizeLimit(t *testing.T) {
