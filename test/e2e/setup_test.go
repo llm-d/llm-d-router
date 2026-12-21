@@ -175,6 +175,26 @@ func createModelServersDecodeDPSinglePort() []string {
 	})
 }
 
+// createModelServersPDPrefillDPSinglePort creates one decode pod and one
+// prefill pod whose model server serves two data-parallel ranks on one port,
+// annotated so that the EPP splits the prefill pod into two rank endpoints.
+func createModelServersPDPrefillDPSinglePort() {
+	createModelServersFromKustomize(pdDisaggDir, map[string]string{
+		"${KV_CACHE_ENABLED}":     "false",
+		"${CONNECTOR_TYPE}":       constants.KVConnectorNIXLV2,
+		"${VLLM_REPLICA_COUNT_D}": "1",
+		"${VLLM_REPLICA_COUNT_P}": "1",
+		"${VLLM_EXTRA_ARGS_P}": testutils.VLLMExtraArgs("--data-parallel-size=2",
+			"--data-parallel-single-port", testutils.VLLMStrictArg),
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() != "Deployment" || obj.GetName() != "vllm-p" {
+			return
+		}
+		gomega.Expect(unstructured.SetNestedField(obj.Object, "2", "spec", "template", "metadata", "annotations",
+			fwkdl.DataParallelSizeLocalAnnotation)).To(gomega.Succeed())
+	})
+}
+
 func createModelServersPDWithConnector(prefillReplicas, decodeReplicas int, connector string) {
 	createModelServersFromKustomize(pdDisaggDir, map[string]string{
 		"${KV_CACHE_ENABLED}":     "false",

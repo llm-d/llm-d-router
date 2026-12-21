@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -978,6 +979,42 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 				}
 			}
 			gomega.Expect(otherRank).ShouldNot(gomega.Equal(rank))
+		})
+	}))
+
+	ginkgo.When("Running prefill data-parallel ranks behind one port", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("should send each prefill to the rank the EPP picked", func() {
+			createModelServersPDPrefillDPSinglePort()
+
+			standalone.Create(standaloneConfig(), pdConfig, 1, 8000)
+			nsName := getNamespace()
+
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
+			gomega.Expect(prefillPods).Should(gomega.HaveLen(1))
+			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
+
+			// The second prompt extends the first, so the prefix cache sends its
+			// prefill to the rank endpoint that ran the first prefill, and its
+			// uncached tail is long enough to need a prefill. The first prompt
+			// spans more than one prefix-cache block of 64 tokens. The model
+			// server sends a request without a rank header to its ranks in turn,
+			// so both prefills reach one rank only when the sidecar forwards the
+			// rank the EPP picked.
+			firstPrompt := strings.Repeat(simplePrompt+" ", 3)
+			_, podHdr, _ := runCompletion(firstPrompt, simModelName)
+			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+			_, podHdr, _ = runCompletion(firstPrompt+extraPrompt+" "+extraPrompt, simModelName)
+			gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				counts := metrics.GetPodRequestCountByRank(testConfig, nsName, prefillPods[0], "engine")
+				total := 0
+				for _, count := range counts {
+					total += count
+				}
+				g.Expect(total).To(gomega.Equal(2))
+				g.Expect(counts).To(gomega.ContainElement(2))
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Succeed())
 		})
 	}))
 })
