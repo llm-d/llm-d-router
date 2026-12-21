@@ -864,5 +864,41 @@ func TestDrainPlugins(t *testing.T) {
 	handle := fwkplugin.NewEppHandle(t.Context(), nil)
 	handle.AddPlugin("fake-drainer", drainer)
 	(&Runner{PluginHandle: handle}).drainPlugins()
-	require.True(t, drainer.drained.Load(), "drainPlugins must call StartDrain on fwkdl.Drainer plugins")
+	require.True(t, drainer.drained.Load(), "drainPlugins must call StartDrain on fwkplugin.Drainer plugins")
+}
+
+func TestRunWithFileDiscoveryDrainsPlugins(t *testing.T) {
+	var saturated atomic.Bool
+	modelServer, scrapes := newDrainTestBackend(t, &saturated)
+	discoveryPlugin, discoveryConfig := drainTestFileDiscoveryConfig(t, modelServer)
+	opts := newDrainTestOptions(modelServer)
+	opts.ConfigText = fmt.Sprintf(`apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+%s- type: random-picker
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: random-picker
+dataLayer:
+%s`, discoveryPlugin, discoveryConfig)
+
+	ctx, sigterm := context.WithCancel(t.Context())
+	defer sigterm()
+	listener, err := fwknet.ReserveListener()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	r, done := startFileDiscoveryDrainTest(ctx, t, opts, listener)
+	require.Eventually(t, func() bool {
+		return scrapes.Load() >= 2
+	}, time.Second, opts.RefreshMetricsInterval)
+	drainer := &fakeDrainerPlugin{}
+	r.PluginHandle.AddPlugin("fake-drainer", drainer)
+	require.False(t, drainer.drained.Load())
+
+	sigterm()
+	require.Eventually(t, drainer.drained.Load, time.Second, 10*time.Millisecond,
+		"runWithFileDiscovery must call StartDrain on fwkplugin.Drainer plugins on SIGTERM")
+	require.NoError(t, <-done)
 }

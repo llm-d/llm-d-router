@@ -121,4 +121,11 @@ func TestActiveReplicasExcludesDrainingPeer(t *testing.T) {
 	require.Empty(t, syncer.SetBatch(ctx, batchIntSpec(), []string{testEndpointID}, time.Second))
 	count, _ = syncer.ActiveReplicas()
 	require.Equal(t, 1, count, "a peer draining via SetBatch is also excluded")
+
+	// Verify delete removes both the replica's value field and its draining marker.
+	hashKey := peer.hashKey(testStateKey, testEndpointID)
+	require.NotEmpty(t, server.HGet(hashKey, drainingPrefix+"epp-b"))
+	require.NoError(t, peer.delete(ctx, testStateKey, testEndpointID))
+	require.Empty(t, server.HGet(hashKey, "epp-b"))
+	require.Empty(t, server.HGet(hashKey, drainingPrefix+"epp-b"), "delete must remove the draining marker")
 }

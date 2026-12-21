@@ -54,7 +54,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -248,14 +247,14 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
 }
 
-// drainPlugins tells every plugin that implements fwkdl.Drainer that this
+// drainPlugins tells every plugin that implements fwkplugin.Drainer that this
 // replica stopped taking new requests.
 func (r *Runner) drainPlugins() {
 	if r.PluginHandle == nil {
 		return
 	}
 	for _, p := range r.PluginHandle.GetAllPlugins() {
-		if d, ok := p.(fwkdl.Drainer); ok {
+		if d, ok := p.(fwkplugin.Drainer); ok {
 			d.StartDrain()
 		}
 	}
@@ -737,6 +736,8 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 		return err
 	}
 	r.syncFromEngine(eng, nil)
+	stop := context.AfterFunc(ctx, r.drainPlugins)
+	defer stop()
 	ds := eng.Datastore()
 	disc := eng.EndpointDiscovery()
 	gknn := eng.GKNN()

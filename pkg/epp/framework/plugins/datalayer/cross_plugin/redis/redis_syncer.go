@@ -60,7 +60,7 @@ var _ fwkdl.CrossReplicaSyncer = (*RedisSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*RedisSyncer)(nil)
 var _ fwkdl.CrossReplicaPeerReader = (*RedisSyncer)(nil)
 var _ fwkdl.ReplicaCounter = (*RedisSyncer)(nil)
-var _ fwkdl.Drainer = (*RedisSyncer)(nil)
+var _ fwkplugin.Drainer = (*RedisSyncer)(nil)
 
 type redisConfig struct {
 	Address         string `json:"address"`
@@ -301,7 +301,7 @@ func (s *RedisSyncer) drainCommands(ctx context.Context, pipe goredis.Pipeliner,
 	}
 }
 
-// StartDrain implements fwkdl.Drainer.
+// StartDrain implements fwkplugin.Drainer.
 func (s *RedisSyncer) StartDrain() { s.draining.Store(true) }
 
 func (s *RedisSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) error {

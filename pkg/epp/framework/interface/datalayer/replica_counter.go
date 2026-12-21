@@ -29,11 +29,3 @@ type ReplicaCounter interface {
 	// has published a draining marker is not counted.
 	ActiveReplicas() (count int, ok bool)
 }
-
-// Drainer is an optional interface for a plugin that changes behavior once the
-// replica starts draining on SIGTERM. The replica keeps serving its in-flight
-// requests but takes no new ones, so a syncer stops reporting it as live to
-// peers.
-type Drainer interface {
-	StartDrain()
-}
