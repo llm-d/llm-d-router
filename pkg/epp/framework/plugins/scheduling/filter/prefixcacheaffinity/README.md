@@ -54,7 +54,8 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 
 ## Behavior
 
-- Keep only endpoints with prefix cache score >= `affinityThreshold`
+- Keep only endpoints with prefix cache score >= `affinityThreshold`. The score is the share of the
+  prompt's blocks cached on the endpoint, counted without device-tier weights
 - If no endpoints pass, all are kept (no-op)
 - With probability `explorationProbability` (default 0, disabled), skip the gate entirely for exploration
 - TTFT load gate: if best sticky endpoint's TTFT exceeds best eligible non-sticky by more than
@@ -140,7 +141,7 @@ documents the strategy and its calibration.
 | ----------- | ------ | ---------- | --------- | ------------- |
 | `affinityThreshold` | `float64` | No | `0.80` | Prefix cache score threshold for stickiness |
 | `explorationProbability` | `float64` | No | `0` | Probability of skipping the gate |
-| `maxTTFTPenaltyMs` | `float64` | No | `18000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
+| `maxTTFTPenaltyMs` | `float64` | No | `5000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
 | `prefixMatchInfoProducerName` | `string` | No | (empty) | Name of the prefix cache producer to read `PrefixCacheMatchInfo` from; empty reads `approx-prefix-cache-producer` |
@@ -165,6 +166,18 @@ request's uncached tokens on that endpoint, so the non-sticky endpoint's estimat
 contains that extra prefill. A `backlog`-tuned `maxTTFTPenaltyMs` under `full` might break
 stickiness later than intended. With `full`, set `maxTTFTPenaltyMs` lower than a
 `backlog`-tuned value.
+
+For shared-prefix workloads whose match ratios fall below `0.80` (for example, `0.50` to
+`0.75`), setting `affinityThreshold` in the `0.50` to `0.60` range can raise cache hit rates
+and lower TTFT when the pool has KV cache headroom and the TTFT load gate is calibrated
+(`peakPrefillThroughput` measured for the target model, GPU, and serving stack, paired with a
+matching `maxTTFTPenaltyMs`). Multi-turn pools running near KV cache saturation evict earlier
+prefixes across turns and see little gain until KV cache headroom is available. Without a
+calibrated load gate, a lower `affinityThreshold` marks more requests sticky and can pin
+bursts to one endpoint before `load_override` triggers. The default `affinityThreshold` stays
+`0.80` while `5000` ms is verified on dedicated GPUs against the outage and hotspot scenarios
+from [#4042](https://github.com/llm-d/llm-d-router/issues/4042)
+([#5603](https://github.com/llm-d/llm-d-router/issues/5603)).
 
 ## Dependencies
 

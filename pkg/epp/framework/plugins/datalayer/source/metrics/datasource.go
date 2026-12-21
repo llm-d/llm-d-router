@@ -191,9 +191,17 @@ func defaultDataSourceConfigParams() *metricsDatasourceParams {
 	}
 }
 
+var parserReaders = sync.Pool{New: func() any { return bufio.NewReader(nil) }}
+
 func parseMetrics(data io.Reader) (PrometheusMetricMap, error) {
+	br := parserReaders.Get().(*bufio.Reader)
+	br.Reset(data)
+	defer func() {
+		br.Reset(nil)
+		parserReaders.Put(br)
+	}()
 	parser := expfmt.NewTextParser(model.LegacyValidation)
-	return parser.TextToMetricFamilies(data)
+	return parser.TextToMetricFamilies(br)
 }
 
 // FamilyReader is implemented by extractors that can name the metric families they read.

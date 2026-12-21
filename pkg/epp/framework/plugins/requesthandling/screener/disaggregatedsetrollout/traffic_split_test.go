@@ -76,6 +76,16 @@ func TestApplyTrafficSplit(t *testing.T) {
 			map[string]float64{"a": 0.95, "b": 0.05, "c": 0}},
 		{"two_revisions_of_one_class_split_by_pod_share", map[string]float64{"a": 0.5, "b": 0.3, "c": 0.2}, map[string]string{"b": "canary", "c": "canary"}, split(map[string]float64{"canary": 10}),
 			map[string]float64{"a": 0.9, "b": 0.06, "c": 0.04}},
+		// Every addition order of 0.1 and three 33.3 sums to 99.99999999999999.
+		{"fractional_percents_summing_to_100_cover_all_traffic", map[string]float64{"a": 0.25, "b": 0.25, "c": 0.25, "d": 0.25},
+			map[string]string{"a": "canary", "b": "x", "c": "y", "d": "z"}, split(map[string]float64{"canary": 0.1, "x": 33.3, "y": 33.3, "z": 33.3}),
+			map[string]float64{"a": 0.001, "b": 0.333, "c": 0.333, "d": 0.333}},
+		{"fractional_percents_summing_to_100_leave_unlisted_at_0", map[string]float64{"u": 0.2, "a": 0.2, "b": 0.2, "c": 0.2, "d": 0.2},
+			map[string]string{"a": "canary", "b": "x", "c": "y", "d": "z"}, split(map[string]float64{"canary": 0.1, "x": 33.3, "y": 33.3, "z": 33.3}),
+			map[string]float64{"u": 0, "a": 0.001, "b": 0.333, "c": 0.333, "d": 0.333}},
+		{"fractional_percents_short_of_100_keep_the_gap", map[string]float64{"a": 0.25, "b": 0.25, "c": 0.25, "d": 0.25},
+			map[string]string{"a": "canary", "b": "x", "c": "y", "d": "z"}, split(map[string]float64{"canary": 0.1, "x": 33.3, "y": 33.3, "z": 33.2}),
+			map[string]float64{"a": 0, "b": 0, "c": 0, "d": 0}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -101,6 +111,7 @@ func TestValidate_TrafficSplit(t *testing.T) {
 		"within [0, 100]": {LabelKey: testClassLabel, Percent: map[string]float64{"canary": 101}},
 		"more than 100":   {LabelKey: testClassLabel, Percent: map[string]float64{"a": 60, "b": 50}},
 		"must be within":  {LabelKey: testClassLabel, Percent: map[string]float64{"canary": -1}},
+		"to 100.000001":   {LabelKey: testClassLabel, Percent: map[string]float64{"a": 50, "b": 50.000001}},
 	}
 	for want, split := range bad {
 		cfg := validConfig()
@@ -115,6 +126,11 @@ func TestValidate_TrafficSplit(t *testing.T) {
 	ok := splitConfig(map[string]float64{"canary": 5})
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid split rejected: %v", err)
+	}
+	// Every addition order of 0.4 and three 33.2 sums to 100.00000000000001.
+	ok = splitConfig(map[string]float64{"canary": 0.4, "a": 33.2, "b": 33.2, "c": 33.2})
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("split summing to 100 rejected: %v", err)
 	}
 }
 
@@ -621,6 +637,44 @@ func TestScreenerTrafficSplitWithCoordination(t *testing.T) {
 	}
 }
 
+// TestScreenerTrafficSplitFractionalPercentsSummingTo100 lists every class with
+// takeOver off, so a false gap would leave no endpoint.
+func TestScreenerTrafficSplitFractionalPercentsSummingTo100(t *testing.T) {
+	tests := []struct {
+		name              string
+		localCoordination bool
+		wantSyncerCalls   int
+	}{
+		{"shared_coordination", false, 1},
+		{"local_coordination", true, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Every addition order of 0.1 and three 33.3 sums to 99.99999999999999.
+			config := splitConfig(map[string]float64{"canary": 0.1, "a": 33.3, "b": 33.3, "c": 33.3})
+			config.RevisionGating.LocalCoordination = test.localCoordination
+			screener := newTestScreener(config)
+			classes := []string{"canary", "a", "b", "c"}
+			candidates := make([]fwksched.Endpoint, 0, len(classes))
+			for _, class := range classes {
+				for _, role := range []string{"prefill", "decode"} {
+					seedPods(t, screener, classPod(class+"-"+role, class+"-rev", role, class))
+				}
+				candidates = append(candidates, endpoint(class, revLabels(class+"-rev")))
+			}
+			syncer := &decisionSyncer{actual: "a-rev"}
+			screener.handle.SetCrossReplicaSyncer(syncer)
+			request := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RequestIDHeaderKey: "r1"}}
+			if got := screenCandidates(t, screener, request, candidates); len(got) == 0 {
+				t.Fatal("want an endpoint, got none")
+			}
+			if syncer.calls != test.wantSyncerCalls {
+				t.Fatalf("GetOrSet calls %d, want %d", syncer.calls, test.wantSyncerCalls)
+			}
+		})
+	}
+}
+
 // TestScreenerRouteSkipsRevisionMissingFromEndpoints keeps a routed request
 // served while one revision of its class is tracked but absent from the
 // request's endpoints, as during a rollout or discovery lag.
@@ -646,5 +700,15 @@ func TestApplyTrafficSplitPercentsSummingTo100AreExact(t *testing.T) {
 		if got := applyTrafficSplit(shares, classes, split)["u"]; got != 0 {
 			t.Fatalf("unlisted share = %v, want exactly 0", got)
 		}
+	}
+}
+
+// A routed request can arrive before the first Pod notification, at startup
+// or while the scope has no Pods.
+func TestScreenerRoutedRequestBeforeFirstPodNotification(t *testing.T) {
+	screener := newTestScreener(routesConfig(nil, TrafficRoute{To: "canary", Values: []string{"team-a"}}))
+	request := &fwksched.InferenceRequest{Headers: map[string]string{metadata.FlowFairnessIDKey: "team-a"}}
+	if got := screenCandidates(t, screener, request, splitCandidates(4, 2)); len(got) != 0 {
+		t.Fatalf("got %d endpoints before any Pod is known, want none", len(got))
 	}
 }

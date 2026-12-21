@@ -259,6 +259,10 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Comma-separated W3C Baggage keys to record as attributes on the request span, each named after its key. "+
 			"Baggage is set by the client, so list only keys that are safe to export. Empty records none.")
 	fs.BoolVar(&opts.EnableToolCallingTelemetry, "enable-tool-calling-telemetry", opts.EnableToolCallingTelemetry, "Enable tool-calling request and response telemetry.")
+	fs.BoolVar(&opts.EnableRequestIDResponseHeader, "enable-request-id-response-header", opts.EnableRequestIDResponseHeader,
+		"Return the resolved x-request-id to the client, so a reported request can be found in the EPP logs and traces.")
+	fs.BoolVar(&opts.EnableTraceparentResponseHeader, "enable-traceparent-response-header", opts.EnableTraceparentResponseHeader,
+		"Return the request span's W3C traceparent to the client. This exposes trace IDs outside the cluster.")
 	fs.BoolVar(&opts.HealthChecking, "health-checking", opts.HealthChecking, "Enables health checking.")
 	fs.Uint16Var(&opts.MetricsPort, "metrics-port", opts.MetricsPort, "The metrics port exposed by EPP.")
 	fs.StringVar(&opts.MetricsBindAddress, "metrics-bind-address", opts.MetricsBindAddress,

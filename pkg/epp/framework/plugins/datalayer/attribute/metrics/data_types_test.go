@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
@@ -75,6 +76,89 @@ func TestResolveConfiguredKey(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+type countingPeekAttrs struct {
+	fwkdl.AttributeMap
+	peeks int
+	gets  int
+}
+
+func (a *countingPeekAttrs) Get(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	a.gets++
+	return a.AttributeMap.Get(key)
+}
+
+func (a *countingPeekAttrs) Peek(key plugin.DataKey) (fwkdl.Cloneable, bool) {
+	a.peeks++
+	type peeker interface {
+		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	return a.AttributeMap.(peeker).Peek(key)
+}
+
+type nonScalarAttr struct{}
+
+func (a nonScalarAttr) Clone() fwkdl.Cloneable { return a }
+
+func TestReadScalarMetricValue_PeekAndFallback(t *testing.T) {
+	t.Parallel()
+
+	key := ScalarMetricDataKey("queue_depth")
+	for _, tc := range []struct {
+		name      string
+		getOnly   bool
+		wantPeeks int
+		wantGets  int
+	}{
+		{name: "peek_supported", wantPeeks: 1},
+		{name: "get_fallback", getOnly: true, wantGets: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			base := fwkdl.NewAttributes()
+			base.Put(key, ScalarMetricValue(42.5))
+			counting := &countingPeekAttrs{AttributeMap: base}
+
+			var attrs fwkdl.AttributeMap = counting
+			if tc.getOnly {
+				type getOnlyAttrs struct{ fwkdl.AttributeMap }
+				attrs = &getOnlyAttrs{counting}
+			}
+
+			got, ok := ReadScalarMetricValue(attrs, key)
+			require.True(t, ok)
+			assert.Equal(t, ScalarMetricValue(42.5), got)
+			assert.Equal(t, tc.wantPeeks, counting.peeks)
+			assert.Equal(t, tc.wantGets, counting.gets)
+		})
+	}
+}
+
+func TestReadScalarMetricValue_AbsentAndWrongType(t *testing.T) {
+	t.Parallel()
+
+	key := ScalarMetricDataKey("queue_depth")
+	for _, tc := range []struct {
+		name  string
+		value fwkdl.Cloneable
+	}{
+		{name: "missing_key"},
+		{name: "wrong_type", value: nonScalarAttr{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			attrs := fwkdl.NewAttributes()
+			if tc.value != nil {
+				attrs.Put(key, tc.value)
+			}
+			got, ok := ReadScalarMetricValue(attrs, key)
+			assert.False(t, ok)
+			assert.Zero(t, got)
 		})
 	}
 }

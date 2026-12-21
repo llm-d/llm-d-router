@@ -369,7 +369,7 @@
     "governance_and_compatibility_policy#plugin-alpha-beta-and-stable-graduation-and-frozen-v1-fixtures": {
       "applies_to": [
         "pkg/epp/framework/plugins/**",
-        "test/testdata/plugins/stable/**"
+        "test/testdata/plugins/**"
       ],
       "consequence": "Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.",
       "observed_prs": 18,

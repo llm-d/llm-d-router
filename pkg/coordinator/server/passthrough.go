@@ -136,7 +136,8 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if isGRPCRequest(r) {
+	isGRPC := isGRPCRequest(r)
+	if isGRPC {
 		if !h.grpcMethods.Allows(r.URL.EscapedPath()) {
 			logger.V(logutil.DEFAULT).Info("rejected gRPC method outside the allowlist")
 			grpcframe.WriteError(w, codes.PermissionDenied, "gRPC method is not allowed")
@@ -150,6 +151,15 @@ func (h *passthroughHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBodySize*config.BytesPerMB)
 
 	proxy := newPassthroughProxy(logger, h.gatewayURL, h.transport, requestID, r.URL.Path, h.markUnsanitizedBody)
+	if isGRPC {
+		// Reset FlushInterval to 0 for gRPC so ReverseProxy does not flush the
+		// header block of a trailers-only response (ContentLength == 0) before
+		// END_STREAM. ReverseProxy still flushes immediately when ContentLength
+		// is -1, which covers gRPC streams. A gRPC response with a declared
+		// Content-Length is not flushed per write; gRPC servers do not send one
+		// on streams.
+		proxy.FlushInterval = 0
+	}
 	proxy.ServeHTTP(w, r) //#nosec G704 -- h.gatewayURL is operator-configured, never request-derived
 }
 

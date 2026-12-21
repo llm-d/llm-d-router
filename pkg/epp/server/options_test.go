@@ -167,6 +167,22 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	require.True(t, opts.EnableToolCallingTelemetry)
 }
 
+// The request ID returns to the client unless an operator turns it off, and the
+// trace context only when one turns it on.
+func TestCorrelationResponseHeaderOptions(t *testing.T) {
+	opts := NewOptions()
+	require.True(t, opts.EnableRequestIDResponseHeader)
+	require.False(t, opts.EnableTraceparentResponseHeader)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{
+		"--enable-request-id-response-header=false",
+		"--enable-traceparent-response-header",
+	}))
+	require.False(t, opts.EnableRequestIDResponseHeader)
+	require.True(t, opts.EnableTraceparentResponseHeader)
+}
+
 func TestTraceBaggageKeysOption(t *testing.T) {
 	opts := NewOptions()
 	require.Empty(t, opts.TraceBaggageKeys)

@@ -125,10 +125,10 @@ When adding, renaming, or removing CLI flags, config API versions, fields, plugi
 
 ### Plugin Alpha, Beta, and Stable graduation and frozen v1 fixtures
 
-When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/stable/v1/`: register new plugins at `Alpha`, keep Alpha/unsettled fields out of `apix/config/v1/`, keep two minor versions at `Beta` (defer no-op params), promote replacements to `Beta` before switching defaults, and freeze `Stable` fixtures.
+When registering plugins, changing params, or editing `apix/config/v1/` or `test/testdata/plugins/`: start plugins at `Alpha`, keep unsettled fields out of `apix/config/v1/`, hold `Beta` for two minors (defer no-op params), promote replacements before switching defaults, and freeze `Stable` fixtures. Require [graduation artifacts](review/decisions/plugin_graduation_tiers.md) in `test/testdata/plugins/beta_maturity.yaml` for non-grandfathered `Beta` registrations (including direct-to-`Beta` parsers) and regression-free micro-benchmarks on plugin edits.
 
 - **Why it matters:** Putting Alpha fields in apix/config/v1/ or shipping no-op params on Beta plugins creates premature N+2 lock-in, and demanding Alpha for sibling parsers causes false-positive review friction.
-- **Reviewers accept:** Registering parameterless or sibling model-server parsers at `Beta` when they parallel `Beta` parsers or default charts wire them ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
+- **Reviewers accept:** Parameterless or sibling parsers registered directly at `Beta` matching `Beta` parsers or default charts (still requires `beta_maturity.yaml`) ([#3904](https://github.com/llm-d/llm-d-router/pull/3904#discussion_r4486242071), [#4008](https://github.com/llm-d/llm-d-router/pull/4008#discussion_r4500491355)).
 - **Settled decision:** [Plugin graduation path across Alpha, Beta, and Stable tiers](review/decisions/plugin_graduation_tiers.md).
 - **Examples:** Observed in 18 PRs: [#4298](https://github.com/llm-d/llm-d-router/pull/4298#discussion_r4785852877), [#2059](https://github.com/llm-d/llm-d-router/issues/2059#issuecomment-7336991308), [#905](https://github.com/llm-d/llm-d-router/pull/905#issuecomment-4351689606)
 

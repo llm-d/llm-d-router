@@ -1335,10 +1335,10 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		if u, ok := err.(interface{ Unwrap() []error }); ok && len(u.Unwrap()) == 1 {
 			var e errcommon.Error
 			if errors.As(err, &e) {
-				return reqCtx, e
+				return reqCtx, d.withImmediateResponseHeaders(ctx, reqCtx, e)
 			}
 		}
-		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: err.Error()}
+		return reqCtx, d.withImmediateResponseHeaders(ctx, reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: err.Error()})
 	}
 
 	if primaryRankByHeader {
@@ -1375,15 +1375,16 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 	if routing.IsConditionalDecode(reqCtx.SchedulingRequest.Headers) {
 		decision, handled := reqCtx.SchedulingRequest.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
 		if !handled {
-			return reqCtx, errcommon.Error{
+			return reqCtx, d.withImmediateResponseHeaders(ctx, reqCtx, errcommon.Error{
 				Code: errcommon.PreconditionFailed,
 				Msg:  "conditional-decode request received but no gate plugin is configured",
-			}
+			})
 		}
 		if decision == fwkrh.ConditionalDecodeMiss {
 			// An answered request is not forwarded, so it is not tracked for eviction.
 			reqCtx.AnswerStatus = http.StatusNoContent
 			reqCtx.AnswerReason = AnswerReasonCacheMiss
+			reqCtx.AnswerHeaders = d.collectImmediateResponseHeaders(ctx, reqCtx.SchedulingRequest, reqCtx.TargetPod)
 			return reqCtx, nil
 		}
 	}
@@ -1692,6 +1693,8 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 	// their own keys count as missing in turn. The errors are returned joined.
 	// Once the request's context is done, no further producer is started.
 	var errs []error
+	logger := log.FromContext(ctx)
+	var scopeBuf datalayer.ScopeBuffer
 	markMissing := func(p fwkrh.DataProducer) {
 		for key := range p.Produces() {
 			missing[key.String()] = struct{}{}
@@ -1707,7 +1710,7 @@ func (d *Director) runDataProducers(ctx context.Context, extensionPoint string, 
 			markMissing(p)
 			continue
 		}
-		if err := dataProducerPluginsWithTimeout(ctx, extensionPoint, producerTimeout(p), []fwkrh.DataProducer{p}, request, endpoints); err != nil {
+		if err := dataProducerPluginsWithTimeout(ctx, logger, extensionPoint, producerTimeout(p), &scopeBuf, []fwkrh.DataProducer{p}, request, endpoints); err != nil {
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				break
@@ -1836,6 +1839,46 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 			loggerDebug.Info("Completed running ResponseReceived plugin successfully", "plugin", name)
 		}
 	}
+}
+
+// collectImmediateResponseHeaders invokes every ResponseHeaderProcessor that
+// opts into ImmediateResponseHeaderProcessor to stamp headers for a response
+// the EPP sends itself after scheduling picks targetEndpoint.
+func (d *Director) collectImmediateResponseHeaders(ctx context.Context, request *fwksched.InferenceRequest, targetEndpoint *fwkdl.EndpointMetadata) map[string]string {
+	if targetEndpoint == nil || len(d.requestControlPlugins.responseReceivedPlugins) == 0 {
+		return nil
+	}
+	var headers map[string]string
+	logger := log.FromContext(ctx)
+	for _, plugin := range d.requestControlPlugins.responseReceivedPlugins {
+		processor, ok := plugin.(fwkrh.ImmediateResponseHeaderProcessor)
+		if !ok {
+			continue
+		}
+		if headers == nil {
+			headers = make(map[string]string)
+		}
+		// Violations dropped: ImmediateResponseHeader has no error return.
+		scopedRequest, _ := datalayer.ScopeRequest(logger, fwkrh.ResponseReceivedExtensionPoint, plugin, request)
+		processor.ImmediateResponseHeader(ctx, scopedRequest, headers, targetEndpoint)
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
+}
+
+// withImmediateResponseHeaders merges headers stamped by opt-in
+// ImmediateResponseHeaderProcessor plugins into e without overwriting the
+// error's own headers or mutating e.Headers in place.
+func (d *Director) withImmediateResponseHeaders(ctx context.Context, reqCtx *RequestContext, e errcommon.Error) errcommon.Error {
+	stamped := d.collectImmediateResponseHeaders(ctx, reqCtx.SchedulingRequest, reqCtx.TargetPod)
+	if len(stamped) == 0 {
+		return e
+	}
+	maps.Copy(stamped, e.Headers)
+	e.Headers = stamped
+	return e
 }
 
 // releaseProducerState calls RequestAbandoned on every DataProducer and RequestHeaderProcessor

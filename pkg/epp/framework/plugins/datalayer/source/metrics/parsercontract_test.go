@@ -17,8 +17,12 @@ limitations under the License.
 package metrics
 
 import (
+	"bufio"
 	"io"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http/httptest"
 )
@@ -53,4 +57,23 @@ func TestMetricsParser_Contract(t *testing.T) {
 		[]byte(cacheConfigLines("1")),
 		[]byte(cacheConfigLines("1")),
 	)
+}
+
+func TestParseMetricsIsolatesScrapes(t *testing.T) {
+	reader := bufio.NewReader(strings.NewReader("# TYPE queue gauge\nqueue 1\n"))
+	first, err := parseMetrics(reader)
+	require.NoError(t, err)
+	reader.Reset(strings.NewReader("next input\n"))
+	_, err = parseMetrics(strings.NewReader("broken invalid\n"))
+	require.Error(t, err)
+	second, err := parseMetrics(strings.NewReader("# TYPE queue gauge\nqueue 2\n"))
+	require.NoError(t, err)
+	line, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "next input\n", line)
+	require.Len(t, second, 1)
+	require.Len(t, first["queue"].GetMetric(), 1)
+	require.Len(t, second["queue"].GetMetric(), 1)
+	require.Equal(t, 2.0, second["queue"].GetMetric()[0].GetGauge().GetValue())
+	require.Equal(t, 1.0, first["queue"].GetMetric()[0].GetGauge().GetValue())
 }

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -206,7 +207,9 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	var errs []error
 	current := ep.GetMetrics()
-	clone := current.Clone()
+	// Published maps are read-only. populateLoRAMetrics replaces both
+	// maps before writing any adapters.
+	clone := *current
 	updated := false
 	// UpdateTime and every sample this scrape observes share one timestamp.
 	scrapeTime := time.Now()
@@ -259,7 +262,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 
 	if spec := mapping.LoraRequestInfo; spec != nil { // extract LoRA-specific metrics
 		if metric := spec.getLatestMetric(families, rank); metric != nil {
-			populateLoRAMetrics(clone, metric, &errs)
+			populateLoRAMetrics(&clone, metric, &errs)
 			updated = true
 		}
 	}
@@ -277,7 +280,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			if numBlocksLabel == "" {
 				numBlocksLabel = CacheConfigNumGPUBlocksMetricName
 			}
-			populateCacheInfoMetrics(clone, metric, blockSizeLabel, numBlocksLabel, &errs)
+			populateCacheInfoMetrics(&clone, metric, blockSizeLabel, numBlocksLabel, &errs)
 			updated = true
 		}
 	}
@@ -340,8 +343,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			}
 			continue
 		}
-		slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(custom.AttributeKey))
-		slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
+		putScalarAttribute(ep, custom.AttributeKey, value)
 		samples.ObserveCustom(custom.AttributeKey, value)
 		updated = true
 	}
@@ -350,6 +352,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// nothing, so they never describe the metrics of another mapping.
 	clone.ScalarSamples = samples.Result()
 	if updated {
+		// A new observation keeps an endpoint fresh even when its values match.
 		clone.UpdateTime = scrapeTime
 		// Guarded: this runs per endpoint per scrape tick, and the logger
 		// construction, MetricNames slice, and boxed args all allocate even
@@ -358,12 +361,12 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			trace.Info("Refreshed metrics",
 				"endpoint", ep.GetMetadata().ID,
 				"metrics", mapping.MetricNames(),
-				"updated", clone,
+				"updated", &clone,
 			)
 		}
 	}
 	if updated || clone.ScalarSamples != current.ScalarSamples {
-		ep.UpdateMetrics(clone)
+		ep.UpdateMetrics(&clone)
 	}
 
 	if len(errs) != 0 {
@@ -380,8 +383,16 @@ func putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapping, key string, 
 	if mapping.hasCustomMetric(key) {
 		return
 	}
-	slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(key))
-	slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(value))
+	putScalarAttribute(ep, key, value)
+}
+
+func putScalarAttribute(ep fwkdl.Endpoint, key string, value float64) {
+	attrs := ep.GetAttributes()
+	dk := attrmetrics.ScalarMetricDataKey(key)
+	if prev, ok := attrmetrics.ReadScalarMetricValue(attrs, dk); ok && math.Float64bits(float64(prev)) == math.Float64bits(value) {
+		return
+	}
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](dk).Put(attrs, attrmetrics.ScalarMetricValue(value))
 }
 
 // getEngineTypeFromEndpoint extracts the engine type from endpoint metadata labels.

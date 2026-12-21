@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -122,13 +123,14 @@ type revisionDistribution struct {
 }
 
 var (
-	_ fwkplugin.Plugin                   = (*Screener)(nil)
-	_ fwkplugin.ConsumerPlugin           = (*Screener)(nil)
-	_ fwkrh.Screener                     = (*Screener)(nil)
-	_ fwkrh.TrustedRoutingHeaderScreener = (*Screener)(nil)
-	_ fwkrh.ResponseHeaderProcessor      = (*Screener)(nil)
-	_ fwkdl.Registrant                   = (*Screener)(nil)
-	_ fwkdl.NotificationExtractor        = (*podNotificationHandler)(nil)
+	_ fwkplugin.Plugin                       = (*Screener)(nil)
+	_ fwkplugin.ConsumerPlugin               = (*Screener)(nil)
+	_ fwkrh.Screener                         = (*Screener)(nil)
+	_ fwkrh.TrustedRoutingHeaderScreener     = (*Screener)(nil)
+	_ fwkrh.ResponseHeaderProcessor          = (*Screener)(nil)
+	_ fwkrh.ImmediateResponseHeaderProcessor = (*Screener)(nil)
+	_ fwkdl.Registrant                       = (*Screener)(nil)
+	_ fwkdl.NotificationExtractor            = (*podNotificationHandler)(nil)
 )
 
 // ConfigParser decodes the parameters for the config loader, which reads the
@@ -195,6 +197,9 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split
+	// One entry per route before the first Pod notification, so a routed
+	// request at startup finds no revision instead of an index out of range.
+	screener.distribution.routeShares = routeShares(nil, nil, screener.split)
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache
 		screener.prefixMatchDataKey = attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(screener.prefixCache.ProducerName)
@@ -251,11 +256,25 @@ func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 // ResponseHeader stamps the selected revision after the upstream endpoint
 // begins responding.
 func (c *Screener) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, endpoint *fwkdl.EndpointMetadata) {
-	if endpoint == nil || response == nil || response.Headers == nil {
+	if response == nil {
+		return
+	}
+	c.stampRevisionHeader(response.Headers, endpoint)
+}
+
+// ImmediateResponseHeader stamps the selected revision on responses the EPP
+// sends itself after scheduling picks an endpoint, such as conditional-decode
+// 204 answers and post-scheduling 412 rejections.
+func (c *Screener) ImmediateResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, headers map[string]string, endpoint *fwkdl.EndpointMetadata) {
+	c.stampRevisionHeader(headers, endpoint)
+}
+
+func (c *Screener) stampRevisionHeader(headers map[string]string, endpoint *fwkdl.EndpointMetadata) {
+	if endpoint == nil || headers == nil || c.revisionHeaderName == "" || c.revisionLabelKey == "" {
 		return
 	}
 	if revision := endpoint.Labels[c.revisionLabelKey]; revision != "" {
-		response.Headers[c.revisionHeaderName] = revision
+		headers[c.revisionHeaderName] = revision
 	}
 }
 
@@ -540,12 +559,16 @@ func applyTrafficSplit(shares map[string]float64, classes map[string]string, spl
 			unlisted += share
 		}
 	}
-	// Sum before dividing, so percents summing to 100 give exactly 1.
 	pinnedPercent := 0.0
 	for class := range classTotal {
 		pinnedPercent += percents[class]
 	}
 	pinned := pinnedPercent / 100
+	// Percents summing to 100 pin exactly 1, so the gap check below stays off
+	// and unlisted classes get no residual share.
+	if math.Abs(pinnedPercent-100) <= percentRoundoff {
+		pinned = 1
+	}
 	if len(classTotal) == 0 {
 		return shares
 	}

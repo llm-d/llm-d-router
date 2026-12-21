@@ -83,7 +83,21 @@ func CustomScalarSampleDataKey(attributeKey string) plugin.DataKey {
 }
 
 func ReadScalarMetricValue(attrs fwkdl.AttributeMap, key plugin.DataKey) (ScalarMetricValue, bool) {
-	return fwkdl.ReadAttribute[ScalarMetricValue](attrs, key)
+	type peeker interface {
+		Peek(plugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	var raw fwkdl.Cloneable
+	var ok bool
+	if pk, hasPeek := attrs.(peeker); hasPeek {
+		raw, ok = pk.Peek(key)
+	} else {
+		raw, ok = attrs.Get(key)
+	}
+	if !ok {
+		return 0, false
+	}
+	val, ok := raw.(ScalarMetricValue)
+	return val, ok
 }
 
 // ResolveConfiguredKey builds the key a plugin reads from an attribute name and
