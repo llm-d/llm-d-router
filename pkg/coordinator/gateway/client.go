@@ -51,11 +51,23 @@ func WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) Option {
 	}
 }
 
+// WithInProcessTrustToken stamps token on x-llm-d-trusted-caller-auth of
+// every pipeline request, including StreamGRPCUnsigned, in place of an HMAC
+// signature. An in-process EPP that holds the same token trusts the caller
+// without verifying a signature. Routing-header proofs are still signed only
+// with WithTrustedCallerAuth.
+func WithInProcessTrustToken(token string) Option {
+	return func(c *Client) {
+		c.trustToken = token
+	}
+}
+
 // Client is an HTTP client configured for persistent connections to the Inference Gateway.
 type Client struct {
 	httpClient        *http.Client
 	baseURL           string
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
+	trustToken        string
 	inProcess         bool
 }
 
@@ -135,15 +147,26 @@ func (c *Client) IsInProcess() bool {
 }
 
 // SignRequest authenticates the profile and wire body, and signs captured
-// routing metadata when present. Without a signer it removes both auth headers.
+// routing metadata when present. With an in-process trust token it stamps the
+// token instead. Without either it removes both auth headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
 	c.signRoutingHeaders(req, bodySegments...)
-	if c.trustedCallerAuth == nil {
-		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+	if c.trustToken != "" || c.trustedCallerAuth == nil {
+		c.setTrustToken(req)
 		return
 	}
 	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
+}
+
+// setTrustToken replaces x-llm-d-trusted-caller-auth with the in-process trust
+// token, or removes it when none is configured.
+func (c *Client) setTrustToken(req *http.Request) {
+	if c.trustToken == "" {
+		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		return
+	}
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustToken)
 }
 
 func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
@@ -259,7 +282,8 @@ func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string
 }
 
 // StreamGRPCUnsigned skips the body-fields signature for legs without
-// router-owned transfer fields. It still signs any captured routing metadata.
+// router-owned transfer fields. It still signs any captured routing metadata
+// and stamps the in-process trust token.
 func (c *Client) StreamGRPCUnsigned(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, false, segments...)
 }
@@ -279,7 +303,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if sign {
 		c.SignRequest(req, segments...)
 	} else {
-		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		c.setTrustToken(req)
 		c.signRoutingHeaders(req, segments...)
 	}
 

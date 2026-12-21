@@ -201,6 +201,10 @@ type Director struct {
 	// See docs/flow-control-eviction.md.
 	requestEvictor *eviction.RequestEvictor
 
+	// spanKind is the kind of the request_orchestration span. Zero selects
+	// trace.SpanKindServer.
+	spanKind trace.SpanKind
+
 	// poolName is the inference_pool label on per-request metrics. It must match the name the
 	// runner passes to metrics.InitFairnessIDResolutionMetrics.
 	poolName string
@@ -236,7 +240,11 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *RequestCon
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *RequestContext, err error) {
 	tracer := tracing.Tracer("llm-d-router/pkg/epp/requestcontrol")
-	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(trace.SpanKindServer))
+	spanKind := d.spanKind
+	if spanKind == trace.SpanKindUnspecified {
+		spanKind = trace.SpanKindServer
+	}
+	ctx, span := tracer.Start(ctx, "request_orchestration", trace.WithSpanKind(spanKind))
 	// An error while admitting (admission controller, candidate lookup, screeners, Admitter plugins)
 	// is the admission rejection. Later failures leave the decision as admitted.
 	admitting := false
@@ -1418,6 +1426,13 @@ func sidecarRouted(headers map[string]string) bool {
 // Must be called before the Director serves traffic.
 func (d *Director) SetRequestEvictor(re *eviction.RequestEvictor) {
 	d.requestEvictor = re
+}
+
+// SetSpanKind sets the kind of the request_orchestration span. A host that
+// runs the Director under its own server span sets trace.SpanKindInternal.
+// Must be called before the Director serves traffic.
+func (d *Director) SetSpanKind(kind trace.SpanKind) {
+	d.spanKind = kind
 }
 
 func (d *Director) toSchedulerEndpoints(endpoints []fwkdl.Endpoint) []fwksched.Endpoint {

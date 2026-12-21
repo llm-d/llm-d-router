@@ -1,0 +1,287 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/spf13/viper"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/labels"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+)
+
+// routerConfig is the cmd/router configuration file. The log_level, tracing,
+// server, and pipeline keys are those of the Coordinator; the server keys of
+// routerServerConfig, backend, and epp are specific to cmd/router.
+type routerConfig struct {
+	coordinator *config.Config
+	server      routerServerConfig
+	backend     backendConfig
+	engine      engine.Config
+	// decisionsHistory and decisionsTopEndpoints size the recorder behind
+	// /debug/scheduling/recent. Zero history disables it.
+	decisionsHistory      int
+	decisionsTopEndpoints int
+}
+
+// routerServerConfig holds the server keys that cmd/router adds to the
+// Coordinator server block. server.metrics_port and server.metrics_cert_dir
+// configure the EPP metrics and admin server.
+type routerServerConfig struct {
+	MetricsBindAddress    string `mapstructure:"metrics_bind_address"`
+	MetricsEndpointAuth   bool   `mapstructure:"metrics_endpoint_auth"`
+	EnablePprof           bool   `mapstructure:"enable_pprof"`
+	EnableEndpointsAPI    bool   `mapstructure:"enable_endpoints_api"`
+	TrustForwardedHeaders bool   `mapstructure:"trust_forwarded_headers"`
+}
+
+// backendConfig configures the transport from cmd/router to the worker pods.
+type backendConfig struct {
+	Scheme              string        `mapstructure:"scheme"`
+	Timeout             time.Duration `mapstructure:"timeout"`
+	MaxIdleConns        int           `mapstructure:"max_idle_conns"`
+	MaxIdleConnsPerHost int           `mapstructure:"max_idle_conns_per_host"`
+	IdleConnTimeout     time.Duration `mapstructure:"idle_conn_timeout"`
+	InsecureSkipVerify  bool          `mapstructure:"insecure_skip_verify"`
+	CACertPath          string        `mapstructure:"ca_cert_path"`
+}
+
+// eppConfig maps the epp block onto engine.Config.
+type eppConfig struct {
+	ConfigFile                       string        `mapstructure:"config_file"`
+	ConfigText                       string        `mapstructure:"config_text"`
+	WatchConfigFile                  bool          `mapstructure:"watch_config_file"`
+	ObjectivesFile                   string        `mapstructure:"objectives_file"`
+	FeatureGates                     []string      `mapstructure:"feature_gates"`
+	AllowExperimentalPlugins         bool          `mapstructure:"allow_experimental_plugins"`
+	PoolNamespace                    string        `mapstructure:"pool_namespace"`
+	PoolName                         string        `mapstructure:"pool_name"`
+	EndpointSelector                 string        `mapstructure:"endpoint_selector"`
+	EndpointTargetPorts              []int         `mapstructure:"endpoint_target_ports"`
+	DataParallelStartRankLabel       string        `mapstructure:"data_parallel_start_rank_label"`
+	DisableEndpointSubsetFilter      bool          `mapstructure:"disable_endpoint_subset_filter"`
+	RefreshMetricsInterval           time.Duration `mapstructure:"refresh_metrics_interval"`
+	RefreshPrometheusMetricsInterval time.Duration `mapstructure:"refresh_prometheus_metrics_interval"`
+	MetricsStalenessThreshold        time.Duration `mapstructure:"metrics_staleness_threshold"`
+	PluginStateStalenessThreshold    time.Duration `mapstructure:"plugin_state_staleness_threshold"`
+	RequestBodyMemoryLimit           string        `mapstructure:"request_body_memory_limit"`
+	EnableToolCallingTelemetry       bool          `mapstructure:"enable_tool_calling_telemetry"`
+	TraceBaggageKeys                 []string      `mapstructure:"trace_baggage_keys"`
+	EnableRequestIDResponseHeader    bool          `mapstructure:"enable_request_id_response_header"`
+	EnableTraceparentResponseHeader  bool          `mapstructure:"enable_traceparent_response_header"`
+	FairnessIDMetricLabelLimit       int           `mapstructure:"fairness_id_metric_label_limit"`
+	SchedulingDecisionsHistory       int           `mapstructure:"scheduling_decisions_history"`
+	SchedulingDecisionsTopEndpoints  int           `mapstructure:"scheduling_decisions_top_endpoints"`
+}
+
+type routerFile struct {
+	Server  routerServerConfig `mapstructure:"server"`
+	Backend backendConfig      `mapstructure:"backend"`
+	EPP     eppConfig          `mapstructure:"epp"`
+}
+
+// loadConfig reads the cmd/router configuration file at path. The Coordinator
+// keys load through config.Load, so they keep its defaults and COORDINATOR_*
+// environment overrides.
+func loadConfig(path string) (*routerConfig, error) {
+	coord, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+
+	v := viper.New()
+	v.SetConfigFile(path)
+	v.SetEnvPrefix("COORDINATOR")
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.AutomaticEnv()
+	if err := v.ReadInConfig(); err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	if v.InConfig("gateway") {
+		return nil, errors.New("gateway is not supported by cmd/router: the router dials the worker pods itself; configure backend instead")
+	}
+
+	def := engine.DefaultConfig()
+	for key, value := range map[string]any{
+		"server.metrics_endpoint_auth":            true,
+		"backend.scheme":                          "http",
+		"backend.timeout":                         60 * time.Second,
+		"backend.max_idle_conns":                  1000,
+		"backend.max_idle_conns_per_host":         16,
+		"backend.idle_conn_timeout":               90 * time.Second,
+		"backend.insecure_skip_verify":            true,
+		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
+		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
+		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,
+		"epp.plugin_state_staleness_threshold":    def.PluginStateStalenessThreshold,
+		"epp.enable_request_id_response_header":   def.EnableRequestIDResponseHeader,
+		"epp.fairness_id_metric_label_limit":      def.FairnessIDMetricLabelLimit,
+		"epp.scheduling_decisions_top_endpoints":  5,
+	} {
+		v.SetDefault(key, value)
+	}
+	var file routerFile
+	if err := v.Unmarshal(&file); err != nil {
+		return nil, fmt.Errorf("unmarshalling config: %w", err)
+	}
+
+	if err := file.Backend.validate(); err != nil {
+		return nil, err
+	}
+	eng, err := file.EPP.engineConfig(def)
+	if err != nil {
+		return nil, err
+	}
+	if v.IsSet("server.max_request_body_size") {
+		eng.MaxRequestBodySize = int(coord.Server.MaxRequestBodySize * config.BytesPerMB)
+	} else {
+		// One limit for both layers that fits the shared body budget.
+		size := min(int64(config.DefaultMaxRequestBodySize)*config.BytesPerMB, eng.RequestBodyMemoryLimit/2)
+		eng.MaxRequestBodySize = int(size)
+		// ponytail: the Coordinator counts whole MiB, so a budget under 2 MiB
+		// leaves it 1 MiB while the engine caps below that.
+		coord.Server.MaxRequestBodySize = max(1, size/config.BytesPerMB)
+	}
+	if err := eng.Validate(); err != nil {
+		return nil, fmt.Errorf("epp: %w", err)
+	}
+	if file.EPP.SchedulingDecisionsHistory < 0 {
+		return nil, fmt.Errorf("epp.scheduling_decisions_history must be non-negative, got %d", file.EPP.SchedulingDecisionsHistory)
+	}
+	if file.EPP.SchedulingDecisionsHistory > 0 && file.EPP.SchedulingDecisionsTopEndpoints < 1 {
+		return nil, fmt.Errorf("epp.scheduling_decisions_top_endpoints must be at least 1, got %d", file.EPP.SchedulingDecisionsTopEndpoints)
+	}
+
+	return &routerConfig{
+		coordinator:           coord,
+		server:                file.Server,
+		backend:               file.Backend,
+		engine:                eng,
+		decisionsHistory:      file.EPP.SchedulingDecisionsHistory,
+		decisionsTopEndpoints: file.EPP.SchedulingDecisionsTopEndpoints,
+	}, nil
+}
+
+// engineConfig maps e onto def. PoolNamespace and PodName fall back to the
+// NAMESPACE and POD_NAME environment variables, as in cmd/epp.
+func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
+	cfg := def
+	cfg.ConfigFile = e.ConfigFile
+	cfg.ConfigText = e.ConfigText
+	cfg.WatchConfigFile = e.WatchConfigFile
+	cfg.ObjectivesFile = e.ObjectivesFile
+	cfg.FeatureGates = e.FeatureGates
+	cfg.AllowExperimentalPlugins = e.AllowExperimentalPlugins
+	cfg.PoolNamespace = e.PoolNamespace
+	if cfg.PoolNamespace == "" {
+		cfg.PoolNamespace = os.Getenv("NAMESPACE")
+	}
+	cfg.PoolName = e.PoolName
+	cfg.PodName = os.Getenv("POD_NAME")
+	if e.EndpointSelector != "" {
+		selector, err := labels.Parse(e.EndpointSelector)
+		if err != nil {
+			return cfg, fmt.Errorf("epp.endpoint_selector %q: %w", e.EndpointSelector, err)
+		}
+		cfg.EndpointSelector = selector
+	}
+	if e.EndpointTargetPorts != nil {
+		cfg.EndpointTargetPorts = e.EndpointTargetPorts
+	}
+	cfg.DataParallelStartRankLabel = e.DataParallelStartRankLabel
+	cfg.DisableEndpointSubsetFilter = e.DisableEndpointSubsetFilter
+	cfg.RefreshMetricsInterval = e.RefreshMetricsInterval
+	cfg.RefreshPrometheusMetricsInterval = e.RefreshPrometheusMetricsInterval
+	cfg.MetricsStalenessThreshold = e.MetricsStalenessThreshold
+	cfg.PluginStateStalenessThreshold = e.PluginStateStalenessThreshold
+	if e.RequestBodyMemoryLimit != "" {
+		q, err := resource.ParseQuantity(e.RequestBodyMemoryLimit)
+		if err != nil {
+			return cfg, fmt.Errorf("epp.request_body_memory_limit %q: %w", e.RequestBodyMemoryLimit, err)
+		}
+		cfg.RequestBodyMemoryLimit = q.Value()
+	}
+	cfg.EnableToolCallingTelemetry = e.EnableToolCallingTelemetry
+	cfg.TraceBaggageKeys = e.TraceBaggageKeys
+	cfg.EnableRequestIDResponseHeader = e.EnableRequestIDResponseHeader
+	cfg.EnableTraceparentResponseHeader = e.EnableTraceparentResponseHeader
+	cfg.FairnessIDMetricLabelLimit = e.FairnessIDMetricLabelLimit
+	return cfg, nil
+}
+
+func (b backendConfig) validate() error {
+	if b.Scheme != "http" && b.Scheme != "https" {
+		return fmt.Errorf(`backend.scheme must be "http" or "https", got %q`, b.Scheme)
+	}
+	if b.Timeout < 0 {
+		return fmt.Errorf("backend.timeout must be non-negative, got %s", b.Timeout)
+	}
+	return nil
+}
+
+// podTransport builds the transport that proxy.RoundTripper dials worker pods
+// with. The response header timeout is left to proxy.Config.HeaderTimeout,
+// which also covers admission and the flow-control queue wait. Proxy is nil
+// so pod traffic never goes through HTTP(S)_PROXY.
+func (b backendConfig) podTransport() (http.RoundTripper, error) {
+	t := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control:   sockopt.Control,
+		}).DialContext,
+		MaxIdleConns:        b.MaxIdleConns,
+		MaxIdleConnsPerHost: b.MaxIdleConnsPerHost,
+		IdleConnTimeout:     b.IdleConnTimeout,
+		ForceAttemptHTTP2:   true,
+	}
+	var rt http.RoundTripper = t
+	if b.Scheme == "https" {
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: b.InsecureSkipVerify && b.CACertPath == ""} //#nosec G402 -- operator opt-in, as in metrics-data-source
+		if b.CACertPath != "" {
+			pem, err := os.ReadFile(b.CACertPath)
+			if err != nil {
+				return nil, fmt.Errorf("backend.ca_cert_path: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("backend.ca_cert_path %s: no valid CA certificates", b.CACertPath)
+			}
+			tlsCfg.RootCAs = pool
+		}
+		t.TLSClientConfig = tlsCfg
+	} else {
+		// Plaintext gRPC calls need h2c; HTTPS negotiates h2 through ALPN.
+		rt = grpcframe.NewH2CAwareTransport(t)
+	}
+	// One client span per worker call, carrying the pod address.
+	return otelhttp.NewTransport(rt), nil
+}

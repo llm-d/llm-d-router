@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -121,6 +122,22 @@ func TestNew_FileDiscoveryAndObjectives(t *testing.T) {
 	require.Equal(t, int32(-1), *engDisabled.Datastore().ObjectiveGet("batch").Spec.Priority)
 	assert.Nil(t, engDisabled.priorityBandControlPlane)
 	engDisabled.startCrossReplica()
+}
+
+func TestNew_WithSpanKind(t *testing.T) {
+	ctx := t.Context()
+	endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+	newEngine := func(opts ...Option) *Engine {
+		eng, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = fileDiscoveryConfigYAML(endpointsPath)
+		}), append(opts, WithLogger(logr.Discard()))...)
+		require.NoError(t, err)
+		return eng
+	}
+
+	assert.Equal(t, trace.SpanKindServer, newEngine().sessionDeps.SpanKind)
+	assert.Equal(t, trace.SpanKindInternal, newEngine(WithSpanKind(trace.SpanKindInternal)).sessionDeps.SpanKind)
 }
 
 func TestNew_WithEndpointDiscovery(t *testing.T) {
