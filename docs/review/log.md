@@ -1,5 +1,9 @@
 # Update Log
 
+## 2027-01-01
+
+* **Update**: Added purging on a lost publisher connection whose reconnect fails, and keeping pod state on reconnects the publisher accepts, to [ZMQ KV-events sequence gaps and worker epoch resets](rules/external_wire_and_engine_contracts.md#zmq-kv-events-sequence-gaps-and-worker-epoch-resets) and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#5754`).
+
 ## 2026-12-28
 
 * **Update**: Revised [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md), [decisions/index.md](decisions/index.md), and `pkg/epp/flowcontrol/doc.go` to Position C (Hybrid: named wrappers on core per-request and data-layer hooks, `EvictionQueue` panic isolation for `EvictionFilterPolicy` and `EvictionOrderingPolicy`, `streamRecoveryInterceptor` on the `ext_proc` gRPC server with failure recording in `StreamingServer.Process` before `Session.Close`, and fail-stop for processor-loop flow-control, health-probe, and startup hooks), reverted the waiting-queue half of `#5902`, and verified [`docs/review_playbook.md`](../review_playbook.md) (`#6302`, `#5567`).

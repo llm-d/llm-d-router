@@ -163,6 +163,13 @@ an error with both values and does not load the snapshot. It keeps asking for
 the sequence number, and loads a snapshot once the engine restarts with a
 matching topic.
 
+When a per-pod subscription's connection ends and the publisher refuses the
+next connection attempt, about 5 seconds later, the EPP clears the pod's
+indexed state. The engine has exited, and a restarted engine publishes its
+first event only after the first request routed to it. A publisher that
+accepts the next attempt keeps the pod's state. With `snapshotSocketPort`, a
+publisher that returns after the clear is rebuilt from its snapshot.
+
 `kvEventsConfig.maxQueueDepth` bounds the events queued for each worker. See
 [KV-Events](../../../../../../kvevents/README.md#how-it-works).
 
