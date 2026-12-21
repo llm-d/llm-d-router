@@ -590,6 +590,65 @@ func TestJoiningPeerReceivesStateBeforeRefresh(t *testing.T) {
 	publishUntil(t, func() bool { return c.requests(testEndpointID) == 3 }, a, b, c)
 }
 
+func TestJoiningAndRestartingPeerDoesNotResendToExistingPeers(t *testing.T) {
+	const sentinel = "x/sentinel"
+	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
+	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	mesh(a, b)
+	endpoints := []string{testEndpointID, sentinel}
+	publishBoth := func(c require.TestingT, r *replica) {
+		require.Empty(c, r.syncer.SetBatch(t.Context(), r.loads.spec(), endpoints, time.Second))
+	}
+
+	a.loads.set(testEndpointID, 5)
+	a.loads.set(sentinel, 1)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		publishBoth(c, a)
+		publishBoth(c, b)
+		assert.Equal(c, int64(5), b.requests(testEndpointID))
+		assert.Equal(c, int64(1), b.requests(sentinel))
+	}, eventually, tick)
+
+	receivedAt := func() time.Time {
+		b.syncer.recvMu.Lock()
+		defer b.syncer.recvMu.Unlock()
+		return b.syncer.received[testStateKey][testEndpointID][a.syncer.replicaID].receivedAt
+	}
+	firstRecv := receivedAt()
+
+	// Joining peer c receives a's state without triggering a resend of testEndpointID to b.
+	c := newReplica(t, "c", 30*time.Second, 10*time.Second)
+	mesh(a, b, c)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		publishBoth(col, a)
+		publishBoth(col, c)
+		assert.Equal(col, int64(5), c.requests(testEndpointID))
+	}, eventually, tick)
+	a.loads.set(sentinel, 2)
+	publishBoth(t, a)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		assert.Equal(col, int64(2), b.requests(sentinel))
+	}, eventually, tick)
+	assert.True(t, receivedAt().Equal(firstRecv), "joining peer must not trigger a resend to an existing peer")
+
+	// Restarting peer c on the same address also leaves b without a resend.
+	addr := c.address()
+	c.syncer.close()
+	restarted := newReplicaAt(t, "c", addr, 30*time.Second, 10*time.Second)
+	restarted.peers.set(peerOf("a", a.address()), peerOf("b", b.address()))
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		publishBoth(col, a)
+		publishBoth(col, restarted)
+		assert.Equal(col, int64(5), restarted.requests(testEndpointID))
+	}, eventually, tick)
+	a.loads.set(sentinel, 3)
+	publishBoth(t, a)
+	require.EventuallyWithT(t, func(col *assert.CollectT) {
+		assert.Equal(col, int64(3), b.requests(sentinel))
+	}, eventually, tick)
+	assert.True(t, receivedAt().Equal(firstRecv), "restarting peer must not trigger a resend to an existing peer")
+}
+
 func TestGetOrSetReturnsCoordinationUnsupported(t *testing.T) {
 	a := newReplica(t, "a", time.Second, 100*time.Millisecond)
 	_, _, err := a.syncer.GetOrSet(context.Background(), testStateKey, "request-1", "candidate")
@@ -969,17 +1028,29 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 	}, eventually, tick)
 }
 
-func TestValuesQueuedWhileAStreamOpensStayDue(t *testing.T) {
+func TestEachStreamOpenQueuesLastSentValuesForItsLinkOnly(t *testing.T) {
 	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	a.syncer.sendMu.Lock()
-	resends := a.syncer.resends
-	a.syncer.sendMu.Unlock()
-	a.syncer.resendAll()
-	a.syncer.recordSent(testStateKey, map[string][]byte{testEndpointID: {1}}, map[string]error{}, time.Now(), resends)
+	healthy := &peerLink{queue: make(chan []byte, sendQueueLimit)}
+	reopened := &peerLink{queue: make(chan []byte, sendQueueLimit)}
+	a.syncer.linkList.Store(&[]*peerLink{healthy, reopened})
+	a.loads.set(testEndpointID, 3)
+	a.publish(t)
+	require.Len(t, healthy.queue, 1)
+	require.Len(t, reopened.queue, 1)
+	<-healthy.queue
+	<-reopened.queue
 
-	a.syncer.sendMu.Lock()
-	defer a.syncer.sendMu.Unlock()
-	assert.True(t, a.syncer.sent[testStateKey][testEndpointID].sentAt.IsZero(), "the stream that opened still gets the value")
+	for range 2 {
+		a.syncer.startSync(reopened)
+		a.publish(t)
+		assert.Empty(t, healthy.queue, "a stream that opens on another link must not resend to this one")
+		require.Len(t, reopened.queue, 1)
+		var env envelope
+		require.NoError(t, gob.NewDecoder(bytes.NewReader(<-reopened.queue)).Decode(&env))
+		assert.Contains(t, env.Values, testEndpointID)
+		a.publish(t)
+		assert.Empty(t, reopened.queue, "the values are queued once per stream")
+	}
 }
 
 func TestLinkQueueHoldsAtMostMaxQueuedBytes(t *testing.T) {

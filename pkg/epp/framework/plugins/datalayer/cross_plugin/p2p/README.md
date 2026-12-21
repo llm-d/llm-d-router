@@ -141,8 +141,9 @@ the peer set; a new connection from that replica is refused.
 
 The peer set comes from peer discovery and is read every 50 ms:
 
-- A new peer gets a link, and each time a link's stream opens every value is
-  resent to all peers on the next publish.
+- A new peer gets a link. Each time a link's stream opens, the next publish of
+  each state key sends that peer every value last sent under the key, and
+  sends the other peers nothing extra.
 - A peer that leaves the peer set loses its link. A replica can still send
   updates while it drains after SIGTERM, on connections already accepted. It
   cannot open a new connection, so a replica that starts during the drain, or

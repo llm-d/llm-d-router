@@ -144,12 +144,10 @@ type P2PSyncer struct {
 	// linkList is the current set of links, read without linksMu on publish.
 	linkList atomic.Pointer[[]*peerLink]
 
-	// sendMu guards sent and resends. recvMu is taken before sendMu when both
-	// are held.
+	// sendMu guards sent and the streams and synced fields of every link.
+	// recvMu is taken before sendMu when both are held.
 	sendMu sync.Mutex
 	sent   map[fwkdl.StateKey]map[string]*sentValue
-	// resends counts resendAll calls.
-	resends uint64
 
 	recvMu   sync.Mutex
 	specs    map[fwkdl.StateKey]*keySpec
@@ -226,6 +224,11 @@ type peerLink struct {
 	downSince atomic.Int64
 	// reported is set once a link down for stateTTL has been logged.
 	reported bool
+	// streams counts the streams opened to the peer. synced holds, per state
+	// key, the value of streams when the link was last queued every value
+	// sent under that key.
+	streams uint64
+	synced  map[fwkdl.StateKey]uint64
 }
 
 // frameCodec carries messages that are already encoded.
@@ -432,7 +435,9 @@ func (s *P2PSyncer) Set(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpoi
 
 // SetBatch sends each endpoint whose value changed since it was last sent, or
 // that was last sent refreshInterval or longer ago, in as few messages as fit
-// maxMessageBytes. It never waits on a peer, so timeout is unused.
+// maxMessageBytes. A link whose stream opened since it was last synced for the
+// key first gets every value last sent under the key. It never waits on a
+// peer, so timeout is unused.
 func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointIDs []string, _ time.Duration) map[string]error {
 	failures := make(map[string]error)
 	if len(endpointIDs) == 0 {
@@ -444,7 +449,6 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 	now := time.Now()
 	recent := make([][]byte, len(endpointIDs))
 	s.sendMu.Lock()
-	resends := s.resends
 	sent := s.sent[spec.StateKey]
 	for i, endpointID := range endpointIDs {
 		if prev := sent[endpointID]; prev != nil && now.Sub(prev.sentAt) < s.refreshInterval {
@@ -475,6 +479,7 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		values[endpointID] = data
 	}
 
+	s.syncLinks(spec.StateKey)
 	if len(values) == 0 {
 		return failures
 	}
@@ -483,23 +488,18 @@ func (s *P2PSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, e
 		s.registerSpec(spec, prototype)
 	}
 	s.sendValues(spec.StateKey, values, failures)
-	queued := s.recordSent(spec.StateKey, values, failures, now, resends)
+	queued := s.recordSent(spec.StateKey, values, failures, now)
 	if v := ctrl.LoggerFrom(ctx).V(logutil.TRACE); v.Enabled() {
 		v.Info("p2p-syncer: SetBatch", "key", string(spec.StateKey), "sent", queued, "endpoints", len(endpointIDs))
 	}
 	return failures
 }
 
-// recordSent records the values that were queued, read at now when resendAll
-// had run resends times, and returns how many there were. Values read before a
-// resendAll that ran since are recorded as due, so the next SetBatch sends
-// them on the stream that opened.
-func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time, resends uint64) int {
+// recordSent records the values that were queued, read at now, and returns how
+// many there were.
+func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, failures map[string]error, now time.Time) int {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	if s.resends != resends {
-		now = time.Time{}
-	}
 	if s.sent[key] == nil {
 		s.sent[key] = make(map[string]*sentValue)
 	}
@@ -515,10 +515,46 @@ func (s *P2PSyncer) recordSent(key fwkdl.StateKey, values map[string][]byte, fai
 	return queued
 }
 
-// sendValues queues values for every peer, split across messages that each
-// fit in maxMessageBytes, and records an error for each endpoint whose value
-// does not fit on its own.
+// syncLinks queues every value last sent under key for each link whose stream
+// opened since the link was last synced for key, and for no other link. A peer
+// that joins or restarts gets the state without a resend to the other peers.
+func (s *P2PSyncer) syncLinks(key fwkdl.StateKey) {
+	s.sendMu.Lock()
+	var links []*peerLink
+	for _, link := range *s.linkList.Load() {
+		if link.synced[key] == link.streams {
+			continue
+		}
+		if link.synced == nil {
+			link.synced = make(map[fwkdl.StateKey]uint64)
+		}
+		link.synced[key] = link.streams
+		links = append(links, link)
+	}
+	var values map[string][]byte
+	if len(links) > 0 {
+		values = make(map[string][]byte, len(s.sent[key]))
+		for endpointID, sv := range s.sent[key] {
+			values[endpointID] = sv.data
+		}
+	}
+	s.sendMu.Unlock()
+	if len(values) == 0 {
+		return
+	}
+	// Every value here was sent before, so each fits in a message on its own.
+	s.sendValuesTo(links, key, values, make(map[string]error))
+}
+
+// sendValues queues values for every peer link.
 func (s *P2PSyncer) sendValues(key fwkdl.StateKey, values map[string][]byte, failures map[string]error) {
+	s.sendValuesTo(*s.linkList.Load(), key, values, failures)
+}
+
+// sendValuesTo queues values for links, split across messages that each fit
+// in maxMessageBytes, and records an error for each endpoint whose value does
+// not fit on its own.
+func (s *P2PSyncer) sendValuesTo(links []*peerLink, key fwkdl.StateKey, values map[string][]byte, failures map[string]error) {
 	msg, err := s.encodeMessage(key, envelope{Values: values})
 	if errors.Is(err, errMessageTooLarge) && len(values) > 1 {
 		first, second := make(map[string][]byte), make(map[string][]byte)
@@ -529,8 +565,8 @@ func (s *P2PSyncer) sendValues(key fwkdl.StateKey, values map[string][]byte, fai
 				second[endpointID] = data
 			}
 		}
-		s.sendValues(key, first, failures)
-		s.sendValues(key, second, failures)
+		s.sendValuesTo(links, key, first, failures)
+		s.sendValuesTo(links, key, second, failures)
 		return
 	}
 	if err != nil {
@@ -539,7 +575,7 @@ func (s *P2PSyncer) sendValues(key fwkdl.StateKey, values map[string][]byte, fai
 		}
 		return
 	}
-	s.enqueue(msg)
+	s.enqueueTo(links, msg)
 }
 
 // broadcast queues one message for every peer link.
@@ -566,12 +602,17 @@ func (s *P2PSyncer) encodeMessage(key fwkdl.StateKey, env envelope) ([]byte, err
 	return buf.Bytes(), nil
 }
 
-// enqueue queues msg for every peer link. A peer that does not read its
-// stream fills only its own queue.
+// enqueue queues msg for every peer link.
 func (s *P2PSyncer) enqueue(msg []byte) {
+	s.enqueueTo(*s.linkList.Load(), msg)
+}
+
+// enqueueTo queues msg for links. A peer that does not read its stream fills
+// only its own queue.
+func (s *P2PSyncer) enqueueTo(links []*peerLink, msg []byte) {
 	s.lastSend.Store(time.Now().UnixNano())
 	size := int64(len(msg))
-	for _, link := range *s.linkList.Load() {
+	for _, link := range links {
 		if link.queuedBytes.Add(size) > maxQueuedBytes {
 			link.queuedBytes.Add(-size)
 			s.logQueueFull(link)
@@ -943,7 +984,8 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 }
 
 // send keeps one stream open to the link's peer and writes the link's queue
-// to it. Every value is resent on the next publish after the stream opens.
+// to it. Every value is resent to the peer on the next publish after the
+// stream opens.
 func (s *P2PSyncer) send(ctx context.Context, link *peerLink) {
 	for ctx.Err() == nil {
 		if err := s.stream(ctx, link); err != nil && ctx.Err() == nil {
@@ -969,7 +1011,7 @@ func (s *P2PSyncer) stream(ctx context.Context, link *peerLink) error {
 	ended := make(chan error, 1)
 	go func() { ended <- stream.RecvMsg(new([]byte)) }()
 	link.downSince.Store(0)
-	s.resendAll()
+	s.startSync(link)
 	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String())
 	defer func() { link.downSince.Store(time.Now().UnixNano()) }()
 	for {
@@ -987,15 +1029,13 @@ func (s *P2PSyncer) stream(ctx context.Context, link *peerLink) error {
 	}
 }
 
-func (s *P2PSyncer) resendAll() {
+// startSync marks link as not synced for any state key, so the next SetBatch
+// of each key queues every value last sent under it for this link. The peer on
+// the stream that opened may have restarted or missed messages.
+func (s *P2PSyncer) startSync(link *peerLink) {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	s.resends++
-	for _, sent := range s.sent {
-		for _, sv := range sent {
-			sv.sentAt = time.Time{}
-		}
-	}
+	link.streams++
 }
 
 func (l *peerLink) close() {
