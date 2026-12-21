@@ -262,7 +262,6 @@ func TestResolveDataProducerPhasesIgnoresPreRequestOnlyDependencies(t *testing.T
 		name: "p2p-source-producer",
 		produces: map[fwkplugin.DataKey]any{
 			decision: fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint}},
-			prefix:   fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{fwkrh.DataProducerExtensionPoint}},
 		},
 	}}
 	inflight := &mockProducerPreRequest{mockDataProducerP{

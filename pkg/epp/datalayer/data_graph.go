@@ -86,6 +86,9 @@ func ValidateAndOrderByExtensionPoint(plugins []plugin.Plugin, opts ...ValidateO
 
 	byPoint := map[string][]dependencyEdge{}
 	for _, edge := range graph.edges {
+		if edge.extensionPoint == "" {
+			continue // a cross-hook dependency constrains no single extension point
+		}
 		point := orderingExtensionPoint(edge.extensionPoint)
 		byPoint[point] = append(byPoint[point], edge)
 	}
@@ -398,7 +401,10 @@ func producedKeySet(handle plugin.Handle) map[string]bool {
 }
 
 // dependencyEdge is one resolved dependency between a producer and a consumer
-// of the same data key at the same extension point.
+// of the same data key. extensionPoint names the point both sides use, and is
+// empty for a dependency whose two sides use different ones: that edge belongs
+// to the flat order, which describes the whole request sequence, but to no
+// single extension point's order.
 type dependencyEdge struct {
 	consumer       string
 	producer       string
@@ -470,8 +476,8 @@ func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers 
 				prodStage := earliestStage(prodPoints, producer.TypedName().Name, producerPhases)
 				consStage := earliestStage(consPoints, consumer.TypedName().Name, producerPhases)
 				if prodStage > consStage {
-					msg := fmt.Sprintf("invalid plugin layer execution order: producer %s writes data key %s at %v, after consumer %s reads it at %v",
-						pName, producedKey.String(), prodPoints, cName, consPoints)
+					msg := fmt.Sprintf("invalid plugin layer execution order: producer %s needs to be executed before consumer %s; it writes data key %s at %v and the consumer reads it at %v",
+						pName, cName, producedKey.String(), prodPoints, consPoints)
 					if _, isProducer := producer.(fwkrh.DataProducer); isProducer &&
 						(consStage == requestHandlingProducerStage || consStage == screenerStage) {
 						msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
@@ -479,6 +485,10 @@ func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers 
 					return nil, errors.New(msg)
 				}
 
+				// The flat order keeps the dependency whatever hooks the two
+				// sides use: an extractor still runs before the scorer that
+				// reads its attributes, though they share no extension point.
+				edges = append(edges, dependencyEdge{consumer: cName, producer: pName})
 				for _, ep := range prodPoints {
 					if !slices.Contains(consPoints, ep) {
 						continue
