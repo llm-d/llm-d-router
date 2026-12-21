@@ -406,7 +406,7 @@ test_cases_llm_d_router_standalone["proxy-service-rollout"]="--set router.modelS
 test_cases_llm_d_router_standalone["pod-placement"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.priorityClassName=router-critical --set router.proxy.priorityClassName=router-critical --set router.epp.podLabels.team=router --set router.proxy.podLabels.team=router --set-json router.epp.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-standalone\":\"release-name-epp\"}}}] --set-json router.proxy.topologySpreadConstraints=[{\"maxSkew\":1,\"topologyKey\":\"topology.kubernetes.io/zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\",\"labelSelector\":{\"matchLabels\":{\"llm-d-router-proxy\":\"release-name-proxy\"}}}]"
 test_cases_llm_d_router_standalone["pod-placement-statefulset"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true --set router.epp.podLabels.team=router"
 test_cases_llm_d_router_standalone["proxy-service-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service"
-test_cases_llm_d_router_standalone["proxy-service-graceful-drain"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.gracefulDrain.enabled=true --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2"
+test_cases_llm_d_router_standalone["proxy-service-graceful-drain"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.gracefulDrain.enabled=true --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2 --set router.proxy.terminationGracePeriodSeconds=15"
 test_cases_llm_d_router_standalone["lifecycle-override"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.lifecycle.preStop.exec.command[0]=/epp-drain --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
 test_cases_llm_d_router_standalone["lifecycle-override-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.lifecycle.preStop.exec.command[0]=/proxy-drain"
 test_cases_llm_d_router_standalone["proxy-autoscaling"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.autoscaling.enabled=true --set router.proxy.autoscaling.minReplicas=2 --set router.proxy.autoscaling.maxReplicas=6 --set router.proxy.autoscaling.targetCPUUtilizationPercentage=70"
@@ -542,8 +542,9 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     proxy_spec='select(.kind == "Deployment" and .metadata.name == "release-name-proxy") | .spec.template.spec'
     lifecycle="$("${YQ}" -N "${proxy_spec} | .containers[0].lifecycle.preStop" "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
     if [[ "$key" == "proxy-service-graceful-drain" ]]; then
-      if ! grep -qF "/drain_listeners?graceful" <<< "$lifecycle" || ! grep -qF "/bin/bash" <<< "$lifecycle"; then
-        echo "Validation failed: Envoy proxy drain exec hook not rendered for test: ${key}"
+      proxy_grace_period="$("${YQ}" -N "${proxy_spec} | .terminationGracePeriodSeconds" "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
+      if [[ "$proxy_grace_period" != 15 ]] || ! grep -qF "/drain_listeners?graceful" <<< "$lifecycle" || ! grep -qF "/bin/bash" <<< "$lifecycle"; then
+        echo "Validation failed: Envoy proxy drain exec hook or 15-second grace period not rendered for test: ${key}"
         exit 1
       fi
     elif ! grep -qF "seconds: 5" <<< "$lifecycle" || grep -qF "/drain_listeners" <<< "$lifecycle"; then
@@ -949,6 +950,21 @@ done
 echo "Running llm-d-router-standalone negative validation tests..."
 standalone_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
 agentgateway_args=(--set router.proxy.proxyType=agentgateway "${standalone_args[@]}" --set 'router.modelServers.targetPorts[0].number=8000')
+
+proxy_drain_args=("${standalone_args[@]}" --set router.proxy.mode=service --set router.proxy.gracefulDrain.enabled=true
+  --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2)
+expect_reject llm-d-router-standalone 'requires a standalone Envoy proxy in service mode' \
+  "${proxy_drain_args[@]}" --set router.proxy.mode=sidecar
+expect_reject llm-d-router-standalone 'requires a standalone Envoy proxy in service mode' \
+  "${proxy_drain_args[@]}" --set router.proxy.proxyType=agentgateway --set 'router.modelServers.targetPorts[0].number=8000'
+expect_reject llm-d-router-standalone 'cannot be combined with router.proxy.lifecycle' \
+  "${proxy_drain_args[@]}" --set 'router.proxy.lifecycle.preStop.exec.command={/bin/true}'
+expect_reject llm-d-router-standalone 'requires an Envoy image with bash, GNU timeout, awk, sleep, and cat' \
+  "${proxy_drain_args[@]}" --set router.proxy.image=docker.io/envoyproxy/envoy:distroless-v1.40.2
+expect_reject llm-d-router-standalone 'requires a proxy termination grace period of at least 15 seconds' \
+  "${proxy_drain_args[@]}" --set router.proxy.terminationGracePeriodSeconds=14
+expect_reject llm-d-router-standalone 'router.proxy.gracefulDrain.enabled must be a boolean' \
+  "${proxy_drain_args[@]}" --set-string router.proxy.gracefulDrain.enabled=false
 
 expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' \
   --set router.inferencePool.create=false --set router.modelServers.type=vllm --set 'router.modelServers.targetPorts[0].number=8000'

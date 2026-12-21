@@ -52,7 +52,7 @@ router:
     terminationGracePeriodSeconds: 70
 
     # Opt in to listener draining for the built-in Envoy configuration in service mode.
-    # Set router.proxy.image to an Envoy image with bash, timeout, awk, date, sleep, and cat.
+    # Set router.proxy.image to an Envoy image with bash, GNU timeout, awk, sleep, and cat.
     gracefulDrain:
       enabled: false
 
