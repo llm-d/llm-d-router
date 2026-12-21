@@ -319,6 +319,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		return nil, err
 	}
 	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+		if len(p.Steps()) == 0 {
+			return nil, errors.New("server: server.loopback requires at least one pipeline step")
+		}
 		protocols := new(http.Protocols)
 		protocols.SetUnencryptedHTTP2(true)
 		s.callbackServer = &http.Server{
@@ -349,9 +352,8 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	// After logRequestResponse, so the log keeps the path the client sent.
 	r.Use(canonicalizeInferencePath(r))
 
-	// With no steps and no loopback frontend, every non-probe request reaches
-	// the passthrough.
-	if len(p.Steps()) > 0 || s.frontendProxy != nil {
+	// With no steps, every non-probe request reaches the passthrough.
+	if len(p.Steps()) > 0 {
 		r.Post(reqcommon.PathChatCompletions, s.handleInference)
 		r.Post(reqcommon.PathCompletions, s.handleInference)
 		r.Post(reqcommon.PathResponses, s.handleInference)
