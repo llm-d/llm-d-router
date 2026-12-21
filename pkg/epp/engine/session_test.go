@@ -582,7 +582,9 @@ func TestSessionRoutingDecision_MultipleTargets(t *testing.T) {
 					PrimaryProfileName: "decode",
 					ProfileResults: map[string]*fwksched.ProfileRunResult{
 						"decode": {
-							TargetEndpoints: []fwksched.Endpoint{primaryEP, fallbackEP},
+							TargetEndpoints: []fwksched.Endpoint{
+								primaryEP, nil, fwksched.NewEndpoint(nil, nil, nil), fallbackEP,
+							},
 						},
 						"prefill": {
 							TargetEndpoints: []fwksched.Endpoint{

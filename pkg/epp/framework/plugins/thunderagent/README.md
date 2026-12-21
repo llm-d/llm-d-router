@@ -38,7 +38,9 @@ Ledger: each session's KV footprint is the larger of the
 `usage.total_tokens` of its last completed turn and the sum of the byte
 estimates of its turns in flight (each turn resends the history, so the two
 describe the same KV). A turn that ends with an error status and no usage
-adds nothing: the engine rejected it before allocating KV. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
+adds nothing: the engine rejected it before allocating KV. A session whose
+turns were all rejected this way leaves the ledger, so its next turn is
+placed like a session never seen. Capacity is `block_size * num_gpu_blocks` scraped from the engine, with
 a configured fallback.
 
 When a pod leaves the pool, the plugin drops it from the ledger; its sessions
@@ -77,7 +79,8 @@ turn keeps its room, so the pod can stay over the ceiling until one passes
 session that gives up its room is paused: it stops counting against the pod and its next turn must fit
 again. Sessions with a turn queued are never paused. Pausing happens only
 when a session is picked; an internal background sweep runs every `10s` and
-drops sessions idle past `2 * max(forceAdmitTimeout, 5m)`.
+drops sessions idle past `2 * max(forceAdmitTimeout, 5m)`, and sessions that
+hold no KV once their admission reservation expires.
 
 ## Scorer
 

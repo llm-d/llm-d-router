@@ -134,6 +134,8 @@ type estimateBackend struct {
 	maxMMTokens int
 	// calibrator is non-nil when estimate.calibratePromptTokens is enabled.
 	calibrator *promptScaleCalibrator
+	// mmSalt is per request: produce sets it on its own copy of the backend.
+	mmSalt string
 }
 
 // effectiveMaxMMTokens returns the configured multimodal placeholder budget, or
@@ -147,7 +149,7 @@ func (b estimateBackend) effectiveMaxMMTokens() int {
 
 // newPacker returns a packer carrying the request's multimodal placeholder budget.
 func (b estimateBackend) newPacker() tokenPacker {
-	return tokenPacker{mmBudget: b.effectiveMaxMMTokens()}
+	return tokenPacker{mmBudget: b.effectiveMaxMMTokens(), mmSalt: b.mmSalt}
 }
 
 // parseMMMetadataHeaders reads the x-llm-d-* request headers into an mmMetadata.
@@ -229,6 +231,11 @@ func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 }
 
 func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
+	// vLLM's /v1/messages does not accept the preprocessing kwargs.
+	if body.Messages == nil {
+		b.mmSalt = mmKwargsSalt(body.Payload)
+	}
+
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
 	// /v1/completions, and /v1/embeddings.
@@ -412,6 +419,36 @@ func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkreq
 		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: PackString(s)})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
+}
+
+// mmKwargsSalt identifies the request fields that change how the engine
+// preprocesses media. It is empty when the request sets neither.
+func mmKwargsSalt(payload fwkrequest.RequestPayload) string {
+	fields, ok := payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return ""
+	}
+	var salt strings.Builder
+	for _, name := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
+		value, ok := fields[name]
+		if !ok {
+			continue
+		}
+		// Decoding and re-encoding sorts keys and drops spacing.
+		raw, err := json.Marshal(value)
+		if err != nil {
+			continue
+		}
+		var kwargs map[string]any
+		if json.Unmarshal(raw, &kwargs) != nil || len(kwargs) == 0 {
+			continue
+		}
+		if canonical, err := json.Marshal(kwargs); err == nil {
+			salt.WriteString(name)
+			salt.Write(canonical)
+		}
+	}
+	return salt.String()
 }
 
 // estimateText returns the prompt text of a body whose whole input is one
@@ -1006,6 +1043,9 @@ func appendMMAsset(p *tokenPacker, features []fwkrequest.MultiModalFeature, moda
 // the tail of its own hash run, leaving earlier assets and their blocks stable.
 func appendMMAssetHash(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) []fwkrequest.MultiModalFeature {
 	p.nonCalibratable = true
+	if p.mmSalt != "" {
+		sum = xxhash.Sum64String(strconv.FormatUint(sum, 16) + p.mmSalt)
+	}
 	offset := p.Align()
 	limit := maxEstimatedPromptTokens - offset
 	if p.mmBudget > 0 {
@@ -1039,6 +1079,8 @@ type tokenPacker struct {
 	mmBudget int
 	// mmUsed is the number of multimodal placeholders written so far.
 	mmUsed int
+	// mmSalt, when set, is mixed into every media hash.
+	mmSalt string
 	// nonCalibratable marks that the prompt contains media, server-side history,
 	// or content types not packed by the estimate backend, so usage.PromptTokens
 	// is not directly comparable to the byte-packed count.

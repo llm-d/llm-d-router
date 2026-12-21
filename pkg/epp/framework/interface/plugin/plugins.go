@@ -94,6 +94,14 @@ type StateDumper interface {
 	DumpState() (json.RawMessage, error)
 }
 
+// Drainer is an optional interface for plugins that change behavior when the
+// replica begins to drain on SIGTERM.
+type Drainer interface {
+	Plugin
+	// StartDrain must be non-blocking, idempotent, and safe for concurrent calls.
+	StartDrain()
+}
+
 // MaxDebugDumpEndpoints caps the endpoints a DumpState lists, so the debug
 // payload stays bounded.
 const MaxDebugDumpEndpoints = 100

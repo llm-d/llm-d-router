@@ -31,8 +31,8 @@ import (
 )
 
 // RequestHeader marks the request as pending for its session before flow
-// control, so Pick does not pause or sweep the session while a turn waits in
-// any queue or priority band.
+// control, so Pick does not pause, and sweep does not drop, a session that
+// holds KV while a turn waits in any queue or priority band.
 func (a *ThunderAgent) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
 	id := sessionID(request)
 	if id == "" || request.RequestID == "" {
@@ -93,7 +93,6 @@ func (a *ThunderAgent) PreRequest(ctx context.Context, request *fwksched.Inferen
 	// is in flight.
 	estimate := max(estimateTokens(request.RequestSizeBytes), 1)
 	s.inflightTokens += estimate
-	s.turnCount++
 	s.lastActivity = now
 	m.mu.Unlock()
 
@@ -118,7 +117,9 @@ func (a *ThunderAgent) ResponseBodyEndOfStreamOnly() bool {
 // estimate and replaces the session's committed tokens with the usage total.
 // With no usage, the turn's byte estimate stands in for it, except when the
 // model server answered with an error status: a rejected turn allocated no KV,
-// so it leaves the committed tokens as they were.
+// so it leaves the committed tokens as they were. A session left with no turn
+// in flight, none accepted and no live reservation holds no KV and is dropped,
+// so its next turn is placed like a session never seen.
 // Requests PreRequest did not charge are ignored.
 func (a *ThunderAgent) ResponseBody(_ context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, _ *datalayer.EndpointMetadata) {
 	if request == nil || response == nil || !response.EndOfStream {
@@ -149,6 +150,11 @@ func (a *ThunderAgent) ResponseBody(_ context.Context, request *fwksched.Inferen
 		// The engine rejected the turn: no KV was allocated, so keep the footprint.
 	case estimate > s.committedTokens:
 		s.committedTokens = estimate
+	}
+	if s.size() == 0 && !now.Before(s.reservedUntil) {
+		m.removeLocked(id)
+		m.mu.Unlock()
+		return
 	}
 	s.lastResponseAt = now
 	s.lastActivity = now

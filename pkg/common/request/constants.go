@@ -22,6 +22,10 @@ const MaxPrefillResponseBytes = 8 << 20 // 8 MiB
 
 const (
 	RequestIDHeaderKey = "x-request-id"
+	// TraceparentHeaderKey names the W3C Trace Context header that carries the
+	// trace a request belongs to, inbound and on the forwarded request, and back
+	// to the client when the EPP is configured to return it.
+	TraceparentHeaderKey = "traceparent"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
@@ -76,6 +80,8 @@ const (
 
 	// HeaderContentType names the HTTP header that carries the media type of a body.
 	HeaderContentType = "content-type"
+	// HeaderContentEncoding names the HTTP header that lists content codings applied to a body.
+	HeaderContentEncoding = "content-encoding"
 	// ContentTypeJSON is the media type of JSON bodies.
 	ContentTypeJSON = "application/json"
 	// MediaTypeEventStream is the SSE media type without optional parameters.

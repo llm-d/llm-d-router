@@ -1551,3 +1551,74 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 		})
 	}
 }
+
+// TestPrefillStep_GenerateSendsPromptLikeDecode checks that the generate
+// prefill body carries the prompt fields decode forwards, with or without a
+// render step: decode pulls the prefill KV, so a prefill built from another
+// prompt hands decode KV for the wrong token sequence.
+func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
+	prefill, err := NewPrefillStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode, err := NewDecodeStep(gateway.New(config.GatewayConfig{}), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	features := map[string]any{
+		"mm_hashes":       map[string]any{"image": []any{"hash-a"}},
+		"mm_placeholders": map[string]any{"image": []any{map[string]any{"offset": float64(1), "length": float64(3)}}},
+		"kwargs_data":     map[string]any{"image": []any{testKwargsA}},
+	}
+	for _, tc := range []struct {
+		name     string
+		tokenIDs []uint32
+		body     map[string]any
+	}{
+		{"unrendered_text_only", nil, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
+		{"unrendered_features", nil, map[string]any{"token_ids": []any{1.0, 9.0, 9.0, 9.0, 2.0}, "features": features}},
+		{"unrendered_content_parts", nil, map[string]any{"token_ids": []any{1.0, 9.0, 2.0}, "content_parts": json.RawMessage(`[{"type":"image_url","url":"data:image/png;base64,AAAA"}]`)}},
+		{"rendered_text_only", []uint32{101, 102, 103}, map[string]any{"token_ids": []any{101.0, 102.0, 103.0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newReqCtx := func() *pipeline.RequestContext {
+				body := map[string]any{"model": "test", "sampling_params": map[string]any{"max_tokens": 16.0}}
+				maps.Copy(body, tc.body)
+				return &pipeline.RequestContext{
+					RequestID:        "req-gen",
+					OriginalPath:     reqcommon.PathVLLMGenerate,
+					Model:            "test",
+					TokenIDs:         tc.tokenIDs,
+					Body:             body,
+					KVTransferParams: make(map[string]any),
+				}
+			}
+			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeVLLMGenerate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodeCtx := newReqCtx()
+			if err := decode.(*DecodeStep).prepareDecodeBody(context.Background(), decodeCtx); err != nil {
+				t.Fatal(err)
+			}
+			// Compared as JSON: prefill may hold rendered []uint32 where decode
+			// holds the client's decoded numbers.
+			for _, field := range []string{"token_ids", "features", "content_parts"} {
+				got, inPrefill := prefillBody[field]
+				want, inDecode := decodeCtx.Body[field]
+				gotJSON, err := json.Marshal(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantJSON, err := json.Marshal(want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if inPrefill != inDecode || string(gotJSON) != string(wantJSON) {
+					t.Errorf("%s: prefill has %s (present=%v), decode has %s (present=%v)", field, gotJSON, inPrefill, wantJSON, inDecode)
+				}
+			}
+		})
+	}
+}

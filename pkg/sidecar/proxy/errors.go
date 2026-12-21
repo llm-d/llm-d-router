@@ -62,13 +62,18 @@ func errorBadGateway(w http.ResponseWriter, r *http.Request) error {
 	return sendError(w, r, http.StatusBadGateway, reqcommon.InternalErrorMessage(errorRequestID(r)))
 }
 
-// errorRequestID returns the x-request-id of r for an error response, or "" if
-// it is missing or fails reqcommon.ValidRequestID.
+// canonicalRequestIDHeader is the key http.Header stores x-request-id under.
+// Reading through the canonical spelling skips the canonicalization, and its
+// allocation, that Header.Get performs on a lowercase key.
+var canonicalRequestIDHeader = http.CanonicalHeaderKey(reqcommon.RequestIDHeaderKey)
+
+// errorRequestID returns the x-request-id of r for an error response or a span
+// attribute, or "" if it is missing or fails reqcommon.ValidRequestID.
 func errorRequestID(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.ValidRequestID(id) {
+	if id := r.Header.Get(canonicalRequestIDHeader); reqcommon.ValidRequestID(id) {
 		return id
 	}
 	return ""
