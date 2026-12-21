@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -540,12 +541,16 @@ func applyTrafficSplit(shares map[string]float64, classes map[string]string, spl
 			unlisted += share
 		}
 	}
-	// Sum before dividing, so percents summing to 100 give exactly 1.
 	pinnedPercent := 0.0
 	for class := range classTotal {
 		pinnedPercent += percents[class]
 	}
 	pinned := pinnedPercent / 100
+	// Percents summing to 100 pin exactly 1, so the gap check below stays off
+	// and unlisted classes get no residual share.
+	if math.Abs(pinnedPercent-100) <= percentRoundoff {
+		pinned = 1
+	}
 	if len(classTotal) == 0 {
 		return shares
 	}
