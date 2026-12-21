@@ -82,6 +82,12 @@ type Config struct {
 	EmitEndpointScores         bool     // Enables emitting per-endpoint scheduler scores in the request-path dynamic metadata.
 	EnableToolCallingTelemetry bool     // Enables tool-calling request and response telemetry.
 	TraceBaggageKeys           []string // W3C Baggage keys recorded as attributes on the request span.
+	// EnableRequestIDResponseHeader returns the resolved request ID to the client,
+	// so a reported request can be found in the EPP logs and traces. On by default.
+	EnableRequestIDResponseHeader bool
+	// EnableTraceparentResponseHeader returns the request span's W3C trace context
+	// to the client, which exposes trace IDs outside the cluster.
+	EnableTraceparentResponseHeader bool
 	// FairnessIDMetricLabelLimit caps the number of distinct fairness_id label values recorded on metrics; values
 	// beyond the cap collapse to a single overflow series, and 0 collapses all of them. default-flow and
 	// operator-configured fairness IDs do not count against the cap. Bounds metric cardinality in deployments with
@@ -124,6 +130,7 @@ func DefaultConfig() Config {
 		PluginStateStalenessThreshold:    fwkplugin.DefaultStalenessThreshold,
 		MaxRequestBodySize:               DefaultMaxRequestBodySizeForLimit(bodyLimit),
 		RequestBodyMemoryLimit:           bodyLimit,
+		EnableRequestIDResponseHeader:    true,
 		FairnessIDMetricLabelLimit:       metricsutil.DefaultFairnessIDLabelLimit,
 	}
 }

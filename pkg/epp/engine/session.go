@@ -153,6 +153,8 @@ type SessionDeps struct {
 	EmitEndpointScores          bool
 	ToolCallingTelemetryEnabled bool
 	ForwardInputControlHeaders  bool
+	RequestIDResponseHeader     bool
+	TraceparentResponseHeader   bool
 }
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
@@ -652,7 +654,14 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 		if attrs := baggageAttributes(ctx, s.deps.TraceBaggageKeys); len(attrs) > 0 {
 			span.SetAttributes(attrs...)
 		}
-		span.SetAttributes(semconv.LLMDEPPAPISurface(s.apiSurface.String()))
+		// The request ID lands on the root span, not only on the scheduling
+		// children, so searching it in a trace backend reaches the trace. It is
+		// the validated ID, the one a reply and an error body quote; a client
+		// header that fails validation stays on the children alone.
+		span.SetAttributes(
+			semconv.LLMDEPPAPISurface(s.apiSurface.String()),
+			semconv.GenAIRequestID(s.RequestID()),
+		)
 		tracing.AttributeRequest(ctx, span)
 	}
 	if enrichedCtx := tracing.LoggerWithSpanContext(ctx, span); enrichedCtx != ctx {
@@ -774,7 +783,7 @@ func (s *Session) tryRespondLocally(ctx context.Context) (*LocalReply, bool, err
 			"responder", responder.TypedName(), "path", reqLine.Path)
 		return &LocalReply{
 			StatusCode: statusCode,
-			Headers:    resp.Headers,
+			Headers:    s.withCorrelationHeaders(resp.Headers),
 			Body:       resp.Body,
 		}, true, nil
 	}
@@ -943,6 +952,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 			LocalReply: &LocalReply{
 				StatusCode: s.AnswerStatus,
 				GRPCCode:   codes.FailedPrecondition,
+				Headers:    s.withCorrelationHeaders(nil),
 			},
 		}, nil
 	}
@@ -1291,7 +1301,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 // buildResponseHeaderMutations computes response header additions and removals
 // relative to the given inbound response header snapshot.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
-	set := make(map[string]string, 2)
+	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
 		set[metadata.FlowQueueDurationHeaderKey] = strconv.FormatInt(s.FlowControlQueueDuration.Milliseconds(), 10)
@@ -1311,6 +1321,11 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 			continue
 		}
 		set[key] = value
+	}
+	// After the upstream headers, so a request ID the model server set in its own
+	// response is replaced by the one the EPP returns.
+	if requestID, traceparent := s.CorrelationHeaders(); requestID != "" || traceparent != "" {
+		setCorrelationHeaders(set, requestID, traceparent)
 	}
 	var remove []string
 	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
@@ -1582,7 +1597,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 		return &LocalReply{
 			StatusCode: http.StatusTooManyRequests,
 			GRPCCode:   codes.ResourceExhausted,
-			Headers:    headers,
+			Headers:    s.withCorrelationHeaders(headers),
 			Body:       []byte(evicted.Msg),
 		}
 	}
@@ -1594,7 +1609,7 @@ func (s *Session) formatEvictionReply() *LocalReply {
 	return &LocalReply{
 		StatusCode: formatted.StatusCode,
 		GRPCCode:   formatted.GRPCCode,
-		Headers:    headers,
+		Headers:    s.withCorrelationHeaders(headers),
 		Body:       formatted.Body,
 	}
 }
