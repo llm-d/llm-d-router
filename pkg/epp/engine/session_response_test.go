@@ -600,12 +600,20 @@ func TestSessionBatchPrefillDisconnect(t *testing.T) {
 	require.Nil(t, sess.ObserveBatchPrefill)
 }
 
+// TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks covers body frames
+// that carry no bytes, or only the SSE comment lines a stream opens with: the
+// plugins see a chunk only when it delivers response content, so the first
+// chunk they see is the first response byte, and they always see the end of
+// the stream.
 func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 	t.Parallel()
 	type frame struct {
 		body        []byte
 		endOfStream bool
 	}
+	// respStreamingBodyWithUsage ends in a partial line, which joins the next
+	// chunk. A row that sends a chunk after the data needs whole lines.
+	wholeLines := strings.TrimRight(respStreamingBodyWithUsage, "\t")
 	tests := []struct {
 		name          string
 		chunks        []frame
@@ -630,6 +638,80 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			},
 			wantBodyCalls: []bool{true},
 		},
+		{
+			name: "keepalives_before_data",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_split_across_frames",
+			chunks: []frame{
+				{body: []byte(": keep")},
+				{body: []byte("alive\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_and_data_in_one_frame",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n" + respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "data_line_split_across_frames",
+			chunks: []frame{
+				{body: []byte(respStreamingBodyWithUsage[:10])},
+				{body: []byte(respStreamingBodyWithUsage[10:])},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "comment_after_data",
+			chunks: []frame{
+				{body: []byte(wholeLines)},
+				{body: []byte(": keepalive\n\n")},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line_split",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n" + wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line_whole",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes) + "\n\n")},
+				{body: []byte(wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_opening_comment_split",
+			chunks: []frame{
+				{body: []byte(": " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n\n")},
+				{body: []byte(wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -651,6 +733,30 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			assert.Equal(t, 10, sess.Usage.CompletionTokens)
 		})
 	}
+}
+
+// The keepalives a stream opens with set neither the first token time nor an
+// inter-token latency sample: TTFT is the time of the first event.
+func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sess := NewSession(t.Context(), SessionDeps{
+			ParserRegistry: newTestParserRegistry(),
+			Director:       &recordingSessionDirector{},
+		})
+		sess.ModelServerStreaming = true
+		sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		dataReceived := time.Now()
+		sess.OnResponseBodyChunk(t.Context(), []byte(respStreamingBodyWithUsage), false)
+
+		assert.True(t, dataReceived.Equal(sess.FirstTokenTimestamp), "FirstTokenTimestamp = %v, want %v", sess.FirstTokenTimestamp, dataReceived)
+		assert.Nil(t, sess.itlObserver, "no inter-token latency is observed before the second event chunk")
+	})
 }
 
 func TestSessionHandleResponseBody_AnthropicCacheReadAcrossChunks(t *testing.T) {
