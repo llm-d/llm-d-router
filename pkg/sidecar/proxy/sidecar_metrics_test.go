@@ -2050,6 +2050,98 @@ func TestHandleNIXLV2SerialPrefillTimeout(t *testing.T) {
 	}
 }
 
+// A decoder that accepts a streaming request and never sends its response
+// headers must not hold the request: the sidecar answers 504 marked as a decode
+// failure. Only the wait for the headers is bounded.
+func TestHandleNIXLV2SerialDecodeHeaderTimeout(t *testing.T) {
+	const (
+		timeout = 100 * time.Millisecond
+		// The fake decoder answers after holdFor, so without the timeout a held
+		// request succeeds slowly instead of answering 504.
+		holdFor = 10 * timeout
+	)
+	tests := []struct {
+		name        string
+		stream      bool
+		holdHeaders bool
+		wantCode    int
+		wantDelta   stageMetrics
+		wantStage   string
+	}{
+		{
+			name:   "a streaming decode that sends no headers answers 504",
+			stream: true, holdHeaders: true,
+			wantCode:  http.StatusGatewayTimeout,
+			wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1},
+			wantStage: routing.StageDecode,
+		},
+		{
+			name:     "a stream that sends its headers in time is not cut off",
+			stream:   true,
+			wantCode: http.StatusOK, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantStage: routing.StageNonePrefilled,
+		},
+		{
+			name:        "a non-streaming decode is not bounded",
+			holdHeaders: true,
+			wantCode:    http.StatusOK, wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
+			wantStage: routing.StageNonePrefilled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := httptest.NewServer(statusHandler(http.StatusOK, `{"kv_transfer_params":{}}`))
+			defer prefill.Close()
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tt.holdHeaders {
+					select {
+					case <-r.Context().Done():
+						return
+					case <-time.After(holdFor):
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				if !tt.holdHeaders {
+					time.Sleep(holdFor)
+				}
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			}))
+			defer decoder.Close()
+			decoderURL, err := url.Parse(decoder.URL)
+			require.NoError(t, err)
+
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL, DecodeHeaderTimeout: timeout})
+			s.logger = log.Log
+			s.decoderProxy = s.createDecoderProxyHandler(decoderURL, false)
+
+			before := snapshotStageMetrics(t)
+			body := textChatBody()
+			body["stream"] = tt.stream
+			req := chatRequest(t, body)
+			ctx, summary := withRequestSummary(context.WithValue(req.Context(), http.ServerContextKey, &http.Server{}))
+			req = req.WithContext(ctx)
+			rw := httptest.NewRecorder()
+			started := time.Now()
+			s.handleNIXLV2(stampFailedStage(rw, summary), req, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
+
+			assert.Equal(t, tt.wantCode, rw.Code, rw.Body.String())
+			assert.Equal(t, tt.wantStage, rw.Header().Get(routing.FailedStageHeader))
+			assert.Equal(t, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+			if tt.wantCode == http.StatusGatewayTimeout {
+				assert.Less(t, time.Since(started), holdFor)
+				assert.Contains(t, rw.Body.String(), "decode response headers timed out after 100ms")
+			} else {
+				assert.Contains(t, rw.Body.String(), "data: [DONE]")
+			}
+		})
+	}
+}
+
 // A client that disconnects while the prefill body is copied makes the reverse
 // proxy abort the same way a dropped prefill connection does.
 func TestHandleNIXLV2SerialClientCancelDuringPrefillBody(t *testing.T) {
