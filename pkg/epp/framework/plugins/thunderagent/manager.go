@@ -328,9 +328,9 @@ type endpointGauge struct {
 	capacity   float64
 }
 
-// sweep drops sessions with no turn in flight or pending that hold no KV or
-// have been idle past the TTL, and empty endpoints not seen for
-// endpointStaleAfter.
+// sweep drops sessions that hold no KV once their reservation expires,
+// sessions with no turn in flight or pending that have been idle past the
+// TTL, and empty endpoints not seen for endpointStaleAfter.
 func (m *sessionManager) sweep(now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -340,10 +340,16 @@ func (m *sessionManager) sweep(now time.Time) {
 		if now.Before(s.reservedUntil) {
 			continue
 		}
+		// A queued turn of a session that holds no KV is placed like a
+		// session never seen, not pinned to the pod it is bound to.
+		if s.size() == 0 {
+			m.removeLocked(id)
+			continue
+		}
 		if s.inflightTokens > 0 || m.pendingBySession[id] > 0 {
 			continue
 		}
-		if s.size() > 0 && now.Sub(s.lastActivity) <= m.ttl {
+		if now.Sub(s.lastActivity) <= m.ttl {
 			continue
 		}
 		m.removeLocked(id)

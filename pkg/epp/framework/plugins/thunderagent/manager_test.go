@@ -227,7 +227,8 @@ func TestReclaimLongestIdleFirst(t *testing.T) {
 
 // A live reservation keeps a session that holds no KV through the sweep;
 // once it expires the session is dropped, even if its only turn was rejected
-// within the idle TTL, but a session that holds KV stays until the idle TTL.
+// within the idle TTL and a retry is queued, but a session that holds KV
+// stays until the idle TTL.
 func TestSweepReservationExpiry(t *testing.T) {
 	m := newSessionManager(testConfig())
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
@@ -236,6 +237,7 @@ func TestSweepReservationExpiry(t *testing.T) {
 	rejected := m.bindLocked("rejected", ep)
 	rejected.lastResponseAt, rejected.lastActivity = t0, t0
 	rejected.reservedTokens, rejected.reservedUntil = 100, t0.Add(reservationTTL)
+	m.recordPending("rejected", "retry")
 	resumed := m.bindLocked("resumed", ep)
 	resumed.committedTokens, resumed.paused, resumed.lastActivity = 300, true, t0
 	resumed.reservedTokens, resumed.reservedUntil = 100, t0.Add(reservationTTL)
@@ -248,6 +250,7 @@ func TestSweepReservationExpiry(t *testing.T) {
 	require.NotContains(t, m.sessions, "fresh")
 	require.NotContains(t, m.sessions, "rejected")
 	require.NotContains(t, ep.sessions, "rejected")
+	require.Equal(t, 1, m.pendingBySession["rejected"])
 	require.Contains(t, m.sessions, "resumed")
 }
 

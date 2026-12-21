@@ -31,8 +31,8 @@ import (
 )
 
 // RequestHeader marks the request as pending for its session before flow
-// control, so Pick does not pause or sweep the session while a turn waits in
-// any queue or priority band.
+// control, so Pick does not pause, and sweep does not drop, a session that
+// holds KV while a turn waits in any queue or priority band.
 func (a *ThunderAgent) RequestHeader(_ context.Context, request *fwksched.InferenceRequest) error {
 	id := sessionID(request)
 	if id == "" || request.RequestID == "" {
