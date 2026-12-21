@@ -171,10 +171,38 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 			want:        map[string]any{"model": "test", "priority": 100},
 			wantMutated: false,
 		},
-		{name: "clamps_min_int32_for_vllm", priority: math.MinInt32, ctx: vllmCtx, payload: request.PayloadMap{"model": "test"}, want: map[string]any{"model": "test", "priority": math.MaxInt32}, wantMutated: true},
-		{name: "vllm_zero_omitted_is_noop", priority: 0, ctx: vllmCtx, payload: request.PayloadMap{"model": "test"}, want: map[string]any{"model": "test"}},
-		{name: "vllm_zero_overwrites_client_priority", priority: 0, ctx: vllmCtx, payload: request.PayloadMap{"model": "test", "priority": 5}, want: map[string]any{"model": "test", "priority": 0}, wantMutated: true},
-		{name: "sglang_zero_omitted_is_written", priority: 0, ctx: sglangCtx, payload: request.PayloadMap{"model": "test"}, want: map[string]any{"model": "test", "priority": 0}, wantMutated: true},
+		{
+			name:        "clamps_min_int32_for_vllm",
+			priority:    math.MinInt32,
+			payload:     request.PayloadMap{"model": "test"},
+			ctx:         vllmCtx,
+			want:        map[string]any{"model": "test", "priority": math.MaxInt32},
+			wantMutated: true,
+		},
+		{
+			name:        "vllm_zero_omitted_is_noop",
+			priority:    0,
+			payload:     request.PayloadMap{"model": "test"},
+			ctx:         vllmCtx,
+			want:        map[string]any{"model": "test"},
+			wantMutated: false,
+		},
+		{
+			name:        "vllm_zero_overwrites_client_priority",
+			priority:    0,
+			payload:     request.PayloadMap{"model": "test", "priority": 5},
+			ctx:         vllmCtx,
+			want:        map[string]any{"model": "test", "priority": 0},
+			wantMutated: true,
+		},
+		{
+			name:        "sglang_zero_omitted_is_written",
+			priority:    0,
+			payload:     request.PayloadMap{"model": "test"},
+			ctx:         sglangCtx,
+			want:        map[string]any{"model": "test", "priority": 0},
+			wantMutated: true,
+		},
 	}
 
 	for _, tt := range tests {
