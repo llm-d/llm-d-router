@@ -342,7 +342,10 @@ func (s *P2PSyncer) applySequencePageLocked(
 // minSequencedBytes computes a lower bound on the post-Advance window size so
 // Advance cannot allocate past the slot or byte cap, while still allowing
 // retractions in suffix to clear earlier prompts before measureSequencedLocked
-// enforces the exact retained limits.
+// enforces the exact retained limits. It counts each suffix element's payload
+// length so a peer at the byte cap cannot trigger a transient per-frame
+// allocation in Advance. Producers clear a retracted slot before encoding both
+// in one suffix. Otherwise this precheck counts both payloads.
 func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) (int64, bool) {
 	if limit <= 0 {
 		return 0, false
