@@ -537,6 +537,7 @@ coordinator:
   #            selects the EPP by the call's x-llm-d-epp-profile header. The pool of each EPP is
   #            router.modelServers.matchLabels plus the matchLabels of the role. The release renders
   #            no EPP of its own. Requires the decode role, and the role of each encode or prefill step.
+  #            Standalone chart only, and without an omni-stage step.
   # A call without the header goes to the decode profile (single) or to the decode EPP (perRole).
   eppTopology: single
 

@@ -1108,6 +1108,10 @@ done
 per_role_flags=(--set router.coordinator.eppTopology=perRole)
 expect_reject llm-d-router-standalone 'router.coordinator.eppTopology must be one of [single, perRole], got "perrole"' "${coordinator_args[@]}" \
   --set router.coordinator.eppTopology=perrole
+expect_reject llm-d-router-gateway 'eppTopology=perRole is supported only in the llm-d-router-standalone chart' \
+  ${coordinator_gateway_flags} "${per_role_flags[@]}"
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support an omni-stage step' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=decode'
 expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.proxy.priorityRouting' "${coordinator_args[@]}" "${per_role_flags[@]}" \
   --set router.proxy.priorityRouting.enabled=true
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.epp applies only with eppTopology=perRole' "${coordinator_args[@]}" \

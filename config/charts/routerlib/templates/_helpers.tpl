@@ -1421,6 +1421,12 @@ Coordinator validations.
     {{- fail (printf ".Values.router.coordinator.eppTopology must be one of [single, perRole], got %q" $topology) -}}
   {{- end -}}
   {{- $perRole := eq $topology "perRole" -}}
+  {{- if and $perRole (not $standalone) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole is supported only in the llm-d-router-standalone chart: the gateway chart renders one EPP and one InferencePool" -}}
+  {{- end -}}
+  {{- if and $perRole (include "llm-d-router.coordinator.omniStagePath" .) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support an omni-stage step in config.pipeline.steps: the config of a per-role EPP does not allow the path of the omni-stage calls" -}}
+  {{- end -}}
   {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
   {{- end -}}
