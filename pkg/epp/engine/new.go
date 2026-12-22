@@ -92,7 +92,7 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 	return func(o *newOptions) { o.decisionRecorder = recorder }
 }
 
-// WithSpanKind sets the kind of the session and request_orchestration spans.
+// WithSpanKind sets the kind of the request and request_orchestration spans.
 // The default is trace.SpanKindServer. A host that calls the engine under a
 // span of its own, such as an in-process proxy, sets trace.SpanKindInternal.
 func WithSpanKind(kind trace.SpanKind) Option {

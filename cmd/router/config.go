@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -122,11 +123,25 @@ func loadConfig(path string) (*routerConfig, error) {
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
+	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
+	// none, so a key with no default needs a binding for its env override.
+	for prefix, t := range map[string]reflect.Type{
+		"server":  reflect.TypeFor[routerServerConfig](),
+		"backend": reflect.TypeFor[backendConfig](),
+		"epp":     reflect.TypeFor[eppConfig](),
+	} {
+		for i := range t.NumField() {
+			_ = v.BindEnv(prefix + "." + t.Field(i).Tag.Get("mapstructure"))
+		}
+	}
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
 	if v.InConfig("gateway") {
 		return nil, errors.New("gateway is not supported by cmd/router: the router dials the worker pods itself; configure backend instead")
+	}
+	if coord.Server.Loopback != (config.FrontendLoopbackConfig{}) {
+		return nil, errors.New("server.loopback is not supported by cmd/router: pipeline calls go to the worker pod the engine selects")
 	}
 
 	def := engine.DefaultConfig()
@@ -161,6 +176,10 @@ func loadConfig(path string) (*routerConfig, error) {
 		return nil, err
 	}
 	if v.IsSet("server.max_request_body_size") {
+		// The engine reads 0 as unlimited, the Coordinator as its default.
+		if coord.Server.MaxRequestBodySize < 1 {
+			return nil, fmt.Errorf("server.max_request_body_size must be positive, got %d", coord.Server.MaxRequestBodySize)
+		}
 		eng.MaxRequestBodySize = int(coord.Server.MaxRequestBodySize * config.BytesPerMB)
 	} else {
 		// One limit for both layers that fits the shared body budget.
@@ -190,8 +209,8 @@ func loadConfig(path string) (*routerConfig, error) {
 	}, nil
 }
 
-// engineConfig maps e onto def. PoolNamespace and PodName fall back to the
-// NAMESPACE and POD_NAME environment variables, as in cmd/epp.
+// engineConfig maps e onto def. PoolNamespace falls back to the NAMESPACE
+// environment variable and PodName comes from POD_NAME, as in cmd/epp.
 func (e eppConfig) engineConfig(def engine.Config) (engine.Config, error) {
 	cfg := def
 	cfg.ConfigFile = e.ConfigFile
@@ -265,7 +284,7 @@ func (b backendConfig) podTransport() (http.RoundTripper, error) {
 	}
 	var rt http.RoundTripper = t
 	if b.Scheme == "https" {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: b.InsecureSkipVerify && b.CACertPath == ""} //#nosec G402 -- operator opt-in, as in metrics-data-source
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: b.InsecureSkipVerify && b.CACertPath == ""} //#nosec G402 -- default as in metrics-data-source; a CA path enables verification
 		if b.CACertPath != "" {
 			pem, err := os.ReadFile(b.CACertPath)
 			if err != nil {

@@ -17,8 +17,19 @@ limitations under the License.
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,6 +80,19 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	wantBody := min(64*mib, def.RequestBodyMemoryLimit/2)
 	assert.Equal(t, int(wantBody), cfg.engine.MaxRequestBodySize)
 	assert.Equal(t, max(1, wantBody/mib), cfg.coordinator.Server.MaxRequestBodySize)
+}
+
+// Keys without a default need an env binding, or Unmarshal skips them.
+func TestLoadConfig_EnvOverrides(t *testing.T) {
+	t.Setenv("COORDINATOR_EPP_POOL_NAME", "env-pool")
+	t.Setenv("COORDINATOR_SERVER_TRUST_FORWARDED_HEADERS", "true")
+	t.Setenv("COORDINATOR_BACKEND_CA_CERT_PATH", "/etc/router/ca.pem")
+	cfg, err := loadConfig(writeConfig(t, "epp:\n  config_text: \"{}\"\n"))
+	require.NoError(t, err)
+
+	assert.Equal(t, "env-pool", cfg.engine.PoolName)
+	assert.True(t, cfg.server.TrustForwardedHeaders)
+	assert.Equal(t, "/etc/router/ca.pem", cfg.backend.CACertPath)
 }
 
 func TestLoadConfig_BodyLimits(t *testing.T) {
@@ -123,6 +147,16 @@ func TestLoadConfig_Errors(t *testing.T) {
 			want: "gateway is not supported",
 		},
 		{
+			name: "loopback_block",
+			body: "server:\n  loopback:\n    engine: vllm\n    frontend_addr: 127.0.0.1:8000\n    callback_addr: 127.0.0.1:8001\n" + eppBlock,
+			want: "server.loopback is not supported",
+		},
+		{
+			name: "server_limit_zero",
+			body: "server:\n  max_request_body_size: 0\n" + eppBlock,
+			want: "server.max_request_body_size must be positive",
+		},
+		{
 			name: "bad_quantity",
 			body: eppBlock + "  request_body_memory_limit: lots\n",
 			want: "epp.request_body_memory_limit",
@@ -153,4 +187,82 @@ func TestLoadConfig_Errors(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
+}
+
+// untrustedCA is a self-signed CA that did not sign the test pod's certificate.
+var untrustedCA = sync.OnceValues(func() ([]byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "untrusted-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+})
+
+func writePEM(t *testing.T, der []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	return path
+}
+
+func TestPodTransport_HTTPS(t *testing.T) {
+	pod := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(pod.Close)
+	podCA := writePEM(t, pod.Certificate().Raw)
+	otherDER, err := untrustedCA()
+	require.NoError(t, err)
+	otherCA := writePEM(t, otherDER)
+	call := func(t *testing.T, b backendConfig) error {
+		t.Helper()
+		rt, err := b.podTransport()
+		require.NoError(t, err)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, pod.URL, nil)
+		require.NoError(t, err)
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+
+	for _, tc := range []struct {
+		name    string
+		backend backendConfig
+	}{
+		{name: "skip_verify_without_ca", backend: backendConfig{Scheme: "https", InsecureSkipVerify: true}},
+		{name: "ca_verifies_pod", backend: backendConfig{Scheme: "https", CACertPath: podCA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, call(t, tc.backend))
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		backend backendConfig
+	}{
+		{name: "ca_overrides_skip_verify", backend: backendConfig{Scheme: "https", InsecureSkipVerify: true, CACertPath: otherCA}},
+		{name: "verify_without_ca", backend: backendConfig{Scheme: "https"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var verifyErr *tls.CertificateVerificationError
+			require.ErrorAs(t, call(t, tc.backend), &verifyErr)
+		})
+	}
+}
+
+func TestPodTransport_InvalidCACert(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.pem")
+	require.NoError(t, os.WriteFile(path, []byte("not a certificate"), 0o600))
+	_, err := backendConfig{Scheme: "https", CACertPath: path}.podTransport()
+	require.ErrorContains(t, err, "no valid CA certificates")
 }

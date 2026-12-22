@@ -117,13 +117,41 @@ func TestServe_ShutdownOrder(t *testing.T) {
 
 func TestServe_ComponentFailureShutsDown(t *testing.T) {
 	srv, cfg, lis := newTestServer(t)
-	cfg.DrainTimeout = 0
+	// ready never closes, so the listener never opens and there is nothing to
+	// drain: serve must neither wait on ready nor for the drain window.
+	cfg.DrainTimeout = time.Hour
 	ev := &events{}
 	errBoom := errors.New("boom")
 	failing := component{name: "manager", run: func(context.Context) error { return errBoom }}
-	// ready never closes, so the server must not wait on it to stop.
-	err := serve(t.Context(), srv, cfg, lis, make(chan struct{}), func() { ev.add("drain") },
-		stage{failing}, stage{blocking(ev, "engine")})
-	require.ErrorIs(t, err, errBoom)
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(t.Context(), srv, cfg, lis, make(chan struct{}), func() { ev.add("drain") },
+			stage{failing}, stage{blocking(ev, "engine")})
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, errBoom)
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not return after the component failed")
+	}
 	assert.Equal(t, []string{"drain", "engine"}, ev.get())
+}
+
+func TestServe_FailureDuringDrainIsReturned(t *testing.T) {
+	srv, cfg, lis := newTestServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	errBoom := errors.New("boom")
+	// The component fails inside the drain window, after the shutdown signal.
+	draining := make(chan struct{})
+	failing := component{name: "engine", run: func(ctx context.Context) error {
+		select {
+		case <-draining:
+			return errBoom
+		case <-ctx.Done():
+			return nil
+		}
+	}}
+	err := serve(ctx, srv, cfg, lis, nil, func() { close(draining) }, stage{failing})
+	require.ErrorIs(t, err, errBoom)
 }

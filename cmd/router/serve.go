@@ -47,18 +47,21 @@ type stage []component
 //
 //  1. onDrain runs and srv starts draining: /readyz answers 503 and every
 //     response closes its connection.
-//  2. After cfg.DrainTimeout, srv shuts down within cfg.ShutdownTimeout.
+//  2. After cfg.DrainTimeout, srv shuts down within cfg.ShutdownTimeout. A srv
+//     that never opened its listener skips the drain window.
 //  3. Each stage stops, in the order given, and serve waits for it.
 //
 // srv opens its listener once ready is closed; a nil ready opens it at once.
-// lis, when non-nil, is the bound listener of srv; production passes nil.
-// serve returns the first failure joined with the errors of the shutdown.
+// lis, when non-nil, is the bound listener of srv.
+// serve returns the first failure, the next failure, and the errors of the
+// shutdown, joined. Failures beyond those two are logged.
 func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis net.Listener, ready <-chan struct{}, onDrain func(), stages ...stage) error {
 	failed := make(chan error, 1)
 	fail := func(err error) {
 		select {
 		case failed <- err:
 		default:
+			setupLog.Error(err, "Component failed after an earlier failure")
 		}
 	}
 
@@ -97,8 +100,9 @@ func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis
 	srvCtx, cancelSrv := context.WithCancel(context.Background())
 	defer cancelSrv()
 	stopping := make(chan struct{})
-	srvDone := make(chan error, 1)
+	srvDone := make(chan struct{})
 	go func() {
+		defer close(srvDone)
 		if ready != nil {
 			select {
 			case <-ready:
@@ -106,7 +110,6 @@ func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis
 				if lis != nil {
 					_ = lis.Close()
 				}
-				srvDone <- nil
 				return
 			}
 		}
@@ -116,12 +119,9 @@ func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis
 		} else {
 			err = srv.ListenAndServe(srvCtx)
 		}
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		} else {
+		if !errors.Is(err, http.ErrServerClosed) {
 			fail(fmt.Errorf("server: %w", err))
 		}
-		srvDone <- err
 	}()
 
 	var cause error
@@ -134,33 +134,40 @@ func serve(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis
 
 	onDrain()
 	srv.StartDrain()
-	srvExited := false
-	if cfg.DrainTimeout > 0 {
+	listening := ready == nil
+	if !listening {
+		select {
+		case <-ready:
+			listening = true
+		default:
+		}
+	}
+	if cfg.DrainTimeout > 0 && listening {
 		select {
 		case <-time.After(cfg.DrainTimeout):
-		case err := <-srvDone:
-			// The server exited during the drain window.
-			srvExited = true
-			if cause == nil {
-				cause = err
-			}
+		case <-srvDone:
 		}
 	}
 	close(stopping)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	errs := []error{cause, srv.Shutdown(shutdownCtx)}
-	cancel()
-	if !srvExited {
-		if err := <-srvDone; cause == nil {
-			errs = append(errs, err)
-		}
+	errs := []error{cause}
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		errs = append(errs, fmt.Errorf("server shutdown: %w", err))
 	}
+	cancel()
+	<-srvDone
 	cancelSrv()
 
 	for _, r := range runs {
 		r.cancel()
 		r.wg.Wait()
 		errs = append(errs, r.errs...)
+	}
+	// A failure after the shutdown trigger can still be buffered.
+	select {
+	case err := <-failed:
+		errs = append(errs, err)
+	default:
 	}
 	return errors.Join(errs...)
 }

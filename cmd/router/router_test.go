@@ -100,9 +100,12 @@ func TestRunRouter_FileDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		pipeline string
+		// wantKVTransfer: the worker call carries the kv_transfer_params the
+		// pipeline writes, which the engine keeps only for a trusted caller.
+		wantKVTransfer bool
 	}{
 		{name: "passthrough", pipeline: "pipeline:\n  steps: []\n"},
-		{name: "decode_step", pipeline: "pipeline:\n  kv_connector: kv-none\n  steps:\n    - type: decode\n"},
+		{name: "decode_step", pipeline: "pipeline:\n  kv_connector: kv-none\n  steps:\n    - type: decode\n", wantKVTransfer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			endpoints, calls := startWorker(t)
@@ -149,6 +152,7 @@ epp:
 			assert.Equal(t, "/v1/completions", call.path)
 			assert.Contains(t, call.body, `"prompt":"hi"`)
 			assert.Empty(t, call.callerAuth, "the trust token must not reach the worker")
+			assert.Equal(t, tc.wantKVTransfer, strings.Contains(call.body, `"kv_transfer_params"`), call.body)
 
 			cancel()
 			select {

@@ -167,11 +167,11 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(loaded),
 		engine.WithDecisionRecorder(recorder),
-		// The Coordinator step span is the server span of each worker call.
+		// The EPP spans are children of the Coordinator step span.
 		engine.WithSpanKind(trace.SpanKindInternal),
 	}
-	// With Kubernetes discovery from the epp keys, the InferenceObjective and
-	// InferenceModelRewrite reconcilers serve that InferencePool.
+	// With epp.pool_name, the InferenceObjective and InferenceModelRewrite
+	// reconcilers serve that InferencePool.
 	var flagDiscovery engine.KubernetesDiscovery
 	if mode == engine.RunModeK8s && !engine.KubernetesDiscoveryPlugin(loaded.RawConfig) {
 		if flagDiscovery, err = engine.NewKubernetesDiscovery(&cfg.engine); err != nil {
@@ -360,7 +360,7 @@ func registerEPPMetrics(raw *configapiv1.EndpointPickerConfig, ds datastore.Data
 }
 
 // drainPlugins tells every plugin that implements fwkplugin.Drainer that the
-// router stopped taking new requests.
+// router started to drain.
 func drainPlugins(handle fwkplugin.Handle) {
 	if handle == nil {
 		return
