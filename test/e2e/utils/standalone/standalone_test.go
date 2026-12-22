@@ -271,8 +271,8 @@ func TestStandaloneChartServiceModeFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if router.eppDeployment != eppName || router.Selector[proxySelectorKey] != "" {
-		t.Fatalf("EPP Deployment = %q, selector = %v", router.eppDeployment, router.Selector)
+	if router.eppWorkload != eppName || router.eppWorkloadKind != testutils.KindDeployment || router.Selector[proxySelectorKey] != "" {
+		t.Fatalf("EPP %s = %q, selector = %v", router.eppWorkloadKind, router.eppWorkload, router.Selector)
 	}
 	if router.ProxySelector == nil || router.proxyReplicas < 1 {
 		t.Fatalf("service mode proxy selector = %v, replicas = %d", router.ProxySelector, router.proxyReplicas)
@@ -308,6 +308,24 @@ func TestStandaloneChartServiceModeFailOpen(t *testing.T) {
 	}
 }
 
+// decodeStandalonePodTemplate reads spec.template from either workload kind the
+// chart renders for the EPP.
+func decodeStandalonePodTemplate(t *testing.T, obj *unstructured.Unstructured) corev1.PodTemplateSpec {
+	t.Helper()
+	if obj == nil {
+		t.Fatal("workload not rendered")
+	}
+	rawTemplate, found, err := unstructured.NestedMap(obj.Object, "spec", "template")
+	if err != nil || !found {
+		t.Fatalf("read pod template of %s %q: found=%v err=%v", obj.GetKind(), obj.GetName(), found, err)
+	}
+	var template corev1.PodTemplateSpec
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rawTemplate, &template); err != nil {
+		t.Fatalf("decode pod template of %s %q: %v", obj.GetKind(), obj.GetName(), err)
+	}
+	return template
+}
+
 func decodeStandaloneDeployment(t *testing.T, obj *unstructured.Unstructured) appsv1.Deployment {
 	t.Helper()
 	if obj == nil {
@@ -338,12 +356,21 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		proxyMode ProxyMode
-		failOpen  *bool
+		name            string
+		proxyMode       ProxyMode
+		failOpen        *bool
+		priorityRouting *PriorityRouting
+		wantEPPKind     string
 	}{
-		{name: "sidecar_mode", proxyMode: ProxyModeSidecar},
-		{name: "service_mode", proxyMode: ProxyModeService, failOpen: ptr.To(true)},
+		{name: "sidecar_mode", proxyMode: ProxyModeSidecar, wantEPPKind: testutils.KindDeployment},
+		{name: "service_mode", proxyMode: ProxyModeService, failOpen: ptr.To(true), wantEPPKind: testutils.KindDeployment},
+		{
+			name:            "service_mode_statefulset_epp",
+			proxyMode:       ProxyModeService,
+			failOpen:        ptr.To(true),
+			priorityRouting: &PriorityRouting{PrimaryReplicas: 1, StandbyReplicas: 1},
+			wantEPPKind:     testutils.KindStatefulSet,
+		},
 	}
 
 	for _, tc := range cases {
@@ -355,6 +382,7 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 				ReleaseName:         poolName,
 				ProxyMode:           tc.proxyMode,
 				FailOpen:            tc.failOpen,
+				PriorityRouting:     tc.priorityRouting,
 				DeploymentOverrides: overrides,
 			}
 
@@ -368,12 +396,15 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 				objects[obj.GetKind()+"/"+obj.GetName()] = obj
 			}
 
-			eppDeploy := decodeStandaloneDeployment(t, objects["Deployment/"+eppName])
-			if got := eppDeploy.Spec.Template.Spec.TerminationGracePeriodSeconds; got == nil || *got != 1 {
+			if router.eppWorkloadKind != tc.wantEPPKind {
+				t.Fatalf("EPP workload kind = %q, want %q", router.eppWorkloadKind, tc.wantEPPKind)
+			}
+			eppTemplate := decodeStandalonePodTemplate(t, objects[tc.wantEPPKind+"/"+eppName])
+			if got := eppTemplate.Spec.TerminationGracePeriodSeconds; got == nil || *got != 1 {
 				t.Fatalf("EPP terminationGracePeriodSeconds = %v, want 1", got)
 			}
 
-			epp := containerByName(t, eppDeploy.Spec.Template.Spec.Containers, "epp")
+			epp := containerByName(t, eppTemplate.Spec.Containers, "epp")
 			if epp.StartupProbe == nil || epp.StartupProbe.PeriodSeconds != 1 || epp.StartupProbe.FailureThreshold != 300 || epp.StartupProbe.TimeoutSeconds != 5 {
 				t.Fatalf("unexpected EPP startupProbe: %+v", epp.StartupProbe)
 			}
@@ -387,7 +418,7 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 				t.Fatalf("EPP preStop must be disabled, got %+v", epp.Lifecycle)
 			}
 
-			proxyContainers := eppDeploy.Spec.Template.Spec.Containers
+			proxyContainers := eppTemplate.Spec.Containers
 			if tc.proxyMode == ProxyModeService {
 				if len(router.Selector) == 0 || len(router.ProxySelector) == 0 || router.proxyReplicas < 1 {
 					t.Fatalf("service mode selectors/replicas lost after override: sel=%v proxySel=%v replicas=%d",
@@ -419,6 +450,59 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 	}
 	if _, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000}); err == nil {
 		t.Fatal("expected error for negative probePeriodSeconds")
+	}
+}
+
+func TestStandaloneChartStatefulSetEPP(t *testing.T) {
+	cfg := testConfig("e2e-sts", "registry.example:5000/team/router:dev")
+	cfg.ProxyMode, cfg.FailOpen = ProxyModeService, ptr.To(true)
+	cfg.PriorityRouting = &PriorityRouting{PrimaryReplicas: 2, StandbyReplicas: 1}
+
+	router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if router.eppWorkloadKind != testutils.KindStatefulSet || router.eppWorkload != eppName {
+		t.Fatalf("EPP workload = %s/%q, want %s/%q", router.eppWorkloadKind, router.eppWorkload, testutils.KindStatefulSet, eppName)
+	}
+	if len(router.Selector) == 0 || router.Selector[proxySelectorKey] != "" {
+		t.Fatalf("EPP selector must be non-empty and must not be the proxy selector, got %v", router.Selector)
+	}
+	if len(router.ProxySelector) == 0 || router.proxyReplicas < 1 {
+		t.Fatalf("proxy selector = %v, replicas = %d", router.ProxySelector, router.proxyReplicas)
+	}
+	if reflect.DeepEqual(router.Selector, router.ProxySelector) {
+		t.Fatalf("EPP and proxy selectors must differ, both are %v", router.Selector)
+	}
+
+	var statefulSets, deployments []string
+	for _, obj := range router.objects {
+		switch obj.GetKind() {
+		case testutils.KindStatefulSet:
+			statefulSets = append(statefulSets, obj.GetName())
+		case testutils.KindDeployment:
+			deployments = append(deployments, obj.GetName())
+		}
+	}
+	if !reflect.DeepEqual(statefulSets, []string{eppName}) {
+		t.Fatalf("rendered StatefulSets = %v, want only the EPP", statefulSets)
+	}
+	if len(deployments) != 1 {
+		t.Fatalf("rendered Deployments = %v, want only the proxy", deployments)
+	}
+
+	// priorityRouting resolves the EPP replica count from primaryReplicas plus
+	// standbyReplicas, not from router.epp.replicas.
+	objects := make(map[string]*unstructured.Unstructured)
+	for _, obj := range router.objects {
+		objects[obj.GetKind()+"/"+obj.GetName()] = obj
+	}
+	replicas, _, err := unstructured.NestedInt64(objects[testutils.KindStatefulSet+"/"+eppName].Object, "spec", "replicas")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replicas != 3 {
+		t.Fatalf("EPP StatefulSet replicas = %d, want 3", replicas)
 	}
 }
 
