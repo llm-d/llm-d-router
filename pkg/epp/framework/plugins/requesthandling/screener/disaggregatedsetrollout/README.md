@@ -710,8 +710,9 @@ With one, replicas share it as follows:
    The table has loaded the peers' assignments once two refreshes of every
    shard have succeeded one second apart and a later publish read a snapshot
    from at least one peer for every shard: `redis-syncer` returns peer shards
-   with each write, and a `p2p-syncer` peer sends this replica its shards on
-   its first refresh after this replica's first one.
+   with each write, and a `p2p-syncer` peer sends this replica its shards when
+   it connects, and on its first refresh after this replica's first one, since
+   shards that arrive before that are dropped.
    A successful send alone does not load the table, since a `p2p-syncer` send
    that reaches no peer succeeds too.
    One peer is enough, and it may be one that is still loading.

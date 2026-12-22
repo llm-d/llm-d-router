@@ -304,7 +304,7 @@ func TestV2UpgradeAndRollbackAcrossRestart(t *testing.T) {
 	// Simulate a delayed publisher writing into the old v1 queue after the switch.
 	staleV1 := make([]byte, 512)
 	oldV1Queue.bytes.Add(int64(len(staleV1)))
-	oldV1Queue.ch <- staleV1
+	oldV1Queue.ch <- queuedFrame{data: staleV1}
 
 	// Roll peer back to v1-only on the same address; a falls back to v1 cleanly
 	// with a brand-new queue rather than reusing oldV1Queue.
@@ -659,7 +659,7 @@ func TestV2NegotiatedMaxFrameBytes(t *testing.T) {
 		q := a.link("peer").queue.Load()
 		oversizedPreQueued := make([]byte, peerLimit+1024)
 		q.bytes.Add(int64(len(oversizedPreQueued)))
-		q.ch <- oversizedPreQueued
+		q.ch <- queuedFrame{data: oversizedPreQueued}
 
 		sizes := map[string]int{
 			"x/fit-1":   1800,
@@ -762,7 +762,7 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 
 		gotEndpoints := map[string]int{}
 		for len(q.ch) > 0 {
-			frame := <-q.ch
+			frame := (<-q.ch).data
 			assert.LessOrEqual(t, len(frame), limit)
 			var req v2pb.SyncRequest
 			require.NoError(t, proto.Unmarshal(frame, &req))
@@ -780,6 +780,54 @@ func TestPackV2SizeMatchesProtoMarshal(t *testing.T) {
 		assert.Len(t, gotEndpoints, len(values))
 		q.bytes.Store(0)
 	}
+}
+
+func TestV2RestartedPeerGetsStateBeforeRefresh(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	mesh(a, b)
+	a.loads.set(testEndpointID, 5)
+	publishUntil(t, func() bool { return b.requests(testEndpointID) == 5 }, a, b)
+
+	address := b.address()
+	b.syncer.close()
+	restarted := newV2Replica(t, "b", address)
+	restarted.peers.set(peerOf("a", a.address()))
+	publishUntil(t, func() bool { return restarted.requests(testEndpointID) == 5 }, a, restarted)
+	assert.Equal(t, linkProtocolV2, a.link("b").protocol())
+}
+
+func TestV2SyncLinkSendsQueuedDeletesBeforeValues(t *testing.T) {
+	const deleted, recreated = "x/deleted", "x/recreated"
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	link := &peerLink{}
+	q := link.setProtocol(linkProtocolV2)
+	link.v2MaxFrame.Store(maxV2MessageBytes)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	a.loads.set(deleted, 1)
+	a.loads.set(recreated, 2)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{deleted, recreated}, time.Second))
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, deleted))
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, recreated))
+	a.loads.set(recreated, 3)
+	require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{recreated}, time.Second))
+
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 3)
+	snapshots := make([]*v2pb.SnapshotBatch, len(stream.frames))
+	for i, frame := range stream.frames {
+		var req v2pb.SyncRequest
+		require.NoError(t, proto.Unmarshal(frame, &req))
+		snapshots[i] = req.GetSnapshot()
+		require.NotNil(t, snapshots[i])
+	}
+	assert.Equal(t, []string{deleted}, snapshots[0].GetDeleted())
+	assert.Equal(t, []string{recreated}, snapshots[1].GetDeleted())
+	require.Len(t, snapshots[2].GetValues(), 1)
+	assert.Equal(t, recreated, snapshots[2].GetValues()[0].GetEndpointId())
+	assert.Equal(t, encodedLoad(t, 3), snapshots[2].GetValues()[0].GetPayload())
+	assert.Empty(t, q.ch)
 }
 
 func TestDelayedFirstFrameAfterNewerStreamClosesIsRejected(t *testing.T) {

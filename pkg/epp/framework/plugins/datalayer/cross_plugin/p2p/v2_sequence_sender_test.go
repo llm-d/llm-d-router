@@ -486,10 +486,10 @@ func TestV2SequenceSenderNeverConnectedPeerSkipsGobAndQueue(t *testing.T) {
 	q := link.queue.Load()
 	for {
 		select {
-		case raw := <-q.ch:
-			q.bytes.Add(-int64(len(raw)))
+		case frame := <-q.ch:
+			q.bytes.Add(-int64(len(frame.data)))
 			var req v2pb.SyncRequest
-			require.NoError(t, proto.Unmarshal(raw, &req))
+			require.NoError(t, proto.Unmarshal(frame.data, &req))
 			assert.Nil(t, req.GetSequence(), "unknown-capability link must not queue sequenced windows")
 			assert.Nil(t, req.GetSnapshot(), "unknown-capability link must not queue sequenced snapshots")
 		default:
@@ -655,7 +655,7 @@ func TestV2SequenceSenderLiveTrafficDoesNotStarveRepairs(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for floodCtx.Err() == nil {
-			a.syncer.enqueueFrameToLink(link, q, maxV2QueuedBytes, hbFrame)
+			a.syncer.enqueueFrameToLink(link, q, maxV2QueuedBytes, queuedFrame{data: hbFrame})
 		}
 	})
 	defer func() {
@@ -1690,16 +1690,13 @@ func TestV2SequenceSenderPeerSnapshotRecovery(t *testing.T) {
 				next := []*peerLink{seq}
 				s.linkList.Store(&next)
 				s.enqueueSequenceMarkersTo(seq, seq.queue.Load(), maxV2MessageBytes)
-				s.resendAll()
 			case "higher_limit":
 				next := []*peerLink{newSenderTestLink(v2CapSnapshot, maxV2MessageBytes)}
 				s.linkList.Store(&next)
-				s.resendAll()
 			case "mixed":
 				next := []*peerLink{snap, seq}
 				s.linkList.Store(&next)
 				s.enqueueSequenceMarkersTo(seq, seq.queue.Load(), maxV2MessageBytes)
-				s.resendAll()
 			}
 			for range 3 {
 				err := s.Set(t.Context(), spec, testEndpointID)
@@ -1755,7 +1752,6 @@ func TestV2SequenceSenderSnapshotDisconnectBetweenPasses(t *testing.T) {
 			require.Empty(t, s.SetBatch(t.Context(), nextSpec, ids, time.Second))
 
 			s.linkList.Store(&links)
-			s.resendAll()
 			require.NoError(t, s.Set(t.Context(), spec, "ns/b"))
 			assert.NotEqual(t, oldData, s.sent[testPrefixStateKey]["ns/b"].data)
 		})
@@ -1831,7 +1827,7 @@ func TestV2SequenceSenderPartialSendDoesNotSuppressHeartbeat(t *testing.T) {
 	q := snap.queue.Load()
 	require.Len(t, q.ch, 1)
 	var req v2pb.SyncRequest
-	require.NoError(t, proto.Unmarshal(<-q.ch, &req))
+	require.NoError(t, proto.Unmarshal((<-q.ch).data, &req))
 	assert.NotNil(t, req.GetHeartbeat())
 }
 
@@ -1868,8 +1864,78 @@ func TestV2DeleteHoldsSendMuWhileQueueing(t *testing.T) {
 	q := open.queue.Load()
 	require.Len(t, q.ch, 2)
 	var first, second v2pb.SyncRequest
-	require.NoError(t, proto.Unmarshal(<-q.ch, &first))
-	require.NoError(t, proto.Unmarshal(<-q.ch, &second))
+	require.NoError(t, proto.Unmarshal((<-q.ch).data, &first))
+	require.NoError(t, proto.Unmarshal((<-q.ch).data, &second))
 	assert.Equal(t, []string{testEndpointID}, first.GetSnapshot().GetDeleted())
 	assert.Equal(t, uint64(2), second.GetSequence().GetPages()[0].GetEpoch())
+}
+
+func TestV2SyncLinkSendsWhatThePeerSupports(t *testing.T) {
+	tests := []struct {
+		name    string
+		capMode int32
+		want    []string
+	}{
+		{name: "snapshot", capMode: v2CapSnapshot, want: []string{"x/load", "ns/window"}},
+		// Markers cover ns/window on a sequenced link.
+		{name: "sequenced", capMode: v2CapSequenced, want: []string{"x/load"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newV2Replica(t, "a", "127.0.0.1:0")
+			healthy := newSenderTestLink(v2CapSnapshot, minV2FrameBytes)
+			a.syncer.linkList.Store(&[]*peerLink{healthy})
+			a.loads.set("x/load", 5)
+			require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{"x/load"}, time.Second))
+			h := newPrefixHarness()
+			setHarnessPrefix(h, "ns/window", makePrefixSet(0, []uint64{1}))
+			setHarnessPrefix(h, "ns/too-large", makePrefixSet(0, make([]uint64, 8192)))
+			failures := a.syncer.SetBatch(t.Context(), h.spec(), []string{"ns/window", "ns/too-large"}, time.Second)
+			require.Len(t, failures, 1)
+			require.ErrorIs(t, failures["ns/too-large"], errMessageTooLarge)
+			queued := len(healthy.queue.Load().ch)
+
+			stream := &sentFrames{}
+			require.NoError(t, a.syncer.syncLink(stream, newSenderTestLink(tt.capMode, maxV2MessageBytes)))
+			got := make([]string, 0, len(tt.want))
+			for _, frame := range stream.frames {
+				var req v2pb.SyncRequest
+				require.NoError(t, proto.Unmarshal(frame, &req))
+				for _, ev := range req.GetSnapshot().GetValues() {
+					got = append(got, ev.GetEndpointId())
+				}
+			}
+			assert.ElementsMatch(t, tt.want, got)
+			assert.Len(t, healthy.queue.Load().ch, queued, "the connected peer gets nothing extra")
+		})
+	}
+}
+
+func TestV2SyncLinkDropsQueuedPagesForSnapshotPeer(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	link := newSenderTestLink(v2CapSequenced, maxV2MessageBytes)
+	a.syncer.linkList.Store(&[]*peerLink{link})
+	h := newPrefixHarness()
+	setHarnessPrefix(h, "ns/kept", makePrefixSet(0, []uint64{1}))
+	setHarnessPrefix(h, "ns/deleted", makePrefixSet(0, []uint64{2}))
+	require.Empty(t, a.syncer.SetBatch(t.Context(), h.spec(), []string{"ns/kept", "ns/deleted"}, time.Second))
+	require.NoError(t, a.syncer.Delete(t.Context(), testPrefixStateKey, "ns/deleted"))
+	q := link.queue.Load()
+	require.Len(t, q.ch, 2)
+
+	// The peer restarts as a version without sequenced sync.
+	link.v2Cap.Store(v2CapSnapshot)
+	stream := &sentFrames{}
+	require.NoError(t, a.syncer.syncLink(stream, link))
+	require.Len(t, stream.frames, 1)
+	var req v2pb.SyncRequest
+	require.NoError(t, proto.Unmarshal(stream.frames[0], &req))
+	assert.Equal(t, []string{"ns/deleted"}, req.GetSnapshot().GetDeleted())
+
+	require.Empty(t, a.syncer.SetBatch(t.Context(), h.spec(), []string{"ns/kept"}, time.Second))
+	require.Len(t, q.ch, 1, "the next publish sends the window as a snapshot")
+	req.Reset()
+	require.NoError(t, proto.Unmarshal((<-q.ch).data, &req))
+	require.Len(t, req.GetSnapshot().GetValues(), 1)
+	assert.Equal(t, "ns/kept", req.GetSnapshot().GetValues()[0].GetEndpointId())
 }

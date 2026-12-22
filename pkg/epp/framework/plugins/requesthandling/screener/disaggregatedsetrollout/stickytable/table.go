@@ -718,8 +718,9 @@ func (t *Table) dueShards(now time.Time) (ids []string, refresh bool) {
 // RefreshInterval apart, and a publish after them read a snapshot from at
 // least one peer for every shard.
 // Redis returns the peers' shards with the first refresh.
-// A p2p peer accepts shards only under IDs it sent itself, so the peers'
-// shards arrive with their refreshes after this replica's first one.
+// A p2p replica accepts shards only under IDs it sent itself, so the peers'
+// shards arrive with their refreshes after this replica's first one, or when
+// a peer connects after it.
 // A send that reaches no peer succeeds too, which is why a refresh alone
 // does not load the table.
 // With no peer at all the table never loads, and the caller decides how long
