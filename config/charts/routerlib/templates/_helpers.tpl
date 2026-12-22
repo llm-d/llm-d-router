@@ -517,6 +517,19 @@ Standalone uses proxy presets merged with explicit proxy overrides.
     {{- $_ := set $resolved "ports" $resolvedPorts -}}
   {{- end -}}
 {{- end -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+  {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
+  {{- $ports := index $resolved "ports" | default list -}}
+  {{- $present := false -}}
+  {{- range $ports -}}
+    {{- if eq (int .containerPort) $gatewayPort -}}
+      {{- $present = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $present -}}
+    {{- $_ := set $resolved "ports" (append $ports (dict "containerPort" $gatewayPort "name" (printf "http-%d" $gatewayPort))) -}}
+  {{- end -}}
+{{- end -}}
 {{- $resolved = omit $resolved "agentgateway" "presets" "proxyType" -}}
 {{- toYaml $resolved -}}
 {{- end -}}
@@ -790,6 +803,7 @@ true
 {{- include "llm-d-router.validations.epp.autoscaling" . }}
 {{- include "llm-d-router.validations.epp.podLabels" . }}
 {{- include "llm-d-router.validations.epp.requestHandler" . }}
+{{- include "llm-d-router.validations.coordinator" . }}
 {{- $isPriorityRouting := eq (include "llm-d-router.priorityRouting.enabled" .) "true" -}}
 {{- if and $isPriorityRouting (ne (include "llm-d-router.proxyMode" .) "service") -}}
 {{- fail "priorityRouting is only supported when proxy mode is set to 'service' (router.proxy.mode=service)" -}}
@@ -961,8 +975,8 @@ checksum/config: {{ $config | sha256sum }}
 {{- end -}}
 
 {{/*
-Caller auth (router.callerAuth): the Secret that the EPP verifies the signature of a Coordinator call
-with, and its mount in the EPP.
+Caller auth (router.callerAuth): the Secret that the Coordinator signs with and the EPP verifies
+with, mounted at the same path in both.
 */}}
 {{- define "llm-d-router.callerAuth.secretName" -}}
 {{- dig "secretName" "" (.Values.router.callerAuth | default dict) | default "" | toString | trim -}}
@@ -988,5 +1002,260 @@ with, and its mount in the EPP.
     items:
       - key: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
         path: {{ include "llm-d-router.callerAuth.secretFile" $ | base }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+How the EPP of this context treats the body fields that a Coordinator writes: "auth" when its
+selected config verifies a caller signature, "trust" when the config sets trustCaller, empty when
+the EPP drops the fields.
+*/}}
+{{- define "llm-d-router.epp.callerFieldsMode" -}}
+{{- $epp := .Values.router.epp | default dict -}}
+{{- $file := $epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+{{- $custom := $epp.pluginsCustomConfig | default dict -}}
+{{- $handler := dict -}}
+{{- if $epp.pluginsConfig -}}
+  {{- $handler = index $epp.pluginsConfig "requestHandler" | default dict -}}
+{{- else if hasKey $custom $file -}}
+  {{- $handler = index (index $custom $file | toString | fromYaml) "requestHandler" | default dict -}}
+{{- else -}}
+  {{- $handler = include "llm-d-epp.request-handler-settings" . | fromYaml -}}
+{{- end -}}
+{{- if index $handler "trustedCallerAuth" -}}
+auth
+{{- else if eq (toString (index $handler "bodyFieldsSanitizationPolicy")) "trustCaller" -}}
+trust
+{{- end -}}
+{{- end -}}
+
+{{/*
+Coordinator (router.coordinator): names, labels and derived settings.
+*/}}
+{{- define "llm-d-router.coordinator.enabled" -}}
+{{- $enabled := dig "enabled" false (.Values.router.coordinator | default dict) -}}
+{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
+{{- fail (printf ".Values.router.coordinator.enabled must be a boolean, got %T" $enabled) -}}
+{{- end -}}
+{{- if $enabled -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinatorName" -}}
+{{- $base := include "llm-d-router.baseName" . | trunc 40 -}}
+{{ $base }}-coordinator
+{{- end -}}
+
+{{- define "llm-d-router.coordinatorSelectorLabels" -}}
+llm-d-router-coordinator: {{ include "llm-d-router.coordinatorName" . }}
+{{- end -}}
+
+{{/*
+The port router.coordinator.<key>, or the default when it is unset or null.
+Parameters: root, key, default.
+*/}}
+{{- define "llm-d-router.coordinator.portValue" -}}
+{{- $coord := .root.Values.router.coordinator | default dict -}}
+{{- $raw := index $coord .key -}}
+{{- if kindIs "invalid" $raw -}}
+  {{- .default -}}
+{{- else -}}
+  {{- $port := trim (toString $raw) -}}
+  {{- /* int converts a string that is not a number to 0, which is a valid metricsPort. */ -}}
+  {{- if not (regexMatch "^[0-9]+$" $port) -}}
+    {{- fail (printf ".Values.router.coordinator.%s must be an integer, got %q" .key $port) -}}
+  {{- end -}}
+  {{- atoi $port -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.gatewayPort" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "gatewayPort" "default" 8082) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.port" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "port" "default" 8081) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.metricsPort" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "metricsPort" "default" 9090) -}}
+{{- end -}}
+
+{{/*
+"true" unless router.coordinator.secureServing is false.
+*/}}
+{{- define "llm-d-router.coordinator.secureServing" -}}
+{{- ne (toString (.Values.router.coordinator | default dict).secureServing) "false" -}}
+{{- end -}}
+
+{{/*
+The coordinator replica count. dig keeps an explicit 0.
+*/}}
+{{- define "llm-d-router.coordinator.replicas" -}}
+{{- dig "replicas" 2 (.Values.router.coordinator | default dict) | int -}}
+{{- end -}}
+
+{{/*
+The enabled coordinator roles in pipeline order, as a YAML list of names. An unset or null
+enabled value is false for encode and true for prefill and decode.
+*/}}
+{{- define "llm-d-router.coordinator.roleNames" -}}
+{{- $roles := (.Values.router.coordinator | default dict).roles | default dict -}}
+{{- $out := list -}}
+{{- range $name := list "encode" "prefill" "decode" -}}
+  {{- $role := index $roles $name -}}
+  {{- if kindIs "map" $role -}}
+    {{- $enabled := $role.enabled -}}
+    {{- if kindIs "invalid" $enabled -}}
+      {{- $enabled = ne $name "encode" -}}
+    {{- else if not (kindIs "bool" $enabled) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s.enabled must be a boolean, got %T" $name $enabled) -}}
+    {{- end -}}
+    {{- if $enabled -}}
+      {{- $out = append $out $name -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{/*
+The roles that the EPP schedules behind the coordinator, as a list of {name, plugins, profile}: every
+enabled role. Empty without a coordinator.
+*/}}
+{{- define "llm-d-router.coordinator.eppRoles" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- $roles := list -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+{{- range $name := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
+  {{- $role := index $coord.roles $name -}}
+  {{- $roles = append $roles (dict "name" $name "plugins" ($role.plugins | default dict) "profile" ($role.profile | default list)) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $roles -}}
+{{- end -}}
+
+{{/*
+The coordinator config: router.coordinator.config with the chart-owned server keys set,
+gateway.address defaulting to this release's proxy gateway listener, and gateway.auth_secret_file
+defaulting to the router.callerAuth Secret when one is set.
+*/}}
+{{- define "llm-d-router.coordinator.config" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- $cfg := deepCopy ($coord.config | default dict) -}}
+{{- $server := index $cfg "server" | default dict -}}
+{{- $_ := set $server "listen_addr" (printf ":%s" (include "llm-d-router.coordinator.port" .)) -}}
+{{- $_ = set $server "metrics_port" (include "llm-d-router.coordinator.metricsPort" . | int) -}}
+{{- $_ = set $server "secure_serving" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+{{- $_ = set $cfg "server" $server -}}
+{{- $gateway := index $cfg "gateway" | default dict -}}
+{{- if not (index $gateway "address") -}}
+  {{- $_ = set $gateway "address" (printf "http://%s.%s.svc.%s:%d" (include "llm-d-router.proxyName" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") (include "llm-d-router.coordinator.gatewayPort" . | int)) -}}
+{{- end -}}
+{{- if and (include "llm-d-router.callerAuth.secretName" .) (not (or (index $gateway "auth_secret_env") (index $gateway "auth_secret_file"))) -}}
+  {{- $_ = set $gateway "auth_secret_file" (include "llm-d-router.callerAuth.secretFile" .) -}}
+{{- end -}}
+{{- $_ = set $cfg "gateway" $gateway -}}
+{{- toYaml $cfg -}}
+{{- end -}}
+
+{{/*
+Coordinator validations.
+*/}}
+{{- define "llm-d-router.validations.coordinator" -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+  {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" -}}
+    {{- fail ".Values.router.coordinator.enabled is supported only in the llm-d-router-standalone chart" -}}
+  {{- end -}}
+  {{- $cfg := $coord.config | default dict -}}
+  {{- $proxy := .Values.router.proxy | default dict -}}
+  {{- if not (and $proxy.enabled (eq (include "llm-d-router.proxyType" .) "envoy") (eq (include "llm-d-router.proxyMode" .) "service")) -}}
+    {{- fail ".Values.router.coordinator.enabled requires the Envoy proxy in service mode (router.proxy.enabled=true, proxyType=envoy, mode=service): the coordinator sends its calls through the proxy's gateway listener" -}}
+  {{- end -}}
+  {{- if eq (include "llm-d-router.proxy.failOpenFallback.enabled" .) "true" -}}
+    {{- fail ".Values.router.proxy.failOpen must be false when .Values.router.coordinator.enabled: a call that skips EPP reaches a model server without its scheduling profile" -}}
+  {{- end -}}
+  {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
+  {{- $port := include "llm-d-router.coordinator.port" . | int -}}
+  {{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
+  {{- range $key, $value := dict "gatewayPort" $gatewayPort "port" $port -}}
+    {{- if or (lt $value 1) (gt $value 65535) -}}
+      {{- fail (printf ".Values.router.coordinator.%s must be from 1 to 65535, got %d" $key $value) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (lt $metricsPort 0) (gt $metricsPort 65535) -}}
+    {{- fail (printf ".Values.router.coordinator.metricsPort must be from 0 (no metrics) to 65535, got %d" $metricsPort) -}}
+  {{- end -}}
+  {{- if eq $port $metricsPort -}}
+    {{- fail (printf ".Values.router.coordinator.port and metricsPort must differ, got %d for the two" $port) -}}
+  {{- end -}}
+  {{- if or (eq $gatewayPort 8081) (eq $gatewayPort 19001) (eq $gatewayPort 19000) -}}
+    {{- fail (printf ".Values.router.coordinator.gatewayPort %d collides with a proxy port (8081, 19000, 19001)" $gatewayPort) -}}
+  {{- end -}}
+  {{- range $servicePort := (.Values.router.extraServicePorts | default (list)) -}}
+    {{- if or (eq (toString (index $servicePort "name")) "gateway") (eq (int (index $servicePort "port")) $gatewayPort) -}}
+      {{- fail (printf ".Values.router.extraServicePorts must not have a port named \"gateway\" or with the number %d when .Values.router.coordinator.enabled: the chart adds it" $gatewayPort) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $name, $role := ($coord.roles | default dict) -}}
+    {{- if not (has $name (list "encode" "prefill" "decode")) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s is not a role: the roles are encode, prefill and decode" $name) -}}
+    {{- end -}}
+    {{- if not (kindIs "map" $role) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s must be a map" $name) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $roleNames := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
+  {{- $eppFile := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
+  {{- $builtinEPPConfig := and (has $eppFile (list "default-plugins.yaml" "payload-agnostic.yaml")) (not .Values.router.epp.pluginsConfig) (not (hasKey (.Values.router.epp.pluginsCustomConfig | default dict) $eppFile)) -}}
+  {{- if and $builtinEPPConfig (ne $eppFile "default-plugins.yaml") -}}
+    {{- fail (printf ".Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in %s has no profile for each role" $eppFile) -}}
+  {{- end -}}
+  {{- if $builtinEPPConfig -}}
+    {{- if not (has "decode" $roleNames) -}}
+      {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
+    {{- end -}}
+    {{- range $step := (index (index $cfg "pipeline" | default dict) "steps" | default list) -}}
+      {{- $stepType := toString (index $step "type") -}}
+      {{- if and (has $stepType (list "encode" "prefill")) (not (has $stepType $roleNames)) -}}
+        {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has the step type %s, but .Values.router.coordinator.roles.%s is not enabled: the EPP has no %s profile for its calls" $stepType $stepType $stepType) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $route := ($proxy.extraRoutes | default list) -}}
+    {{- if eq (toString (dig "route" "cluster" "" $route)) "original_destination_cluster" -}}
+      {{- fail ".Values.router.proxy.extraRoutes must not route to original_destination_cluster when .Values.router.coordinator.enabled: the client listener has no EPP to pick the destination" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $gatewayConfig := index $cfg "gateway" | default dict -}}
+  {{- $signs := or (include "llm-d-router.callerAuth.secretName" .) (index $gatewayConfig "auth_secret_env") (index $gatewayConfig "auth_secret_file") -}}
+  {{- $mode := include "llm-d-router.epp.callerFieldsMode" . -}}
+  {{- if not $mode -}}
+    {{- fail ".Values.router.coordinator.enabled: the EPP drops the body fields that the coordinator writes, such as kv_transfer_params. Set router.callerAuth.secretName (with a custom EPP config, also set requestHandler.trustedCallerAuth in it), or set bodyFieldsSanitizationPolicy to trustCaller when only the coordinator can reach the proxy gateway port" -}}
+  {{- end -}}
+  {{- if and (eq $mode "auth") (not $signs) -}}
+    {{- fail ".Values.router.coordinator.enabled: the EPP verifies a caller signature, but the coordinator does not sign. Set router.callerAuth.secretName, or gateway.auth_secret_env or gateway.auth_secret_file in router.coordinator.config" -}}
+  {{- end -}}
+  {{- $ownedLabels := merge (include "llm-d-router.labels" . | fromYaml) (include "llm-d-router.coordinatorSelectorLabels" . | fromYaml) -}}
+  {{- range $k, $_ := ($coord.podLabels | default dict) -}}
+    {{- if hasKey $ownedLabels $k -}}
+      {{- fail (printf ".Values.router.coordinator.podLabels must not set chart-owned label %q" $k) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $server := index $cfg "server" | default dict -}}
+  {{- range $k := list "listen_addr" "metrics_port" "secure_serving" -}}
+    {{- if hasKey $server $k -}}
+      {{- fail (printf ".Values.router.coordinator.config.server.%s is set by the chart; use router.coordinator.port, metricsPort and secureServing" $k) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (kindIs "invalid" $coord.minReadySeconds) -}}
+    {{- if not (regexMatch "^(0|[1-9][0-9]?|[1-5][0-9]{2})$" (toString $coord.minReadySeconds)) -}}
+      {{- fail ".Values.router.coordinator.minReadySeconds must be a whole number from 0 to 599" -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}

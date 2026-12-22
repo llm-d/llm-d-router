@@ -416,6 +416,11 @@ test_cases_llm_d_router_standalone["vllm-grpc"]="--set router.modelServers.type=
 test_cases_llm_d_router_standalone["sglang-grpc"]="--set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["sglang-http"]="--set router.modelServers.type=sglang --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["tokenizer-python"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.modelName=test-model"
+# The values that each coordinator render needs: a fail-closed service-mode Envoy proxy and the Alpha header-profile-handler.
+coordinator_base_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true"
+test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.callerAuth.secretName=caller-auth --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
+test_cases_llm_d_router_standalone["coordinator-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.coordinator.config.pipeline.kv_connector=kv-sglang"
+test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].direct_response.status=200 --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -450,6 +455,93 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ "${key}" == "basic" ]; then
     verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
   fi
+
+  if [ "${key}" == "coordinator" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    for resource in Deployment/release-name-coordinator Service/release-name-coordinator \
+                    ConfigMap/release-name-coordinator PodDisruptionBudget/release-name-coordinator; do
+      if ! awk -v kind="${resource%%/*}" -v name="${resource#*/}" '
+        /^---/ { if (k && n) found = 1; k = 0; n = 0; next }
+        $0 == "kind: " kind { k = 1 }
+        $0 == "  name: " name { n = 1 }
+        END { if (k && n) found = 1; exit !found }' "${epp_yaml}"; then
+        echo "Validation failed: ${resource} not found in rendered output for test: ${key}"
+        exit 1
+      fi
+    done
+    envoy_config="$("${YQ}" 'select(.kind == "ConfigMap" and .data["envoy.yaml"]) | .data["envoy.yaml"]' "${epp_yaml}")"
+    # The client listener sends to the coordinator over HTTP/2 with TLS, and the gateway listener takes the coordinator's calls.
+    if ! grep -Eq "address: http://release-name-proxy\.[a-z0-9-]+\.svc\.cluster\.local:8082" "${epp_yaml}" \
+      || [ "$("${YQ}" '.static_resources.listeners | map(.name) | .[-2:] | join(",")' <<<"${envoy_config}")" != "vllm,gateway" ] \
+      || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[-1].route.cluster' <<<"${envoy_config}")" != "coordinator" ] \
+      || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .address.socket_address.port_value' <<<"${envoy_config}")" != "8082" ] \
+      || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | (.typed_extension_protocol_options[].explicit_http_config | has("http2_protocol_options") | tostring) + " " + (.transport_socket.typed_config.common_tls_context.alpn_protocols | join(","))' <<<"${envoy_config}")" != "true h2" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.ports | map(.name) | join(",")' "${epp_yaml}")" != "https,metrics" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-proxy") | .spec.ports[] | select(.name == "gateway") | .port' "${epp_yaml}")" != "8082" ]; then
+      echo "Validation failed: coordinator proxy listeners, coordinator cluster or gateway address not rendered for test: ${key}"
+      exit 1
+    fi
+    # One EPP with a scheduling profile for each enabled role, selected by the profile header.
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}")"
+    if [ "$("${YQ}" '[.schedulingProfiles[].name] | join(",")' <<<"${epp_config}")" != "prefill,decode" ] \
+      || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,queue-scorer" ] \
+      || [ "$("${YQ}" '[.plugins[] | select(.type == "header-profile-handler")] | length' <<<"${epp_config}")" != "1" ] \
+      || [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill"}' ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-epp release-name-proxy " ]; then
+      echo "Validation failed: the coordinator release did not render one EPP with a profile for each role for test: ${key}"
+      exit 1
+    fi
+    # The coordinator signs with the caller-auth Secret, and the EPP verifies with it and keeps the default strip policy.
+    if ! grep -q "auth_secret_file: /etc/llm-d/caller-auth/secret" "${epp_yaml}" \
+      || [ "$("${YQ}" '.requestHandler.trustedCallerAuth.secretFile' <<<"${epp_config}")" != "/etc/llm-d/caller-auth/secret" ] \
+      || [ "$("${YQ}" '.requestHandler.bodyFieldsSanitizationPolicy' <<<"${epp_config}")" != "null" ] \
+      || [ "$(grep -c 'secretName: "caller-auth"' "${epp_yaml}")" -ne 2 ] \
+      || [ "$(grep -c "mountPath: /etc/llm-d/caller-auth" "${epp_yaml}")" -ne 2 ]; then
+      echo "Validation failed: router.callerAuth Secret not wired into the coordinator and the EPP for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-sglang" ]; then
+    # The SGLang gRPC prefill step reads the prefill pod and its rank from the prefill response.
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${output_dir}/llm-d-router-standalone/templates/epp.yaml")"
+    if [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill","reportPrefillRank":true}' ]; then
+      echo "Validation failed: header-profile-handler does not report the prefill pod and rank for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-trust-caller" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    if grep -q "/etc/llm-d/caller-auth" "${epp_yaml}" || grep -q "auth_secret_file" "${epp_yaml}" \
+      || ! grep -q 'bodyFieldsSanitizationPolicy: "trustCaller"' "${epp_yaml}"; then
+      echo "Validation failed: trustCaller without router.callerAuth rendered a caller-auth Secret or no policy for test: ${key}"
+      exit 1
+    fi
+    envoy_config="$("${YQ}" 'select(.kind == "ConfigMap" and .data["envoy.yaml"]) | .data["envoy.yaml"]' "${epp_yaml}")"
+    coordinator_service='select(.kind == "Service" and .metadata.name == "release-name-coordinator")'
+    # A plaintext coordinator: its config, its probes, its port name and the proxy's coordinator cluster.
+    if ! grep -q "secure_serving: false" "${epp_yaml}" || grep -q "scheme: HTTPS" "${epp_yaml}" \
+      || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | has("transport_socket")' <<<"${envoy_config}")" != "false" ] \
+      || [ "$("${YQ}" -N "${coordinator_service} | .spec.ports | map(.name) | join(\",\")" "${epp_yaml}")" != "http" ]; then
+      echo "Validation failed: router.coordinator.secureServing=false did not render a plaintext coordinator for test: ${key}"
+      exit 1
+    fi
+    # metricsPort 0 serves no metrics: the config keeps the 0, and the container and the Service have only the inference port.
+    if ! grep -q "metrics_port: 0" "${epp_yaml}" \
+      || [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "release-name-coordinator") | .spec.template.spec.containers[0].ports | map(.name) | join(",")' "${epp_yaml}")" != "http" ]; then
+      echo "Validation failed: router.coordinator.metricsPort=0 rendered a metrics port for test: ${key}"
+      exit 1
+    fi
+    # An explicit gateway address replaces the default, and an extra route is on the client listener without its ext_proc settings.
+    if ! grep -q "address: http://my-gateway:9000" "${epp_yaml}" \
+      || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0] | .match.prefix + " " + (has("typed_per_filter_config") | tostring)' <<<"${envoy_config}")" != "/extra false" ] \
+      || [ "$("${YQ}" '[.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.prefix == "/extra")] | length' <<<"${envoy_config}")" != "0" ]; then
+      echo "Validation failed: the explicit gateway address or the extra route of the client listener is wrong for test: ${key}"
+      exit 1
+    fi
+  fi
+
   if [ "${key}" == "tokenizer-rust" ]; then
     if ! grep -q "vllm-rs" "${output_dir}/llm-d-router-standalone/templates/epp.yaml"; then
       echo "Validation failed: vllm-rs not found in rendered output for test: ${key}"
@@ -688,6 +780,132 @@ verify_caller_auth_validation_failure "a blank Secret name" --set-string "router
 verify_caller_auth_validation_failure "a Secret name that is not a string" --set router.callerAuth.secretName=123
 verify_caller_auth_validation_failure "a callerAuth value that is not a map" --set router.callerAuth=caller-auth
 echo "Caller-auth validation checks passed."
+
+echo "Verifying coordinator validations..."
+coordinator_args=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth)
+render_coordinator() {
+  "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    "${coordinator_args[@]}" "$@" || { echo "Coordinator render failed: $*" >&2; exit 1; }
+}
+expect_reject llm-d-router-standalone 'router.coordinator.enabled requires the Envoy proxy in service mode' "${coordinator_args[@]}" \
+  --set router.proxy.mode=sidecar
+expect_reject llm-d-router-standalone 'router.proxy.failOpen must be false when .Values.router.coordinator.enabled' "${coordinator_args[@]}" \
+  --set router.proxy.failOpen=true
+expect_reject llm-d-router-standalone 'router.coordinator.gatewayPort 8081 collides with a proxy port' "${coordinator_args[@]}" \
+  --set router.coordinator.gatewayPort=8081
+expect_reject llm-d-router-standalone 'the EPP drops the body fields that the coordinator writes' "${coordinator_args[@]}" \
+  --set router.callerAuth.secretName=
+expect_reject llm-d-router-standalone 'the EPP drops the body fields that the coordinator writes' "${coordinator_args[@]}" \
+  --set router.epp.pluginsConfigFile=custom.yaml \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=apiVersion: llm-d.ai/v1'
+expect_reject llm-d-router-standalone 'the EPP verifies a caller signature, but the coordinator does not sign' "${coordinator_args[@]}" \
+  --set router.callerAuth.secretName= --set router.epp.pluginsConfigFile=custom.yaml \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}'
+expect_reject llm-d-router-standalone 'set router.epp.flags.allow-experimental-plugins=true' "${coordinator_args[@]}" \
+  --set router.epp.flags.allow-experimental-plugins=false
+# The check reads the resolved flag: any true spelling, or the value that cross-replica sets.
+render_coordinator --set-string router.epp.flags.allow-experimental-plugins=1 > /dev/null
+render_coordinator --set-string router.epp.flags.allow-experimental-plugins=True > /dev/null
+render_coordinator --set router.epp.flags=null --set router.epp.crossReplica.enabled=true \
+  --set router.epp.crossReplica.type=p2p > /dev/null
+expect_reject llm-d-router-standalone 'router.coordinator.roles.render is not a role' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.render.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.enabled=false
+# A custom EPP config replaces the built-in one, so the roles have no effect.
+render_coordinator --set router.epp.pluginsConfigFile=custom.yaml --set router.coordinator.roles.decode.enabled=false \
+  --set router.coordinator.roles.prefill.plugins.my-scorer.parameters.threshold=1 --set router.latencyPredictor.enabled=true \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}' > /dev/null
+for role in encode prefill decode; do
+  expect_reject llm-d-router-standalone "router.coordinator.roles.${role}.enabled must be a boolean" \
+    "${coordinator_args[@]}" --set-string "router.coordinator.roles.${role}.enabled=false"
+done
+# A null encode.enabled keeps the default, so the EPP config has no encode profile.
+output=$(render_coordinator --set router.coordinator.roles.encode.enabled=null) || exit 1
+if ! grep -q -- "- name: decode$" <<<"${output}" || grep -q -- "- name: encode$" <<<"${output}"; then
+  echo "router.coordinator.roles.encode.enabled=null did not keep the encode role disabled"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.my-scorer must be a map with' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.my-scorer.parameters.threshold=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.my-scorer must be a map with' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.my-scorer.type=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.queue-scorer.params is not supported' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.queue-scorer.params.threshold=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.queue-scorer differs from the plugin of the same name in another role' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.queue-scorer.parameters.threshold=1
+expect_reject llm-d-router-standalone 'router.latencyPredictor.enabled is not supported with the built-in EPP config' "${coordinator_args[@]}" \
+  --set router.latencyPredictor.enabled=true
+for port_key in port gatewayPort metricsPort; do
+  for bad_port in abc 90.5; do
+    expect_reject llm-d-router-standalone "router.coordinator.${port_key} must be an integer" \
+      "${coordinator_args[@]}" --set "router.coordinator.${port_key}=${bad_port}"
+  done
+done
+# A null port keeps the default.
+output=$(render_coordinator --set router.coordinator.gatewayPort=null) || exit 1
+if ! grep -q "address: http://.*:8082" <<<"${output}"; then
+  echo "router.coordinator.gatewayPort=null did not render the default port 8082"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.gatewayPort must be from 1 to 65535' "${coordinator_args[@]}" \
+  --set router.coordinator.gatewayPort=70000
+expect_reject llm-d-router-standalone 'router.coordinator.port and metricsPort must differ' "${coordinator_args[@]}" \
+  --set router.coordinator.port=9090
+expect_reject llm-d-router-standalone 'router.extraServicePorts must not have a port named "gateway" or with the number 8082' "${coordinator_args[@]}" \
+  --set 'router.extraServicePorts[0].name=http' --set 'router.extraServicePorts[0].port=8081' \
+  --set 'router.extraServicePorts[0].targetPort=8081' \
+  --set 'router.extraServicePorts[1].name=other' --set 'router.extraServicePorts[1].port=8082'
+expect_reject llm-d-router-standalone 'router.coordinator.minReadySeconds must be a whole number from 0 to 599' "${coordinator_args[@]}" \
+  --set-string router.coordinator.minReadySeconds=abc
+expect_reject llm-d-router-standalone 'minAvailable 1 requires at least 2 replicas' "${coordinator_args[@]}" \
+  --set router.coordinator.replicas=1 --set router.coordinator.podDisruptionBudget.enabled=true \
+  --set router.coordinator.podDisruptionBudget.minAvailable=1
+expect_reject llm-d-router-standalone 'router.coordinator.config.server.listen_addr is set by the chart' "${coordinator_args[@]}" \
+  --set 'router.coordinator.config.server.listen_addr=:9999'
+expect_reject llm-d-router-standalone 'minAvailable and maxUnavailable are mutually exclusive' "${coordinator_args[@]}" \
+  --set router.coordinator.podDisruptionBudget.enabled=true \
+  --set router.coordinator.podDisruptionBudget.minAvailable=1 --set router.coordinator.podDisruptionBudget.maxUnavailable=1
+expect_reject llm-d-router-standalone 'set minAvailable or maxUnavailable when the budget is enabled' "${coordinator_args[@]}" \
+  --set router.coordinator.podDisruptionBudget.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.podLabels must not set chart-owned label' "${coordinator_args[@]}" \
+  --set router.coordinator.podLabels.llm-d-router-coordinator=other
+expect_reject llm-d-router-standalone 'router.coordinator.roles.encode is not enabled' "${coordinator_args[@]}" \
+  --set 'router.coordinator.config.pipeline.steps[0].type=encode' \
+  --set 'router.coordinator.config.pipeline.steps[1].type=prefill' \
+  --set 'router.coordinator.config.pipeline.steps[2].type=decode'
+expect_reject llm-d-router-standalone 'router.coordinator.roles.prefill is not enabled' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.prefill.enabled=false
+expect_reject llm-d-router-standalone 'the built-in payload-agnostic.yaml has no profile for each role' "${coordinator_args[@]}" \
+  --set router.epp.pluginsConfigFile=payload-agnostic.yaml
+expect_reject llm-d-router-standalone 'router.proxy.extraRoutes must not route to original_destination_cluster' "${coordinator_args[@]}" \
+  --set 'router.proxy.extraRoutes[0].match.prefix=/extra' \
+  --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster'
+# The graceful drain waits for the requests of the two listeners, and keeps waiting while a count is missing.
+output=$(render_coordinator --set router.coordinator.gatewayPort=9500 --set router.proxy.gracefulDrain.enabled=true \
+  --set router.proxy.image=docker.io/envoyproxy/envoy:v1.40.2) || exit 1
+drain_count=$(grep -F 'active=$(' <<<"${output}")
+for counts in "0 0 0" "1 0 1" "0 2 2" "1 2 3" "0 - "; do
+  IFS=' ' read -r client_count gateway_count expected <<<"${counts}"
+  stats="http.http-8081.downstream_rq_active: ${client_count}
+http.http-9500.downstream_rq_active: ${gateway_count}
+http.admin.downstream_rq_active: 1"
+  active=unset
+  eval "${drain_count}"
+  if [ "${active}" != "${expected}" ]; then
+    echo "graceful drain with client and gateway requests '${client_count} ${gateway_count}': expected '${expected}', got '${active}'"
+    exit 1
+  fi
+done
+# The gateway chart has no proxy for the coordinator's calls.
+expect_reject llm-d-router-gateway 'router.coordinator.enabled is supported only in the llm-d-router-standalone chart' \
+  ${coordinator_base_flags}
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  expect_reject "${chart}" 'router.coordinator.enabled must be a boolean' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+    --set-string router.coordinator.enabled=false
+done
+echo "Coordinator validation checks passed."
 
 echo "Verifying leader-election RBAC..."
 verify_leader_election_rbac() {

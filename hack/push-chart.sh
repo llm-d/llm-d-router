@@ -26,8 +26,9 @@ IMAGE_REGISTRY=${IMAGE_REGISTRY:-ghcr.io/llm-d}
 AGENTGATEWAY_TAG=${AGENTGATEWAY_TAG:-latest-dev}
 CHART_SUFFIX=${CHART_SUFFIX:-""}
 EPP_RELEASE_IMAGE_REPOSITORY=${EPP_RELEASE_IMAGE_REPOSITORY:-llm-d-router-endpoint-picker}
+COORDINATOR_RELEASE_IMAGE_REPOSITORY=${COORDINATOR_RELEASE_IMAGE_REPOSITORY:-llm-d-router-coordinator}
 LATENCY_PREDICTOR_TAG=${LATENCY_PREDICTOR_TAG:-latest}
-export EXTRA_TAG AGENTGATEWAY_TAG IMAGE_REGISTRY EPP_RELEASE_IMAGE_REPOSITORY LATENCY_PREDICTOR_TAG CHART_SUFFIX
+export EXTRA_TAG AGENTGATEWAY_TAG IMAGE_REGISTRY EPP_RELEASE_IMAGE_REPOSITORY COORDINATOR_RELEASE_IMAGE_REPOSITORY LATENCY_PREDICTOR_TAG CHART_SUFFIX
 
 HELM_CHART_REPO=${HELM_CHART_REPO:-${IMAGE_REGISTRY}/charts}
 CHART=${CHART:-llm-d-router-gateway}
@@ -61,7 +62,11 @@ then
     config/charts/${CHART}/values.yaml
   if [[ ${CHART} == "llm-d-router-standalone" ]]; then
     ${YQ} -i \
-      '.router.proxy.presets.agentgateway.image="cr.agentgateway.dev/agentgateway:" + strenv(AGENTGATEWAY_TAG)' \
+      '.router.proxy.presets.agentgateway.image="cr.agentgateway.dev/agentgateway:" + strenv(AGENTGATEWAY_TAG) |
+       .router.coordinator.image.registry=strenv(IMAGE_REGISTRY) |
+       .router.coordinator.image.repository=strenv(COORDINATOR_RELEASE_IMAGE_REPOSITORY) |
+       .router.coordinator.image.tag=strenv(EXTRA_TAG) |
+       .router.coordinator.image.pullPolicy="IfNotPresent"' \
       config/charts/${CHART}/values.yaml
   fi
   chart_version=${EXTRA_TAG}
