@@ -371,12 +371,20 @@ const stackCandidateLimit = 128
 
 // Produce is called by the director before scheduling requests.
 func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !p.peerImportOffPath() {
-		p.mergeRemoteHashes(pods)
+		if err := p.mergeRemoteHashes(ctx, pods); err != nil {
+			return err
+		}
 	}
 
 	blockSize := p.GetBlockSize(pods)
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var stackCandidates [stackCandidateLimit]ServerID
 	candidates := stackCandidates[:0]
@@ -409,6 +417,9 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	}
 	totalBlocks := 0
 	for i, hashes := range perPromptHashes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var lens []int
 		if isConcreteIdx {
 			concreteIdx.matchLongestPrefixInto(hashes, candidates, promptLens)
@@ -424,6 +435,10 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 			cachedTokens[j] += min(matchLen*blockSize, perPromptTokens[i])
 		}
 		totalBlocks += len(hashes)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	var scratch attrprefix.PrefixCacheMatchInfo
@@ -471,6 +486,9 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		BlockSize:                 blockSize,
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.pluginState.Write(request.RequestID, plugin.StateKey(p.typedName.Name), state)
 
 	return nil
@@ -482,14 +500,17 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 // attribute is Aggregate(local, peers). When the attribute digest matches the
 // last processed value, the pod is skipped without local key-set or prompt-key
 // work. A pod that another request is importing is skipped as well.
-func (p *dataProducer) mergeRemoteHashes(pods []fwksched.Endpoint) {
+func (p *dataProducer) mergeRemoteHashes(ctx context.Context, pods []fwksched.Endpoint) error {
 	if !p.syncerActive() || p.indexerInst == nil {
-		return
+		return nil
 	}
 	// One buffer encodes every key of this call. Stored keys are string
 	// copies, so reuse across pods does not change them.
 	var scratch []byte
 	for _, pod := range pods {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		set, ok := peekPrefixHashSet(pod, p.syncHashDK)
 		if !ok || set == nil {
 			continue
@@ -504,11 +525,16 @@ func (p *dataProducer) mergeRemoteHashes(pods []fwksched.Endpoint) {
 			continue
 		}
 		var err error
-		if scratch, err = p.importPeerSet(context.Background(), keys, endpointID, func() server { return p.makeserver(pod) }, set, scratch); err == nil {
+		scratch, err = p.importPeerSet(ctx, keys, endpointID, func() server { return p.makeserver(pod) }, set, scratch)
+		if err == nil {
 			keys.rememberDigest(digest)
 		}
 		keys.importMu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // ImportCrossReplica implements datalayer.CrossReplicaImporter. peer is the

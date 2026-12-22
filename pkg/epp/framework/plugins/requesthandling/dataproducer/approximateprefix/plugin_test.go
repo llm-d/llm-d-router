@@ -1848,3 +1848,152 @@ func TestBatchedPromptPrefillDecision(t *testing.T) {
 		})
 	}
 }
+
+type matchCancelingIndexer struct {
+	indexerInterface
+	cancelAfter int
+	cancel      context.CancelFunc
+	matches     int
+}
+
+func (m *matchCancelingIndexer) MatchLongestPrefix(hashes []blockHash, candidates []ServerID) []int {
+	m.matches++
+	res := m.indexerInterface.MatchLongestPrefix(hashes, candidates)
+	if m.matches == m.cancelAfter {
+		m.cancel()
+	}
+	return res
+}
+
+type putCancelingEndpoint struct {
+	fwksched.Endpoint
+	cancel context.CancelFunc
+}
+
+func (e *putCancelingEndpoint) Put(key plugin.DataKey, val fwkdl.Cloneable) {
+	e.Endpoint.Put(key, val)
+	e.cancel()
+}
+
+func TestProduceRespectsContextCancellation(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+
+	newMultiPromptReq := func(id string) *fwksched.InferenceRequest {
+		return &fwksched.InferenceRequest{
+			RequestID:   id,
+			TargetModel: "m",
+			Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{
+						{TokenIDs: []uint32{1, 2, 3, 4}},
+						{TokenIDs: []uint32{5, 6, 7, 8}},
+					},
+				},
+			},
+		}
+	}
+
+	newEndpoint := func(name string) fwksched.Endpoint {
+		return fwksched.NewEndpoint(
+			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "ns", Name: name}},
+			fwkdl.NewMetrics(),
+			fwkdl.NewAttributes(),
+		)
+	}
+
+	t.Run("already_canceled", func(t *testing.T) {
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+		require.NoError(t, err)
+		wrapped := &matchCancelingIndexer{indexerInterface: p.indexerInst}
+		p.indexerInst = wrapped
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		ep := newEndpoint("pod-0")
+		req := newMultiPromptReq("req-already-canceled")
+		err = p.Produce(ctx, req, []fwksched.Endpoint{ep})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, wrapped.matches)
+		_, hasAttr := ep.Get(p.dk)
+		require.False(t, hasAttr)
+		_, err = plugin.ReadPluginStateKey[*SchedulingContextState](p.pluginState, req.RequestID, plugin.StateKey(p.typedName.Name))
+		require.Error(t, err)
+	})
+
+	t.Run("canceled_during_match", func(t *testing.T) {
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		wrapped := &matchCancelingIndexer{
+			indexerInterface: p.indexerInst,
+			cancelAfter:      1,
+			cancel:           cancel,
+		}
+		p.indexerInst = wrapped
+
+		ep := newEndpoint("pod-0")
+		req := newMultiPromptReq("req-during-match")
+		err = p.Produce(ctx, req, []fwksched.Endpoint{ep})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, wrapped.matches, "must stop matching remaining prompts after cancellation")
+		_, hasAttr := ep.Get(p.dk)
+		require.False(t, hasAttr, "must not write endpoint attributes after cancellation")
+		_, err = plugin.ReadPluginStateKey[*SchedulingContextState](p.pluginState, req.RequestID, plugin.StateKey(p.typedName.Name))
+		require.Error(t, err, "must not write plugin state after cancellation")
+	})
+
+	t.Run("canceled_during_peer_merge", func(t *testing.T) {
+		syncOn := true
+		cfg := defaultConfig
+		cfg.SyncCrossReplicaState = &syncOn
+		cfg.AutoTune = false
+		cfg.BlockSizeTokens = 64
+		cfg.LRUCapacityPerServer = 100
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandleWithSyncer())
+		require.NoError(t, err)
+		require.False(t, p.peerImportOffPath())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		wrapped := &cancelingIndexer{
+			indexerInterface: p.indexerInst,
+			cancelAfter:      1,
+			cancel:           cancel,
+		}
+		p.indexerInst = wrapped
+
+		ep := newEndpoint("pod-0")
+		prompts := [][]uint64{{101, 102}, {201, 202}, {301, 302}}
+		peerSet := &attrprefix.PrefixHashSet{Prompts: prompts}
+		ep.Put(p.syncHashDK, peerSet)
+
+		req := newMultiPromptReq("req-during-merge")
+		err = p.Produce(ctx, req, []fwksched.Endpoint{ep})
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, p.peerMergedDigestMatches(ep.GetMetadata().ID.String(), peerSet.ContentDigest()),
+			"cancelled peer merge must not remember the digest")
+		_, hasAttr := ep.Get(p.dk)
+		require.False(t, hasAttr)
+		_, err = plugin.ReadPluginStateKey[*SchedulingContextState](p.pluginState, req.RequestID, plugin.StateKey(p.typedName.Name))
+		require.Error(t, err)
+
+		// A later request with a live context imports the remaining prompts cleanly.
+		p.indexerInst = wrapped.indexerInterface
+		require.NoError(t, p.Produce(t.Context(), newMultiPromptReq("req-retry-merge"), []fwksched.Endpoint{ep}))
+		require.True(t, p.peerMergedDigestMatches(ep.GetMetadata().ID.String(), peerSet.ContentDigest()))
+		require.Equal(t, len(prompts), peerMergedSize(t, p, ep.GetMetadata().ID.String()))
+	})
+
+	t.Run("canceled_before_plugin_state_write", func(t *testing.T) {
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, defaultConfig, testHandle())
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+
+		ep := &putCancelingEndpoint{Endpoint: newEndpoint("pod-0"), cancel: cancel}
+		req := newMultiPromptReq("req-before-state-write")
+		err = p.Produce(ctx, req, []fwksched.Endpoint{ep})
+		require.ErrorIs(t, err, context.Canceled)
+		_, err = plugin.ReadPluginStateKey[*SchedulingContextState](p.pluginState, req.RequestID, plugin.StateKey(p.typedName.Name))
+		require.Error(t, err, "must not write plugin state when context is cancelled before Write")
+	})
+}

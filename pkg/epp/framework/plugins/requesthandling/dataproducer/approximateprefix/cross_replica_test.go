@@ -229,7 +229,7 @@ func TestCrossReplicaMergeLetsPeerMatch(t *testing.T) {
 
 	candidates := []ServerID{ServerID(podID)}
 	require.Equal(t, []int{0}, producerB.indexerInst.MatchLongestPrefix(hashes, candidates))
-	producerB.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producerB.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, []int{3}, producerB.indexerInst.MatchLongestPrefix(hashes, candidates))
 
 	// Merged hashes must not enter B's recent window (no echo).
@@ -260,7 +260,7 @@ func TestMergeRemoteHashesPreservesPromptBoundaries(t *testing.T) {
 		Prompts: [][]uint64{{1, 2}, {3, 4}},
 	})
 
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	candidates := []ServerID{ServerID(podID)}
 	require.Equal(t, []int{0}, producer.indexerInst.MatchLongestPrefix([]blockHash{1, 2}, candidates),
 		"older prompt should be evicted under tight LRU")
@@ -290,7 +290,7 @@ func TestMergeRemoteHashesAddsPeerPromptsOnce(t *testing.T) {
 	})
 	candidates := []ServerID{ServerID(podID)}
 
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, []int{2}, producer.indexerInst.MatchLongestPrefix([]blockHash{3, 4}, candidates))
 
 	// Seed a local prompt that a re-Add of the peer window would evict under
@@ -298,7 +298,7 @@ func TestMergeRemoteHashesAddsPeerPromptsOnce(t *testing.T) {
 	producer.indexerInst.Add([]blockHash{9, 10}, server{ServerID: ServerID(podID), NumOfGPUBlocks: 2})
 	require.Equal(t, []int{2}, producer.indexerInst.MatchLongestPrefix([]blockHash{9, 10}, candidates))
 
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, []int{2}, producer.indexerInst.MatchLongestPrefix([]blockHash{9, 10}, candidates),
 		"re-merge must not re-Add peer prompts and evict newer local entries")
 }
@@ -326,7 +326,7 @@ func TestMergeRemoteHashesPrunesRememberedPeerKeys(t *testing.T) {
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{
 		Prompts: [][]uint64{{1, 2}, {3, 4}},
 	})
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, 2, peerMergedSize(t, producer, endpointID))
 	require.Equal(t, []int{0}, producer.indexerInst.MatchLongestPrefix([]blockHash{1, 2}, candidates),
 		"setup: older peer prompt already LRU-evicted under capacity 2")
@@ -336,14 +336,14 @@ func TestMergeRemoteHashesPrunesRememberedPeerKeys(t *testing.T) {
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{
 		Prompts: [][]uint64{{3, 4}},
 	})
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, 1, peerMergedSize(t, producer, endpointID),
 		"remembered peer keys must prune to the active sync window")
 
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{
 		Prompts: [][]uint64{{1, 2}},
 	})
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, 1, peerMergedSize(t, producer, endpointID))
 	require.Equal(t, []int{2}, producer.indexerInst.MatchLongestPrefix([]blockHash{1, 2}, candidates),
 		"prompt that left and re-entered the peer window must be re-indexed")
@@ -380,20 +380,20 @@ func TestMergeRemoteHashesSkipsUnchangedDigest(t *testing.T) {
 	prompts := [][]uint64{{1, 2, 3}, {4, 5}}
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{Prompts: prompts})
 
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.True(t, producer.peerMergedDigestMatches(endpointID, (&attrprefix.PrefixHashSet{Prompts: prompts}).ContentDigest()))
 
 	// Same content, new slice: digest match must skip without clearing keys.
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{
 		Prompts: [][]uint64{{1, 2, 3}, {4, 5}},
 	})
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, 2, peerMergedSize(t, producer, endpointID))
 
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{
 		Prompts: [][]uint64{{1, 2, 3}, {4, 5}, {6}},
 	})
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, 3, peerMergedSize(t, producer, endpointID),
 		"content change must invalidate digest and merge the novel prompt")
 }
@@ -419,7 +419,7 @@ func TestMergeRemoteHashesNoopWithoutSyncer(t *testing.T) {
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{
 		Prompts: [][]uint64{{1, 2, 3}},
 	})
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, []int{0}, producer.indexerInst.MatchLongestPrefix([]blockHash{1, 2, 3}, []ServerID{ServerID(podID)}),
 		"merge must not run when no CrossReplicaSyncer is configured")
 }
@@ -582,7 +582,7 @@ func TestMergeRemoteHashesSkipsLocalOnlyWindow(t *testing.T) {
 		},
 	})
 
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, []int{0}, producer.indexerInst.MatchLongestPrefix(hashes, []ServerID{ServerID(podID)}),
 		"local-only attribute must not populate the indexer")
 }
