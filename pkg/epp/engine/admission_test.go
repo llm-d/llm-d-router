@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -136,6 +137,12 @@ featureGates:
 					"the loader should build a flow control config when the gate is on")
 				require.NotNil(t, controlPlane,
 					"the flow registry should be exposed as the priority band control plane")
+				registry, ok := controlPlane.(interface {
+					CapacitySnapshot(int) (contracts.CapacitySnapshot, error)
+				})
+				require.True(t, ok)
+				_, err = registry.CapacitySnapshot(metadata.SheddableAdmissionPriority)
+				require.NoError(t, err, "the sheddable band must exist before serving starts")
 				require.NotNil(t, startPublisher)
 			} else {
 				require.IsType(t, &requestcontrol.LegacyAdmissionController{}, admissionController)

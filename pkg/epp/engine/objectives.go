@@ -28,6 +28,7 @@ import (
 
 	apixv1 "github.com/llm-d/llm-d-router/apix/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const maxObjectivesFileSize = 1 << 20 // 1 MiB
@@ -98,12 +99,17 @@ func LoadObjectivesFile(path string, ds ObjectiveSetter) (map[int]struct{}, erro
 // would find no band and fall back to priority 0. plane is nil when the
 // flowControl feature gate is off.
 func ProvisionObjectiveBands(plane contracts.PriorityBandControlPlane, priorities map[int]struct{}) {
-	if plane == nil || len(priorities) == 0 {
+	if plane == nil {
 		return
 	}
+	desired := make(map[int]struct{}, len(priorities)+1)
+	for priority := range priorities {
+		desired[priority] = struct{}{}
+	}
+	desired[metadata.SheddableAdmissionPriority] = struct{}{}
 	if registry, ok := plane.(contracts.FlowRegistryBackground); ok {
-		registry.ApplyDesiredPriorities(priorities)
+		registry.ApplyDesiredPriorities(desired)
 		return
 	}
-	plane.SubmitDesiredPriorities(priorities)
+	plane.SubmitDesiredPriorities(desired)
 }

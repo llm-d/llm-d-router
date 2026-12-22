@@ -289,13 +289,17 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	d.streamUsageRequestIfNeeded(reqCtx, inferenceRequestBody)
 
 	infObjective := d.getInferenceObjective(ctx, reqCtx)
-	priority := int(*infObjective.Spec.Priority)
+	objectivePriority := int(*infObjective.Spec.Priority)
+	priorityClass := parsePriorityClass(reqCtx.Request.Headers)
+	reqCtx.PriorityClass = priorityClass.class
+	priority := admissionPriority(objectivePriority, priorityClass)
 	reqCtx.Priority = priority
 	requestObjectives := fwksched.RequestObjectives{Priority: priority}
 
 	span.SetAttributes(
 		attribute.String("target_model", reqCtx.TargetModelName),
 		attribute.Int("request_prio", priority),
+		attribute.String("llm_d.epp.priority_class", priorityClass.class),
 	)
 
 	if reqCtx.Request.Headers == nil {
@@ -310,6 +314,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		Body:              inferenceRequestBody,
 		Headers:           reqCtx.Request.Headers,
 		FairnessID:        fairnessID,
+		PriorityClass:     priorityClass.class,
 		Objectives:        requestObjectives,
 		RequestSizeBytes:  reqCtx.RequestSize,
 		ReceivedTimestamp: reqCtx.RequestReceivedTimestamp,
@@ -317,7 +322,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 
 	// The served priority is bound before admission, after the RequestHeader phase and the
 	// resolved band, which may change it.
-	logger = logger.WithValues("objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModelName", reqCtx.TargetModelName, "seededPriority", infObjective.Spec.Priority)
+	logger = logger.WithValues("objectiveKey", reqCtx.ObjectiveKey, "incomingModelName", reqCtx.IncomingModelName, "targetModelName", reqCtx.TargetModelName, "seededPriority", infObjective.Spec.Priority, "priorityClass", priorityClass.class)
 	ctx = log.IntoContext(ctx, logger)
 	logger.V(logutil.DEBUG).Info("LLM request assembled")
 
@@ -400,6 +405,13 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Flow control keeps one flow, holding the ID, per distinct fairness ID
 	// until GC, so a client-chosen ID must not set the size of that state.
 	reqCtx.SchedulingRequest.FairnessID = boundFairnessID(reqCtx.SchedulingRequest.FairnessID)
+	if priorityClass.invalid {
+		metrics.RecordPriorityClassUnknown(metrics.PriorityClassUnknownReasonInvalid)
+	}
+	metrics.RecordPriorityClassRequest(reqCtx.SchedulingRequest.FairnessID, priorityClass.class)
+
+	// priority is the band admission and flow control use. Sheddable has already replaced the
+	// InferenceObjective priority with the negative band. Critical has not raised it.
 	tracing.SetRequestAttribution(ctx, reqCtx.SchedulingRequest.FairnessID, source)
 	tracing.AttributeRequest(ctx, span)
 	metrics.RecordFairnessIDResolution(d.poolName, reqCtx.SchedulingRequest.FairnessID, source)
@@ -426,12 +438,25 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		reqCtx.SchedulingRequest.Objectives.Priority = resolvedBand
 		span.SetAttributes(attribute.Int("request_prio", priority))
 	}
+	// A resolved band can replace the objective priority. Sheddable still admits at -1.
+	if priorityClass.class == metadata.PriorityClassSheddable {
+		priority = sheddableAdmissionPriority
+		reqCtx.Priority = priority
+		reqCtx.SchedulingRequest.Objectives.Priority = priority
+		span.SetAttributes(attribute.Int("request_prio", priority))
+	}
 	logger = logger.WithValues("priority", priority)
 	ctx = log.IntoContext(ctx, logger)
 
 	admitting = true
 	// Admit may block until flow control admits the request.
 	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+		// priority < 0 is the existing sheddable rule. The label is the class the
+		// gateway sent, so a critical request that kept a negative objective is
+		// counted as critical. A critical request at a non-negative priority is not.
+		if priority < 0 && priorityClassShed(err) {
+			metrics.RecordPriorityClassShed(reqCtx.SchedulingRequest.FairnessID, priorityClass.class)
+		}
 		return reqCtx, err
 	}
 	// IsRecording guards keep the tracing-disabled path allocation-free.

@@ -34,6 +34,7 @@ import (
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -72,6 +73,9 @@ func initAdmissionControl(
 	}
 	logger.Info("Initializing Flow Control layer")
 	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger)
+	// Provision the sheddable band before the server accepts traffic. Subsequent
+	// objective reconciliation keeps it in the desired set.
+	registry.ApplyDesiredPriorities(map[int]struct{}{metadata.SheddableAdmissionPriority: {}})
 
 	deps := fccontroller.Deps{
 		Registry:               registry,

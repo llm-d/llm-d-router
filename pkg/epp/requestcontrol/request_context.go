@@ -55,11 +55,15 @@ type RequestContext struct {
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
 	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
 	// Nil when the primary profile ran no scorers or EmitEndpointScores is false.
-	TargetEndpointScores     map[string]float64
-	IncomingModelName        string
-	TargetModelName          string
-	ObjectiveKey             string
-	Priority                 int
+	TargetEndpointScores map[string]float64
+	IncomingModelName    string
+	TargetModelName      string
+	ObjectiveKey         string
+	Priority             int
+	// PriorityClass is the resolved x-llm-d-inference-priority-class value.
+	// Missing and invalid headers resolve to critical. Sheddable replaces the
+	// admission priority with the negative band; critical never raises it.
+	PriorityClass            string
 	RequestReceivedTimestamp time.Time
 	RequestSize              int
 	Usage                    fwkrequest.Usage
