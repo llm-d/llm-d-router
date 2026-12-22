@@ -74,6 +74,12 @@ func observeStageDuration(ctx context.Context, stage string, d time.Duration) {
 // of it.
 func observeStageError(ctx context.Context, stage string) {
 	metrics.RecordError(stage)
+	markStageFailed(ctx, stage)
+}
+
+// markStageFailed marks stage as failed on the request's summary without
+// counting it, unless an earlier stage failed first.
+func markStageFailed(ctx context.Context, stage string) {
 	if summary := requestSummaryFrom(ctx); summary != nil {
 		summary.mu.Lock()
 		if summary.failedStage == "" {

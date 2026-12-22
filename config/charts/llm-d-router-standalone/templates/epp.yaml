@@ -9,6 +9,7 @@
 {{ include "llm-d-epp.proxy-service" . }}
 {{ include "llm-d-epp.proxy-fallback-service" . }}
 {{ include "llm-d-epp.proxy-hpa" . }}
+{{ include "llm-d-router.coordinator" . }}
 {{ include "llm-d-epp.pod-disruption-budget" . }}
 {{ include "llm-d-epp.proxy-pod-disruption-budget" . }}
 {{ include "llm-d-router.gke" . }}

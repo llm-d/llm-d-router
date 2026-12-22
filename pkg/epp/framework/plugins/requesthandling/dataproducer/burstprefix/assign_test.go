@@ -37,14 +37,15 @@ func assignedName(e *entry) string {
 	if e.assigned == nil {
 		return ""
 	}
-	return e.assigned.GetMetadata().ID.Name
+	return e.assigned.Name
 }
 
 // group builds n entries sharing one prompt prefix over the given replicas.
 func group(n int, prefix []prefixhash.BlockHash, replicas []fwksched.Endpoint) []*entry {
+	cands := snapshotCandidates(replicas)
 	entries := make([]*entry, n)
 	for i := range entries {
-		entries[i] = &entry{hashes: [][]prefixhash.BlockHash{prefix}, pods: replicas}
+		entries[i] = &entry{hashes: [][]prefixhash.BlockHash{prefix}, candidates: cands}
 	}
 	return entries
 }
@@ -111,10 +112,10 @@ func TestAssign_SingletonGetsNoAffinity(t *testing.T) {
 }
 
 func TestAssign_EmptyPrefixGetsNoAffinity(t *testing.T) {
-	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	cands := snapshotCandidates([]fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")})
 	entries := []*entry{
-		{hashes: nil, pods: replicas},
-		{hashes: nil, pods: replicas},
+		{hashes: nil, candidates: cands},
+		{hashes: nil, candidates: cands},
 	}
 
 	assign(entries, unlimitedPerReplica, 0, false)

@@ -174,3 +174,32 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	p.SetMaxStepReruns(cfg.Pipeline.MaxStepReruns)
 	return p, nil
 }
+
+type kvConnectorNamer interface {
+	KVConnectorName() string
+}
+
+// SupportsSGLangHTTPGenerate reports whether the resolved pipeline can serve native SGLang /generate requests.
+func SupportsSGLangHTTPGenerate(pipelineSteps []pipeline.Step, workerProtocol string) bool {
+	if workerProtocol == config.WorkerProtocolGRPC || len(pipelineSteps) < 2 {
+		return false
+	}
+	pairStart := len(pipelineSteps) - 2
+	for _, step := range pipelineSteps[:pairStart] {
+		switch step.Name() {
+		case asyncbroker.StepName, steps.ConditionalDecodeStepName, steps.PrefillStepName, steps.DecodeStepName:
+			return false
+		}
+	}
+	pair := pipelineSteps[pairStart:]
+	if pair[0].Name() != steps.PrefillStepName || pair[1].Name() != steps.DecodeStepName {
+		return false
+	}
+	for _, step := range pair {
+		conn, ok := step.(kvConnectorNamer)
+		if !ok || conn.KVConnectorName() != kv.SGLang {
+			return false
+		}
+	}
+	return true
+}

@@ -55,6 +55,7 @@ type newOptions struct {
 	requestControlConfig *requestcontrol.Config
 	decisionRecorder     *decisionhistory.Recorder
 	captureRecorder      *capture.Recorder
+	spanKind             trace.SpanKind
 }
 
 // Option configures optional dependencies supplied to New.
@@ -97,6 +98,13 @@ func WithDecisionRecorder(recorder *decisionhistory.Recorder) Option {
 // recorder for the scheduling capture endpoints. Nil leaves capture off.
 func WithCaptureRecorder(recorder *capture.Recorder) Option {
 	return func(o *newOptions) { o.captureRecorder = recorder }
+}
+
+// WithSpanKind sets the kind of the request and request_orchestration spans.
+// The default is trace.SpanKindServer. A host that calls the engine under a
+// span of its own, such as an in-process proxy, sets trace.SpanKindInternal.
+func WithSpanKind(kind trace.SpanKind) Option {
+	return func(o *newOptions) { o.spanKind = kind }
 }
 
 // ValidateEndpointTargetPorts checks that ports has between 1 and 8 entries and
@@ -372,6 +380,11 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 			disc = da.extraDiscovery
 		}
 	}
+	if da.mode == RunModeNonK8s {
+		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
+			return nil, err
+		}
+	}
 
 	if eppConfig.SchedulerConfig == nil {
 		return nil, ErrSchedulerConfigMissing
@@ -411,6 +424,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	ProvisionObjectiveBands(bandControlPlane, da.objectivePriorities)
 
 	director := requestcontrol.NewDirectorWithConfig(da.datastore, scheduler, admissionController, endpointCandidates, rcCfg, da.gknn.Name)
+	director.SetSpanKind(o.spanKind)
 	if o.captureRecorder != nil {
 		director.SetCaptureRecorder(o.captureRecorder)
 	}
@@ -443,7 +457,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		DecisionRecorder:           o.decisionRecorder,
 		ReadinessCheckers:          checkers,
 		EndpointsReady:             EndpointsAPIReady(da.datastore, disc, da.configuredDiscovery),
-		SpanKind:                   trace.SpanKindServer,
+		SpanKind:                   o.spanKind,
 		Logger:                     logger,
 		ForwardInputControlHeaders: eppConfig.ForwardInputControlHeaders,
 	})
@@ -503,7 +517,7 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 		}
 	} else {
 		var err error
-		loaded, err = LoadRawConfig(ctx, &cfg)
+		loaded, err = LoadRawConfigForValidation(ctx, &cfg)
 		if err != nil {
 			return err
 		}
@@ -532,6 +546,11 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 		}
 		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+			return err
+		}
+	}
+	if da.mode == RunModeNonK8s {
+		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
 			return err
 		}
 	}

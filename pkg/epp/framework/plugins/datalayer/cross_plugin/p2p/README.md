@@ -17,7 +17,8 @@ The plugin does not support request-level coordination: `GetOrSet` returns
 
 Enable this Alpha plugin with `--allow-experimental-plugins=true`. The plugin
 needs peer discovery to find its peers, and EPP fails at startup when
-`dataLayer.discovery.peers` is not configured.
+`dataLayer.discovery.peers` is not configured or a cluster-free discovery
+plugin, such as `file-discovery`, selects endpoints.
 
 ```yaml
 plugins:
@@ -58,6 +59,11 @@ Parameters:
   source address, such as Istio in REDIRECT mode (`127.0.0.6`), or when the
   network masquerades pod traffic. Istio TPROXY mode keeps the pod IP and
   does not need it.
+- `protocolVersion`: Outbound peer sync protocol (`v1` or `v2`). Defaults to
+  `v1`. The listener accepts both `v1` and `v2`. With `v2`, a replica tries the
+  bidirectional protobuf `v2` stream first and falls back to `v1` only when the
+  peer reports `v2` is unsupported. Transport errors retry `v2` without
+  downgrading.
 
 ### Publisher timing
 
@@ -114,17 +120,19 @@ drops messages from other peers. A silent peer releases its slot after
 ## Connections
 
 Each EPP serves one gRPC listener on `port` and keeps one client connection
-and one stream per discovered peer, on which it sends its messages; the peer
-never replies. A peer that stops reading its stream blocks only the link to
-that peer. The link queues at most 256 messages or 8 MiB and drops new ones
-beyond that; each value is resent within `refreshInterval` of the link
+and one stream per discovered peer. On `v1`, the peer never replies. On `v2`,
+the peer replies with `HelloAck` to negotiate capabilities and frame size. A
+peer that stops reading its stream blocks only the link to that peer. The link
+queues at most 256 messages or 8 MiB on `v1` (8.5 MiB on `v2`) and drops new
+ones beyond that; each value is resent within `refreshInterval` of the link
 draining.
 
-A message is at most 1 MiB. `SetBatch` splits the values it sends across
-messages that fit; a value whose encoding does not fit in one message is not
-sent, and its endpoint reports an error. A received message over 1 MiB ends its
-stream, and a received message that does not decode is skipped while its stream
-stays open. Each incoming connection is set up on its own with a 5 s limit, so
+A `v1` message is at most 1 MiB, and a `v2` message is at most 1 MiB plus
+64 KiB for protobuf framing headroom. `SetBatch` splits the values it sends
+across messages that fit; a value whose encoding does not fit in one message is
+not sent, and its endpoint reports an error. A received message over its
+protocol limit ends its stream, and a received message that does not decode is
+skipped while its stream stays open. Each incoming connection is set up on its own with a 5 s limit, so
 a client that connects and sends nothing holds only its own connection. An EPP
 accepts at most 64 connections with one stream each, so it receives at most 64
 messages at once.
@@ -191,7 +199,10 @@ can reach `port` can, and network isolation is the only control. Unless
 `acceptAnyAddress` is set, the listener refuses every source that is not a
 peer's IP, so do not point probes or debugging clients at `port`.
 
-The plugin binds `port` when it is created, so a port in use fails EPP startup.
+The plugin binds `port` when the EPP starts, even when only
+`flowControl.crossReplica` names it or no data-layer plugin contributes state.
+`--validate-config` checks the port number without binding it, so a port in
+use passes validation and fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect
 when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.
