@@ -205,11 +205,12 @@ router:
               {{- $extProcPort := include "llm-d-router.epp.extProcPort" . -}}
               {{- $coord := .Values.router.coordinator | default dict -}}
               {{- $coordEnabled := eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
-              {{- $extProcListenerName := "vllm" -}}
-              {{- $extProcListenerPort := 8081 -}}
+              {{- /* Without a coordinator, one listener takes the clients and uses EPP. With a coordinator, the
+              client listener sends every request to it without EPP, and the gateway listener takes the
+              coordinator's calls: EPP selects the profile that the call's x-llm-d-epp-profile header names. */ -}}
+              {{- $listeners := list (dict "name" "vllm" "port" 8081 "epp" (not $coordEnabled)) -}}
               {{- if $coordEnabled -}}
-              {{- $extProcListenerName = "gateway" -}}
-              {{- $extProcListenerPort = include "llm-d-router.coordinator.gatewayPort" . | int -}}
+              {{- $listeners = append $listeners (dict "name" "gateway" "port" (include "llm-d-router.coordinator.gatewayPort" . | int) "epp" true) -}}
               {{- end -}}
               admin:
                 address:
@@ -268,19 +269,17 @@ router:
                                 - name: envoy.filters.http.router
                                   typed_config:
                                     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-                  {{- if $coordEnabled }}
-                  # Clients: every request goes to the coordinator, which splits it into calls and
-                  # sends them to the gateway listener below. No EPP on this listener.
-                  - name: vllm
+                  {{- range $listener := $listeners }}
+                  - name: {{ $listener.name }}
                     address:
                       socket_address:
                         address: 0.0.0.0
-                        port_value: 8081
+                        port_value: {{ $listener.port }}
                     additional_addresses:
                     - address:
                         socket_address:
                           address: "::"
-                          port_value: 8081
+                          port_value: {{ $listener.port }}
                     per_connection_buffer_limit_bytes: 32768
                     access_log:
                       - name: envoy.access_loggers.file
@@ -295,113 +294,12 @@ router:
                             json_format:
                               {{- $accessLogFormat | toYaml | nindent 16 }}
                     filter_chains:
-                      - name: vllm
+                      - name: {{ $listener.name }}
                         filters:
                           - name: envoy.filters.network.http_connection_manager
                             typed_config:
                               "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-                              stat_prefix: http-8081
-                              {{- if $tracing.enabled }}
-                              tracing:
-                                random_sampling:
-                                  value: {{ $tracing.samplingPercentage }}
-                                provider:
-                                  name: envoy.tracers.opentelemetry
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig
-                                    grpc_service:
-                                      envoy_grpc:
-                                        cluster_name: otel_collector
-                                      timeout: 1s
-                                    service_name: {{ $tracing.serviceName | default "envoy-proxy" | quote }}
-                              {{- end }}
-                              early_header_mutation_extensions:
-                                - name: envoy.http.early_header_mutation.header_mutation
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
-                                    mutations:
-                                      - remove: x-gateway-destination-endpoint
-                              route_config:
-                                name: vllm
-                                virtual_hosts:
-                                  - name: vllm-default
-                                    domains: ["*"]
-                                    routes:
-                                      {{- range .Values.router.proxy.extraRoutes }}
-                                      {{- /* No ext_proc filter on this listener: drop per-route ext_proc settings. */ -}}
-                                      {{- $route := deepCopy . -}}
-                                      {{- if $route.typed_per_filter_config -}}
-                                      {{- $_ := set $route "typed_per_filter_config" (omit $route.typed_per_filter_config "envoy.filters.http.ext_proc") -}}
-                                      {{- if empty $route.typed_per_filter_config -}}
-                                      {{- $_ := unset $route "typed_per_filter_config" -}}
-                                      {{- end -}}
-                                      {{- end }}
-                                      {{- list $route | toYaml | nindent 24 }}
-                                      {{- end }}
-                                      - match:
-                                          prefix: "/"
-                                        route:
-                                          cluster: coordinator
-                                          timeout: 86400s
-                                          idle_timeout: 86400s
-                              http_filters:
-                                - name: envoy.filters.http.router
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-                                    suppress_envoy_headers: true
-                              http2_protocol_options:
-                                max_concurrent_streams: 100
-                                initial_stream_window_size: 65536
-                                initial_connection_window_size: 1048576
-                              use_remote_address: true
-                              normalize_path: true
-                              merge_slashes: true
-                              server_header_transformation: PASS_THROUGH
-                              common_http_protocol_options:
-                                headers_with_underscores_action: REJECT_REQUEST
-                              path_with_escaped_slashes_action: UNESCAPE_AND_REDIRECT
-                              access_log:
-                                - name: envoy.access_loggers.file
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
-                                    path: /dev/stdout
-                                    log_format:
-                                      omit_empty_values: true
-                                      json_format:
-                                        {{- $accessLogFormat | toYaml | nindent 26 }}
-                  # The coordinator's calls: ext_proc against this release's EPP, which selects the profile
-                  # that the call's x-llm-d-epp-profile header names.
-                  {{- end }}
-                  - name: {{ $extProcListenerName }}
-                    address:
-                      socket_address:
-                        address: 0.0.0.0
-                        port_value: {{ $extProcListenerPort }}
-                    additional_addresses:
-                    - address:
-                        socket_address:
-                          address: "::"
-                          port_value: {{ $extProcListenerPort }}
-                    per_connection_buffer_limit_bytes: 32768
-                    access_log:
-                      - name: envoy.access_loggers.file
-                        filter:
-                          response_flag_filter:
-                            flags: ["NR"]
-                        typed_config:
-                          "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
-                          path: /dev/stdout
-                          log_format:
-                            omit_empty_values: true
-                            json_format:
-                              {{- $accessLogFormat | toYaml | nindent 16 }}
-                    filter_chains:
-                      - name: {{ $extProcListenerName }}
-                        filters:
-                          - name: envoy.filters.network.http_connection_manager
-                            typed_config:
-                              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-                              stat_prefix: http-{{ $extProcListenerPort }}
+                              stat_prefix: http-{{ $listener.port }}
                               {{- if $tracing.enabled }}
                               # Envoy propagates trace context on the ext_proc gRPC stream only when the
                               # connection manager has a tracer.
@@ -427,13 +325,14 @@ router:
                                     mutations:
                                       - remove: x-gateway-destination-endpoint
                               route_config:
-                                name: {{ $extProcListenerName }}
+                                name: {{ $listener.name }}
                                 virtual_hosts:
-                                  - name: {{ $extProcListenerName }}-default
+                                  - name: {{ $listener.name }}-default
                                     domains: ["*"]
                                     routes:
+                                      {{- if $listener.epp }}
                                       {{- if not $coordEnabled }}
-                                      {{- with .Values.router.proxy.extraRoutes }}
+                                      {{- with $.Values.router.proxy.extraRoutes }}
                                       {{- toYaml . | nindent 24 }}
                                       {{- end }}
                                       {{- end }}
@@ -507,11 +406,31 @@ router:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
                                             disabled: true
+                                      {{- else }}
+                                      {{- range $.Values.router.proxy.extraRoutes }}
+                                      {{- /* No ext_proc filter on the client listener: drop per-route ext_proc settings. */ -}}
+                                      {{- $route := deepCopy . -}}
+                                      {{- if $route.typed_per_filter_config -}}
+                                      {{- $_ := set $route "typed_per_filter_config" (omit $route.typed_per_filter_config "envoy.filters.http.ext_proc") -}}
+                                      {{- if empty $route.typed_per_filter_config -}}
+                                      {{- $_ := unset $route "typed_per_filter_config" -}}
+                                      {{- end -}}
+                                      {{- end }}
+                                      {{- list $route | toYaml | nindent 24 }}
+                                      {{- end }}
+                                      - match:
+                                          prefix: "/"
+                                        route:
+                                          cluster: coordinator
+                                          timeout: 86400s
+                                          idle_timeout: 86400s
+                                      {{- end }}
                               http_filters:
+                                {{- if $listener.epp }}
                                 - name: envoy.filters.http.ext_proc
                                   typed_config:
                                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
-                                    failure_mode_allow: {{ include "llm-d-router.proxy.failOpen" . }}
+                                    failure_mode_allow: {{ include "llm-d-router.proxy.failOpen" $ }}
                                     grpc_service:
                                       envoy_grpc:
                                         cluster_name: ext_proc
@@ -524,7 +443,8 @@ router:
                                       response_body_mode: FULL_DUPLEX_STREAMED
                                       request_trailer_mode: SEND
                                       response_trailer_mode: SEND
-                                    message_timeout: {{ .Values.router.proxy.extProcMessageTimeout }}
+                                    message_timeout: {{ $.Values.router.proxy.extProcMessageTimeout }}
+                                {{- end }}
                                 - name: envoy.filters.http.router
                                   typed_config:
                                     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -549,6 +469,7 @@ router:
                                       omit_empty_values: true
                                       json_format:
                                         {{- $accessLogFormat | toYaml | nindent 26 }}
+                  {{- end }}
                 clusters:
                   - name: prometheus_stats
                     type: STATIC
