@@ -799,6 +799,7 @@ func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, 
 	prevStatus := record.state.Status
 	delete(record.inflight, requestID)
 	record.syncInflightLocked()
+	record.state.LastResponseAt = now
 	if len(record.inflight) == 0 && record.state.Status == LifecycleStatusRunning {
 		setLifecycleStatusLocked(record, LifecycleStatusIdle, now)
 	}

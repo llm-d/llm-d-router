@@ -1279,7 +1279,9 @@ func TestProducerInFlightTrackingIsolatesSharedRequestIDAcrossSessions(t *testin
 	ttl := time.Hour
 	stale := time.Now().Add(-2 * ttl)
 	setRegistrySessionTimes(t, &producer.registry, "session-a", stale, stale)
+	setRegistryLastResponseAt(t, &producer.registry, "session-a", stale)
 	setRegistrySessionTimes(t, &producer.registry, "session-b", stale, stale)
+	setRegistryLastResponseAt(t, &producer.registry, "session-b", stale)
 	producer.registry.EvictIdle(time.Now(), ttl)
 	assert.Equal(t, 1, registrySessionCount(&producer.registry), "session A must be evicted and session B retained")
 

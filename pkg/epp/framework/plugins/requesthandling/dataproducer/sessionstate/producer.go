@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -72,6 +73,18 @@ type Parameters struct {
 	// rollups are refreshed off the dispatch goroutine. Zero disables the
 	// background refresh ticker.
 	SummaryRefreshSeconds float64 `json:"summaryRefreshSeconds,omitempty"`
+	// ToolCallTimeoutSeconds transitions quiescent acting sessions to idle
+	// after this many seconds without a follow-up turn. Zero disables the
+	// transition. Timer checks run at evictionSweepSeconds resolution
+	// (default 300s; capped to the shortest configured lifecycle timer when
+	// evictionSweepSeconds is omitted).
+	ToolCallTimeoutSeconds float64 `json:"toolCallTimeoutSeconds,omitempty"`
+	// ArchiveAfterIdleSeconds transitions quiescent idle sessions to archived
+	// after this many seconds without activity. Zero disables the transition.
+	// Timer checks run at evictionSweepSeconds resolution (default 300s;
+	// capped to the shortest configured lifecycle timer when
+	// evictionSweepSeconds is omitted).
+	ArchiveAfterIdleSeconds float64 `json:"archiveAfterIdleSeconds,omitempty"`
 }
 
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
@@ -80,14 +93,14 @@ func (p Parameters) evictionDurations() (ttl, sweep time.Duration, err error) {
 	return duration.TTLAndSweep("evictionTtlSeconds", p.EvictionTTLSeconds, "evictionSweepSeconds", p.EvictionSweepSeconds)
 }
 
-func (p Parameters) summaryRefreshDuration() (time.Duration, error) {
-	if p.SummaryRefreshSeconds == 0 {
+func optionalDurationSeconds(field string, seconds float64) (time.Duration, error) {
+	if seconds == 0 {
 		return 0, nil
 	}
-	if p.SummaryRefreshSeconds < 0 {
-		return 0, fmt.Errorf("summaryRefreshSeconds must be >= 0, got %v", p.SummaryRefreshSeconds)
+	if seconds < 0 {
+		return 0, fmt.Errorf("%s must be >= 0, got %v", field, seconds)
 	}
-	return duration.FromSeconds("summaryRefreshSeconds", p.SummaryRefreshSeconds)
+	return duration.FromSeconds(field, seconds)
 }
 
 // validate checks the parameters other than the eviction durations, which
@@ -130,14 +143,30 @@ type Producer struct {
 	evictionTTL            time.Duration
 	evictionSweepInterval  time.Duration
 	summaryRefreshInterval time.Duration
+	toolCallTimeout        time.Duration
+	archiveAfterIdle       time.Duration
 	maxIdentityBytes       int
 }
 
 // Factory builds a session-state producer.
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	return newProducer(name, rawParameters, handle, nil)
+}
+
+func minPositiveDuration(values ...time.Duration) time.Duration {
+	var minVal time.Duration
+	for _, d := range values {
+		if d > 0 && (minVal == 0 || d < minVal) {
+			minVal = d
+		}
+	}
+	return minVal
+}
+
+func newProducer(name string, rawParameters *json.Decoder, handle fwkplugin.Handle, clock func() time.Time) (*Producer, error) {
 	params := Parameters{
 		EvictionTTLSeconds:    defaultEvictionTTL.Seconds(),
-		EvictionSweepSeconds:  defaultEvictionSweepInterval.Seconds(),
+		EvictionSweepSeconds:  math.NaN(),
 		SummaryRefreshSeconds: defaultSummaryRefreshInterval.Seconds(),
 		MaxSessions:           defaultMaxSessions,
 		MaxIdentityBytes:      defaultMaxIdentityBytes,
@@ -147,16 +176,45 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", SessionStateProducerType, name, err)
 		}
 	}
+	sweepExplicit := !math.IsNaN(params.EvictionSweepSeconds)
+	if !sweepExplicit {
+		params.EvictionSweepSeconds = defaultEvictionSweepInterval.Seconds()
+	}
 	ttl, sweep, err := params.evictionDurations()
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
 	}
-	summaryRefresh, err := params.summaryRefreshDuration()
+	summaryRefresh, err := optionalDurationSeconds("summaryRefreshSeconds", params.SummaryRefreshSeconds)
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
+	}
+	toolCallTimeout, err := optionalDurationSeconds("toolCallTimeoutSeconds", params.ToolCallTimeoutSeconds)
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
+	}
+	archiveAfterIdle, err := optionalDurationSeconds("archiveAfterIdleSeconds", params.ArchiveAfterIdleSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
 	}
 	if err := params.validate(); err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
+	}
+
+	if minTimer := minPositiveDuration(toolCallTimeout, archiveAfterIdle); minTimer > 0 && sweep > minTimer {
+		if !sweepExplicit {
+			sweep = minTimer
+		} else {
+			logCtx := context.Background()
+			if handle != nil && handle.Context() != nil {
+				logCtx = handle.Context()
+			}
+			log.FromContext(logCtx).Info(
+				"evictionSweepSeconds exceeds configured session lifecycle timer; transitions may be delayed up to one sweep interval",
+				"evictionSweepInterval", sweep,
+				"toolCallTimeout", toolCallTimeout,
+				"archiveAfterIdle", archiveAfterIdle,
+			)
+		}
 	}
 
 	p := &Producer{
@@ -169,9 +227,12 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		evictionTTL:            ttl,
 		evictionSweepInterval:  sweep,
 		summaryRefreshInterval: summaryRefresh,
+		toolCallTimeout:        toolCallTimeout,
+		archiveAfterIdle:       archiveAfterIdle,
 		maxIdentityBytes:       params.MaxIdentityBytes,
 	}
 	p.registry.maxSessions = params.MaxSessions
+	p.registry.now = clock
 	if handle != nil {
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
@@ -183,12 +244,12 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 			}
 			p.registry.setEventSink(p.dispatcher.enqueue)
 			go p.dispatcher.run(ctx)
-		}
-		if p.evictionTTL > 0 {
-			go p.runEviction(handle.Context())
-		}
-		if p.summaryRefreshInterval > 0 {
-			go p.runSummaryRefresh(handle.Context())
+			if p.evictionTTL > 0 || p.toolCallTimeout > 0 || p.archiveAfterIdle > 0 {
+				go p.runEviction(ctx)
+			}
+			if p.summaryRefreshInterval > 0 {
+				go p.runSummaryRefresh(ctx)
+			}
 		}
 	}
 	return p, nil
@@ -399,11 +460,49 @@ func (p *Producer) runEviction(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			p.evictIdle(time.Now())
+			p.evictIdle(p.registry.clockNow())
 		}
 	}
 }
 
 func (p *Producer) evictIdle(now time.Time) {
 	p.registry.EvictIdle(now, p.evictionTTL)
+	sweepLifecycleTimers(p, now, p.toolCallTimeout, p.archiveAfterIdle)
+}
+
+func lifecycleTimerAnchor(state SessionState) time.Time {
+	anchor := state.LastResponseAt
+	if state.LastSeenAt.After(anchor) {
+		anchor = state.LastSeenAt
+	}
+	if anchor.IsZero() {
+		return state.LastStateChangeAt
+	}
+	return anchor
+}
+
+func sweepLifecycleTimers(ctrl SessionControlAPI, now time.Time, toolCallTimeout, archiveAfterIdle time.Duration) {
+	if ctrl == nil || (toolCallTimeout <= 0 && archiveAfterIdle <= 0) {
+		return
+	}
+	ctrl.ForEachSession(func(identity string, state SessionState) bool {
+		if state.InFlightRequests > 0 {
+			return true
+		}
+		anchor := lifecycleTimerAnchor(state)
+		if anchor.IsZero() {
+			return true
+		}
+		switch state.Status {
+		case LifecycleStatusActing:
+			if toolCallTimeout > 0 && now.Sub(anchor) >= toolCallTimeout {
+				ctrl.TransitionStatus(identity, LifecycleStatusActing, LifecycleStatusIdle, ReasonToolCallTimeout)
+			}
+		case LifecycleStatusIdle:
+			if archiveAfterIdle > 0 && now.Sub(anchor) >= archiveAfterIdle {
+				ctrl.TransitionStatus(identity, LifecycleStatusIdle, LifecycleStatusArchived, ReasonInactivityTimeout)
+			}
+		}
+		return true
+	})
 }
