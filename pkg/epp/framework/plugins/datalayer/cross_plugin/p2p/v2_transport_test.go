@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
@@ -266,6 +267,62 @@ func TestV2LeavingDropsOnlyDepartingReplica(t *testing.T) {
 	assert.NotContains(t, b.syncer.peers, a.syncer.replicaID)
 	assert.Contains(t, b.syncer.peers, c.syncer.replicaID)
 	assert.Empty(t, b.syncer.received[long.StateKey])
+}
+
+func TestV2LeavingReleasesSequencedState(t *testing.T) {
+	const deletedEndpoint = "deleted"
+	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
+	require.NoError(t, s.Start(t.Context()))
+	registerPrefixEndpoints(t, s, h, testEndpointID, deletedEndpoint)
+	publish := func(replica string, hash uint64) grpc.BidiStreamingClient[v2pb.SyncRequest, v2pb.SyncResponse] {
+		t.Helper()
+		stream, _ := dialV2Sync(t, s.listener.Addr().String(), replica, uint32(maxV2MessageBytes))
+		require.NoError(t, stream.Send(&v2pb.SyncRequest{
+			Body: &v2pb.SyncRequest_Sequence{Sequence: &v2pb.SequenceBatch{
+				StateKey: string(testPrefixStateKey),
+				Pages: []*v2pb.SequencePage{
+					{EndpointId: testEndpointID, Epoch: 1, Elements: [][]byte{encodePrompt(hash)}},
+					{EndpointId: deletedEndpoint, Epoch: 1, Elements: [][]byte{encodePrompt(hash)}},
+				},
+			}},
+		}))
+		return stream
+	}
+	departing := publish("peer-1", 42)
+	publish("peer-2", 77)
+	require.NoError(t, departing.Send(&v2pb.SyncRequest{
+		Body: &v2pb.SyncRequest_Snapshot{Snapshot: &v2pb.SnapshotBatch{
+			StateKey: string(testPrefixStateKey), Deleted: []string{deletedEndpoint},
+		}},
+	}))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		snap, _, ok := s.PeerSnapshot(h.spec(), testEndpointID)
+		if assert.True(c, ok) {
+			assert.Equal(c, [][]uint64{{42}, {77}}, snap.(*attrprefix.PrefixHashSet).Prompts)
+		}
+		_, seq, _, _ := storedPrefix(s, deletedEndpoint, "peer-1")
+		if assert.NotNil(c, seq) {
+			assert.True(c, seq.rejected)
+		}
+	}, eventually, tick)
+	_, before, _ := s.PeerSnapshot(h.spec(), deletedEndpoint)
+
+	require.NoError(t, departing.Send(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Leaving{Leaving: &v2pb.Leaving{}}}))
+	_, err := departing.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	snap, _, ok := s.PeerSnapshot(h.spec(), testEndpointID)
+	require.True(t, ok)
+	assert.Equal(t, [][]uint64{{77}}, snap.(*attrprefix.PrefixHashSet).Prompts)
+	_, after, _ := s.PeerSnapshot(h.spec(), deletedEndpoint)
+	assert.Equal(t, before, after, "removing a tombstone must not change the aggregate version")
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	assert.NotContains(t, s.peers, "peer-1")
+	assert.NotContains(t, s.received[testPrefixStateKey][testEndpointID], "peer-1")
+	assert.NotContains(t, s.received[testPrefixStateKey][deletedEndpoint], "peer-1")
+	assert.NotContains(t, s.seqPeerBytes, "peer-1")
+	assert.Positive(t, s.seqPeerBytes["peer-2"])
+	assert.Equal(t, s.seqPeerBytes["peer-2"], s.seqTotalBytes)
 }
 
 func TestV2LeavingWithStalledPeer(t *testing.T) {

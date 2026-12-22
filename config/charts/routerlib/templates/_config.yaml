@@ -21,7 +21,11 @@ bodyFieldsSanitizationPolicy: {{ . | quote }}
 trustedCallerAuth:
   secretFile: {{ include "llm-d-router.callerAuth.secretFile" . }}
 {{- end }}
-{{- with .Values.router.clientHTTPAdditionalPaths }}
+{{- $paths := .Values.router.clientHTTPAdditionalPaths | default list }}
+{{- with include "llm-d-router.coordinator.omniStagePath" . }}
+{{- $paths = append $paths . | uniq }}
+{{- end }}
+{{- with $paths }}
 httpAllowedPaths:
 {{- range . }}
 - {{ . | quote }}

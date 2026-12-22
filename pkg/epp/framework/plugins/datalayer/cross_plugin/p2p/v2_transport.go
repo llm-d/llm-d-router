@@ -140,13 +140,14 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 		return err
 	}
 	trackedReplica = replicaID
+	clientMaxFrame := clampV2ClientFrameBytes(hello.GetMaxFrameBytes())
 	if err := stream.Send(&v2pb.SyncResponse{
 		Body: &v2pb.SyncResponse_HelloAck{
 			HelloAck: &v2pb.HelloAck{
 				ReplicaId:     s.replicaID,
 				PodName:       s.podName,
 				MaxFrameBytes: uint32(maxV2MessageBytes),
-				Capabilities:  []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS},
+				Capabilities:  []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS, v2pb.Capability_CAPABILITY_SEQUENCED},
 			},
 		},
 	}); err != nil {
@@ -169,6 +170,17 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 			if !s.applySnapshotV2(fwkdl.StateKey(snap.GetStateKey()), replicaID, podName, snap.GetValues(), snap.GetDeleted(), streamSeq, time.Now()) {
 				return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 			}
+		case *v2pb.SyncRequest_Sequence:
+			batch := body.Sequence
+			active, repairs := s.applySequenceBatchV2(fwkdl.StateKey(batch.GetStateKey()), replicaID, podName, batch.GetPages(), streamSeq, time.Now())
+			if !active {
+				return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
+			}
+			if len(repairs) > 0 {
+				if err := sendRepairRequestsV2(stream, batch.GetStateKey(), repairs, clientMaxFrame); err != nil {
+					return err
+				}
+			}
 		}
 	}
 }
@@ -182,9 +194,22 @@ func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64) error {
 		return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 	}
 	delete(s.peers, replica)
+	// Leaving ends the stream, so no later page can arrive on it and
+	// sequenced values need no per-endpoint delete tombstone.
 	for key, byEndpoint := range s.received {
-		for endpointID := range byEndpoint {
-			s.applyDeletesLocked(key, replica, byEndpoint, []string{endpointID})
+		for endpointID, byReplica := range byEndpoint {
+			rv := byReplica[replica]
+			if rv == nil {
+				continue
+			}
+			s.releaseSequencedBytesLocked(replica, rv)
+			delete(byReplica, replica)
+			if len(byReplica) == 0 {
+				delete(byEndpoint, endpointID)
+			}
+			if rv.value != nil {
+				s.refreshAggregateLocked(key, endpointID)
+			}
 		}
 	}
 	return nil
@@ -212,7 +237,7 @@ func (s *P2PSyncer) applySnapshotV2(
 	for _, ev := range values {
 		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
 	}
-	s.applyDeletesLocked(key, replica, byEndpoint, deleted)
+	s.applyDeletesLocked(key, replica, byEndpoint, deleted, now)
 	return true
 }
 

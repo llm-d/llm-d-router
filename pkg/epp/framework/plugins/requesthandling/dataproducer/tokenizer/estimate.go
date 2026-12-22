@@ -236,6 +236,24 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 		b.mmSalt = mmKwargsSalt(body.Payload)
 	}
 
+	tp, err := b.estimate(ctx, body)
+	if err != nil || !hasTruncatePromptTokens(body) {
+		return tp, err
+	}
+	// vLLM truncates the prompt when truncate_prompt_tokens is set, and only a
+	// render yields the tokens it keeps, so drop the estimated tokens. The
+	// multimodal features and prompt boundaries are kept so consumers still see
+	// the media items of each prompt.
+	if !hasMultiModalFeatures(tp) {
+		return nil, errUnsupportedBody
+	}
+	for i := range tp.Prompts {
+		tp.Prompts[i].TokenIDs = nil
+	}
+	return tp, nil
+}
+
+func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
 	// /v1/completions, and /v1/embeddings.

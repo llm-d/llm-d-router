@@ -150,6 +150,8 @@ router:
     # new pod fail open (no EPP scheduling, or 503 with no fallback endpoints).
     # Envoy defaults it to 60s; empty uses healthCheckInterval.
     healthCheckNoTrafficInterval: "1s"
+    # Probe interval for unhealthy EPP endpoints. Empty uses healthCheckInterval.
+    healthCheckUnhealthyInterval: ""
 
     # OpenTelemetry tracing for the Envoy proxy. When enabled, Envoy creates a
     # span per request and propagates the trace context on the ext_proc gRPC
@@ -639,6 +641,7 @@ router:
                       - timeout: {{ .Values.router.proxy.healthCheckTimeout }}
                         interval: {{ .Values.router.proxy.healthCheckInterval }}
                         no_traffic_interval: {{ .Values.router.proxy.healthCheckNoTrafficInterval | default .Values.router.proxy.healthCheckInterval }}
+                        unhealthy_interval: {{ .Values.router.proxy.healthCheckUnhealthyInterval | default .Values.router.proxy.healthCheckInterval }}
                         unhealthy_threshold: {{ .Values.router.proxy.healthCheckUnhealthyThreshold }}
                         healthy_threshold: {{ .Values.router.proxy.healthCheckHealthyThreshold }}
                         reuse_connection: true
