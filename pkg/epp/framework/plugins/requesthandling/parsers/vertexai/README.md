@@ -30,6 +30,18 @@ For responses, the parser:
 2. Extracts the raw JSON data from the body.
 3. Delegates to the OpenAI parser to extract token usage metrics (`prompt_tokens`, `completion_tokens`, `total_tokens`) which are then recorded by the router.
 
+## Vertex AI REST Parser (`vertexai-rest-parser`)
+
+A Vertex AI dedicated endpoint forwards requests over HTTP, with the model server's payload as the request body, e.g. `POST /v1/projects/P/locations/L/endpoints/E:rawPredict`. `vertexai-rest-parser` handles that traffic on `http` pools; `vertexai-parser` stays the gRPC parser for `kubernetes.io/h2c` pools.
+
+| Claim | Kind | Notes |
+| :--- | :--- | :--- |
+| `:predict`, `:rawPredict`, `:streamRawPredict` | Path suffix | Custom-method suffixes; each needs its own claim |
+| `chat/completions` | Path suffix | The endpoint's OpenAI-compatible route |
+| `invoke` | Path segment | Matches `.../invoke/<anything>`; the tail is container-defined |
+
+OpenAI-compatible payloads are delegated to the OpenAI parser. The route is fixed for chat completions and otherwise chosen from the payload: `messages` → `/chat/completions`, `prompt` → `/completions`, `input` → `/responses`. Any other payload (for example a TensorFlow `{"instances": [...]}` body) is forwarded unchanged as an opaque response. EPP still tracks the request until its response ends, so in-flight load scorers can tell busy replicas from idle ones.
+
 ## Configuration
 
 To enable the Vertex AI parser, configure it in your `EndpointPickerConfig` under the `requestHandler` section:

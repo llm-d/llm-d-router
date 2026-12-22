@@ -41,7 +41,8 @@ func stripQuery(path string) string {
 }
 
 // MatchPathSuffix checks if path ends with suffix on a path or gRPC package
-// boundary ('/' or '.').
+// boundary ('/' or '.'). A suffix that starts with ':' names a custom method
+// (e.g. ":predict") and is its own boundary.
 func MatchPathSuffix(path, suffix string) bool {
 	path = strings.TrimSuffix(strings.TrimSpace(path), "/")
 	suffix = strings.Trim(strings.TrimSpace(suffix), "/")
@@ -49,6 +50,11 @@ func MatchPathSuffix(path, suffix string) bool {
 		return false
 	}
 	if len(path) == len(suffix) {
+		return true
+	}
+	// A custom-method suffix such as ":predict" (AIP-136, e.g.
+	// /v1/projects/P/locations/L/endpoints/E:predict) carries its own boundary.
+	if suffix[0] == ':' {
 		return true
 	}
 	prev := path[len(path)-len(suffix)-1]

@@ -33,6 +33,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc"
 	pb "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
@@ -459,4 +460,31 @@ func TestParserRegistryClaimWarnings(t *testing.T) {
 		logs := newRegistry(&testParser{name: "a", segments: []string{"v1/invoke"}})
 		require.True(t, contains(logs, "invalid path segment claim"), "logs: %v", logs)
 	})
+}
+
+// TestParserRegistryVertexAIREST resolves the reviewers' examples with the real
+// parsers: invoke paths stay with the Vertex AI REST parser whatever their tail.
+func TestParserRegistryVertexAIREST(t *testing.T) {
+	const endpoint = "/v1/projects/p/locations/l/endpoints/e"
+	registry := NewParserRegistry([]fwkrh.Parser{
+		vertexai.NewVertexAIRESTParser(),
+		openai.NewOpenAIParser(),
+		passthrough.NewPassthroughParser(),
+	}, logr.Discard())
+
+	for path, want := range map[string]string{
+		endpoint + ":predict":                    vertexai.VertexAIRESTParserType,
+		endpoint + ":rawPredict":                 vertexai.VertexAIRESTParserType,
+		endpoint + ":streamRawPredict":           vertexai.VertexAIRESTParserType,
+		endpoint + "/invoke/predict":             vertexai.VertexAIRESTParserType,
+		endpoint + "/invoke/v1/completions":      vertexai.VertexAIRESTParserType,
+		endpoint + "/invoke/v1/embeddings":       vertexai.VertexAIRESTParserType,
+		endpoint + "/invoke/v1/chat/completions": vertexai.VertexAIRESTParserType,
+		"/v1/completions":                        openai.OpenAIParserType,
+		"/v1/embeddings":                         openai.OpenAIParserType,
+	} {
+		parser, err := registry.Resolve(path)
+		require.NoError(t, err, path)
+		require.Equal(t, want, parser.TypedName().Type, "Resolve(%q)", path)
+	}
 }

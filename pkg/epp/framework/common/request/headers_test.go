@@ -87,6 +87,24 @@ func TestMatchPathSuffix(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "custom method suffix is its own boundary",
+			path:   "/v1/projects/p/locations/l/endpoints/e:predict",
+			suffix: ":predict",
+			want:   true,
+		},
+		{
+			name:   "custom method suffix does not match a longer method",
+			path:   "/v1/projects/p/locations/l/endpoints/e:streamRawPredict",
+			suffix: ":rawPredict",
+			want:   false,
+		},
+		{
+			name:   "custom method suffix needs the colon",
+			path:   "/v1/projects/p/locations/l/endpoints/epredict",
+			suffix: ":predict",
+			want:   false,
+		},
+		{
 			name:   "exact match with leading slash in path",
 			path:   "/chat/completions",
 			suffix: "chat/completions",
