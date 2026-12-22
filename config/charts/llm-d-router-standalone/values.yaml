@@ -207,11 +207,15 @@ router:
               {{- $coordEnabled := eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
               {{- /* Without a coordinator, one listener takes the clients and uses EPP. With a coordinator, the
               client listener sends every request to it without EPP, and the gateway listener takes the
-              coordinator's calls: EPP selects the profile that the call's x-llm-d-epp-profile header names. */ -}}
+              coordinator's calls: the x-llm-d-epp-profile header of a call names the profile that EPP runs, and in the
+              perRole topology also the EPP that takes the call. */ -}}
               {{- $listeners := list (dict "name" "vllm" "port" 8081 "epp" (not $coordEnabled)) -}}
               {{- if $coordEnabled -}}
               {{- $listeners = append $listeners (dict "name" "gateway" "port" (include "llm-d-router.coordinator.gatewayPort" . | int) "epp" true) -}}
               {{- end -}}
+              {{- /* One ext_proc cluster for each EPP: the EPP of the release, or the EPP of each coordinator role. */ -}}
+              {{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray -}}
+              {{- $extProcClusters := $roleEPPs | default (list (dict "cluster" "ext_proc" "host" (include "llm-d-router.proxy.extProcHost" .))) -}}
               admin:
                 address:
                   socket_address:
@@ -334,6 +338,33 @@ router:
                                       {{- if not $coordEnabled }}
                                       {{- with $.Values.router.proxy.extraRoutes }}
                                       {{- toYaml . | nindent 24 }}
+                                      {{- end }}
+                                      {{- end }}
+                                      {{- range $epp := $roleEPPs }}
+                                      {{- /* The last client route has the calls of the decode EPP, in the ext_proc cluster. */}}
+                                      {{- if ne $epp.cluster "ext_proc" }}
+                                      - match:
+                                          safe_regex:
+                                            regex: {{ $clientHTTPRegex | quote }}
+                                          headers:
+                                            - name: x-llm-d-epp-profile
+                                              string_match:
+                                                exact: {{ $epp.role }}
+                                        route:
+                                          cluster: original_destination_cluster
+                                          timeout: 86400s
+                                          idle_timeout: 86400s
+                                          upgrade_configs:
+                                            - upgrade_type: websocket
+                                        typed_per_filter_config:
+                                          envoy.filters.http.ext_proc:
+                                            "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+                                            overrides:
+                                              grpc_service:
+                                                envoy_grpc:
+                                                  cluster_name: {{ $epp.cluster }}
+                                                  authority: localhost:{{ $extProcPort }}
+                                                timeout: 10s
                                       {{- end }}
                                       {{- end }}
                                       - match:
@@ -578,7 +609,9 @@ router:
                                     address: {{ $collector.host | quote }}
                                     port_value: {{ $collector.port }}
                   {{- end }}
-                  - name: ext_proc
+                  {{- range $extProc := $extProcClusters }}
+                  {{- with $ }}
+                  - name: {{ $extProc.cluster }}
                     type: {{ include "llm-d-router.proxy.extProcClusterType" . }}
                     {{- if $isPriorityRouting }}
                     # Short connection timeout allows Envoy to quickly detect unreachable primary pods and trigger failover.
@@ -603,7 +636,7 @@ router:
                       max_ejection_percent: 50
                       # Active health checks can end the ejection before this timer expires.
                       base_ejection_time: 30s
-                    {{- else if include "llm-d-router.proxy.discoveryServiceName" . }}
+                    {{- else if or $roleEPPs (include "llm-d-router.proxy.discoveryServiceName" .) }}
                     # Fail fast on EPP pod IPs that are gone but not yet removed by DNS.
                     connect_timeout: 1s
                     # Drop an EPP pod at the first DNS refresh after it leaves the headless Service, instead of
@@ -675,7 +708,7 @@ router:
                               interval: 15s
                               timeout: 3s
                     load_assignment:
-                      cluster_name: ext_proc
+                      cluster_name: {{ $extProc.cluster }}
                       {{- if $isPriorityRouting }}
                       {{- $primaryReplicas := include "llm-d-router.priorityRouting.primaryReplicas" . | int }}
                       # Overprovisioning factor scales traffic shifting between priority tiers.
@@ -730,7 +763,7 @@ router:
                             - endpoint:
                                 address:
                                   socket_address:
-                                    address: {{ include "llm-d-router.proxy.extProcHost" . }}
+                                    address: {{ $extProc.host }}
                                     port_value: {{ $extProcPort }}
                                 {{- if $eppHealthPortCheck }}
                                 health_check_config:
@@ -738,6 +771,8 @@ router:
                                 {{- end }}
                               load_balancing_weight: 1
                         {{- end }}
+                  {{- end }}
+                  {{- end }}
                   {{- if $coordEnabled }}
                   # The coordinator pods, through the headless coordinator Service: DNS lists Ready pods
                   # only, so a terminating pod leaves within dns_refresh_rate plus the record TTL, inside

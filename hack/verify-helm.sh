@@ -421,6 +421,7 @@ coordinator_base_flags="--set router.modelServers.matchLabels.app=llm-instance-g
 test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.callerAuth.secretName=caller-auth --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
 test_cases_llm_d_router_standalone["coordinator-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.coordinator.config.pipeline.kv_connector=kv-sglang"
 test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].direct_response.status=200 --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
+test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -500,6 +501,38 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       echo "Validation failed: router.callerAuth Secret not wired into the coordinator and the EPP for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "coordinator-per-role" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # One EPP for each role, no EPP for the release, no sidecar proxy, and no object rendered twice.
+    if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-decode-epp release-name-encode-epp release-name-prefill-epp release-name-proxy " ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .spec.template.spec.containers[].name' "${epp_yaml}" | sort -u)" != "epp" ] \
+      || [ -n "$("${YQ}" -N 'select(.kind) | .kind + "/" + .metadata.name' "${epp_yaml}" | sort | uniq -d)" ]; then
+      echo "Validation failed: the perRole topology did not render one EPP for each role, or rendered an object twice, for test: ${key}"
+      exit 1
+    fi
+    envoy_config=$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-envoy") | .data["envoy.yaml"]' "${epp_yaml}")
+    for role in encode prefill decode; do
+      # Each EPP selects the pods of its role and has the scheduling profile of its role only.
+      if ! "${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args[]" "${epp_yaml}" | grep -q "llm-d.ai/role=${role}" \
+        || [ "$("${YQ}" "select(.kind == \"ConfigMap\" and .metadata.name == \"release-name-${role}-epp\") | .data[\"default-plugins.yaml\"]" "${epp_yaml}" | "${YQ}" '.schedulingProfiles | map(.name) | join(",")')" != "${role}" ]; then
+        echo "Validation failed: the ${role} EPP does not select the pods, or has not only the profile, of its role for test: ${key}"
+        exit 1
+      fi
+      # The proxy sends a call to the cluster of its role. The decode EPP also takes the calls without the header.
+      cluster="ext_proc_${role}"
+      if [ "${role}" == "decode" ]; then
+        cluster=ext_proc
+      elif [ "$("${YQ}" ".static_resources.listeners[] | select(.name == \"gateway\") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.headers[0].string_match.exact == \"${role}\") | .match.headers[0].name + \" \" + .typed_per_filter_config[\"envoy.filters.http.ext_proc\"].overrides.grpc_service.envoy_grpc.cluster_name" <<<"${envoy_config}")" != "x-llm-d-epp-profile ${cluster}" ]; then
+        echo "Validation failed: the gateway listener does not send the ${role} calls to ${cluster} for test: ${key}"
+        exit 1
+      fi
+      if [ "$("${YQ}" ".static_resources.clusters[] | select(.name == \"${cluster}\") | .load_assignment.cluster_name + \" \" + .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address + \" \" + (.load_assignment.endpoints[0].lb_endpoints[0].endpoint.health_check_config.port_value | tostring)" <<<"${envoy_config}")" != "${cluster} release-name-${role}-epp-discovery.default.svc.cluster.local 9003" ]; then
+        echo "Validation failed: the proxy cluster ${cluster} does not use the ${role} EPP for test: ${key}"
+        exit 1
+      fi
+    done
   fi
 
   if [ "${key}" == "coordinator-sglang" ]; then
@@ -905,6 +938,68 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
     --set-string router.coordinator.enabled=false
 done
+# One EPP for each role.
+per_role_flags=(--set router.coordinator.eppTopology=perRole)
+expect_reject llm-d-router-standalone 'router.coordinator.eppTopology must be one of [single, perRole], got "perrole"' "${coordinator_args[@]}" \
+  --set router.coordinator.eppTopology=perrole
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.proxy.priorityRouting' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.proxy.priorityRouting.enabled=true
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.epp applies only with eppTopology=perRole' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.epp.replicas=3
+for map_key in epp matchLabels; do
+  expect_reject llm-d-router-standalone "router.coordinator.roles.decode.${map_key} must be a map" "${coordinator_args[@]}" "${per_role_flags[@]}" \
+    --set-json "router.coordinator.roles.decode.${map_key}=[\"a\"]"
+done
+expect_reject llm-d-router-standalone 'the prefill EPP drops the body fields that the coordinator writes' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.prefill.epp.pluginsConfigFile=custom.yaml \
+  --set-string 'router.coordinator.roles.prefill.epp.pluginsCustomConfig.custom\.yaml=apiVersion: llm-d.ai/v1'
+expect_reject llm-d-router-standalone 'the built-in payload-agnostic.yaml has no profile for each role' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.prefill.epp.pluginsConfigFile=payload-agnostic.yaml
+# The proxy selects a per-role EPP by the role, also when a custom config replaces the built-in one.
+custom_epp_config=(--set router.epp.pluginsConfigFile=custom.yaml
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}')
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  "${custom_epp_config[@]}" --set router.coordinator.roles.decode.enabled=false
+expect_reject llm-d-router-standalone 'router.coordinator.roles.prefill is not enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  "${custom_epp_config[@]}" --set router.coordinator.roles.prefill.enabled=false
+# A null topology keeps the default.
+output=$(render_coordinator --set router.coordinator.eppTopology=null) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-coordinator coordinator-validation-epp coordinator-validation-proxy " ]; then
+  echo "router.coordinator.eppTopology=null did not render the single topology"
+  exit 1
+fi
+# The settings of one role change only the EPP of that role.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.coordinator.roles.decode.epp.replicas=3 \
+  --set router.coordinator.roles.decode.epp.haMode=all-active --set router.coordinator.roles.decode.matchLabels.tier=gold) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "*-epp") | .metadata.name + " " + (.spec.replicas | tostring)' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-decode-epp 3 coordinator-validation-prefill-epp 1 " ] \
+  || [ "$(grep -c 'tier=gold' <<<"${output}")" != "1" ]; then
+  echo "router.coordinator.roles.decode.epp or matchLabels did not apply to the decode EPP alone"
+  exit 1
+fi
+# A false value of a role replaces a true value of router.epp.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.maxUnavailable=1 \
+  --set router.coordinator.roles.decode.epp.podDisruptionBudget.enabled=false) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' <<<"${output}")" != "coordinator-validation-prefill-epp" ]; then
+  echo "router.coordinator.roles.decode.epp did not replace a true value of router.epp with false"
+  exit 1
+fi
+# The base name is cut so that each per-role name has 40 characters or fewer, and the proxy uses the same names.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.fullnameOverride=a-release-name-of-40-characters-abcdefgh) || exit 1
+for role_epp in a-release-name-of-40-characters-prefill-epp a-release-name-of-40-characters-a-decode-epp; do
+  if ! grep -q "^  name: ${role_epp}-discovery$" <<<"${output}" || ! grep -q "address: ${role_epp}-discovery\." <<<"${output}"; then
+    echo "The per-role EPP ${role_epp} and its proxy address do not match for a long name"
+    exit 1
+  fi
+done
+# With an InferencePool, each role has a pool, and one objective names the pool of each role.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.inferencePool.create=true \
+  --set 'router.inferenceObjectives[0].name=batch' --set 'router.inferenceObjectives[0].priority=1') || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + .spec.selector.matchLabels["llm-d.ai/role"] + " " + .spec.endpointPickerRef.name' <<<"${output}" | sort | tr '\n' ',')" != "coordinator-validation-decode decode coordinator-validation-decode-epp,coordinator-validation-prefill prefill coordinator-validation-prefill-epp," ] \
+  || [ "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' <<<"${output}")" != "llm-d.ai/v1 coordinator-validation-prefill,coordinator-validation-decode" ] \
+  || [ "$("${YQ}" -N 'select(.kind == "Role" and .metadata.name == "*-non-sa") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-decode-epp-non-sa coordinator-validation-prefill-epp-non-sa " ]; then
+  echo "The perRole topology did not render one pool, one Role and one objective reference for each role"
+  exit 1
+fi
 echo "Coordinator validation checks passed."
 
 echo "Verifying leader-election RBAC..."
