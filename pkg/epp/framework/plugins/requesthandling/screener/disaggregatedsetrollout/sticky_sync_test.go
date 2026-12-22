@@ -645,78 +645,6 @@ func TestStickyP2PFreshReplicaGetsTheHeldRevision(t *testing.T) {
 	assertFreshReplicaKeepsHeldSessions(t, syncerA.syncer, b, func() {})
 }
 
-// joiningPeer is a peer source that lists peer only once listed is set, as
-// k8s-peer-discovery lists a Pod only once it is Ready unless includeNotReady
-// is set.
-type joiningPeer struct {
-	peer   fwkdl.PeerMetadata
-	listed atomic.Bool
-}
-
-func (p *joiningPeer) Peers() []fwkdl.PeerMetadata {
-	if !p.listed.Load() {
-		return nil
-	}
-	return []fwkdl.PeerMetadata{p.peer}
-}
-
-// refreshCounter is a p2p-syncer that counts the publishes of every shard.
-type refreshCounter struct {
-	*p2p.P2PSyncer
-	refreshes atomic.Int64
-}
-
-func (s *refreshCounter) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, ids []string, timeout time.Duration) map[string]error {
-	failures := s.P2PSyncer.SetBatch(ctx, spec, ids, timeout)
-	if len(ids) == stickytable.Shards {
-		s.refreshes.Add(1)
-	}
-	return failures
-}
-
-// With Ready-only peer discovery, a joining p2p replica cannot load the table
-// before it is Ready, so it can move sessions until it has.
-// It is why the chart sets includeNotReady for p2p.
-func TestStickyP2PAReplicaListedOnlyOnceReadyCannotLoadBeforeIt(t *testing.T) {
-	syncerA, syncerB := newScreenerP2PSyncer(t, "a"), newScreenerP2PSyncer(t, "b")
-	meshP2PSyncers(syncerA, syncerB)
-	joining := &joiningPeer{peer: syncerA.peers.Peers()[0]}
-	syncerA.syncer.(fwkdl.PeerConsumer).SetPeerSource(joining)
-	config := stickyConfig()
-	config.RevisionGating.DisableCoordination = true
-	countA := &refreshCounter{P2PSyncer: syncerA.syncer.(*p2p.P2PSyncer)}
-	countB := &refreshCounter{P2PSyncer: syncerB.syncer.(*p2p.P2PSyncer)}
-	b := newStickyScreener(t, config, countB)
-	holdSessionsOn(t, countA, b)
-	setRevisionPods(t, b, "v1", 1, 1, true)
-	setRevisionPods(t, b, "v2", 3, 3, true)
-
-	require.Error(t, b.CheckReady())
-	// b loads at its third refresh at the latest once a sends it a refresh.
-	refreshesA := countA.refreshes.Load()
-	require.Eventually(t, func() bool {
-		return countB.refreshes.Load() >= 4 && countA.refreshes.Load() >= refreshesA+4
-	}, stickyLoadTimeout-2*time.Second, 20*time.Millisecond, "the replicas did not publish before the load bound")
-	require.Error(t, b.CheckReady(), "b loaded the table from a peer that does not list it")
-	pool := candidatePool(1, 1)
-	moved := 0
-	for s := range heldSessions {
-		if screenedRevision(t, b, sessionTurn(s, 1), pool) != "v1" {
-			moved++
-		}
-	}
-	require.NotZero(t, moved, "no session moved before the table loaded")
-	require.Zero(t, b.sticky.Len(), "b stored an assignment that competes with a's")
-
-	// Once a lists b, b loads the table and every session is back on v1.
-	joining.listed.Store(true)
-	waitStickyLoaded(t, b)
-	require.True(t, b.sticky.Loaded(), "b became ready by its load bound, not by loading a's shards")
-	for s := range heldSessions {
-		require.Equal(t, "v1", screenedRevision(t, b, sessionTurn(s, 2), pool), "session %d", s)
-	}
-}
-
 // screenerP2PSyncer is a p2p-syncer with the default 2s state TTL, which the
 // Screener's 1s refresh needs.
 type screenerP2PSyncer struct {
@@ -782,6 +710,30 @@ func TestStickyP2PTableIsNotLoadedBeforeAPeerIsReached(t *testing.T) {
 	// Once the peer runs and publishes its shards, the table loads.
 	require.NoError(t, startB())
 	publishP2PUntil(t, a.table.Loaded, a, b)
+}
+
+// With Ready-only peer discovery a joining p2p replica is not listed while it
+// waits for the table, so it cannot load it before it is Ready.
+// It is why the chart sets includeNotReady for p2p.
+func TestStickyP2PAReplicaItsPeerDoesNotListCannotLoad(t *testing.T) {
+	clock := &aheadClock{}
+	a := newP2PReplica(t, clock, "a", 1)
+	unlisted, listed := newP2PReplica(t, clock, "b", 2), newP2PReplica(t, clock, "c", 3)
+	require.Equal(t, "v1", a.assign(t, 7, everyRevision, "v1"))
+	// Both joining replicas list a, and a lists only one of them.
+	meshP2P(a, unlisted)
+	meshP2P(a, listed)
+
+	// The listed one shows that a's shards have had the time to arrive.
+	publishP2PUntil(t, listed.table.Loaded, a, unlisted, listed)
+	require.Equal(t, "v1", listed.lookup(7))
+	require.False(t, unlisted.table.Loaded(), "the table loaded from a peer that does not list the replica")
+	require.Empty(t, unlisted.lookup(7))
+
+	// Once a lists it, as after it turned Ready, it loads the table.
+	meshP2P(a, unlisted)
+	publishP2PUntil(t, unlisted.table.Loaded, a, unlisted)
+	require.Equal(t, "v1", unlisted.lookup(7))
 }
 
 // assertPeerKeepsAFrequentSession uses a session on replica a every 20ms for
