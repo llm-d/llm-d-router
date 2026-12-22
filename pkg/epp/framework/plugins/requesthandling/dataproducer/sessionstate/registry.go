@@ -227,6 +227,52 @@ type SessionStateRegistry struct {
 	// now supplies wall-clock timestamps; nil defaults to time.Now. Set before
 	// first use.
 	now func() time.Time
+	// emitMu serializes post-commit event flushing so events enter the sink in
+	// exact commit order without holding r.mu. Lock order: emitMu -> mu.
+	emitMu        sync.Mutex
+	hasEventSink  atomic.Bool
+	eventSink     func(SessionEvent)
+	pendingEvents []SessionEvent
+}
+
+func (r *SessionStateRegistry) setEventSink(fn func(SessionEvent)) {
+	r.mu.Lock()
+	r.eventSink = fn
+	r.hasEventSink.Store(fn != nil)
+	if fn == nil {
+		r.pendingEvents = nil
+	}
+	r.mu.Unlock()
+}
+
+func (r *SessionStateRegistry) enqueueEventLocked(ev SessionEvent) {
+	if r.eventSink == nil {
+		return
+	}
+	r.pendingEvents = append(r.pendingEvents, ev)
+}
+
+func (r *SessionStateRegistry) flushEvents() {
+	if !r.hasEventSink.Load() {
+		return
+	}
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+
+	r.mu.Lock()
+	if len(r.pendingEvents) == 0 || r.eventSink == nil {
+		r.pendingEvents = nil
+		r.mu.Unlock()
+		return
+	}
+	batch := r.pendingEvents
+	r.pendingEvents = nil
+	sink := r.eventSink
+	r.mu.Unlock()
+
+	for i := range batch {
+		sink(batch[i])
+	}
 }
 
 func (r *SessionStateRegistry) clockNow() time.Time {
@@ -259,17 +305,23 @@ func (r *SessionStateRegistry) RegisterEndpoint(endpoint string, ep fwkdl.Endpoi
 	if endpoint == "" || ep == nil {
 		return EndpointSessions{}
 	}
+	now := r.clockNow()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	if r.registeredEndpoints == nil {
 		r.registeredEndpoints = make(map[string]fwkdl.Endpoint)
 	}
+	var removed bool
 	if registered, ok := r.registeredEndpoints[endpoint]; !ok || registered != ep {
-		r.removeEndpointLocked(endpoint)
+		removed = r.removeEndpointLocked(endpoint, now)
 	}
 	r.registeredEndpoints[endpoint] = ep
-	return EndpointSessions{bucket: r.ensureBucketLocked(endpoint)}
+	view := EndpointSessions{bucket: r.ensureBucketLocked(endpoint)}
+	r.mu.Unlock()
+	if removed {
+		r.flushEvents()
+	}
+	return view
 }
 
 // UnregisterEndpoint removes ep if it is still the active endpoint for
@@ -279,14 +331,19 @@ func (r *SessionStateRegistry) UnregisterEndpoint(endpoint string, ep fwkdl.Endp
 	if endpoint == "" {
 		return false
 	}
+	now := r.clockNow()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	if registered, ok := r.registeredEndpoints[endpoint]; ok && ep != nil && registered != ep {
+		r.mu.Unlock()
 		return false
 	}
 	delete(r.registeredEndpoints, endpoint)
-	r.removeEndpointLocked(endpoint)
+	removed := r.removeEndpointLocked(endpoint, now)
+	r.mu.Unlock()
+	if removed {
+		r.flushEvents()
+	}
 	return true
 }
 
@@ -385,7 +442,6 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	}
 	now := r.clockNow()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	detached := r.detachPendingForSessionLocked(identity, requestID)
 	record := r.getOrCreate(identity, now)
@@ -394,8 +450,11 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	}
 	if _, exists := record.inflight[requestID]; exists {
 		r.refreshIdleLocked(record)
+		r.mu.Unlock()
 		return false
 	}
+	prevStatus := record.state.Status
+	prevEndpoint := record.state.Endpoint
 	if record.inflight == nil {
 		record.inflight = make(map[string]inflightRequest)
 	}
@@ -423,6 +482,41 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	setLifecycleStatusLocked(record, LifecycleStatusRunning, now)
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)
+
+	var emitted bool
+	if r.eventSink != nil {
+		if prevStatus != record.state.Status {
+			r.enqueueEventLocked(SessionEvent{
+				Type:           EventSessionStatusChanged,
+				Reason:         ReasonRequestDispatched,
+				Timestamp:      now,
+				SessionID:      identity,
+				PrevStatus:     prevStatus,
+				CurrStatus:     record.state.Status,
+				TargetEndpoint: record.state.Endpoint,
+				Snapshot:       snapshotRecordLocked(record, now),
+			})
+			emitted = true
+		}
+		if record.state.Endpoint != "" && prevEndpoint != record.state.Endpoint {
+			r.enqueueEventLocked(SessionEvent{
+				Type:           EventSessionFootprintTransferred,
+				Reason:         ReasonRequestDispatched,
+				Timestamp:      now,
+				SessionID:      identity,
+				PrevStatus:     record.state.Status,
+				CurrStatus:     record.state.Status,
+				SourceEndpoint: prevEndpoint,
+				TargetEndpoint: record.state.Endpoint,
+				Snapshot:       snapshotRecordLocked(record, now),
+			})
+			emitted = true
+		}
+	}
+	r.mu.Unlock()
+	if emitted {
+		r.flushEvents()
+	}
 	return true
 }
 
@@ -494,16 +588,18 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		}
 	}()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	record, exists := r.sessions[identity]
 	if !exists {
+		r.mu.Unlock()
 		return
 	}
 	entry, ok := record.inflight[requestID]
 	if !ok {
+		r.mu.Unlock()
 		return
 	}
+	prevStatus := record.state.Status
 	delete(record.inflight, requestID)
 	stopCancel = entry.stopCancel
 	estimate := entry.estimate
@@ -546,9 +642,28 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 	}
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)
+
+	var emitted bool
+	if r.eventSink != nil && prevStatus != record.state.Status {
+		r.enqueueEventLocked(SessionEvent{
+			Type:       EventSessionStatusChanged,
+			Reason:     ReasonResponseCompleted,
+			Timestamp:  now,
+			SessionID:  identity,
+			PrevStatus: prevStatus,
+			CurrStatus: record.state.Status,
+			Snapshot:   snapshotRecordLocked(record, now),
+		})
+		emitted = true
+	}
+	r.mu.Unlock()
+	if emitted {
+		r.flushEvents()
+	}
 }
 
-func (r *SessionStateRegistry) removeEndpointLocked(endpoint string) {
+func (r *SessionStateRegistry) removeEndpointLocked(endpoint string, now time.Time) bool {
+	var emitted bool
 	bucket := r.byEndpoint[endpoint]
 	if bucket != nil {
 		bucket.alive.Store(false)
@@ -563,6 +678,20 @@ func (r *SessionStateRegistry) removeEndpointLocked(endpoint string) {
 			delete(record.visitedEndpoints, endpoint)
 			record.syncVisitedEndpointsLocked()
 			r.syncRecordLocked(identity, record)
+			if r.eventSink != nil {
+				r.enqueueEventLocked(SessionEvent{
+					Type:           EventSessionFootprintTransferred,
+					Reason:         ReasonEndpointRemoved,
+					Timestamp:      now,
+					SessionID:      identity,
+					PrevStatus:     record.state.Status,
+					CurrStatus:     record.state.Status,
+					SourceEndpoint: endpoint,
+					TargetEndpoint: record.state.Endpoint,
+					Snapshot:       snapshotRecordLocked(record, now),
+				})
+				emitted = true
+			}
 		}
 	}
 	for identity, record := range r.sessions {
@@ -579,8 +708,23 @@ func (r *SessionStateRegistry) removeEndpointLocked(endpoint string) {
 		}
 		if changed {
 			r.syncRecordLocked(identity, record)
+			if r.eventSink != nil {
+				r.enqueueEventLocked(SessionEvent{
+					Type:           EventSessionFootprintTransferred,
+					Reason:         ReasonEndpointRemoved,
+					Timestamp:      now,
+					SessionID:      identity,
+					PrevStatus:     record.state.Status,
+					CurrStatus:     record.state.Status,
+					SourceEndpoint: endpoint,
+					TargetEndpoint: record.state.Endpoint,
+					Snapshot:       snapshotRecordLocked(record, now),
+				})
+				emitted = true
+			}
 		}
 	}
+	return emitted
 }
 
 // ReleasePending ends the pending state of a request that leaves without being
@@ -604,10 +748,13 @@ func (r *SessionStateRegistry) CancelInFlight(identity, requestID string) {
 	}
 	now := r.clockNow()
 	r.mu.Lock()
-	stopCancel := r.cancelInFlightLocked(identity, requestID, now)
+	stopCancel, emitted := r.cancelInFlightLocked(identity, requestID, now)
 	r.mu.Unlock()
 	if stopCancel != nil {
 		stopCancel()
+	}
+	if emitted {
+		r.flushEvents()
 	}
 }
 
@@ -630,22 +777,26 @@ func (r *SessionStateRegistry) AbandonRequest(identity, requestID string) {
 	if record := r.detachPendingForSessionLocked(identity, requestID); record != nil {
 		r.refreshIdleLocked(record)
 	}
-	stopCancel := r.cancelInFlightLocked(identity, requestID, now)
+	stopCancel, emitted := r.cancelInFlightLocked(identity, requestID, now)
 	r.mu.Unlock()
 	if stopCancel != nil {
 		stopCancel()
 	}
+	if emitted {
+		r.flushEvents()
+	}
 }
 
-func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, now time.Time) func() bool {
+func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, now time.Time) (func() bool, bool) {
 	record, ok := r.sessions[identity]
 	if !ok {
-		return nil
+		return nil, false
 	}
 	entry, exists := record.inflight[requestID]
 	if !exists {
-		return nil
+		return nil, false
 	}
+	prevStatus := record.state.Status
 	delete(record.inflight, requestID)
 	record.syncInflightLocked()
 	if len(record.inflight) == 0 && record.state.Status == LifecycleStatusRunning {
@@ -653,7 +804,20 @@ func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, 
 	}
 	r.syncRecordLocked(record.identity, record)
 	r.refreshIdleLocked(record)
-	return entry.stopCancel
+	var emitted bool
+	if r.eventSink != nil && prevStatus != record.state.Status {
+		r.enqueueEventLocked(SessionEvent{
+			Type:       EventSessionStatusChanged,
+			Reason:     ReasonRequestCanceled,
+			Timestamp:  now,
+			SessionID:  record.identity,
+			PrevStatus: prevStatus,
+			CurrStatus: record.state.Status,
+			Snapshot:   snapshotRecordLocked(record, now),
+		})
+		emitted = true
+	}
+	return entry.stopCancel, emitted
 }
 
 func (r *SessionStateRegistry) detachPendingForSessionLocked(identity, requestID string) *sessionRecord {

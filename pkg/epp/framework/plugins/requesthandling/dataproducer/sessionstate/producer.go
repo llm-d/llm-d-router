@@ -123,8 +123,9 @@ type Producer struct {
 	endpointSummaryDK  fwkplugin.DataKey
 	promptHashesDK     fwkplugin.DataKey
 
-	handle   fwkplugin.Handle
-	registry SessionStateRegistry
+	handle     fwkplugin.Handle
+	registry   SessionStateRegistry
+	dispatcher *eventDispatcher
 
 	evictionTTL            time.Duration
 	evictionSweepInterval  time.Duration
@@ -172,6 +173,17 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 	}
 	p.registry.maxSessions = params.MaxSessions
 	if handle != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
+		}
+		if ctx := handle.Context(); ctx != nil {
+			p.dispatcher = newEventDispatcher(ctx, handle, defaultEventBufferSize, defaultEventSubscriberTimeout)
+			p.dispatcher.onNoSubscribers = func() {
+				p.registry.setEventSink(nil)
+			}
+			p.registry.setEventSink(p.dispatcher.enqueue)
+			go p.dispatcher.run(ctx)
+		}
 		if p.evictionTTL > 0 {
 			go p.runEviction(handle.Context())
 		}

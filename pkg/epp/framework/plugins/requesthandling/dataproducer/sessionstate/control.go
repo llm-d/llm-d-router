@@ -204,17 +204,17 @@ func (r *SessionStateRegistry) TransitionStatus(
 	identity string,
 	expectedStatus LifecycleStatus,
 	newStatus LifecycleStatus,
-	_ SessionEventReason,
+	reason SessionEventReason,
 ) (SessionState, bool) {
 	if identity == "" {
 		return SessionState{}, false
 	}
 	now := r.clockNow()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	record, exists := r.sessions[identity]
 	if !exists {
+		r.mu.Unlock()
 		return SessionState{}, false
 	}
 	if !IsLegalControlTransition(expectedStatus, newStatus) ||
@@ -222,12 +222,32 @@ func (r *SessionStateRegistry) TransitionStatus(
 		len(record.inflight) > 0 ||
 		record.state.InFlightRequests > 0 ||
 		record.state.Status != expectedStatus {
-		return snapshotRecordLocked(record, now), false
+		state := snapshotRecordLocked(record, now)
+		r.mu.Unlock()
+		return state, false
 	}
 
 	setLifecycleStatusLocked(record, newStatus, now)
 	r.syncRecordLocked(identity, record)
-	return snapshotRecordLocked(record, now), true
+	state := snapshotRecordLocked(record, now)
+	var emitted bool
+	if r.eventSink != nil {
+		r.enqueueEventLocked(SessionEvent{
+			Type:       EventSessionStatusChanged,
+			Reason:     reason,
+			Timestamp:  now,
+			SessionID:  identity,
+			PrevStatus: expectedStatus,
+			CurrStatus: newStatus,
+			Snapshot:   cloneSessionState(state),
+		})
+		emitted = true
+	}
+	r.mu.Unlock()
+	if emitted {
+		r.flushEvents()
+	}
+	return state, true
 }
 
 // Archive atomically transitions a quiescent Acting or Idle session to
@@ -238,22 +258,43 @@ func (r *SessionStateRegistry) Archive(identity string) (SessionState, bool) {
 	}
 	now := r.clockNow()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	record, exists := r.sessions[identity]
 	if !exists {
+		r.mu.Unlock()
 		return SessionState{}, false
 	}
+	prevStatus := record.state.Status
 	if record.pendingRequests > 0 ||
 		len(record.inflight) > 0 ||
 		record.state.InFlightRequests > 0 ||
-		!IsLegalControlTransition(record.state.Status, LifecycleStatusArchived) {
-		return snapshotRecordLocked(record, now), false
+		!IsLegalControlTransition(prevStatus, LifecycleStatusArchived) {
+		state := snapshotRecordLocked(record, now)
+		r.mu.Unlock()
+		return state, false
 	}
 
 	setLifecycleStatusLocked(record, LifecycleStatusArchived, now)
 	r.syncRecordLocked(identity, record)
-	return snapshotRecordLocked(record, now), true
+	state := snapshotRecordLocked(record, now)
+	var emitted bool
+	if r.eventSink != nil {
+		r.enqueueEventLocked(SessionEvent{
+			Type:       EventSessionStatusChanged,
+			Reason:     ReasonHarnessArchived,
+			Timestamp:  now,
+			SessionID:  identity,
+			PrevStatus: prevStatus,
+			CurrStatus: LifecycleStatusArchived,
+			Snapshot:   cloneSessionState(state),
+		})
+		emitted = true
+	}
+	r.mu.Unlock()
+	if emitted {
+		r.flushEvents()
+	}
+	return state, true
 }
 
 // TransferEndpointFootprint atomically records an out-of-band KV footprint
@@ -263,31 +304,37 @@ func (r *SessionStateRegistry) TransferEndpointFootprint(
 	sourceEndpoint string,
 	targetEndpoint string,
 	removeSource bool,
-	_ SessionEventReason,
+	reason SessionEventReason,
 ) (SessionState, bool) {
 	if identity == "" || sourceEndpoint == "" || targetEndpoint == "" || sourceEndpoint == targetEndpoint {
 		return SessionState{}, false
 	}
 	now := r.clockNow()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	record, exists := r.sessions[identity]
 	if !exists {
+		r.mu.Unlock()
 		return SessionState{}, false
 	}
 	if record.pendingRequests > 0 ||
 		len(record.inflight) > 0 ||
 		record.state.InFlightRequests > 0 ||
 		record.state.Status == LifecycleStatusRunning {
-		return snapshotRecordLocked(record, now), false
+		state := snapshotRecordLocked(record, now)
+		r.mu.Unlock()
+		return state, false
 	}
 	_, visitedSource := record.visitedEndpoints[sourceEndpoint]
 	if record.state.Endpoint != sourceEndpoint && !visitedSource {
-		return snapshotRecordLocked(record, now), false
+		state := snapshotRecordLocked(record, now)
+		r.mu.Unlock()
+		return state, false
 	}
 	if r.registeredEndpoints != nil && r.registeredEndpoints[targetEndpoint] == nil {
-		return snapshotRecordLocked(record, now), false
+		state := snapshotRecordLocked(record, now)
+		r.mu.Unlock()
+		return state, false
 	}
 
 	if record.visitedEndpoints == nil {
@@ -310,7 +357,27 @@ func (r *SessionStateRegistry) TransferEndpointFootprint(
 	}
 	record.syncVisitedEndpointsLocked()
 	r.syncRecordLocked(identity, record)
-	return snapshotRecordLocked(record, now), true
+	state := snapshotRecordLocked(record, now)
+	var emitted bool
+	if r.eventSink != nil {
+		r.enqueueEventLocked(SessionEvent{
+			Type:           EventSessionFootprintTransferred,
+			Reason:         reason,
+			Timestamp:      now,
+			SessionID:      identity,
+			PrevStatus:     state.Status,
+			CurrStatus:     state.Status,
+			SourceEndpoint: sourceEndpoint,
+			TargetEndpoint: targetEndpoint,
+			Snapshot:       cloneSessionState(state),
+		})
+		emitted = true
+	}
+	r.mu.Unlock()
+	if emitted {
+		r.flushEvents()
+	}
+	return state, true
 }
 
 // ForEachSession delegates to the producer's session registry.
