@@ -729,9 +729,11 @@ maxima fall back to the prediction for it and the ratios read as 1.
 `llm_d_epp_prefix_gpu_miss_tokens_total` splits the prompt tokens the chosen endpoint lacks in GPU
 memory by where the index holds them, so the reasons of a request sum to its prompt minus its GPU
 hit. `filtered` tokens were in the GPU memory of an endpoint a filter removed, and `not_picked` tokens
-were in the GPU memory of an endpoint that reached the picker and was not chosen. These two are
-placement. `lower_tier` tokens were in no endpoint's GPU memory and in a lower tier of the chosen
-endpoint, which is eviction the engine restores from. `peer_lower_tier` tokens were only in a lower
+were in the GPU memory of an endpoint that reached the picker and was not chosen, in both cases in no
+tier of the chosen endpoint. These two are placement the engine recomputes. `placement_lower_tier`
+tokens were in the GPU memory of another endpoint and in a lower tier of the chosen endpoint, which
+the engine restores instead. `lower_tier` tokens were in no endpoint's GPU memory and in a lower tier
+of the chosen endpoint, which is eviction the engine restores from. `peer_lower_tier` tokens were only in a lower
 tier of another endpoint, and `uncached` tokens were confirmed nowhere, which covers the new part of
 a prompt and prefixes every tier has evicted. Read `filtered` only for a producer whose index covers
 one role, because a decode pod holding the prefix in a shared index counts as removed by the role

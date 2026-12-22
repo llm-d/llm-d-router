@@ -91,11 +91,16 @@ var promptTokens = prometheus.NewHistogramVec(
 // Values of the reason label on llm_d_epp_prefix_gpu_miss_tokens_total: where
 // the index holds the prompt tokens the chosen endpoint lacks in GPU memory.
 const (
-	// GPUMissFiltered tokens were in the GPU memory of an endpoint a filter removed.
+	// GPUMissFiltered tokens were in the GPU memory of an endpoint a filter
+	// removed and in no tier of the chosen endpoint.
 	GPUMissFiltered = "filtered"
 	// GPUMissNotPicked tokens were in the GPU memory of an endpoint that reached
-	// the picker and was not chosen.
+	// the picker and was not chosen, and in no tier of the chosen endpoint.
 	GPUMissNotPicked = "not_picked"
+	// GPUMissPlacementLowerTier tokens were in the GPU memory of another
+	// endpoint, filtered or not picked, and in a lower device tier of the chosen
+	// endpoint, which restores them instead of recomputing them.
+	GPUMissPlacementLowerTier = "placement_lower_tier"
 	// GPUMissLowerTier tokens were in no endpoint's GPU memory and in a lower
 	// device tier of the chosen endpoint.
 	GPUMissLowerTier = "lower_tier"
@@ -203,19 +208,20 @@ type GPUMiss struct {
 
 // RecordGPUMiss splits the prompt tokens beyond m.Selected across the reasons,
 // so the reasons of one request sum to the prompt minus its GPU hit. Tokens in
-// another endpoint's GPU memory count as placement even when the chosen
-// endpoint holds them in a lower tier.
+// another endpoint's GPU memory count as placement, and the part the chosen
+// endpoint holds in a lower tier counts as placement_lower_tier.
 func RecordGPUMiss(pluginName, pluginType, role string, m GPUMiss) {
-	onChosen := max(m.BestAvailable, m.SelectedConfirmed)
-	onAnyEndpoint := max(onChosen, m.BestAvailableConfirmed)
+	onChosen := max(m.Selected, m.SelectedConfirmed)
+	onAnyEndpoint := max(m.BestAvailable, onChosen, m.BestAvailableConfirmed)
 	for _, part := range []struct {
 		reason string
 		tokens int
 	}{
-		{GPUMissFiltered, m.BestAvailable - m.BestPredicted},
-		{GPUMissNotPicked, m.BestPredicted - m.Selected},
+		{GPUMissPlacementLowerTier, min(onChosen, m.BestAvailable) - m.Selected},
+		{GPUMissNotPicked, m.BestPredicted - onChosen},
+		{GPUMissFiltered, m.BestAvailable - max(m.BestPredicted, onChosen)},
 		{GPUMissLowerTier, onChosen - m.BestAvailable},
-		{GPUMissPeerLowerTier, onAnyEndpoint - onChosen},
+		{GPUMissPeerLowerTier, onAnyEndpoint - max(m.BestAvailable, onChosen)},
 		{GPUMissUncached, m.PromptTokens - onAnyEndpoint},
 	} {
 		if part.tokens > 0 {
