@@ -579,7 +579,7 @@ The `always-disagg-multimodal-decider` triggers encode disaggregation whenever t
 > [!NOTE]
 > This plugin accepts no parameters.
 
-It checks for the presence of `image_url`, `audio_url`, `video_url`, or `input_audio` content blocks in the chat-completions request body. If any multimodal content is found, the encode stage is activated.
+It checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures` produced by the `token-producer` plugin across supported protocols. If any prompt carries multimodal features, the encode stage is activated.
 
 ---
 
@@ -678,7 +678,7 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 | `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
 | `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
 
-With `offloading`, the sidecar dispatches prefill and decode concurrently. It
+With `offloading`, the sidecar runs prefill to completion before dispatching decode so the decoder finds the KV blocks already stored. It
 injects role-keyed `kv_transfer_params`, each key named for the remote party it
 describes: the prefiller receives `{"remote_decoder": {"kv_request_id": <id>}}`
 (no peer address), and the decoder receives `{"remote_prefiller":
