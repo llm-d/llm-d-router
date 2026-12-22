@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -52,7 +53,7 @@ func executePluginsAsDAG(ctx context.Context, plugins []fwkrh.DataProducer, requ
 func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataProducer,
 	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, violations *datalayer.Violations) error {
 	before := time.Now()
-	err := plugin.Produce(ctx, request, endpoints)
+	err := produce(ctx, plugin, request, endpoints)
 	name := plugin.TypedName()
 	metrics.RecordPluginProcessingLatency(extensionPoint, name.Type, name.Name, time.Since(before))
 	if err != nil {
@@ -62,6 +63,22 @@ func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataPr
 		return fmt.Errorf("DataProducer %q failed: %w", name.String(), err)
 	}
 	return nil
+}
+
+// produce calls p.Produce and returns a panic as an error, with its stack in
+// the log, so a producer that assumes a request body (a WebSocket upgrade has
+// none) fails like any other producer instead of crashing the EPP: Produce
+// runs on a goroutine with no other recover. runRecoveredExtractor in the
+// datalayer runtime does the same for extractors.
+func produce(ctx context.Context, p fwkrh.DataProducer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.FromContext(ctx).Error(fmt.Errorf("%v", r), "DataProducer panicked",
+				"plugin", p.TypedName().String(), "stack", string(debug.Stack()))
+			err = fmt.Errorf("panicked: %v", r)
+		}
+	}()
+	return p.Produce(ctx, request, endpoints)
 }
 
 // producerTimeout returns the producer's declared timeout when it implements

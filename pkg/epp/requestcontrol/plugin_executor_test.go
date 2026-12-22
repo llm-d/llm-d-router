@@ -127,6 +127,42 @@ func (p *lateAttributePlugin) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.key: 0}
 }
 
+// panickingPlugin panics in Produce, as a producer that reads the body of a
+// bodyless request (a WebSocket upgrade, #4990) would.
+type panickingPlugin struct{}
+
+func (*panickingPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: "panicking"}
+}
+
+func (*panickingPlugin) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	panic("runtime error: invalid memory address or nil pointer dereference")
+}
+
+func (*panickingPlugin) Produces() map[fwkplugin.DataKey]any { return nil }
+
+// TestDataProducerPluginsWithTimeout_RecoversProducerPanic runs a producer that
+// panics, on the producer goroutine and on the caller's (executePluginsAsDAG).
+// Expects an error naming the producer both times, not a crashed process.
+func TestDataProducerPluginsWithTimeout_RecoversProducerPanic(t *testing.T) {
+	err := dataProducerPluginsWithTimeout(
+		context.Background(),
+		logr.Discard(),
+		fwkrh.DataProducerExtensionPoint,
+		time.Second,
+		&datalayer.ScopeBuffer{},
+		[]fwkrh.DataProducer{&panickingPlugin{}},
+		&fwksched.InferenceRequest{},
+		nil,
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `DataProducer "panicking/mock" failed: panicked: runtime error`)
+
+	err = executePluginsAsDAG(context.Background(), []fwkrh.DataProducer{&panickingPlugin{}}, &fwksched.InferenceRequest{}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `DataProducer "panicking/mock" failed: panicked: runtime error`)
+}
+
 // TestDataProducerPluginsWithTimeout_CancelsPluginContext verifies that the
 // child context passed to plugins is cancelled with DeadlineExceeded when the
 // timeout fires. Without this cancellation, a slow plugin would continue
