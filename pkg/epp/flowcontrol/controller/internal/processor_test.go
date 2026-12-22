@@ -3557,8 +3557,7 @@ func globalUtilizationValue(t *testing.T, metric string) float64 {
 }
 
 // TestProcessor_GlobalCapacityUtilizationGone covers the all-bands utilization gauges when the
-// global capacity goes away, for example the live intake capacity when the pool scales to zero:
-// the series is deleted instead of keeping its last sample.
+// global capacity goes away: the series is deleted instead of keeping its last sample.
 func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
 	metrics.Register()
 

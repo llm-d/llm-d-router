@@ -1574,9 +1574,9 @@ func TestFlowRegistry_FlowIdleTimeStartsWhenConnectionCloses(t *testing.T) {
 }
 
 // TestFlowRegistry_LiveRequestCapacity covers the queue capacities that follow the pool's live
-// intake request capacity: limits left unset resolve from the published capacity, explicitly
-// configured limits stay authoritative, and without a published capacity the static defaults
-// apply.
+// intake request capacity: an unset band limit resolves from the published capacity, the global
+// limit stays as configured, explicitly configured limits stay authoritative, and without a
+// published capacity the static defaults apply.
 func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 	t.Parallel()
 
@@ -1585,19 +1585,44 @@ func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 		cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(),
 			WithMaxRequests(globalMaxRequests),
 			WithPriorityBand(&PriorityBandConfig{Priority: highPriority, MaxRequests: bandMaxRequests}),
+			WithPriorityBand(&PriorityBandConfig{Priority: lowPriority}),
 		)
 		require.NoError(t, err)
 		return newRegistryTestHarness(t, harnessOptions{config: cfg})
 	}
 
-	t.Run("unset limits follow the published live capacity", func(t *testing.T) {
+	t.Run("unset band limit follows the published live capacity", func(t *testing.T) {
 		t.Parallel()
 		h := newRegistry(t, 0, 0)
 		h.fr.SetLiveRequestCapacity(768)
 		snapshot, err := h.fr.CapacitySnapshot(highPriority)
 		require.NoError(t, err)
-		require.Equal(t, uint64(768), snapshot.Global.CapacityRequests)
+		require.Zero(t, snapshot.Global.CapacityRequests, "an unset global limit stays unlimited")
 		require.Equal(t, uint64(768), snapshot.Band.CapacityRequests)
+	})
+
+	t.Run("lower_band_backlog_leaves_higher_band_room", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, 0, 0)
+		h.fr.SetLiveRequestCapacity(2)
+		lowKey := flowcontrol.FlowKey{ID: "backlog-flow", Priority: lowPriority}
+		h.openConnectionOnFlow(lowKey)
+		mq, err := h.fr.ManagedQueue(lowKey)
+		require.NoError(t, err)
+		require.NoError(t, mq.Add(mocks.NewMockQueueItemAccessor(10, "req1", lowKey)))
+		require.NoError(t, mq.Add(mocks.NewMockQueueItemAccessor(10, "req2", lowKey)))
+
+		low, err := h.fr.CapacitySnapshot(lowPriority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), low.Band.Len)
+		require.Equal(t, uint64(2), low.Band.CapacityRequests, "the lower band is full at the live capacity")
+
+		high, err := h.fr.CapacitySnapshot(highPriority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), high.Global.Len)
+		require.Zero(t, high.Global.CapacityRequests, "the global limit must not cap the higher band")
+		require.Zero(t, high.Band.Len)
+		require.Equal(t, uint64(2), high.Band.CapacityRequests)
 	})
 
 	t.Run("configured limits stay authoritative", func(t *testing.T) {
