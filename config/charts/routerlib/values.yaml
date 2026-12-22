@@ -31,6 +31,8 @@ epp:
 
   # Alpha: share in-flight load and capped recent approximate prefix-cache state
   # across EPP replicas using peer-to-peer gRPC (p2p) or external Redis 7.4+ (redis).
+  # Also shares flow control priority band demand when the flowControl feature gate
+  # is enabled.
   # Defaults to all-active mode when no active-passive mode is configured, and enables
   # experimental plugins.
   crossReplica:
