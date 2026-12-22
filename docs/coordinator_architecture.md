@@ -331,7 +331,7 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
+`x-llm-d-revision-redecision-id`, `x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
@@ -566,23 +566,24 @@ coordination before the fan-out begins.
 
 ### Revision coordination
 
-The coordinator sends the same revision decision ID to every phase, with one
-exception for decode. A revision-aware EPP plugin can use an atomic cross-replica
-operation to choose one revision for parallel encode requests and reuse it for
-prefill and decode.
+The coordinator sends the same revision decision ID to every phase. A
+revision-aware EPP plugin can use an atomic cross-replica operation to choose
+one revision for parallel encode requests and reuse it for prefill and decode.
 The decision ID is independent of `x-request-id`, so a client cannot pin a
 revision by supplying a request ID. The default response-header forwarding then
 carries the selected `x-llm-d-disagg-revision` to later phases as a strict
 constraint.
 
-The exception applies when no encode phase ran and a `kv-nixl` prefill response
-carries no `kv_transfer_params.remote_block_ids`. Decode then recomputes the
-prompt and reads nothing from the prefill pod. The coordinator sends that decode
-request without `x-llm-d-disagg-revision` and with a new revision decision ID,
-so the decode request does not depend on the prefill revision keeping its pods
-until decode is scheduled. After an encode phase the header and the decision ID
-stay, so a prefill re-run stays on the revision whose encode pods hold the
-encoder output. A revision header with a custom name also stays.
+Decode does not reuse the prefill revision when no encode phase ran and a
+`kv-nixl` prefill response carries no `kv_transfer_params.remote_block_ids`.
+Decode then recomputes the prompt and reads nothing from the prefill pod. The
+coordinator sends that decode request without `x-llm-d-disagg-revision` and with
+an `x-llm-d-revision-redecision-id`, so the decode request does not depend on the
+prefill revision keeping its pods until decode is scheduled. The revision
+decision ID is unchanged, so a weighted `InferenceModelRewrite` still gives
+decode the prefill target. After an encode phase the coordinator keeps the header
+and sends no redecision ID, so a prefill re-run stays on the revision whose encode
+pods hold the encoder output. A revision header with a custom name also stays.
 
 ### Decode disaggregation deciders
 

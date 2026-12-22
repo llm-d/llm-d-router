@@ -63,18 +63,19 @@ var canonicalHopByHopHeaders = []string{
 // P2P address and prefill endpoint headers name the prefill pod a decode
 // request pulls from, so a client cannot choose them.
 var internalForwardingHeaders = map[string]bool{
-	reqcommon.EPPProfileHeaderKey:         true,
-	reqcommon.RevisionDecisionIDHeaderKey: true,
-	reqcommon.PeerTopologyHeaderKey:       true,
-	reqcommon.UnsanitizedBodyHeaderKey:    true,
-	reqcommon.TrustedCallerAuthHeaderKey:  true,
-	reqcommon.TrustedRoutingAuthHeaderKey: true,
-	routing.EndpointPinHeader:             true,
-	routing.PreferHeader:                  true,
-	routing.KVCachePrefillHeader:          true,
-	routing.PrefillEndpointHeader:         true,
-	routing.LegacyPrefillEndpointHeader:   true,
-	routing.PrefillDataParallelRankHeader: true,
+	reqcommon.EPPProfileHeaderKey:           true,
+	reqcommon.RevisionDecisionIDHeaderKey:   true,
+	reqcommon.RevisionRedecisionIDHeaderKey: true,
+	reqcommon.PeerTopologyHeaderKey:         true,
+	reqcommon.UnsanitizedBodyHeaderKey:      true,
+	reqcommon.TrustedCallerAuthHeaderKey:    true,
+	reqcommon.TrustedRoutingAuthHeaderKey:   true,
+	routing.EndpointPinHeader:               true,
+	routing.PreferHeader:                    true,
+	routing.KVCachePrefillHeader:            true,
+	routing.PrefillEndpointHeader:           true,
+	routing.LegacyPrefillEndpointHeader:     true,
+	routing.PrefillDataParallelRankHeader:   true,
 
 	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
@@ -145,6 +146,9 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 	if rc.RevisionDecisionID != "" {
 		out[reqcommon.RevisionDecisionIDHeaderKey] = rc.RevisionDecisionID
 	}
+	if rc.revisionRedecisionID != "" {
+		out[reqcommon.RevisionRedecisionIDHeaderKey] = rc.revisionRedecisionID
+	}
 	return out
 }
 
@@ -206,12 +210,13 @@ func (rc *RequestContext) CaptureResponseHeaders(responses ...http.Header) {
 	}
 }
 
-// ClearRevisionDecision lets later phases choose their own rollout revision:
-// it drops the captured x-llm-d-disagg-revision and replaces the revision
-// decision ID, under which a coordinating EPP stored the earlier choice.
-func (rc *RequestContext) ClearRevisionDecision() {
+// ReleaseRevision lets later phases choose their own rollout revision:
+// it drops the captured x-llm-d-disagg-revision and sets a redecision ID,
+// because a coordinating EPP stored the earlier choice under the decision ID.
+// The decision ID stays: EPP also keys the weighted model rewrite on it.
+func (rc *RequestContext) ReleaseRevision() {
 	delete(rc.downstreamHeaders, reqcommon.DisaggregatedRevisionHeaderKey)
-	rc.RevisionDecisionID = uuid.NewString()
+	rc.revisionRedecisionID = uuid.NewString()
 }
 
 // P2PPeer is a pod's OffloadingConnector P2P tier address, the one a KV pull
@@ -329,6 +334,7 @@ type RequestContext struct {
 
 	forwardResponseHeaders map[string]struct{}
 	downstreamHeaders      map[string]string
+	revisionRedecisionID   string
 	// stepRerunsLeft counts the StepRerunError requests that the pipeline
 	// still honors for this request. Pipeline.Execute sets it.
 	stepRerunsLeft int

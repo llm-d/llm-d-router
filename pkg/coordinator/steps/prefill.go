@@ -147,7 +147,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 // recordPrefillOutcome logs a missing kv-nixl handoff and stores prefill's
 // prompt-cache counts on reqCtx when decode will reuse prefill's KV blocks.
-// Without a handoff, and when no encode ran, it clears the revision decision,
+// Without a handoff, and when no encode ran, it releases the prefill revision,
 // so it runs after the prefill response headers are captured.
 func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, kvName, path string, cachedTokens, createdCacheTokens *int) {
 	// kv-nixl always requests a remote-decode handoff, so missing
@@ -161,11 +161,11 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 			"kvConnector", kvName, "path", path)
 		// Decode reads nothing from the prefill pod, and a rollout can remove
 		// the prefill revision's last pods before decode is scheduled. After
-		// encode the decision stays: a vLLM gRPC re-run of prefill loads the
+		// encode the revision stays: a vLLM gRPC re-run of prefill loads the
 		// encoder output from the encode pods' revision, and the HTTP path
 		// follows the same rule.
 		if reqCtx.EncodeFanout == 0 {
-			reqCtx.ClearRevisionDecision()
+			reqCtx.ReleaseRevision()
 		}
 	}
 	// Only a prefill response that measured the prompt cache, for a request

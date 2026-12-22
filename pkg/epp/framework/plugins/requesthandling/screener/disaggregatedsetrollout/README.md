@@ -111,8 +111,9 @@ revision header, the plugin then:
    enabled.
 4. When Pods from multiple revisions are observed and `disableCoordination` is
    false, atomically stores or reads the revision decision through the
-   configured `CrossReplicaSyncer`, keyed by `x-llm-d-revision-decision-id` or
-   its `x-request-id` fallback. Without a syncer, it stores the decision in the
+   configured `CrossReplicaSyncer`, keyed by the first of
+   `x-llm-d-revision-redecision-id`, `x-llm-d-revision-decision-id`, and
+   `x-request-id` that is set. Without a syncer, it stores the decision in the
    local EPP process. A single observed revision requires no coordination.
 5. Exposes only the resulting revision's endpoints to all scheduling profiles.
 6. Stamps the selected endpoint's revision into the configured response header.
@@ -181,7 +182,10 @@ still lose the revision header.
 
 - **Coordinator first.** Revision pinning continues during the upgrade. An
   older EPP can forward the new routing proof header to a worker when the
-  downstream path leaves that header intact.
+  downstream path leaves that header intact. The exception is the decode request
+  sent with `x-llm-d-revision-redecision-id`. An older EPP ignores that header
+  and reads the stored revision, and it fails the request closed when that
+  revision no longer covers every required role.
 - **EPP first.** An upgraded EPP on shared ingress drops the revision pin from
   an older Coordinator until that Coordinator starts sending valid proofs.
   Prefill and decode can then select different revisions during the upgrade.

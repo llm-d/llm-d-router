@@ -404,7 +404,7 @@ func TestRevisionDecision_FlowFromPrefillToDecode(t *testing.T) {
 		prefillKVParams    map[string]any
 		encodeFanout       int
 		wantDecodeRevision string
-		wantNewDecisionID  bool
+		wantRedecision     bool
 	}{
 		{
 			name:               "nixl_handoff",
@@ -412,8 +412,8 @@ func TestRevisionDecision_FlowFromPrefillToDecode(t *testing.T) {
 			wantDecodeRevision: prefillRevision,
 		},
 		{
-			name:              "nixl_no_handoff",
-			wantNewDecisionID: true,
+			name:           "nixl_no_handoff",
+			wantRedecision: true,
 		},
 		{
 			name:               "nixl_no_handoff_after_encode",
@@ -473,7 +473,7 @@ func TestRevisionDecision_FlowFromPrefillToDecode(t *testing.T) {
 				},
 				ResponseWriter: httptest.NewRecorder(),
 			}
-			if err := p.Execute(context.Background(), reqCtx); err != nil {
+			if err := p.Execute(t.Context(), reqCtx); err != nil {
 				t.Fatalf("pipeline failed: %v", err)
 			}
 
@@ -485,11 +485,18 @@ func TestRevisionDecision_FlowFromPrefillToDecode(t *testing.T) {
 			}
 			prefillID := prefillHeaders.Get(reqcommon.RevisionDecisionIDHeaderKey)
 			decodeID := decodeHeaders.Get(reqcommon.RevisionDecisionIDHeaderKey)
-			if prefillID == "" || decodeID == "" {
-				t.Fatalf("revision decision IDs = %q (prefill), %q (decode), want both set", prefillID, decodeID)
+			if prefillID == "" || decodeID != prefillID {
+				t.Errorf("revision decision IDs = %q (prefill), %q (decode), want one value", prefillID, decodeID)
 			}
-			if gotNew := decodeID != prefillID; gotNew != tc.wantNewDecisionID {
-				t.Errorf("decode has a new revision decision ID = %t, want %t", gotNew, tc.wantNewDecisionID)
+			if got := prefillHeaders.Get(reqcommon.RevisionRedecisionIDHeaderKey); got != "" {
+				t.Errorf("prefill revision redecision ID = %q, want none", got)
+			}
+			redecisionID := decodeHeaders.Get(reqcommon.RevisionRedecisionIDHeaderKey)
+			if got := redecisionID != ""; got != tc.wantRedecision {
+				t.Errorf("decode has a revision redecision ID = %t, want %t", got, tc.wantRedecision)
+			}
+			if tc.wantRedecision && redecisionID == decodeID {
+				t.Errorf("revision redecision ID equals the decision ID %q", decodeID)
 			}
 		})
 	}
@@ -897,7 +904,7 @@ func TestResponseHeaders_FlowFromConditionalDecodeMiss(t *testing.T) {
 		{name: "miss carries the revision", probeRevision: "revision-b", wantDecodeRevision: "revision-b"},
 		{name: "miss without the revision", probeRevision: ""},
 		{name: "forced miss carries the revision", probeRevision: "revision-b", wantDecodeRevision: "revision-b", forceStream: true},
-		{name: "miss revision is released without a NIXL handoff", probeRevision: "revision-b", kvConnector: kv.NIXL},
+		{name: "miss_revision_is_released_without_a_nixl_handoff", probeRevision: "revision-b", kvConnector: kv.NIXL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forEachMissStatus(t, func(t *testing.T, status int) {

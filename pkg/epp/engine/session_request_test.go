@@ -527,20 +527,22 @@ func TestSessionBuildRequestHeaderMutations_HubForwardsInputControlHeaders(t *te
 	t.Parallel()
 
 	client := map[string]string{
-		"x-user-data":                         "important",
-		metadata.ObjectiveKey:                 "premium",
-		metadata.FlowFairnessIDKey:            "tenant-a",
-		metadata.InferenceTTLHeaderKey:        "30s",
-		reqcommon.RevisionDecisionIDHeaderKey: "rev-7",
-		reqcommon.UnsanitizedBodyHeaderKey:    "true",
-		reqcommon.TrustedCallerAuthHeaderKey:  "v1=1764878400.deadbeef",
-		metadata.DestinationEndpointKey:       "1.1.1.1:666",
+		"x-user-data":                           "important",
+		metadata.ObjectiveKey:                   "premium",
+		metadata.FlowFairnessIDKey:              "tenant-a",
+		metadata.InferenceTTLHeaderKey:          "30s",
+		reqcommon.RevisionDecisionIDHeaderKey:   "rev-7",
+		reqcommon.RevisionRedecisionIDHeaderKey: "rev-8",
+		reqcommon.UnsanitizedBodyHeaderKey:      "true",
+		reqcommon.TrustedCallerAuthHeaderKey:    "v1=1764878400.deadbeef",
+		metadata.DestinationEndpointKey:         "1.1.1.1:666",
 	}
 	inputControl := []string{
 		metadata.ObjectiveKey,
 		metadata.FlowFairnessIDKey,
 		metadata.InferenceTTLHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.RevisionRedecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
 	}
 	mutate := func(forward bool, resolvedTenant string) (map[string]string, []string) {

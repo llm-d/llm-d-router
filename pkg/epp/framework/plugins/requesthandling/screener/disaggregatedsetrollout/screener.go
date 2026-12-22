@@ -227,6 +227,9 @@ func revisionDecisionID(request *fwksched.InferenceRequest) string {
 	if request == nil {
 		return ""
 	}
+	if redecisionID := request.Headers[reqcommon.RevisionRedecisionIDHeaderKey]; redecisionID != "" {
+		return redecisionID
+	}
 	if decisionID := request.Headers[reqcommon.RevisionDecisionIDHeaderKey]; decisionID != "" {
 		return decisionID
 	}

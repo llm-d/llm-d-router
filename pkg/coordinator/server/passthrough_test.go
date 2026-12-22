@@ -242,6 +242,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{}`))
 	req.Header.Set(reqcommon.PeerTopologyHeaderKey, "host=attacker,zone=evil")
 	req.Header.Set(reqcommon.RevisionDecisionIDHeaderKey, "shared-by-everyone")
+	req.Header.Set(reqcommon.RevisionRedecisionIDHeaderKey, "shared-by-everyone")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-a")
 	req.Header.Add(reqcommon.DisaggregatedRevisionHeaderKey, "revision-b")
 	req.Header.Set(reqcommon.UnsanitizedBodyHeaderKey, "false")
@@ -253,6 +254,7 @@ func TestPassthrough_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	for _, name := range []string{
 		reqcommon.PeerTopologyHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
+		reqcommon.RevisionRedecisionIDHeaderKey,
 		reqcommon.DisaggregatedRevisionHeaderKey,
 		reqcommon.TrustedCallerAuthHeaderKey,
 	} {
