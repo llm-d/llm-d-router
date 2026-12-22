@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -808,6 +809,155 @@ func TestReadBody_DeclaredLengthOverSizeLimit(t *testing.T) {
 	require.ErrorAs(t, r.engineErr, &engineErr)
 	assert.Equal(t, errcommon.PayloadTooLarge, engineErr.Code)
 	assert.Equal(t, limit+1, cap(r.body))
+}
+
+// TestReadBody_SingleJumpAndSpoofedContentLength measures heap allocations, so
+// it does not run in parallel.
+func TestReadBody_SingleJumpAndSpoofedContentLength(t *testing.T) {
+	const declared = 64 << 20
+	eng := engine.NewWithDependencies(engine.Dependencies{
+		Config: engine.Config{
+			MaxRequestBodySize:     128 << 20,
+			RequestBodyMemoryLimit: 256 << 20,
+		},
+	})
+
+	t.Run("nil_and_no_body", func(t *testing.T) {
+		for _, body := range []io.ReadCloser{nil, http.NoBody} {
+			r := readBody(t.Context(), eng, &http.Request{Body: body, ContentLength: 0})
+			require.NoError(t, r.engineErr)
+			require.NoError(t, r.readErr)
+			assert.Empty(t, r.body)
+			assert.Zero(t, cap(r.body))
+		}
+	})
+
+	t.Run("honest_64mib_single_jump", func(t *testing.T) {
+		data := make([]byte, declared)
+		data[0] = 'A'
+		data[maxPrealloc] = 'M'
+		data[declared-1] = 'Z'
+
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: declared}
+				r := readBody(b.Context(), eng, req)
+				if r.engineErr != nil || r.readErr != nil {
+					b.Fatalf("readBody error: %v %v", r.engineErr, r.readErr)
+				}
+				if len(r.body) != declared || cap(r.body) != declared {
+					b.Fatalf("len=%d cap=%d, want %d", len(r.body), cap(r.body), declared)
+				}
+				if r.body[0] != 'A' || r.body[maxPrealloc] != 'M' || r.body[declared-1] != 'Z' {
+					b.Fatal("body contents corrupted")
+				}
+				eng.RequestBodyBudget().Release(r.reserved)
+			}
+		})
+		allocBytes := res.AllocedBytesPerOp()
+		// 1 MiB initial prealloc + 64 MiB single jump (~65 MiB), rather than ~127 MiB from doubling.
+		assert.LessOrEqual(t, allocBytes, int64(66<<20), "honest 64 MiB body should allocate ~65 MiB, got %d", allocBytes)
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
+	})
+
+	t.Run("spoofed_64mib_with_10_bytes", func(t *testing.T) {
+		data := []byte("0123456789")
+		res := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: declared}
+				r := readBody(b.Context(), eng, req)
+				if r.engineErr != nil || r.readErr != nil || len(r.body) != len(data) {
+					b.Fatalf("readBody: %v %v len=%d", r.engineErr, r.readErr, len(r.body))
+				}
+				if cap(r.body) > maxPrealloc {
+					b.Fatalf("cap=%d exceeds maxPrealloc=%d", cap(r.body), maxPrealloc)
+				}
+				eng.RequestBodyBudget().Release(r.reserved)
+			}
+		})
+		assert.LessOrEqual(t, res.AllocedBytesPerOp(), int64(maxPrealloc+4096))
+		assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
+	})
+
+	t.Run("spoofed_64mib_with_exact_max_prealloc", func(t *testing.T) {
+		data := bytes.Repeat([]byte("x"), maxPrealloc)
+		req := &http.Request{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: declared}
+		r := readBody(t.Context(), eng, req)
+		require.NoError(t, r.engineErr)
+		require.NoError(t, r.readErr)
+		assert.Len(t, r.body, maxPrealloc)
+		assert.Equal(t, maxPrealloc, cap(r.body))
+		eng.RequestBodyBudget().Release(r.reserved)
+	})
+}
+
+func TestIsInMemoryBody(t *testing.T) {
+	t.Parallel()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	tests := []struct {
+		name string
+		body io.Reader
+		want bool
+	}{
+		{name: "nil", body: nil, want: true},
+		{name: "no_body", body: http.NoBody, want: true},
+		{name: "bytes_reader", body: bytes.NewReader(chatBody), want: true},
+		{name: "bytes_buffer", body: bytes.NewBuffer(chatBody), want: true},
+		{name: "strings_reader", body: strings.NewReader("hi"), want: true},
+		{name: "nopcloser_bytes_reader", body: io.NopCloser(bytes.NewReader(chatBody)), want: true},
+		{name: "nopcloser_bytes_buffer", body: io.NopCloser(bytes.NewBuffer(chatBody)), want: true},
+		{name: "nopcloser_strings_reader", body: io.NopCloser(strings.NewReader("hi")), want: true},
+		{name: "pipe_reader", body: pr, want: false},
+		{name: "nopcloser_one_byte_reader", body: io.NopCloser(iotest.OneByteReader(bytes.NewReader(chatBody))), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, isInMemoryBody(tc.body))
+		})
+	}
+}
+
+func TestLowerHeaderKey(t *testing.T) {
+	canonical := []string{
+		"Content-Type", "Content-Length", "Content-Encoding",
+		"Accept", "Accept-Encoding", "Authorization", "User-Agent", "Host",
+		"Connection", "Upgrade", "Te", "Date", "Server", "Cache-Control",
+		"Transfer-Encoding", "Retry-After",
+		"X-Request-Id", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host",
+		"X-B3-Traceid", "X-B3-Spanid", "X-B3-Parentspanid", "X-B3-Sampled", "X-B3-Flags",
+		"Traceparent", "Tracestate", "Baggage",
+		"Grpc-Status", "Grpc-Message", "Grpc-Encoding",
+		"X-Llm-D-Trusted-Caller-Auth", "X-Llm-D-Trusted-Routing-Auth",
+		"X-Llm-D-Epp-Profile", "X-Llm-D-Disagg-Revision",
+		"X-Llm-D-Revision-Decision-Id", "X-Llm-D-Peer-Topology",
+		"X-Llm-D-Unsanitized-Body", "X-Llm-D-Inference-Objective",
+		"X-Llm-D-Inference-Fairness-Id", "X-Llm-D-User-Id",
+		"X-Llm-D-Inference-Ttl", "X-Llm-D-Model-Name-Rewrite",
+		"X-Llm-D-Slo-Ttft-Ms", "X-Llm-D-Slo-Tpot-Ms",
+		"X-Llm-D-Flow-Queue-Duration-Ms", "X-Llm-D-Prefiller-Host-Port",
+		"X-Llm-D-Encoder-Hosts-Ports", "X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port",
+		"X-Llm-D-Kv-Cache-Source-P2p-Host-Port", "X-Llm-D-Prefiller-Data-Parallel-Rank",
+		"X-Llm-D-Pin-Host-Port", "X-Llm-D-Failed-Stage", "X-Llm-D-Request-Dropped-Reason",
+	}
+	for _, k := range canonical {
+		assert.Equal(t, http.CanonicalHeaderKey(k), k, "key %q must be canonical", k)
+		assert.Equal(t, strings.ToLower(k), lowerHeaderKey(k))
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		for _, k := range canonical {
+			_ = lowerHeaderKey(k)
+		}
+	})
+	assert.Zero(t, allocs, "canonical headers must not allocate on lowercasing")
+	assert.Equal(t, "x-custom-header", lowerHeaderKey("X-Custom-Header"))
+	assert.Equal(t, "already-lower", lowerHeaderKey("already-lower"))
 }
 
 func BenchmarkReadBody(b *testing.B) {

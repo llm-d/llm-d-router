@@ -26,8 +26,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +42,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -204,12 +207,55 @@ type bodyRead struct {
 	engineErr, readErr error
 }
 
+var (
+	nopCloserType         = reflect.TypeOf(io.NopCloser(nil))
+	nopCloserWriterToType = reflect.TypeOf(io.NopCloser(struct {
+		io.Reader
+		io.WriterTo
+	}{}))
+)
+
+// isInMemoryBody reports whether r is a non-blocking in-memory reader that
+// cannot stall on network I/O, including values wrapped in io.NopCloser.
+func isInMemoryBody(r io.Reader) bool {
+	for {
+		if r == nil || r == http.NoBody {
+			return true
+		}
+		switch r.(type) {
+		case *bytes.Reader, *bytes.Buffer, *strings.Reader:
+			return true
+		}
+		switch reflect.TypeOf(r) {
+		case nopCloserType, nopCloserWriterToType:
+			r, _ = reflect.ValueOf(r).Field(0).Interface().(io.Reader)
+		default:
+			return false
+		}
+	}
+}
+
 // awaitBody reads the request body on its own goroutine, so the header timer
-// and a client disconnect end a stalled upload. When c.ctx ends first, it
-// closes the body to unblock the read and returns err; the unbuffered channel
-// leaves the reservation with the read goroutine, which releases it.
+// and a client disconnect end a stalled upload. Non-blocking in-memory bodies
+// are read synchronously on the caller's goroutine. When c.ctx ends first on
+// the async path, it closes the body to unblock the read and returns err; the
+// unbuffered channel leaves the reservation with the read goroutine, which
+// releases it.
 func (c *call) awaitBody() (engineErr, readErr, err error) {
 	c.bodyRead = true
+	if isInMemoryBody(c.req.Body) {
+		if c.ctx.Err() != nil {
+			c.closeReqBody()
+			if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
+				return nil, nil, c.timeoutError()
+			}
+			return nil, nil, fmt.Errorf("reading request body: %w", context.Cause(c.ctx))
+		}
+		r := readBody(c.ctx, c.rt.engine, c.req)
+		c.closeReqBody()
+		c.body, c.reserved = r.body, r.reserved
+		return r.engineErr, r.readErr, nil
+	}
 	done := make(chan bodyRead)
 	budget := c.rt.engine.RequestBodyBudget()
 	go func() {
@@ -241,6 +287,9 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 // body budget, and stops once ctx ends. It touches no session state, so it can
 // run on its own goroutine.
 func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
+	if req.Body == nil || req.Body == http.NoBody {
+		return bodyRead{}
+	}
 	r := io.Reader(req.Body)
 	// maxBuf bounds buffer growth: the declared length, or one byte past the
 	// size limit, whichever is smaller. A non-positive value is unbounded.
@@ -251,12 +300,14 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 			maxBuf = int64(limit) + 1
 		}
 	}
+	budget := eng.RequestBodyBudget()
 	out := bodyRead{body: make([]byte, 0, min(max(req.ContentLength, 0), maxPrealloc))}
 	var probe []byte
 	for {
 		dst := out.body[len(out.body):cap(out.body)]
 		if len(dst) == 0 {
-			if req.ContentLength <= 0 || int64(len(out.body)) == req.ContentLength {
+			if req.ContentLength <= 0 || int64(len(out.body)) == req.ContentLength ||
+				(len(out.body) == maxPrealloc && req.ContentLength > maxPrealloc) {
 				// The body may be complete, and a reader can return the last byte
 				// with a nil error and io.EOF on the next read, so look for more
 				// without growing the buffer.
@@ -265,7 +316,7 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 				}
 				dst = probe
 			} else {
-				out.body = growBody(out.body, maxBuf)
+				out.body = growBody(out.body, maxBuf, req.ContentLength, budget)
 				dst = out.body[len(out.body):cap(out.body)]
 			}
 		}
@@ -286,7 +337,13 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 				return out
 			}
 			if len(out.body)+n > cap(out.body) {
-				out.body = growBody(out.body, maxBuf)
+				if err == io.EOF {
+					grown := make([]byte, len(out.body), len(out.body)+n)
+					copy(grown, out.body)
+					out.body = grown
+				} else {
+					out.body = growBody(out.body, maxBuf, req.ContentLength, budget)
+				}
 			}
 			out.body = append(out.body, dst[:n]...)
 		}
@@ -301,10 +358,18 @@ func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRe
 }
 
 // growBody doubles the capacity of b, by at least readChunk, and stops at
-// maxBuf while len(b) is below it.
+// maxBuf while len(b) is below it. Once len(b) reaches maxPrealloc with a
+// declared Content-Length within maxBuf and available budget, it jumps
+// directly to contentLength in one allocation.
 // slices.Grow would round the doubled size up by the runtime's growth steps.
-func growBody(b []byte, maxBuf int64) []byte {
+func growBody(b []byte, maxBuf, contentLength int64, budget *engine.RequestBodyBudget) []byte {
 	grow := max(readChunk, len(b))
+	if len(b) >= maxPrealloc && contentLength > int64(len(b)) && (maxBuf <= 0 || contentLength <= maxBuf) {
+		delta := contentLength - int64(len(b))
+		if delta > int64(grow) && delta <= math.MaxInt-int64(len(b)) && (budget == nil || budget.CanFit(delta)) {
+			grow = int(delta)
+		}
+	}
 	if rem := maxBuf - int64(len(b)); rem > 0 && int64(grow) > rem {
 		grow = int(rem)
 	}
@@ -627,7 +692,7 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 		if len(vals) == 0 {
 			continue
 		}
-		key := strings.ToLower(k)
+		key := lowerHeaderKey(k)
 		if ctxSpan && (key == "traceparent" || key == "tracestate") {
 			continue
 		}
@@ -684,7 +749,7 @@ func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
 		if len(vals) == 0 {
 			continue
 		}
-		key := strings.ToLower(k)
+		key := lowerHeaderKey(k)
 		if _, seen := out[key]; seen || len(vals) > 1 {
 			if duplicates == nil {
 				duplicates = sets.New[string]()
@@ -694,6 +759,123 @@ func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
 		out[key] = vals[len(vals)-1]
 	}
 	return out, duplicates
+}
+
+// lowerHeaderKey returns the lowercase form of an HTTP header name without
+// allocating for common canonical HTTP/1.1, tracing, gRPC, and llm-d headers.
+func lowerHeaderKey(k string) string {
+	switch k {
+	case "Content-Type":
+		return reqcommon.HeaderContentType
+	case "Content-Length":
+		return "content-length"
+	case "Content-Encoding":
+		return reqcommon.HeaderContentEncoding
+	case "Accept":
+		return "accept"
+	case "Accept-Encoding":
+		return "accept-encoding"
+	case "Authorization":
+		return "authorization"
+	case "User-Agent":
+		return "user-agent"
+	case "Host":
+		return "host"
+	case "Connection":
+		return "connection"
+	case "Upgrade":
+		return "upgrade"
+	case "Te":
+		return grpcframe.HeaderTE
+	case "Date":
+		return "date"
+	case "Server":
+		return "server"
+	case "Cache-Control":
+		return "cache-control"
+	case "Transfer-Encoding":
+		return "transfer-encoding"
+	case "Retry-After":
+		return errcommon.RetryAfterHeaderKey
+	case "X-Request-Id":
+		return reqcommon.RequestIDHeaderKey
+	case "X-Forwarded-For":
+		return "x-forwarded-for"
+	case "X-Forwarded-Proto":
+		return "x-forwarded-proto"
+	case "X-Forwarded-Host":
+		return "x-forwarded-host"
+	case "X-B3-Traceid":
+		return "x-b3-traceid"
+	case "X-B3-Spanid":
+		return "x-b3-spanid"
+	case "X-B3-Parentspanid":
+		return "x-b3-parentspanid"
+	case "X-B3-Sampled":
+		return "x-b3-sampled"
+	case "X-B3-Flags":
+		return "x-b3-flags"
+	case "Traceparent":
+		return reqcommon.TraceparentHeaderKey
+	case "Tracestate":
+		return "tracestate"
+	case "Baggage":
+		return "baggage"
+	case "Grpc-Status":
+		return grpcframe.HeaderStatus
+	case "Grpc-Message":
+		return grpcframe.HeaderMessage
+	case "Grpc-Encoding":
+		return grpcframe.HeaderEncoding
+	case "X-Llm-D-Trusted-Caller-Auth":
+		return reqcommon.TrustedCallerAuthHeaderKey
+	case "X-Llm-D-Trusted-Routing-Auth":
+		return reqcommon.TrustedRoutingAuthHeaderKey
+	case "X-Llm-D-Epp-Profile":
+		return reqcommon.EPPProfileHeaderKey
+	case "X-Llm-D-Disagg-Revision":
+		return reqcommon.DisaggregatedRevisionHeaderKey
+	case "X-Llm-D-Revision-Decision-Id":
+		return reqcommon.RevisionDecisionIDHeaderKey
+	case "X-Llm-D-Peer-Topology":
+		return reqcommon.PeerTopologyHeaderKey
+	case "X-Llm-D-Unsanitized-Body":
+		return reqcommon.UnsanitizedBodyHeaderKey
+	case "X-Llm-D-Inference-Objective":
+		return metadata.ObjectiveKey
+	case "X-Llm-D-Inference-Fairness-Id":
+		return metadata.FlowFairnessIDKey
+	case "X-Llm-D-User-Id":
+		return metadata.FlowUserIDKey
+	case "X-Llm-D-Inference-Ttl":
+		return metadata.InferenceTTLHeaderKey
+	case "X-Llm-D-Model-Name-Rewrite":
+		return metadata.ModelNameRewriteKey
+	case "X-Llm-D-Slo-Ttft-Ms":
+		return metadata.TTFTSLOHeaderKey
+	case "X-Llm-D-Slo-Tpot-Ms":
+		return metadata.TPOTSLOHeaderKey
+	case "X-Llm-D-Flow-Queue-Duration-Ms":
+		return metadata.FlowQueueDurationHeaderKey
+	case "X-Llm-D-Prefiller-Host-Port":
+		return routing.PrefillEndpointHeader
+	case "X-Llm-D-Encoder-Hosts-Ports":
+		return routing.EncoderEndpointsHeader
+	case "X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port":
+		return routing.KVCachePrefillHeader
+	case "X-Llm-D-Kv-Cache-Source-P2p-Host-Port":
+		return routing.KVCacheSourceHeader
+	case "X-Llm-D-Prefiller-Data-Parallel-Rank":
+		return routing.PrefillDataParallelRankHeader
+	case "X-Llm-D-Pin-Host-Port":
+		return routing.EndpointPinHeader
+	case "X-Llm-D-Failed-Stage":
+		return routing.FailedStageHeader
+	case "X-Llm-D-Request-Dropped-Reason":
+		return errcommon.RequestDroppedReasonHeaderKey
+	default:
+		return strings.ToLower(k)
+	}
 }
 
 func hasToken(v, token string) bool {
