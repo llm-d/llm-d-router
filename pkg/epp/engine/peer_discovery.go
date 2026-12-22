@@ -113,17 +113,28 @@ func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.Endpoi
 // syncer that consumes them fails setup without peer discovery, since it would
 // never exchange state.
 func SetupPeerDiscovery(mgr ctrl.Manager, handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, logger logr.Logger, extraSyncers ...fwkplugin.Plugin) error {
+	run, err := peerDiscoveryRunner(handle, rawConfig, poolNamespace, logger, extraSyncers...)
+	if err != nil || run == nil {
+		return err
+	}
+	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(run)))
+}
+
+// peerDiscoveryRunner connects the peer store to the syncers that consume it
+// and returns the function that runs the configured PeerDiscovery plugin, or
+// nil when no peer discovery is configured.
+func peerDiscoveryRunner(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, logger logr.Logger, extraSyncers ...fwkplugin.Plugin) (func(context.Context) error, error) {
 	disc, err := ResolvePeerDiscovery(handle, rawConfig, poolNamespace, extraSyncers...)
 	if err != nil || disc == nil {
-		return err
+		return nil, err
 	}
 
 	peerStore := statesync.NewMemoryPeerStore()
 	connectPeerStore(handle, peerStore, logger, extraSyncers...)
 	notifier := fwkdl.NewPeerNotifier(peerStore)
-	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+	return func(ctx context.Context) error {
 		return disc.Start(ctx, notifier)
-	})))
+	}, nil
 }
 
 // connectPeerStore hands the peer set to each configured cross-replica syncer

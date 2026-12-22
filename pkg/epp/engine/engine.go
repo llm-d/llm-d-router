@@ -208,6 +208,19 @@ func NotificationCacheOverride(byObject map[client.Object]cache.ByObject, logger
 	}
 }
 
+// HasNotificationSources reports whether the configuration registered any data
+// layer notification source.
+func (e *Engine) HasNotificationSources() bool {
+	return e.dlRuntime != nil && e.dlRuntime.HasNotificationSources()
+}
+
+// BindNotificationSources binds the data layer notification sources to mgr.
+// RunModeNonK8s callers use it with a manager that only runs these watches;
+// in RunModeK8s SetupWithManager binds them.
+func (e *Engine) BindNotificationSources(mgr ctrl.Manager) error {
+	return e.dlRuntime.BindNotificationSources(mgr)
+}
+
 // SetupWithManager binds Kubernetes endpoint discovery, starts the data layer
 // runtime and flow-control cross-replica publisher on the engine's lifetime
 // context, registers discovery, peer discovery, and config-watcher runnables,
@@ -260,7 +273,7 @@ func (e *Engine) SetupWithManager(mgr ctrl.Manager, controllerCfg controller.Con
 }
 
 // Start runs the engine's serving background loops and blocks until ctx ends.
-// In RunModeNonK8s, Start also runs polling sources, endpoint discovery,
+// In RunModeNonK8s, Start also runs polling sources, endpoint and peer discovery,
 // cross-replica syncing, and the config file watcher when enabled. Subsequent
 // or concurrent calls after the first Start wait until ctx ends without
 // restarting background loops.
@@ -301,11 +314,29 @@ func (e *Engine) startNonK8s(ctx context.Context) error {
 		}
 	}
 
+	// The syncers get the peer set before they start, as in SetupWithManager.
+	var runPeerDiscovery func(context.Context) error
+	if e.rawConfig != nil && e.PluginHandle() != nil {
+		var err error
+		runPeerDiscovery, err = peerDiscoveryRunner(e.PluginHandle(), e.rawConfig, e.gknn.Namespace, e.logger, e.flowControlSyncer)
+		if err != nil {
+			return err
+		}
+	}
+
 	eg, egCtx := errgroup.WithContext(ctx)
 	if e.watchConfigFile && e.reloadableScheduler != nil {
 		eg.Go(func() error {
 			if err := e.runConfigWatcher(egCtx); err != nil {
 				return fmt.Errorf("config-watcher: %w", err)
+			}
+			return nil
+		})
+	}
+	if runPeerDiscovery != nil {
+		eg.Go(func() error {
+			if err := runPeerDiscovery(egCtx); err != nil {
+				return fmt.Errorf("peer-discovery: %w", err)
 			}
 			return nil
 		})

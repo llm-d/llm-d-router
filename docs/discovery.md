@@ -583,16 +583,20 @@ cluster-free discovery plugins such as `file-discovery`:
     controller.
   - The file is not re-read; the file-discovery `watchFile` option does
     not apply to it.
-- **`k8s-notification-source` data layer plugin**, with cluster-free discovery
-  plugins only. Without a controller manager the plugin loads from config but
-  produces no events; remove it from `dataLayer.sources` in that case. With a
-  [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
-  notification sources are bound to the controller manager as in the default
-  Kubernetes mode.
 
 If you copy a Kubernetes EPP config into a discovery-plugin deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
 at startup naming these inactive features.
+
+Data layer notification sources, such as `k8s-notification-source` and the
+Pod source `k8s-peer-discovery` registers, still run in file discovery mode.
+The EPP starts a manager that runs only their watches. As in Kubernetes mode,
+Pods are always watched in the [pool namespace](#pool-namespace), and a
+namespace or label selector that a source sets for Pods is ignored. A source
+of another kind keeps its own namespace or label selector, and a kind with
+none is watched cluster-wide. The EPP needs Kubernetes API access (in-cluster or a kubeconfig)
+and RBAC to list and watch those objects, and it reports ready only after each
+source has processed its initial list.
 
 ### Pool namespace
 

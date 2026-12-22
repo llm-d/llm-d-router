@@ -616,7 +616,7 @@ flowControl:
 			block: true,
 		}
 		eng, err := New(t.Context(), testConfig(func(c *Config) {
-			c.ConfigText = fcOnlyWithoutPeers
+			c.ConfigText = fcOnlyWithPeers
 			c.PoolName = "pool-a"
 			c.PoolNamespace = "prod"
 		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
@@ -626,6 +626,7 @@ flowControl:
 		defer cancel()
 		err = eng.Start(startCtx)
 		require.ErrorContains(t, err, "port busy")
+		assert.NotNil(t, curSyncer.peerSource, "file-discovery mode gives the syncer the peer set")
 		assert.Equal(t, int32(1), curSyncer.startCount.Load())
 	})
 

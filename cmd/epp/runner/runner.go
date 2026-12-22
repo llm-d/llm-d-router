@@ -112,6 +112,9 @@ type Runner struct {
 	// on them instead of binding opts.GRPCPort / opts.GRPCHealthPort.
 	grpcListener   net.Listener
 	healthListener net.Listener
+	// notificationManagerOverrides are applied to the file-discovery mode notification manager
+	// options. Tests set them.
+	notificationManagerOverrides []func(*ctrl.Options)
 }
 
 // WithExecutableName sets the name of the executable containing the runner.
@@ -713,8 +716,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	// File mode runs without a controller manager, so several Kubernetes-only
 	// features are inactive: the InferenceModelRewrite and InferenceObjective
-	// reconcilers never start, and any "k8s-notification-source" plugin cannot
-	// bind without a controller manager. Cross-replica syncing remains active.
+	// reconcilers never start. Data layer notification sources, such as
+	// "k8s-notification-source", still run on a manager of their own when
+	// configured. Cross-replica syncing remains active.
 	// Surface this once at startup so operators porting a K8s config see why
 	// related behavior differs.
 	//
@@ -724,8 +728,7 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// EndpointPickerConfig.flowControl are honored and applied via the FlowControl
 	// layer when the feature gate is enabled.
 	setupLog.Info("file-discovery mode: Kubernetes-only features are inactive " +
-		"(InferenceModelRewrite, InferenceObjective reconciler, and any " +
-		"k8s-notification-source data layer plugins); see docs/discovery.md")
+		"(InferenceModelRewrite and InferenceObjective reconcilers); see docs/discovery.md")
 
 	eng, err := engine.New(r.servingCtx, opts.Config,
 		engine.WithLogger(ctrl.Log.WithName("engine")),
@@ -742,6 +745,10 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	disc := eng.EndpointDiscovery()
 	gknn := eng.GKNN()
 	namespace, poolName := gknn.Namespace, gknn.Name
+	notificationMgr, err := bindFileModeNotifications(eng, r.notificationManagerOverrides...)
+	if err != nil {
+		return err
+	}
 
 	serverRunner := runserver.NewExtProcServerRunner(opts, controller.NewControllerConfig(false), eng)
 	if r.grpcListener != nil {
@@ -763,6 +770,9 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 
 	g := newRunnableGroup()
 	g.Add("engine", eng.Start)
+	if notificationMgr != nil {
+		g.Add("notification-sources", notificationMgr.Start)
+	}
 	// epp-server and health wait for the discovery plugin's initial sync before
 	// going live, so requests and probes never observe an empty datastore. See
 	// EndpointDiscovery.Ready contract.
@@ -796,6 +806,29 @@ func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Optio
 	// process with exit status 1 and is logged by runFileDiscovery. The error is
 	// returned unwrapped so errors.Is still matches context.Canceled.
 	return g.Run(ctx)
+}
+
+// bindFileModeNotifications binds the data layer notification sources to a manager that only
+// runs their watches, since file-discovery mode has no EPP controller manager. It returns nil
+// when no notification source is configured, so file mode needs no Kubernetes API access then.
+func bindFileModeNotifications(eng *engine.Engine, overrides ...func(*ctrl.Options)) (ctrl.Manager, error) {
+	if !eng.HasNotificationSources() {
+		return nil, nil //nolint:nilnil // no notification sources means no manager, which is not an error
+	}
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("notification sources need Kubernetes API access: %w", err)
+	}
+	mgrOverrides := append([]func(*ctrl.Options){eng.NotificationCacheOverride()}, overrides...)
+	mgr, err := controller.NewDefaultManager(controller.NewControllerConfig(false), eng.GKNN(), cfg,
+		metricsserver.Options{BindAddress: "0"}, false, mgrOverrides...)
+	if err != nil {
+		return nil, err
+	}
+	if err := eng.BindNotificationSources(mgr); err != nil {
+		return nil, fmt.Errorf("failed to bind notification sources: %w", err)
+	}
+	return mgr, nil
 }
 
 // runFileDiscovery runs the EPP in runModeNonK8s and logs the error it

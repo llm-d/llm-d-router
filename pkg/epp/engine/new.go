@@ -412,7 +412,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	}
 
 	checkers := PluginReadinessCheckers(handle.GetAllPlugins())
-	if da.mode == RunModeK8s {
+	// File-discovery mode binds notification sources to a manager of its own, and
+	// stays not ready until each has processed its initial list, as in Kubernetes mode.
+	if da.mode == RunModeK8s || dlRuntime.HasNotificationSources() {
 		checkers = append(checkers, dlRuntime)
 	}
 	if da.configuredDiscovery {
@@ -515,14 +517,12 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
 	}
-	if da.mode == RunModeK8s {
-		var fcSyncer fwkplugin.Plugin
-		if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
-			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
-		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
-			return err
-		}
+	var fcSyncer fwkplugin.Plugin
+	if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
+		fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+	}
+	if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
+		return err
 	}
 	if err := fwkplugin.ValidatePluginStability(handle, cfg.AllowExperimentalPlugins); err != nil {
 		return err
