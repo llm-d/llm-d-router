@@ -375,7 +375,7 @@ func TestRedisLookup_StopsBeforeLaterChunksAfterPrefixMiss(t *testing.T) {
 
 	var hkeysCount atomic.Int64
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
-		if command == "HKEYS" {
+		if command == "HGETALL" {
 			hkeysCount.Add(1)
 		}
 		return false
@@ -405,7 +405,7 @@ func TestRedisLookup_ChunkedFullHitPreservesKeys(t *testing.T) {
 
 	var hkeysCount atomic.Int64
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
-		if command == "HKEYS" {
+		if command == "HGETALL" {
 			hkeysCount.Add(1)
 		}
 		return false
@@ -433,7 +433,7 @@ func TestRedisLookup_ChunkTwoTransportFailureDiscardsPartialResults(t *testing.T
 	require.NoError(t, index.Add(ctx, nil, keys[:256], []PodEntry{pod}))
 
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
-		if command == "HKEYS" && len(args) == 1 && args[0] == keys[256].String() {
+		if command == "HGETALL" && len(args) == 1 && args[0] == keys[256].String() {
 			server.Close()
 		}
 		return false
@@ -482,7 +482,7 @@ func TestRedisLookup_ChunkTwoPodFilterMissStopsLookup(t *testing.T) {
 
 	var hkeysCount atomic.Int64
 	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
-		if command == "HKEYS" {
+		if command == "HGETALL" {
 			hkeysCount.Add(1)
 		}
 		return false
