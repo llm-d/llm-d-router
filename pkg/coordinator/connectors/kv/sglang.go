@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"strconv"
@@ -65,6 +66,16 @@ func parseSGLangBootstrapPort(raw string) (port int, rejected bool) {
 // JSON round-trip gives typed decoding with unknown-key rejection; an unset
 // bootstrap_port falls back to SGLANG_BOOTSTRAP_PORT, then 8998.
 func newSGLangKV(params map[string]any) (Connector, error) {
+	// Viper supplies environment overrides as strings.
+	if raw, ok := params[reqcommon.FieldBootstrapPort].(string); ok {
+		port, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, fmt.Errorf("kv_connector_params.bootstrap_port: %w", err)
+		}
+		params = maps.Clone(params)
+		params[reqcommon.FieldBootstrapPort] = port
+	}
+
 	var cfg sglangConfig
 	b, err := json.Marshal(params)
 	if err == nil {

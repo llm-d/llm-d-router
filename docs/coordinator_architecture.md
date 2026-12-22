@@ -673,7 +673,7 @@ KV connector protocols ([pkg/coordinator/connectors/kv/](../pkg/coordinator/conn
 | `kv-none` | none | No KV transfer, for non-disaggregated deployments such as `steps: [render, decode]`: decode sends `do_remote_decode: false` and `do_remote_prefill: false`, plus `prompt_token_ids` when `forward_prompt_token_ids` is set. |
 
 The `kv-sglang` `bootstrap_port` advertised to prefill pods is set by
-`pipeline.kv_connector_params.bootstrap_port`, an integer in 1-65535; any other value or
+`pipeline.kv_connector_params.bootstrap_port`, an optionally quoted integer in 1-65535. Any other value or
 an unknown key under `kv_connector_params` fails startup. The other connectors take no
 parameters and fail startup on a non-empty `kv_connector_params` (an empty or null map is
 accepted). It is a pipeline setting, one port per pipeline: a step that sets
@@ -1023,8 +1023,8 @@ prefill or decode bodies obtains a connector by name in its factory and calls th
 connector interface during `Execute`:
 
 ```go
-kvConn, err := kv.Build(kvName) // kvName from params[ParamKVConnector]
-ecConn, err := ec.Build(ecName) // ecName from params[ParamECConnector]
+kvConn, err := buildKVConnector(params)
+ecConn, err := buildECConnector(params)
 ```
 
 - `kv.Connector` ([pkg/coordinator/connectors/kv/kv.go](../pkg/coordinator/connectors/kv/kv.go)) shapes the
@@ -1096,9 +1096,8 @@ is empty. Use at least one step (such as `decode` with `kv-none`) instead.
 
 Any key can be overridden by an environment variable prefixed `COORDINATOR_`, with `.`
 replaced by `_` (viper `AutomaticEnv`). The env value wins over the YAML value. The
-documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. Keys under
-`pipeline.kv_connector_params` cannot be overridden this way; the `kv-sglang` port falls back to
-`SGLANG_BOOTSTRAP_PORT` instead. The CLI flag `-v` overrides `log_level`.
+documented example is `COORDINATOR_PIPELINE_WORKER_FORMAT`. The CLI flag `-v` overrides
+`log_level`.
 
 ### Connector selection
 
