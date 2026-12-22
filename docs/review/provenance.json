@@ -175,7 +175,9 @@
     "unencoded_runtime_hazards#unjoined-timed-out-dataproducer-goroutines-and-buffer-lifetimes": {
       "applies_to": [
         "pkg/epp/requestcontrol/**",
-        "pkg/epp/framework/plugins/requesthandling/dataproducer/**"
+        "pkg/epp/framework/plugins/requesthandling/dataproducer/**",
+        "pkg/epp/engine/**",
+        "pkg/epp/proxy/**"
       ],
       "consequence": "Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.",
       "observed_prs": 46,

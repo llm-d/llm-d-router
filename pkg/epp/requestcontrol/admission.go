@@ -197,8 +197,10 @@ func (lac *LegacyAdmissionController) Admit(
 	priority int,
 ) error {
 	logger := log.FromContext(ctx)
-	logger.V(logutil.TRACE).Info("Executing LegacyAdmissionController",
-		"priority", priority, "fairnessID", reqCtx.SchedulingRequest.FairnessID)
+	if trace := logger.V(logutil.TRACE); trace.Enabled() {
+		trace.Info("Executing LegacyAdmissionController",
+			"priority", priority, "fairnessID", reqCtx.SchedulingRequest.FairnessID)
+	}
 	if err := rejectIfSheddableAndSaturated(
 		ctx,
 		lac.saturationDetector,
@@ -208,7 +210,9 @@ func (lac *LegacyAdmissionController) Admit(
 	); err != nil {
 		return err
 	}
-	logger.V(logutil.TRACE).Info("Request admitted", "requestID", reqCtx.SchedulingRequest.RequestID)
+	if trace := logger.V(logutil.TRACE); trace.Enabled() {
+		trace.Info("Request admitted", "requestID", reqCtx.SchedulingRequest.RequestID)
+	}
 	return nil
 }
 

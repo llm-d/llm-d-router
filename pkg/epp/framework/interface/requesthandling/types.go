@@ -82,7 +82,8 @@ type Response struct {
 	// Headers is a map of the response headers.
 	// At end of stream, a 2xx event stream that carried an error event, or an SGLang gRPC stream
 	// that carried an error item, reports that status as :status, so a plugin classifies it as it
-	// would the same failure without streaming.
+	// would the same failure without streaming. Do not retain the map after the
+	// plugin call returns: a transport may clear and reuse it for a later request.
 	Headers map[string]string
 	// StartOfStream when true indicates that this invocation contains the first chunk of the response
 	StartOfStream bool
@@ -91,7 +92,9 @@ type Response struct {
 	EndOfStream bool
 	// ReqMetadata is a map of metadata that can be passed from Envoy.
 	// It is populated with Envoy's dynamic metadata when ext_proc is processing ProcessingRequest_ResponseHeaders.
-	// Currently, this is only used by conformance test.
+	// Currently, this is only used by conformance test. Do not retain the map or
+	// its nested maps after the plugin call returns: a transport may clear and
+	// reuse them for a later request.
 	ReqMetadata map[string]any
 	// Token usage counts parsed from the response body.
 	Usage fwkrequest.Usage

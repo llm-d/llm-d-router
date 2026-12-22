@@ -67,7 +67,7 @@ Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation
 
 ### Unjoined timed-out DataProducer goroutines and buffer lifetimes
 
-When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
+When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout` or pooling per-request state: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers. Plugins and policies must not retain response header maps or `ReqMetadata` after the hook returns; the proxy reuses them. Never pool anything reachable from `InferenceRequest` (including `Headers`): flow-control queue items, the evictor, and plugins keep it after the proxy releases the session.
 
 - **Why it matters:** Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.
 - **Open question:** Whether the plugin framework recovers plugin panics at the invocation boundary and reports them per request ([#2105](https://github.com/llm-d/llm-d-router/issues/2105)) or lets a panicking plugin stop the process ([#2098](https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086)) ([details](review/open_questions/plugin_panic_isolation.md)).

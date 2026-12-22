@@ -43,13 +43,19 @@ var errDrainTimeout = errors.New("response body drain timed out")
 // stream ends. The release therefore waits for RoundTrip to return, then
 // happens when the latest reader reaches io.EOF or every reader is closed.
 type uploadBody struct {
-	mu       sync.Mutex
-	data     []byte
-	release  func()
-	readers  int
-	seq      int // the number of readers opened; a retry supersedes earlier readers
-	returned bool
-	uploaded bool
+	mu   sync.Mutex
+	data []byte
+	// res or reserved bytes of budget are returned once, on release.
+	res       *engine.RequestBodyReservation
+	reserved  int64
+	budget    *engine.RequestBodyBudget
+	released  bool
+	readers   int
+	seq       int // the number of readers opened; a retry supersedes earlier readers
+	returned  bool
+	uploaded  bool
+	usedFirst bool
+	first     uploadReader
 }
 
 func (u *uploadBody) open() io.ReadCloser {
@@ -62,29 +68,62 @@ func (u *uploadBody) openLocked() io.ReadCloser {
 	u.readers++
 	u.seq++
 	u.uploaded = false
-	return &uploadReader{r: bytes.NewReader(u.data), u: u, seq: u.seq}
+	var r *uploadReader
+	if !u.usedFirst {
+		u.usedFirst = true
+		r = &u.first
+	} else {
+		r = new(uploadReader)
+	}
+	r.r.Reset(u.data)
+	r.u = u
+	r.seq = u.seq
+	return r
 }
 
 func (u *uploadBody) getBody() (io.ReadCloser, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.release == nil {
+	if u.released {
 		return nil, errBodyReleased
 	}
 	return u.openLocked(), nil
 }
 
 func (u *uploadBody) roundTripDone() {
-	u.update(func() { u.returned = true })
+	u.mu.Lock()
+	u.returned = true
+	u.maybeReleaseLocked()
+	u.mu.Unlock()
 }
 
-func (u *uploadBody) update(f func()) {
+func (u *uploadBody) markUploaded(seq int) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	f()
-	if u.returned && (u.uploaded || u.readers == 0) && u.release != nil {
-		u.release()
-		u.release = nil
+	if seq == u.seq {
+		u.uploaded = true
+	}
+	u.maybeReleaseLocked()
+	u.mu.Unlock()
+}
+
+func (u *uploadBody) readerClosed() {
+	u.mu.Lock()
+	u.readers--
+	u.maybeReleaseLocked()
+	u.mu.Unlock()
+}
+
+func (u *uploadBody) maybeReleaseLocked() {
+	if u.returned && (u.uploaded || u.readers == 0) && !u.released {
+		u.released = true
+		if u.res != nil {
+			u.res.Release()
+			u.res = nil
+		}
+		if u.reserved > 0 {
+			u.budget.Release(u.reserved)
+			u.reserved = 0
+		}
 		u.data = nil
 	}
 }
@@ -92,7 +131,8 @@ func (u *uploadBody) update(f func()) {
 // uploadReader is one read of an uploadBody. Read runs on one transport
 // goroutine; Close can run on another.
 type uploadReader struct {
-	r         *bytes.Reader
+	r         bytes.Reader
+	done      bool
 	u         *uploadBody
 	seq       int
 	eofOnce   sync.Once
@@ -100,21 +140,22 @@ type uploadReader struct {
 }
 
 func (r *uploadReader) Read(p []byte) (int, error) {
-	if r.r == nil {
+	if r.done {
 		return 0, io.EOF
 	}
 	n, err := r.r.Read(p)
 	if err == io.EOF {
-		r.r = nil // drop the bytes, which the transport holds until the stream ends
+		r.done = true
+		r.r.Reset(nil) // drop the bytes, which the transport holds until the stream ends
 		r.eofOnce.Do(func() {
-			r.u.update(func() { r.u.uploaded = r.u.uploaded || r.seq == r.u.seq })
+			r.u.markUploaded(r.seq)
 		})
 	}
 	return n, err
 }
 
 func (r *uploadReader) Close() error {
-	r.closeOnce.Do(func() { r.u.update(func() { r.u.readers-- }) })
+	r.closeOnce.Do(func() { r.u.readerClosed() })
 	return nil
 }
 
@@ -188,6 +229,12 @@ func newResponseBody(c *call, resp *http.Response, action engine.ResponseHeaderA
 func (b *eppResponseBody) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if b.closed {
+		if b.err != nil {
+			return 0, b.err
+		}
+		return 0, io.EOF
 	}
 	for {
 		if len(b.pending) > 0 {
@@ -275,11 +322,14 @@ func (b *eppResponseBody) Close() error {
 	}
 	err := b.upstream.Close()
 	b.c.end()
+	putCall(b.c)
+	b.c = nil
 	return err
 }
 
 func (b *eppResponseBody) drain() {
-	stop := time.AfterFunc(drainTimeout, func() { b.c.cancel(errDrainTimeout) })
+	cancel := b.c.cancel
+	stop := time.AfterFunc(drainTimeout, func() { cancel(errDrainTimeout) })
 	defer stop.Stop()
 	for total := 0; total < drainLimit; {
 		n, err := b.upstream.Read(b.drainBuf[:])

@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/iotest"
 
@@ -354,8 +353,10 @@ func TestUploadBody_RetryHoldsReservation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var released atomic.Bool
-			u := &uploadBody{data: []byte("body"), release: func() { released.Store(true) }}
+			data := []byte("body")
+			budget := engine.NewRequestBodyBudget(1 << 10)
+			require.True(t, budget.TryReserve(int64(len(data))))
+			u := &uploadBody{data: data, res: budget.NewReservation(int64(len(data))), budget: budget}
 			first := u.open()
 			if tc.firstEOFBeforeRetry {
 				_, _ = io.ReadAll(first)
@@ -364,10 +365,10 @@ func TestUploadBody_RetryHoldsReservation(t *testing.T) {
 			require.NoError(t, err)
 			_, _ = io.ReadAll(first)
 			u.roundTripDone()
-			assert.False(t, released.Load(), "the retry is still uploading")
+			assert.Equal(t, int64(len(data)), budget.UsedBytes(), "the retry is still uploading")
 
 			_, _ = io.ReadAll(retry)
-			assert.True(t, released.Load())
+			assert.Zero(t, budget.UsedBytes())
 			_, err = u.getBody()
 			require.ErrorIs(t, err, errBodyReleased)
 		})

@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-22
+
+* **Update**: Extended the `Unjoined timed-out DataProducer goroutines and buffer lifetimes` rule in [unencoded_runtime_hazards.md](rules/unencoded_runtime_hazards.md) with the no-retain contract for response header maps and `ReqMetadata`, and the rule that nothing reachable from `InferenceRequest` is pooled, and added `pkg/epp/engine/**` and `pkg/epp/proxy/**` to its `applies_to` in [`provenance.json`](provenance.json), when pooling per-request proxy and session state (`#5833`).
+
 ## 2026-12-21
 
 * **Update**: Routed `cmd/router/**` in [review_a_pull_request.md](playbooks/review_a_pull_request.md) alongside `cmd/epp/**` and `cmd/coordinator/**` when adding the `cmd/router` binary (`#5559`).
