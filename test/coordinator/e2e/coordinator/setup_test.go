@@ -237,15 +237,11 @@ func createCRDs() {
 // for the active topology without waiting for readiness, returning the created
 // object ids. The single-EPP topology creates one EPP from eppConfig; the 3-EPP
 // topology creates one per role, each from its role config with a per-role
-// ConfigMap. A non-empty configOverride replaces the scheduling config of every
-// EPP. It appends the created ids to specWorkload.
-func createEndPointPickers(nsName, configOverride string) []string {
+// ConfigMap. It appends the created ids to specWorkload.
+func createEndPointPickers(nsName string) []string {
 	epps := eppsToCreate()
 	created := make([]string, 0, len(epps))
 	for _, e := range epps {
-		if configOverride != "" {
-			e.config = configOverride
-		}
 		created = append(created, createOneEndPointPicker(nsName, e)...)
 	}
 	return created
@@ -315,9 +311,8 @@ func disableEPPSecureServing(docs []string) []string {
 // createInferencePool creates the InferencePool(s) for the active topology: one
 // pool covering all three worker roles (single-EPP), or one role-scoped pool per
 // role (3-EPP). When toDelete is set, the existing pool(s) are removed first so
-// the test starts clean. When h2c is set, the pools declare the
-// kubernetes.io/h2c appProtocol. It appends the created ids to specWorkload.
-func createInferencePool(nsName string, toDelete, h2c bool) {
+// the test starts clean. It appends the created ids to specWorkload.
+func createInferencePool(nsName string, toDelete bool) {
 	if toDelete {
 		for _, name := range poolNames() {
 			deletePoolIfExists(nsName, name)
@@ -341,12 +336,6 @@ func createInferencePool(nsName string, toDelete, h2c bool) {
 	}
 	docs := testutils.ReadYaml(manifest)
 	docs = e2eutil.SubstituteMany(docs, subs)
-	if h2c {
-		for i, d := range docs {
-			gomega.Expect(d).To(gomega.ContainSubstring("\nspec:\n"), "InferencePool manifest has no top-level spec")
-			docs[i] = strings.Replace(d, "\nspec:\n", "\nspec:\n  appProtocol: "+string(inferenceapi.AppProtocolH2C)+"\n", 1)
-		}
-	}
 	createTracked(nsName, docs, &specWorkload)
 }
 

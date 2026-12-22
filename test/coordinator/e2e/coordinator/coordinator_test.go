@@ -211,24 +211,17 @@ type pipelineDeployment struct {
 	coordinatorConfig string
 	// decodeExtraArgs, when set, replaces the decode workers' extra vLLM args.
 	decodeExtraArgs string
-	// grpcWorkers declares the pool kubernetes.io/h2c and runs eppConfigGRPC,
-	// so the EPP schedules vllm.Inference gRPC worker calls.
-	grpcWorkers bool
 }
 
 // deployPipeline deploys one worker of each role, the EPP, and a coordinator,
 // then waits until the gateway reaches each phase route and the coordinator.
 func deployPipeline(nsName string, d pipelineDeployment) {
 	// Pool first so the EPP can resolve its --pool-name.
-	createInferencePool(nsName, true, d.grpcWorkers)
+	createInferencePool(nsName, true)
 	expectPoolExists()
 
-	eppConfigOverride := ""
-	if d.grpcWorkers {
-		eppConfigOverride = eppConfigGRPC
-	}
 	encodeReplicas, prefillReplicas, decodeReplicas := 1, 1, 1
-	workloads := createEndPointPickers(nsName, eppConfigOverride)
+	workloads := createEndPointPickers(nsName)
 	workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
 	workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
 	podsInDeploymentsReady(nsName, workloads)

@@ -19,7 +19,7 @@ package coordinate2e
 import (
 	"fmt"
 	"net/http"
-	"strings"
+	"strconv"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -28,17 +28,22 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
-// rerunLogLine is the pipeline's log message for a step re-run.
-const rerunLogLine = `"body":"re-running steps after a retryable upstream failure"`
+// decodeArgsLogHTTP is the default worker args plus --log-http, which makes the
+// decode worker log the body of every request it receives. The specs assert on
+// that body because the coordinator logs a request before the gateway and the
+// EPP process it.
+var decodeArgsLogHTTP = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg, "--log-http")
 
-// These specs cover the non-disaggregated pipelines and step re-runs that a
-// cmd/router deployment must serve with the same behavior as the gateway
-// topology.
+// These specs cover the non-disaggregated pipelines that a cmd/router
+// deployment must serve with the same behavior as the gateway topology.
 var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 	ginkgo.When("the pipeline tokenizes once and decodes on one pod", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("runs render and decode with no KV transfer", func() {
 			nsName := getNamespace()
-			deployPipeline(nsName, pipelineDeployment{coordinatorConfig: coordinatorConfigTokenizeOnce})
+			deployPipeline(nsName, pipelineDeployment{
+				coordinatorConfig: coordinatorConfigTokenizeOnce,
+				decodeExtraArgs:   decodeArgsLogHTTP,
+			})
 
 			status, raw, _ := postToGateway(reqcommon.PathChatCompletions, textChatBody())
 			gomega.Expect(status).To(gomega.Equal(http.StatusOK), "coordinator returned non-200: body=%s", string(raw))
@@ -51,19 +56,24 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 			gomega.Expect(logHasLine(logs, `"body":"request body"`, `"x-llm-d-epp-profile":"prefill"`)).To(gomega.BeFalse(),
 				"tokenize-once pipeline sent a prefill request")
 
-			ginkgo.By("Verifying the decode request carries kv-none transfer params")
-			gomega.Expect(logHasLine(logs, `"body":"request body"`, `"x-llm-d-epp-profile":"decode"`,
-				`"do_remote_prefill":false`, `"do_remote_decode":false`)).To(gomega.BeTrue(),
-				"coordinator logs have no decode request body with do_remote_prefill=false and do_remote_decode=false")
+			ginkgo.By("Verifying the decode worker received the kv-none transfer params and the token IDs")
+			workerLogs := fetchDeploymentLogs(nsName, "vllm-d", "vllm")
+			gomega.Expect(logHasLine(workerLogs, `body="`, `\"do_remote_prefill\":false`,
+				`\"do_remote_decode\":false`, `\"prompt_token_ids\":[`)).To(gomega.BeTrue(),
+				"decode worker did not receive the kv-none params and the token IDs")
 		})
 	}))
 
 	ginkgo.When("the pipeline has no steps", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("forwards a chat completion to a decode pod unchanged", func() {
 			nsName := getNamespace()
-			deployPipeline(nsName, pipelineDeployment{coordinatorConfig: coordinatorConfigPassthrough})
+			deployPipeline(nsName, pipelineDeployment{
+				coordinatorConfig: coordinatorConfigPassthrough,
+				decodeExtraArgs:   decodeArgsLogHTTP,
+			})
 
-			status, raw, _ := postToGateway(reqcommon.PathChatCompletions, textChatBody())
+			body := textChatBody()
+			status, raw, _ := postToGateway(reqcommon.PathChatCompletions, body)
 			gomega.Expect(status).To(gomega.Equal(http.StatusOK), "coordinator returned non-200: body=%s", string(raw))
 			gomega.Expect(raw).NotTo(gomega.BeEmpty(), "coordinator returned empty body")
 
@@ -74,36 +84,11 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 				"coordinator logs have no passthrough entry for %s", reqcommon.PathChatCompletions)
 			gomega.Expect(logHasLine(logs, `"body":"step complete"`)).To(gomega.BeFalse(),
 				"a pipeline with no steps ran a step")
-		})
-	}))
 
-	ginkgo.When("a gRPC decode leg returns UNAVAILABLE", ginkgo.Ordered, testWrapper(func() {
-		ginkgo.It("re-runs prefill and decode up to max_step_reruns, then returns the error", func() {
-			// The simulator serves gRPC only as vllm.grpc.engine.VllmEngine, so the
-			// vllm.Inference calls of worker_protocol: grpc get UNIMPLEMENTED.
-			ginkgo.Skip("needs vllm.Inference in the simulator: https://github.com/llm-d/llm-d-inference-sim/issues/1099")
-			if threeEPP {
-				ginkgo.Skip("eppConfigGRPC is a single-EPP config; the 3-EPP role configs do not parse gRPC")
-			}
-			nsName := getNamespace()
-			// server_error is a 503, which the simulator returns on gRPC as
-			// UNAVAILABLE before any response byte, the condition for a re-run.
-			deployPipeline(nsName, pipelineDeployment{
-				coordinatorConfig: coordinatorConfigGRPCRerun,
-				decodeExtraArgs: testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
-					"--failure-injection-rate=100", "--failure-types=server_error"),
-				grpcWorkers: true,
-			})
-
-			status, raw, _ := postToGateway(reqcommon.PathVLLMGenerate, generateBody(modelName, nil))
-			gomega.Expect(status).NotTo(gomega.Equal(http.StatusOK),
-				"coordinator returned 200 although every decode leg fails: body=%s", string(raw))
-
-			logs := fetchCoordinatorLogs(nsName)
-			ginkgo.By("Verifying the pipeline re-ran from prefill exactly max_step_reruns times")
-			reruns := countLines(logs, rerunLogLine, `"step":"decode"`, `"from":"prefill"`)
-			gomega.Expect(reruns).To(gomega.Equal(1),
-				"coordinator logged %d decode re-runs from prefill, want 1 (max_step_reruns: 1)", reruns)
+			ginkgo.By("Verifying the decode worker received the client body unchanged")
+			gomega.Expect(fetchDeploymentLogs(nsName, "vllm-d", "vllm")).To(
+				gomega.ContainSubstring("body="+strconv.Quote(string(body))),
+				"decode worker did not receive the client body unchanged")
 		})
 	}))
 })
@@ -111,15 +96,4 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 // textChatBody is a text-only chat completion request for modelName.
 func textChatBody() []byte {
 	return []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":5}`, modelName))
-}
-
-// countLines returns how many lines in logs contain all of substrs.
-func countLines(logs string, substrs ...string) int {
-	n := 0
-	for _, line := range strings.Split(logs, "\n") {
-		if logHasLine(line, substrs...) {
-			n++
-		}
-	}
-	return n
 }
