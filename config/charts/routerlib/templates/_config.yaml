@@ -347,7 +347,14 @@ data:
 {{- define "llm-d-epp.router-config" -}}
 {{ include "llm-d-epp.router-config-map" . }}
 ---
-{{- with .root -}}
+{{- include "llm-d-epp.proxy-config" .root }}
+---
+{{- end -}}
+
+{{/*
+The proxy ConfigMap. Empty without a proxy config.
+*/}}
+{{- define "llm-d-epp.proxy-config" -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml | default dict }}
 {{- if and $proxy.enabled $proxy.configMap }}
 apiVersion: v1
@@ -358,8 +365,6 @@ metadata:
 data:
   {{- include "llm-d-router.proxyConfigMapData" . | nindent 2 }}
 {{- end }}
----
-{{- end -}}
 {{- end -}}
 
 {{/*
