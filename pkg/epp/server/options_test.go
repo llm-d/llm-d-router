@@ -813,6 +813,35 @@ func TestValidateMetricsMTLS(t *testing.T) {
 	}
 }
 
+func TestValidateSchedulingCaptureAuth(t *testing.T) {
+	tests := []struct {
+		name         string
+		capture      bool
+		endpointAuth bool
+		mTLS         bool
+		wantErr      error
+	}{
+		{name: "capture with endpoint auth", capture: true, endpointAuth: true},
+		{name: "capture without auth", capture: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "capture with mTLS only", capture: true, mTLS: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "no capture, no auth"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tc.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.EnableSchedulingCapture = tc.capture
+			opts.MetricsEndpointAuth = tc.endpointAuth
+			if tc.mTLS {
+				opts.MetricsCertDir = "tls"
+				opts.MetricsClientCAFile = "ca.crt"
+			}
+			require.ErrorIs(t, opts.Validate(), tc.wantErr)
+		})
+	}
+}
+
 // The serving-listener client CA mirrors the metrics one: it is only
 // meaningful with TLS on, and Complete parses it so a bad file fails startup.
 func TestClientCAFile(t *testing.T) {

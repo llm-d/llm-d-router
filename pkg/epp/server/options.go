@@ -271,7 +271,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"The port used for gRPC liveness and readiness probes.")
 	fs.BoolVar(&opts.EnableSchedulingCapture, "enable-scheduling-capture", opts.EnableSchedulingCapture,
 		"Serves endpoints under /debug/capture/ on the metrics server that record scheduling decisions for "+
-			"tools/doctor. Not supported in file-discovery mode. Defaults to false.")
+			"tools/doctor. Requires --metrics-endpoint-auth. Not supported in file-discovery mode. Defaults to false.")
 	fs.BoolVar(&opts.EnablePprof, "enable-pprof", opts.EnablePprof,
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
@@ -450,6 +450,7 @@ var (
 	errMetricsCertUnreadable          = errors.New("metrics TLS: cert file unreadable")
 	errReadMetricsClientCA            = errors.New("reading metrics client CA")
 	errNoValidMetricsCA               = errors.New("no valid CA certs in metrics client CA file")
+	errSchedulingCaptureWithoutAuth   = errors.New(`"enable-scheduling-capture" requires "metrics-endpoint-auth"`)
 	errClientCARequiresSecureServing  = errors.New(`"client-ca-file" requires "secure-serving"`)
 	errReadClientCA                   = errors.New("reading client CA")
 	errNoValidClientCA                = errors.New("no valid CA certs in client CA file")
@@ -512,6 +513,11 @@ func (opts *Options) Validate() error {
 	}
 	if opts.MetricsCertDir != "" && opts.MetricsClientCAFile == "" && !opts.MetricsEndpointAuth {
 		return errMetricsTLSWithoutAuth
+	}
+	// The capture endpoints start and stop captures and serve request IDs.
+	// metrics-client-ca-file alone does not authorize a client for a path.
+	if opts.EnableSchedulingCapture && !opts.MetricsEndpointAuth {
+		return errSchedulingCaptureWithoutAuth
 	}
 	if opts.ClientCAFile != "" && !opts.SecureServing {
 		return errClientCARequiresSecureServing

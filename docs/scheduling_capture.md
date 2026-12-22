@@ -2,7 +2,7 @@
 
 A scheduling capture records the router's scheduling decisions for a bounded time, one NDJSON record per decision and scheduling profile, in the format `tools/doctor analyze` reads (`pkg/epp/scheduling/capture.Record`). `doctor analyze` replays a capture through cache models and prints the prefix-cache hit-rate ladder: the reuse the workload allows, what the fleet's KV capacity keeps of it, what the router's picks keep, and the hit rates the router predicted and the engines reported.
 
-The endpoints are off by default. Enable them with `--enable-scheduling-capture`. They are not supported in file-discovery mode, whose metrics server has no authentication.
+The endpoints are off by default. Enable them with `--enable-scheduling-capture`. The router refuses to start with the flag when metrics endpoint authentication is off (`--metrics-endpoint-auth=false`), and in file-discovery mode, whose metrics server has no authentication.
 
 ## Endpoints
 
@@ -41,4 +41,4 @@ A record holds the request ID the router assigned, the scheduling profile, the c
 
 ## Access control
 
-The endpoints share the metrics/admin server with `/metrics` and [`/debug/plugins/state`](plugin_debug.md), so the same exposure rules apply. With metrics endpoint authentication (`--metrics-endpoint-auth`, on by default), a client's service account needs RBAC for the four paths as `nonResourceURLs`, with verb `get` for `status` and `records` and `post` for `start` and `stop`.
+The endpoints share the metrics/admin server with `/metrics` and [`/debug/plugins/state`](plugin_debug.md), so the same exposure rules apply. A client's service account needs RBAC for the four paths as `nonResourceURLs`, with verb `get` for `status` and `records` and `post` for `start` and `stop`. The [log-level endpoint's RBAC example](log_level_debug.md#minimal-rbac-example) shows the shape.
