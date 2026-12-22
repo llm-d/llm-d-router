@@ -223,7 +223,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request) {
 	headers := r.Header.Clone()
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
-	headers.Del(reqcommon.RenderFingerprintHeaderKey)
 	// SGLang prefers this header over routed_dp_rank, so both use the same trust policy.
 	if s.bodyFieldsSanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller {
 		headers.Del(routing.DataParallelRankHeader)
