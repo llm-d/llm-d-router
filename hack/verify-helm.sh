@@ -857,6 +857,11 @@ if ! grep -q "router.coordinator.enabled is supported only in the llm-d-router-s
   echo "Coordinator validation rejected the gateway chart without the expected message: ${output}"
   exit 1
 fi
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  expect_reject "${chart}" 'router.coordinator.enabled must be a boolean' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
+    --set-string router.coordinator.enabled=false
+done
 echo "Coordinator validation checks passed."
 
 echo "Verifying leader-election RBAC..."

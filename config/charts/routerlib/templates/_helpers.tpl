@@ -1033,7 +1033,11 @@ trust
 Coordinator (router.coordinator): names, labels and derived settings.
 */}}
 {{- define "llm-d-router.coordinator.enabled" -}}
-{{- if dig "enabled" false (.Values.router.coordinator | default dict) -}}
+{{- $enabled := dig "enabled" false (.Values.router.coordinator | default dict) -}}
+{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
+{{- fail (printf ".Values.router.coordinator.enabled must be a boolean, got %T" $enabled) -}}
+{{- end -}}
+{{- if $enabled -}}
 true
 {{- else -}}
 false
