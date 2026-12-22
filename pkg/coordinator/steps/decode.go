@@ -240,9 +240,10 @@ func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.Req
 		}
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeSGLangGenerate:
-		if s.kv.Name() == kv.SGLang {
-			maps.Copy(reqCtx.Body, kvParams)
+		if s.kv.Name() != kv.SGLang {
+			return fmt.Errorf("decode: SGLang HTTP Generate requires %s connector, got %s", kv.SGLang, s.kv.Name())
 		}
+		maps.Copy(reqCtx.Body, kvParams)
 	case reqcommon.APITypeVLLMGenerate:
 		reqCtx.Body[reqcommon.FieldKVTransferParams] = kvParams
 	case reqcommon.APITypeCompletions:
