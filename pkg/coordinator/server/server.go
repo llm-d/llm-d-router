@@ -247,6 +247,7 @@ type Server struct {
 	workerProtocol               string
 	maxRequestBodySize           int64
 	bodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	bodyCodecs                   bodyCodecRoutes
 	passthrough                  *passthroughHandler
 	secureServing                bool
 	certPath                     string
@@ -285,6 +286,10 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	if err != nil {
 		return nil, fmt.Errorf("server: http_allowed_paths: %w", err)
 	}
+	bodyCodecs, err := newBodyCodecRoutes(cfg.BodyCodecs, len(p.Steps()) > 0)
+	if err != nil {
+		return nil, fmt.Errorf("server: body_codecs: %w", err)
+	}
 	passthrough, err := newPassthroughHandler(gwClient, maxBodySize, sanitizationPolicy != reqcommon.BodyFieldsSanitizationPolicyTrustCaller, grpcMethods, httpPaths)
 	if err != nil {
 		return nil, err
@@ -298,6 +303,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		workerProtocol:               config.WorkerProtocolHTTP,
 		maxRequestBodySize:           maxBodySize,
 		bodyFieldsSanitizationPolicy: sanitizationPolicy,
+		bodyCodecs:                   bodyCodecs,
 		passthrough:                  passthrough,
 		secureServing:                cfg.SecureServing,
 		certPath:                     cfg.CertPath,

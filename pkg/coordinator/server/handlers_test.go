@@ -633,36 +633,6 @@ func TestHandleInference_SanitizationPreservesUntouchedRawFields(t *testing.T) {
 	require.Equal(t, want, string(marshaled))
 }
 
-func TestDecodeRequestBody(t *testing.T) {
-	tools := `[{"type":"function","function":{"parameters":{"properties":{"b":{},"a":{}}}}}]`
-	parsed, err := decodeRequestBody([]byte(`{"model":"m","stream":true,"prompt":"hi","token_ids":[1],` +
-		`"sampling_params":{"max_tokens":5},"features":{},"tools":` + tools + `}`))
-	require.NoError(t, err)
-	require.Equal(t, map[string]any{
-		"model":           "m",
-		"stream":          true,
-		"prompt":          "hi",
-		"token_ids":       []any{1.0},
-		"sampling_params": map[string]any{"max_tokens": 5.0},
-		"features":        map[string]any{},
-		"tools":           json.RawMessage(tools),
-	}, parsed)
-
-	for _, body := range []string{`[1,2]`, `null`, `"text"`} {
-		_, err := decodeRequestBody([]byte(body))
-		require.Error(t, err, "body %s", body)
-	}
-}
-
-func TestDecodeRequestBody_PreservesLargeIntegers(t *testing.T) {
-	body := `{"model":"m","response_format":{"json_schema":{"schema":{"enum":[9007199254740993]}}},"seed":9007199254740993}`
-	parsed, err := decodeRequestBody([]byte(body))
-	require.NoError(t, err)
-	out, err := reqcommon.MarshalRequestBody(parsed)
-	require.NoError(t, err)
-	require.Equal(t, body, string(out))
-}
-
 func TestHandleInference_BodyOverConfiguredCapMapsTo413(t *testing.T) {
 	// A body larger than server.max_request_body_size (in MB) is rejected before parsing.
 	// Use a 1 MB cap and send 1 MB + 1 byte to trigger the limit.

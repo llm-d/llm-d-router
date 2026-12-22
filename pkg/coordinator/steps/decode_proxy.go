@@ -75,16 +75,18 @@ func (p *proxyBufferPool) Put(b []byte) {
 	p.pool.Put(&b)
 }
 
-// newDecodeProxyRequest builds the decode-phase POST to the gateway: it marshals
-// body, targets gwClient.BaseURL()+reqCtx.OriginalPath, and stamps the JSON
-// content-type, forwarded headers, request id, and decode phase header. step
+// newDecodeProxyRequest builds the decode-phase POST to the gateway: it encodes
+// body with the request's body codec, targets
+// gwClient.BaseURL()+reqCtx.OriginalPath, and stamps the codec's content-type,
+// forwarded headers, request id, and decode phase header. step
 // names the caller for error wrapping; extraHeaders carries step-specific
 // headers (the conditional cache probe sets Prefer).
 func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string, reqCtx *pipeline.RequestContext, gwClient *gateway.Client, body map[string]any, extraHeaders map[string]string) (*http.Request, error) {
-	bodySegments, err := reqcommon.MarshalRequestBodySegments(body)
+	encoded, err := reqCtx.EncodeBody(body)
 	if err != nil {
 		return nil, fmt.Errorf("%s: marshal: %w", step, err)
 	}
+	bodySegments := encoded.Segments
 
 	upstreamURL, err := url.Parse(gwClient.BaseURL() + reqCtx.OriginalPath)
 	if err != nil {
@@ -96,7 +98,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
 	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
-	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
+	proxyReq.Header.Set(gateway.ContentTypeHeader, encoded.ContentType)
 	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)
 	}

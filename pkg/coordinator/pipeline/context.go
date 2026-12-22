@@ -214,7 +214,8 @@ type P2PPeer struct {
 // RequestContext carries all state for a single request through the pipeline.
 //
 // OriginalBody is never re-marshalled from Body, so a step reading it after
-// another step has mutated Body sees the payload as the client sent it.
+// another step has mutated Body sees the payload as the client sent it, in the
+// wire encoding of BodyCodec.
 type RequestContext struct {
 	RequestID          string
 	RevisionDecisionID string
@@ -222,8 +223,14 @@ type RequestContext struct {
 	OriginalHeaders    http.Header
 	OriginalBody       []byte
 	Body               map[string]any
-	Model              string
-	Stream             bool
+	// BodyCodec decoded OriginalBody into Body and encodes Body for the
+	// outbound requests that carry the client's API request (see EncodeBody).
+	// Nil selects the JSON codec.
+	BodyCodec BodyCodec
+	// BodyCodecState is the state BodyCodec.Decode returned.
+	BodyCodecState any
+	Model          string
+	Stream         bool
 
 	// Route is the bounded route label (coordmetrics.Route*) for the inbound
 	// URL path. Set by the server handler so the pipeline can slice metrics

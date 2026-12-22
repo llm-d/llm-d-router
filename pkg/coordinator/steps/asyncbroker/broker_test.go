@@ -281,6 +281,39 @@ func TestAsyncBrokerRejections(t *testing.T) {
 	}
 }
 
+// opaqueBodyCodec stands in for any body codec other than JSON.
+type opaqueBodyCodec struct{}
+
+func (opaqueBodyCodec) MediaType() string { return "application/x-opaque" }
+
+func (opaqueBodyCodec) Decode([]byte, http.Header) (pipeline.DecodedBody, error) {
+	return pipeline.DecodedBody{}, nil
+}
+
+func (opaqueBodyCodec) Encode(map[string]any, any) (pipeline.EncodedBody, error) {
+	return pipeline.EncodedBody{}, nil
+}
+
+func TestAsyncBrokerRejectsNonJSONBodyCodec(t *testing.T) {
+	for _, mode := range []string{"passthrough", "enqueue", "wait"} {
+		t.Run(mode, func(t *testing.T) {
+			step, rdb := newAsyncTestStep(t, nil)
+			reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+				map[string]string{defaultModeHeader: mode, defaultTenantHeader: "team-a"})
+			reqCtx.BodyCodec = opaqueBodyCodec{}
+
+			err := step.Execute(t.Context(), reqCtx)
+			require.Error(t, err)
+			assert.Equal(t, coordmetrics.ErrorCodeBadRequest, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+			assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+			assert.Contains(t, rec.Body.String(), "requires a JSON request body")
+			keys, err := rdb.Keys(t.Context(), "*").Result()
+			require.NoError(t, err)
+			assert.Empty(t, keys)
+		})
+	}
+}
+
 func TestAsyncBrokerEnqueue(t *testing.T) {
 	step, rdb := newAsyncTestStep(t, nil)
 	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,

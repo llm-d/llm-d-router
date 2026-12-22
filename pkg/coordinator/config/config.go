@@ -76,6 +76,14 @@ type ServerConfig struct {
 	BodyFieldsSanitizationPolicy request.BodyFieldsSanitizationPolicy `mapstructure:"body_fields_sanitization_policy"`
 	HTTPAllowedPaths             []string                             `mapstructure:"http_allowed_paths"`
 	GRPCAllowedMethods           []string                             `mapstructure:"grpc_allowed_methods"`
+	BodyCodecs                   []BodyCodecRoute                     `mapstructure:"body_codecs"`
+}
+
+// BodyCodecRoute selects a registered request body codec for the requests on
+// an inference route whose Content-Type matches the codec's media type.
+type BodyCodecRoute struct {
+	Path  string `mapstructure:"path"`
+	Codec string `mapstructure:"codec"`
 }
 
 const LoopbackEngineVLLM = "vllm"
