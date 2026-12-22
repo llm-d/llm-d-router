@@ -65,6 +65,7 @@ var internalForwardingHeaders = map[string]bool{
 	reqcommon.RevisionDecisionIDHeaderKey: true,
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
+	reqcommon.MMPlaceholderSpansHeaderKey: true,
 	reqcommon.TrustedCallerAuthHeaderKey:  true,
 	reqcommon.TrustedRoutingAuthHeaderKey: true,
 	routing.EndpointPinHeader:             true,
