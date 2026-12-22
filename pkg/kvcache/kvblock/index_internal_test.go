@@ -17,6 +17,7 @@ limitations under the License.
 package kvblock
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,7 +28,8 @@ func TestEngineToRequestMapping_OneToOne(t *testing.T) {
 	engineKeys := []BlockHash{100, 200, 300, 400}
 	requestKeys := []BlockHash{1000, 2000, 3000, 4000}
 
-	mappings := engineToRequestMapping(engineKeys, requestKeys)
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys)
+	require.NoError(t, err)
 
 	require.Len(t, mappings, 4)
 	for i, ek := range engineKeys {
@@ -41,7 +43,8 @@ func TestEngineToRequestMapping_ManyToOne(t *testing.T) {
 	engineKeys := []BlockHash{10, 11, 12, 13}
 	requestKeys := []BlockHash{9000}
 
-	mappings := engineToRequestMapping(engineKeys, requestKeys)
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys)
+	require.NoError(t, err)
 
 	require.Len(t, mappings, 4)
 	// Only the last engine key ends the canonical block; the others end inside it.
@@ -61,7 +64,8 @@ func TestEngineToRequestMapping_NonDividing(t *testing.T) {
 	engineKeys := []BlockHash{10, 11, 12, 13, 14, 15, 16, 17}
 	requestKeys := []BlockHash{9000, 9001, 9002}
 
-	mappings := engineToRequestMapping(engineKeys, requestKeys)
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys)
+	require.NoError(t, err)
 
 	require.Len(t, mappings, 8)
 	want := [][]BlockHash{
@@ -81,7 +85,8 @@ func TestEngineToRequestMapping_StraddlingStore(t *testing.T) {
 	geometry := EngineGeometry{BlockSize: 24, CanonicalBlockSize: 64}
 
 	threeBlocks := []BlockHash{10, 11, 12}
-	mappings := engineToRequestMapping(threeBlocks, []BlockHash{9000}, geometry)
+	mappings, err := engineToRequestMapping(threeBlocks, []BlockHash{9000}, geometry)
+	require.NoError(t, err)
 	require.Len(t, mappings, 3)
 	for i, ek := range threeBlocks {
 		assert.Equal(t, []BlockHash{9000, EmptyBlockHash}, mappings[ek],
@@ -90,7 +95,8 @@ func TestEngineToRequestMapping_StraddlingStore(t *testing.T) {
 
 	sixBlocks := []BlockHash{20, 21, 22, 23, 24, 25}
 	requestKeys := []BlockHash{9000, 9001}
-	mappings = engineToRequestMapping(sixBlocks, requestKeys, geometry)
+	mappings, err = engineToRequestMapping(sixBlocks, requestKeys, geometry)
+	require.NoError(t, err)
 	require.Len(t, mappings, 6)
 	for i, ek := range sixBlocks {
 		assert.Equal(t, []BlockHash{requestKeys[i/3], EmptyBlockHash}, mappings[ek],
@@ -102,7 +108,8 @@ func TestEngineToRequestMapping_OneToMany(t *testing.T) {
 	engineKeys := []BlockHash{100}
 	requestKeys := []BlockHash{1000, 2000, 3000, 4000}
 
-	mappings := engineToRequestMapping(engineKeys, requestKeys)
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys)
+	require.NoError(t, err)
 
 	require.Len(t, mappings, 1)
 	rks := mappings[BlockHash(100)]
@@ -111,13 +118,16 @@ func TestEngineToRequestMapping_OneToMany(t *testing.T) {
 }
 
 func TestEngineToRequestMapping_EmptySlices(t *testing.T) {
-	mappings := engineToRequestMapping(nil, nil)
+	mappings, err := engineToRequestMapping(nil, nil)
+	require.NoError(t, err)
 	assert.Empty(t, mappings)
 
-	mappings = engineToRequestMapping([]BlockHash{}, []BlockHash{1})
+	mappings, err = engineToRequestMapping([]BlockHash{}, []BlockHash{1})
+	require.NoError(t, err)
 	assert.Empty(t, mappings)
 
-	mappings = engineToRequestMapping([]BlockHash{1}, []BlockHash{})
+	mappings, err = engineToRequestMapping([]BlockHash{1}, []BlockHash{})
+	require.NoError(t, err)
 	assert.Empty(t, mappings)
 }
 
@@ -125,7 +135,8 @@ func TestEngineToRequestMapping_ScoreOrder(t *testing.T) {
 	engineKeys := []BlockHash{100}
 	requestKeys := []BlockHash{1000, 2000, 3000}
 
-	mappings := engineToRequestMapping(engineKeys, requestKeys)
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys)
+	require.NoError(t, err)
 
 	rks := mappings[BlockHash(100)]
 	require.Len(t, rks, 3)
@@ -144,7 +155,8 @@ func TestEngineToRequestMapping_StraddlingTail(t *testing.T) {
 	engineKeys := []BlockHash{10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
 	requestKeys := []BlockHash{9000, 9001, 9002, 9003, 9004, 9005, 9006}
 
-	mappings := engineToRequestMapping(engineKeys, requestKeys, geometry)
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys, geometry)
+	require.NoError(t, err)
 
 	want := [][]BlockHash{
 		{9000, EmptyBlockHash}, {9000, EmptyBlockHash}, {9001, EmptyBlockHash},
@@ -157,4 +169,72 @@ func TestEngineToRequestMapping_StraddlingTail(t *testing.T) {
 	for i, ek := range engineKeys {
 		assert.Equal(t, want[i], mappings[ek], "engine block %d", i)
 	}
+}
+
+func TestEngineToRequestMapping_LargeMisaligned(t *testing.T) {
+	engineKeys := []BlockHash{101, 102, 103, 104}
+	requestKeys := make([]BlockHash, 33)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(9000 + i)
+	}
+
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys,
+		EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64})
+	require.NoError(t, err)
+	want := [][]BlockHash{
+		append(slices.Clone(requestKeys[:8]), EmptyBlockHash),
+		append(slices.Clone(requestKeys[8:16]), EmptyBlockHash),
+		append(slices.Clone(requestKeys[16:24]), EmptyBlockHash),
+		slices.Clone(requestKeys[24:]),
+	}
+	for i, engineKey := range engineKeys {
+		assert.Equal(t, want[i], mappings[engineKey], "engine key %d", i)
+	}
+
+	tests := []struct {
+		offset int
+		from   int
+		to     int
+		mark   bool
+	}{
+		{offset: 0, from: 0, to: 8, mark: true},
+		{offset: 16, from: 8, to: 16, mark: true},
+		{offset: 32, from: 16, to: 24, mark: true},
+		{offset: 48, from: 24, to: 33},
+	}
+	for i, tt := range tests {
+		got, err := engineToRequestMapping(
+			[]BlockHash{engineKeys[i]}, requestKeys[tt.from:tt.to],
+			EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: tt.offset})
+		require.NoError(t, err)
+		wantRange := slices.Clone(requestKeys[tt.from:tt.to])
+		if tt.mark {
+			wantRange = append(wantRange, EmptyBlockHash)
+		}
+		assert.Equal(t, wantRange, got[engineKeys[i]], "separate event %d", i)
+		assert.Equal(t, mappings[engineKeys[i]], got[engineKeys[i]],
+			"mapping must not depend on event batching")
+	}
+}
+
+func TestEngineToRequestMapping_RejectsInconsistentGeometry(t *testing.T) {
+	_, err := engineToRequestMapping(
+		[]BlockHash{1}, []BlockHash{10, 11},
+		EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 16})
+	require.Error(t, err)
+
+	_, err = engineToRequestMapping(
+		[]BlockHash{1}, []BlockHash{10},
+		EngineGeometry{BlockSize: 528, CanonicalBlockSize: 64, TokenOffset: 64})
+	require.Error(t, err)
+}
+
+func TestEngineToRequestMapping_LargeAlignedGeometry(t *testing.T) {
+	engineKeys := []BlockHash{11, 12}
+	requestKeys := []BlockHash{21, 22, 23, 24}
+	mappings, err := engineToRequestMapping(engineKeys, requestKeys,
+		EngineGeometry{BlockSize: 128, CanonicalBlockSize: 64})
+	require.NoError(t, err)
+	assert.Equal(t, requestKeys[:2], mappings[engineKeys[0]])
+	assert.Equal(t, requestKeys[2:], mappings[engineKeys[1]])
 }

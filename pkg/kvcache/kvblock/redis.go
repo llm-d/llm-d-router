@@ -214,13 +214,26 @@ func isPipelineFailure(results []*redis.StringSliceCmd) bool {
 	return false
 }
 
+// interiorMarkScore keeps the interior-boundary marker after every real
+// request key, even when later stores give the engine key a different range.
+const interiorMarkScore = float64(1 << 53)
+
 // Add adds a set of keys and their associated pod entries to the index backend.
 // If engineKeys is nil, only requestKey -> PodEntry mappings are created (no engineKey -> requestKey mapping).
 // This is used for speculative entries where engine keys are not yet known.
-// When engineKeys is non-nil, the mapping type is inferred from the ratio of array lengths.
+// When engineKeys is non-nil, EngineGeometry maps by token positions when
+// provided; otherwise the mapping type is inferred from the array lengths.
 func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
 	if len(requestKeys) == 0 || len(entries) == 0 {
 		return fmt.Errorf("no keys or entries provided for adding to index")
+	}
+	var mappings map[BlockHash][]BlockHash
+	if engineKeys != nil {
+		var err error
+		mappings, err = engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		if err != nil {
+			return err
+		}
 	}
 
 	// MULTI/EXEC applies the mappings and the pod entries together, so
@@ -229,16 +242,18 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	pipe := r.RedisClient.TxPipeline()
 
 	// Build engine->request mappings when engine keys are provided.
-	// The ratio of array lengths determines the mapping type:
+	// With token geometry, ranges use token positions. Otherwise, the ratio
+	// of array lengths determines the mapping type:
 	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
-	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
-		for ek, rks := range mappings {
-			for j, rk := range rks {
-				pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: float64(j), Member: rk.String()})
+	for ek, rks := range mappings {
+		for j, rk := range rks {
+			score := float64(j)
+			if rk == EmptyBlockHash {
+				score = interiorMarkScore
 			}
+			pipe.ZAdd(ctx, redisEngineKey(ek), redis.Z{Score: score, Member: rk.String()})
 		}
 	}
 

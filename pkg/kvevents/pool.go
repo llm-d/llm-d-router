@@ -130,17 +130,24 @@ func subCanonicalStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 	return size > 0 && size < canonicalBlockSize
 }
 
+func misalignedLargeStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
+	size := engineBlockSize(ev)
+	return size > canonicalBlockSize && size%canonicalBlockSize != 0
+}
+
 // reasonUnresolvedSubCanonicalParent labels a skipped sub-canonical store whose
 // parent resolves to no position on the canonical hash chain.
 const reasonUnresolvedSubCanonicalParent = "unresolved_sub_canonical_parent"
 
-// anchorableStore reports whether ev's engine blocks are smaller than the
-// canonical block, divide it evenly and carry their tokens, so that each one
-// has a position on the canonical hash chain.
+const reasonUnresolvedMisalignedParent = "unresolved_misaligned_parent"
+
+// anchorableStore reports whether the event has token geometry that needs
+// residual anchors to continue at the correct canonical position.
 func anchorableStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
 	size := engineBlockSize(ev)
-	return ev.LookaheadToken == nil && subCanonicalStore(ev, canonicalBlockSize) &&
-		canonicalBlockSize%size == 0 && len(ev.Tokens) > 0 && len(ev.Tokens) == size*len(ev.BlockHashes)
+	supportedSmall := size > 0 && size < canonicalBlockSize && canonicalBlockSize%size == 0
+	return ev.LookaheadToken == nil && (supportedSmall || misalignedLargeStore(ev, canonicalBlockSize)) &&
+		len(ev.Tokens) > 0 && len(ev.Tokens) == size*len(ev.BlockHashes)
 }
 
 // coveredEngineKeys drops the engine keys of a sub-canonical store that start
@@ -1038,6 +1045,142 @@ func (p *Pool) mappedRequestKeys(
 	return requestKeys
 }
 
+func featureForSpan(feature *kvblock.BlockExtraFeatures, start, size, blockSize int) *kvblock.BlockExtraFeatures {
+	selected := subBlockFeatures(feature, start, size, blockSize)
+	if selected != nil && selected != feature {
+		selected.FirstContinuation = feature.FirstContinuation
+	}
+	return selected
+}
+
+// realignLargeExtraFeatures assigns engine features to the canonical blocks
+// their token spans overlap, including a partial parent residual.
+func realignLargeExtraFeatures(
+	head residual, engineFeatures []*kvblock.BlockExtraFeatures, engineBlockCount, engineBlockSize, canonicalBlockSize int,
+) []*kvblock.BlockExtraFeatures {
+	totalTokens := len(head.tokens) + engineBlockCount*engineBlockSize
+	canonicalCount := totalTokens / canonicalBlockSize
+	if canonicalCount == 0 {
+		return nil
+	}
+	canonical := make([]*kvblock.BlockExtraFeatures, canonicalCount)
+	headSize := len(head.tokens)
+	for block := range canonicalCount {
+		windowStart := block * canonicalBlockSize
+		windowEnd := windowStart + canonicalBlockSize
+		var previous *kvblock.BlockExtraFeatures
+		previousSize := 0
+		appendFeature := func(feature *kvblock.BlockExtraFeatures, size int) {
+			if feature != nil {
+				hashes := feature.MMHashes
+				if previous != nil && len(hashes) > 0 &&
+					feature.FirstContinuation != kvblock.MMContinuationNew &&
+					continuesFromPrevBlock(previous, hashes[0], previousSize) {
+					hashes = hashes[1:]
+				}
+				if len(hashes) > 0 || feature.CacheSalt != "" {
+					if canonical[block] == nil {
+						canonical[block] = &kvblock.BlockExtraFeatures{}
+					}
+					canonical[block].MMHashes = append(canonical[block].MMHashes, hashes...)
+					if feature.CacheSalt != "" {
+						canonical[block].CacheSalt = feature.CacheSalt
+					}
+				}
+			}
+			previous = feature
+			previousSize = size
+		}
+
+		if headSize > 0 && windowStart < headSize {
+			var feature *kvblock.BlockExtraFeatures
+			if len(head.features) > 0 {
+				feature = head.features[0]
+			}
+			appendFeature(feature, headSize)
+		}
+		for i := 0; i < engineBlockCount; i++ {
+			start := headSize + i*engineBlockSize
+			end := start + engineBlockSize
+			if end <= windowStart || start >= windowEnd {
+				continue
+			}
+			var feature *kvblock.BlockExtraFeatures
+			if i < len(engineFeatures) {
+				feature = engineFeatures[i]
+			}
+			from := max(windowStart-start, 0)
+			to := min(windowEnd-start, engineBlockSize)
+			appendFeature(featureForSpan(feature, from, to-from, engineBlockSize), engineBlockSize)
+		}
+	}
+	if !slices.ContainsFunc(canonical, func(feature *kvblock.BlockExtraFeatures) bool { return feature != nil }) {
+		return nil
+	}
+	return canonical
+}
+
+func largeResidualSnapshots(
+	head residual, tokens []uint32, pageHashes []uint64, engineKeys []kvblock.BlockHash, modelSeed uint64,
+	features []*kvblock.BlockExtraFeatures, requestKeys []kvblock.BlockHash,
+	engineBlockSize, canonicalBlockSize int,
+) ([]residual, []anchorDependency, error) {
+	if engineBlockSize <= canonicalBlockSize || engineBlockSize%canonicalBlockSize == 0 {
+		return nil, nil, fmt.Errorf("large residual snapshots require a non-aligned engine block size")
+	}
+	if len(tokens) != engineBlockSize*len(engineKeys) {
+		return nil, nil, fmt.Errorf("token span %d does not match %d engine blocks of size %d",
+			len(tokens), len(engineKeys), engineBlockSize)
+	}
+	if len(requestKeys) != (len(head.tokens)+len(tokens))/canonicalBlockSize {
+		return nil, nil, fmt.Errorf("request key count %d does not match token span %d at canonical block size %d",
+			len(requestKeys), len(head.tokens)+len(tokens), canonicalBlockSize)
+	}
+
+	snapshots := make([]residual, len(engineKeys))
+	for i := range engineKeys {
+		end := (i + 1) * engineBlockSize
+		total := len(head.tokens) + end
+		completed := total / canonicalBlockSize
+		remainder := total % canonicalBlockSize
+		snapshot := residual{key: head.key}
+		if completed > 0 {
+			snapshot.key = requestKeys[completed-1]
+		}
+		if remainder > 0 {
+			snapshot.tokens = slices.Clone(tokens[end-remainder : end])
+			snapshot.pageHashes = slices.Clone(pageHashes[i : i+1])
+			if i < len(features) && features[i] != nil {
+				feature := featureForSpan(features[i], engineBlockSize-remainder, remainder, engineBlockSize)
+				snapshot.features = cloneFeatures([]*kvblock.BlockExtraFeatures{feature})
+			}
+		}
+		snapshots[i] = snapshot
+	}
+
+	var dependencies []anchorDependency
+	if len(head.tokens) > 0 && len(head.pageHashes) > 0 && len(requestKeys) > 0 {
+		dependencies = append(dependencies, anchorDependency{
+			requestKey: requestKeys[0],
+			sourceKeys: anchorSourceKeys(modelSeed, head.pageHashes),
+			ownerKeys:  slices.Clone(engineKeys[:1]),
+		})
+	}
+	for i := 0; i+1 < len(snapshots); i++ {
+		before := len(head.tokens) + (i+1)*engineBlockSize
+		completed := before / canonicalBlockSize
+		if before%canonicalBlockSize == 0 || completed >= len(requestKeys) {
+			continue
+		}
+		dependencies = append(dependencies, anchorDependency{
+			requestKey: requestKeys[completed],
+			sourceKeys: anchorSourceKeys(modelSeed, snapshots[i].pageHashes),
+			ownerKeys:  slices.Clone(engineKeys[i+1 : i+2]),
+		})
+	}
+	return snapshots, dependencies, nil
+}
+
 // engineTypeOrDefault resolves the configured engine type the way NewAdapter
 // does, so the metric label names the adapter that actually decoded the batch.
 func engineTypeOrDefault(engineType string) string {
@@ -1102,8 +1245,8 @@ func eventBatchTime(timestamp float64) (time.Time, bool) {
 	return time.Unix(int64(sec), int64(frac*float64(time.Second))), true
 }
 
-// anchoredStore indexes a store whose engine blocks are smaller than the
-// canonical block and divide it evenly. The parent may end mid canonical block:
+// anchoredStore indexes a store whose token geometry needs residual anchors.
+// The parent may end mid canonical block:
 // the tokens since the last canonical boundary are prepended to the event's
 // tokens, so the request keys stay aligned with the keys a request produces.
 // Every engine block of the event is recorded as an anchor for later stores.
@@ -1115,6 +1258,7 @@ func (p *Pool) anchoredStore(
 	podIdentifier := scope.podIdentifier
 	canonical := p.tokenProcessor.BlockSize()
 	size := engineBlockSize(ev)
+	large := misalignedLargeStore(ev, canonical)
 
 	var features []*kvblock.BlockExtraFeatures
 	switch {
@@ -1151,13 +1295,16 @@ func (p *Pool) anchoredStore(
 		var resolved bool
 		head, resolved = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
 		if !resolved {
-			metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+			reason := reasonUnresolvedSubCanonicalParent
+			if large {
+				reason = reasonUnresolvedMisalignedParent
+			}
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
 			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 				"podIdentifier", podIdentifier,
 				"groupIdx", ev.GroupIdx,
 				"cacheKind", specKind,
-				"reason", reasonUnresolvedSubCanonicalParent,
+				"reason", reason,
 				"parentHash", ev.ParentHash,
 				"numTokens", len(ev.Tokens),
 				"numBlockHashes", len(ev.BlockHashes),
@@ -1170,7 +1317,9 @@ func (p *Pool) anchoredStore(
 	}
 
 	var extraFeatures []*kvblock.BlockExtraFeatures
-	if engineFeatures := joinFeatures(head.features, len(head.pageHashes), features, len(engineKeys)); engineFeatures != nil {
+	if large {
+		extraFeatures = realignLargeExtraFeatures(head, features, len(engineKeys), size, canonical)
+	} else if engineFeatures := joinFeatures(head.features, len(head.pageHashes), features, len(engineKeys)); engineFeatures != nil {
 		extraFeatures = realignExtraFeatures(engineFeatures, canonical, len(tokens))
 	}
 	requestKeys, err := p.tokenProcessor.TokensToKVBlockKeys(head.key, tokens, modelName, extraFeatures)
@@ -1180,27 +1329,52 @@ func (p *Pool) anchoredStore(
 		return
 	}
 
+	var snapshots []residual
+	var dependencies []anchorDependency
+	if large {
+		snapshots, dependencies, err = largeResidualSnapshots(
+			head, ev.Tokens, ev.BlockHashes, engineKeys, modelSeed, features, requestKeys, size, canonical)
+		if err != nil {
+			metrics.KVEventStoresSkipped.WithLabelValues(
+				cacheKindLabel(specKind), "invalid_engine_geometry").Inc()
+			debugLogger.Error(err, "Skipping KV cache store with invalid engine geometry",
+				"podIdentifier", podIdentifier, "event", ev)
+			return
+		}
+	}
+
 	if len(requestKeys) > 0 {
-		// The request key holding the residual takes fewer of the event's
-		// engine keys than the rest, so it is added on its own. Index.Add maps
-		// the remaining engine keys by their count ratio.
-		headKeys := 0
-		rest := requestKeys
-		if len(head.tokens) > 0 {
-			headKeys = (canonical - len(head.tokens)) / size
-			if err := p.indexFor(ctx).Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
+		if large {
+			geometry := kvblock.EngineGeometry{
+				BlockSize: size, CanonicalBlockSize: canonical, TokenOffset: len(head.tokens),
+			}
+			if err := p.indexFor(ctx).Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
 			}
-			rest = requestKeys[1:]
-		}
-		if len(rest) > 0 {
-			covered := engineKeys[headKeys : headKeys+len(rest)*canonical/size]
-			if err := p.indexFor(ctx).Add(ctx, covered, rest, podEntries); err != nil {
-				debugLogger.Error(err, "Failed to add event to index",
-					"podIdentifier", podIdentifier, "event", ev)
-				return
+		} else {
+			// The request key holding the residual takes fewer of the event's
+			// engine keys than the rest, so it is added on its own. Index.Add maps
+			// the remaining engine keys by their count ratio.
+			headKeys := 0
+			rest := requestKeys
+			if len(head.tokens) > 0 {
+				headKeys = (canonical - len(head.tokens)) / size
+				if err := p.indexFor(ctx).Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
+					debugLogger.Error(err, "Failed to add event to index",
+						"podIdentifier", podIdentifier, "event", ev)
+					return
+				}
+				rest = requestKeys[1:]
+			}
+			if len(rest) > 0 {
+				covered := engineKeys[headKeys : headKeys+len(rest)*canonical/size]
+				if err := p.indexFor(ctx).Add(ctx, covered, rest, podEntries); err != nil {
+					debugLogger.Error(err, "Failed to add event to index",
+						"podIdentifier", podIdentifier, "event", ev)
+					return
+				}
 			}
 		}
 		p.cacheFormats.Learn(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
@@ -1219,13 +1393,19 @@ func (p *Pool) anchoredStore(
 			p.groupCatalog.Learn(podIdentifier, kvblock.GroupID(*ev.GroupIdx), meta)
 		}
 	}
+	nodeTokens, nodeFeatures := ev.Tokens, features
+	if large {
+		nodeTokens, nodeFeatures = nil, nil
+	}
 	p.anchors.record(podIdentifier, modelSeed, engineKeys, &anchorNode{
-		tokens:     ev.Tokens,
-		blockSize:  size,
-		pageHashes: ev.BlockHashes,
-		features:   features,
-		head:       head,
-		keys:       requestKeys,
+		tokens:       nodeTokens,
+		blockSize:    size,
+		pageHashes:   ev.BlockHashes,
+		features:     nodeFeatures,
+		head:         cloneResidual(head),
+		keys:         requestKeys,
+		snapshots:    snapshots,
+		dependencies: dependencies,
 	}, canonical)
 	p.dedup.trackStore(scope, ev.BlockHashes)
 }
@@ -1495,9 +1675,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				continue
 			}
 
-			// Index.Add infers the engine->request mapping from the ratio of
-			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many), and
-			// needs the block sizes to place the canonical block boundaries.
+			// EngineGeometry lets Index.Add place request keys by token positions
+			// when engine and canonical block boundaries do not align.
 			engineKeys = coveredEngineKeys(ev, engineKeys, len(requestKeys), format.BlockSize)
 			geometry := kvblock.EngineGeometry{
 				BlockSize:          engineBlockSize(ev),
@@ -1557,8 +1736,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			hashesToEvict, released := p.dedup.filterRemove(removeScope, ev.BlockHashes, hasAnchors)
 			var dependents []kvblock.BlockHash
 			if hasAnchors {
-				dependents = p.anchors.remove(podIdentifier, modelSeed, released, hashesToEvict,
-					p.tokenProcessor.BlockSize())
+				dependents = p.anchors.remove(podIdentifier, modelSeed, released, hashesToEvict)
 			}
 
 			// Observe how many constituent block hashes were forwarded vs.
