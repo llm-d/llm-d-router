@@ -660,6 +660,20 @@ func (p *joiningPeer) Peers() []fwkdl.PeerMetadata {
 	return []fwkdl.PeerMetadata{p.peer}
 }
 
+// refreshCounter is a p2p-syncer that counts the publishes of every shard.
+type refreshCounter struct {
+	*p2p.P2PSyncer
+	refreshes atomic.Int64
+}
+
+func (s *refreshCounter) SetBatch(ctx context.Context, spec fwkdl.CrossReplicaSpec, ids []string, timeout time.Duration) map[string]error {
+	failures := s.P2PSyncer.SetBatch(ctx, spec, ids, timeout)
+	if len(ids) == stickytable.Shards {
+		s.refreshes.Add(1)
+	}
+	return failures
+}
+
 // With Ready-only peer discovery, a joining p2p replica cannot load the table
 // before it is Ready, so it can move sessions until it has.
 // It is why the chart sets includeNotReady for p2p.
@@ -670,14 +684,25 @@ func TestStickyP2PAReplicaListedOnlyOnceReadyCannotLoadBeforeIt(t *testing.T) {
 	syncerA.syncer.(fwkdl.PeerConsumer).SetPeerSource(joining)
 	config := stickyConfig()
 	config.RevisionGating.DisableCoordination = true
-	b := newStickyScreener(t, config, syncerB.syncer)
-	holdSessionsOn(t, syncerA.syncer, b)
+	countA := &refreshCounter{P2PSyncer: syncerA.syncer.(*p2p.P2PSyncer)}
+	countB := &refreshCounter{P2PSyncer: syncerB.syncer.(*p2p.P2PSyncer)}
+	b := newStickyScreener(t, config, countB)
+	holdSessionsOn(t, countA, b)
 	setRevisionPods(t, b, "v1", 1, 1, true)
 	setRevisionPods(t, b, "v2", 3, 3, true)
 
-	require.Error(t, b.CheckReady())
-	// A replica the peer lists loads within three refreshes.
-	time.Sleep(3 * stickytable.DefaultRefreshInterval)
+	// b starts as startSticky starts it, with its load bound out of reach, so a
+	// slow runner cannot cross the bound.
+	b.stickyOnce.Do(func() {
+		b.stickyStartedAt = time.Now().Add(time.Hour)
+		b.stickySyncer = countB
+		go b.publishSticky(t.Context(), countB)
+	})
+	// b loads at its third refresh at the latest once a sends it a refresh.
+	refreshesA := countA.refreshes.Load()
+	require.Eventually(t, func() bool {
+		return countB.refreshes.Load() >= 4 && countA.refreshes.Load() >= refreshesA+4
+	}, 30*time.Second, 20*time.Millisecond, "the replicas did not publish")
 	require.Error(t, b.CheckReady(), "b loaded the table from a peer that does not list it")
 	pool := candidatePool(1, 1)
 	moved := 0
