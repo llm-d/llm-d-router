@@ -15,8 +15,8 @@ clientHTTPAdditionalPaths: []
 
 # Shared HMAC-SHA256 secret for Coordinator calls. secretName names an existing
 # Secret in the release namespace whose key "secret" holds the keys, one per
-# line. The chart mounts it into the EPP and, in the standalone chart with
-# router.coordinator.enabled, into the Coordinator: the Coordinator signs the
+# line. The chart mounts it into the EPP and, with router.coordinator.enabled,
+# into the Coordinator: the Coordinator signs the
 # requests it sends through the gateway, and an EPP that runs a built-in config
 # keeps the router-owned body fields of a signed request. With router.epp.pluginsConfig or
 # router.epp.pluginsCustomConfig, set requestHandler.trustedCallerAuth.secretFile
@@ -501,13 +501,13 @@ latencyPredictor:
     LATENCY_MAX_CONCURRENT_DISPATCHES: "36"
     LATENCY_COALESCE_WINDOW_MS: "1"
 
-# Coordinator for disaggregated serving (cmd/coordinator), rendered by the standalone chart. The
-# coordinator splits each client request into calls (for example prefill, then decode with the
-# prefill's KV transfer parameters) and sends every call back through the proxy of the release, which
-# picks the call's endpoint with an EPP.
+# Coordinator for disaggregated serving (cmd/coordinator). The coordinator splits each client request
+# into calls (for example prefill, then decode with the prefill's KV transfer parameters) and sends
+# every call to gateway.address of its config, where an EPP picks the endpoint of the call: the proxy
+# of the release in the standalone chart, the Gateway in the gateway chart.
 #
 # Each EPP that takes the calls must keep the body fields the coordinator writes: set router.callerAuth.secretName, or
-# bodyFieldsSanitizationPolicy trustCaller when only the coordinator pods can reach the gateway port.
+# bodyFieldsSanitizationPolicy trustCaller when only the coordinator pods can send a call to the EPP.
 # The chart fails to render when the EPP drops them.
 coordinator:
   enabled: false
@@ -525,8 +525,8 @@ coordinator:
   # Prometheus /metrics port. The chart sets server.metrics_port from it. 0 serves no metrics.
   metricsPort: 9090
   # Serve the inference listener over TLS (the coordinator's default). The chart sets
-  # server.secure_serving from it; the proxy then connects with TLS and does not verify the
-  # certificate, and the probes use HTTPS.
+  # server.secure_serving from it, and the probes use HTTPS. The standalone proxy connects with TLS and
+  # does not verify the certificate. The gateway chart sets false.
   secureServing: true
 
   # Which EPP takes a call:
@@ -601,9 +601,10 @@ coordinator:
 
   # The coordinator config (coordinator.yaml), rendered as YAML. See config/coordinator/coordinator.yaml
   # for every key. server.listen_addr, server.metrics_port and server.secure_serving come from the
-  # values above; gateway.address defaults to this release's proxy, port gatewayPort,
-  # gateway.auth_secret_file to the router.callerAuth Secret when one is set, and params.address of a
-  # render step to the render Service when renderService.enabled is true.
+  # values above, gateway.auth_secret_file defaults to the router.callerAuth Secret when one is set, and
+  # params.address of a render step defaults to the render Service when renderService.enabled is true.
+  # gateway.address defaults to this release's proxy, port gatewayPort, in the standalone chart. The
+  # gateway chart requires it.
   config:
     pipeline:
       kv_connector: kv-nixl
@@ -627,8 +628,8 @@ coordinator:
   # server.drain_timeout and server.shutdown_timeout.
   terminationGracePeriodSeconds: 70
   # Container lifecycle, rendered verbatim. Unset renders a preStop sleep of 15 seconds on
-  # Kubernetes >= 1.30, so the proxy's DNS view of the coordinator Service (refreshed every second,
-  # 5 s record TTL) drops a terminating pod before it stops taking requests. {} renders none.
+  # Kubernetes >= 1.30, so the proxy (DNS refreshed every second, 5 s record TTL) or the Gateway drops a
+  # terminating pod before it stops taking requests. {} renders none.
   # lifecycle: {}
 
   # As router.proxy.deploymentStrategy and router.proxy.minReadySeconds.

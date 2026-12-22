@@ -81,7 +81,9 @@ routes and local EPP responders can answer requests without passthrough.
 
 To forward a custom client path, add the exact path to the Coordinator's
 `server.http_allowed_paths` and the EPP's `requestHandler.httpAllowedPaths`
-on the components that receive it. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
+on the components that receive it. Engine paths outside the built-in list,
+such as `/tokenize`, `/detokenize`, `/v2/embed` and `/invocations`, need the
+same configuration. See [chart configuration](../config/charts/README.md#client-facing-http-paths)
 for the generated routes.
 
 ## Path forms
@@ -167,7 +169,7 @@ table.
 | GET, HEAD | `/health` | answered; passthrough when `--health-path` is set to another path, which the sidecar answers instead | passthrough | terminates |
 | any | `/healthz`, `/readyz` | passthrough | answered for GET; 405 for other methods | no route |
 | GET, DELETE | `/v1/requests/{id}` | passthrough | answered by the `async-broker` step when enabled, which answers other methods with 405; otherwise passthrough | no route |
-| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings` | passthrough | passthrough | no route |
+| any method chi recognizes | `/v1/files`, `/v1/files/{id}`, `/v1/files/{id}/content`, `/v1/embeddings`, `/rerank`, `/v1/rerank`, `/v2/rerank`, `/score`, `/v1/score`, `/pooling`, `/classify`, `/v1/classify` | passthrough | passthrough | no route |
 | GET | `/v1/videos/{id}`, `/v1/videos/{id}/content` | passthrough | passthrough | no route |
 | any method chi recognizes | unregistered HTTP paths outside the client list | passthrough | 403 | no route |
 

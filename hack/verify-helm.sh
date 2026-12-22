@@ -89,6 +89,10 @@ test_cases_llm_d_router_gateway["basic"]="--set router.modelServers.matchLabels.
 test_cases_llm_d_router_gateway["active-active-redis"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.replicas=3"
 test_cases_llm_d_router_gateway["active-active-redis-hpa"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2"
 test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 --set router.modelServers.matchLabels.app=llm-instance-gateway"
+# The values that each coordinator render of the gateway chart needs.
+coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
+test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
+test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
 test_cases_llm_d_router_gateway["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=grpc --set router.modelServers.matchLabels.app=llm-instance-gateway"
 test_cases_llm_d_router_gateway["vllm-grpc-override-gke"]="--set provider.name=gke --set router.modelServers.type=vllm --set router.modelServers.protocol=GRPC --set router.modelServers.grpcServiceName=vllm.grpc.engine.VllmEngine --set router.epp.parsers[0]=vllmgrpc-parser --set router.modelServers.matchLabels.app=llm-instance-gateway"
@@ -158,6 +162,41 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       echo "Validation failed: default vLLM gRPC HealthCheckPolicy did not omit grpcServiceName for test: ${key}"
       exit 1
     fi
+  fi
+
+  if [ "${key}" == "coordinator" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+    # The Service has a cluster IP, because it is a route backend, and the coordinator serves plaintext HTTP/2 to the Gateway, which gRPC calls need.
+    if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | (.spec | has("clusterIP") | tostring) + " " + .spec.ports[0].name + " " + .spec.ports[0].appProtocol' "${epp_yaml}")" != "false http kubernetes.io/h2c" ] \
+      || ! grep -q "address: http://my-gateway$" "${epp_yaml}" || ! grep -q "secure_serving: false" "${epp_yaml}" \
+      || ! grep -q "auth_secret_file: /etc/llm-d/caller-auth/secret" "${epp_yaml}"; then
+      echo "Validation failed: the coordinator Service or config does not fit a Gateway for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-gke" ]; then
+    route_yaml="${output_dir}/llm-d-router-gateway/templates/httproute.yaml"
+    # The client route goes to the coordinator, and each call of the coordinator goes to the pool. Each match keeps the header matches of the user, if any.
+    user_header=""
+    if [ "${key}" == "coordinator" ]; then
+      user_header="x-my-route=blue"
+    fi
+    route_backends=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + " " + .spec.rules[0].backendRefs[0].kind + "/" + .spec.rules[0].backendRefs[0].name + ":" + (.spec.rules[0].backendRefs[0].port // "" | tostring) + " " + ([.spec.rules[0].matches[] | (.headers // []) | map(.name + "=" + .value) | join("&")] | unique | join(","))' "${route_yaml}" | LC_ALL=C sort)
+    if [ "${route_backends}" != "release-name Service/release-name-coordinator:8081 ${user_header}
+release-name-decode InferencePool/release-name: x-llm-d-epp-profile=decode${user_header:+&${user_header}}
+release-name-encode InferencePool/release-name: x-llm-d-epp-profile=encode${user_header:+&${user_header}}
+release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${user_header:+&${user_header}}" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .spec.rules[0].matches | map(.path.type + .path.value) | join(",")' "${route_yaml}" | sort -u | wc -l)" != "1" ]; then
+      echo "Validation failed: the HTTPRoutes of the coordinator are wrong for test: ${key}:"
+      echo "${route_backends}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-gke" ] && grep -q "timeouts:" "${output_dir}/llm-d-router-gateway/templates/httproute.yaml"; then
+    echo "Validation failed: a GKE HTTPRoute has timeouts for test: ${key}"
+    exit 1
   fi
 
   if [ "${key}" == "vllm-grpc-override-gke" ]; then
@@ -479,7 +518,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[-1].route.cluster' <<<"${envoy_config}")" != "coordinator" ] \
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .address.socket_address.port_value' <<<"${envoy_config}")" != "8082" ] \
       || [ "$("${YQ}" '.static_resources.clusters[] | select(.name == "coordinator") | (.typed_extension_protocol_options[].explicit_http_config | has("http2_protocol_options") | tostring) + " " + (.transport_socket.typed_config.common_tls_context.alpn_protocols | join(","))' <<<"${envoy_config}")" != "true h2" ] \
-      || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.ports | map(.name) | join(",")' "${epp_yaml}")" != "https,metrics" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.clusterIP + " " + (.spec.ports | map(.name) | join(","))' "${epp_yaml}")" != "None https,metrics" ] \
       || [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-proxy") | .spec.ports[] | select(.name == "gateway") | .port' "${epp_yaml}")" != "8082" ]; then
       echo "Validation failed: coordinator proxy listeners, coordinator cluster or gateway address not rendered for test: ${key}"
       exit 1
@@ -1009,9 +1048,57 @@ if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "coordinator
   echo "the render Service ignored its values, or the chart replaced the address of the render step"
   exit 1
 fi
-# The gateway chart has no proxy for the coordinator's calls.
-expect_reject llm-d-router-gateway 'router.coordinator.enabled is supported only in the llm-d-router-standalone chart' \
-  ${coordinator_base_flags}
+# The gateway chart needs the address of the Gateway, and a pool that does not skip the EPP.
+expect_reject llm-d-router-gateway 'router.coordinator.config.gateway.address is required in the llm-d-router-gateway chart' \
+  ${coordinator_gateway_flags} --set router.coordinator.config.gateway.address=
+expect_reject llm-d-router-gateway 'router.inferencePool.failureMode must be FailClose when .Values.router.coordinator.enabled' \
+  ${coordinator_gateway_flags} --set router.inferencePool.failureMode=FailOpen
+# The chart does not see the failure mode of a pool that it does not create.
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set router.inferencePool.create=false --set router.inferencePool.failureMode=FailOpen > /dev/null || exit 1
+# Clients and the coordinator share the listener of the Gateway, so the EPP must verify the coordinator.
+for policy in null trustCaller; do
+  expect_reject llm-d-router-gateway 'requires caller authentication in the llm-d-router-gateway chart' \
+    ${coordinator_gateway_flags} --set router.callerAuth.secretName= --set "router.epp.bodyFieldsSanitizationPolicy=${policy}"
+done
+expect_reject llm-d-router-gateway 'router.coordinator.secureServing must be false in the llm-d-router-gateway chart' \
+  ${coordinator_gateway_flags} --set router.coordinator.secureServing=true
+expect_reject llm-d-router-gateway 'router.coordinator.roles.prefill is not enabled' \
+  ${coordinator_gateway_flags} --set router.coordinator.roles.prefill.enabled=false
+# The proxy settings do not apply: the ports of the standalone proxy are free in this chart, and the chart does not check the other values.
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set router.coordinator.gatewayPort=0 --set 'router.proxy.extraRoutes[0].route.cluster=original_destination_cluster' > /dev/null || exit 1
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set router.coordinator.gatewayPort=8081 --set 'router.extraServicePorts[0].name=gateway' \
+  --set 'router.extraServicePorts[0].port=8081' > /dev/null || exit 1
+# A call with a profile that has no route would go back to the coordinator, so each omni-stage profile has a route.
+output=$("${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  --set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=thinker' \
+  --set 'router.coordinator.config.pipeline.steps[1].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[1].params.profile=decode') || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation coordinator-validation-decode coordinator-validation-encode coordinator-validation-prefill coordinator-validation-thinker " ]; then
+  echo "The gateway chart did not render one HTTPRoute for each profile of the coordinator's calls"
+  exit 1
+fi
+# An omni-stage call uses the path /v1/run, which the routes and the EPP must accept.
+if [ "$("${YQ}" -N 'select(.kind == "HTTPRoute" and .metadata.name == "*-thinker") | .spec.rules[0].matches[] | select(.path.value == "/v1/run") | .path.type + " " + .headers[0].value' <<<"${output}")" != "Exact thinker" ] \
+  || [ "$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "*-epp") | .data["default-plugins.yaml"]' <<<"${output}" | "${YQ}" '.requestHandler.httpAllowedPaths | join(",")')" != "/v1/run" ]; then
+  echo "The gateway chart did not add the path of the omni-stage calls to the routes and the EPP config"
+  exit 1
+fi
+omni_stage_flags=(--set 'router.coordinator.config.pipeline.steps[0].type=omni-stage' --set 'router.coordinator.config.pipeline.steps[0].params.profile=decode')
+output=$(render_coordinator "${omni_stage_flags[@]}") || exit 1
+if ! grep -Fq '|/v1/run|' <<<"${output}"; then
+  echo "The standalone chart did not add the path of the omni-stage calls to the proxy routes"
+  exit 1
+fi
+custom_epp_flags=(--set router.epp.pluginsConfig.apiVersion=llm-d.ai/v1 --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+  --set router.epp.pluginsConfig.requestHandler.trustedCallerAuth.secretFile=/etc/llm-d/caller-auth/secret)
+expect_reject llm-d-router-gateway 'add /v1/run to requestHandler.httpAllowedPaths' \
+  ${coordinator_gateway_flags} "${omni_stage_flags[@]}" "${custom_epp_flags[@]}"
+"${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" ${coordinator_gateway_flags} \
+  "${omni_stage_flags[@]}" "${custom_epp_flags[@]}" --set 'router.epp.pluginsConfig.requestHandler.httpAllowedPaths[0]=/v1/run' > /dev/null || exit 1
+expect_reject llm-d-router-gateway 'is not a valid HTTPRoute name' \
+  ${coordinator_gateway_flags} "${omni_stage_flags[@]}" --set 'router.coordinator.config.pipeline.steps[0].params.profile=Thinker_1'
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   expect_reject "${chart}" 'router.coordinator.enabled must be a boolean' \
     --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false \
@@ -2333,7 +2420,7 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
       fi
       client_regex=$("${YQ}" -N "${client_envoy_expr} | .[0].match.safe_regex.regex" "${client_output}") || exit 1
       if ! CLIENT_REGEX="${client_regex}" EXTENDED="${extended}" "${YQ}" -ne '
-        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content"]
+        (["/v1/chat/completions", "/v1/systemone", "/v1/messages/render", "/v1/videos/job", "/v1/videos/job/content", "/v1/rerank", "/score"]
          | all_c(test(strenv(CLIENT_REGEX))))
         and (["/pause_generation", "/v1/load_lora_adapter", "/health_generate", "/metrics", "/v1/videos/job/other",
               "/v1/exampleXextension", "/vllm.grpc.engine.VllmEngine/Embed", "/grpc.health.v1.Health/Watch"]
@@ -2347,6 +2434,7 @@ for mode in gateway agentgateway envoy-sidecar envoy-service; do
     elif ! EXTENDED="${extended}" "${YQ}" -e "${client_expr}"'
       | (any_c(. == "/v1/chat/completions") and any_c(. == "/v1/systemone")
         and any_c(. == "/v1/messages/render") and any_c(. == "/v1/models")
+        and any_c(. == "/v1/rerank") and any_c(. == "/score")
         and (any_c(. == "/" or . == "/v1" or . == "/health_generate" or . == "/v1/load_lora_adapter"
           or . == "/pause_generation" or . == "/metrics" or . == "/vllm.grpc.engine.VllmEngine/Embed"
           or . == "/grpc.health.v1.Health/Watch") | not)

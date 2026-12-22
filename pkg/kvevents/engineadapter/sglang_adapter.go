@@ -78,7 +78,7 @@ func NewSGLangAdapter() *SGLangAdapter {
 }
 
 func init() {
-	Register(EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
+	Register(kvevents.EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
 }
 
 // ShardingKey extracts the pod-id segment from a SGLang raw message topic.
