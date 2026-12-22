@@ -1099,16 +1099,24 @@ The coordinator replica count. dig keeps an explicit 0.
 {{- end -}}
 
 {{/*
-The enabled coordinator roles in pipeline order, as a YAML list of names. A role is enabled unless its
-enabled value is false.
+The enabled coordinator roles in pipeline order, as a YAML list of names. An unset or null
+enabled value is false for encode and true for prefill and decode.
 */}}
 {{- define "llm-d-router.coordinator.roleNames" -}}
 {{- $roles := (.Values.router.coordinator | default dict).roles | default dict -}}
 {{- $out := list -}}
 {{- range $name := list "encode" "prefill" "decode" -}}
   {{- $role := index $roles $name -}}
-  {{- if and (kindIs "map" $role) (ne (toString $role.enabled) "false") -}}
-    {{- $out = append $out $name -}}
+  {{- if kindIs "map" $role -}}
+    {{- $enabled := $role.enabled -}}
+    {{- if kindIs "invalid" $enabled -}}
+      {{- $enabled = ne $name "encode" -}}
+    {{- else if not (kindIs "bool" $enabled) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s.enabled must be a boolean, got %T" $name $enabled) -}}
+    {{- end -}}
+    {{- if $enabled -}}
+      {{- $out = append $out $name -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- toYaml $out -}}

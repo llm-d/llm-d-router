@@ -810,6 +810,17 @@ verify_coordinator_validation_failure "the built-in role config without experime
   --set router.epp.flags.allow-experimental-plugins=false
 verify_coordinator_validation_failure "a role that does not exist" --set router.coordinator.roles.render.enabled=true
 verify_coordinator_validation_failure "a disabled decode role" --set router.coordinator.roles.decode.enabled=false
+for role in encode prefill decode; do
+  expect_reject llm-d-router-standalone "router.coordinator.roles.${role}.enabled must be a boolean" \
+    ${coordinator_base_flags} --set-string "router.coordinator.roles.${role}.enabled=false"
+done
+# A null encode.enabled keeps the default, so the EPP config has no encode profile.
+if ! output=$("${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    ${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.roles.encode.enabled=null) \
+  || ! grep -q -- "- name: decode$" <<<"${output}" || grep -q -- "- name: encode$" <<<"${output}"; then
+  echo "router.coordinator.roles.encode.enabled=null did not keep the encode role disabled"
+  exit 1
+fi
 verify_coordinator_validation_failure "a role plugin without a type" \
   --set router.coordinator.roles.decode.plugins.my-scorer.parameters.threshold=1
 verify_coordinator_validation_failure "one plugin name with two definitions" \
