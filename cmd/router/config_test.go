@@ -37,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
 
 const mib = 1 << 20
@@ -273,6 +274,31 @@ func TestLoadConfig_Errors(t *testing.T) {
 			want: "backend.ca_cert_path",
 		},
 		{
+			name: "client_cert_without_key",
+			body: "backend:\n  scheme: https\n  client_cert_path: /etc/router/tls.crt\n" + eppBlock,
+			want: "backend.client_cert_path and backend.client_key_path must be set together",
+		},
+		{
+			name: "client_key_without_cert",
+			body: "backend:\n  scheme: https\n  client_key_path: /etc/router/tls.key\n" + eppBlock,
+			want: "backend.client_cert_path and backend.client_key_path must be set together",
+		},
+		{
+			name: "client_cert_without_https",
+			body: "backend:\n  client_cert_path: /etc/router/tls.crt\n  client_key_path: /etc/router/tls.key\n" + eppBlock,
+			want: `backend.client_cert_path requires backend.scheme "https"`,
+		},
+		{
+			name: "backend_tls_min_version_below_tls12",
+			body: "backend:\n  scheme: https\n  tls_min_version: VersionTLS11\n" + eppBlock,
+			want: "backend.tls_min_version",
+		},
+		{
+			name: "tls_min_version_without_https",
+			body: "backend:\n  tls_min_version: VersionTLS13\n" + eppBlock,
+			want: `backend.tls_min_version requires backend.scheme "https"`,
+		},
+		{
 			name: "metrics_bind_address_with_port",
 			body: "server:\n  metrics_bind_address: 0.0.0.0:9090\n" + eppBlock,
 			want: "server.metrics_bind_address",
@@ -323,6 +349,47 @@ var untrustedCA = sync.OnceValues(func() ([]byte, error) {
 	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 })
 
+// clientCert is a self-signed client certificate and its key, in PEM.
+type clientCert struct{ cert, key []byte }
+
+func newClientCert(commonName string) (clientCert, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return clientCert{}, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return clientCert{}, err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return clientCert{}, err
+	}
+	return clientCert{
+		cert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		key:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	}, nil
+}
+
+var (
+	clientCertV1 = sync.OnceValues(func() (clientCert, error) { return newClientCert("client-v1") })
+	clientCertV2 = sync.OnceValues(func() (clientCert, error) { return newClientCert("client-v2") })
+)
+
+func writeClientCert(t *testing.T, c clientCert, certPath, keyPath string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(certPath, c.cert, 0o600))
+	require.NoError(t, os.WriteFile(keyPath, c.key, 0o600))
+}
+
 func writePEM(t *testing.T, der []byte) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ca.pem")
@@ -331,7 +398,9 @@ func writePEM(t *testing.T, der []byte) string {
 }
 
 func TestPodTransport_HTTPS(t *testing.T) {
-	pod := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	pod := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	pod.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	pod.StartTLS()
 	t.Cleanup(pod.Close)
 	podCA := writePEM(t, pod.Certificate().Raw)
 	otherDER, err := untrustedCA()
@@ -339,7 +408,7 @@ func TestPodTransport_HTTPS(t *testing.T) {
 	otherCA := writePEM(t, otherDER)
 	call := func(t *testing.T, b backendConfig) error {
 		t.Helper()
-		rt, err := b.podTransport()
+		rt, _, err := b.podTransport()
 		require.NoError(t, err)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, pod.URL, nil)
 		require.NoError(t, err)
@@ -374,11 +443,26 @@ func TestPodTransport_HTTPS(t *testing.T) {
 			require.ErrorAs(t, call(t, tc.backend), &verifyErr)
 		})
 	}
+
+	// The pod accepts TLS 1.2 at most. crypto/tls exports no type for the
+	// alert the pod sends back.
+	require.ErrorContains(t, call(t, backendConfig{Scheme: "https", InsecureSkipVerify: true, TLSMinVersion: "VersionTLS13"}), "protocol version not supported")
 }
 
-func TestPodTransport_InvalidCACert(t *testing.T) {
+func TestPodTransport_InvalidTLSFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bad.pem")
 	require.NoError(t, os.WriteFile(path, []byte("not a certificate"), 0o600))
-	_, err := backendConfig{Scheme: "https", CACertPath: path}.podTransport()
-	require.ErrorContains(t, err, "no valid CA certificates")
+	for _, tc := range []struct {
+		name    string
+		backend backendConfig
+		want    error
+	}{
+		{name: "invalid_ca_cert", backend: backendConfig{Scheme: "https", CACertPath: path}, want: sourcehttp.ErrNoValidCACerts},
+		{name: "invalid_client_cert", backend: backendConfig{Scheme: "https", ClientCertPath: path, ClientKeyPath: path}, want: sourcehttp.ErrLoadClientCert},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := tc.backend.podTransport()
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }

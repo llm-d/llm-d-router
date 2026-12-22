@@ -141,6 +141,8 @@ type TLSOptions struct {
 	// Both must be set together. Paths must be absolute.
 	ClientCertPath string
 	ClientKeyPath  string
+	// MinVersion is the minimum TLS version. A value below TLS 1.2 uses TLS 1.2.
+	MinVersion uint16
 }
 
 // Option configures optional behaviour on an HTTPDataSource.
@@ -377,23 +379,17 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if scheme == "https" || cfg.proxyURL != nil {
 		// baseTransport is shared by every source; a source that changes it gets a copy.
 		transport := baseTransport.Clone()
-		if scheme == "https" {
-			tlsCfg, cw, err := tlsClientConfig(tlsOpts)
-			if err != nil {
-				return nil, err
-			}
-			transport.TLSClientConfig = tlsCfg
-			watcher = cw
-		}
 		if cfg.proxyURL != nil {
 			transport.Proxy = http.ProxyURL(cfg.proxyURL)
 		}
 		cl.Transport = transport
-		if watcher != nil {
-			rt := &rotatingTransport{}
-			rt.current.Store(transport)
-			watcher.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+		if scheme == "https" {
+			rt, cw, err := TLSTransport(transport, tlsOpts)
+			if err != nil {
+				return nil, err
+			}
 			cl.Transport = rt
+			watcher = cw
 		}
 	}
 	return &HTTPDataSource[T]{
@@ -469,6 +465,25 @@ func parsePath(path string) (*url.URL, error) {
 	return target, nil
 }
 
+// TLSTransport sets the TLS client config of t from opts. With a client
+// certificate it returns, instead of t, a transport that replaces t when the
+// certificate rotates, and the watcher that serves the certificate. Rotations
+// on disk are read only while the watcher's Start runs.
+func TLSTransport(t *http.Transport, opts TLSOptions) (http.RoundTripper, *certwatcher.CertWatcher, error) {
+	tlsCfg, cw, err := tlsClientConfig(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.TLSClientConfig = tlsCfg
+	if cw == nil {
+		return t, nil, nil
+	}
+	rt := &rotatingTransport{}
+	rt.current.Store(t)
+	cw.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+	return rt, cw, nil
+}
+
 // rotatingTransport delegates to a transport that is replaced whenever the client
 // certificate rotates, so keep-alive connections handshaken with the previous
 // certificate are not reused. Connections in flight at rotation finish on the old
@@ -532,7 +547,11 @@ func caCertPool(path string) (*x509.CertPool, error) {
 // client certificate is served from the returned watcher so rotations on disk are
 // picked up once it is started; the CA pool is loaded once.
 func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, error) {
-	cfg := &tls.Config{InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
+	// MinVersion is a literal so gosec/CodeQL can resolve it statically.
+	if opts.MinVersion > tls.VersionTLS12 {
+		cfg.MinVersion = opts.MinVersion
+	}
 	if opts.CACertPath != "" {
 		pool, err := caCertPool(opts.CACertPath)
 		if err != nil {
