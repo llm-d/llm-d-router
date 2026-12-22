@@ -1173,6 +1173,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.healthCheckUnhealthyThreshold` | Failed probes required before Envoy marks an EPP endpoint unhealthy. | `2` |
 | `router.proxy.healthCheckHealthyThreshold` | Passing probes required before Envoy marks an EPP endpoint healthy. | `1` |
 | `router.proxy.healthCheckNoTrafficInterval` | Probe interval while the `ext_proc` cluster has not carried traffic (such as after an EPP pod starts). Empty uses `healthCheckInterval`. | `"1s"` |
+| `router.proxy.healthCheckUnhealthyInterval` | Envoy probe interval for unhealthy EPP endpoints after the `ext_proc` cluster has carried traffic. Empty uses `healthCheckInterval`. | `""` |
 | `router.proxy.tracing.enabled` | Enable OpenTelemetry tracing in Envoy. Envoy creates a span per request on the main listener and propagates the trace context on the ext_proc gRPC stream to EPP, so EPP spans (`router.tracing.enabled`) join the request trace. Applies to `proxyType=envoy` only. | `false` |
 | `router.proxy.tracing.collectorEndpoint` | OTLP gRPC collector endpoint (`host:port`, scheme optional, port defaults to `4317`) for Envoy spans. Falls back to `router.tracing.otelExporterEndpoint` when empty. | `""` |
 | `router.proxy.tracing.serviceName` | `service.name` reported on Envoy spans. | `envoy-proxy` |

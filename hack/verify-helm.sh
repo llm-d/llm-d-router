@@ -1819,6 +1819,27 @@ for ordinal in 2 3; do
   fi
 done
 
+echo "Verifying Envoy ext_proc health check intervals..."
+while IFS='|' read -r hc_case hc_flags expected; do
+  read -r -a hc_args <<<"${hc_flags}"
+  hc_output="${TEMP_DIR}/envoy-intervals-${hc_case}.yaml"
+  "${HELM}" "${standby_args[@]}" "${hc_args[@]}" > "${hc_output}" || exit 1
+  got=$("${YQ}" -N 'select(.kind == "ConfigMap" and (.data | has("envoy.yaml")))
+    | .data."envoy.yaml" | from_yaml
+    | .static_resources.clusters[] | select(.name == "ext_proc")
+    | .health_checks[0] | .interval + ":" + (.unhealthy_interval // "null") + ":" + .no_traffic_interval' "${hc_output}") || exit 1
+  if [ "${got}" != "${expected}" ]; then
+    echo "Envoy interval:unhealthy_interval:no_traffic_interval for ${hc_case}: got ${got}, want ${expected}"
+    exit 1
+  fi
+done <<'EOF_HC_INTERVALS'
+default||5s:5s:1s
+override|--set router.proxy.healthCheckUnhealthyInterval=2s|5s:2s:1s
+inherited|--set router.proxy.healthCheckInterval=10s|10s:10s:1s
+empty|--set router.proxy.healthCheckInterval=8s,router.proxy.healthCheckUnhealthyInterval=|8s:8s:1s
+independent|--set router.proxy.healthCheckInterval=7s,router.proxy.healthCheckUnhealthyInterval=1s,router.proxy.healthCheckNoTrafficInterval=3s|7s:1s:3s
+EOF_HC_INTERVALS
+
 echo "Verifying Envoy health-checks the EPP gRPC health port only where ext_proc resolves to EPP pods..."
 # name | extra helm flags | health_check_config count | health port | plaintext health transport_socket_match_criteria | EPP --drain-timeout value or absent
 while IFS='|' read -r hc_case hc_flags hc_count hc_port hc_tls hc_drain; do
