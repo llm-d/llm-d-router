@@ -44,9 +44,8 @@ func makeQueue(id string, length int, headEnqueue time.Time) *fwkfcmocks.MockFlo
 
 func makeInfo(id string, headEnqueue time.Time) (string, QueueInfo) {
 	return id, QueueInfo{
-		Queue:   makeQueue(id, 1, headEnqueue),
-		Metrics: &ProgramMetrics{},
-		Len:     1,
+		Queue: makeQueue(id, 1, headEnqueue),
+		Len:   1,
 	}
 }
 
@@ -118,7 +117,7 @@ func TestLAS_Pick_UsesDecayedService(t *testing.T) {
 func TestLAS_Pick_DoesNotCreateStateForEmptyEntries(t *testing.T) {
 	s := &LASStrategy{weightService: 1.0, weightHeadWait: 0.0}
 	queues := map[string]QueueInfo{
-		"ghost": {Queue: makeQueue("ghost", 0, time.Time{}), Metrics: &ProgramMetrics{}, Len: 0},
+		"ghost": {Queue: makeQueue("ghost", 0, time.Time{}), Len: 0},
 	}
 	s.Pick(0, queues)
 
@@ -133,7 +132,7 @@ func TestLAS_OnCompleted_AccumulatesWeightedCost(t *testing.T) {
 	resp.Usage.PromptTokens = 100
 	resp.Usage.CompletionTokens = 50
 
-	s.OnCompleted(nil, req, resp)
+	s.OnCompleted(req, resp)
 
 	// cost = 1*100 + 2*50 = 200
 	assert.Equal(t, 200.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
@@ -195,7 +194,7 @@ func TestLAS_OnCompleted_StreamedEventsFallback(t *testing.T) {
 			resp.Usage.PromptTokens = tc.promptTokens
 			resp.Usage.CompletionTokens = tc.completionTokens
 
-			s.OnCompleted(nil, req, resp)
+			s.OnCompleted(req, resp)
 
 			assert.Equal(t, tc.wantService, s.getOrCreateState("alpha").Service(time.Now(), 0))
 		})
@@ -229,7 +228,7 @@ func TestLAS_OnCompleted_TokenizedPromptFallback(t *testing.T) {
 			resp.Usage.PromptTokens = tc.prompt
 			resp.Usage.CompletionTokens = tc.completion
 
-			s.OnCompleted(nil, req, resp)
+			s.OnCompleted(req, resp)
 			assert.Equal(t, tc.want, s.getOrCreateState("alpha").Service(time.Now(), 0))
 		})
 	}
@@ -245,9 +244,9 @@ func TestLAS_OnCompleted_MissingUsageChargedLikeReportedUsage(t *testing.T) {
 		reported := &fwkrh.Response{EndOfStream: true}
 		reported.Usage.PromptTokens = promptTokens
 		reported.Usage.CompletionTokens = completionTokens
-		s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "honest", Body: tokenizedBody(promptTokens)}, reported)
+		s.OnCompleted(&fwksched.InferenceRequest{FairnessID: "honest", Body: tokenizedBody(promptTokens)}, reported)
 
-		s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "no-usage", Body: tokenizedBody(promptTokens)},
+		s.OnCompleted(&fwksched.InferenceRequest{FairnessID: "no-usage", Body: tokenizedBody(promptTokens)},
 			&fwkrh.Response{EndOfStream: true, StreamedEvents: completionTokens})
 	}
 
@@ -262,7 +261,7 @@ func TestLAS_Pick_DeprioritizesProgramAfterTruncatedStreamWithEvents(t *testing.
 
 	// alpha disconnects mid-stream after 500 streamed events (no Usage block);
 	// beta completes a small request with reported usage (10 prompt + 5 completion = 20 cost).
-	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "alpha"}, &fwkrh.Response{
+	s.OnCompleted(&fwksched.InferenceRequest{FairnessID: "alpha"}, &fwkrh.Response{
 		EndOfStream:      true,
 		StreamedEvents:   500,
 		TerminationCause: fwkrh.TerminationCauseClientDisconnect,
@@ -270,7 +269,7 @@ func TestLAS_Pick_DeprioritizesProgramAfterTruncatedStreamWithEvents(t *testing.
 	betaResp := &fwkrh.Response{EndOfStream: true}
 	betaResp.Usage.PromptTokens = 10
 	betaResp.Usage.CompletionTokens = 5
-	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "beta"}, betaResp)
+	s.OnCompleted(&fwksched.InferenceRequest{FairnessID: "beta"}, betaResp)
 
 	idA, qA := makeInfo("alpha", now)
 	idB, qB := makeInfo("beta", now)
@@ -284,8 +283,8 @@ func TestLAS_Pick_DeprioritizesProgramAfterTruncatedStreamWithEvents(t *testing.
 
 func TestLAS_OnCompleted_NilSafe(t *testing.T) {
 	s := &LASStrategy{}
-	s.OnCompleted(nil, nil, &fwkrh.Response{EndOfStream: true})
-	s.OnCompleted(nil, &fwksched.InferenceRequest{}, nil)
+	s.OnCompleted(nil, &fwkrh.Response{EndOfStream: true})
+	s.OnCompleted(&fwksched.InferenceRequest{}, nil)
 }
 
 func TestLAS_TimedDecay_HalvesAtHalfLife(t *testing.T) {
@@ -326,6 +325,20 @@ func TestLAS_EvictProgram_DropsState(t *testing.T) {
 
 	// A subsequent getOrCreateState returns a fresh zero entry.
 	assert.Equal(t, 0.0, s.getOrCreateState("alpha").Service(now, 0))
+}
+
+func TestLAS_EvictIdle_RemovesStaleAndKeepsRecent(t *testing.T) {
+	s := &LASStrategy{}
+	now := time.Now()
+	s.getOrCreateState("stale").AddService(100, now.Add(-10*time.Second), 0)
+	s.getOrCreateState("fresh").AddService(50, now, 0)
+
+	s.EvictIdle(now, time.Second)
+
+	_, staleExists := s.state.Load("stale")
+	_, freshExists := s.state.Load("fresh")
+	assert.False(t, staleExists)
+	assert.True(t, freshExists)
 }
 
 func TestRangeNormalize(t *testing.T) {

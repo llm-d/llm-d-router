@@ -83,6 +83,13 @@ func (s *lasState) AddService(cost float64, now time.Time, halfLifeSeconds float
 	return s.attainedService
 }
 
+// DecayAnchor returns the timestamp of the last service update or decay fold.
+func (s *lasState) DecayAnchor() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.decayAnchor
+}
+
 func newAttainedServiceCollector(labels prometheus.Labels) *prometheus.GaugeVec {
 	return prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -139,7 +146,7 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 		// Empty entries can appear transiently (a queue drained between iteration and scoring); they
 		// carry nothing to score, and skipping them before getOrCreateState avoids resurrecting state
 		// for a program the eviction sweep is concurrently removing.
-		if qi.Metrics == nil || qi.Len == 0 {
+		if qi.Queue == nil || qi.Len == 0 {
 			continue
 		}
 
@@ -184,9 +191,7 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 	return best
 }
 
-func (s *LASStrategy) OnPreRequest(_ *ProgramMetrics, _ *fwksched.InferenceRequest) {}
-
-func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrh.Response) {
+func (s *LASStrategy) OnCompleted(request *fwksched.InferenceRequest, response *fwkrh.Response) {
 	if request == nil || response == nil {
 		return
 	}
@@ -202,6 +207,26 @@ func (s *LASStrategy) EvictProgram(id string) {
 	if s.attainedServiceTokens != nil {
 		s.attainedServiceTokens.DeleteLabelValues(id)
 	}
+}
+
+func (s *LASStrategy) EvictIdle(now time.Time, ttl time.Duration) {
+	s.state.Range(func(key, value any) bool {
+		id, ok := key.(string)
+		if !ok {
+			s.state.Delete(key)
+			return true
+		}
+		st, ok := value.(*lasState)
+		if !ok {
+			s.EvictProgram(id)
+			return true
+		}
+		anchor := st.DecayAnchor()
+		if !anchor.IsZero() && now.Sub(anchor) > ttl {
+			s.EvictProgram(id)
+		}
+		return true
+	})
 }
 
 func (s *LASStrategy) Collectors() []prometheus.Collector {

@@ -99,7 +99,8 @@ func TestMetrics_InstancesAreIndependent(t *testing.T) {
 		response.Usage.PromptTokens = 100 * (i + 1)
 		policies[i].ResponseBody(t.Context(), req, response, nil)
 		if i == 1 {
-			policies[i].getOrCreateMetrics("other-program").RecordDispatched(time.Now().Add(-10 * time.Second))
+			now := time.Now()
+			policies[i].getOrCreateWaitStats("other-program").recordWait(now.Add(-10*time.Second), now)
 		}
 		_, err = policies[i].Pick(t.Context(), &fwkfcmocks.MockPriorityBandAccessor{})
 		require.NoError(t, err)
@@ -125,9 +126,13 @@ func TestMetrics_InstancesAreIndependent(t *testing.T) {
 		return result
 	}
 
+	avgOf := func(p *ProgramAwarePlugin, id string) float64 {
+		avg, _, _ := p.getOrCreateWaitStats(id).snapshot()
+		return avg
+	}
 	waits := map[string]float64{
-		"interactive": policies[0].getOrCreateMetrics("shared-program").AverageWaitTime(),
-		"batch":       policies[1].getOrCreateMetrics("shared-program").AverageWaitTime(),
+		"interactive": avgOf(policies[0], "shared-program"),
+		"batch":       avgOf(policies[1], "shared-program"),
 	}
 	require.Equal(t, waits, values("program_aware_avg_wait_time_milliseconds"))
 	require.Equal(t, map[string]float64{"interactive": 100, "batch": 200}, values("program_aware_attained_service_tokens"))
@@ -135,10 +140,19 @@ func TestMetrics_InstancesAreIndependent(t *testing.T) {
 	require.Less(t, fairness["batch"], fairness["interactive"])
 	require.Equal(t, fairness, values("program_aware_jains_fairness_index"))
 
-	policies[0].evictKey("shared-program")
+	past := time.Now().Add(-2 * time.Second)
+	w0 := policies[0].getOrCreateWaitStats("shared-program")
+	w0.mu.Lock()
+	w0.lastWaitAt = past
+	w0.mu.Unlock()
+	st0 := policies[0].strategy.(*LASStrategy).getOrCreateState("shared-program")
+	st0.mu.Lock()
+	st0.decayAnchor = past
+	st0.mu.Unlock()
+	policies[0].evictIdle(time.Second)
 	require.Equal(t, map[string]float64{"batch": waits["batch"]}, values("program_aware_avg_wait_time_milliseconds"))
 	require.Equal(t, map[string]float64{"batch": 200}, values("program_aware_attained_service_tokens"))
-	_, exists := policies[1].programMetrics.Load("shared-program")
+	_, exists := policies[1].waitStats.Load("shared-program")
 	require.True(t, exists)
 	_, err := policies[0].Pick(t.Context(), &fwkfcmocks.MockPriorityBandAccessor{})
 	require.NoError(t, err)
@@ -152,7 +166,9 @@ func TestMetrics_TurnPriorityHasNoLASCollector(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ProgramAwarePluginType, created.TypedName().Name)
 	p := created.(*ProgramAwarePlugin)
-	require.NoError(t, p.PreRequest(t.Context(), &fwksched.InferenceRequest{FairnessID: "program"}, nil))
+	req := &fwksched.InferenceRequest{FairnessID: "program"}
+	req.PutAttribute(enqueueTimeAttributeKey, time.Now().Add(-10*time.Millisecond))
+	require.NoError(t, p.PreRequest(t.Context(), req, nil))
 	families, err := registry.Gather()
 	require.NoError(t, err)
 	require.Len(t, families, 2)

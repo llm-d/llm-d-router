@@ -47,15 +47,12 @@ var _ Strategy = &turnPriorityStrategy{}
 // latency.
 //
 // When the head request carries SessionState under sessionStateKey, depth comes
-// from the head's own session, so a flow that carries several sessions is scored
-// by the session whose request is next. Otherwise depth is the flow's dispatched
-// count, which requires one fairness ID per session. That holds for traffic
-// carrying a session header. Requests with no fairness ID share a single flow
-// whose dispatched count aggregates unrelated clients, so that count is not a
-// session depth and the ordering it produces is not meaningful. Such traffic
-// belongs in a priority band on a different fairness policy.
+// from the head's own session (`TurnsTaken`, `InFlightRequests`,
+// `LastResponseAt`), so a flow that carries several sessions is scored by the
+// session whose request is next. Heads without SessionState are scored as turn
+// one plus the head-wait term.
 //
-// The turn counter resets once the session or program has been inactive for
+// The turn counter resets once the session has been inactive for
 // inactivitySeconds. The strategy keeps no accumulated per-program state.
 type turnPriorityStrategy struct {
 	timeWeight        float64
@@ -88,7 +85,7 @@ func (s *turnPriorityStrategy) Pick(_ int, queues map[string]QueueInfo) flowcont
 			headWait = 0
 		}
 
-		score := float64(s.headTurnNumber(head, qi.Metrics, headEnqueue)) + s.timeWeight*headWait
+		score := float64(s.headTurnNumber(head, headEnqueue)) + s.timeWeight*headWait
 		// Tie-break on the longer head wait so equal depth dispatches in arrival
 		// order rather than by map iteration order.
 		if score > bestScore || (score == bestScore && headWait > bestWait) {
@@ -101,41 +98,28 @@ func (s *turnPriorityStrategy) Pick(_ int, queues map[string]QueueInfo) flowcont
 	return best
 }
 
-func (s *turnPriorityStrategy) OnPreRequest(_ *ProgramMetrics, _ *fwksched.InferenceRequest) {}
+func (s *turnPriorityStrategy) OnCompleted(_ *fwksched.InferenceRequest, _ *fwkrh.Response) {}
 
-func (s *turnPriorityStrategy) OnCompleted(_ *ProgramMetrics, _ *fwksched.InferenceRequest, _ *fwkrh.Response) {
-}
-
-func (s *turnPriorityStrategy) EvictProgram(_ string) {}
+func (s *turnPriorityStrategy) EvictIdle(_ time.Time, _ time.Duration) {}
 
 func (s *turnPriorityStrategy) Collectors() []prometheus.Collector { return nil }
 
-// Consumes declares the session state as optional: a head without it is scored
-// from the per-program metrics.
+// Consumes declares session state as a required input so configuration loading
+// auto-creates or validates the configured session-state-producer. Requests
+// without a session header still score as turn one.
 func (s *turnPriorityStrategy) Consumes() plugin.DataDependencies {
 	return plugin.DataDependencies{
-		Optional: map[plugin.DataKey]any{s.sessionStateKey: sessionstate.SessionState{}},
+		Required: map[plugin.DataKey]any{s.sessionStateKey: sessionstate.SessionState{}},
 	}
 }
 
-// headTurnNumber returns the turn number of a flow's head request, counted over
-// the head's session when the head carries SessionState and over the program's
-// metrics otherwise.
-func (s *turnPriorityStrategy) headTurnNumber(head flowcontrol.QueueItemAccessor, metrics *ProgramMetrics, headEnqueue time.Time) int64 {
+// headTurnNumber returns the turn number of a flow's head request from the
+// head's SessionState, or 1 when no SessionState is attached.
+func (s *turnPriorityStrategy) headTurnNumber(head flowcontrol.QueueItemAccessor, headEnqueue time.Time) int64 {
 	if session, ok := s.headSessionState(head); ok {
 		return s.turnNumber(session.TurnsTaken, session.InFlightRequests, session.LastResponseAt, headEnqueue)
 	}
-	return s.turnNumberFor(metrics, headEnqueue)
-}
-
-// turnNumberFor returns the turn number of a head request from its program's
-// metrics. A program without metrics has dispatched nothing, so its head is
-// turn one.
-func (s *turnPriorityStrategy) turnNumberFor(metrics *ProgramMetrics, headEnqueue time.Time) int64 {
-	if metrics == nil {
-		return 1
-	}
-	return s.turnNumber(metrics.DispatchedCount(), metrics.InFlight(), metrics.LastCompletionTime(), headEnqueue)
+	return 1
 }
 
 // turnNumber returns the turn number of a head request: the count of requests

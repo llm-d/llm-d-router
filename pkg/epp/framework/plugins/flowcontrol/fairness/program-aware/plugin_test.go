@@ -218,19 +218,18 @@ func TestPick_IdleProgramServiceDecaysWithoutVisits(t *testing.T) {
 		"heavy's service must have decayed to ~1 while idle, below light's 10")
 }
 
-func TestPreRequest_RecordsDispatchAndWait(t *testing.T) {
+func TestPreRequest_RecordsWaitTime(t *testing.T) {
 	enqueue := time.Now().Add(-50 * time.Millisecond)
 	req := &fwksched.InferenceRequest{FairnessID: "alpha"}
 	req.PutAttribute(enqueueTimeAttributeKey, enqueue)
 
 	p := &ProgramAwarePlugin{}
-	_ = p.PreRequest(context.Background(), req, nil)
+	require.NoError(t, p.PreRequest(context.Background(), req, nil))
 
-	m := p.getOrCreateMetrics("alpha")
-	assert.Equal(t, int64(1), m.DispatchedCount())
-	assert.Equal(t, int64(1), m.InFlight())
-	assert.Equal(t, int64(1), m.WaitCount())
-	assert.Greater(t, m.AverageWaitTime(), 0.0)
+	w := p.getOrCreateWaitStats("alpha")
+	avg, count, _ := w.snapshot()
+	assert.Equal(t, int64(1), count)
+	assert.Greater(t, avg, 0.0)
 }
 
 // The director hands PreRequest a request confined to the plugin's
@@ -245,51 +244,53 @@ func TestPreRequest_ReadsEnqueueTimeThroughScope(t *testing.T) {
 	require.NoError(t, p.PreRequest(context.Background(), scoped, nil))
 	require.NoError(t, violations.Write())
 
-	m := p.getOrCreateMetrics("alpha")
-	assert.Equal(t, int64(1), m.WaitCount())
-	assert.Greater(t, m.AverageWaitTime(), 0.0)
+	w := p.getOrCreateWaitStats("alpha")
+	avg, count, _ := w.snapshot()
+	assert.Equal(t, int64(1), count)
+	assert.Greater(t, avg, 0.0)
 }
 
-func TestPreRequest_NoEnqueueAttribute_StillDispatches(t *testing.T) {
+func TestPreRequest_NoEnqueueAttribute_SkipsWaitStats(t *testing.T) {
 	req := &fwksched.InferenceRequest{FairnessID: "alpha"}
 	p := &ProgramAwarePlugin{}
-	_ = p.PreRequest(context.Background(), req, nil)
+	require.NoError(t, p.PreRequest(context.Background(), req, nil))
 
-	m := p.getOrCreateMetrics("alpha")
-	assert.Equal(t, int64(1), m.DispatchedCount())
-	assert.Equal(t, int64(1), m.InFlight())
-	assert.Equal(t, int64(0), m.WaitCount())
+	_, ok := p.waitStats.Load("alpha")
+	assert.False(t, ok, "requests without an enqueue time must not allocate wait stats")
 }
 
 func TestPreRequest_NoFairnessID_FallsBackToDefault(t *testing.T) {
 	req := &fwksched.InferenceRequest{}
+	req.PutAttribute(enqueueTimeAttributeKey, time.Now().Add(-10*time.Millisecond))
 	p := &ProgramAwarePlugin{}
-	_ = p.PreRequest(context.Background(), req, nil)
+	require.NoError(t, p.PreRequest(context.Background(), req, nil))
 
-	got, ok := p.programMetrics.Load(reqcommon.DefaultFairnessID)
+	got, ok := p.waitStats.Load(reqcommon.DefaultFairnessID)
 	require.True(t, ok, "default fairness ID entry should be created")
-	m, ok := got.(*ProgramMetrics)
+	w, ok := got.(*waitStats)
 	require.True(t, ok)
-	assert.Equal(t, int64(1), m.DispatchedCount())
+	_, count, _ := w.snapshot()
+	assert.Equal(t, int64(1), count)
 }
 
 func TestResponseBody_FinalChunkOnly(t *testing.T) {
 	req := &fwksched.InferenceRequest{FairnessID: "alpha"}
-	p := &ProgramAwarePlugin{}
-	m := p.getOrCreateMetrics("alpha")
-	seedTime := m.LastCompletionTime()
-	m.RecordDispatched(time.Time{})
+	p, err := ProgramAwarePluginFactory("test", decoder(`{"strategy":"las","lasHalfLifeSeconds":0,"evictionTtlSeconds":0}`), nil)
+	require.NoError(t, err)
+	pa := p.(*ProgramAwarePlugin)
+	las := pa.strategy.(*LASStrategy)
 
-	// Intermediate chunk: in-flight unchanged, completion time unchanged.
-	p.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: false}, nil)
-	assert.Equal(t, int64(1), m.InFlight())
-	assert.Equal(t, seedTime, m.LastCompletionTime())
+	// Intermediate chunk: attained service unchanged.
+	pa.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: false, StreamedEvents: 10}, nil)
+	_, exists := las.state.Load("alpha")
+	assert.False(t, exists)
 
-	// Final chunk: completion advanced, in-flight decremented.
-	time.Sleep(time.Millisecond)
-	p.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: true}, nil)
-	assert.Equal(t, int64(0), m.InFlight())
-	assert.True(t, m.LastCompletionTime().After(seedTime))
+	// Final chunk: attained service accumulated.
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = 10
+	resp.Usage.CompletionTokens = 5
+	pa.ResponseBody(context.Background(), req, resp, nil)
+	assert.Equal(t, 20.0, las.getOrCreateState("alpha").Service(time.Now(), 0))
 }
 
 func TestResponseBody_NilSafe(t *testing.T) {
@@ -298,57 +299,32 @@ func TestResponseBody_NilSafe(t *testing.T) {
 	p.ResponseBody(context.Background(), &fwksched.InferenceRequest{}, nil, nil)
 }
 
-func TestEvictIdle_RemovesIdle(t *testing.T) {
-	p := &ProgramAwarePlugin{}
-	m := p.getOrCreateMetrics("alpha")
-	m.RecordDispatched(time.Time{})
-	m.RecordCompletion(time.Now().Add(-10 * time.Second))
+func TestEvictIdle_RemovesStaleAndKeepsRecent(t *testing.T) {
+	raw, err := ProgramAwarePluginFactory("test", decoder(`{"strategy":"las","lasHalfLifeSeconds":0,"evictionTtlSeconds":0}`), nil)
+	require.NoError(t, err)
+	p := raw.(*ProgramAwarePlugin)
+	las := p.strategy.(*LASStrategy)
+
+	now := time.Now()
+	staleWait := p.getOrCreateWaitStats("stale")
+	staleWait.recordWait(now.Add(-11*time.Second), now.Add(-10*time.Second))
+	las.getOrCreateState("stale").AddService(100, now.Add(-10*time.Second), 0)
+
+	freshWait := p.getOrCreateWaitStats("fresh")
+	freshWait.recordWait(now.Add(-time.Second), now)
+	las.getOrCreateState("fresh").AddService(100, now, 0)
 
 	p.evictIdle(time.Second)
 
-	_, exists := p.programMetrics.Load("alpha")
-	assert.False(t, exists)
-}
+	_, staleWaitExists := p.waitStats.Load("stale")
+	_, staleLASExists := las.state.Load("stale")
+	assert.False(t, staleWaitExists)
+	assert.False(t, staleLASExists)
 
-func TestEvictIdle_KeepsInFlight(t *testing.T) {
-	p := &ProgramAwarePlugin{}
-	m := p.getOrCreateMetrics("alpha")
-	m.RecordDispatched(time.Time{}) // inFlight = 1
-	// Force lastCompletionTime old; in-flight should still gate eviction.
-	m.mu.Lock()
-	m.lastCompletionTime = time.Now().Add(-10 * time.Second)
-	m.mu.Unlock()
-
-	p.evictIdle(time.Second)
-
-	_, exists := p.programMetrics.Load("alpha")
-	assert.True(t, exists)
-}
-
-func TestEvictIdle_KeepsRecent(t *testing.T) {
-	p := &ProgramAwarePlugin{}
-	m := p.getOrCreateMetrics("alpha")
-	m.RecordDispatched(time.Time{})
-	m.RecordCompletion(time.Now())
-
-	p.evictIdle(time.Hour)
-
-	_, exists := p.programMetrics.Load("alpha")
-	assert.True(t, exists)
-}
-
-func TestEvictIdle_EvictsNeverCompletedAfterTTL(t *testing.T) {
-	p := &ProgramAwarePlugin{}
-	m := p.getOrCreateMetrics("alpha")
-	// Force the seed time into the past so the TTL gate trips.
-	m.mu.Lock()
-	m.lastCompletionTime = time.Now().Add(-10 * time.Second)
-	m.mu.Unlock()
-
-	p.evictIdle(time.Second)
-
-	_, exists := p.programMetrics.Load("alpha")
-	assert.False(t, exists)
+	_, freshWaitExists := p.waitStats.Load("fresh")
+	_, freshLASExists := las.state.Load("fresh")
+	assert.True(t, freshWaitExists)
+	assert.True(t, freshLASExists)
 }
 
 // newCappedPlugin returns a plugin whose per-program gauges share a fairness ID label cap of
@@ -374,6 +350,7 @@ func TestMetrics_ProgramIDCardinalityBounded(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		req := &fwksched.InferenceRequest{FairnessID: fmt.Sprintf("program-%d", i)}
+		req.PutAttribute(enqueueTimeAttributeKey, time.Now().Add(-10*time.Millisecond))
 		require.NoError(t, pa.PreRequest(ctx, req, nil))
 		pa.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
 	}
@@ -384,10 +361,22 @@ func TestMetrics_ProgramIDCardinalityBounded(t *testing.T) {
 		"the attained service gauge must be bounded identically")
 
 	// Eviction deletes an admitted program's series by its ID; a capped-out program has none.
-	pa.evictKey("program-0")
-	pa.evictKey("program-99")
+	past := time.Now().Add(-2 * time.Second)
+	rawWait, ok := pa.waitStats.Load("program-0")
+	require.True(t, ok)
+	w0 := rawWait.(*waitStats)
+	w0.mu.Lock()
+	w0.lastWaitAt = past
+	w0.mu.Unlock()
+	las := pa.strategy.(*LASStrategy)
+	st0 := las.getOrCreateState("program-0")
+	st0.mu.Lock()
+	st0.decayAnchor = past
+	st0.mu.Unlock()
+
+	pa.evictIdle(time.Second)
 	require.Equal(t, testCap-1, promtestutil.CollectAndCount(pa.avgWaitTimeMs))
-	require.Equal(t, testCap-1, promtestutil.CollectAndCount(pa.strategy.(*LASStrategy).attainedServiceTokens))
+	require.Equal(t, testCap-1, promtestutil.CollectAndCount(las.attainedServiceTokens))
 }
 
 // A program whose fairness ID equals the overflow value is a real program while the cap has room,
@@ -397,6 +386,7 @@ func TestMetrics_ProgramNamedLikeOverflowValueIsReported(t *testing.T) {
 	ctx := context.Background()
 
 	req := &fwksched.InferenceRequest{FairnessID: metricsutil.OverflowValue}
+	req.PutAttribute(enqueueTimeAttributeKey, time.Now().Add(-10*time.Millisecond))
 	require.NoError(t, pa.PreRequest(ctx, req, nil))
 	pa.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
 
@@ -406,9 +396,10 @@ func TestMetrics_ProgramNamedLikeOverflowValueIsReported(t *testing.T) {
 
 func TestComputeFairnessIndex_EqualWaits(t *testing.T) {
 	p := &ProgramAwarePlugin{}
+	now := time.Now()
 	for _, id := range []string{"a", "b", "c"} {
-		m := p.getOrCreateMetrics(id)
-		m.RecordDispatched(time.Now().Add(-100 * time.Millisecond))
+		w := p.getOrCreateWaitStats(id)
+		w.recordWait(now.Add(-100*time.Millisecond), now)
 	}
 	got := p.computeFairnessIndex()
 	assert.InDelta(t, 1.0, got, 0.05)
@@ -416,8 +407,9 @@ func TestComputeFairnessIndex_EqualWaits(t *testing.T) {
 
 func TestComputeFairnessIndex_SingleProgram(t *testing.T) {
 	p := &ProgramAwarePlugin{}
-	m := p.getOrCreateMetrics("a")
-	m.RecordDispatched(time.Now().Add(-50 * time.Millisecond))
+	now := time.Now()
+	w := p.getOrCreateWaitStats("a")
+	w.recordWait(now.Add(-50*time.Millisecond), now)
 	assert.Equal(t, 1.0, p.computeFairnessIndex())
 }
 
@@ -428,25 +420,27 @@ func TestComputeFairnessIndex_NoData(t *testing.T) {
 
 func TestComputeFairnessIndex_SkewedWaits(t *testing.T) {
 	p := &ProgramAwarePlugin{}
-	a := p.getOrCreateMetrics("a")
-	b := p.getOrCreateMetrics("b")
-	a.RecordDispatched(time.Now().Add(-10 * time.Millisecond))
-	b.RecordDispatched(time.Now().Add(-1000 * time.Millisecond))
+	now := time.Now()
+	a := p.getOrCreateWaitStats("a")
+	b := p.getOrCreateWaitStats("b")
+	a.recordWait(now.Add(-10*time.Millisecond), now)
+	b.recordWait(now.Add(-1000*time.Millisecond), now)
 	got := p.computeFairnessIndex()
 	assert.Less(t, got, 0.9, "skewed waits should produce sub-1.0 fairness")
 }
 
-func TestGetOrCreateMetrics_Idempotent(t *testing.T) {
+func TestGetOrCreateWaitStats_Idempotent(t *testing.T) {
 	p := &ProgramAwarePlugin{}
-	a := p.getOrCreateMetrics("alpha")
-	b := p.getOrCreateMetrics("alpha")
+	a := p.getOrCreateWaitStats("alpha")
+	b := p.getOrCreateWaitStats("alpha")
 	assert.Same(t, a, b)
 }
 
 func TestDumpState(t *testing.T) {
 	p := &ProgramAwarePlugin{}
-	p.getOrCreateMetrics("prog-a").RecordDispatched(time.Now().Add(-10 * time.Millisecond))
-	p.getOrCreateMetrics("prog-b").RecordDispatched(time.Now().Add(-20 * time.Millisecond))
+	now := time.Now()
+	p.getOrCreateWaitStats("prog-a").recordWait(now.Add(-10*time.Millisecond), now)
+	p.getOrCreateWaitStats("prog-b").recordWait(now.Add(-20*time.Millisecond), now)
 
 	payload, err := p.DumpState()
 	require.NoError(t, err)
@@ -454,15 +448,15 @@ func TestDumpState(t *testing.T) {
 	var state fairnessDumpState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, 2, state.TotalPrograms)
-	assert.Equal(t, int64(2), state.TotalInFlight)
 	assert.GreaterOrEqual(t, state.FairnessIndex, 0.0)
 	assert.LessOrEqual(t, state.FairnessIndex, 1.0)
 }
 
 func TestDumpStateOmitsProgramIDs(t *testing.T) {
 	p := &ProgramAwarePlugin{}
+	now := time.Now()
 	// Program IDs come from a user-controlled header and must never be dumped.
-	p.getOrCreateMetrics("secret-tenant-xyz").RecordDispatched(time.Now().Add(-5 * time.Millisecond))
+	p.getOrCreateWaitStats("secret-tenant-xyz").recordWait(now.Add(-5*time.Millisecond), now)
 
 	payload, err := p.DumpState()
 	require.NoError(t, err)
@@ -479,7 +473,6 @@ func TestDumpStateEmpty(t *testing.T) {
 	var state fairnessDumpState
 	require.NoError(t, json.Unmarshal(payload, &state))
 	assert.Equal(t, 0, state.TotalPrograms)
-	assert.Equal(t, int64(0), state.TotalInFlight)
 	// With no programs the policy is trivially fair.
 	assert.Equal(t, 1.0, state.FairnessIndex)
 }
@@ -535,23 +528,43 @@ func TestConfigValidate_TurnPriority(t *testing.T) {
 	}
 }
 
-func TestDataDependencies_TurnPriorityConsumesSessionStateOptionally(t *testing.T) {
+func TestDataDependencies_TurnPriorityRequiresSessionState(t *testing.T) {
+	ctx := context.Background()
 	fairness, err := ProgramAwarePluginFactory(ProgramAwarePluginType, decoder(`{"strategy":"turn-priority"}`), nil)
 	require.NoError(t, err)
 
-	ordered, err := datalayer.ValidateAndOrderDataDependencies([]plugin.Plugin{fairness})
-	require.NoError(t, err, "the policy must load without session-state-producer")
-	assert.Equal(t, []string{fairness.TypedName().String()}, ordered)
+	_, err = datalayer.ValidateAndOrderDataDependencies([]plugin.Plugin{fairness})
+	require.Error(t, err, "the policy must require session-state-producer")
+	assert.Contains(t, err.Error(), sessionstate.SessionStateDataKey.String())
 
-	identity, err := agentidentity.PluginFactory(agentidentity.PluginType, nil, nil)
+	defaultProducers := map[string]string{
+		sessionstate.SessionStateDataKey.String(): sessionstate.SessionStateProducerType,
+	}
+	factories := map[string]plugin.FactoryFunc{
+		sessionstate.SessionStateProducerType: sessionstate.Factory,
+	}
+
+	handleMissingID := plugin.NewEppHandle(ctx, nil)
+	handleMissingID.AddPlugin(fairness.TypedName().Name, fairness)
+	err = datalayer.CreateMissingDataProducers(ctx, defaultProducers, factories, handleMissingID)
+	require.ErrorIs(t, err, datalayer.ErrNoDefaultProducer)
+	assert.Contains(t, err.Error(), agentidentity.AgentIdentityKey.String())
+
+	handle := plugin.NewEppHandle(ctx, nil)
+	handle.AddPlugin(fairness.TypedName().Name, fairness)
+	identity, err := agentidentity.PluginFactory(agentidentity.PluginType, nil, handle)
 	require.NoError(t, err)
-	producer, err := sessionstate.Factory(sessionstate.SessionStateProducerType, nil, nil)
-	require.NoError(t, err)
-	ordered, err = datalayer.ValidateAndOrderDataDependencies([]plugin.Plugin{fairness, producer, identity})
+	handle.AddPlugin(identity.TypedName().Name, identity)
+
+	require.NoError(t, datalayer.CreateMissingDataProducers(ctx, defaultProducers, factories, handle))
+	autoProducer := handle.Plugin(sessionstate.SessionStateProducerType)
+	require.NotNil(t, autoProducer, "CreateMissingDataProducers must auto-create session-state-producer")
+
+	ordered, err := datalayer.ValidateAndOrderDataDependencies(handle.GetAllPlugins())
 	require.NoError(t, err, "the policy consumes session state published before flow control")
 	assert.Equal(t, []string{
 		identity.TypedName().String(),
-		producer.TypedName().String(),
+		autoProducer.TypedName().String(),
 		fairness.TypedName().String(),
 	}, ordered)
 }
