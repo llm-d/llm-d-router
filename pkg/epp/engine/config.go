@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
@@ -117,6 +118,16 @@ func DefaultMaxRequestBodySizeForLimit(bodyLimit int64) int {
 		}
 	}
 	return DefaultMaxRequestBodySize
+}
+
+// SanitizeSizeString trims s and drops one trailing B or b, so that
+// resource.ParseQuantity accepts sizes such as 1GiB or 512MB.
+func SanitizeSizeString(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 1 && (s[len(s)-1] == 'B' || s[len(s)-1] == 'b') {
+		return s[:len(s)-1]
+	}
+	return s
 }
 
 // DefaultConfig returns a Config initialized with transport-neutral defaults.

@@ -20,6 +20,7 @@ TARGETARCH ?= $(shell uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7
 PROJECT_NAME ?= llm-d-router
 EPP_IMAGE_NAME ?= llm-d-router-endpoint-picker
 SIDECAR_IMAGE_NAME ?= llm-d-router-disagg-sidecar
+ROUTER_IMAGE_NAME ?= llm-d-router
 VLLM_SIMULATOR_IMAGE_NAME ?= llm-d-inference-sim
 SIDECAR_NAME ?= pd-sidecar
 BUILDER_IMAGE_NAME ?= llm-d-builder
@@ -32,6 +33,10 @@ export EPP_IMAGE ?= $(EPP_IMAGE_TAG_BASE):$(EPP_TAG)
 SIDECAR_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(SIDECAR_IMAGE_NAME)
 SIDECAR_TAG ?= dev
 export SIDECAR_IMAGE ?= $(SIDECAR_IMAGE_TAG_BASE):$(SIDECAR_TAG)
+
+ROUTER_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(ROUTER_IMAGE_NAME)
+ROUTER_TAG ?= dev
+export ROUTER_IMAGE ?= $(ROUTER_IMAGE_TAG_BASE):$(ROUTER_TAG)
 
 VLLM_SIMULATOR_TAG ?= v1.1.0
 VLLM_SIMULATOR_TAG_BASE ?= $(IMAGE_REGISTRY)/$(VLLM_SIMULATOR_IMAGE_NAME)
@@ -192,8 +197,10 @@ testutils_TEST_PACKAGES = ./test/utils/...
 # Internal variables for generic targets
 epp_IMAGE = $(EPP_IMAGE)
 sidecar_IMAGE = $(SIDECAR_IMAGE)
+router_IMAGE = $(ROUTER_IMAGE)
 epp_NAME = epp
 sidecar_NAME = $(SIDECAR_NAME)
+router_NAME = router
 
 
 .PHONY: help
@@ -477,12 +484,12 @@ coverage-compare: image-build-builder ## Compare coverage vs baseline (BASELINE_
 ##@ Build
 
 .PHONY: build
-build: build-epp build-sidecar ## Build the project for both epp and sidecar
+build: build-epp build-sidecar build-router ## Build the epp, sidecar, and router binaries
 
 .PHONY: build-%
 build-%: image-build-builder ## Build the project
 	@printf "\033[33;1m==== Building $* ====\033[0m\n"
-	$(BUILDER_RUN) 'go build -o bin/$($*_NAME) cmd/$($*_NAME)/main.go'
+	$(BUILDER_RUN) 'go build -buildvcs=false -o bin/$($*_NAME) ./cmd/$($*_NAME)'
 
 ##@ Container image Build/Push/Pull
 
@@ -553,6 +560,7 @@ env: ## Print environment variables
 	@echo "EPP_IMAGE=$(EPP_IMAGE)"
 	@echo "SIDECAR_TAG=$(SIDECAR_TAG)"
 	@echo "SIDECAR_IMAGE=$(SIDECAR_IMAGE)"
+	@echo "ROUTER_IMAGE=$(ROUTER_IMAGE)"
 	@echo "VLLM_SIMULATOR_TAG=$(VLLM_SIMULATOR_TAG)"
 	@echo "VLLM_IMAGE=$(VLLM_IMAGE)"
 	@echo "VLLM_RENDER_IMAGE=$(VLLM_RENDER_IMAGE)"
