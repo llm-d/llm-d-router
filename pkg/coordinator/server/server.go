@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 )
 
 var serverLog = ctrl.Log.WithName("server")
@@ -359,7 +360,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		r.Post(reqcommon.PathResponses, s.handleInference)
 		r.Post(reqcommon.PathMessages, s.handleInference)
 		r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-		if p.SGLangHTTPGenerate {
+		if builder.SupportsSGLangHTTPGenerate(p.Steps(), s.workerProtocol) {
 			r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
 		}
 		for _, gr := range grpcRoutes {

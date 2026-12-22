@@ -599,31 +599,30 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 	}
 }
 
-func TestBuildSGLangHTTPGenerate(t *testing.T) {
-	prefill := config.StepConfig{Type: steps.PrefillStepName}
-	decode := config.StepConfig{Type: steps.DecodeStepName}
-	override := config.StepConfig{Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}
+type sglangStep string
+
+func (s sglangStep) Name() string                                          { return string(s) }
+func (sglangStep) KVConnectorName() string                                 { return kv.SGLang }
+func (sglangStep) Execute(context.Context, *pipeline.RequestContext) error { return nil }
+
+func TestSupportsSGLangHTTPGenerate(t *testing.T) {
+	prefill := sglangStep(steps.PrefillStepName)
+	decode := sglangStep(steps.DecodeStepName)
+	media := sglangStep(steps.ReplaceMediaURLsStepName)
+	broker := sglangStep(asyncbroker.StepName)
 	for _, tc := range []struct {
-		name     string
-		protocol string
-		steps    []config.StepConfig
-		want     bool
+		name  string
+		steps []pipeline.Step
+		want  bool
 	}{
-		{"http", config.WorkerProtocolHTTP, []config.StepConfig{prefill, decode}, true},
-		{"grpc", config.WorkerProtocolGRPC, []config.StepConfig{prefill, decode}, false},
-		{"decode_only", "", []config.StepConfig{decode}, false},
-		{"connector_override", "", []config.StepConfig{prefill, override}, false},
-		{"duplicate_prefill", "", []config.StepConfig{prefill, prefill, decode}, false},
-		{"conditional_decode", "", []config.StepConfig{{Type: steps.ConditionalDecodeStepName}, prefill, decode}, false},
+		{"media_prefix", []pipeline.Step{media, prefill, decode}, true},
+		{"async_broker", []pipeline.Step{broker, prefill, decode}, false},
+		{"non_adjacent", []pipeline.Step{prefill, media, decode}, false},
+		{"non_terminal", []pipeline.Step{prefill, decode, media}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &config.Config{Pipeline: config.PipelineConfig{WorkerProtocol: tc.protocol, KVConnector: kv.SGLang, Steps: tc.steps}}
-			p, err := Build(cfg, gateway.New(config.GatewayConfig{}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if p.SGLangHTTPGenerate != tc.want {
-				t.Fatalf("SGLangHTTPGenerate = %v, want %v", p.SGLangHTTPGenerate, tc.want)
+			if got := SupportsSGLangHTTPGenerate(tc.steps, config.WorkerProtocolHTTP); got != tc.want {
+				t.Fatalf("SupportsSGLangHTTPGenerate() = %v, want %v", got, tc.want)
 			}
 		})
 	}

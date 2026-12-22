@@ -92,6 +92,9 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 
 func (s *PrefillStep) Name() string { return PrefillStepName }
 
+// KVConnectorName returns the resolved KV connector name.
+func (s *PrefillStep) KVConnectorName() string { return s.kv.Name() }
+
 func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.SGLangGRPCRequest:

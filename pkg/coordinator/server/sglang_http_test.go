@@ -237,24 +237,34 @@ func TestSGLangGenerateAdmission(t *testing.T) {
 func TestSGLangGenerateRouting(t *testing.T) {
 	prefill := config.StepConfig{Type: steps.PrefillStepName}
 	decode := config.StepConfig{Type: steps.DecodeStepName}
+	media := config.StepConfig{Type: steps.ReplaceMediaURLsStepName}
 	for _, tc := range []struct {
-		name   string
-		steps  []config.StepConfig
-		phases []string
+		name     string
+		protocol string
+		steps    []config.StepConfig
+		phases   []string
 	}{
-		{"matching", []config.StepConfig{prefill, decode}, []string{gateway.PhasePrefill, gateway.PhaseDecode}},
-		{"connector_override", []config.StepConfig{prefill, {Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}}, []string{gateway.PhaseDecode}},
-		{"conditional_decode", []config.StepConfig{{Type: steps.ConditionalDecodeStepName}, prefill, decode}, []string{gateway.PhaseDecode}},
+		{"http", config.WorkerProtocolHTTP, []config.StepConfig{prefill, decode}, []string{gateway.PhasePrefill, gateway.PhaseDecode}},
+		{"default_http_with_prefix", "", []config.StepConfig{media, prefill, decode}, []string{gateway.PhasePrefill, gateway.PhaseDecode}},
+		{"non_adjacent", "", []config.StepConfig{prefill, media, decode}, []string{gateway.PhaseDecode}},
+		{"non_terminal", "", []config.StepConfig{prefill, decode, media}, []string{gateway.PhaseDecode}},
+		{"grpc", config.WorkerProtocolGRPC, []config.StepConfig{prefill, decode}, []string{gateway.PhaseDecode}},
+		{"decode_only", "", []config.StepConfig{decode}, []string{gateway.PhaseDecode}},
+		{"duplicate_prefill", "", []config.StepConfig{prefill, prefill, decode}, []string{gateway.PhaseDecode}},
+		{"duplicate_decode", "", []config.StepConfig{decode, prefill, decode}, []string{gateway.PhaseDecode}},
+		{"connector_override", "", []config.StepConfig{prefill, {Type: steps.DecodeStepName, Params: map[string]any{steps.ParamKVConnector: kv.SharedStorage}}}, []string{gateway.PhaseDecode}},
+		{"conditional_decode", "", []config.StepConfig{{Type: steps.ConditionalDecodeStepName}, prefill, decode}, []string{gateway.PhaseDecode}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			worker := &sglangWorkerTransport{}
 			transport := &http.Transport{}
 			transport.RegisterProtocol("http", worker)
 			gw := gateway.NewWithTransport(transport, stubGatewayURL)
-			cfg := &config.Config{Pipeline: config.PipelineConfig{KVConnector: kv.SGLang, Steps: tc.steps}}
+			cfg := &config.Config{Pipeline: config.PipelineConfig{WorkerProtocol: tc.protocol, KVConnector: kv.SGLang, Steps: tc.steps}}
 			p, err := builder.Build(cfg, gw)
 			require.NoError(t, err)
-			srv, err := New(cfg.Server, p, gw)
+			t.Cleanup(func() { require.NoError(t, p.Close()) })
+			srv, err := New(cfg.Server, p, gw, WithWorkerProtocol(tc.protocol))
 			require.NoError(t, err)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, strings.NewReader(`{"model":"m","input_ids":[1]}`))
 			rec := httptest.NewRecorder()

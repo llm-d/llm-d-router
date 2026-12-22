@@ -86,6 +86,9 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 
 func (s *DecodeStep) Name() string { return DecodeStepName }
 
+// KVConnectorName returns the resolved KV connector name.
+func (s *DecodeStep) KVConnectorName() string { return s.kv.Name() }
+
 func (s *DecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
 	s.budget, s.delivery = budget, delivery
 }

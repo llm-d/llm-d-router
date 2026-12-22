@@ -133,8 +133,6 @@ func (e *StepRerunError) Unwrap() error { return e.Cause }
 
 // Pipeline orchestrates the sequential execution of steps.
 type Pipeline struct {
-	// SGLangHTTPGenerate enables the native /generate route for a matching prefill/decode pair.
-	SGLangHTTPGenerate     bool
 	steps                  []Step
 	forwardResponseHeaders map[string]struct{}
 	maxStepReruns          int

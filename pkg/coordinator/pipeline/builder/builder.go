@@ -142,20 +142,8 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	}
 
 	pipelineSteps := make([]pipeline.Step, 0, len(cfg.Pipeline.Steps))
-	sglangHTTP := cfg.Pipeline.WorkerProtocol != config.WorkerProtocolGRPC
-	prefillIndex, decodeIndex := -1, -1
-	for i, stepCfg := range cfg.Pipeline.Steps {
+	for _, stepCfg := range cfg.Pipeline.Steps {
 		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
-		switch stepCfg.Type {
-		case asyncbroker.StepName, steps.ConditionalDecodeStepName:
-			sglangHTTP = false
-		case steps.PrefillStepName:
-			sglangHTTP = sglangHTTP && prefillIndex < 0 && params[steps.ParamKVConnector] == kv.SGLang
-			prefillIndex = i
-		case steps.DecodeStepName:
-			sglangHTTP = sglangHTTP && decodeIndex < 0 && params[steps.ParamKVConnector] == kv.SGLang
-			decodeIndex = i
-		}
 		if usesWorkerFormatParam(stepCfg.Type) {
 			_, hasFormat := params[config.ParamWorkerFormat]
 			_, hasLegacy := params[config.ParamUseOpenAIFormat]
@@ -183,7 +171,35 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	if err != nil {
 		return nil, err
 	}
-	p.SGLangHTTPGenerate = sglangHTTP && prefillIndex >= 0 && decodeIndex == prefillIndex+1 && decodeIndex == len(pipelineSteps)-1
 	p.SetMaxStepReruns(cfg.Pipeline.MaxStepReruns)
 	return p, nil
+}
+
+type kvConnectorNamer interface {
+	KVConnectorName() string
+}
+
+// SupportsSGLangHTTPGenerate reports whether the resolved pipeline can serve native SGLang /generate requests.
+func SupportsSGLangHTTPGenerate(pipelineSteps []pipeline.Step, workerProtocol string) bool {
+	if workerProtocol == config.WorkerProtocolGRPC || len(pipelineSteps) < 2 {
+		return false
+	}
+	pairStart := len(pipelineSteps) - 2
+	for _, step := range pipelineSteps[:pairStart] {
+		switch step.Name() {
+		case asyncbroker.StepName, steps.ConditionalDecodeStepName, steps.PrefillStepName, steps.DecodeStepName:
+			return false
+		}
+	}
+	pair := pipelineSteps[pairStart:]
+	if pair[0].Name() != steps.PrefillStepName || pair[1].Name() != steps.DecodeStepName {
+		return false
+	}
+	for _, step := range pair {
+		conn, ok := step.(kvConnectorNamer)
+		if !ok || conn.KVConnectorName() != kv.SGLang {
+			return false
+		}
+	}
+	return true
 }
