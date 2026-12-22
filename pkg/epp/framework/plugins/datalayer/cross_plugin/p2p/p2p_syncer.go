@@ -163,6 +163,11 @@ type P2PSyncer struct {
 	recvMu   sync.Mutex
 	specs    map[fwkdl.StateKey]*keySpec
 	received map[fwkdl.StateKey]map[string]map[string]*receivedValue
+	// seqPeerBytes and seqTotalBytes track encoded sequenced receive bytes plus
+	// per-slot overhead under recvMu.
+	seqPeerBytes  map[string]int64
+	seqTotalBytes int64
+	seqLimits     sequencedLimits
 	// peers includes silent replicas with retained values, up to maxPeers.
 	peers map[string]*peerState
 	// peerStreams tracks the highest stream sequence per replica while any stream
@@ -192,6 +197,7 @@ type P2PSyncer struct {
 	refusedLog    rate.Sometimes
 	addressLog    rate.Sometimes
 	v1OversizeLog rate.Sometimes
+	seqLimitLog   rate.Sometimes
 }
 
 type keySpec struct {
@@ -210,6 +216,7 @@ type receivedValue struct {
 	rawHash    uint64
 	rawLen     int
 	receivedAt time.Time
+	seq        *sequencedState
 }
 
 type peerState struct {
@@ -386,6 +393,8 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		sent:            map[fwkdl.StateKey]map[string]*sentValue{},
 		specs:           map[fwkdl.StateKey]*keySpec{},
 		received:        map[fwkdl.StateKey]map[string]map[string]*receivedValue{},
+		seqPeerBytes:    map[string]int64{},
+		seqLimits:       defaultSequencedLimits(),
 		peers:           map[string]*peerState{},
 		peerStreams:     map[string]*replicaStreamState{},
 		queueFullLog:    rate.Sometimes{Interval: errorLogPeriod},
@@ -397,6 +406,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		refusedLog:      rate.Sometimes{Interval: errorLogPeriod},
 		addressLog:      rate.Sometimes{Interval: errorLogPeriod},
 		v1OversizeLog:   rate.Sometimes{Interval: errorLogPeriod},
+		seqLimitLog:     rate.Sometimes{Interval: errorLogPeriod},
 	}
 	s.linkList.Store(&[]*peerLink{})
 	s.server = grpc.NewServer(
@@ -702,6 +712,9 @@ func (s *P2PSyncer) Delete(_ context.Context, key fwkdl.StateKey, endpointID str
 	s.recvMu.Lock()
 	s.sendMu.Lock()
 	if byEndpoint := s.received[key]; byEndpoint != nil {
+		for replica, rv := range byEndpoint[endpointID] {
+			s.releaseSequencedBytesLocked(replica, rv)
+		}
 		delete(byEndpoint, endpointID)
 		if len(byEndpoint) == 0 {
 			delete(s.received, key)
@@ -916,7 +929,7 @@ func (s *P2PSyncer) applyValueLocked(
 	}
 	byReplica := byEndpoint[endpointID]
 	rawHash := xxhash.Sum64(raw)
-	if existing := byReplica[replica]; existing != nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
+	if existing := byReplica[replica]; existing != nil && existing.seq == nil && existing.rawHash == rawHash && existing.rawLen == len(raw) {
 		existing.receivedAt = now
 		return
 	}
@@ -929,6 +942,7 @@ func (s *P2PSyncer) applyValueLocked(
 		byReplica = make(map[string]*receivedValue)
 		byEndpoint[endpointID] = byReplica
 	}
+	s.releaseSequencedBytesLocked(replica, byReplica[replica])
 	byReplica[replica] = &receivedValue{value: value, rawHash: rawHash, rawLen: len(raw), receivedAt: now}
 	s.refreshAggregateLocked(key, endpointID)
 }
@@ -936,9 +950,11 @@ func (s *P2PSyncer) applyValueLocked(
 func (s *P2PSyncer) applyDeletesLocked(key fwkdl.StateKey, replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string) {
 	for _, endpointID := range deleted {
 		if byReplica, ok := byEndpoint[endpointID]; ok {
-			if _, had := byReplica[replica]; !had {
+			rv, had := byReplica[replica]
+			if !had {
 				continue
 			}
+			s.releaseSequencedBytesLocked(replica, rv)
 			delete(byReplica, replica)
 			if len(byReplica) == 0 {
 				delete(byEndpoint, endpointID)
@@ -1011,6 +1027,7 @@ func (s *P2PSyncer) expire(now time.Time) {
 			for replica, rv := range byReplica {
 				age := now.Sub(rv.receivedAt)
 				if age > ttl {
+					s.releaseSequencedBytesLocked(replica, rv)
 					delete(byReplica, replica)
 					expired = true
 				} else if age > s.stateTTL {
