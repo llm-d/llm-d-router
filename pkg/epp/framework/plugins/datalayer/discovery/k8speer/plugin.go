@@ -85,6 +85,7 @@ type Plugin struct {
 
 var _ fwkdl.PeerDiscovery = (*Plugin)(nil)
 var _ fwkdl.Registrant = (*Plugin)(nil)
+var _ fwkdl.SelfIdentifier = (*Plugin)(nil)
 
 func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	p := &params{}
@@ -113,13 +114,14 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 		log.FromContext(handle.Context()).Info("NAMESPACE is unset; cannot validate configured peer namespace", "namespace", p.Namespace)
 	}
 	selfAddress := os.Getenv("POD_IP")
-	selfName := ""
-	if selfAddress == "" {
-		var err error
-		selfName, err = os.Hostname()
-		if err != nil {
+	selfName := os.Getenv("POD_NAME")
+	if selfName == "" {
+		// The hostname is the Pod name unless the Pod sets spec.hostname.
+		hostname, err := os.Hostname()
+		if err != nil && selfAddress == "" {
 			return nil, fmt.Errorf("%s: get hostname: %w", PluginType, err)
 		}
+		selfName = hostname
 	}
 	selector, err := labels.Parse(p.Selector)
 	if err != nil {
@@ -145,6 +147,15 @@ func (p *Plugin) TypedName() fwkplugin.TypedName { return p.typedName }
 
 // Namespace returns the namespace watched for peer Pods.
 func (p *Plugin) Namespace() string { return p.namespace }
+
+// SelfID returns this replica's Pod, or the zero value when neither POD_NAME
+// nor the hostname is known.
+func (p *Plugin) SelfID() types.NamespacedName {
+	if p.selfName == "" {
+		return types.NamespacedName{}
+	}
+	return types.NamespacedName{Namespace: p.namespace, Name: p.selfName}
+}
 
 // RegisterDependencies registers the Pod notification source used for peer
 // discovery. The datalayer runtime owns the Kubernetes watch and dispatches

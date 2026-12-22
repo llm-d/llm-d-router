@@ -19,6 +19,7 @@ package k8speer
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
@@ -45,6 +46,7 @@ func (r *testRegistrar) Register(reg fwkdl.PendingRegistration) error {
 func TestFactoryUsesHostnameWhenPodIPUnset(t *testing.T) {
 	t.Setenv("NAMESPACE", "ns")
 	t.Setenv("POD_IP", "")
+	t.Setenv("POD_NAME", "")
 
 	plugin, err := Factory("peer-disc", fwkplugin.StrictDecoder(
 		json.RawMessage(`{"selector":"app=epp","port":"9002","namespace":"ns"}`)), nil)
@@ -57,6 +59,38 @@ func TestFactoryUsesHostnameWhenPodIPUnset(t *testing.T) {
 	}
 	if peerPlugin.acceptsPod(makePod(peerPlugin.selfName, "ns", "10.0.0.1", map[string]string{"app": "epp"}, true)) {
 		t.Fatal("plugin accepts self Pod when POD_IP is unset")
+	}
+}
+
+func TestFactoryReportsOwnPodAsSelfID(t *testing.T) {
+	t.Setenv("NAMESPACE", "ns")
+	t.Setenv("POD_IP", "10.0.0.1")
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatalf("Hostname: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		podName string
+		want    string
+	}{
+		{name: "pod_name_env", podName: "epp-0", want: "epp-0"},
+		{name: "hostname_without_pod_name", podName: "", want: hostname},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("POD_NAME", tc.podName)
+			plugin, err := Factory("peer-disc", fwkplugin.StrictDecoder(
+				json.RawMessage(`{"selector":"app=epp","port":"9002","namespace":"ns"}`)), nil)
+			if err != nil {
+				t.Fatalf("Factory: %v", err)
+			}
+			want := types.NamespacedName{Namespace: "ns", Name: tc.want}
+			if got := plugin.(*Plugin).SelfID(); got != want {
+				t.Fatalf("SelfID() = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -302,6 +336,12 @@ func TestAcceptsPod(t *testing.T) {
 			want:            false,
 		},
 		{
+			name:            "default_self_name_rejected",
+			includeNotReady: false,
+			pod:             podWith("epp-self", "10.0.0.9", matchingLabels, corev1.PodRunning, true, false),
+			want:            false,
+		},
+		{
 			name:            "include_not_ready_label_mismatch_rejected",
 			includeNotReady: true,
 			pod:             podWith("other", "10.0.0.2", otherLabels, corev1.PodRunning, false, false),
@@ -313,6 +353,7 @@ func TestAcceptsPod(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NAMESPACE", "ns")
 			t.Setenv("POD_IP", "10.0.0.1")
+			t.Setenv("POD_NAME", "epp-self")
 			raw, err := json.Marshal(params{
 				Selector:        "app=epp",
 				Port:            "9002",
