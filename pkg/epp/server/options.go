@@ -104,6 +104,7 @@ type Options struct {
 	GRPCHealthPort          uint16   // The port used for gRPC liveness and readiness probes.
 	EnablePprof             bool     // Enables pprof handlers.
 	EnableEndpointsAPI      bool     // Serves the read-only endpoints API on the metrics server.
+	EnableSessionsAPI       bool     // Serves the session state read and control API on the metrics server.
 	CertPath                string   // The path to the certificate for secure serving.
 	EnableCertReload        bool     // Enables certificate reloading of the certificates specified in --cert-path.
 	SecureServing           bool     // Enables secure serving.
@@ -273,6 +274,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"Enables pprof handlers. Defaults to true. Set to false to disable pprof handlers.")
 	fs.BoolVar(&opts.EnableEndpointsAPI, "enable-endpoints-api", opts.EnableEndpointsAPI,
 		"Serves a read-only list of the pool's endpoints and their labels at "+engine.EndpointsAPIPath+" on the metrics server. Defaults to false.")
+	fs.BoolVar(&opts.EnableSessionsAPI, "enable-sessions-api", opts.EnableSessionsAPI,
+		"Serves the session state read and control API at "+engine.SessionsAPIPath+" on the metrics server. Defaults to false.")
 	fs.IntVar(&opts.SchedulingDecisionsHistory, "scheduling-decisions-history", opts.SchedulingDecisionsHistory,
 		"Number of recent scheduling decisions retained for the /debug/scheduling/recent endpoint. "+
 			"0 disables the endpoint and decision collection. Defaults to 0.")

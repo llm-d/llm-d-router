@@ -620,7 +620,7 @@ func TestServeMetrics_ServesPluginState(t *testing.T) {
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
 	errCh := make(chan error, 1)
-	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil) }()
+	go func() { errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, handle, nil, nil) }()
 
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.PluginStateDebugPath)
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -672,7 +672,7 @@ func TestServeMetrics_EndpointsAPIOptIn(t *testing.T) {
 			require.NoError(t, err)
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI)
+				errCh <- serveMetrics(ctx, fmt.Sprintf(":%d", port), false, testutils.NewTestHandle(ctx), endpointsAPI, nil)
 			}()
 
 			url := fmt.Sprintf("http://127.0.0.1:%d%s", port, engine.EndpointsAPIPath)

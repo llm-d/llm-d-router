@@ -1198,3 +1198,15 @@ func TestLeaderElectionOverride(t *testing.T) {
 		t.Errorf("override changed manager options with leader election disabled: %+v", disabled)
 	}
 }
+
+func TestSessionsAPI_EnableFlagDefaultOff(t *testing.T) {
+	t.Parallel()
+
+	opts := NewOptions()
+	require.False(t, opts.EnableSessionsAPI)
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{"--enable-sessions-api"}))
+	require.True(t, opts.EnableSessionsAPI)
+}

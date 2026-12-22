@@ -161,7 +161,7 @@ func TestRegisterAdminHandlers_EndpointsAPI(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
 		eng, _ := newEngine()
 		mux := muxRegistrar{ServeMux: http.NewServeMux()}
-		require.NoError(t, registerAdminHandlers(mux, eng.AdminHandlers(), false))
+		require.NoError(t, registerAdminHandlers(mux, eng.AdminHandlers(), false, false))
 		require.Equal(t, http.StatusNotFound, getStatus(mux, engine.EndpointsAPIPath))
 		require.Equal(t, http.StatusOK, getStatus(mux, engine.PluginStateDebugPath))
 		require.Equal(t, http.StatusOK, getStatus(mux, engine.SchedulingDecisionsDebugPath))
@@ -170,7 +170,7 @@ func TestRegisterAdminHandlers_EndpointsAPI(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
 		eng, d := newEngine()
 		mux := muxRegistrar{ServeMux: http.NewServeMux()}
-		require.NoError(t, registerAdminHandlers(mux, eng.AdminHandlers(), true))
+		require.NoError(t, registerAdminHandlers(mux, eng.AdminHandlers(), true, true))
 		require.Equal(t, http.StatusServiceUnavailable, getStatus(mux, engine.EndpointsAPIPath))
 		close(d.ready)
 		require.Equal(t, http.StatusOK, getStatus(mux, engine.EndpointsAPIPath))

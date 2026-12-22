@@ -378,11 +378,13 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 
 // AdminHandlers returns the transport-neutral HTTP debug and inspection handlers
 // keyed by URL path for whichever backing components are configured. Callers
-// decide which paths to expose (for example gating /v1/endpoints on a flag).
+// decide which paths to expose (for example gating /v1/endpoints and
+// /v1/sessions/ on flags).
 func (e *Engine) AdminHandlers() map[string]http.Handler {
-	handlers := make(map[string]http.Handler, 3)
+	handlers := make(map[string]http.Handler, 4)
 	if e.pluginHandle != nil {
 		handlers[PluginStateDebugPath] = NewPluginStateDebugHandler(e.pluginHandle)
+		handlers[SessionsAPIPath] = NewSessionsAPIHandler(e.pluginHandle)
 	}
 	if e.datastore != nil {
 		ready := e.endpointsReady

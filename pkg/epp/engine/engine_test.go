@@ -303,6 +303,7 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	handlers := eng.AdminHandlers()
 	require.Contains(t, handlers, PluginStateDebugPath)
 	require.Contains(t, handlers, EndpointsAPIPath)
+	require.Contains(t, handlers, SessionsAPIPath)
 	require.Contains(t, handlers, SchedulingDecisionsDebugPath)
 
 	rec := httptest.NewRecorder()
