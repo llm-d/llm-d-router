@@ -824,6 +824,10 @@ if ! grep -q -- "- name: decode$" <<<"${output}" || grep -q -- "- name: encode$"
 fi
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.my-scorer must be a map with' "${coordinator_args[@]}" \
   --set router.coordinator.roles.decode.plugins.my-scorer.parameters.threshold=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.my-scorer must be a map with' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.my-scorer.type=1
+expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.queue-scorer.params is not supported' "${coordinator_args[@]}" \
+  --set router.coordinator.roles.decode.plugins.queue-scorer.params.threshold=1
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode.plugins.queue-scorer differs from the plugin of the same name in another role' "${coordinator_args[@]}" \
   --set router.coordinator.roles.decode.plugins.queue-scorer.parameters.threshold=1
 expect_reject llm-d-router-standalone 'router.latencyPredictor.enabled is not supported with the built-in EPP config' "${coordinator_args[@]}" \

@@ -150,8 +150,13 @@ grpcAllowedMethods:
     {{- range $role := $coordRoles }}
     {{- range $name, $plugin := $role.plugins }}
     {{- if not (kindIs "invalid" $plugin) }}
-    {{- if or (not (kindIs "map" $plugin)) (not $plugin.type) }}
-    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s must be a map with type and optional parameters" $role.name $name) }}
+    {{- if or (not (kindIs "map" $plugin)) (not (kindIs "string" $plugin.type)) (not $plugin.type) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s must be a map with a string type and optional parameters" $role.name $name) }}
+    {{- end }}
+    {{- range $key, $_ := $plugin }}
+    {{- if not (has $key (list "type" "parameters")) }}
+    {{- fail (printf ".Values.router.coordinator.roles.%s.plugins.%s.%s is not supported; set type and parameters, the map key is the plugin name" $role.name $name $key) }}
+    {{- end }}
     {{- end }}
     {{- $entry := merge (dict "name" $name) (pick $plugin "type" "parameters") }}
     {{- if not (hasKey $declared $name) }}
