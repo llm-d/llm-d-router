@@ -79,18 +79,26 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: file-disc
 `
 
-	// fileDiscoveryP2PConfig adds a p2p-syncer named p2p to fileDiscoveryConfig.
-	// header goes after the kind line and tail after the dataLayer block.
-	fileDiscoveryP2PConfig := func(header, tail string) string {
+	// fileDiscoverySyncerConfig returns the plugins and dataLayer block of
+	// fileDiscoveryConfig plus a plugin named syncer, defined by syncerPlugin.
+	// flowControl.crossReplica references it when flowControl is set, and
+	// dataLayer.crossReplica otherwise.
+	fileDiscoverySyncerConfig := func(syncerPlugin string, flowControl bool) string {
+		header, tail := "", "  crossReplica:\n    syncerPluginRef: syncer\n"
+		if flowControl {
+			header, tail = "featureGates:\n- flowControl\n", "flowControl:\n  crossReplica:\n    syncerPluginRef: syncer\n"
+		}
 		return editBase(t, "kind: EndpointPickerConfig\nplugins:\n- type: approx-prefix-cache-producer",
 			"kind: EndpointPickerConfig\n"+header+"plugins:\n- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+
-				"\n- name: p2p\n  type: p2p-syncer\n  parameters:\n    port: \"9010\""+
+				"\n- name: syncer\n  "+syncerPlugin+
 				"\n- type: approx-prefix-cache-producer") + `dataLayer:
   discovery:
     endpoints:
       pluginRef: file-disc
 ` + tail
 	}
+	const p2pSyncerPlugin = "type: p2p-syncer\n  parameters:\n    port: \"9010\""
+	const redisSyncerPlugin = "type: redis-syncer"
 
 	peersConfig := func(ref string) string {
 		return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
@@ -178,15 +186,25 @@ func TestValidateConfig(t *testing.T) {
 		},
 		{
 			name:       "data_layer_p2p_syncer_with_file_discovery",
-			configText: fileDiscoveryP2PConfig("", "  crossReplica:\n    syncerPluginRef: p2p\n"),
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, false),
 			allowAlpha: true,
-			wantErr:    `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
 		},
 		{
 			name:       "flow_control_p2p_syncer_with_file_discovery",
-			configText: fileDiscoveryP2PConfig("featureGates:\n- flowControl\n", "flowControl:\n  crossReplica:\n    syncerPluginRef: p2p\n"),
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, true),
 			allowAlpha: true,
-			wantErr:    `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "data_layer_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, false),
+			allowAlpha: true,
+		},
+		{
+			name:       "flow_control_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, true),
+			allowAlpha: true,
 		},
 		{
 			name:       "peer discovery references an undefined plugin",

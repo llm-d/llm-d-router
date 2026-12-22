@@ -589,6 +589,9 @@ cluster-free discovery plugins such as `file-discovery`:
   [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
   notification sources are bound to the controller manager as in the default
   Kubernetes mode.
+- **Peer discovery**, with cluster-free discovery plugins only. The EPP rejects
+  a cross-replica syncer that consumes the peer set, such as `p2p-syncer`; see
+  [Consuming the peer set](peer-discovery.md#consuming-the-peer-set).
 
 If you copy a Kubernetes EPP config into a discovery-plugin deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
@@ -703,14 +706,6 @@ dataLayer:
 ```
 
 ### 3. Start the EPP
-
-File-discovery mode runs no
-[peer discovery](peer-discovery.md#consuming-the-peer-set), so the EPP rejects
-a cross-replica syncer that needs the peer set, such as `p2p-syncer`, in
-`--validate-config` and at startup. The check covers
-`dataLayer.crossReplica.syncerPluginRef` and
-`flowControl.crossReplica.syncerPluginRef`. A syncer backed by its own store,
-such as `redis-syncer`, does not need the peer set and is not affected.
 
 ```bash
 epp \

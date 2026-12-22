@@ -609,7 +609,7 @@ flowControl:
 	})
 
 	t.Run("non_k8s_start_starts_flow_control_only_syncer_and_propagates_error", func(t *testing.T) {
-		// RunModeNonK8s rejects a syncer that consumes peers, so this one does not.
+		// RunModeNonK8s rejects a PeerConsumer, so this syncer does not implement one.
 		const plainSyncerType = "test-engine-fc-only-plain-syncer"
 		syncer := newLifecycleSyncer(plainSyncerType, "fc-syncer")
 		syncer.startErr = errors.New("port busy")

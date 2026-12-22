@@ -112,7 +112,7 @@ func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.Endpoi
 // RunModeNonK8s such a syncer would never receive peers.
 func rejectPeerConsumer(handle fwkplugin.Handle, eppConfig *config.Config) error {
 	var fcSyncer fwkplugin.Plugin
-	if eppConfig != nil && eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
+	if eppConfig != nil && eppConfig.FlowControlConfig != nil {
 		fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
 	}
 	for _, syncer := range collectCrossReplicaSyncers(handle, fcSyncer) {

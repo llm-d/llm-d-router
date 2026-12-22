@@ -133,8 +133,11 @@ creates the store, hands it to the configured syncer if that syncer implements
 `PeerConsumer`, and starts discovery against the same store. The syncer holds
 the source rather than a snapshot, so peers discovered after startup are
 visible without re-wiring and departing replicas drop out of its view.
-File-discovery mode runs no peer discovery and rejects a syncer that
-implements `PeerConsumer`.
+
+With a cluster-free discovery plugin, such as `file-discovery` or
+`multicluster-file-discovery`, the EPP runs no peer discovery. Then
+`--validate-config` and startup fail when `dataLayer.crossReplica` or
+`flowControl.crossReplica` names a syncer that implements `PeerConsumer`.
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the
