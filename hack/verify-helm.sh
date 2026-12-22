@@ -816,6 +816,19 @@ verify_coordinator_validation_failure "one plugin name with two definitions" \
   --set router.coordinator.roles.decode.plugins.queue-scorer.parameters.threshold=1
 verify_coordinator_validation_failure "the latency predictor with the built-in role config" \
   --set router.latencyPredictor.enabled=true
+for port_key in port gatewayPort metricsPort; do
+  for bad_port in abc 90.5; do
+    expect_reject llm-d-router-standalone "router.coordinator.${port_key} must be an integer" \
+      ${coordinator_base_flags} --set "router.coordinator.${port_key}=${bad_port}"
+  done
+done
+# A null port keeps the default.
+if ! "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+    ${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.gatewayPort=null \
+    | grep -q "address: http://.*:8082"; then
+  echo "router.coordinator.gatewayPort=null did not render the default port 8082"
+  exit 1
+fi
 verify_coordinator_validation_failure "a gateway port out of range" --set router.coordinator.gatewayPort=70000
 verify_coordinator_validation_failure "an inference port equal to the metrics port" --set router.coordinator.port=9090
 verify_coordinator_validation_failure "an extra Service port with the gateway port number" \

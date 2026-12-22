@@ -1053,16 +1053,35 @@ false
 llm-d-router-coordinator: {{ include "llm-d-router.coordinatorName" . }}
 {{- end -}}
 
+{{/*
+The port router.coordinator.<key>, or the default when it is unset or null.
+Parameters: root, key, default.
+*/}}
+{{- define "llm-d-router.coordinator.portValue" -}}
+{{- $coord := .root.Values.router.coordinator | default dict -}}
+{{- $raw := index $coord .key -}}
+{{- if kindIs "invalid" $raw -}}
+  {{- .default -}}
+{{- else -}}
+  {{- $port := trim (toString $raw) -}}
+  {{- /* int converts a string that is not a number to 0, which is a valid metricsPort. */ -}}
+  {{- if not (regexMatch "^[0-9]+$" $port) -}}
+    {{- fail (printf ".Values.router.coordinator.%s must be an integer, got %q" .key $port) -}}
+  {{- end -}}
+  {{- atoi $port -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "llm-d-router.coordinator.gatewayPort" -}}
-{{- dig "gatewayPort" 8082 (.Values.router.coordinator | default dict) | int -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "gatewayPort" "default" 8082) -}}
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.port" -}}
-{{- dig "port" 8081 (.Values.router.coordinator | default dict) | int -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "port" "default" 8081) -}}
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.metricsPort" -}}
-{{- dig "metricsPort" 9090 (.Values.router.coordinator | default dict) | int -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "metricsPort" "default" 9090) -}}
 {{- end -}}
 
 {{/*
