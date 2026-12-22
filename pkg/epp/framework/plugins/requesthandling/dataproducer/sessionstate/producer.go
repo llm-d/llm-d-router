@@ -27,7 +27,9 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -275,7 +277,10 @@ func (p *Producer) Produces() map[fwkplugin.DataKey]any {
 func (p *Producer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
-		Optional: map[fwkplugin.DataKey]any{p.promptHashesDK: attrprefix.PromptBlockHashes{}},
+		Optional: map[fwkplugin.DataKey]any{
+			p.promptHashesDK:          attrprefix.PromptBlockHashes{},
+			agentidentity.ThreadIDKey: "",
+		},
 	}
 }
 
@@ -374,7 +379,8 @@ func (p *Producer) PreRequest(ctx context.Context, request *fwksched.InferenceRe
 	}
 
 	promptHashes, _ := attrprefix.ReadPromptBlockHashes(request, p.promptHashesDK)
-	if p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes), promptHashes) {
+	thread := threadIDFor(request, identity)
+	if p.registry.RecordThreadDispatch(identity, thread, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes), promptHashes) {
 		if ctx != nil && request.RequestID != "" {
 			reqID := request.RequestID
 			stop := context.AfterFunc(ctx, func() {
@@ -438,8 +444,18 @@ func (p *Producer) ResponseBody(
 		ResponseSignal{
 			FinishReason: response.FinishReason,
 			HasToolCalls: response.HasToolCalls,
+			ErrorStatus:  isErrorStatus(response.Headers),
 		},
 	)
+}
+
+// isErrorStatus reports whether the response headers carry a 4xx or 5xx status.
+func isErrorStatus(headers map[string]string) bool {
+	status := headers[reqcommon.PseudoHeaderStatus]
+	if status == "" {
+		status = headers[reqcommon.HeaderStatus]
+	}
+	return status != "" && errcommon.ModelServerStatusCode(status) != ""
 }
 
 // readAgentIdentity returns the agent identity of the request and whether its
@@ -450,6 +466,17 @@ func (p *Producer) readAgentIdentity(request *fwksched.InferenceRequest) (identi
 	}
 	identity, _ = fwksched.ReadRequestAttribute[string](request, agentidentity.AgentIdentityKey)
 	return identity, identity != "" && (p.maxIdentityBytes == 0 || len(identity) <= p.maxIdentityBytes)
+}
+
+func threadIDFor(request *fwksched.InferenceRequest, sessionID string) string {
+	if request == nil {
+		return sessionID
+	}
+	id, ok := fwksched.ReadRequestAttribute[string](request, agentidentity.ThreadIDKey)
+	if !ok {
+		return sessionID
+	}
+	return NormalizeThreadID(id, sessionID)
 }
 
 func (p *Producer) runEviction(ctx context.Context) {
@@ -466,7 +493,11 @@ func (p *Producer) runEviction(ctx context.Context) {
 }
 
 func (p *Producer) evictIdle(now time.Time) {
-	p.registry.EvictIdle(now, p.evictionTTL)
+	if p.evictionTTL > 0 {
+		p.registry.EvictIdle(now, p.evictionTTL)
+	} else {
+		p.registry.AdvanceActiveClocks(now)
+	}
 	sweepLifecycleTimers(p, now, p.toolCallTimeout, p.archiveAfterIdle)
 }
 

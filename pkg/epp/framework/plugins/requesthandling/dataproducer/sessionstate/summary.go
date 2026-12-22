@@ -113,6 +113,9 @@ func computeEndpointSessionSummary(
 							tokens += max(s.LastCompletionTokens, 0)
 						}
 					}
+					if s.Endpoint == endpointID {
+						tokens += s.siblingThreadTokens()
+					}
 				}
 			}
 			if !usedPeeker && s.Endpoint == endpointID {
@@ -198,7 +201,7 @@ func (p *Producer) RefreshEndpointSummaries() {
 		}
 	}
 
-	now := time.Now()
+	now := p.registry.clockNow()
 	seenBlocks := make(map[summaryBlockKey]struct{})
 	for epID, bucket := range buckets {
 		summary := computeEndpointSessionSummary(epID, byEndpoint[epID], p.resolvePrefixPeeker, now, seenBlocks)

@@ -71,6 +71,9 @@ const (
 type ResponseSignal struct {
 	FinishReason string
 	HasToolCalls bool
+	// ErrorStatus reports a 4xx or 5xx model-server status. A rejected turn
+	// without usage allocated no KV, so it commits no footprint.
+	ErrorStatus bool
 }
 
 // isToolCall reports whether the response handed off to client-side tool execution.
@@ -84,6 +87,48 @@ func (s ResponseSignal) isToolCall() bool {
 	default:
 		return false
 	}
+}
+
+const (
+	// DefaultThreadWorkingSetWindow is the session active-time window T over
+	// which an idle thread stays in a session's active working set A_T(t).
+	// Active time advances only while at least one turn of the session is in
+	// flight, freezing during human think-time while aging out finished
+	// short-lived subagents as sibling threads continue executing.
+	DefaultThreadWorkingSetWindow = 3 * time.Minute
+
+	// MaxThreadsPerSession bounds per-session tracked threads against
+	// unbounded client-supplied thread identifiers.
+	MaxThreadsPerSession = 64
+
+	// MaxThreadIDBytes bounds client-supplied thread identifiers before they
+	// are stored as per-session map keys.
+	MaxThreadIDBytes = 256
+)
+
+// ThreadFootprint tracks the committed and in-flight KV token footprint of
+// one conversation thread (main agent or subagent) within a session.
+type ThreadFootprint struct {
+	CommittedTokens  int64
+	InFlightTokens   int64
+	InFlightRequests int
+	LastActiveTau    time.Duration
+}
+
+// Size returns the thread's estimated KV footprint in tokens. Within one thread,
+// each turn resends that thread's history, so committed and in-flight tokens
+// overlap and the larger value is taken.
+func (t ThreadFootprint) Size() int64 {
+	return max(t.CommittedTokens, t.InFlightTokens)
+}
+
+// NormalizeThreadID returns threadID when non-empty and within
+// MaxThreadIDBytes, otherwise falling back to sessionID.
+func NormalizeThreadID(threadID, sessionID string) string {
+	if threadID == "" || len(threadID) > MaxThreadIDBytes {
+		return sessionID
+	}
+	return threadID
 }
 
 // SessionState is the session history visible to a request. The producer
@@ -104,21 +149,112 @@ type SessionState struct {
 	Endpoint               string
 	ContextTokens          int64
 	InFlightTokens         int64
+	WorkingSetTokens       int64
+	Threads                map[string]ThreadFootprint
+	ActiveClock            time.Duration
+	ActiveSince            time.Time
 	Status                 LifecycleStatus
 	LastStateChangeAt      time.Time
 	LastFinishReason       string
 	LastTurnHadToolCall    bool
 	PromptBlockHashes      attrprefix.PromptBlockHashes
+	PromptHashesThread     string
 	LastCompletionTokens   int64
 	LastCompletionEndpoint string
 	VisitedEndpoints       []string
 }
 
-// ContextSize returns the estimated context token footprint for the session.
-// Each turn resends the conversation history, so the committed context total and
-// the in-flight estimates overlap and the larger value is taken.
+// ContextSize returns the session's KV working-set footprint in tokens:
+// sum_{a in A_T(t) U A_running(t)} max(c_a, i_a(t)) across active threads,
+// falling back to max(ContextTokens, InFlightTokens) for unthreaded snapshots.
 func (s SessionState) ContextSize() int64 {
+	if s.WorkingSetTokens > 0 {
+		return max(s.WorkingSetTokens, max(s.ContextTokens, s.InFlightTokens))
+	}
 	return max(s.ContextTokens, s.InFlightTokens)
+}
+
+// WorkingSetSizeAfterCharge projects the session's working-set footprint in
+// tokens after adding an in-flight turn of estimate tokens on threadID at now.
+// Within a thread, committed and in-flight tokens overlap (max); across
+// active threads in A_T(t) U A_running(t), distinct trajectories coexist (sum).
+func (s SessionState) WorkingSetSizeAfterCharge(threadID string, estimate int64, now time.Time) int64 {
+	est := max(estimate, 0)
+	thread := NormalizeThreadID(threadID, s.SessionID)
+	if len(s.Threads) == 0 {
+		// Threads is nil while the root session thread is the only one tracked.
+		if thread == s.SessionID {
+			return max(s.ContextTokens, s.InFlightTokens+est)
+		}
+		return s.ContextSize() + est
+	}
+	tau := s.ActiveClock
+	if s.InFlightRequests > 0 && !s.ActiveSince.IsZero() {
+		if d := now.Sub(s.ActiveSince); d > 0 {
+			tau += d
+		}
+	}
+
+	var total int64
+	if cur, ok := s.Threads[thread]; ok &&
+		(cur.InFlightRequests > 0 || len(s.Threads) == 1 || tau-cur.LastActiveTau <= DefaultThreadWorkingSetWindow) {
+		total = max(cur.CommittedTokens, cur.InFlightTokens+est)
+	} else {
+		total = est
+	}
+
+	type idleEntry struct {
+		id  string
+		tau time.Duration
+		sz  int64
+	}
+	var idle []idleEntry
+	activeOthers := 0
+	for tid, t := range s.Threads {
+		if tid == thread {
+			continue
+		}
+		if t.InFlightRequests > 0 {
+			total += t.Size()
+			activeOthers++
+			continue
+		}
+		if tau-t.LastActiveTau > DefaultThreadWorkingSetWindow {
+			continue
+		}
+		total += t.Size()
+		if len(s.Threads) >= MaxThreadsPerSession {
+			idle = append(idle, idleEntry{id: tid, tau: t.LastActiveTau, sz: t.Size()})
+		}
+	}
+
+	for 1+activeOthers+len(idle) > MaxThreadsPerSession && len(idle) > 0 {
+		oldest := 0
+		for i := 1; i < len(idle); i++ {
+			if idle[i].tau < idle[oldest].tau ||
+				(idle[i].tau == idle[oldest].tau && idle[i].id < idle[oldest].id) {
+				oldest = i
+			}
+		}
+		total -= idle[oldest].sz
+		idle[oldest] = idle[len(idle)-1]
+		idle = idle[:len(idle)-1]
+	}
+	return total
+}
+
+// siblingThreadTokens returns the working-set tokens of active threads other
+// than PromptHashesThread. A prefix peek covers only the hashed thread's
+// blocks, so these tokens are credited on the bound endpoint alongside it.
+func (s *SessionState) siblingThreadTokens() int64 {
+	if len(s.Threads) == 0 {
+		return 0
+	}
+	hashed, ok := s.Threads[NormalizeThreadID(s.PromptHashesThread, s.SessionID)]
+	if !ok {
+		return 0
+	}
+	return max(s.WorkingSetTokens-hashed.Size(), 0)
 }
 
 // EstimatePromptTokens converts a raw request size in bytes to a prompt token

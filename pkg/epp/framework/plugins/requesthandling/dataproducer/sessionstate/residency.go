@@ -58,6 +58,9 @@ func EstimateSessionEndpointResidency(state SessionState, endpointID string, res
 						est.ResidentTokens += max(state.LastCompletionTokens, 0)
 					}
 				}
+				if state.Endpoint == endpointID {
+					est.ResidentTokens += state.siblingThreadTokens()
+				}
 				return est
 			}
 		}
@@ -97,6 +100,9 @@ func DeduplicatedEndpointTokens(sessions []SessionState, endpointID string, reso
 					blockSize = s.PromptBlockHashes.BlockSizeTokens
 				}
 				matched = max(0, min(matched, len(s.PromptBlockHashes.Hashes)))
+				if s.Endpoint == endpointID {
+					total += s.siblingThreadTokens()
+				}
 				if matched <= 0 || blockSize <= 0 {
 					continue
 				}

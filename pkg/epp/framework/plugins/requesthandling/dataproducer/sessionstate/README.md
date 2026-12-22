@@ -71,24 +71,29 @@ The `sessionstate.SessionState` value contains:
 - `Endpoint`: `NamespacedName` string of the primary profile's picked endpoint
   from the latest dispatched turn, or `""` before dispatch or after that endpoint
   leaves the pool.
-- `ContextTokens`: context token footprint of the latest finished turn.
-- `InFlightTokens`: sum of prompt token estimates for turns currently in flight.
+- `ContextTokens`: sum of committed context token footprints across active threads in the session's active working-set window.
+- `InFlightTokens`: sum of prompt token estimates for turns currently in flight across all threads.
+- `WorkingSetTokens`: active-clock working-set footprint `sum max(c_a, i_a)` across active and in-flight threads (3m active-time window, capped at 64 threads).
+- `Threads`: per-thread committed and in-flight token footprints keyed by `thread-id` (falling back to `SessionID` when absent or longer than 256 bytes). Nil while the session's only tracked thread is the `SessionID` thread.
+- `PromptHashesThread`: the thread whose prompt produced `PromptBlockHashes`, `LastCompletionTokens`, and `LastCompletionEndpoint`. A thread replaces the hashes only when no larger thread owns them, so a small subagent turn does not replace the main thread's prefix. Residency estimates add the working set of the other active threads on the bound endpoint.
 
-`SessionState.ContextSize()` returns `max(ContextTokens, InFlightTokens)`.
+`SessionState.ContextSize()` returns the session's working-set footprint (`WorkingSetTokens` when per-thread state is tracked, or `max(ContextTokens, InFlightTokens)` for unthreaded snapshots).
 `EstimatePromptTokens(requestSizeBytes)` converts a raw request size in bytes
 to a token estimate using `request.BytesPerToken`, with a minimum of `1`.
 
 A turn is counted in `PreRequest` once per `RequestID` after scheduling selects
 a target, binding or moving `Endpoint` when the primary profile picked one and
-charging `EstimatePromptTokens(request.RequestSizeBytes)` into `InFlightTokens`.
+charging `EstimatePromptTokens(request.RequestSizeBytes)` into that thread's `InFlightTokens`.
 When a response lifecycle ends (`EndOfStream`), `ResponseBody` removes the turn
-from `InFlightRequests` and deducts its charged estimate from `InFlightTokens`
-for every termination cause. On natural completion, `ContextTokens` updates to
+from `InFlightRequests` and deducts its charged estimate from that thread's `InFlightTokens`
+for every termination cause. On natural completion, the thread's committed footprint updates to
 `Usage.TotalTokens` (or `PromptTokens + CompletionTokens` when `TotalTokens` is
-zero), falling back to the turn's prompt estimate when it exceeds `ContextTokens`;
-abnormal terminations only raise `ContextTokens` to the prompt estimate when it
+zero), falling back to the turn's prompt estimate when it exceeds the thread's committed tokens.
+A response with a 4xx or 5xx status (`:status` or `status` header) and no usage leaves the
+committed tokens unchanged, because the model server allocated no KV for the rejected turn.
+Abnormal terminations only raise the thread's committed tokens to the prompt estimate when it
 exceeds the stored value, and do not contribute to `CompletedRequests` or the
-cumulative token totals because their usage may be incomplete.
+cumulative token totals because their usage may be incomplete. Active session time advances only while at least one turn of the session is in flight, aging out finished subagent threads after 3 minutes of active execution while keeping single-thread sessions equivalent to `max(ContextTokens, InFlightTokens)`.
 
 When `endpoint-notification-source` delivers `EventDelete` for the active
 endpoint object (or `EventAddOrUpdate` replaces it with a new endpoint object),

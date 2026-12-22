@@ -120,7 +120,10 @@ func TestFactoryAndProduces(t *testing.T) {
 	optHashes, ok := dependencies.Optional[attrprefix.PromptBlockHashesDataKey]
 	require.True(t, ok)
 	assert.IsType(t, attrprefix.PromptBlockHashes{}, optHashes)
-	assert.Len(t, dependencies.Optional, 1)
+	optThread, ok := dependencies.Optional[agentidentity.ThreadIDKey]
+	require.True(t, ok)
+	assert.IsType(t, "", optThread)
+	assert.Len(t, dependencies.Optional, 2)
 }
 
 func TestAgentIdentityIsARequiredDependency(t *testing.T) {
@@ -1380,4 +1383,55 @@ func TestProducerDuplicatePreRequestDoesNotBindSecondCancelHook(t *testing.T) {
 	require.True(t, ok)
 	assert.Empty(t, state.InFlightRequestIDs)
 	assert.Equal(t, LifecycleStatusIdle, state.Status)
+}
+
+// A turn the engine rejected with an error status and no usage allocated no KV,
+// so it must not commit its byte estimate as the session's footprint.
+func TestErrorStatusWithoutUsageCommitsNothing(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		headers       map[string]string
+		usage         int
+		wantCommitted int64
+	}{
+		{"400 without usage", map[string]string{":status": "400"}, 0, 120},
+		{"503 without usage", map[string]string{":status": "503"}, 0, 120},
+		{"bare status header", map[string]string{"status": "429"}, 0, 120},
+		{"400 with usage", map[string]string{":status": "400"}, 80, 80},
+		{"200 without usage", map[string]string{":status": "200"}, 0, 500},
+		{"no status header", nil, 0, 500},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			producer := newTestProducer(t)
+			first := requestWithAgentIdentity("s1")
+			first.RequestSizeBytes = 480
+			require.NoError(t, producer.RequestHeader(context.Background(), first))
+			require.NoError(t, producer.PreRequest(context.Background(), first, resultWithProfiles(1)))
+			producer.ResponseBody(context.Background(), first, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Usage:            fwkrequest.Usage{TotalTokens: 120, PromptTokens: 120},
+			}, nil)
+
+			req := requestWithAgentIdentity("s1")
+			req.RequestSizeBytes = 2000 // estimate 500
+			require.NoError(t, producer.RequestHeader(context.Background(), req))
+			require.NoError(t, producer.PreRequest(context.Background(), req, resultWithProfiles(1)))
+			producer.ResponseBody(context.Background(), req, &fwkrh.Response{
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+				Headers:          tt.headers,
+				Usage:            fwkrequest.Usage{TotalTokens: tt.usage, PromptTokens: tt.usage},
+			}, nil)
+
+			state, ok := producer.registry.Lookup("s1")
+			require.True(t, ok)
+			assert.Equal(t, int64(0), state.InFlightTokens)
+			assert.Equal(t, tt.wantCommitted, state.ContextTokens)
+		})
+	}
 }

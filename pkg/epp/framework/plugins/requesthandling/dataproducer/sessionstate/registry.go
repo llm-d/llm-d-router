@@ -18,6 +18,7 @@ package sessionstate
 
 import (
 	"container/list"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 type inflightRequest struct {
 	estimate   int64
 	endpoint   string
+	thread     string
 	stopCancel func() bool
 }
 
@@ -46,10 +48,18 @@ type sessionRecord struct {
 	// yet dispatched or abandoned, such as requests waiting in a flow-control
 	// queue. Guarded by SessionStateRegistry.mu.
 	pendingRequests int64
-	// inflight maps a dispatched requestID to its charged prompt token estimate
-	// and optional context-cancel cleanup handle until settled. Guarded by
-	// SessionStateRegistry.mu.
+	// inflight maps a dispatched requestID to its charged prompt token estimate,
+	// thread identifier, and optional context-cancel cleanup handle until settled.
+	// Guarded by SessionStateRegistry.mu.
 	inflight map[string]inflightRequest
+	// threads tracks committed and in-flight KV footprints per conversation
+	// thread within the session, guarded by SessionStateRegistry.mu.
+	threads map[string]*ThreadFootprint
+	// activeTau accumulates active session time while at least one turn is in
+	// flight, freezing during quiescent periods. Guarded by
+	// SessionStateRegistry.mu.
+	activeTau   time.Duration
+	activeSince time.Time
 	// published is replaced after every write so request-path and endpoint-view
 	// lookups do not take the registry lock.
 	published atomic.Pointer[SessionState]
@@ -77,7 +87,117 @@ func cloneSessionState(state SessionState) SessionState {
 	state.InFlightRequestIDs = slices.Clone(state.InFlightRequestIDs)
 	state.PromptBlockHashes = state.PromptBlockHashes.Clone()
 	state.VisitedEndpoints = slices.Clone(state.VisitedEndpoints)
+	state.Threads = maps.Clone(state.Threads)
 	return state
+}
+
+func (record *sessionRecord) activeTauAtLocked(now time.Time) time.Duration {
+	tau := record.activeTau
+	if len(record.inflight) > 0 && !record.activeSince.IsZero() {
+		if d := now.Sub(record.activeSince); d > 0 {
+			tau += d
+		}
+	}
+	return tau
+}
+
+func (record *sessionRecord) advanceActiveClockLocked(now time.Time) {
+	if len(record.inflight) > 0 && !record.activeSince.IsZero() && now.After(record.activeSince) {
+		record.activeTau = record.activeTauAtLocked(now)
+		record.activeSince = now
+	}
+}
+
+func (record *sessionRecord) ensureThreadLocked(id string) *ThreadFootprint {
+	if record.threads == nil {
+		record.threads = make(map[string]*ThreadFootprint)
+	}
+	if t, ok := record.threads[id]; ok {
+		return t
+	}
+	record.pruneThreadsLocked()
+	record.trimIdleThreadsLocked(MaxThreadsPerSession - 1)
+	t := &ThreadFootprint{}
+	record.threads[id] = t
+	return t
+}
+
+// ownsPromptHashesLocked reports whether thread's prompt hashes should replace
+// the session's PromptBlockHashes: the owning thread is unset, gone, the same
+// thread, or no larger than thread after its charge. A small sibling thread
+// therefore never replaces a larger thread's hashes.
+func (record *sessionRecord) ownsPromptHashesLocked(thread string, t *ThreadFootprint) bool {
+	owner := record.state.PromptHashesThread
+	if owner == "" || owner == thread {
+		return true
+	}
+	cur, ok := record.threads[owner]
+	return !ok || t.Size() >= cur.Size()
+}
+
+func (record *sessionRecord) trimIdleThreadsLocked(limit int) {
+	for len(record.threads) > limit {
+		var victimID string
+		var victim *ThreadFootprint
+		for tid, t := range record.threads {
+			if t.InFlightRequests > 0 {
+				continue
+			}
+			if victim == nil || t.LastActiveTau < victim.LastActiveTau ||
+				(t.LastActiveTau == victim.LastActiveTau && tid < victimID) {
+				victimID = tid
+				victim = t
+			}
+		}
+		if victim == nil {
+			break
+		}
+		delete(record.threads, victimID)
+	}
+}
+
+func (record *sessionRecord) pruneThreadsLocked() {
+	for tid, t := range record.threads {
+		if len(record.threads) <= 1 {
+			break
+		}
+		if t.InFlightRequests == 0 && record.activeTau-t.LastActiveTau > DefaultThreadWorkingSetWindow {
+			delete(record.threads, tid)
+		}
+	}
+	record.trimIdleThreadsLocked(MaxThreadsPerSession)
+}
+
+func (record *sessionRecord) syncThreadsLocked() {
+	record.pruneThreadsLocked()
+	var committed, inflight, workingSet int64
+	var snapshot map[string]ThreadFootprint
+	_, rootOnly := record.threads[record.identity]
+	rootOnly = rootOnly && len(record.threads) == 1
+	if len(record.threads) > 0 && !rootOnly {
+		snapshot = make(map[string]ThreadFootprint, len(record.threads))
+	}
+	for tid, t := range record.threads {
+		committed += t.CommittedTokens
+		inflight += t.InFlightTokens
+		workingSet += t.Size()
+		if snapshot != nil {
+			snapshot[tid] = *t
+		}
+	}
+	record.state.ContextTokens = committed
+	record.state.InFlightTokens = inflight
+	record.state.WorkingSetTokens = workingSet
+	record.state.ActiveClock = record.activeTau
+	record.state.ActiveSince = record.activeSince
+	record.state.Threads = snapshot
+	if record.state.PromptHashesThread != "" && record.threads[record.state.PromptHashesThread] == nil {
+		// The owning thread aged out, so its hashes no longer describe the session.
+		record.state.PromptBlockHashes = attrprefix.PromptBlockHashes{}
+		record.state.PromptHashesThread = ""
+		record.state.LastCompletionTokens = 0
+		record.state.LastCompletionEndpoint = ""
+	}
 }
 
 func (record *sessionRecord) syncInflightLocked() {
@@ -430,16 +550,25 @@ func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, map[string]
 	return sessions, buckets
 }
 
-// RecordDispatch records one request dispatched for the session, binds or moves
-// its endpoint when non-empty and registered, records opaque producer-tagged
-// prompt block hashes when provided, charges promptEstimate into
-// InFlightTokens, and ends the pending state of requestID, if any. Returns true
-// when a new in-flight entry is inserted, and false for an empty identity or
-// requestID or a duplicate in-flight requestID on the same session.
+// RecordDispatch records one request dispatched for the session under its root
+// session thread.
 func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint string, promptEstimate int64, promptHashes attrprefix.PromptBlockHashes) bool {
+	return r.RecordThreadDispatch(identity, identity, requestID, endpoint, promptEstimate, promptHashes)
+}
+
+// RecordThreadDispatch records one request dispatched for threadID within the
+// session, binds or moves its endpoint when non-empty and registered, records
+// opaque producer-tagged prompt block hashes when provided, charges
+// promptEstimate into that thread's in-flight tokens, and ends the pending
+// state of requestID, if any. Returns true when a new in-flight entry is
+// inserted, and false for an empty identity or requestID or a duplicate
+// in-flight requestID on the same session.
+func (r *SessionStateRegistry) RecordThreadDispatch(identity, threadID, requestID, endpoint string, promptEstimate int64, promptHashes attrprefix.PromptBlockHashes) bool {
 	if identity == "" || requestID == "" {
 		return false
 	}
+	thread := NormalizeThreadID(threadID, identity)
+	estimate := max(promptEstimate, 0)
 	now := r.clockNow()
 	r.mu.Lock()
 
@@ -470,15 +599,32 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 			record.syncVisitedEndpointsLocked()
 		}
 	}
-	record.inflight[requestID] = inflightRequest{
-		estimate: max(promptEstimate, 0),
-		endpoint: dispatchedEndpoint,
+	record.advanceActiveClockLocked(now)
+	if len(record.inflight) == 0 {
+		record.activeSince = now
 	}
-	if promptHashes.ProducerName != "" && len(promptHashes.Hashes) > 0 {
+	record.pruneThreadsLocked()
+	t := record.ensureThreadLocked(thread)
+	t.InFlightTokens += estimate
+	t.InFlightRequests++
+	t.LastActiveTau = record.activeTau
+
+	record.inflight[requestID] = inflightRequest{
+		estimate: estimate,
+		endpoint: dispatchedEndpoint,
+		thread:   thread,
+	}
+	if promptHashes.ProducerName != "" && len(promptHashes.Hashes) > 0 && record.ownsPromptHashesLocked(thread, t) {
 		record.state.PromptBlockHashes = promptHashes.Clone()
+		if record.state.PromptHashesThread != thread {
+			record.state.PromptHashesThread = thread
+			record.state.LastCompletionTokens = 0
+			record.state.LastCompletionEndpoint = ""
+		}
 	}
 	record.state.TurnsTaken++
 	record.syncInflightLocked()
+	record.syncThreadsLocked()
 	setLifecycleStatusLocked(record, LifecycleStatusRunning, now)
 	r.syncRecordLocked(identity, record)
 	r.refreshIdleLocked(record)
@@ -600,20 +746,31 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		return
 	}
 	prevStatus := record.state.Status
+	record.advanceActiveClockLocked(now)
 	delete(record.inflight, requestID)
 	stopCancel = entry.stopCancel
 	estimate := entry.estimate
-	record.syncInflightLocked()
-	record.state.LastResponseAt = now
-
-	switch {
-	case naturallyCompleted && usage.TotalTokens > 0:
-		record.state.ContextTokens = usage.TotalTokens
-	case naturallyCompleted && usage.InputTokens+usage.OutputTokens > 0:
-		record.state.ContextTokens = usage.InputTokens + usage.OutputTokens
-	case estimate > record.state.ContextTokens:
-		record.state.ContextTokens = estimate
+	if t, found := record.threads[entry.thread]; found {
+		t.InFlightTokens = max(t.InFlightTokens-estimate, 0)
+		t.InFlightRequests = max(t.InFlightRequests-1, 0)
+		switch {
+		case naturallyCompleted && usage.TotalTokens > 0:
+			t.CommittedTokens = usage.TotalTokens
+		case naturallyCompleted && usage.InputTokens+usage.OutputTokens > 0:
+			t.CommittedTokens = usage.InputTokens + usage.OutputTokens
+		case signal.ErrorStatus:
+			// The model server rejected the turn without usage: no KV was allocated.
+		case estimate > t.CommittedTokens:
+			t.CommittedTokens = estimate
+		}
+		t.LastActiveTau = record.activeTau
 	}
+	if len(record.inflight) == 0 {
+		record.activeSince = time.Time{}
+	}
+	record.syncInflightLocked()
+	record.syncThreadsLocked()
+	record.state.LastResponseAt = now
 
 	turnHadToolCall := false
 	if naturallyCompleted {
@@ -621,10 +778,13 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		record.state.TotalInputTokens += usage.InputTokens
 		record.state.TotalOutputTokens += usage.OutputTokens
 		record.state.TotalCachedTokens += usage.CachedTokens
-		if entry.endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[entry.endpoint] != nil) {
+		switch {
+		case entry.thread != NormalizeThreadID(record.state.PromptHashesThread, identity):
+			// Completion tokens extend only the thread that owns PromptBlockHashes.
+		case entry.endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[entry.endpoint] != nil):
 			record.state.LastCompletionTokens = usage.OutputTokens
 			record.state.LastCompletionEndpoint = entry.endpoint
-		} else {
+		default:
 			record.state.LastCompletionTokens = 0
 			record.state.LastCompletionEndpoint = ""
 		}
@@ -797,8 +957,18 @@ func (r *SessionStateRegistry) cancelInFlightLocked(identity, requestID string, 
 		return nil, false
 	}
 	prevStatus := record.state.Status
+	record.advanceActiveClockLocked(now)
 	delete(record.inflight, requestID)
+	if t, found := record.threads[entry.thread]; found {
+		t.InFlightTokens = max(t.InFlightTokens-entry.estimate, 0)
+		t.InFlightRequests = max(t.InFlightRequests-1, 0)
+		t.LastActiveTau = record.activeTau
+	}
+	if len(record.inflight) == 0 {
+		record.activeSince = time.Time{}
+	}
 	record.syncInflightLocked()
+	record.syncThreadsLocked()
 	record.state.LastResponseAt = now
 	if len(record.inflight) == 0 && record.state.Status == LifecycleStatusRunning {
 		setLifecycleStatusLocked(record, LifecycleStatusIdle, now)
@@ -852,6 +1022,22 @@ func (r *SessionStateRegistry) detachPendingLocked(requestID string) *sessionRec
 	return record
 }
 
+// AdvanceActiveClocks advances the active-time clock of sessions with in-flight
+// turns up to now and prunes finished subagent threads that fell outside
+// DefaultThreadWorkingSetWindow.
+func (r *SessionStateRegistry) AdvanceActiveClocks(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, record := range r.sessions {
+		if len(record.inflight) == 0 {
+			continue
+		}
+		record.advanceActiveClockLocked(now)
+		record.syncThreadsLocked()
+		r.syncRecordLocked(record.identity, record)
+	}
+}
+
 // EvictIdle removes sessions whose latest request or response is older than
 // ttl. Sessions with pending or in-flight requests are retained until those
 // requests are abandoned or end.
@@ -863,7 +1049,13 @@ func (r *SessionStateRegistry) EvictIdle(now time.Time, ttl time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, record := range r.sessions {
-		if len(record.inflight) > 0 || record.pendingRequests > 0 {
+		if len(record.inflight) > 0 {
+			record.advanceActiveClockLocked(now)
+			record.syncThreadsLocked()
+			r.syncRecordLocked(record.identity, record)
+			continue
+		}
+		if record.pendingRequests > 0 {
 			continue
 		}
 		lastActive := record.state.LastSeenAt
