@@ -64,6 +64,16 @@ func (m *Metrics) Updated() bool {
 	return m != nil && !m.UpdateTime.IsZero()
 }
 
+func (m *Metrics) ReportedBlockSize() int {
+	if m == nil {
+		return 0
+	}
+	if m.CachePrefixMatchUnit > 0 {
+		return m.CachePrefixMatchUnit
+	}
+	return max(m.CacheBlockSize, 0)
+}
+
 // NewMetrics initializes a new empty Metrics object.
 func NewMetrics() *Metrics {
 	return &Metrics{

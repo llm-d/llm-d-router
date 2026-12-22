@@ -171,14 +171,22 @@ func (e *cancelOnMetadataEndpoint) GetMetadata() *fwkdl.EndpointMetadata {
 	return e.Endpoint.GetMetadata()
 }
 
+func newTestTokenProcessor(blockSize int) kvblock.TokenProcessor {
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: blockSize})
+	if err != nil {
+		panic(err)
+	}
+	return processor
+}
+
 func newProducerWithIndexer(ctx context.Context, idx kvCacheIndexer) *Producer {
 	return &Producer{
-		typedName:       plugin.TypedName{Type: PluginType, Name: "test"},
-		kvCacheIndexer:  idx,
-		kvEventsConfig:  &kvevents.Config{},
-		dk:              attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("test"),
-		pluginState:     plugin.NewPluginState(ctx),
-		blockSizeTokens: testBlockSize,
+		typedName:      plugin.TypedName{Type: PluginType, Name: "test"},
+		kvCacheIndexer: idx,
+		kvEventsConfig: &kvevents.Config{},
+		dk:             attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("test"),
+		pluginState:    plugin.NewPluginState(ctx),
+		tokenProcessor: newTestTokenProcessor(testBlockSize),
 	}
 }
 
@@ -309,7 +317,7 @@ func TestProduce_BigramLookahead(t *testing.T) {
 		return okA && okB
 	}, time.Second, time.Millisecond)
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = 2
+	p.tokenProcessor = newTestTokenProcessor(2)
 	request := &scheduling.InferenceRequest{
 		RequestID: "bigram-lookahead", TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -388,7 +396,7 @@ func TestProduce_SGLangAndVLLMMultimodalCoexistence(t *testing.T) {
 	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, vllmBatch))
 
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = blockSize
+	p.tokenProcessor = newTestTokenProcessor(blockSize)
 	// Include one trailing token past the second block boundary so both full
 	// cached blocks are servable (the engine recomputes the last prompt token).
 	reqTokens := []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8, 9}
@@ -547,7 +555,7 @@ func TestProduce_SGLangHTTPParserFullPipelineParity(t *testing.T) {
 	require.NoError(t, tpPlugin.Produce(ctx, req, endpoints))
 
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = blockSize
+	p.tokenProcessor = newTestTokenProcessor(blockSize)
 	require.NoError(t, p.Produce(ctx, req, endpoints))
 
 	value, ok := endpoints[0].Get(p.dk)
@@ -585,7 +593,7 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 		}))
 	}
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = 2
+	p.tokenProcessor = newTestTokenProcessor(2)
 	p.speculative = kvcache.NewSpeculativeIndex(time.Minute)
 	request := &scheduling.InferenceRequest{
 		RequestID: "mixed-formats", TargetModel: "test-model",
@@ -665,7 +673,7 @@ func TestProduce_LastPromptBlockIsNotCredited(t *testing.T) {
 			}))
 
 			p := newProducerWithIndexer(ctx, indexer)
-			p.blockSizeTokens = blockSize
+			p.tokenProcessor = newTestTokenProcessor(blockSize)
 			request := &scheduling.InferenceRequest{
 				RequestID: "last-block", TargetModel: "test-model",
 				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -1968,6 +1976,75 @@ func TestNew_BlockSizeFlowsViaTokenProcessor(t *testing.T) {
 	}
 }
 
+func TestConfigParser_AutoTuneDefault(t *testing.T) {
+	got, err := ConfigParser(plugin.StrictDecoder(json.RawMessage(`{}`)), nil)
+	require.NoError(t, err)
+	assert.True(t, got.(PluginConfig).AutoTune)
+
+	got, err = ConfigParser(plugin.StrictDecoder(json.RawMessage(`{"autoTune":false}`)), nil)
+	require.NoError(t, err)
+	assert.False(t, got.(PluginConfig).AutoTune)
+}
+
+func TestProduce_AutoTuneBlockSizeFromMetrics(t *testing.T) {
+	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+	t.Cleanup(cancel)
+
+	idxCfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	const name = "auto"
+	p, err := New(ctx, name, PluginConfig{
+		AutoTune:          true,
+		IndexerConfig:     idxCfg,
+		KVEventsSourceRef: "source",
+	})
+	require.NoError(t, err)
+
+	endpoint := endpointWithMetrics("pod-a", "10.0.0.1", &fwkdl.Metrics{CacheBlockSize: 4})
+	tokens := make([]uint32, 9)
+	for i := range tokens {
+		tokens[i] = uint32(i + 1)
+	}
+	request := func(id string) *scheduling.InferenceRequest {
+		return &scheduling.InferenceRequest{
+			RequestID:   id,
+			TargetModel: "m",
+			Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+				Prompts: []fwkrequest.PromptTokens{{TokenIDs: tokens}},
+			}},
+		}
+	}
+	matchInfo := func() *attrprefix.PrefixCacheMatchInfo {
+		raw, ok := endpoint.Get(attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name))
+		require.True(t, ok)
+		info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
+		require.True(t, ok)
+		return info
+	}
+
+	require.NoError(t, p.Produce(ctx, request("tune"), []scheduling.Endpoint{endpoint}))
+	info := matchInfo()
+	require.Equal(t, 4, info.BlockSizeTokens())
+	require.Equal(t, 2, info.TotalBlocks())
+
+	source := kvevents.EventSource{
+		Endpoint:  p.indexPodIdentifier(endpoint.GetMetadata()),
+		ModelName: "m",
+	}
+	require.NoError(t, p.sharedEvents.ProcessEvents(ctx, source, kvevents.EventBatch{
+		Events: []kvevents.GenericEvent{&kvevents.BlockStoredEvent{
+			BlockHashes: []uint64{123, 456},
+			Tokens:      tokens[:8],
+			BlockSize:   4,
+		}},
+	}))
+	require.NoError(t, p.Produce(ctx, request("match"), []scheduling.Endpoint{endpoint}))
+	info = matchInfo()
+	assert.Equal(t, 4, info.BlockSizeTokens())
+	assert.Equal(t, 2, info.CachedBlockCount())
+	assert.Equal(t, 2, info.TotalBlocks())
+}
+
 func TestNewRejectsUnsupportedKVEventEngineType(t *testing.T) {
 	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
 	t.Cleanup(cancel)
@@ -2057,7 +2134,7 @@ func TestDumpState(t *testing.T) {
 		typedName:          plugin.TypedName{Type: PluginType, Name: "x"},
 		subscribersManager: &fakeSubscriberManager{ids: []string{"ns/pod-b", "ns/pod-a"}},
 		speculative:        speculative,
-		blockSizeTokens:    64,
+		tokenProcessor:     newTestTokenProcessor(64),
 	}
 
 	payload, err := p.DumpState()

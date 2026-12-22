@@ -24,6 +24,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/fxamacker/cbor/v2"
@@ -105,13 +106,17 @@ type TokenProcessor interface {
 
 	// BlockSize returns the number of tokens per block used by this processor.
 	BlockSize() int
+
+	// SetBlockSize updates the grid shared by request and KV-event hashing.
+	SetBlockSize(blockSize int)
 }
 
 // chunkedTokenDatabase is a concrete implementation of TokenDatabase.
 // It mimics the chunkedTokenDatabase in the Python code.
 type chunkedTokenDatabase struct {
 	TokenProcessorConfig
-	encoder cbor.EncMode // cached CBOR encoder for interoperable encoding
+	encoder   cbor.EncMode // cached CBOR encoder for interoperable encoding
+	blockSize atomic.Int64
 }
 
 var _ TokenProcessor = &chunkedTokenDatabase{}
@@ -166,10 +171,12 @@ func NewChunkedTokenDatabase(config *TokenProcessorConfig) (TokenProcessor, erro
 		return nil, fmt.Errorf("failed to create CBOR encoder: %w", err)
 	}
 
-	return &chunkedTokenDatabase{
+	db := &chunkedTokenDatabase{
 		TokenProcessorConfig: cfg,
 		encoder:              encoder,
-	}, nil
+	}
+	db.SetBlockSize(cfg.BlockSizeTokens)
+	return db, nil
 }
 
 // getInitHash returns the initial hash for the given model name.
@@ -328,7 +335,12 @@ func (db *chunkedTokenDatabase) prefixHashes(
 
 // BlockSize returns the number of tokens per block.
 func (db *chunkedTokenDatabase) BlockSize() int {
-	return db.BlockSizeTokens
+	return int(db.blockSize.Load())
+}
+
+// SetBlockSize updates the grid shared by request and KV-event hashing.
+func (db *chunkedTokenDatabase) SetBlockSize(blockSize int) {
+	db.blockSize.Store(int64(blockSize))
 }
 
 // TokensToKVBlockKeys converts tokens into kv_block.Keys.
@@ -336,7 +348,7 @@ func (db *chunkedTokenDatabase) TokensToKVBlockKeys(
 	parentKey BlockHash, tokens []uint32, modelName string,
 	extraFeatures []*BlockExtraFeatures,
 ) ([]BlockHash, error) {
-	bs := db.BlockSizeTokens
+	bs := db.BlockSize()
 	keys, err := db.chunksToKVBlockKeys(
 		parentKey, tokens, len(tokens)/bs, bs, bs, modelName, extraFeatures, 0)
 	if err != nil {

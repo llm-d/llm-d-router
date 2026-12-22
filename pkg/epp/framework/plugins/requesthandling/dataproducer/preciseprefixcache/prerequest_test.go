@@ -793,11 +793,11 @@ func TestProduceThenPreRequest_NoScoredCandidates_BothMaximaFallBack(t *testing.
 // through to the recorded metric.
 func newProducerForProduceAndPreRequest(ctx context.Context, name string, idx kvCacheIndexer) *Producer {
 	return &Producer{
-		typedName:       plugin.TypedName{Type: PluginType, Name: name},
-		kvCacheIndexer:  idx,
-		dk:              attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
-		pluginState:     plugin.NewPluginState(ctx),
-		blockSizeTokens: testBlockSize,
+		typedName:      plugin.TypedName{Type: PluginType, Name: name},
+		kvCacheIndexer: idx,
+		dk:             attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		pluginState:    plugin.NewPluginState(ctx),
+		tokenProcessor: newTestTokenProcessor(testBlockSize),
 	}
 }
 
