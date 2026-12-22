@@ -231,25 +231,39 @@ func (p *Producer) Produce(context.Context, *fwksched.InferenceRequest, []fwksch
 	return nil
 }
 
-// RequestAbandoned ends the pending state of a request that leaves before
-// PreRequest, for example when flow control rejects it.
+// RequestAbandoned ends the pending or in-flight state of a request that
+// leaves before completion, for example when flow control rejects it or a
+// sibling PreRequest plugin fails.
 func (p *Producer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil {
 		return
 	}
-	p.registry.ReleasePending(request.RequestID)
+	identity, ok := p.readAgentIdentity(request)
+	if !ok {
+		p.registry.ReleasePending(request.RequestID)
+		return
+	}
+	p.registry.AbandonRequest(identity, request.RequestID)
 }
 
 // PreRequest records one dispatched turn, binds the primary profile's picked
 // endpoint when present, and charges the prompt token estimate into
 // InFlightTokens. A request counts once even when several profiles run.
-func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
+func (p *Producer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	identity, ok := p.readAgentIdentity(request)
 	if !ok {
 		return nil
 	}
 
-	p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes))
+	if p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes)) {
+		if ctx != nil && request.RequestID != "" {
+			reqID := request.RequestID
+			stop := context.AfterFunc(ctx, func() {
+				p.registry.CancelInFlight(identity, reqID)
+			})
+			p.registry.BindInFlightCancel(identity, reqID, stop)
+		}
+	}
 	return nil
 }
 

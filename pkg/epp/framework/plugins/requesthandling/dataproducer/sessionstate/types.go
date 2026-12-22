@@ -88,6 +88,7 @@ type SessionState struct {
 	LastSeenAt          time.Time
 	LastResponseAt      time.Time
 	InFlightRequests    int64
+	InFlightRequestIDs  []string
 	CompletedRequests   int64
 	TotalInputTokens    int64
 	TotalOutputTokens   int64

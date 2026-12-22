@@ -372,11 +372,10 @@ func (p *InFlightLoadProducer) onPrefillComplete(ctx context.Context, requestID 
 		if endpoint == nil || endpoint.GetMetadata() == nil {
 			continue
 		}
-		switch {
-		case profileName == result.PrefillProfileName:
+		if profileName == result.PrefillProfileName {
 			p.release(endpoint, requestID, profileName)
-		case !p.addEstimatedOutputTokens:
-			p.releaseTokensEarly(endpoint, requestID, profileName)
+		} else {
+			p.markDecodeAndReleaseTokens(endpoint, requestID, profileName, !p.addEstimatedOutputTokens)
 		}
 	}
 }

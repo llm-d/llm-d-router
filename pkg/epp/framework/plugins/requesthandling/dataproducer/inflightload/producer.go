@@ -56,7 +56,23 @@ import (
 
 const (
 	InFlightLoadProducerType = inflightloadconstants.InFlightLoadProducerType
+
+	requestLoadStateKey = fwkplugin.StateKey("request_load")
 )
+
+// RequestTargetLoad describes one live target profile held by an in-flight request.
+type RequestTargetLoad struct {
+	EndpointID   string
+	Profile      string
+	Tokens       int64
+	PromptTokens int64
+	InDecode     bool
+}
+
+// RequestLoadReader exposes read-only lookup of live in-flight targets by request ID.
+type RequestLoadReader interface {
+	LookupRequest(requestID string) ([]RequestTargetLoad, bool)
+}
 
 // Config controls optional behaviors of InFlightLoadProducer.
 type Config struct {
@@ -246,6 +262,7 @@ var (
 	_ datalayer.LocalInFlightLoadReader = (*InFlightLoadProducer)(nil)
 	_ fwkplugin.ConsumerPlugin          = &InFlightLoadProducer{}
 	_ fwkplugin.StateDumper             = &InFlightLoadProducer{}
+	_ RequestLoadReader                 = (*InFlightLoadProducer)(nil)
 )
 
 type InFlightLoadProducer struct {
@@ -292,7 +309,11 @@ type InFlightLoadProducer struct {
 // can race safely: whichever swaps first does the decrement, the other
 // sees 0 and is a no-op.
 type addedTokensEntry struct {
-	tokens atomic.Int64
+	endpointID   string
+	profile      string
+	promptTokens int64
+	inDecode     atomic.Bool
+	tokens       atomic.Int64
 	// tokenCounter and requestCounter point at the exact tracker counter instances this request
 	// incremented in PreRequest. A release decrements these instances directly, so it always lands
 	// on the counter that received the increment. If the endpoint flaps (delete + recreate under the
@@ -327,6 +348,9 @@ func (e *addedTokensEntry) Clone() fwkplugin.StateData {
 		return nil
 	}
 	clone := &addedTokensEntry{
+		endpointID:     e.endpointID,
+		profile:        e.profile,
+		promptTokens:   e.promptTokens,
 		tokenCounter:   e.tokenCounter,
 		requestCounter: e.requestCounter,
 		pendingCounter: e.pendingCounter,
@@ -335,10 +359,87 @@ func (e *addedTokensEntry) Clone() fwkplugin.StateData {
 		onRelease:      e.onRelease,
 		postScrape:     e.postScrape,
 	}
+	clone.inDecode.Store(e.inDecode.Load())
 	clone.tokens.Store(e.tokens.Load())
 	clone.requests.Store(e.requests.Load())
 	clone.pending.Store(e.pending.Load())
 	return clone
+}
+
+// requestLoadEntry groups all live profile entries for one request under a
+// single PluginState key so LookupRequest can inspect live targets in O(profiles)
+// without indexing by endpoint or knowing about sessions.
+type requestLoadEntry struct {
+	mu       sync.Mutex
+	profiles map[string]*addedTokensEntry
+}
+
+var _ fwkplugin.EvictableStateData = (*requestLoadEntry)(nil)
+
+func (r *requestLoadEntry) Clone() fwkplugin.StateData {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	copied := make(map[string]*addedTokensEntry, len(r.profiles))
+	for k, e := range r.profiles {
+		copied[k] = e.Clone().(*addedTokensEntry)
+	}
+	return &requestLoadEntry{profiles: copied}
+}
+
+func (r *requestLoadEntry) OnEvicted(requestID string, key fwkplugin.StateKey) {
+	r.mu.Lock()
+	entries := r.profiles
+	r.profiles = nil
+	r.mu.Unlock()
+	for k, e := range entries {
+		e.OnEvicted(requestID, fwkplugin.StateKey(k))
+	}
+}
+
+func (r *requestLoadEntry) deleteProfile(profileKey string) *addedTokensEntry {
+	r.mu.Lock()
+	entry := r.profiles[profileKey]
+	delete(r.profiles, profileKey)
+	r.mu.Unlock()
+	return entry
+}
+
+func (r *requestLoadEntry) getProfile(profileKey string) *addedTokensEntry {
+	r.mu.Lock()
+	entry := r.profiles[profileKey]
+	r.mu.Unlock()
+	return entry
+}
+
+func (r *requestLoadEntry) snapshot() []RequestTargetLoad {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.profiles) == 0 {
+		return nil
+	}
+	out := make([]RequestTargetLoad, 0, len(r.profiles))
+	for _, entry := range r.profiles {
+		if entry.requests.Load() <= 0 {
+			continue
+		}
+		out = append(out, RequestTargetLoad{
+			EndpointID:   entry.endpointID,
+			Profile:      entry.profile,
+			Tokens:       entry.tokens.Load(),
+			PromptTokens: entry.promptTokens,
+			InDecode:     entry.inDecode.Load(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Profile != out[j].Profile {
+			return out[i].Profile < out[j].Profile
+		}
+		return out[i].EndpointID < out[j].EndpointID
+	})
+	return out
 }
 
 func (e *addedTokensEntry) OnEvicted(_ string, _ fwkplugin.StateKey) {
@@ -682,6 +783,9 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 
+	reqEntry := &requestLoadEntry{
+		profiles: make(map[string]*addedTokensEntry, len(result.ProfileResults)),
+	}
 	tracked := false
 	for profileName, profileResult := range result.ProfileResults {
 		if profileResult == nil || len(profileResult.TargetEndpoints) == 0 {
@@ -717,6 +821,9 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 
 		entry := &addedTokensEntry{
+			endpointID:     eid,
+			profile:        profileName,
+			promptTokens:   inputTokens,
 			tokenCounter:   tokenCounter,
 			requestCounter: requestCounter,
 			pendingCounter: pendingCounter,
@@ -726,13 +833,12 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 		entry.tokens.Store(tokens)
 		entry.requests.Store(1)
-		key := fwkplugin.StateKey(addedTokensKey(eid, profileName))
 		entry.pending.Store(1)
 		if stamp != "" {
 			entry.onRelease = func() { p.watch.remove(request.RequestID) }
 			targets[profileName] = endpoint
 		}
-		p.PluginState.Write(request.RequestID, key, entry)
+		reqEntry.profiles[addedTokensKey(eid, profileName)] = entry
 		tracked = true
 		if p.kvGrowth != nil && profileName == result.PrimaryProfileName && !endpointHasPrefillOnlyRole(endpoint) &&
 			(request.Body == nil || request.Body.Embeddings == nil) {
@@ -747,6 +853,9 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 			p.PluginState.Write(request.RequestID, growthKey, p.kvGrowth.add(eid,
 				p.scaledUncachedInputTokens(endpoint, request, inputTokens), outputCap, requestedSequences(request)))
 		}
+	}
+	if tracked {
+		p.PluginState.Write(request.RequestID, requestLoadStateKey, reqEntry)
 	}
 	if stamp != "" && tracked {
 		p.watchPrefill(ctx, request, result, stamp, ownStamp, targets)
@@ -1025,10 +1134,32 @@ func primaryEndpointID(profileResult *fwksched.ProfileRunResult) (string, bool) 
 	return endpoint.GetMetadata().ID.String(), true
 }
 
-// release surgically deletes a single profile's entry from PluginState,
-// triggering OnEvicted to roll back that profile's counter contribution.
-// Used at StartOfStream when a single profile needs to be released ahead of
-// the EndOfStream bulk Delete.
+// LookupRequest returns the live target profiles currently tracked for
+// requestID without extending the request's staleness window. Released
+// profiles (such as a P/D prefill profile freed at StartOfStream) are omitted.
+func (p *InFlightLoadProducer) LookupRequest(requestID string) ([]RequestTargetLoad, bool) {
+	if requestID == "" || p.PluginState == nil {
+		return nil, false
+	}
+	raw, err := p.PluginState.Peek(requestID, requestLoadStateKey)
+	if err != nil {
+		return nil, false
+	}
+	reqEntry, ok := raw.(*requestLoadEntry)
+	if !ok || reqEntry == nil {
+		return nil, false
+	}
+	targets := reqEntry.snapshot()
+	if len(targets) == 0 {
+		return nil, false
+	}
+	return targets, true
+}
+
+// release surgically removes a single profile's entry from the request's state
+// container, triggering OnEvicted to roll back that profile's counter
+// contribution. Used at StartOfStream when a single profile needs to be
+// released ahead of the EndOfStream bulk Delete.
 func (p *InFlightLoadProducer) release(endpoint fwksched.Endpoint, requestID string, profileName string) {
 	if endpoint == nil || requestID == "" || p.PluginState == nil {
 		return
@@ -1038,11 +1169,18 @@ func (p *InFlightLoadProducer) release(endpoint fwksched.Endpoint, requestID str
 		return
 	}
 	eid := meta.ID.String()
-	key := fwkplugin.StateKey(addedTokensKey(eid, profileName))
-
-	// DeleteKey triggers OnEvicted, which decrements the counters exactly once.
-	// If the janitor already reaped the request, this is a no-op.
-	p.PluginState.DeleteKey(requestID, key)
+	profileKey := addedTokensKey(eid, profileName)
+	raw, err := p.PluginState.Peek(requestID, requestLoadStateKey)
+	if err != nil {
+		return
+	}
+	reqEntry, ok := raw.(*requestLoadEntry)
+	if !ok || reqEntry == nil {
+		return
+	}
+	if entry := reqEntry.deleteProfile(profileKey); entry != nil {
+		entry.OnEvicted(requestID, fwkplugin.StateKey(profileKey))
+	}
 }
 
 // releaseTokensEarly frees only the token portion of a profile's entry
@@ -1050,6 +1188,13 @@ func (p *InFlightLoadProducer) release(endpoint fwksched.Endpoint, requestID str
 // addEstimatedOutputTokens=false path where prefill completion frees tokens
 // but the request remains in-flight until EndOfStream.
 func (p *InFlightLoadProducer) releaseTokensEarly(endpoint fwksched.Endpoint, requestID string, profileName string) {
+	p.markDecodeAndReleaseTokens(endpoint, requestID, profileName, true)
+}
+
+// markDecodeAndReleaseTokens marks the profile's entry as in decode and, when
+// releaseTokens is true, frees its token portion (request counter stays held).
+// Used at StartOfStream / prefill completion for non-prefill profiles.
+func (p *InFlightLoadProducer) markDecodeAndReleaseTokens(endpoint fwksched.Endpoint, requestID string, profileName string, releaseTokens bool) {
 	if endpoint == nil || requestID == "" || p.PluginState == nil {
 		return
 	}
@@ -1058,10 +1203,19 @@ func (p *InFlightLoadProducer) releaseTokensEarly(endpoint fwksched.Endpoint, re
 		return
 	}
 	eid := meta.ID.String()
-
-	key := fwkplugin.StateKey(addedTokensKey(eid, profileName))
-	if entry, err := fwkplugin.ReadPluginStateKey[*addedTokensEntry](p.PluginState, requestID, key); err == nil {
-		entry.releaseTokens()
+	raw, err := p.PluginState.Peek(requestID, requestLoadStateKey)
+	if err != nil {
+		return
+	}
+	reqEntry, ok := raw.(*requestLoadEntry)
+	if !ok || reqEntry == nil {
+		return
+	}
+	if entry := reqEntry.getProfile(addedTokensKey(eid, profileName)); entry != nil {
+		entry.inDecode.Store(true)
+		if releaseTokens {
+			entry.releaseTokens()
+		}
 	}
 }
 
