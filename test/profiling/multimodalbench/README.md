@@ -15,7 +15,7 @@ The tokenize-once `[render, decode]` pipeline of `cmd/router` (#5098) is not cov
 
 Reports `ns/op`, `ttft-ms/op`, `cpu-ms/op`, `B/op`, `allocs/op`, and `live-heap-MiB`.
 
-- `B/op` and `allocs/op` of `ext_proc` include the fake gateway. Envoy does not allocate on the Go heap, so these overstate the Go allocations of a real Envoy deployment. Compare them with `linked` only with this in mind.
+- `B/op`, `allocs/op`, and `live-heap-MiB` of `ext_proc` include the fake gateway, which also buffers the whole mutated body before it calls the worker. Envoy does not allocate on the Go heap, so these overstate the Go memory of a real Envoy deployment. Compare them with `linked` only with this in mind.
 - `cpu-ms/op` is the CPU time of the whole test process, including the fake gateway and the mock worker. It is only reported on Unix, from `getrusage`.
 - `live-heap-MiB` is the live heap above the idle baseline while the mock worker holds one more, untimed request: the worker runs a GC and reads the heap after it reads each request body and before it answers. For `disagg_pd` it is the larger of the prefill and decode samples.
 
