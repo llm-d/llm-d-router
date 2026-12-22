@@ -239,8 +239,10 @@ type BodyMode int
 
 const (
 	BodyModeStream BodyMode = iota // process each chunk (SSE, gRPC)
-	BodyModeBuffer                 // the engine needs the full body
-	BodyModeOpaque                 // forward with no copy and no parse
+	// BodyModeBuffer means the session buffers chunks until endOfStream.
+	// The adapter withholds output until io.EOF only when LengthChanges is true.
+	BodyModeBuffer
+	BodyModeOpaque // forward with no copy and no parse
 )
 
 // ResponseHeaderAction describes header mutations and body handling for a response.

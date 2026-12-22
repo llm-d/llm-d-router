@@ -492,7 +492,7 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 		}
 	} else {
 		var err error
-		loaded, err = LoadRawConfig(ctx, &cfg)
+		loaded, err = LoadRawConfigForValidation(ctx, &cfg)
 		if err != nil {
 			return err
 		}
