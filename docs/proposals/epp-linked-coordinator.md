@@ -656,9 +656,9 @@ Coordinator and EPP share one process lifecycle. Coordinator must not serve traf
 - **Shutdown order on `SIGTERM`:**
   1. Call `srv.StartDrain()` so `/readyz` returns `503` and responses send `Connection: close` or HTTP/2 `GOAWAY`.
   2. Wait for `DrainTimeout`, then run `srv.Shutdown(ShutdownTimeout)`. Kubernetes watches stay active, so requests in the drain window schedule on current endpoints.
-  3. Cancel the manager context to stop watches. With Kubernetes discovery, the metrics and admin server of the manager stops with it. `cmd/router` holds no leader lease, so no earlier stop is necessary.
-  4. Cancel the engine context, so `engine.Start` returns. This stops datalayer pollers, cross-replica syncers, flow control, and cleanup goroutines for plugin state.
-  5. Flush OpenTelemetry spans. With file discovery, stop the metrics and admin listener.
+  3. Stop the manager and `engine.Start` together. With Kubernetes discovery, the metrics and admin server stops with the manager. With file discovery, the metrics and admin listener stops in this step. `cmd/router` holds no leader lease, so no earlier stop is necessary.
+  4. Cancel the engine context. This stops datalayer pollers, cross-replica syncers, flow control, and cleanup goroutines for plugin state.
+  5. Flush OpenTelemetry spans.
 - **Component failure:** When the manager or `engine.Start` returns an error before `SIGTERM`, `cmd/router` runs the same shutdown order. It then exits with a non-zero code.
 
 ### 7.2 Backend Transport and TLS
