@@ -74,6 +74,34 @@ var coordinatorConfigNIXLGenerateMMPayload = mustReplace(
 	coordinatorConfigNIXLGenerate, "timeout: 60s\n    - type: encode",
 	"timeout: 60s\n        mm_payload: none\n    - type: encode")
 
+// coordinatorConfigTokenizeOnce is the non-disaggregated tokenize-once
+// pipeline: render tokenizes the request and decode sends the rendered token
+// IDs to one pod with no KV transfer.
+var coordinatorConfigTokenizeOnce = withPipeline(`  kv_connector: kv-none
+  steps:
+    - type: render
+      params:
+        address: "http://vllm-render.${RENDER_NAMESPACE}.svc:${VLLM_RENDER_PORT}"
+        timeout: 60s
+    - type: decode
+      params:
+        forward_prompt_token_ids: true
+`)
+
+// coordinatorConfigPassthrough has no steps, so the coordinator registers no
+// inference route and forwards every request to a decode pod.
+var coordinatorConfigPassthrough = withPipeline("  steps: []\n")
+
+// withPipeline returns coordinatorConfigNIXL with its pipeline section
+// replaced by body.
+func withPipeline(body string) string {
+	head, _, found := strings.Cut(coordinatorConfigNIXL, "pipeline:\n")
+	if !found {
+		panic("coordinator config: base no longer contains a pipeline section")
+	}
+	return head + "pipeline:\n" + body
+}
+
 // mustReplace is strings.Replace that fails at initialization when old is
 // absent from s, so a base-config edit cannot silently turn a derived config
 // into the base and leave a spec exercising the wrong pipeline.
