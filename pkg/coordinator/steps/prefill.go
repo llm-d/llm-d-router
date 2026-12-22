@@ -131,6 +131,12 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
 	})
 	if err != nil {
+		var upstream *pipeline.UpstreamError
+		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
+			// The Gateway retry policy owns retries toward workers, so the
+			// step does not run again on a 503 and the client gets the 503.
+			return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -138,6 +144,10 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	var prefillResp prefillResponse
 	if err := decodeWorkerMetadata(resp.Body, &prefillResp); err != nil {
 		return fmt.Errorf("prefill: decode response: %w", err)
+	}
+	if prefillResp.abortedWithoutHandoff() {
+		return prefillAborted(reqCtx, fmt.Errorf("request finished as abort: %w",
+			&pipeline.UpstreamError{Step: PrefillStepName, StatusCode: resp.StatusCode}))
 	}
 
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
@@ -396,6 +406,39 @@ type prefillResponse struct {
 	// Usage is decoded as any for the same reason, and is read by
 	// usage.CachedTokens.
 	Usage any `json:"usage"`
+	// Choices is decoded as any for the same reason, and is read by
+	// abortedWithoutHandoff.
+	Choices any `json:"choices"`
+}
+
+// abortedWithoutHandoff reports whether a choice finished as abort and the
+// response has no kv_transfer_params.remote_block_ids. vLLM answers HTTP 200
+// for a request its engine aborted, such as one that reached it while it
+// drained for shutdown. Responses and Messages bodies do not report the abort.
+func (r prefillResponse) abortedWithoutHandoff() bool {
+	if params, _ := r.KVTransferParams.(map[string]any); kv.NIXLHasRemoteBlockIDs(params) {
+		return false
+	}
+	choices, _ := r.Choices.([]any)
+	for _, c := range choices {
+		if choice, ok := c.(map[string]any); ok && choice[reqcommon.FieldFinishReason] == finishReasonAbort {
+			return true
+		}
+	}
+	return false
+}
+
+// prefillAborted returns the error for a prefill that the worker finished as
+// abort without a KV handoff. The Gateway cannot retry it, since the worker
+// answered 200. While the request has a re-run left, the pipeline runs prefill
+// again and the gateway can pick another endpoint. Encode does not run again,
+// since the worker did not load its output. Without a re-run left, the client
+// gets 503.
+func prefillAborted(reqCtx *pipeline.RequestContext, cause error) error {
+	if reqCtx.CanRerunStep() {
+		return &pipeline.StepRerunError{Step: PrefillStepName, From: PrefillStepName, Cause: cause}
+	}
+	return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, cause)
 }
 
 // copyPrefillCacheFields copies the client fields a fresh prefill body needs:

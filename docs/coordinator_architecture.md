@@ -300,8 +300,9 @@ until public requests finish draining.
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
    - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
-     the render service) returns `503 Service Unavailable` with a message that names the
-     step's service;
+     the render service, or an HTTP `prefill` leg got `503` or finished as `abort`
+     without a KV handoff; see [Step re-runs](#step-re-runs)) returns
+     `503 Service Unavailable` with a message that names the step's service;
    - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
@@ -1218,6 +1219,8 @@ conditions is true:
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
+- An HTTP `prefill` leg returns `200` with a choice whose `finish_reason` is `abort` and
+  no `kv_transfer_params.remote_block_ids`.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1226,6 +1229,15 @@ reports retryable KV transfer and internal stream failures in `GenerateStreamIte
 with `retryable: true` while the gRPC status stays `OK`. On SGLang, the coordinator
 cancels the peer leg and starts both `prefill` and `decode` again with a new
 `bootstrap_room`.
+
+When a request is still running at the shutdown deadline, vLLM finishes it as `abort` and
+answers an HTTP client `200` with no KV handoff. Before
+[vllm-project/vllm#75328](https://github.com/vllm-project/vllm/pull/75328), a request that
+reached an engine draining for shutdown got the same answer; since then it gets `503`.
+The coordinator does not re-run an HTTP leg on `503` or another `5xx`: it cannot tell a
+worker's `5xx` from one of the Gateway's, and retries toward workers belong in the
+Gateway retry policy. An HTTP `prefill` leg that gets `503` answers the client `503`, except on
+SGLang's native `/generate` route, which keeps its own error handling.
 
 The failed step cannot use the output of the step before it, so the re-run starts at
 that earlier step:
@@ -1236,11 +1248,13 @@ that earlier step:
 | `vllm.Inference` | `decode`, when `prefill` did not run | `encode`, `decode` |
 | `vllm.Inference` | `prefill` | `encode`, `prefill` |
 | `sglang.api.v1` | `prefill` or `decode` | `prefill`, `decode` |
+| HTTP | `prefill` | `prefill` |
 
 When the earlier step did not run for the request, only the failed step runs again. The
 gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
-last re-run, the client gets the error of the worker. The `step_reruns_total` metric counts
-the re-runs.
+last re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg
+answers the client `503`, also when re-runs are disabled. The `step_reruns_total` metric
+counts the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
