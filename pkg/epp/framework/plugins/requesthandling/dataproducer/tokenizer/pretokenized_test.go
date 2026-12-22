@@ -211,4 +211,34 @@ func TestProduce_PreTokenizedPromptFromContext(t *testing.T) {
 		require.NotNil(t, req.Body.TokenizedRequest)
 		assert.Equal(t, []uint32{42, 43}, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
 	})
+
+	t.Run("envelope_only_payload_map_reads_cache_salt", func(t *testing.T) {
+		p := newTestPlugin(failingTok)
+		ctx := reqcommon.WithPreTokenizedPrompt(context.Background(), shared)
+
+		for _, tc := range []struct {
+			name string
+			salt any
+			want string
+		}{
+			{name: "raw_json_string", salt: json.RawMessage(`"tenant-raw"`), want: "tenant-raw"},
+			{name: "decoded_string", salt: "tenant-str", want: "tenant-str"},
+			{name: "raw_json_null", salt: json.RawMessage(`null`), want: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &scheduling.InferenceRequest{
+					Body: &fwkrequest.InferenceRequestBody{
+						Payload: fwkrequest.PayloadMap{
+							"model":                  "test-model",
+							reqcommon.FieldCacheSalt: tc.salt,
+						},
+					},
+				}
+				require.NoError(t, p.Produce(ctx, req, nil))
+				require.NotNil(t, req.Body.TokenizedRequest)
+				assert.Equal(t, tc.want, req.Body.TokenizedRequest.CacheSalt)
+				assert.Equal(t, shared.TokenIDs, req.Body.TokenizedRequest.Prompts[0].TokenIDs)
+			})
+		}
+	})
 }

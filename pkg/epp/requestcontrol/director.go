@@ -20,9 +20,11 @@ limitations under the License.
 package requestcontrol
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -582,7 +584,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	}
 	headers := reqCtx.Request.Headers
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
-	route, ok := externalTextRouteName(body)
+	route, ok := externalTextRouteName(reqCtx, body)
 	if !ok {
 		return d.dropTransferParams(ctx, reqCtx, body)
 	}
@@ -861,7 +863,7 @@ func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestCont
 // externalTextRouteName returns the bounded route label when body represents
 // an external text route (/v1/chat/completions, string /v1/completions,
 // /v1/messages, or /v1/responses).
-func externalTextRouteName(body *fwkrequest.InferenceRequestBody) (string, bool) {
+func externalTextRouteName(reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (string, bool) {
 	if body == nil || body.RenderRequest {
 		return "", false
 	}
@@ -872,11 +874,75 @@ func externalTextRouteName(body *fwkrequest.InferenceRequestBody) (string, bool)
 		return reqcommon.APITypeMessages.String(), true
 	case body.Responses != nil:
 		return reqcommon.APITypeResponses.String(), true
-	case body.Completions != nil && len(body.Completions.Prompt.TokenIDs) == 0:
-		return reqcommon.APITypeCompletions.String(), true
-	default:
+	case body.Completions != nil:
+		if len(body.Completions.Prompt.TokenIDs) == 0 {
+			return reqcommon.APITypeCompletions.String(), true
+		}
 		return "", false
 	}
+	// Envelope-only parsed bodies leave typed protocol structs nil and populate
+	// PayloadMap directly. Resolve the external text route from the request path.
+	if reqCtx == nil || reqCtx.Request == nil {
+		return "", false
+	}
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return "", false
+	}
+	path := fwkrequest.GetRequestPath(reqCtx.Request.Headers)
+	switch {
+	case fwkrequest.MatchPathSuffix(path, "/chat/completions"):
+		return reqcommon.APITypeChatCompletions.String(), true
+	case fwkrequest.MatchPathSuffix(path, "/messages"):
+		return reqcommon.APITypeMessages.String(), true
+	case fwkrequest.MatchPathSuffix(path, "/responses"):
+		return reqcommon.APITypeResponses.String(), true
+	case fwkrequest.MatchPathSuffix(path, "/completions"):
+		if !isCompletionsTokenArrayPrompt(payload[reqcommon.FieldPrompt]) {
+			return reqcommon.APITypeCompletions.String(), true
+		}
+	}
+	return "", false
+}
+
+// isCompletionsTokenArrayPrompt reports whether a completions prompt value is a
+// token-ID array (integer or array-of-integer elements) rather than text.
+func isCompletionsTokenArrayPrompt(v any) bool {
+	switch p := v.(type) {
+	case []int, []uint32:
+		return true
+	case []any:
+		if len(p) == 0 {
+			return false
+		}
+		switch first := p[0].(type) {
+		case float64, int, uint32, json.Number:
+			return true
+		case []any:
+			if len(first) > 0 {
+				switch first[0].(type) {
+				case float64, int, uint32, json.Number:
+					return true
+				}
+			}
+		}
+	case json.RawMessage:
+		trimmed := bytes.TrimSpace(p)
+		if len(trimmed) < 2 || trimmed[0] != '[' {
+			return false
+		}
+		inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+		if len(inner) == 0 {
+			return false
+		}
+		if inner[0] == '[' {
+			inner = bytes.TrimSpace(inner[1:])
+		}
+		if len(inner) > 0 && ((inner[0] >= '0' && inner[0] <= '9') || inner[0] == '-') {
+			return true
+		}
+	}
+	return false
 }
 
 // hasUnsanitizedBodyHeader reports whether the caller marked the request body

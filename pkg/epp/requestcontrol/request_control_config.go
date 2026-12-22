@@ -311,6 +311,59 @@ func (c *Config) AddPlugins(pluginObjects ...plugin.Plugin) {
 	}
 }
 
+// allPlugins returns every request-control plugin configured on c.
+func (c *Config) allPlugins() []plugin.Plugin {
+	if c == nil {
+		return nil
+	}
+	total := len(c.requestHeaderPlugins) +
+		len(c.responders) +
+		len(c.screeners) +
+		len(c.admissionPlugins) +
+		len(c.requestHandlingDataProducers) +
+		len(c.dataProducerPlugins) +
+		len(c.preRequestPlugins) +
+		len(c.responseReceivedPlugins) +
+		len(c.responseStreamingPlugins)
+	out := make([]plugin.Plugin, 0, total)
+	for _, p := range c.requestHeaderPlugins {
+		out = append(out, p)
+	}
+	for _, p := range c.responders {
+		out = append(out, p)
+	}
+	for _, p := range c.screeners {
+		out = append(out, p)
+	}
+	for _, p := range c.admissionPlugins {
+		out = append(out, p)
+	}
+	for _, p := range c.requestHandlingDataProducers {
+		out = append(out, p)
+	}
+	for _, p := range c.dataProducerPlugins {
+		out = append(out, p)
+	}
+	for _, p := range c.preRequestPlugins {
+		out = append(out, p)
+	}
+	for _, p := range c.responseReceivedPlugins {
+		out = append(out, p)
+	}
+	for _, p := range c.responseStreamingPlugins {
+		out = append(out, p)
+	}
+	return out
+}
+
+// Plugins returns all request-control plugins configured on the Director.
+func (d *Director) Plugins() []plugin.Plugin {
+	if d == nil {
+		return nil
+	}
+	return d.requestControlPlugins.allPlugins()
+}
+
 // OrderPlugins reorders every extension point in the Config to the given sorted
 // plugin names, so that a plugin runs after the plugins whose data it consumes.
 // The names come from the data-dependency DAG, which only ranks producers and

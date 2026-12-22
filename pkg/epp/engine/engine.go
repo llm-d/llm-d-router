@@ -149,6 +149,8 @@ func NewWithDependencies(deps Dependencies) *Engine {
 			ForwardInputControlHeaders:  deps.ForwardInputControlHeaders,
 			RequestIDResponseHeader:     deps.Config.EnableRequestIDResponseHeader,
 			TraceparentResponseHeader:   deps.Config.EnableTraceparentResponseHeader,
+			envelopeReqs:                resolveEnvelopePluginReqs(deps.PluginHandle, deps.Director),
+			envelopeReqsReady:           true,
 		},
 		maxRequestBodySize:               deps.Config.MaxRequestBodySize,
 		requestBodyMemoryLimit:           deps.Config.RequestBodyMemoryLimit,
