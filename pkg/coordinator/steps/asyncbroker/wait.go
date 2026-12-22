@@ -27,6 +27,34 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// channelWaiters holds the wake channels and subscription state for a single
+// Redis keyspace channel.
+type channelWaiters struct {
+	// subMu serializes Subscribe and Unsubscribe for this channel so w.mu
+	// never blocks on network I/O and concurrent waiters on the same key wait
+	// until subscription commits or take over if an earlier attempt fails.
+	subMu      sync.Mutex
+	subscribed bool
+
+	// refs and waiters are guarded by asyncResultWaiter.mu. refs keeps the
+	// entry pinned in channels while any waiter or in-flight register/cleanup
+	// holds it, so concurrent operations on the same channel share one subMu.
+	refs    int
+	waiters []chan struct{}
+}
+
+// removeWaiter drops wake from cw.waiters and reports how many waiters remain.
+// The caller holds asyncResultWaiter.mu.
+func (cw *channelWaiters) removeWaiter(wake chan struct{}) int {
+	for i, c := range cw.waiters {
+		if c == wake {
+			cw.waiters = append(cw.waiters[:i], cw.waiters[i+1:]...)
+			break
+		}
+	}
+	return len(cw.waiters)
+}
+
 // asyncResultWaiter implements the multiplexed wait-mode wake-up: one Redis
 // pub/sub connection per coordinator replica, on which each waiting handler
 // subscribes to its own result key's keyspace-notification channel before
@@ -38,12 +66,15 @@ type asyncResultWaiter struct {
 	pubsub *redis.PubSub
 	prefix string // keyspace channel prefix, "__keyspace@<db>__:"
 
+	// mu guards channels and each entry's refs and waiters slices. It is held
+	// only for in-memory map/slice operations, never across network I/O.
+	// Lock ordering: channelWaiters.subMu before asyncResultWaiter.mu.
 	mu sync.Mutex
-	// waiters holds one wake signal per parked handler. Concurrent waits on
-	// the same key are legal (a client may retry a wait by id), so each
-	// channel name keeps a list and the pub/sub subscription is held until
-	// the last waiter leaves.
-	waiters map[string][]chan struct{}
+	// channels holds per-channel wake lists and subscription coordination.
+	// Concurrent waits on the same key are legal (a client may retry a wait
+	// by id), so each channel keeps a list and the pub/sub subscription is
+	// held until the last waiter leaves.
+	channels map[string]*channelWaiters
 }
 
 // asyncNotificationsEnabled reports whether the Redis server's keyspace
@@ -60,9 +91,9 @@ func asyncNotificationsEnabled(ctx context.Context, rdb *redis.Client) bool {
 
 func newAsyncResultWaiter(ctx context.Context, rdb *redis.Client, db int, logger logr.Logger) *asyncResultWaiter {
 	w := &asyncResultWaiter{
-		rdb:     rdb,
-		prefix:  fmt.Sprintf("__keyspace@%d__:", db),
-		waiters: make(map[string][]chan struct{}),
+		rdb:      rdb,
+		prefix:   fmt.Sprintf("__keyspace@%d__:", db),
+		channels: make(map[string]*channelWaiters),
 	}
 	w.pubsub = rdb.Subscribe(ctx)
 	go w.receive(ctx, logger)
@@ -81,16 +112,22 @@ func (w *asyncResultWaiter) receive(ctx context.Context, logger logr.Logger) {
 				logger.Info("result waiter pub/sub channel closed")
 				return
 			}
-			w.mu.Lock()
-			for _, wake := range w.waiters[msg.Channel] {
-				select {
-				case wake <- struct{}{}:
-				default: // waiter already signaled
-				}
-			}
-			w.mu.Unlock()
+			w.notify(msg.Channel)
 		}
 	}
+}
+
+func (w *asyncResultWaiter) notify(channel string) {
+	w.mu.Lock()
+	if entry := w.channels[channel]; entry != nil {
+		for _, wake := range entry.waiters {
+			select {
+			case wake <- struct{}{}:
+			default: // waiter already signaled
+			}
+		}
+	}
+	w.mu.Unlock()
 }
 
 // register subscribes to the key's notification channel and returns a wake
@@ -100,49 +137,73 @@ func (w *asyncResultWaiter) receive(ctx context.Context, logger logr.Logger) {
 func (w *asyncResultWaiter) register(ctx context.Context, key string) (<-chan struct{}, func(), error) {
 	channel := w.prefix + key
 	wake := make(chan struct{}, 1)
+
 	w.mu.Lock()
-	first := len(w.waiters[channel]) == 0
-	w.waiters[channel] = append(w.waiters[channel], wake)
+	entry, ok := w.channels[channel]
+	if !ok {
+		entry = &channelWaiters{}
+		w.channels[channel] = entry
+	}
+	entry.refs++
+	entry.waiters = append(entry.waiters, wake)
 	w.mu.Unlock()
-	if first {
+
+	entry.subMu.Lock()
+	if !entry.subscribed {
 		if err := w.pubsub.Subscribe(ctx, channel); err != nil {
 			w.mu.Lock()
-			w.removeWaiter(channel, wake)
+			entry.removeWaiter(wake)
+			w.releaseChannelLocked(channel, entry)
 			w.mu.Unlock()
+			entry.subMu.Unlock()
 			return nil, nil, err
 		}
+		entry.subscribed = true
 	}
+	entry.subMu.Unlock()
+
+	var once sync.Once
 	cleanup := func() {
-		// Unsubscribe with a fresh context: cleanup runs on request exit,
-		// when the request context may already be canceled. The lock is held
-		// across the unsubscribe so a waiter registering concurrently either
-		// sees remaining waiters (no unsubscribe) or an empty list (it
-		// re-subscribes, ordered after this unsubscribe on the connection).
-		unsubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		if w.removeWaiter(channel, wake) == 0 {
+		once.Do(func() {
+			entry.subMu.Lock()
+			defer entry.subMu.Unlock()
+
+			w.mu.Lock()
+			remaining := entry.removeWaiter(wake)
+			shouldUnsub := remaining == 0 && entry.subscribed
+			if !shouldUnsub {
+				w.releaseChannelLocked(channel, entry)
+			}
+			w.mu.Unlock()
+
+			if !shouldUnsub {
+				return
+			}
+
+			// Unsubscribe with a fresh context: cleanup runs on request exit,
+			// when the request context may already be canceled. Holding
+			// entry.subMu serializes this with any concurrent waiter on the
+			// same channel while keeping w.mu free for receive() and unrelated
+			// channels.
+			unsubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
 			_ = w.pubsub.Unsubscribe(unsubCtx, channel)
-		}
+			entry.subscribed = false
+
+			w.mu.Lock()
+			w.releaseChannelLocked(channel, entry)
+			w.mu.Unlock()
+		})
 	}
 	return wake, cleanup, nil
 }
 
-// removeWaiter drops wake from the channel's list and reports how many
-// waiters remain. The caller holds w.mu.
-func (w *asyncResultWaiter) removeWaiter(channel string, wake chan struct{}) int {
-	list := w.waiters[channel]
-	for i, c := range list {
-		if c == wake {
-			list = append(list[:i], list[i+1:]...)
-			break
-		}
+// releaseChannelLocked decrements entry.refs and removes the entry from
+// w.channels once no waiter or in-flight operation references it. The caller
+// holds w.mu.
+func (w *asyncResultWaiter) releaseChannelLocked(channel string, entry *channelWaiters) {
+	entry.refs--
+	if entry.refs == 0 && w.channels[channel] == entry {
+		delete(w.channels, channel)
 	}
-	if len(list) == 0 {
-		delete(w.waiters, channel)
-		return 0
-	}
-	w.waiters[channel] = list
-	return len(list)
 }
