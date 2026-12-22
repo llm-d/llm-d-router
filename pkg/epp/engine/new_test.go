@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -337,6 +338,19 @@ func TestNew_ValidationErrors(t *testing.T) {
 			c.ObjectivesFile = filepath.Join(t.TempDir(), "missing.yaml")
 		}), WithEndpointDiscovery(disc))
 		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("flow_control_p2p_syncer_with_file_discovery", func(t *testing.T) {
+		endpointsPath := filepath.Join(t.TempDir(), "endpoints.yaml")
+		require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
+		cfgText := strings.Replace(fileDiscoveryConfigYAML(endpointsPath), "  - name: random-picker\n",
+			"  - name: p2p\n    type: p2p-syncer\n    parameters:\n      port: \"9010\"\n  - name: random-picker\n", 1) +
+			"flowControl:\n  crossReplica:\n    syncerPluginRef: p2p\n"
+		_, err := New(ctx, testConfig(func(c *Config) {
+			c.ConfigText = cfgText
+			c.AllowExperimentalPlugins = true
+		}), WithLogger(logr.Discard()))
+		require.ErrorContains(t, err, `cross-replica syncer "p2p" consumes the peer set, but peer discovery needs Kubernetes discovery`)
 	})
 
 	t.Run("alpha_plugin_blocked_by_default", func(t *testing.T) {

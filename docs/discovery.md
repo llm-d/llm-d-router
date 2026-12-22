@@ -589,6 +589,9 @@ cluster-free discovery plugins such as `file-discovery`:
   [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
   notification sources are bound to the controller manager as in the default
   Kubernetes mode.
+- **Peer discovery**, with cluster-free discovery plugins only. The EPP rejects
+  a cross-replica syncer that consumes the peer set, such as `p2p-syncer`; see
+  [Consuming the peer set](peer-discovery.md#consuming-the-peer-set).
 
 If you copy a Kubernetes EPP config into a discovery-plugin deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
@@ -703,16 +706,6 @@ dataLayer:
 ```
 
 ### 3. Start the EPP
-
-If you use `p2p-syncer`, reserve its TCP port (`parameters.port`) before
-rollout. The EPP binds the port at startup even when only
-`flowControl.crossReplica.syncerPluginRef` names the syncer or when
-`dataLayer.crossReplica.syncerPluginRef` names it but no data-layer plugins
-contribute state. This also applies in file-discovery mode, where
-[peer discovery](peer-discovery.md#consuming-the-peer-set) is inactive.
-Offline validation (`--validate-config`) checks the port number without
-binding it. An occupied port passes validation but causes the EPP to exit
-with code 1 at startup.
 
 ```bash
 epp \
