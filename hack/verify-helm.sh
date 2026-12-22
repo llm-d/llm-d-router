@@ -421,6 +421,7 @@ coordinator_base_flags="--set router.modelServers.matchLabels.app=llm-instance-g
 test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --set router.epp.haMode=all-active --set router.epp.replicas=2 --set router.callerAuth.secretName=caller-auth --set router.coordinator.podDisruptionBudget.enabled=true --set router.coordinator.podDisruptionBudget.maxUnavailable=1"
 test_cases_llm_d_router_standalone["coordinator-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.coordinator.config.pipeline.kv_connector=kv-sglang"
 test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].direct_response.status=200 --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
+test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -538,6 +539,16 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       || [ "$("${YQ}" '.static_resources.listeners[] | select(.name == "vllm") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[0] | .match.prefix + " " + (has("typed_per_filter_config") | tostring)' <<<"${envoy_config}")" != "/extra false" ] \
       || [ "$("${YQ}" '[.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.prefix == "/extra")] | length' <<<"${envoy_config}")" != "0" ]; then
       echo "Validation failed: the explicit gateway address or the extra route of the client listener is wrong for test: ${key}"
+      exit 1
+    fi
+  fi
+
+  if [ "${key}" == "coordinator-render-service" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # A Service with a cluster IP over the prefill pods, and the render step uses its address.
+    if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "release-name-render") | (.spec.clusterIP // "normal") + " " + .spec.selector.app + " " + .spec.selector["llm-d.ai/role"] + " " + (.spec.ports[0].port | tostring) + " " + (.spec.ports[0].targetPort | tostring)' "${epp_yaml}")" != "normal llm-instance-gateway prefill 8000 8000" ] \
+      || ! grep -Eq "address: http://release-name-render\.[a-z0-9-]+\.svc\.cluster\.local:8000" "${epp_yaml}"; then
+      echo "Validation failed: the render Service or the address of the render step is wrong for test: ${key}"
       exit 1
     fi
   fi
@@ -897,6 +908,28 @@ http.admin.downstream_rq_active: 1"
     exit 1
   fi
 done
+render_step_args=("${coordinator_args[@]}" --set 'router.coordinator.config.pipeline.steps[0].type=render')
+expect_reject llm-d-router-standalone 'has a render step without params.address' "${render_step_args[@]}"
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.enabled must be a boolean' "${coordinator_args[@]}" \
+  --set-string router.coordinator.renderService.enabled=false
+render_step_args+=(--set router.coordinator.renderService.enabled=true)
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.port must be an integer' "${render_step_args[@]}" \
+  --set router.coordinator.renderService.port=abc
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort must be from 1 to 65535' "${render_step_args[@]}" \
+  --set router.coordinator.renderService.targetPort=70000
+expect_reject llm-d-router-standalone 'router.coordinator.renderService.targetPort is required when .Values.router.modelServers.protocol is grpc' \
+  "${render_step_args[@]}" --set router.modelServers.protocol=grpc
+# Another pod label, other ports, and an explicit address that the chart keeps.
+output=$(render_coordinator --set router.coordinator.renderService.enabled=true \
+  --set router.coordinator.renderService.port=8100 --set router.coordinator.renderService.targetPort=8200 \
+  --set 'router.coordinator.renderService.matchLabels.llm-d\.ai/role=prefill-decode' \
+  --set 'router.coordinator.config.pipeline.steps[0].type=render' \
+  --set 'router.coordinator.config.pipeline.steps[0].params.address=http://my-render:9000') || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "Service" and .metadata.name == "coordinator-validation-render") | .spec.selector["llm-d.ai/role"] + " " + (.spec.ports[0].port | tostring) + " " + (.spec.ports[0].targetPort | tostring)' <<<"${output}")" != "prefill-decode 8100 8200" ] \
+  || ! grep -q "address: http://my-render:9000" <<<"${output}" || grep -q "address: http://coordinator-validation-render" <<<"${output}"; then
+  echo "the render Service ignored its values, or the chart replaced the address of the render step"
+  exit 1
+fi
 # The gateway chart has no proxy for the coordinator's calls.
 expect_reject llm-d-router-gateway 'router.coordinator.enabled is supported only in the llm-d-router-standalone chart' \
   ${coordinator_base_flags}

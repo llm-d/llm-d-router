@@ -565,10 +565,23 @@ coordinator:
       plugins: *coordinatorRolePlugins
       profile: *coordinatorRoleProfile
 
+  # Service <release>-render over the model server pods that serve the vLLM /render endpoints, for the
+  # coordinator's render step.
+  renderService:
+    enabled: false
+    # Selects the pods, added to router.modelServers.matchLabels.
+    matchLabels:
+      llm-d.ai/role: prefill
+    port: 8000
+    # HTTP port of the pods. Defaults to the first router.modelServers.targetPorts entry, and is
+    # required when router.modelServers.protocol is grpc.
+    # targetPort: 8000
+
   # The coordinator config (coordinator.yaml), rendered as YAML. See config/coordinator/coordinator.yaml
   # for every key. server.listen_addr, server.metrics_port and server.secure_serving come from the
-  # values above; gateway.address defaults to this release's proxy, port gatewayPort, and
-  # gateway.auth_secret_file to the router.callerAuth Secret when one is set.
+  # values above; gateway.address defaults to this release's proxy, port gatewayPort,
+  # gateway.auth_secret_file to the router.callerAuth Secret when one is set, and params.address of a
+  # render step to the render Service when renderService.enabled is true.
   config:
     pipeline:
       kv_connector: kv-nixl
