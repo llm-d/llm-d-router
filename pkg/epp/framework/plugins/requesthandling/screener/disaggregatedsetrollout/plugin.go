@@ -83,8 +83,6 @@ type Screener struct {
 	stickySyncer fwkdl.CrossReplicaSyncer
 	// stickyStartedAt is when startSticky ran.
 	stickyStartedAt time.Time
-	// stickyLoadBound is stickyLoadTimeout, which tests raise.
-	stickyLoadBound time.Duration
 
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
@@ -211,7 +209,6 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
 		sticky:                   newStickyTable(name, config),
-		stickyLoadBound:          stickyLoadTimeout,
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split

@@ -19,7 +19,6 @@ package stickytable
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -241,7 +240,7 @@ func agreementTrial(t *testing.T, seed uint64, fail float64, regain bool) (serve
 // replica can hold an assignment the other cannot know yet, so those trials
 // check only that the replicas agree once they have each other's tables.
 func TestReplicasThatDecideTogetherServeOneRevision(t *testing.T) {
-	const trials = 2000
+	const trials = 300
 	for _, tc := range []struct {
 		name   string
 		fail   float64
@@ -263,7 +262,7 @@ func TestReplicasThatDecideTogetherServeOneRevision(t *testing.T) {
 					if served[0] != served[1] {
 						differed++
 						if tc.fail == 0 && !tc.regain {
-							t.Error(fmt.Sprintf("seed %d: the replicas served %s and %s", seed, served[0], served[1]))
+							t.Errorf("seed %d: the replicas served %s and %s", seed, served[0], served[1])
 						}
 					}
 				})

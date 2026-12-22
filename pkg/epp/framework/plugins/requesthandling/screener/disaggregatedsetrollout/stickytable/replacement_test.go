@@ -302,7 +302,7 @@ func TestARepickOfARejectedFirstAssignmentOutranksALaterAdoptedOne(t *testing.T)
 }
 
 // adoptDuring makes the first GetOrSet of store return the assignment first,
-// after table has adopted adopted from a peer.
+// after the table has taken the assignment adopted from a peer.
 func adoptDuring(t *testing.T, table *Table, store *replacementStore, first, adopted Entry) {
 	t.Helper()
 	store.first = func(ctx context.Context) (any, bool, error) {

@@ -691,14 +691,12 @@ func TestStickyP2PAReplicaListedOnlyOnceReadyCannotLoadBeforeIt(t *testing.T) {
 	setRevisionPods(t, b, "v1", 1, 1, true)
 	setRevisionPods(t, b, "v2", 3, 3, true)
 
-	// The load bound is out of reach, so a slow runner cannot cross it.
-	b.stickyLoadBound = time.Hour
 	require.Error(t, b.CheckReady())
 	// b loads at its third refresh at the latest once a sends it a refresh.
 	refreshesA := countA.refreshes.Load()
 	require.Eventually(t, func() bool {
 		return countB.refreshes.Load() >= 4 && countA.refreshes.Load() >= refreshesA+4
-	}, 30*time.Second, 20*time.Millisecond, "the replicas did not publish")
+	}, stickyLoadTimeout-2*time.Second, 20*time.Millisecond, "the replicas did not publish before the load bound")
 	require.Error(t, b.CheckReady(), "b loaded the table from a peer that does not list it")
 	pool := candidatePool(1, 1)
 	moved := 0
