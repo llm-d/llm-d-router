@@ -82,6 +82,18 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	assert.Equal(t, wantBody/mib, cfg.coordinator.Server.MaxRequestBodySize)
 }
 
+// The annotated example must stay loadable as the config keys change.
+func TestLoadConfig_ExampleFile(t *testing.T) {
+	cfg, err := loadConfig(filepath.Join("..", "..", "config", "router", "router.yaml"))
+	require.NoError(t, err)
+
+	assert.Equal(t, "kv-nixl", cfg.coordinator.Pipeline.KVConnector)
+	assert.Len(t, cfg.coordinator.Pipeline.Steps, 2)
+	assert.Equal(t, "/config/default-plugins.yaml", cfg.engine.ConfigFile)
+	assert.Equal(t, "app=my-model-server", cfg.engine.EndpointSelector.String())
+	assert.Equal(t, []int{8000}, cfg.engine.EndpointTargetPorts)
+}
+
 // Keys without a default need an env binding, or Unmarshal skips them.
 func TestLoadConfig_EnvOverrides(t *testing.T) {
 	t.Setenv("COORDINATOR_EPP_POOL_NAME", "env-pool")
