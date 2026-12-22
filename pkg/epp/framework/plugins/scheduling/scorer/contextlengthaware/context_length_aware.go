@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -289,7 +290,13 @@ func (p *ContextLengthAware) getContextLength(request *scheduling.InferenceReque
 			length = request.Body.TokenizedRequest.MaxPromptTokenCount()
 		}
 		if p.includeMaxOutputTokens && request.Body.MaxOutputTokens != nil {
-			length += int(*request.Body.MaxOutputTokens)
+			if maxOut := *request.Body.MaxOutputTokens; maxOut > 0 {
+				if maxOut > int64(math.MaxInt-length) {
+					length = math.MaxInt
+				} else {
+					length += int(maxOut) //#nosec G115 -- guarded by MaxInt check above
+				}
+			}
 		}
 		return length
 	}
@@ -357,15 +364,15 @@ func calculateRangeScore(contextLength int, r contextRange) float64 {
 
 	// In-range match: score in (maxFallbackScore, 1.0].
 	if contextLength >= r.min && contextLength <= r.max {
-		rangeWidth := r.max - r.min
+		rangeWidth := float64(r.max) - float64(r.min)
 		if rangeWidth == 0 {
 			return 1.0
 		}
 
 		// rawScore is in [0.0, 1.0]: tighter ranges and more headroom score higher.
-		widthScore := 1.0 / (1.0 + float64(rangeWidth)/10000.0)
-		headroom := float64(r.max - contextLength)
-		positionScore := headroom / float64(rangeWidth)
+		widthScore := 1.0 / (1.0 + rangeWidth/10000.0)
+		headroom := float64(r.max) - float64(contextLength)
+		positionScore := headroom / rangeWidth
 		rawScore := 0.7*widthScore + 0.3*positionScore
 
 		// Map rawScore from [0.0, 1.0] into (maxFallbackScore, 1.0].
@@ -374,12 +381,12 @@ func calculateRangeScore(contextLength int, r contextRange) float64 {
 
 	// Out-of-range fallback: score by proximity to the nearest range boundary.
 	// Strictly below maxFallbackScore so a fallback never outscores an in-range match.
-	var distance int
+	var distance float64
 	if contextLength > r.max {
-		distance = contextLength - r.max
+		distance = float64(contextLength) - float64(r.max)
 	} else {
-		distance = r.min - contextLength
+		distance = float64(r.min) - float64(contextLength)
 	}
 
-	return maxFallbackScore / (1.0 + float64(distance)/1000.0)
+	return maxFallbackScore / (1.0 + distance/1000.0)
 }
