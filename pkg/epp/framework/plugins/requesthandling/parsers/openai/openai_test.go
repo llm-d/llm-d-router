@@ -180,6 +180,14 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 			wantMutated: true,
 		},
 		{
+			name:        "clamps_max_int_for_vllm",
+			priority:    math.MaxInt,
+			payload:     request.PayloadMap{"model": "test"},
+			ctx:         vllmCtx,
+			want:        map[string]any{"model": "test", "priority": math.MinInt32},
+			wantMutated: true,
+		},
+		{
 			name:        "vllm_zero_omitted_is_noop",
 			priority:    0,
 			payload:     request.PayloadMap{"model": "test"},

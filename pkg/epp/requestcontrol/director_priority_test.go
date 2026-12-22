@@ -30,6 +30,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
@@ -41,6 +42,8 @@ func TestDirector_PriorityRewrite(t *testing.T) {
 	decisions := []byte(`{"model":"llama-3-8b","input":"x","questions":[{"type":"predicate","instructions":"ok"}]}`)
 	sysOne := []byte(`{"model":"llama-3-8b","state":"s","questions":{"q":{"type":"predicate","instructions":"ok"}}}`)
 	vllmGen := []byte(`{"model":"llama-3-8b","token_ids":[1,2,3]}`)
+	vllmGenWithPrio := []byte(`{"model":"llama-3-8b","token_ids":[1,2,3],"priority":5}`)
+	sglangGen := []byte(`{"model":"llama-3-8b","input_ids":[1,2,3]}`)
 	sglangLabel := map[string]string{fwkplugins.EngineTypeLabelKey: "sglang"}
 
 	tests := []struct {
@@ -57,7 +60,9 @@ func TestDirector_PriorityRewrite(t *testing.T) {
 		{name: "systemone_unlabeled_warns_once", parser: systemone.NewSystemOneParser(), path: "/v1/" + fwkrequest.SystemOnePathSuffix, body: sysOne, propagate: true, wantWarnings: 1, wantMutated: true},
 		{name: "openai_labeled_sglang_no_warning", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat, labels: sglangLabel, propagate: true, wantMutated: true},
 		{name: "openai_decisions_no_warning", parser: openai.NewOpenAIParser(), path: "/v1/" + fwkrequest.DecisionsPathSuffix, body: decisions, propagate: true},
-		{name: "vllmhttp_unlabeled_no_warning", parser: vllmhttp.NewVllmHTTPParser(), path: reqcommon.PathVLLMGenerate, body: vllmGen, propagate: true},
+		{name: "vllmhttp_unlabeled_no_warning", parser: vllmhttp.NewVllmHTTPParser(), path: reqcommon.PathVLLMGenerate, body: vllmGenWithPrio, propagate: true, wantMutated: true},
+		{name: "vllmhttp_priority_zero_omitted_noop", parser: vllmhttp.NewVllmHTTPParser(), path: reqcommon.PathVLLMGenerate, body: vllmGen, propagate: true},
+		{name: "sglanghttp_unlabeled_no_warning", parser: sglanghttp.NewSGLangHTTPParser(), path: "/generate", body: sglangGen, propagate: true, wantMutated: true},
 		{name: "propagate_disabled_keeps_headers", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat},
 	}
 

@@ -45,7 +45,8 @@ var (
 )
 
 type SystemOneParser struct {
-	typedName fwkplugin.TypedName
+	typedName        fwkplugin.TypedName
+	priorityRewriter parsers.EngineAgnosticPriorityRewriter
 }
 
 func NewSystemOneParser() *SystemOneParser {
@@ -115,9 +116,9 @@ func (p *SystemOneParser) RewriteModelName(payload request.MarshalablePayload, m
 	return m, nil
 }
 
-// RewritePriority delegates to parsers.RewritePriority; the request declares a top-level priority.
+// RewritePriority delegates to parsers.EngineAgnosticPriorityRewriter; the request declares a top-level priority.
 func (p *SystemOneParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
-	return parsers.RewritePriority(ctx, payload, priority)
+	return p.priorityRewriter.RewritePriority(ctx, payload, priority)
 }
 
 // ParseResponse reads usage from the response. The API has no streaming form,

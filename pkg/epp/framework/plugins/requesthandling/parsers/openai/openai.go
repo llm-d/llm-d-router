@@ -106,7 +106,8 @@ var (
 // OpenAIParser implements the fwkrh.Parser interface for OpenAI API
 // https://developers.openai.com/api/reference/overview
 type OpenAIParser struct {
-	typedName fwkplugin.TypedName
+	typedName        fwkplugin.TypedName
+	priorityRewriter parsers.EngineAgnosticPriorityRewriter
 }
 
 // NewOpenAIParser creates a new OpenAIParser.
@@ -319,7 +320,7 @@ func (p *OpenAIParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload
 	if determineAPITypeFromPath(ctx.RequestPath) == request.DecisionsPathSuffix {
 		return payload, false, nil
 	}
-	return parsers.RewritePriority(ctx, payload, priority)
+	return p.priorityRewriter.RewritePriority(ctx, payload, priority)
 }
 
 // maxOutputTokensForAPI reads the output-token cap through the shared per-API

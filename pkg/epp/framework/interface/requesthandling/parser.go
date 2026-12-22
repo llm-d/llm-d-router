@@ -20,6 +20,7 @@ package requesthandling
 import (
 	"context"
 
+	"github.com/go-logr/logr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -84,6 +85,9 @@ type PriorityRewriteContext struct {
 	TargetEndpoint *fwkdl.EndpointMetadata
 	// RequestPath is the request path without its query string.
 	RequestPath string
+	// Logger optionally receives once-per-instance warnings from engine-agnostic
+	// priority rewriters.
+	Logger logr.Logger
 }
 
 // PriorityRewriter is implemented by parsers whose forwarded body can carry a

@@ -67,9 +67,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
-	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
@@ -217,10 +214,6 @@ type Director struct {
 	// dropped routing headers, ensuring each reason logs at most once per
 	// Director.
 	warnedCoordinatorStrip atomic.Uint32
-
-	// warnedMissingEngineType limits the missing llm-d.ai/engine-type warning
-	// during priority propagation to once per Director.
-	warnedMissingEngineType atomic.Bool
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -1094,6 +1087,7 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	mutatedPayload, mutated, err := rewriter.RewritePriority(fwkrh.PriorityRewriteContext{
 		TargetEndpoint: reqCtx.TargetPod,
 		RequestPath:    fwkrequest.GetRequestPath(reqCtx.Request.Headers),
+		Logger:         logger,
 	}, payload, reqCtx.Priority)
 	if err != nil {
 		return err
@@ -1102,14 +1096,6 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 		// Store the result back so repackage serializes the mutated payload.
 		inferenceRequestBody.Payload = mutatedPayload
 		inferenceRequestBody.Mutated = true
-		if !d.warnedMissingEngineType.Load() {
-			if parserType := reqCtx.Parser.TypedName().Type; (parserType == openai.OpenAIParserType || parserType == systemone.SystemOneParserType) &&
-				(reqCtx.TargetPod == nil || reqCtx.TargetPod.Labels[fwkplugins.EngineTypeLabelKey] == "") &&
-				d.warnedMissingEngineType.CompareAndSwap(false, true) {
-				logger.Info("WARNING: propagating priority without "+fwkplugins.EngineTypeLabelKey+" label; assuming higher values are more urgent. Label vLLM pods "+fwkplugins.EngineTypeLabelKey+"=vllm to negate priority.",
-					"parser", parserType)
-			}
-		}
 	}
 	return nil
 }

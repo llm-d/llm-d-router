@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -96,13 +97,43 @@ func ComposeSGLangCacheSalt(extraKey, cacheSalt string) (string, error) {
 	return string(pair), nil
 }
 
-// ToVLLMPriority negates EPP priority (higher is more urgent) into vLLM's int32
-// priority (lower is more urgent), clamping values <= math.MinInt32 to math.MaxInt32.
+// ToVLLMPriority is an order-reversing map from EPP priority (descending,
+// Kubernetes PriorityClass style: higher = more urgent, 0 = default) to vLLM
+// priority (ascending, POSIX nice / min-heap style: lower = earlier handling,
+// 0 = default). It fixes 0 -> 0 and saturates outside (-math.MaxInt32,
+// math.MaxInt32] so two's-complement asymmetry at math.MinInt32 and
+// out-of-range int inputs stay monotone without int32 overflow.
 func ToVLLMPriority(priority int) int32 {
 	if priority <= math.MinInt32 {
 		return math.MaxInt32
 	}
-	return -int32(priority) //#nosec G115 -- InferenceObjective.Spec.Priority is int32
+	if priority > math.MaxInt32 {
+		return math.MinInt32
+	}
+	return -int32(priority) //#nosec G115 -- range checked above
+}
+
+// EngineAgnosticPriorityRewriter delegates to RewritePriority and warns at most
+// once per parser instance when propagating priority to an endpoint without
+// llm-d.ai/engine-type and ctx.Logger has a configured sink.
+type EngineAgnosticPriorityRewriter struct {
+	warnedMissingEngineType atomic.Bool
+}
+
+// RewritePriority delegates to RewritePriority and emits a once-per-instance
+// warning when propagating priority without an engine-type label.
+func (r *EngineAgnosticPriorityRewriter) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
+	rewritten, mutated, err := RewritePriority(ctx, payload, priority)
+	if err != nil || !mutated {
+		return rewritten, mutated, err
+	}
+	if !r.warnedMissingEngineType.Load() &&
+		(ctx.TargetEndpoint == nil || ctx.TargetEndpoint.Labels[fwkplugins.EngineTypeLabelKey] == "") &&
+		ctx.Logger.GetSink() != nil &&
+		r.warnedMissingEngineType.CompareAndSwap(false, true) {
+		ctx.Logger.Info("WARNING: propagating priority without " + fwkplugins.EngineTypeLabelKey + " label; assuming higher values are more urgent. Label vLLM pods " + fwkplugins.EngineTypeLabelKey + "=vllm to negate priority.")
+	}
+	return rewritten, true, nil
 }
 
 // RewritePriority replaces any client-supplied priority in a JSON-map payload
@@ -114,6 +145,13 @@ func RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.Marsha
 	if isVLLMTarget(ctx) {
 		return RewritePriorityForVLLM(payload, priority)
 	}
+	return RewritePriorityForSGLang(payload, priority)
+}
+
+// RewritePriorityForSGLang is RewritePriority for SGLang targets regardless of
+// endpoint labels, writing 0 even when absent (SGLang supports
+// --default-priority-value).
+func RewritePriorityForSGLang(payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
 	m, ok := payload.(fwkrequest.PayloadMap)
 	if !ok {
 		return payload, false, nil
