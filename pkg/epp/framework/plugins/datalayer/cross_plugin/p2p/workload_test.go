@@ -211,6 +211,10 @@ func newWorkload(t testing.TB, version string, replica, peers, endpoints, capaci
 	links := make([]*peerLink, peers)
 	for i := range links {
 		links[i] = &peerLink{}
+		if version == protocolVersionV2 {
+			// Use v2CapSnapshot to exercise the snapshot-only v2 path.
+			links[i].v2Cap.Store(v2CapSnapshot)
+		}
 		link := &workloadLink{queue: links[i].setProtocol(protocol), drained: make(chan struct{}, 1)}
 		w.links = append(w.links, link)
 		drainers.Go(link.drain)

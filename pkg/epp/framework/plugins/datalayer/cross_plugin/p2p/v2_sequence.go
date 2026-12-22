@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	// maxSequencedWindowBytes caps one received sequenced window, including
+	// maxSequencedWindowBytes caps one sequenced window, including
 	// sequencedElementOverhead per slot (at most 262,144 slots).
 	maxSequencedWindowBytes  int64 = 16 << 20
 	sequencedElementOverhead int64 = 64
@@ -366,23 +366,32 @@ func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) 
 	return total, true
 }
 
-func (s *P2PSyncer) measureSequencedLocked(replica string, freed int64, v fwkdl.SequencedValue) (int64, bool) {
+func sequencedValueBytes(v fwkdl.SequencedValue, limit int64) (int64, bool) {
 	base, tip := v.SequenceBase(), v.SequenceTip()
-	if tip < base || s.seqLimits.window <= 0 {
+	if tip < base || limit <= 0 {
 		return 0, false
 	}
-	if tip-base > uint64(s.seqLimits.window/sequencedElementOverhead) {
+	if tip-base > uint64(limit/sequencedElementOverhead) {
 		return 0, false
 	}
 	var total int64
 	for gen := base; gen < tip; gen++ {
-		entry := sequencedElementOverhead + int64(v.ElementSize(gen))
-		if entry > s.seqLimits.window-total {
+		elemSize := int64(v.ElementSize(gen))
+		if elemSize < 0 {
+			return 0, false
+		}
+		entry := sequencedElementOverhead + elemSize
+		if entry > limit-total {
 			return 0, false
 		}
 		total += entry
 	}
-	if !s.fitsSequencedLimitsLocked(replica, freed, total) {
+	return total, true
+}
+
+func (s *P2PSyncer) measureSequencedLocked(replica string, freed int64, v fwkdl.SequencedValue) (int64, bool) {
+	total, ok := sequencedValueBytes(v, s.seqLimits.window)
+	if !ok || !s.fitsSequencedLimitsLocked(replica, freed, total) {
 		return 0, false
 	}
 	return total, true
