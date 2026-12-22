@@ -17,13 +17,14 @@ limitations under the License.
 // Package multimodalbench compares Coordinator + ext_proc against linked
 // in-process proxy routing (pkg/epp/proxy) on large multimodal payloads
 // (1 MiB, 16 MiB, and 64 MiB), reporting TTFT, process CPU, allocations,
-// and peak retained heap per request.
+// and the live heap while a request is in flight.
 package multimodalbench
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -42,7 +43,7 @@ import (
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -50,28 +51,35 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
+	"github.com/llm-d/llm-d-router/pkg/epp/controller"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/proxy"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
+	eppserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
 const (
-	// envoyExtProcChunkBytes matches Envoy FULL_DUPLEX_STREAMED ext_proc body chunking.
-	envoyExtProcChunkBytes = 62000
+	// envoyBodyChunkBytes is the size of the body chunks the gateway sends to
+	// ext_proc. It matches the 32 KiB per_connection_buffer_limit_bytes of the
+	// standalone chart's Envoy listener, not envoy.BodyByteLimit, which is the
+	// size of the chunks the EPP sends back.
+	envoyBodyChunkBytes = 32 << 10
+
+	// The ext_proc cluster of the standalone chart uses these HTTP/2 windows.
+	envoyExtProcStreamWindow = 64 << 10
+	envoyExtProcConnWindow   = 1 << 20
 
 	benchModelName      = "bench-multimodal-model"
 	benchMaxBodyMB      = 128
 	benchMaxBodyBytes   = benchMaxBodyMB << 20
 	benchMemoryLimit    = 1 << 30
-	benchPoolBufferCap  = 1 << 20
 	benchBodyTimeout    = 30 * time.Second
 	benchRequestTimeout = 60 * time.Second
 )
@@ -139,10 +147,13 @@ func (d *benchDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 }
 
 // mockWorkerStats tracks request counts and body bytes received by the worker.
+// When onBody is set, the worker calls it after it reads a request body and
+// before it answers, while the rest of the path still holds the request.
 type mockWorkerStats struct {
 	prefillHits atomic.Int64
 	decodeHits  atomic.Int64
 	lastBytes   atomic.Int64
+	onBody      atomic.Pointer[func()]
 }
 
 func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, *mockWorkerStats) {
@@ -162,6 +173,9 @@ func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, 
 			return
 		}
 		stats.lastBytes.Store(n)
+		if onBody := stats.onBody.Load(); onBody != nil {
+			(*onBody)()
+		}
 
 		if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
 			stats.prefillHits.Add(1)
@@ -212,10 +226,9 @@ func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engin
 	})
 }
 
-// extProcGateway emulates Envoy's HTTP gateway plus FULL_DUPLEX_STREAMED
-// ext_proc gRPC hop to handlers.StreamingServer on localhost.
+// extProcGateway emulates Envoy's HTTP gateway plus the FULL_DUPLEX_STREAMED
+// ext_proc gRPC hop to an EPP ext_proc server on localhost.
 type extProcGateway struct {
-	grpcServer *grpc.Server
 	grpcConn   *grpc.ClientConn
 	httpServer *httptest.Server
 }
@@ -227,28 +240,40 @@ func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.T
 	if err != nil {
 		tb.Fatalf("listen ext_proc grpc: %v", err)
 	}
-	grpcSrv := grpc.NewServer(
-		grpc.MaxRecvMsgSize(benchMaxBodyBytes),
-		grpc.MaxSendMsgSize(benchMaxBodyBytes),
-	)
-	extProcPb.RegisterExternalProcessorServer(
-		grpcSrv,
-		handlers.NewStreamingServerWithEngine(eng, benchPoolBufferCap, benchBodyTimeout),
-	)
+	// Serve ext_proc as cmd/epp does: TLS with a self-signed certificate, and
+	// the server options and receive windows of the real runner.
+	opts := eppserver.NewOptions()
+	opts.RequestBodyTimeout = benchBodyTimeout
+	runner := eppserver.NewExtProcServerRunner(opts, controller.NewDefaultControllerConfig(), eng)
+	runner.GrpcListener = grpcLis
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	srvDone := make(chan struct{})
 	go func() {
-		_ = grpcSrv.Serve(grpcLis)
+		defer close(srvDone)
+		_ = runner.AsRunnable(logr.Discard()).Start(srvCtx)
 	}()
+	stopSrv := func() {
+		cancelSrv()
+		<-srvDone
+	}
 
+	// Dial like the ext_proc cluster of the standalone chart's Envoy.
 	grpcConn, err := grpc.NewClient(
 		grpcLis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// The EPP serves a self-signed certificate on loopback.
+		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // G402: loopback test server with a self-signed certificate.
+			MinVersion:         tls.VersionTLS12,
+		})),
+		grpc.WithInitialWindowSize(envoyExtProcStreamWindow),
+		grpc.WithInitialConnWindowSize(envoyExtProcConnWindow),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(benchMaxBodyBytes),
 			grpc.MaxCallSendMsgSize(benchMaxBodyBytes),
 		),
 	)
 	if err != nil {
-		grpcSrv.Stop()
+		stopSrv()
 		tb.Fatalf("dial ext_proc grpc: %v", err)
 	}
 	epClient := extProcPb.NewExternalProcessorClient(grpcConn)
@@ -261,14 +286,13 @@ func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.T
 	}))
 
 	gw := &extProcGateway{
-		grpcServer: grpcSrv,
 		grpcConn:   grpcConn,
 		httpServer: httpSrv,
 	}
 	tb.Cleanup(func() {
 		httpSrv.Close()
 		_ = grpcConn.Close()
-		grpcSrv.Stop()
+		stopSrv()
 	})
 	return gw
 }
@@ -305,8 +329,8 @@ func handleExtProcRequest(w http.ResponseWriter, r *http.Request, epClient extPr
 		return fmt.Errorf("send request headers: %w", err)
 	}
 
-	// Stream the HTTP body into ext_proc in Envoy's 62 KB chunks.
-	chunkBuf := make([]byte, envoyExtProcChunkBytes)
+	// Stream the HTTP body into ext_proc in Envoy-sized chunks.
+	chunkBuf := make([]byte, envoyBodyChunkBytes)
 	for {
 		n, readErr := r.Body.Read(chunkBuf)
 		eos := errors.Is(readErr, io.EOF)
@@ -348,18 +372,8 @@ func handleExtProcRequest(w http.ResponseWriter, r *http.Request, epClient extPr
 		}
 		switch v := resp.GetResponse().(type) {
 		case *extProcPb.ProcessingResponse_ImmediateResponse:
-			ir := v.ImmediateResponse
-			statusCode := int(ir.GetStatus().GetCode())
-			if statusCode == 0 {
-				statusCode = http.StatusInternalServerError
-			}
-			for _, h := range ir.GetHeaders().GetSetHeaders() {
-				outHeaders.Set(h.GetHeader().GetKey(), string(h.GetHeader().GetRawValue()))
-			}
-			w.WriteHeader(statusCode)
-			_, _ = w.Write(ir.GetBody())
-			_ = stream.CloseSend()
-			return nil
+			// The bench director never rejects a request.
+			return fmt.Errorf("unexpected ext_proc immediate response: %v", v.ImmediateResponse.GetStatus().GetCode())
 		case *extProcPb.ProcessingResponse_RequestHeaders:
 			gotHeaders = true
 			hm := v.RequestHeaders.GetResponse().GetHeaderMutation()
@@ -450,7 +464,7 @@ forwardUpstream:
 	flusher, _ := w.(http.Flusher)
 
 	// Stream response body chunks through ext_proc.
-	respBuf := make([]byte, envoyExtProcChunkBytes)
+	respBuf := make([]byte, envoyBodyChunkBytes)
 	for {
 		n, readErr := upResp.Body.Read(respBuf)
 		eos := errors.Is(readErr, io.EOF)

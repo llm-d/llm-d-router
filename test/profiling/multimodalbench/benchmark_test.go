@@ -19,20 +19,10 @@ package multimodalbench
 import (
 	"context"
 	"runtime"
-	"syscall"
+	"sync"
 	"testing"
 	"time"
 )
-
-func processCPUTime() time.Duration {
-	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		return 0
-	}
-	user := time.Duration(ru.Utime.Sec)*time.Second + time.Duration(ru.Utime.Usec)*time.Microsecond
-	sys := time.Duration(ru.Stime.Sec)*time.Second + time.Duration(ru.Stime.Usec)*time.Microsecond
-	return user + sys
-}
 
 func TestMultimodalTopologies(t *testing.T) {
 	body := buildMultimodalChatBody(64 << 10)
@@ -74,7 +64,8 @@ func TestMultimodalTopologies(t *testing.T) {
 
 // BenchmarkMultimodalRequest compares ext_proc against in-process linked routing
 // on 1 MiB, 16 MiB, and 64 MiB multimodal JSON payloads, reporting TTFT,
-// process CPU time, heap allocations, and peak live heap per request.
+// process CPU time, and heap allocations per request, and the live heap while
+// the worker holds one more, untimed request.
 func BenchmarkMultimodalRequest(b *testing.B) {
 	sizes := []struct {
 		name  string
@@ -104,14 +95,9 @@ func BenchmarkMultimodalRequest(b *testing.B) {
 						b.Fatalf("warmup request: %v", err)
 					}
 
-					runtime.GC()
-					runtime.GC()
-					var baseMem runtime.MemStats
-					runtime.ReadMemStats(&baseMem)
-
 					var totalTTFT time.Duration
 					b.ReportAllocs()
-					cpuStart := processCPUTime()
+					cpuStart, cpuOK := processCPUTime()
 					b.ResetTimer()
 
 					for b.Loop() {
@@ -123,21 +109,51 @@ func BenchmarkMultimodalRequest(b *testing.B) {
 					}
 
 					b.StopTimer()
-					cpuElapsed := processCPUTime() - cpuStart
-					var endMem runtime.MemStats
-					runtime.ReadMemStats(&endMem)
+					cpuEnd, _ := processCPUTime()
 
 					if b.N > 0 {
 						b.ReportMetric(float64(totalTTFT.Microseconds())/1000.0/float64(b.N), "ttft-ms/op")
-						b.ReportMetric(float64(cpuElapsed.Microseconds())/1000.0/float64(b.N), "cpu-ms/op")
+						if cpuOK {
+							b.ReportMetric(float64((cpuEnd-cpuStart).Microseconds())/1000.0/float64(b.N), "cpu-ms/op")
+						}
 					}
-					var heapDelta float64
-					if endMem.HeapInuse > baseMem.HeapInuse {
-						heapDelta = float64(endMem.HeapInuse-baseMem.HeapInuse) / (1 << 20)
-					}
-					b.ReportMetric(heapDelta, "heap-inuse-MiB")
+					b.ReportMetric(liveHeapMiB(b, h, body), "live-heap-MiB")
 				})
 			}
 		}
 	}
+}
+
+// liveHeapMiB sends one untimed request and returns the live heap above the
+// idle baseline, sampled after a GC each time the worker has read a request
+// body and before it answers. With several worker calls per request (prefill
+// and decode), it returns the largest sample.
+func liveHeapMiB(b *testing.B, h *benchHarness, body []byte) float64 {
+	b.Helper()
+	var base runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&base)
+
+	var mu sync.Mutex
+	var peak uint64
+	sample := func() {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		mu.Lock()
+		peak = max(peak, m.HeapAlloc)
+		mu.Unlock()
+	}
+	h.stats.onBody.Store(&sample)
+	defer h.stats.onBody.Store(nil)
+	if _, _, err := doStreamingRequest(context.Background(), h.client, h.baseURL, body); err != nil {
+		b.Fatalf("live heap request: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if peak <= base.HeapAlloc {
+		return 0
+	}
+	return float64(peak-base.HeapAlloc) / (1 << 20)
 }
