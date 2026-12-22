@@ -666,7 +666,7 @@ Coordinator and EPP share one process lifecycle. Coordinator must not serve traf
 In remote-gateway mode, `gateway.Client` opens connections to one gateway host. In `cmd/router`, `proxy.RoundTripper` dials ready worker pods directly:
 
 - **HTTP/1.1, `h2c`, and TLS HTTP/2:** `cmd/router` builds the pod transport and passes it to `proxy.Config`, so `pkg/epp/proxy` imports no Coordinator package. `gateway.NewWithRoundTripper` uses `proxy.RoundTripper` directly and adds no `h2c` wrapper. When `backend.scheme` is `http`, `cmd/router` wraps the pod transport with `grpcframe.NewH2CAwareTransport` so `application/grpc` calls use `h2c`. When `backend.scheme` is `https`, `cmd/router` skips that wrapper and relies on `ForceAttemptHTTP2` so gRPC calls negotiate HTTP/2 over TLS (`h2`).
-- **Bounded pod transport settings:** The pod transport reads the `backend` block, which keeps the timeout keys of the Coordinator `gateway` block and tightens idle connection limits for direct pod dialing. Coordinator's remote-gateway defaults (`max_idle_conns_per_host: 100` with `MaxIdleConns` unset) target one gateway host and would allow up to `100 x E` idle HTTP/1.1 sockets per replica. `cmd/router` defaults to `max_idle_conns_per_host: 16`, adds a global `max_idle_conns` cap (default `1000`, mapped to `http.Transport.MaxIdleConns`), and keeps `idle_conn_timeout` at `90s`. `timeout` (default `60s`) stays the response header timeout. `proxy.RoundTripper` starts that timer at `RoundTrip` entry, so it also covers admission and the flow-control queue wait, as behind Envoy. `cmd/router` rejects a `gateway` block at startup.
+- **Bounded pod transport settings:** The pod transport reads the `backend` block. This block keeps the timeout keys of the Coordinator `gateway` block and adds a global cap on idle connections. Coordinator's remote-gateway defaults (`max_idle_conns_per_host: 100` with `MaxIdleConns` unset) target one gateway host and would allow up to `100 x E` idle HTTP/1.1 sockets per replica. `cmd/router` keeps `max_idle_conns_per_host: 100`, so calls to a busy pod reuse its connections. The global cap is `max_idle_conns` (default `1000`, mapped to `http.Transport.MaxIdleConns`), and `idle_conn_timeout` stays at `90s`. `timeout` (default `60s`) stays the response header timeout. `proxy.RoundTripper` starts that timer at `RoundTrip` entry, so it also covers admission and the flow-control queue wait, as behind Envoy. `cmd/router` rejects a `gateway` block at startup.
 - **No retry and no failover:** A dial error fails the worker call with no proxy retry (Section 5.3, step 6). HTTP calls return `502`, and live gRPC calls return trailers-only `UNAVAILABLE` so `pipeline.max_step_reruns` matches Envoy. The worker route in the e2e Envoy manifest has no retry policy either.
 - **Optional backend TLS:** The default is plaintext `http` and `h2c`. With `backend.scheme: https`, the settings follow `metrics-data-source`. The proxy does not verify the server certificate by default. A CA bundle path turns verification on, and a client certificate with its key turns mTLS on.
 
@@ -737,7 +737,7 @@ backend: # transport to worker pods. cmd/router rejects a gateway block.
   scheme: http # or https
   timeout: 60s # response header timeout, from RoundTrip entry
   max_idle_conns: 1000 # global idle HTTP/1.1 socket cap across all pods
-  max_idle_conns_per_host: 16 # per worker pod
+  max_idle_conns_per_host: 100 # per worker pod
   idle_conn_timeout: 90s
   insecure_skip_verify: true
   ca_cert_path: ""
@@ -768,9 +768,10 @@ The `server` block holds the settings of the binary, and the `backend` block hol
 
 The HTTP `render` step calls `params.address` directly through its own `http.Client`, not through `gateway.Client`. On `upstream/main`, that address targets a separate render Service (such as `vllm-render`). Under the tokenize-once north star ([PR #3992](https://github.com/llm-d/llm-d-router/pull/3992)), a pod-local Rust frontend sidecar (`vllm-rs` or `sgl-router`) in `Loopback` mode replaces that Service inside the `cmd/router` pod. That layout keeps one deployment per pool.
 
-The default body limits differ on `upstream/main`: `64 MiB` (`BytesPerMB = 1024 * 1024`) in the Coordinator and `32 MiB` in EPP. EPP also enforces a shared body memory budget (`RequestBodyMemoryLimit`, default `GOMEMLIMIT/16` or `256 MiB`) and rejects any per-request cap above that budget. `cmd/router` keeps one consistent limit across both layers:
+The default body limits differ on `upstream/main`: `64 MiB` (`BytesPerMB = 1024 * 1024`) in the Coordinator and `32 MiB` in EPP. EPP also enforces a shared body memory budget (`RequestBodyMemoryLimit`, default `GOMEMLIMIT/16` or `256 MiB`) and rejects any per-request cap above that budget. `cmd/router` uses one default for both layers:
 
 - When `server.max_request_body_size` stays unset, `cmd/router` clamps the default for both layers to `min(64 MiB, RequestBodyMemoryLimit/2)`. Small pods under `1 GiB` then start cleanly.
+- When an operator sets `server.max_request_body_size`, the Coordinator applies it to every client body. `replace-media-urls` can then inline media, so a worker call can be larger than the client body. A value below the default therefore leaves the engine limit at the default, and a value above the default raises it.
 - When an operator sets `server.max_request_body_size` above `RequestBodyMemoryLimit`, startup validation fails. The operator then raises pod memory (`GOMEMLIMIT`) or sets `epp.request_body_memory_limit`.
 
 In Phase 2, a pipeline body stays in memory twice only until the engine returns its decision. That period includes the flow-control queue wait. The proxy then sends the Coordinator segments and releases the engine copy with its reservation (Section 5.3, step 4). Size pod memory for twice the peak body bytes of calls in admission, and allocate at least `2 GiB` to keep the full `64 MiB` default. Phase 3 removes the duplicate copy.
@@ -862,7 +863,7 @@ Phases 3 and 4 do not depend on each other.
 9. **Replica model:** Run EPP in the documented Active-Active mode. Share replica state through `p2p-syncer`, and keep revision decisions local to each engine.
 10. **Non-disaggregated support:** Support and chart `cmd/router` as a single-pool router with no Envoy. Cover tokenize-once (`[render, decode]` with `kv-none`) and pure passthrough (`steps: []`).
 11. **External gateway features:** Keep multi-pool `HTTPRoute`, authentication, and WAF in an external ingress LB or Gateway.
-12. **Operations defaults:** Follow the EPP defaults for the metrics and admin server, keep the `60s` response header timeout, and cap idle pod sockets (`max_idle_conns: 1000`, `max_idle_conns_per_host: 16`). Backend TLS follows `metrics-data-source`, and cross-replica sync is opt-in.
+12. **Operations defaults:** Follow the EPP defaults for the metrics and admin server, keep the `60s` response header timeout, and cap idle pod sockets (`max_idle_conns: 1000`, `max_idle_conns_per_host: 100`). Backend TLS follows `metrics-data-source`, and cross-replica sync is opt-in.
 13. **Lifecycle ownership:** The binary owns the controller manager, the leader lease, and all listeners. The engine registers into that manager and returns its admin handlers.
 14. **Session contract:** One goroutine at a time calls a `Session`. The engine signals eviction through the session context, and it builds the eviction reply.
 15. **Body lifetime:** An adapter releases the buffered body and its reservation once the upstream has the request body. A response stream holds no body charge.
