@@ -542,14 +542,14 @@ coordinator:
 
   # The roles of the pipeline: encode, prefill and decode. Each scheduling profile keeps the pods of
   # its role by their llm-d.ai/role label. The built-in EPP config
-  # (default-plugins.yaml) has one profile for each enabled role, uses the Alpha
+  # (default-plugins.yaml) has one profile for each role that the EPP schedules, uses the Alpha
   # header-profile-handler plugin and requires router.epp.flags.allow-experimental-plugins=true, which
   # router.epp.crossReplica.enabled sets. A config set in router.epp.pluginsConfig or pluginsCustomConfig replaces it.
   #   matchLabels  perRole: labels added to router.modelServers.matchLabels to select the pods of the
   #                role. A key set to null drops the default label.
   #   epp          perRole: a map merged over router.epp for the EPP of the role (maps merge, lists and
   #                scalars are replaced), for example replicas, resources or pluginsConfig. Rejected in
-  #                the single topology.
+  #                the single topology and for a role that is not enabled.
   #   enabled      schedule the role. With the built-in EPP config, decode is required, and each
   #                encode or prefill step in config.pipeline.steps requires its role.
   #   plugins      plugins the role declares, as name: {type, parameters}. A plugin that two roles

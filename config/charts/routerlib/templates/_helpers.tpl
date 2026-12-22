@@ -2,7 +2,9 @@
 Common labels
 */}}
 {{- define "llm-d-router.labels" -}}
-app.kubernetes.io/name: {{ include "llm-d-router.name" . }}
+{{- /* In the perRole topology of the coordinator, the release has no EPP that could name its objects. */ -}}
+{{- $perRole := eq (include "llm-d-router.coordinator.eppTopology" .) "perRole" -}}
+app.kubernetes.io/name: {{ ternary (include "llm-d-router.baseName" . | trunc 40) (include "llm-d-router.name" .) $perRole }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
@@ -815,16 +817,20 @@ true
 {{- $eppFlags := .Values.router.epp.flags | default dict -}}
 {{- if and (include "llm-d-router.epp.healthCheckingRequired" .) (hasKey $eppFlags "health-checking") -}}
 {{- $healthChecking := index $eppFlags "health-checking" -}}
+{{- $setBy := "" -}}
+{{- with (.Values.router.coordinator | default dict).eppRole -}}
+{{- $setBy = printf " for the %s EPP (router.epp with router.coordinator.roles.%s.epp merged over it)" . . -}}
+{{- end -}}
 {{- if not (kindIs "bool" $healthChecking) -}}
-{{- fail (printf ".Values.router.epp.flags.health-checking must be a boolean, got %q" (toString $healthChecking)) -}}
+{{- fail (printf ".Values.router.epp.flags.health-checking must be a boolean, got %q%s" (toString $healthChecking) $setBy) -}}
 {{- end -}}
 {{- if not $healthChecking -}}
 {{- if $isPriorityRouting -}}
 {{- fail "priorityRouting requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false when priorityRouting.enabled=true)" -}}
 {{- else if include "llm-d-router.proxy.discoveryServiceName" . -}}
-{{- fail "active-active Envoy discovery requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false)" -}}
+{{- fail (printf "active-active Envoy discovery requires EPP's gRPC health service (router.epp.flags.health-checking cannot be false)%s" $setBy) -}}
 {{- else -}}
-{{- fail "Envoy active health checks require EPP's gRPC health service (router.epp.flags.health-checking cannot be false)" -}}
+{{- fail (printf "Envoy active health checks require EPP's gRPC health service (router.epp.flags.health-checking cannot be false)%s" $setBy) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1153,9 +1159,10 @@ role, or in the context of a per-role EPP (coordinator.eppRole) its one role. Em
 {{- end -}}
 
 {{/*
-The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host}: name is the release
-name that the EPP renders under, cluster its Envoy cluster and host its discovery Service. The decode
-EPP takes the calls without a profile header, so its cluster is ext_proc. Empty in the single topology.
+The per-role EPPs of the perRole topology, as a list of {role, name, cluster, host, epp}: name is the
+release name that the EPP renders under, cluster its Envoy cluster, host its discovery Service and epp its
+router.epp values. The decode EPP is the last and takes the calls without a profile header, so its cluster
+is ext_proc. Empty in the single topology.
 */}}
 {{- define "llm-d-router.coordinator.roleEPPs" -}}
 {{- $out := list -}}
@@ -1166,16 +1173,32 @@ EPP takes the calls without a profile header, so its cluster is ext_proc. Empty 
   {{- $context := dict "Release" (dict "Name" $name) "Values" (dict "router" (dict "coordinator" (dict "eppRole" $role))) -}}
   {{- $host := printf "%s.%s.svc.%s" (include "llm-d-router.proxy.discoveryServiceName" $context) $.Release.Namespace ($.Values.router.clusterDomain | default "cluster.local") -}}
   {{- $cluster := ternary "ext_proc" (printf "ext_proc_%s" $role) (eq $role "decode") -}}
-  {{- $out = append $out (dict "role" $role "name" $name "cluster" $cluster "host" $host) -}}
+  {{- $epp := (include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml).epp -}}
+  {{- $out = append $out (dict "role" $role "name" $name "cluster" $cluster "host" $host "epp" $epp) -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $out -}}
 {{- end -}}
 
 {{/*
+Removes the keys with a null value from a map and from the maps in it. Renders nothing.
+*/}}
+{{- define "llm-d-router.dropNulls" -}}
+{{- $map := . -}}
+{{- range $key, $value := $map -}}
+  {{- if kindIs "invalid" $value -}}
+    {{- $_ := unset $map $key -}}
+  {{- else if kindIs "map" $value -}}
+    {{- include "llm-d-router.dropNulls" $value -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The router values of a per-role EPP (root: the release context, role: the role name): the router values
 of the release with the matchLabels of the role added to modelServers.matchLabels and the epp map of the
-role merged over router.epp, without the proxy, the coordinator and fullnameOverride.
+role merged over router.epp, with the proxy and the coordinator disabled, the coordinator keeping eppRole
+and the one role, and fullnameOverride cleared.
 */}}
 {{- define "llm-d-router.coordinator.roleRouter" -}}
 {{- $role := index .root.Values.router.coordinator.roles .role -}}
@@ -1184,11 +1207,15 @@ role merged over router.epp, without the proxy, the coordinator and fullnameOver
 {{- /* merge drops a false value, so set each key. */ -}}
 {{- $_ = set $router.proxy "enabled" false -}}
 {{- $_ = set $router.proxy "mode" "sidecar" -}}
+{{- $_ = unset $router.proxy "autoscaling" -}}
 {{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $role)) -}}
 {{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
 {{- $modelServers := $router.modelServers | default dict -}}
 {{- $_ = set $modelServers "matchLabels" (mergeOverwrite ($modelServers.matchLabels | default dict) (deepCopy ($role.matchLabels | default dict))) -}}
 {{- $_ = set $router "modelServers" $modelServers -}}
+{{- /* Helm drops a null value only when the chart has a default for the key. */ -}}
+{{- include "llm-d-router.dropNulls" $router.epp -}}
+{{- include "llm-d-router.dropNulls" $modelServers.matchLabels -}}
 {{- toYaml $router -}}
 {{- end -}}
 
@@ -1297,6 +1324,12 @@ Coordinator validations.
   {{- if and $perRole (eq (include "llm-d-router.priorityRouting.enabled" .) "true") -}}
     {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.proxy.priorityRouting: the proxy reaches each per-role EPP through its discovery Service" -}}
   {{- end -}}
+  {{- if and $perRole (include "llm-d-router.gkePreferredBackends" . | fromYaml | default dict).enabled -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support provider.gke.preferredBackends: the proxy reaches each per-role EPP through its discovery Service" -}}
+  {{- end -}}
+  {{- if and $perRole (dig "monitoring" "prometheus" "auth" "secretName" "" .Values.router) -}}
+    {{- fail ".Values.router.coordinator.eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName: the chart renders one metrics Secret for each EPP" -}}
+  {{- end -}}
   {{- /* Each EPP that takes the coordinator's calls. */ -}}
   {{- $epps := list (dict "name" "EPP" "context" .) -}}
   {{- if $perRole -}}
@@ -1305,11 +1338,13 @@ Coordinator validations.
       {{- $router := include "llm-d-router.coordinator.roleRouter" (dict "root" $ "role" $role) | fromYaml -}}
       {{- $epps = append $epps (dict "name" (printf "%s EPP" $role) "context" (dict "Values" (dict "router" $router))) -}}
     {{- end -}}
-  {{- else -}}
-    {{- range $name, $role := ($coord.roles | default dict) -}}
-      {{- if $role.epp -}}
-        {{- fail (printf ".Values.router.coordinator.roles.%s.epp applies only with eppTopology=perRole: the single topology has one EPP, set router.epp" $name) -}}
-      {{- end -}}
+  {{- end -}}
+  {{- range $name, $role := ($coord.roles | default dict) -}}
+    {{- if and $role.epp (not $perRole) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s.epp applies only with eppTopology=perRole: the single topology has one EPP, set router.epp" $name) -}}
+    {{- end -}}
+    {{- if and $role.epp (not (has $name $roleNames)) -}}
+      {{- fail (printf ".Values.router.coordinator.roles.%s.epp is set, but the role is not enabled" $name) -}}
     {{- end -}}
   {{- end -}}
   {{- $rolesRequired := $perRole -}}

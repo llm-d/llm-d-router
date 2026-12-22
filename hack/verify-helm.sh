@@ -422,6 +422,7 @@ test_cases_llm_d_router_standalone["coordinator"]="${coordinator_base_flags} --s
 test_cases_llm_d_router_standalone["coordinator-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.modelServers.type=sglang --set router.modelServers.protocol=grpc --set router.coordinator.config.pipeline.kv_connector=kv-sglang"
 test_cases_llm_d_router_standalone["coordinator-trust-caller"]="${coordinator_base_flags} --set router.epp.bodyFieldsSanitizationPolicy=trustCaller --set router.coordinator.secureServing=false --set router.coordinator.metricsPort=0 --set router.coordinator.config.gateway.address=http://my-gateway:9000 --set router.proxy.extraRoutes[0].match.prefix=/extra --set router.proxy.extraRoutes[0].direct_response.status=200 --set router.proxy.extraRoutes[0].typed_per_filter_config.envoy\.filters\.http\.ext_proc.disabled=true"
 test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.coordinator.roles.encode.enabled=true"
+test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.inferencePool.create=true --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -513,9 +514,15 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       exit 1
     fi
     envoy_config=$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-envoy") | .data["envoy.yaml"]' "${epp_yaml}")
+    # Envoy uses the first route that matches, so the routes of the roles come before the default route.
+    route_order=$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes | map(.match.headers[0].string_match.exact // "default") | join(",")' <<<"${envoy_config}")
+    if [ "${route_order}" != "encode,prefill,default,default" ]; then
+      echo "Validation failed: the gateway routes are in the order ${route_order} for test: ${key}"
+      exit 1
+    fi
     for role in encode prefill decode; do
       # Each EPP selects the pods of its role and has the scheduling profile of its role only.
-      if ! "${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args[]" "${epp_yaml}" | grep -q "llm-d.ai/role=${role}" \
+      if ! "${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"release-name-${role}-epp\") | .spec.template.spec.containers[0].args | join(\" \")" "${epp_yaml}" | grep -Eq -- "--endpoint-selector[ =]app=llm-instance-gateway,llm-d.ai/role=${role}( |$)" \
         || [ "$("${YQ}" "select(.kind == \"ConfigMap\" and .metadata.name == \"release-name-${role}-epp\") | .data[\"default-plugins.yaml\"]" "${epp_yaml}" | "${YQ}" '.schedulingProfiles | map(.name) | join(",")')" != "${role}" ]; then
         echo "Validation failed: the ${role} EPP does not select the pods, or has not only the profile, of its role for test: ${key}"
         exit 1
@@ -533,6 +540,17 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
         exit 1
       fi
     done
+  fi
+
+  if [ "${key}" == "coordinator-per-role-pool" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    # Each role has a pool and a Role, and one objective of the release names the pool of each role.
+    if [ "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + (.spec.selector.matchLabels | to_entries | map(.key + "=" + .value) | sort | join("&")) + " " + .spec.endpointPickerRef.name' "${epp_yaml}" | sort | tr '\n' ',')" != "release-name-decode app=llm-instance-gateway&llm-d.ai/role=decode release-name-decode-epp,release-name-prefill app=llm-instance-gateway&llm-d.ai/role=prefill release-name-prefill-epp," ] \
+      || [ "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + .metadata.labels["app.kubernetes.io/name"] + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' "${epp_yaml}")" != "llm-d.ai/v1 release-name release-name-prefill,release-name-decode" ] \
+      || [ "$("${YQ}" -N 'select(.kind == "Role") | .metadata.name' "${output_dir}/llm-d-router-standalone/templates/rbac.yaml" | sort | tr '\n' ' ')" != "release-name-decode-epp-non-sa release-name-prefill-epp-non-sa " ]; then
+      echo "Validation failed: the perRole topology did not render one pool, one Role and one objective reference for each role for test: ${key}"
+      exit 1
+    fi
   fi
 
   if [ "${key}" == "coordinator-sglang" ]; then
@@ -991,13 +1009,55 @@ for role_epp in a-release-name-of-40-characters-prefill-epp a-release-name-of-40
     exit 1
   fi
 done
-# With an InferencePool, each role has a pool, and one objective names the pool of each role.
-output=$(render_coordinator "${per_role_flags[@]}" --set router.inferencePool.create=true \
-  --set 'router.inferenceObjectives[0].name=batch' --set 'router.inferenceObjectives[0].priority=1') || exit 1
-if [ "$("${YQ}" -N 'select(.kind == "InferencePool") | .metadata.name + " " + .spec.selector.matchLabels["llm-d.ai/role"] + " " + .spec.endpointPickerRef.name' <<<"${output}" | sort | tr '\n' ',')" != "coordinator-validation-decode decode coordinator-validation-decode-epp,coordinator-validation-prefill prefill coordinator-validation-prefill-epp," ] \
-  || [ "$("${YQ}" -N 'select(.kind == "InferenceObjective") | .apiVersion + " " + ((.spec.poolRefs // []) | map(.name) | join(","))' <<<"${output}")" != "llm-d.ai/v1 coordinator-validation-prefill,coordinator-validation-decode" ] \
-  || [ "$("${YQ}" -N 'select(.kind == "Role" and .metadata.name == "*-non-sa") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-decode-epp-non-sa coordinator-validation-prefill-epp-non-sa " ]; then
-  echo "The perRole topology did not render one pool, one Role and one objective reference for each role"
+# The proxy cluster of a role uses the ports and the TLS setting of the role, and the other clusters keep those of router.epp.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.coordinator.roles.prefill.epp.flags.grpc-port=9010 \
+  --set router.coordinator.roles.prefill.epp.flags.secure-serving=false --set router.coordinator.roles.prefill.epp.grpcHealthPort=9013 \
+  --set router.coordinator.roles.encode.enabled=true --set router.coordinator.roles.encode.epp.extProcPort=9020) || exit 1
+role_clusters=$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "coordinator-validation-envoy") | .data["envoy.yaml"]' <<<"${output}" \
+  | "${YQ}" '.static_resources.clusters[] | select(.name == "ext_proc*") | .name + " " + (.load_assignment.endpoints[0].lb_endpoints[0].endpoint | (.address.socket_address.port_value | tostring) + " " + (.health_check_config.port_value | tostring)) + " tls=" + (has("transport_socket") | tostring)' | sort)
+if [ "${role_clusters}" != "ext_proc 9002 9003 tls=true
+ext_proc_encode 9020 9003 tls=true
+ext_proc_prefill 9010 9013 tls=false" ]; then
+  echo "The proxy clusters do not use the ports and the TLS setting of each role:"
+  echo "${role_clusters}"
+  exit 1
+fi
+# A null value of a role drops the key, also when the chart has no default for it.
+cat > "${TEMP_DIR}/role-null-values.yaml" <<EOF
+router:
+  epp:
+    flags:
+      v: 5
+  coordinator:
+    roles:
+      decode:
+        matchLabels:
+          tier: null
+        epp:
+          flags:
+            v: null
+            kv-cache-usage-percentage-metric: null
+EOF
+output=$(render_coordinator "${per_role_flags[@]}" -f "${TEMP_DIR}/role-null-values.yaml") || exit 1
+decode_args=$("${YQ}" -N 'select(.kind == "Deployment" and .metadata.name == "coordinator-validation-decode-epp") | .spec.template.spec.containers[0].args | join(" ")' <<<"${output}")
+if grep -q 'nil\|tier\|--v=\|kv-cache-usage' <<<"${decode_args}" || ! grep -q -- "--v=5" <<<"${output}"; then
+  echo "A null value of a role was rendered or changed another EPP: ${decode_args}"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.roles.encode.epp is set, but the role is not enabled' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.encode.epp.replicas=5
+expect_reject llm-d-router-standalone 'health-checking cannot be false) for the prefill EPP' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.coordinator.roles.prefill.epp.flags.health-checking=false
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support provider.gke.preferredBackends' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set provider.name=gke --set provider.gke.preferredBackends.enabled=true
+expect_reject llm-d-router-standalone 'eppTopology=perRole does not support router.monitoring.prometheus.auth.secretName' "${coordinator_args[@]}" "${per_role_flags[@]}" \
+  --set router.monitoring.prometheus.auth.secretName=shared
+# The autoscaling of the proxy is a setting of the release, and the metrics objects of each EPP have their own names.
+output=$(render_coordinator "${per_role_flags[@]}" --set router.proxy.autoscaling.enabled=true --set router.proxy.autoscaling.minReplicas=2 \
+  --set router.proxy.autoscaling.maxReplicas=4 --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=true) || exit 1
+if [ "$("${YQ}" -N 'select(.kind == "HorizontalPodAutoscaler") | .metadata.name' <<<"${output}")" != "coordinator-validation-proxy" ] \
+  || [ "$("${YQ}" -N 'select(.kind == "Secret") | .metadata.name' <<<"${output}" | sort | tr '\n' ' ')" != "coordinator-validation-decode-metrics-reader-secret coordinator-validation-prefill-metrics-reader-secret " ]; then
+  echo "The perRole topology did not render one proxy autoscaler and one metrics Secret for each EPP"
   exit 1
 fi
 echo "Coordinator validation checks passed."

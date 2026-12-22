@@ -1,6 +1,6 @@
 {{/*
-Every object of one EPP: rendered one time for the release, or one time for each role of a coordinator
-in the perRole topology.
+Every object of one EPP but its non-sa Role and RoleBinding (rbac.yaml): rendered one time for the release,
+or one time for each role of a coordinator in the perRole topology.
 */}}
 {{- define "llm-d-router-standalone.epp" -}}
 {{ include "llm-d-router.validations.epp" . }}

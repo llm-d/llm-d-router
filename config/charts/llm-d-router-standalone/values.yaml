@@ -201,7 +201,6 @@ router:
                 "upstream_failure" "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
               -}}
               {{- $eppHealthPortCheck := eq (include "llm-d-router.proxy.eppHealthPortCheck" .) "true" -}}
-              {{- $eppHealthPort := .Values.router.epp.grpcHealthPort | default 9003 -}}
               {{- $extProcPort := include "llm-d-router.epp.extProcPort" . -}}
               {{- $coord := .Values.router.coordinator | default dict -}}
               {{- $coordEnabled := eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
@@ -215,7 +214,7 @@ router:
               {{- end -}}
               {{- /* One ext_proc cluster for each EPP: the EPP of the release, or the EPP of each coordinator role. */ -}}
               {{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray -}}
-              {{- $extProcClusters := $roleEPPs | default (list (dict "cluster" "ext_proc" "host" (include "llm-d-router.proxy.extProcHost" .))) -}}
+              {{- $extProcClusters := $roleEPPs | default (list (dict "cluster" "ext_proc" "host" (include "llm-d-router.proxy.extProcHost" .) "epp" .Values.router.epp)) -}}
               admin:
                 address:
                   socket_address:
@@ -341,7 +340,7 @@ router:
                                       {{- end }}
                                       {{- end }}
                                       {{- range $epp := $roleEPPs }}
-                                      {{- /* The last client route has the calls of the decode EPP, in the ext_proc cluster. */}}
+                                      {{- /* The route below, in the ext_proc cluster, takes the decode calls and the calls without the header. */}}
                                       {{- if ne $epp.cluster "ext_proc" }}
                                       - match:
                                           safe_regex:
@@ -610,7 +609,10 @@ router:
                                     port_value: {{ $collector.port }}
                   {{- end }}
                   {{- range $extProc := $extProcClusters }}
-                  {{- with $ }}
+                  {{- /* The release context, with the router.epp values of the EPP of this cluster. */}}
+                  {{- with dict "Release" $.Release "Values" (set (omit $.Values "router") "router" (set (omit $.Values.router "epp") "epp" $extProc.epp)) }}
+                  {{- $eppHealthPort := .Values.router.epp.grpcHealthPort | default 9003 }}
+                  {{- $extProcPort := include "llm-d-router.epp.extProcPort" . }}
                   - name: {{ $extProc.cluster }}
                     type: {{ include "llm-d-router.proxy.extProcClusterType" . }}
                     {{- if $isPriorityRouting }}
