@@ -1,6 +1,6 @@
 {{/*
-Coordinator (router.coordinator): ConfigMap, Deployment, headless Service (the proxy's coordinator
-cluster, and metrics scraping), an optional render Service over the model server pods, and an optional
+Coordinator (router.coordinator): ConfigMap, Deployment, Service (the backend of the client requests, and
+metrics scraping), an optional render Service over the model server pods, and an optional
 PodDisruptionBudget.
 */}}
 {{- define "llm-d-router.coordinator" -}}
@@ -126,7 +126,7 @@ spec:
             {{- toYaml $coord.lifecycle | nindent 12 }}
           {{- end }}
           {{- else if semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version }}
-          # Give the proxy's DNS view of the headless Service time to drop this pod before SIGTERM.
+          # Give the proxy or the Gateway time to drop this pod before SIGTERM.
           lifecycle:
             preStop:
               sleep:
@@ -171,7 +171,6 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
 ---
-# The proxy's coordinator cluster resolves this name: its DNS lists the Ready coordinator pods only.
 apiVersion: v1
 kind: Service
 metadata:
@@ -181,7 +180,10 @@ metadata:
     {{- include "llm-d-router.labels" . | nindent 4 }}
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
 spec:
+  {{- if eq (include "llm-d-router.isStandaloneChart" .) "true" }}
+  # The proxy's coordinator cluster resolves this name: its DNS lists the Ready coordinator pods only.
   clusterIP: None
+  {{- end }}
   selector:
     {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
   ports:
@@ -189,6 +191,10 @@ spec:
       protocol: TCP
       port: {{ $port }}
       targetPort: {{ $port }}
+      {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" }}
+      # gRPC calls need HTTP/2 from the Gateway. The coordinator serves it in plaintext.
+      appProtocol: kubernetes.io/h2c
+      {{- end }}
     {{- if gt $metricsPort 0 }}
     - name: metrics
       protocol: TCP

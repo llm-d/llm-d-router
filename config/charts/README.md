@@ -820,7 +820,7 @@ Settings for managing the `InferencePool` Kubernetes resource and optional `Infe
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.inferencePool.create` | Whether to create the `InferencePool` resource. Set to `false` in standalone mode for Service-backed routing. | `true` |
-| `router.inferencePool.failureMode` | EPP failure mode when external processing fails (configured on the pool). Options: `[FailOpen, FailClosed]`. | `FailOpen` |
+| `router.inferencePool.failureMode` | EPP failure mode when external processing fails (configured on the pool). Options: `[FailOpen, FailClose]`. | `FailOpen` |
 | `router.inferenceObjectives` | List of names and priorities to create optional `InferenceObjective` resources. | `[]` |
 
 #### Complete InferencePool & InferenceObjectives Example
@@ -830,8 +830,8 @@ router:
   inferencePool:
     # Enable or disable InferencePool resource creation (false in standalone service-backed mode)
     create: true
-    # If EPP fails to process the request, route anyway (FailOpen) or fail the request (FailClosed)
-    failureMode: FailClosed
+    # If EPP fails to process the request, route anyway (FailOpen) or fail the request (FailClose)
+    failureMode: FailClose
   
   # Optional: Define InferenceObjective(s) for this InferencePool
   inferenceObjectives:
@@ -1218,7 +1218,7 @@ router:
 
 #### Coordinator for Disaggregated Serving (`router.coordinator.*`)
 
-`router.coordinator.enabled: true` deploys the [coordinator](../../cmd/coordinator) next to the service-mode Envoy proxy. The coordinator splits each client request into calls (for example prefill, then decode with the prefill's KV transfer parameters) and sends every call back through the proxy, which picks the call's endpoint with the EPP. The proxy then has two listeners:
+`router.coordinator.enabled: true` deploys the [coordinator](../../cmd/coordinator). This section describes the standalone chart; [Coordinator behind a Gateway](#coordinator-behind-a-gateway) describes the differences of the gateway chart. The coordinator splits each client request into calls (for example prefill, then decode with the prefill's KV transfer parameters) and sends every call back through the proxy, which picks the call's endpoint with the EPP. The proxy then has two listeners:
 
 - `vllm` (8081), for clients: every request goes to the coordinator, without EPP. `router.proxy.extraRoutes` stay on this listener, without their `ext_proc` settings. An extra route cannot send to `original_destination_cluster`, because no EPP picks its destination.
 - `gateway` (`router.coordinator.gatewayPort`), for the coordinator's calls: `ext_proc` against the EPP of the release. The proxy Service gets a port named `gateway`, and the coordinator's `gateway.address` defaults to it.
@@ -1234,8 +1234,8 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
 | `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8081` |
 | `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
-| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` |
-| `router.coordinator.gatewayPort` | Proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
+| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart; `false` in the gateway chart, which rejects `true` |
+| `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
 | `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config requires `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
 | `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
 | `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. | `queue-scorer` |
@@ -1244,9 +1244,9 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.renderService.port` | Port of the Service. | `8000` |
 | `router.coordinator.renderService.targetPort` | HTTP port of the pods. Required when `router.modelServers.protocol` is `grpc`. | first `router.modelServers.targetPorts` entry |
 | `router.coordinator.upstreamIdleTimeout` | How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's `server.read_timeout`. | `25s` |
-| `router.coordinator.config` | The coordinator config (`coordinator.yaml`), rendered as YAML; see [config/coordinator/coordinator.yaml](../coordinator/coordinator.yaml). `server.listen_addr`, `server.metrics_port` and `server.secure_serving` are set by the chart; `gateway.address` defaults to this release's proxy, port `gatewayPort`, `gateway.auth_secret_file` to the `router.callerAuth` Secret when one is set, and `params.address` of a `render` step to the render Service when `renderService.enabled` is `true`. | prefill and decode steps over `kv-nixl` |
+| `router.coordinator.config` | The coordinator config (`coordinator.yaml`), rendered as YAML; see [config/coordinator/coordinator.yaml](../coordinator/coordinator.yaml). `server.listen_addr`, `server.metrics_port` and `server.secure_serving` are set by the chart; `gateway.address` defaults to this release's proxy, port `gatewayPort`, in the standalone chart and is required in the gateway chart, `gateway.auth_secret_file` defaults to the `router.callerAuth` Secret when one is set, and `params.address` of a `render` step defaults to the render Service when `renderService.enabled` is `true`. | prefill and decode steps over `kv-nixl` |
 | `router.coordinator.terminationGracePeriodSeconds` | Grace period before SIGKILL. Must exceed the preStop sleep plus the coordinator's `server.drain_timeout` and `server.shutdown_timeout`. | `70` |
-| `router.coordinator.lifecycle` | Container lifecycle, rendered verbatim. Unset renders a 15-second preStop sleep on Kubernetes >= 1.30, so the proxy drops a terminating pod from DNS before it stops taking requests; `{}` renders none. | `null` |
+| `router.coordinator.lifecycle` | Container lifecycle, rendered verbatim. Unset renders a 15-second preStop sleep on Kubernetes >= 1.30, so the proxy or the Gateway drops a terminating pod before it stops taking requests; `{}` renders none. | `null` |
 | `router.coordinator.deploymentStrategy`, `minReadySeconds`, `podDisruptionBudget` | As the `router.proxy.*` settings of the same names. | unset |
 | `router.coordinator.serviceAccountName`, `extraArgs`, `env`, `resources`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `podSecurityContext`, `securityContext` | Coordinator pod and container settings. Topology spread constraints select `llm-d-router-coordinator: <release>-coordinator`. | see `values.yaml` |
 
@@ -1292,4 +1292,53 @@ router:
         steps:
           - type: prefill
           - type: decode
+```
+
+##### Coordinator behind a Gateway
+
+In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys the coordinator behind the Gateway. The coordinator objects, the roles, the EPP config and the caller authentication are the same as in the standalone chart. These parts differ:
+
+- `router.coordinator.config.gateway.address` is required. It is the address of the Gateway, to which the coordinator sends its calls.
+- `router.inferencePool.failureMode` must be `FailClose`: a call that skipped EPP would reach a model server without its scheduling profile. With `router.inferencePool.create: false`, the chart cannot check this: set `FailClose` on the `InferencePool` that you create.
+- `router.coordinator.secureServing` must be `false`, the default of this chart: a Gateway cannot verify the self-signed certificate of the coordinator. The port of the coordinator Service has `appProtocol: kubernetes.io/h2c`, because gRPC calls need HTTP/2.
+- Caller authentication is required, and the chart rejects `trustCaller`: clients and the coordinator share the listener of the Gateway.
+- The `<release>-coordinator` Service has a cluster IP.
+- `router.proxy`, `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
+
+With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all with the same path matches and the same `httpRoute.headerMatches`:
+
+| `HTTPRoute` | Requests | Backend |
+| :--- | :--- | :--- |
+| `<release>` | Client requests. | The `<release>-coordinator` Service |
+| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release |
+
+Without `httpRoute.create`, create equal routes. A call whose profile has no route matches the client route and goes back to the coordinator.
+
+In the two charts, an `omni-stage` step adds its path, `/v1/run`, to the built-in EPP config and to the generated routes. With a custom EPP config, add the path to `requestHandler.httpAllowedPaths`.
+
+A client that sets the `x-llm-d-epp-profile` header reaches the EPP without the coordinator. `router.callerAuth.secretName` protects the body fields that the coordinator writes.
+
+With `provider.name: gke`, the chart renders no `HealthCheckPolicy` and no `GCPBackendPolicy` for the coordinator Service. Create them: the coordinator serves its readiness at `/readyz` on `router.coordinator.port`.
+
+```yaml
+router:
+  callerAuth:
+    secretName: caller-auth
+  inferencePool:
+    failureMode: FailClose
+  modelServers:
+    matchLabels:
+      app: my-model
+  epp:
+    flags:
+      allow-experimental-plugins: true   # header-profile-handler is Alpha
+  coordinator:
+    enabled: true
+    config:
+      gateway:
+        address: http://inference-gateway-istio.my-namespace.svc.cluster.local
+httpRoute:
+  create: true
+provider:
+  name: istio   # Istio names the Service of a Gateway <gateway>-istio
 ```
