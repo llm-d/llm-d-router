@@ -493,3 +493,56 @@ func TestAnExpiredPublicAssignmentIsNotServedWhenTheShardStaysHeld(t *testing.T)
 		t.Fatalf("Assign = %q %v, want the request's own pick and the context error", rev, err)
 	}
 }
+
+func TestAPickWhoseReplyWasLostKeepsItsIdentity(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	a, b := newTable(c, 'a', 1024), newTable(c, 'b', 1024)
+	store := &replacementStore{sharedStore: newSharedStore()}
+	ctx := context.Background()
+	errLost := errors.New("reply lost")
+	// The store keeps a's pick, but a does not learn that.
+	store.first = func(ctx context.Context) (any, bool, error) {
+		at := c.t.UnixNano()
+		if _, _, err := store.sharedStore.GetOrSet(ctx, "test:first", "7", Entry{Revision: "v1", AssignedAt: at, Replica: 'a', UsedAt: at}); err != nil {
+			t.Error(err)
+		}
+		c.advance(time.Millisecond)
+		return nil, false, errLost
+	}
+	if rev, _, err := a.Assign(ctx, store, 7, always, pick("v1")); rev != "v1" || !errors.Is(err, errLost) {
+		t.Fatalf("a got %q %v, want its own v1 and the failure", rev, err)
+	}
+	store.first = nil
+	if rev, _, err := b.Assign(ctx, store, 7, always, pick("v9")); rev != "v1" || err != nil {
+		t.Fatalf("b got %q %v, want a's v1 from the store", rev, err)
+	}
+	// Both hold the same assignment, so they coordinate its replacement under
+	// one name.
+	revA, _, errA := a.Assign(ctx, store, 7, except("v1"), pick("v2"))
+	revB, _, errB := b.Assign(ctx, store, 7, except("v1"), pick("v3"))
+	if revA != "v2" || revB != "v2" || errA != nil || errB != nil {
+		t.Fatalf("after v1 lost coverage a got %q %v and b %q %v, want v2 on both", revA, errA, revB, errB)
+	}
+}
+
+func TestAFailedRepickOutranksAPeerAssignmentThatLeftTheSnapshot(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	at := c.t.UnixNano()
+	held := Entry{Revision: "v1", Generation: 3, AssignedAt: at, Replica: 'b', UsedAt: at}
+	store := &replacementStore{sharedStore: newSharedStore()}
+	store.setPeer(Shard{7: held})
+	errDown := errors.New("store unavailable")
+	store.replacement = func(context.Context) (any, bool, error) {
+		store.setPeer(nil)
+		return nil, false, errDown
+	}
+	if rev, _, err := table.Assign(context.Background(), store, 7, except("v1"), pick("v2")); rev != "v2" || !errors.Is(err, errDown) {
+		t.Fatalf("Assign = %q %v, want the local re-pick v2 and the failure", rev, err)
+	}
+	// A delayed copy of v1 does not undo the re-pick.
+	store.setPeer(Shard{7: held})
+	if entry, _ := table.Lookup(store, 7); entry.Revision != "v2" || entry.Generation != 4 {
+		t.Fatalf("with v1's delayed copy the session is on %+v, want v2 at generation 4", entry)
+	}
+}

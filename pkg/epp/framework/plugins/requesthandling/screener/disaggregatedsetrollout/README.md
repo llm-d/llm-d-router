@@ -766,8 +766,17 @@ With one, replicas share it as follows:
    The ranking is repeated before each call, so nothing is replaced once a
    usable assignment has arrived.
    The calls of one request share `timeout`.
-   When a call fails or `timeout` is spent, the request stores its local pick,
-   which other replicas learn of only when it is published.
+   When a call fails or `timeout` is spent, the request uses an assignment
+   that has arrived meanwhile, unless one it rejected outranks it, and
+   otherwise stores its local pick.
+   Whether Redis kept the pick is unknown then, so the pick keeps the
+   assignment time it was sent with, and its generation stays above every
+   assignment the request rejected.
+   So with a healthy store, and as long as a revision that lost coverage does
+   not come back, replicas that see the same coverage serve one revision.
+   After a failed call, or when a revision is covered again within
+   milliseconds of its loss, they can serve different ones until the next
+   exchange of tables, and the session then moves once on one of them.
    With `p2p-syncer`, conflicting first picks converge on the earliest within
    about one publish interval plus delivery, and a turn in that window can
    land on the other revision.
@@ -778,8 +787,6 @@ With one, replicas share it as follows:
    agree on one revision.
    The re-pick stands even if the old revision is covered again before the
    call returns.
-   A replica that has not received it yet can still use the old assignment
-   while that revision is covered again.
    `redis-syncer` reads peer shards only when it writes them, so another
    replica's re-pick reaches a replica by its next refresh, within about a
    second.

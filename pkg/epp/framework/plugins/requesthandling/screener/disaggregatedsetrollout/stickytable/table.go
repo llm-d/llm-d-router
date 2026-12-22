@@ -386,8 +386,9 @@ func (t *Table) Lookup(syncer fwkdl.CrossReplicaSyncer, key uint64) (Entry, bool
 // same way.
 // The calls share one Timeout.
 // When a call fails or the Timeout is spent, step 1 is repeated once and then
-// the request's own pick is stored, which other replicas learn of only when
-// this one publishes.
+// the request's own pick is stored.
+// Whether the store kept it is unknown then, so it keeps the identity it was
+// sent with, and it still outranks every assignment the request rejected.
 //
 // Decisions on one key are serialized, and every caller gets the revision the
 // table stores.
@@ -415,8 +416,11 @@ func (t *Table) Assign(
 	decide := t.decide[key%Shards]
 
 	var (
-		// public is the assignment GetOrSet returned last.
-		public Entry
+		// top is the highest-ranked assignment GetOrSet returned or this
+		// request rejected.
+		// It is kept across a call, since a peer's copy can leave the snapshot
+		// meanwhile and come back after the decision.
+		top Entry
 		// candidate is the assignment this request built last.
 		candidate Entry
 		// held is set once this replica or a peer held a live assignment.
@@ -438,7 +442,7 @@ func (t *Table) Assign(
 			// Coverage may have changed during GetOrSet, and an uncovered or
 			// expired assignment is not served.
 			err = errors.Join(err, coordErr)
-			for _, decided := range []Entry{public, candidate} {
+			for _, decided := range []Entry{top, candidate} {
 				if decided != (Entry{}) && within(decided.UsedAt, t.now(), t.replaceableAfter()) && covered(decided.Revision) {
 					return decided.Revision, !sameAssignment(decided, candidate), err
 				}
@@ -449,7 +453,7 @@ func (t *Table) Assign(
 		now := t.now()
 		known, live := t.current(key, peer, hasPeer, now, t.replaceableAfter())
 		held = held || live
-		known, live = t.mergeLive(known, live, public, public != (Entry{}), now, t.replaceableAfter())
+		known, live = t.mergeLive(known, live, top, top != (Entry{}), now, t.replaceableAfter())
 		if live && covered(known.Revision) {
 			defer decide.unlock()
 			// The use is taken after the callback, which may have been slow.
@@ -461,12 +465,11 @@ func (t *Table) Assign(
 			return stored.Revision, !sameAssignment(known, candidate), joinErr(err, coordErr)
 		}
 
-		// replaced is the assignment the next one outranks and is named by.
-		// An expired public one counts, because its replacement may be public
-		// already under the name it determines.
-		replaced := public
-		if live && (replaced == (Entry{}) || known.precedes(replaced)) {
-			replaced = known
+		// The next assignment is one generation above top and named by it.
+		// An expired one counts, because its replacement may be public already
+		// under the name it determines.
+		if live && (top == (Entry{}) || known.precedes(top)) {
+			top = known
 		}
 		revision := pick()
 		if revision == "" {
@@ -474,10 +477,16 @@ func (t *Table) Assign(
 			return "", false, coordErr
 		}
 		at := t.now().UnixNano()
-		candidate = Entry{Revision: revision, AssignedAt: at, Replica: t.cfg.Replica, UsedAt: at}
-		if replaced != (Entry{}) {
-			candidate.Generation = replaced.Generation + 1
+		next := Entry{Revision: revision, AssignedAt: at, Replica: t.cfg.Replica, UsedAt: at}
+		if top != (Entry{}) {
+			next.Generation = top.Generation + 1
 		}
+		if candidate.Revision == next.Revision && candidate.Generation == next.Generation {
+			// The failed call may have stored candidate, and another replica
+			// may use it, so it keeps its identity.
+			next.AssignedAt = candidate.AssignedAt
+		}
+		candidate = next
 		if !coordinated || coordErr != nil {
 			defer decide.unlock()
 			// The candidate outranks the live entry it replaces, if any, so
@@ -486,8 +495,8 @@ func (t *Table) Assign(
 			return stored.Revision, false, joinErr(err, coordErr)
 		}
 		name := strconv.FormatUint(key, 16)
-		if replaced != (Entry{}) {
-			name = replacementName(key, replaced)
+		if top != (Entry{}) {
+			name = replacementName(key, top)
 		} else if !t.hasRoom(key, now) {
 			// A new key the table cannot hold is rejected before it reaches
 			// the syncer, so it leaves no coordination entry behind.
@@ -504,25 +513,28 @@ func (t *Table) Assign(
 			deadline = time.Now().Add(t.cfg.Timeout)
 		}
 		setPhase("waiting for GetOrSet")
-		public, coordErr = t.commit(ctx, deadline, syncer, name, candidate, public)
+		var public Entry
+		if public, coordErr = t.commit(ctx, deadline, syncer, name, candidate); coordErr == nil {
+			top = public
+		}
 		step = "settling"
 		setPhase("waiting for the shard's decision lock to settle")
 	}
 }
 
 // commit stores candidate in the syncer under name and returns the assignment
-// that name has, or public and the reason when that failed.
+// that name has.
 // It makes no call past deadline, so the replacements of one request end
 // with its Timeout even when each call succeeds.
-func (t *Table) commit(ctx context.Context, deadline time.Time, syncer fwkdl.CrossReplicaSyncer, name string, candidate, public Entry) (Entry, error) {
+func (t *Table) commit(ctx context.Context, deadline time.Time, syncer fwkdl.CrossReplicaSyncer, name string, candidate Entry) (Entry, error) {
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return public, fmt.Errorf("sticky assignment: %w", err)
+		return Entry{}, fmt.Errorf("sticky assignment: %w", err)
 	}
 	actual, existed, err := syncer.GetOrSet(ctx, t.coordKey, name, candidate)
 	if err != nil {
-		return public, fmt.Errorf("sticky assignment: %w", err)
+		return Entry{}, fmt.Errorf("sticky assignment: %w", err)
 	}
 	if !existed {
 		// The request uses it now, however long the call took.
@@ -531,7 +543,7 @@ func (t *Table) commit(ctx context.Context, deadline time.Time, syncer fwkdl.Cro
 	}
 	entry, ok := actual.(Entry)
 	if !ok {
-		return public, fmt.Errorf("sticky assignment: unexpected value %T", actual)
+		return Entry{}, fmt.Errorf("sticky assignment: unexpected value %T", actual)
 	}
 	// The coordination entry is written once, so it tells no later use.
 	entry.UsedAt = entry.AssignedAt

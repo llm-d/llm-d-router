@@ -71,10 +71,16 @@ type trialReplica struct {
 	first int
 	view  *coverageView
 
-	mu    sync.Mutex
-	rng   *rand.Rand
-	fail  float64
-	peers []*Table
+	mu   sync.Mutex
+	rng  *rand.Rand
+	fail float64
+	// loseReplies makes every failed call reach the store.
+	loseReplies bool
+	// landed is the last assignment of this replica that a failed call stored.
+	landed Entry
+	peers  []*Table
+	// seen is the highest-ranked assignment a snapshot showed this replica.
+	seen Entry
 }
 
 var errTrialStore = errors.New("store unavailable")
@@ -84,7 +90,7 @@ var errTrialStore = errors.New("store unavailable")
 func (r *trialReplica) GetOrSet(ctx context.Context, key fwkdl.StateKey, id string, candidate any) (any, bool, error) {
 	r.mu.Lock()
 	before, after := evenDelay(r.rng, 20*time.Millisecond), evenDelay(r.rng, 20*time.Millisecond)
-	failed, landed := r.rng.Float64() < r.fail, r.rng.IntN(2) == 0
+	failed, landed := r.rng.Float64() < r.fail, r.loseReplies || r.rng.IntN(2) == 0
 	r.mu.Unlock()
 	time.Sleep(before)
 	if failed && !landed {
@@ -93,6 +99,11 @@ func (r *trialReplica) GetOrSet(ctx context.Context, key fwkdl.StateKey, id stri
 	actual, existed, err := r.sharedStore.GetOrSet(ctx, key, id, candidate)
 	time.Sleep(after)
 	if failed {
+		if !existed && err == nil {
+			r.mu.Lock()
+			r.landed = candidate.(Entry)
+			r.mu.Unlock()
+		}
 		return nil, false, errTrialStore
 	}
 	return actual, existed, err
@@ -105,7 +116,18 @@ func (r *trialReplica) PeerSnapshot(spec fwkdl.CrossReplicaSpec, id string) (any
 	for _, peer := range r.peers {
 		values = append(values, peer.Spec().Read(id))
 	}
-	return spec.Aggregate(values), 1, true
+	merged := spec.Aggregate(values)
+	if entry, ok := merged.(Shard)[7]; ok && (r.seen == (Entry{}) || entry.precedes(r.seen)) {
+		r.seen = entry
+	}
+	return merged, 1, true
+}
+
+// drop empties the snapshot, as when a peer's shards expire in the store.
+func (r *trialReplica) drop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.peers = nil
 }
 
 func (r *trialReplica) deliver(from *Table) {
@@ -114,8 +136,16 @@ func (r *trialReplica) deliver(from *Table) {
 	r.peers = append(r.peers, from)
 }
 
+// assign decides the session, and checks that the stored assignment is not
+// outranked by one the replica saw, whose delayed copy would undo it.
 func (r *trialReplica) assign(t *testing.T) string {
 	t.Helper()
+	r.seen = Entry{}
+	defer func() {
+		if stored, ok := r.table.Lookup(nil, 7); !ok || (r.seen != (Entry{}) && r.seen.precedes(stored)) {
+			t.Errorf("the replica stores %+v (%v) after it saw %+v", stored, ok, r.seen)
+		}
+	}()
 	revision, _, err := r.table.Assign(context.Background(), r, 7, r.view.covered, func() string {
 		for i := range agreementRevisions {
 			if revision := agreementRevisions[(r.first+i)%len(agreementRevisions)]; r.view.covered(revision) {
@@ -140,9 +170,12 @@ func evenDelay(rng *rand.Rand, limit time.Duration) time.Duration {
 // The session starts new, held, idle past its expiry, or already re-picked,
 // and its last holder's table reaches each replica before, during or after
 // its decision.
+// It can leave a replica's snapshot again.
 // A session that is in use although its first assignment is old has reached
 // both, since a use is published well within the replacement margin.
-func agreementTrial(t *testing.T, seed uint64, fail float64, regain bool) (served [2]string, comparable bool) {
+// With loseReplies, the store keeps what replica 0 sends but every reply to it
+// is lost, and only trials where it serves its own stored pick are comparable.
+func agreementTrial(t *testing.T, seed uint64, fail float64, loseReplies, regain bool) (served [2]string, comparable bool) {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(seed, 1)) //nolint:gosec // reproducible trials
 	store := newSharedStore()
@@ -176,13 +209,19 @@ func agreementTrial(t *testing.T, seed uint64, fail float64, regain bool) (serve
 			inUse = true
 		}
 	}
-	for _, r := range replicas {
+	for i, r := range replicas {
 		r.fail = fail
+		if loseReplies {
+			r.fail, r.loseReplies = float64(1-i), true
+		}
 		switch delivery := evenDelay(rng, 100*time.Millisecond); {
 		case inUse || rng.IntN(3) == 0:
 			r.deliver(holder.table)
 		default:
 			time.AfterFunc(delivery, func() { r.deliver(holder.table) })
+		}
+		if !inUse && rng.IntN(3) == 0 {
+			time.AfterFunc(evenDelay(rng, 100*time.Millisecond), r.drop)
 		}
 	}
 	// Coverage changes fall on odd microseconds, and everything else on even
@@ -213,12 +252,30 @@ func agreementTrial(t *testing.T, seed uint64, fail float64, regain bool) (serve
 	}
 	decided.Wait()
 	comparable = changes[0] == changes[1]
+	if loseReplies {
+		comparable = comparable && replicas[0].landed != (Entry{}) && served[0] == replicas[0].landed.Revision
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	for _, r := range replicas {
+		r.fail = 0
+	}
+	if comparable && loseReplies && served[0] == served[1] {
+		// The store is healthy again when the revision loses coverage, before
+		// the replicas have each other's tables.
+		last := agreementRevisions[len(agreementRevisions)-1]
+		if served[0] == last {
+			view.set(agreementRevisions[0], false)
+		}
+		view.set(served[0], true)
+		if a, b := replicas[0].assign(t), replicas[1].assign(t); a != b {
+			t.Errorf("seed %d: after %s lost coverage the replicas serve %s and %s", seed, served[0], a, b)
+		}
+	}
 
 	// Once each has the other's table and coverage rests, they agree in every
 	// case.
-	time.Sleep(200 * time.Millisecond)
 	for i, r := range replicas {
-		r.fail = 0
 		r.deliver(replicas[1-i].table)
 	}
 	for _, r := range replicas {
@@ -236,25 +293,32 @@ func agreementTrial(t *testing.T, seed uint64, fail float64, regain bool) (serve
 // coordinated decisions on random schedules.
 // Two replicas whose decisions ended under the same coverage serve the same
 // revision when every GetOrSet succeeds and a lost revision stays lost.
-// With a failed call, or a revision covered again within the exchange, one
-// replica can hold an assignment the other cannot know yet, so those trials
-// check only that the replicas agree once they have each other's tables.
+// So do replicas of which one stored its pick but lost the reply, and they
+// also agree on the replacement of that revision.
+// With other failed calls, or a revision covered again within the exchange,
+// one replica can hold an assignment the other cannot know yet, so those
+// trials check only that the replicas agree once they have each other's
+// tables.
 func TestReplicasThatDecideTogetherServeOneRevision(t *testing.T) {
-	const trials = 300
 	for _, tc := range []struct {
-		name   string
-		fail   float64
-		regain bool
+		name        string
+		fail        float64
+		loseReplies bool
+		regain      bool
+		trials      int
+		// comparable is how many trials must be comparable at least.
+		comparable int
 	}{
-		{name: "coordinated"},
-		{name: "failing_store", fail: 0.3},
-		{name: "coverage_returns", regain: true},
+		{name: "coordinated", trials: 300, comparable: 150},
+		{name: "lost_replies", loseReplies: true, trials: 600, comparable: 30},
+		{name: "failing_store", fail: 0.3, trials: 300, comparable: 150},
+		{name: "coverage_returns", regain: true, trials: 300, comparable: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			compared, differed := 0, 0
-			for seed := range uint64(trials) {
+			for seed := range uint64(tc.trials) {
 				synctest.Test(t, func(t *testing.T) {
-					served, comparable := agreementTrial(t, seed, tc.fail, tc.regain)
+					served, comparable := agreementTrial(t, seed, tc.fail, tc.loseReplies, tc.regain)
 					if !comparable {
 						return
 					}
@@ -267,9 +331,9 @@ func TestReplicasThatDecideTogetherServeOneRevision(t *testing.T) {
 					}
 				})
 			}
-			t.Logf("%d of %d trials ended under one coverage view, and the replicas differed in %d", compared, trials, differed)
-			if compared < trials/4 {
-				t.Fatalf("only %d of %d trials were comparable", compared, trials)
+			t.Logf("%d of %d trials ended under one coverage view, and the replicas differed in %d", compared, tc.trials, differed)
+			if compared < tc.comparable {
+				t.Fatalf("only %d of %d trials were comparable, want at least %d", compared, tc.trials, tc.comparable)
 			}
 		})
 	}
