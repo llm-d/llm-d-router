@@ -169,7 +169,6 @@ func loadConfig(path string) (*routerConfig, error) {
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
 		"backend.idle_conn_timeout":               90 * time.Second,
-		"backend.insecure_skip_verify":            true,
 		"epp.refresh_metrics_interval":            def.RefreshMetricsInterval,
 		"epp.refresh_prometheus_metrics_interval": def.RefreshPrometheusMetricsInterval,
 		"epp.metrics_staleness_threshold":         def.MetricsStalenessThreshold,

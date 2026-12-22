@@ -66,7 +66,6 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		MaxIdleConns:        1000,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
-		InsecureSkipVerify:  true,
 	}, cfg.backend)
 	assert.Equal(t, routerServerConfig{MetricsEndpointAuth: true}, cfg.server)
 	assert.Equal(t, 0, cfg.decisionsHistory)
@@ -122,7 +121,7 @@ func TestLoadConfig_GatewayAddressFromEnv(t *testing.T) {
 func TestLoadConfig_EmptySectionEnvOverrides(t *testing.T) {
 	t.Setenv("COORDINATOR_SERVER_METRICS_ENDPOINT_AUTH", "false")
 	t.Setenv("COORDINATOR_BACKEND_SCHEME", "https")
-	t.Setenv("COORDINATOR_BACKEND_INSECURE_SKIP_VERIFY", "false")
+	t.Setenv("COORDINATOR_BACKEND_INSECURE_SKIP_VERIFY", "true")
 	t.Setenv("COORDINATOR_EPP_POOL_NAME", "env-pool")
 	t.Setenv("COORDINATOR_EPP_CONFIG_TEXT", "{}")
 	path := writeConfig(t, "server:\nbackend:\nepp:\n")
@@ -131,7 +130,7 @@ func TestLoadConfig_EmptySectionEnvOverrides(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, cfg.server.MetricsEndpointAuth)
 		require.Equal(t, "https", cfg.backend.Scheme)
-		require.False(t, cfg.backend.InsecureSkipVerify)
+		require.True(t, cfg.backend.InsecureSkipVerify)
 		require.Equal(t, "env-pool", cfg.engine.PoolName)
 	}
 }
