@@ -407,8 +407,12 @@ func TestReusingAnAdoptedDecisionCountsAsAUse(t *testing.T) {
 	ctx := context.Background()
 	// While GetOrSet runs for 50s, a publish adopts another replica's v3,
 	// last used when the call started.
+	// v3 was assigned before v2.
+	// An adopted assignment is used only when it outranks what GetOrSet made
+	// public: a later one would split the session, because a replica that has
+	// not received it reads v2.
 	store.onGetOrSet = func() {
-		store.setPeer(Shard{7: {Revision: "v3", AssignedAt: c.t.UnixNano(), Replica: 'b', UsedAt: c.t.UnixNano()}})
+		store.setPeer(Shard{7: {Revision: "v3", AssignedAt: c.t.UnixNano() - 1, Replica: 'b', UsedAt: c.t.UnixNano()}})
 		c.advance(50 * time.Second)
 		_ = table.Publish(ctx, store)
 	}
@@ -616,14 +620,9 @@ func TestAnUncoveredFirstAssignmentOfAnotherReplicaIsReplacedWithTheRequestsOwnP
 	if rev, _, err := b.Assign(ctx, store, 7, always, pick("v1")); rev != "v1" || err != nil {
 		t.Fatalf("b assigned %q %v", rev, err)
 	}
-	picks := 0
-	pickV2 := func() string {
-		picks++
-		return "v2"
-	}
-	rev, reused, err := a.Assign(ctx, store, 7, except("v1"), pickV2)
-	if rev != "v2" || reused || err != nil || picks != 1 {
-		t.Fatalf("a returned %q reused=%v %v after %d picks, want its own v2 from one pick", rev, reused, err, picks)
+	rev, reused, err := a.Assign(ctx, store, 7, except("v1"), pick("v2"))
+	if rev != "v2" || reused || err != nil {
+		t.Fatalf("a returned %q reused=%v %v, want its own v2", rev, reused, err)
 	}
 	if entry, _ := a.Lookup(nil, 7); entry.Revision != "v2" || entry.Generation != 1 {
 		t.Fatalf("a stores %+v, want v2 one generation above b's v1", entry)

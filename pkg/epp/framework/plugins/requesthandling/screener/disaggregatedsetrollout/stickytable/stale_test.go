@@ -262,23 +262,17 @@ func TestASlowCoverageCheckOfANewAssignmentStoresTheUseWhenItReturns(t *testing.
 	}
 }
 
-func TestASlowGetOrSetLeavesTheAssignmentLiveWhileItsCoverageIsChecked(t *testing.T) {
+func TestASlowGetOrSetLeavesTheAssignmentLive(t *testing.T) {
 	c := &clock{t: time.Unix(1000, 0)}
 	table := shortTable(c) // IdleTTL is 100ms
 	store := newSharedStore()
 	store.onGetOrSet = func() { c.advance(150 * time.Millisecond) }
-	// A publish or lookup during the coverage check sees what was stored.
-	var during Entry
-	var live bool
-	covered := func(string) bool {
-		during, live = table.Lookup(nil, 7)
-		return true
-	}
-	if rev, _, err := table.Assign(context.Background(), store, 7, covered, pick("v1")); rev != "v1" || err != nil {
+	if rev, _, err := table.Assign(context.Background(), store, 7, always, pick("v1")); rev != "v1" || err != nil {
 		t.Fatalf("the request returned %q %v, want v1", rev, err)
 	}
-	if !live || during.Revision != "v1" {
-		t.Fatalf("during the coverage check after the slow GetOrSet the table had %+v %v, want v1 live", during, live)
+	// The request used v1 when the call returned, not when it started.
+	if entry, live := table.Lookup(nil, 7); !live || entry.Revision != "v1" || entry.Generation != 0 {
+		t.Fatalf("after the slow GetOrSet the table has %+v %v, want the first assignment v1 live", entry, live)
 	}
 }
 

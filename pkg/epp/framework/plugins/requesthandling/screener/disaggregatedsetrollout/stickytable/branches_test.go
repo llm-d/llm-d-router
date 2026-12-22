@@ -220,15 +220,18 @@ func TestTheCoordinationCheckerDecidesWhetherGetOrSetIsUsed(t *testing.T) {
 	}
 }
 
-func TestACoordinatedAssignmentIsNotReusedWhenOldOrRepicked(t *testing.T) {
+func TestACoordinatedAssignmentIsReplacedOnlyWhenOld(t *testing.T) {
 	c := &clock{t: time.Unix(1000, 0)}
 	for _, tc := range []struct {
 		name     string
 		existing Entry
+		want     string
 		wantGen  uint64
 	}{
-		{name: "older_than_idle_ttl", existing: Entry{Revision: "v1", AssignedAt: c.t.Add(-2 * time.Minute).UnixNano(), Replica: 'b'}, wantGen: 1},
-		{name: "nonzero_generation", existing: Entry{Revision: "v1", Generation: 2, AssignedAt: c.t.UnixNano(), Replica: 'b'}, wantGen: 3},
+		{name: "older_than_idle_ttl", existing: Entry{Revision: "v1", AssignedAt: c.t.Add(-2 * time.Minute).UnixNano(), Replica: 'b'}, want: "v2", wantGen: 1},
+		// Any live assignment the store holds is public, so replacing one that is
+		// covered would split the replicas.
+		{name: "nonzero_generation", existing: Entry{Revision: "v1", Generation: 2, AssignedAt: c.t.UnixNano(), Replica: 'b'}, want: "v1", wantGen: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			table := newTable(c, 'a', 1024)
@@ -238,8 +241,8 @@ func TestACoordinatedAssignmentIsNotReusedWhenOldOrRepicked(t *testing.T) {
 				t.Fatal(err)
 			}
 			rev, reused, err := table.Assign(ctx, store, 7, always, pick("v2"))
-			if err != nil || rev != "v2" || reused {
-				t.Fatalf("Assign = %q reused=%v %v, want the local pick v2", rev, reused, err)
+			if err != nil || rev != tc.want || reused != (tc.want == "v1") {
+				t.Fatalf("Assign = %q reused=%v %v, want %s", rev, reused, err, tc.want)
 			}
 			if stored, _ := table.Lookup(nil, 7); stored.Generation != tc.wantGen {
 				t.Fatalf("the table stores generation %d, want %d", stored.Generation, tc.wantGen)

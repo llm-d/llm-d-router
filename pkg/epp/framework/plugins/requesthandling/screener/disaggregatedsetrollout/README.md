@@ -754,16 +754,20 @@ With one, replicas share it as follows:
    default), never changes another session's assignment, and the request is
    served by rendezvous and counted as full.
    Concurrent requests for the same session may all reach the call, which
-   arbitrates between them, and each then uses the assignment stored first.
-   A stored assignment idle past `idleTTL` plus the replacement margin
-   above, or no longer covered, is not reused.
+   arbitrates between them.
+   An assignment the call returns is public, whichever replica made it, so a
+   request ranks it by the merge order above with the assignments in its
+   table and in the peer shards it holds, and uses the highest live one.
+   An assignment idle past `idleTTL` plus the replacement margin above, or no
+   longer covered, is not reused.
    Its replacement goes through `GetOrSet` too, under a name derived from the
    rejected assignment, so replicas that reject the same assignment agree on
    one replacement, which can itself be replaced the same way.
+   The ranking is repeated before each call, so nothing is replaced once a
+   usable assignment has arrived.
    The calls of one request share `timeout`.
-   A revision that the call or a concurrent publish made current is checked
-   for coverage again, and an uncovered one is picked again.
-   A `GetOrSet` failure or timeout serves the local pick.
+   When a call fails or `timeout` is spent, the request stores its local pick,
+   which other replicas learn of only when it is published.
    With `p2p-syncer`, conflicting first picks converge on the earliest within
    about one publish interval plus delivery, and a turn in that window can
    land on the other revision.
@@ -772,6 +776,10 @@ With one, replicas share it as follows:
    With `redis-syncer` it goes through `GetOrSet` under a name derived from
    the assignment it replaces, so replicas that re-pick the same assignment
    agree on one revision.
+   The re-pick stands even if the old revision is covered again before the
+   call returns.
+   A replica that has not received it yet can still use the old assignment
+   while that revision is covered again.
    `redis-syncer` reads peer shards only when it writes them, so another
    replica's re-pick reaches a replica by its next refresh, within about a
    second.

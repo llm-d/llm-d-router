@@ -367,26 +367,36 @@ func (t *Table) Lookup(syncer fwkdl.CrossReplicaSyncer, key uint64) (Entry, bool
 // a use on another replica to reach this one.
 // Otherwise pick chooses the revision: a key seen before gets the next
 // generation, and a new key gets its first assignment.
+//
 // Both go through the syncer's GetOrSet when the syncer shares state with
 // peers and supports it, so concurrent requests on different replicas agree.
-// A first assignment is coordinated under the key, and a re-pick under a name
-// the assignment it replaces determines.
-// An assignment GetOrSet returns is reused when it is covered and live.
-// Otherwise its replacement goes through GetOrSet too, under a name the
-// rejected assignment determines, so replicas that reject it agree on one
-// replacement.
-// A revision that GetOrSet or a concurrent publish made current is checked
-// against covered again, and the key is picked again when it fails.
+// An assignment is public once GetOrSet has returned it, whichever replica
+// made it, since any replica can read it from then on.
+// Assign therefore repeats two steps until it can serve:
+//
+//  1. Rank the assignment GetOrSet returned with the table's and the peers'.
+//     When the highest-ranked live one is covered, serve and store it.
+//  2. Otherwise commit a replacement through GetOrSet, one generation above
+//     the highest-ranked assignment and under a name that one determines, so
+//     replicas that replace the same assignment agree on one replacement.
+//
+// The ranking precedes every commit, so a replacement is not made public for
+// a session this replica already knows a usable assignment of.
+// A replacement that lost coverage by the time it returns is replaced the
+// same way.
+// The calls share one Timeout.
+// When a call fails or the Timeout is spent, step 1 is repeated once and then
+// the request's own pick is stored, which other replicas learn of only when
+// this one publishes.
+//
 // Decisions on one key are serialized, and every caller gets the revision the
 // table stores.
-// Concurrent first requests for a key may all reach GetOrSet, which arbitrates
-// between them.
 // reused reports that an existing assignment was returned.
-// When ctx ends while the request waits for another decision on the shard,
-// the request's pick is returned with ctx's error and nothing is stored.
+// When ctx ends while the request waits for another decision on the shard, a
+// revision is returned with ctx's error and nothing is stored.
 // The returned error is ErrFull, a GetOrSet failure after which the local
 // pick is used, ctx's error, or a join of them; the revision is valid in
-// every case.
+// every case, and empty only when pick returns none.
 func (t *Table) Assign(
 	ctx context.Context,
 	syncer fwkdl.CrossReplicaSyncer,
@@ -401,207 +411,148 @@ func (t *Table) Assign(
 	setPhase("waiting for the shard's decision lock")
 	stop := logIfSlow(ctx, func() string { return "sticky assignment is still " + *phase.Load() }, "key", key, "timeout", t.cfg.Timeout)
 	defer stop()
-	peer, hasPeer := t.peerEntry(syncer, key)
+	coordinated := coordinates(syncer)
 	decide := t.decide[key%Shards]
-	if err := decide.lock(ctx); err != nil {
-		// Another decision holds the shard past this request's deadline, so
-		// the request is served its pick and nothing is stored.
-		return pick(), false, err
-	}
-	setPhase("deciding")
-	// An assignment is replaced only once a use on another replica would
-	// have reached this one.
-	entry, ok := t.current(key, peer, hasPeer, t.now(), t.replaceableAfter())
-	if ok && covered(entry.Revision) {
-		defer decide.unlock()
-		// The use is taken after the callback, which may have been slow.
-		now := t.now()
-		// A peer's later use is kept, as a merge would keep it.
-		entry.UsedAt = max(entry.UsedAt, now.UnixNano())
-		stored, err := t.store(key, entry, now, true)
-		return stored.Revision, true, err
-	}
-	revision = pick()
-	now := t.now()
-	candidate := Entry{Revision: revision, AssignedAt: now.UnixNano(), Replica: t.cfg.Replica, UsedAt: now.UnixNano()}
-	if candidate.Revision == "" {
-		decide.unlock()
-		return "", false, nil
-	}
-	if ok {
-		// A re-pick is one generation above the assignment it replaces.
-		candidate.Generation = entry.Generation + 1
-	}
-	if !coordinates(syncer) {
-		defer decide.unlock()
-		// The candidate outranks the live entry it replaces, if any, so the
-		// table stores it as built.
-		// A re-pick replaces an assignment, so it may evict.
-		stored, err := t.store(key, candidate, now, ok)
-		return stored.Revision, false, err
-	}
-	name := strconv.FormatUint(key, 16)
-	if ok {
-		// Replicas that re-pick the same assignment coordinate the
-		// replacement under a name it determines, so they agree on one.
-		name = replacementName(key, entry)
-	} else if !t.hasRoom(key, now) {
-		// A new key the table cannot hold is rejected before it reaches the
-		// syncer, so it leaves no coordination entry behind.
-		// First requests that pass this check together can still find the
-		// shard full after GetOrSet, and settle then returns ErrFull.
-		decide.unlock()
-		return candidate.Revision, false, ErrFull
-	}
 
-	// The syncer call runs unlocked, so a slow store does not hold up other
-	// keys of the shard.
-	decide.unlock()
-	setPhase("waiting for GetOrSet")
-	// The first call and any replacement share the Timeout.
-	callCtx, cancel := context.WithTimeout(ctx, t.cfg.Timeout)
-	var coordErr error
-	// replaced is the assignment candidate replaces, if any.
-	replaced := entry
+	var (
+		// public is the assignment GetOrSet returned last.
+		public Entry
+		// candidate is the assignment this request built last.
+		candidate Entry
+		// held is set once this replica or a peer held a live assignment.
+		// Storing one for such a key may evict another entry.
+		held bool
+		// coordErr is the GetOrSet failure that ended coordination.
+		coordErr error
+	)
+	// deadline ends the GetOrSet calls, counted from the first one.
+	var deadline time.Time
+	step := "deciding"
 	for {
-		actual, existed, getErr := syncer.GetOrSet(callCtx, t.coordKey, name, candidate)
-		first, isEntry := actual.(Entry)
-		switch {
-		case getErr != nil:
-			coordErr = fmt.Errorf("sticky first assignment: %w", getErr)
-		case !isEntry:
-			coordErr = fmt.Errorf("sticky first assignment: unexpected value %T", actual)
-		// The age of another replica's assignment is taken after the call and
-		// the coverage check, since either may have been slow.
-		case existed && first.Generation == candidate.Generation && covered(first.Revision) && within(first.AssignedAt, t.now(), t.replaceableAfter()):
-			// Another replica decided first, and settle records this request's
-			// use of its assignment.
-			candidate, reused = first, true
-		case existed:
-			// Another replica's assignment is rejected, and its shard may reach
-			// this replica later.
-			// The re-pick is one generation above it, as for a local entry, so
-			// the late copy cannot win the merge.
-			candidate.Generation = first.Generation + 1
-			replaced = first
-			// Replicas that reject the same assignment coordinate the
-			// replacement under a name the rejected assignment determines, so
-			// they agree on one replacement.
-			name = replacementName(key, first)
-			continue
+		// The peers' entry is read before the locks, since a syncer can read
+		// the table while it holds its own.
+		peer, hasPeer := t.peerEntry(syncer, key)
+		if err := decide.lock(ctx); err != nil {
+			// Another decision holds the shard past this request's deadline,
+			// so nothing is stored.
+			// Coverage may have changed during GetOrSet, and an uncovered or
+			// expired assignment is not served.
+			err = errors.Join(err, coordErr)
+			for _, decided := range []Entry{public, candidate} {
+				if decided != (Entry{}) && within(decided.UsedAt, t.now(), t.replaceableAfter()) && covered(decided.Revision) {
+					return decided.Revision, !sameAssignment(decided, candidate), err
+				}
+			}
+			return pick(), false, err
 		}
-		break
-	}
-	cancel()
-
-	// A concurrent caller or a publish may have stored an assignment while
-	// GetOrSet ran.
-	// A live, covered one is reused, since this candidate was built from the
-	// state read before the call.
-	setPhase("waiting for the shard's decision lock to settle")
-	if err := decide.lock(ctx); err != nil {
-		// Nothing is stored, but coverage may have changed during GetOrSet,
-		// and an uncovered candidate is not served.
-		if !covered(candidate.Revision) {
-			return pick(), false, errors.Join(err, coordErr)
-		}
-		return candidate.Revision, reused, errors.Join(err, coordErr)
-	}
-	defer decide.unlock()
-	setPhase("settling")
-	return t.settle(key, candidate, replaced, reused, covered, pick, coordErr, ok)
-}
-
-// settle stores candidate, a decision built from state read before
-// GetOrSet, and returns the revision key gets.
-// It runs under the key's decide lock.
-// A live, covered assignment stored during GetOrSet, by a concurrent request
-// for key or by a publish, is reused instead, unless a live assignment that
-// another replica may hold outranks it.
-// That is replaced, the assignment candidate was picked to replace, which is
-// zero for a first assignment, or candidate itself when reused is set.
-// The table entry loses the merge to either, so keeping it would serve another
-// revision than the one the replicas converge on.
-// A winner that is not covered is picked again one generation above it.
-// The returned assignment is used when it is stored, not when candidate was
-// built or a callback was called.
-// A candidate that lost coverage during GetOrSet is picked again before it
-// is stored, and nothing is stored when no revision is covered.
-// When the shard filled up during GetOrSet, candidate is returned with
-// ErrFull and not stored.
-// coordErr is returned with any usable revision.
-// held reports that candidate re-picks an assignment this replica held, which
-// may evict another entry to be stored.
-func (t *Table) settle(
-	key uint64,
-	candidate Entry,
-	replaced Entry,
-	reused bool,
-	covered func(revision string) bool,
-	pick func() string,
-	coordErr error,
-	held bool,
-) (string, bool, error) {
-	outranked := func(local Entry) bool {
-		if reused && candidate.precedes(local) {
-			return true
-		}
-		// An expired assignment is dropped before any merge, so it outranks
-		// nothing.
-		return replaced != (Entry{}) && within(replaced.UsedAt, t.now(), t.replaceableAfter()) && replaced.precedes(local)
-	}
-	if local, ok := t.current(key, Entry{}, false, t.now(), t.replaceableAfter()); ok && !outranked(local) && covered(local.Revision) {
+		setPhase(step)
 		now := t.now()
-		// The store's merge keeps a later use already in the table.
-		local.UsedAt = now.UnixNano()
-		// key holds an entry, so the store merges into it or takes the slot it
-		// frees once idle, and cannot fail.
-		stored, _ := t.store(key, local, now, false)
-		return stored.Revision, true, coordErr
-	}
-	if !covered(candidate.Revision) {
-		// Coverage changed during GetOrSet, so candidate is picked again
-		// before anything is stored.
+		known, live := t.current(key, peer, hasPeer, now, t.replaceableAfter())
+		held = held || live
+		known, live = t.mergeLive(known, live, public, public != (Entry{}), now, t.replaceableAfter())
+		if live && covered(known.Revision) {
+			defer decide.unlock()
+			// The use is taken after the callback, which may have been slow.
+			now := t.now()
+			// A peer's later use is kept, as a merge would keep it.
+			known.UsedAt = max(known.UsedAt, now.UnixNano())
+			// known outranks the table's entry, so the store keeps it.
+			stored, err := t.store(key, known, now, held)
+			return stored.Revision, !sameAssignment(known, candidate), joinErr(err, coordErr)
+		}
+
+		// replaced is the assignment the next one outranks and is named by.
+		// An expired public one counts, because its replacement may be public
+		// already under the name it determines.
+		replaced := public
+		if live && (replaced == (Entry{}) || known.precedes(replaced)) {
+			replaced = known
+		}
 		revision := pick()
 		if revision == "" {
+			decide.unlock()
 			return "", false, coordErr
 		}
 		at := t.now().UnixNano()
-		candidate = Entry{Revision: revision, Generation: candidate.Generation + 1, AssignedAt: at, Replica: t.cfg.Replica, UsedAt: at}
-		reused = false
+		candidate = Entry{Revision: revision, AssignedAt: at, Replica: t.cfg.Replica, UsedAt: at}
+		if replaced != (Entry{}) {
+			candidate.Generation = replaced.Generation + 1
+		}
+		if !coordinated || coordErr != nil {
+			defer decide.unlock()
+			// The candidate outranks the live entry it replaces, if any, so
+			// the table stores it as built.
+			stored, err := t.store(key, candidate, t.now(), held)
+			return stored.Revision, false, joinErr(err, coordErr)
+		}
+		name := strconv.FormatUint(key, 16)
+		if replaced != (Entry{}) {
+			name = replacementName(key, replaced)
+		} else if !t.hasRoom(key, now) {
+			// A new key the table cannot hold is rejected before it reaches
+			// the syncer, so it leaves no coordination entry behind.
+			// First requests that pass this check together can still find the
+			// shard full after GetOrSet, and the store then returns ErrFull.
+			decide.unlock()
+			return candidate.Revision, false, ErrFull
+		}
+
+		// The syncer call runs unlocked, so a slow store does not hold up
+		// other keys of the shard.
+		decide.unlock()
+		if deadline.IsZero() {
+			deadline = time.Now().Add(t.cfg.Timeout)
+		}
+		setPhase("waiting for GetOrSet")
+		public, coordErr = t.commit(ctx, deadline, syncer, name, candidate, public)
+		step = "settling"
+		setPhase("waiting for the shard's decision lock to settle")
 	}
-	now := t.now()
-	// A coordinated assignment from another replica keeps its later use.
-	candidate.UsedAt = max(candidate.UsedAt, now.UnixNano())
-	// A re-pick of a held assignment may evict, as when it is not
-	// coordinated.
-	stored, err := t.store(key, candidate, now, held)
+}
+
+// commit stores candidate in the syncer under name and returns the assignment
+// that name has, or public and the reason when that failed.
+// It makes no call past deadline, so the replacements of one request end
+// with its Timeout even when each call succeeds.
+func (t *Table) commit(ctx context.Context, deadline time.Time, syncer fwkdl.CrossReplicaSyncer, name string, candidate, public Entry) (Entry, error) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return public, fmt.Errorf("sticky assignment: %w", err)
+	}
+	actual, existed, err := syncer.GetOrSet(ctx, t.coordKey, name, candidate)
 	if err != nil {
-		// The shard filled up during GetOrSet, so nothing is stored.
-		return candidate.Revision, reused, errors.Join(err, coordErr)
+		return public, fmt.Errorf("sticky assignment: %w", err)
 	}
-	// A live, covered local entry was reused above unless replaced or
-	// candidate outranks it, and candidate outranks replaced, so a covered
-	// stored entry is the candidate itself.
-	if covered(stored.Revision) {
-		// The use is taken after the callback, which may have been slow.
-		now = t.now()
-		// The store's merge keeps a later use already in the table.
-		stored.UsedAt = now.UnixNano()
-		// key was stored just above, so the store merges into it and cannot fail.
-		stored, _ = t.store(key, stored, now, false)
-		return stored.Revision, reused, coordErr
+	if !existed {
+		// The request uses it now, however long the call took.
+		candidate.UsedAt = t.now().UnixNano()
+		return candidate, nil
 	}
-	revision := pick()
-	now = t.now()
-	next := Entry{Revision: revision, Generation: stored.Generation + 1, AssignedAt: now.UnixNano(), Replica: t.cfg.Replica, UsedAt: now.UnixNano()}
-	if next.Revision == "" {
-		return "", false, coordErr
+	entry, ok := actual.(Entry)
+	if !ok {
+		return public, fmt.Errorf("sticky assignment: unexpected value %T", actual)
 	}
-	// key was stored just above, so the store merges into it and cannot fail.
-	// The re-pick outranks the stored entry, so it is what the table keeps.
-	stored, _ = t.store(key, next, now, false)
-	return stored.Revision, false, coordErr
+	// The coordination entry is written once, so it tells no later use.
+	entry.UsedAt = entry.AssignedAt
+	return entry, nil
+}
+
+// sameAssignment reports whether a and b differ at most in their last use.
+func sameAssignment(a, b Entry) bool {
+	a.UsedAt = b.UsedAt
+	return a == b
+}
+
+// joinErr joins the errors, and returns the only one unwrapped.
+func joinErr(a, b error) error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return errors.Join(a, b)
 }
 
 // replacementName is the coordination name of the assignment that replaces

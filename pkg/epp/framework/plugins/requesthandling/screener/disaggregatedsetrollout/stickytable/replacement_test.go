@@ -260,18 +260,20 @@ func TestARepickOfAPeersAssignmentOutranksAnOlderLocalOne(t *testing.T) {
 	}
 }
 
-func TestAHeldAssignmentCoveredAgainDuringItsRepickIsKept(t *testing.T) {
+func TestARepickWinsOverTheHeldAssignmentCoveredAgainMeanwhile(t *testing.T) {
 	c := &clock{t: time.Unix(1000, 0)}
 	table := newTable(c, 'a', 1024)
 	store := newSharedStore()
 	assignV1Through(t, table, store, 7)
 	// v1 is covered again by the time GetOrSet returns.
+	// v2 is public by then, and a replica that asked while v1 was uncovered
+	// serves it, so keeping v1 here would split the session.
 	var back atomic.Bool
 	store.onGetOrSet = func() { back.Store(true) }
 	covered := func(revision string) bool { return revision != "v1" || back.Load() }
 	rev, reused, err := table.Assign(context.Background(), store, 7, covered, pick("v2"))
-	if rev != "v1" || !reused || err != nil {
-		t.Fatalf("Assign = %q reused=%v %v, want the held v1", rev, reused, err)
+	if rev != "v2" || reused || err != nil {
+		t.Fatalf("Assign = %q reused=%v %v, want the committed re-pick v2", rev, reused, err)
 	}
 }
 
@@ -312,7 +314,7 @@ func adoptDuring(t *testing.T, table *Table, store *replacementStore, first, ado
 	}
 }
 
-func TestAnExpiredFirstAssignmentDoesNotOutrankALiveAdoptedOne(t *testing.T) {
+func TestAnAdoptedAssignmentIsUsedInsteadOfReplacingAnExpiredPublicOne(t *testing.T) {
 	c := &clock{t: time.Unix(1000, 0)}
 	table := newTable(c, 'a', 1024)
 	store := &replacementStore{sharedStore: newSharedStore()}
@@ -330,24 +332,164 @@ func TestAnExpiredFirstAssignmentDoesNotOutrankALiveAdoptedOne(t *testing.T) {
 	if entry, _ := table.Lookup(nil, 7); entry.Revision != "v3" || entry.Generation != 0 {
 		t.Fatalf("the table stores %+v, want the live adopted v3", entry)
 	}
+	// Another replica would serve a replacement made public here.
+	if len(store.names) != 1 {
+		t.Fatalf("GetOrSet names %q, want no replacement committed", store.names)
+	}
 }
 
-func TestACoordinatedReplacementOutranksAnOlderAdoptedAssignment(t *testing.T) {
+func TestAPublicAssignmentOfAnotherReplicaOutranksALaterAdoptedOne(t *testing.T) {
 	c := &clock{t: time.Unix(1000, 0)}
 	table := newTable(c, 'a', 1024)
 	store := &replacementStore{sharedStore: newSharedStore()}
-	old := c.t.UnixNano()
-	c.advance(70 * time.Second)
 	at := c.t.UnixNano()
 	adoptDuring(t, table, store,
-		Entry{Revision: "v1", AssignedAt: old, Replica: 'b', UsedAt: old},
-		Entry{Revision: "v3", AssignedAt: at, Replica: 'd', UsedAt: at})
-	// Another replica has already replaced the expired v1 with v2.
-	store.replacement = func(context.Context) (any, bool, error) {
-		return Entry{Revision: "v2", Generation: 1, AssignedAt: at, Replica: 'b', UsedAt: at}, true, nil
+		Entry{Revision: "v1", AssignedAt: at, Replica: 'b', UsedAt: at},
+		Entry{Revision: "v3", AssignedAt: at + 1, Replica: 'd', UsedAt: at + 1})
+	rev, reused, err := table.Assign(context.Background(), store, 7, always, pick("v2"))
+	if rev != "v1" || !reused || err != nil {
+		t.Fatalf("Assign = %q reused=%v %v, want the public v1", rev, reused, err)
 	}
-	rev, _, err := table.Assign(context.Background(), store, 7, always, pick("v4"))
-	if rev != "v2" || err != nil {
-		t.Fatalf("Assign = %q %v, want v2, which every replica merges to", rev, err)
+}
+
+func TestAnAdoptedAssignmentThatOutranksThePublicOneIsServed(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := &replacementStore{sharedStore: newSharedStore()}
+	at := c.t.UnixNano()
+	adoptDuring(t, table, store,
+		Entry{Revision: "v1", AssignedAt: at, Replica: 'b', UsedAt: at},
+		Entry{Revision: "v3", Generation: 1, AssignedAt: at, Replica: 'd', UsedAt: at})
+	rev, reused, err := table.Assign(context.Background(), store, 7, always, pick("v2"))
+	if rev != "v3" || !reused || err != nil {
+		t.Fatalf("Assign = %q reused=%v %v, want the higher-ranked v3", rev, reused, err)
+	}
+}
+
+func TestAFailedRepickServesOnlyAnAdoptedAssignmentAboveTheOneItReplaces(t *testing.T) {
+	errDown := errors.New("store unavailable")
+	for _, tc := range []struct {
+		name       string
+		generation uint64
+		want       string
+		wantGen    uint64
+	}{
+		// v3 loses to the peer's v2 on every replica, so the request's own
+		// pick replaces v2 instead.
+		{name: "outranked", generation: 0, want: "v4", wantGen: 2},
+		{name: "above", generation: 2, want: "v3", wantGen: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &clock{t: time.Unix(1000, 0)}
+			table := newTable(c, 'a', 1024)
+			at := c.t.UnixNano()
+			held := Entry{Revision: "v2", Generation: 1, AssignedAt: at, Replica: 'b', UsedAt: at}
+			store := &replacementStore{sharedStore: newSharedStore()}
+			store.setPeer(Shard{7: held})
+			store.replacement = func(context.Context) (any, bool, error) {
+				adopted := Entry{Revision: "v3", Generation: tc.generation, AssignedAt: at, Replica: 'd', UsedAt: at}
+				store.setPeer(Shard{7: Merge(adopted, held)})
+				if _, err := table.store(7, adopted, c.t, true); err != nil {
+					t.Error(err)
+				}
+				return nil, false, errDown
+			}
+			rev, _, err := table.Assign(context.Background(), store, 7, except("v2"), pick("v4"))
+			if rev != tc.want || !errors.Is(err, errDown) {
+				t.Fatalf("Assign = %q %v, want %s and the failure", rev, err, tc.want)
+			}
+			if entry, _ := table.Lookup(nil, 7); entry.Revision != tc.want || entry.Generation != tc.wantGen {
+				t.Fatalf("the table stores %+v, want %s at generation %d", entry, tc.want, tc.wantGen)
+			}
+		})
+	}
+}
+
+func TestAReplacementThatLostCoverageIsReplacedThroughGetOrSet(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	a, b := newTable(c, 'a', 1024), newTable(c, 'b', 1024)
+	store := &replacementStore{sharedStore: newSharedStore()}
+	// v1 loses coverage while the call that makes it public runs.
+	var lost atomic.Bool
+	store.onGetOrSet = func() { lost.Store(true) }
+	covered := func(revision string) bool { return revision != "v1" || !lost.Load() }
+	picks := []string{"v1", "v2"}
+	next := func() string { r := picks[0]; picks = picks[1:]; return r }
+	ctx := context.Background()
+	rev, _, err := a.Assign(ctx, store, 7, covered, next)
+	if rev != "v2" || err != nil || len(store.names) != 2 {
+		t.Fatalf("Assign = %q %v after the calls %q, want v2 committed under v1's replacement name", rev, err, store.names)
+	}
+	if entry, _ := a.Lookup(nil, 7); entry.Generation != 1 {
+		t.Fatalf("the table stores %+v, want v2 one generation above v1", entry)
+	}
+	if rev, _, err := b.Assign(ctx, store, 7, covered, pick("v3")); rev != "v2" || err != nil {
+		t.Fatalf("another replica got %q %v, want the same v2", rev, err)
+	}
+}
+
+func TestReplacementsShareOneTimeoutEvenWhenEveryCallSucceeds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		table := New(Config{StateKey: "test", Replica: 'a', IdleTTL: time.Minute, MaxSessions: 1024, Timeout: time.Second})
+		store := newSharedStore()
+		// Every call takes 400ms and ignores its context, and each revision
+		// loses coverage while it is made public.
+		store.onGetOrSet = func() { time.Sleep(400 * time.Millisecond) }
+		start := time.Now()
+		round := func() int { return int(time.Since(start) / (400 * time.Millisecond)) }
+		covered := func(revision string) bool { return revision == "v"+strconv.Itoa(round()) }
+		rev, _, err := table.Assign(context.Background(), store, 7, covered, func() string { return "v" + strconv.Itoa(round()) })
+		if calls := store.getOrSetCalls(); rev != "v3" || !errors.Is(err, context.DeadlineExceeded) || calls != 3 {
+			t.Fatalf("Assign = %q %v after %d calls, want the local pick v3 after 3 calls", rev, err, calls)
+		}
+		if entry, _ := table.Lookup(nil, 7); entry.Revision != "v3" || entry.Generation != 3 {
+			t.Fatalf("the table stores %+v, want v3 one generation above the last public one", entry)
+		}
+	})
+}
+
+func TestAnOwnPublicAssignmentOutranksALaterAdoptedOne(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := newSharedStore()
+	ctx := context.Background()
+	at := c.t.UnixNano()
+	// While the call that makes v2 public runs, a publish adopts a v3 assigned
+	// just after it.
+	store.onGetOrSet = func() {
+		store.setPeer(Shard{7: {Revision: "v3", AssignedAt: at + 1, Replica: 'd', UsedAt: at + 1}})
+		if err := table.Publish(ctx, store); err != nil {
+			t.Error(err)
+		}
+	}
+	rev, reused, err := table.Assign(ctx, store, 7, always, pick("v2"))
+	if rev != "v2" || reused || err != nil {
+		t.Fatalf("Assign = %q reused=%v %v, want the v2 it made public", rev, reused, err)
+	}
+	// A replica that has not received v3 can only read v2.
+	store.setPeer(nil)
+	store.onGetOrSet = nil
+	if rev, _, err := newTable(c, 'e', 1024).Assign(ctx, store, 7, always, pick("v4")); rev != "v2" || err != nil {
+		t.Fatalf("a replica without v3 got %q %v, want the same v2", rev, err)
+	}
+}
+
+func TestAnExpiredPublicAssignmentIsNotServedWhenTheShardStaysHeld(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	old := c.t.UnixNano()
+	c.advance(70 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &replacementStore{sharedStore: newSharedStore()}
+	// Another decision takes the shard during the call, and the request ends
+	// before it gets the shard back.
+	store.first = func(context.Context) (any, bool, error) {
+		table.decide[7] <- struct{}{}
+		cancel()
+		return Entry{Revision: "v1", AssignedAt: old, Replica: 'b', UsedAt: old}, true, nil
+	}
+	rev, _, err := table.Assign(ctx, store, 7, always, pick("v2"))
+	if rev != "v2" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Assign = %q %v, want the request's own pick and the context error", rev, err)
 	}
 }
