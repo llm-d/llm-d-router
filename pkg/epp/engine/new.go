@@ -515,14 +515,12 @@ func ValidateConfig(ctx context.Context, cfg Config, opts ...Option) error {
 			return fmt.Errorf("failed to resolve discovery plugin: %w", err)
 		}
 	}
-	if da.mode == RunModeK8s {
-		var fcSyncer fwkplugin.Plugin
-		if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
-			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
-		}
-		if _, err := ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
-			return err
-		}
+	var fcSyncer fwkplugin.Plugin
+	if eppConfig.FlowControlConfig != nil && eppConfig.FlowControlConfig.CrossReplica.Syncer != nil {
+		fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+	}
+	if _, err := resolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, da.mode, fcSyncer); err != nil {
+		return err
 	}
 	if err := fwkplugin.ValidatePluginStability(handle, cfg.AllowExperimentalPlugins); err != nil {
 		return err

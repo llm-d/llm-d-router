@@ -73,6 +73,12 @@ func collectCrossReplicaSyncers(handle fwkplugin.Handle, extraSyncers ...fwkplug
 // consumes them, or when the reference names no plugin, a plugin that is not a
 // PeerDiscovery, or a k8s-peer-discovery plugin outside poolNamespace.
 func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, extraSyncers ...fwkplugin.Plugin) (fwkdl.PeerDiscovery, error) {
+	return resolvePeerDiscovery(handle, rawConfig, poolNamespace, RunModeK8s, extraSyncers...)
+}
+
+// resolvePeerDiscovery is ResolvePeerDiscovery for the given run mode. Outside
+// RunModeK8s it also fails on a k8s-peer-discovery plugin.
+func resolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, mode RunMode, extraSyncers ...fwkplugin.Plugin) (fwkdl.PeerDiscovery, error) {
 	var dl *configapiv1.DataLayerConfig
 	if rawConfig != nil {
 		dl = rawConfig.DataLayer
@@ -99,7 +105,13 @@ func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.Endpoi
 	if !ok {
 		return nil, fmt.Errorf("peerDiscovery: plugin %q does not implement PeerDiscovery", ref)
 	}
-	if k8sPeers, ok := p.(*k8speer.Plugin); ok && k8sPeers.Namespace() != poolNamespace {
+	k8sPeers, isK8sPeers := p.(*k8speer.Plugin)
+	if isK8sPeers && mode != RunModeK8s {
+		// File-discovery mode has no manager, so the Pod notification source that feeds
+		// k8s-peer-discovery never binds.
+		return nil, fmt.Errorf("peerDiscovery: plugin %q (k8s-peer-discovery) needs the Kubernetes Pod notification source, which file-discovery mode does not run", ref)
+	}
+	if isK8sPeers && k8sPeers.Namespace() != poolNamespace {
 		return nil, fmt.Errorf("peerDiscovery: plugin %q namespace %q must match pool namespace %q: the EPP Pod cache only covers the pool namespace, so peer Pods would never be seen",
 			ref, k8sPeers.Namespace(), poolNamespace)
 	}
@@ -113,17 +125,28 @@ func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.Endpoi
 // syncer that consumes them fails setup without peer discovery, since it would
 // never exchange state.
 func SetupPeerDiscovery(mgr ctrl.Manager, handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, logger logr.Logger, extraSyncers ...fwkplugin.Plugin) error {
-	disc, err := ResolvePeerDiscovery(handle, rawConfig, poolNamespace, extraSyncers...)
-	if err != nil || disc == nil {
+	run, err := peerDiscoveryRunner(handle, rawConfig, poolNamespace, RunModeK8s, logger, extraSyncers...)
+	if err != nil || run == nil {
 		return err
+	}
+	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(run)))
+}
+
+// peerDiscoveryRunner connects the peer store to the syncers that consume it
+// and returns the function that runs the configured PeerDiscovery plugin, or
+// nil when no peer discovery is configured.
+func peerDiscoveryRunner(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, mode RunMode, logger logr.Logger, extraSyncers ...fwkplugin.Plugin) (func(context.Context) error, error) {
+	disc, err := resolvePeerDiscovery(handle, rawConfig, poolNamespace, mode, extraSyncers...)
+	if err != nil || disc == nil {
+		return nil, err
 	}
 
 	peerStore := statesync.NewMemoryPeerStore()
 	connectPeerStore(handle, peerStore, logger, extraSyncers...)
 	notifier := fwkdl.NewPeerNotifier(peerStore)
-	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
+	return func(ctx context.Context) error {
 		return disc.Start(ctx, notifier)
-	})))
+	}, nil
 }
 
 // connectPeerStore hands the peer set to each configured cross-replica syncer

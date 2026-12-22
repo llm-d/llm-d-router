@@ -29,8 +29,8 @@ Peer discovery mirrors the [endpoint discovery](discovery.md) plugin model:
   `EndpointPickerConfig`.
 - Implementations are registered in the plugin registry and selected by name.
 - When omitted, peer discovery is disabled and no peer set is maintained,
-  unless the configured cross-replica syncer implements `PeerConsumer` (such as
-  `p2p-syncer`), in which case Kubernetes mode fails at startup.
+  unless a configured cross-replica syncer implements `PeerConsumer` (such as
+  `p2p-syncer`), in which case the EPP fails at startup.
 
 ### Why PeerStore is separate from Datastore
 
@@ -128,12 +128,12 @@ type PeerConsumer interface {
 }
 ```
 
-In Kubernetes mode, when `dataLayer.discovery.peers` is configured, the runner
-creates the store, hands it to the configured syncer if that syncer implements
-`PeerConsumer`, and starts discovery against the same store (file-discovery
-mode does not wire peer discovery). The syncer holds the source rather than
-a snapshot, so peers discovered after startup are visible without re-wiring and
-departing replicas drop out of its view.
+When `dataLayer.discovery.peers` is configured, the EPP creates the store in
+both Kubernetes and file-discovery mode, hands it to each syncer set under
+`dataLayer.crossReplica` or `flowControl.crossReplica` that implements
+`PeerConsumer`, and starts discovery against the same store. A syncer holds the
+source rather than a snapshot, so peers discovered after startup are visible without re-wiring and
+replicas that leave drop out of its view.
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the
@@ -159,6 +159,9 @@ holds.
 
 The plugin closes `Ready()` when `Start` runs. Peers from the initial Pod
 list may arrive after that.
+
+The plugin needs the controller manager that owns the Pod watch, so the EPP
+fails at startup when it is configured in file-discovery mode.
 
 ### Parameters
 
@@ -215,7 +218,7 @@ dataLayer:
 
 When `dataLayer.discovery.peers` is absent, peer discovery is disabled and no
 peer set is maintained (valid when no `PeerConsumer` cross-replica syncer is
-configured; otherwise Kubernetes mode fails at startup).
+configured; otherwise the EPP fails at startup).
 
 ---
 
