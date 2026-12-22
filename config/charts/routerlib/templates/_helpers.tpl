@@ -4,7 +4,7 @@ Common labels
 {{- define "llm-d-router.labels" -}}
 {{- /* In the perRole topology of the coordinator, the release has no EPP that could name its objects. */ -}}
 {{- $perRole := eq (include "llm-d-router.coordinator.eppTopology" .) "perRole" -}}
-app.kubernetes.io/name: {{ ternary (include "llm-d-router.baseName" . | trunc 40 | trimSuffix "-") (include "llm-d-router.name" .) $perRole }}
+app.kubernetes.io/name: {{ ternary (include "llm-d-router.baseName" . | trunc 40 | trimAll "-") (include "llm-d-router.name" .) $perRole }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
