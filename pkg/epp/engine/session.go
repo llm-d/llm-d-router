@@ -100,8 +100,9 @@ var (
 	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
 	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
 
-	serverSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
-	sessionTracerCache  atomic.Pointer[cachedTracer]
+	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
+	sessionTracerCache    atomic.Pointer[cachedTracer]
 )
 
 type cachedTracer struct {
@@ -658,7 +659,11 @@ func (s *Session) OnRequestHeaders(ctx context.Context, in RequestHeadersInput) 
 	ctx = tracing.BeginRequestAttribution(ctx, fairnessID)
 
 	spanOpts := serverSpanStartOpts
-	if s.deps.SpanKind != 0 && s.deps.SpanKind != trace.SpanKindServer {
+	switch s.deps.SpanKind {
+	case trace.SpanKindUnspecified, trace.SpanKindServer:
+	case trace.SpanKindInternal:
+		spanOpts = internalSpanStartOpts
+	default:
 		spanOpts = []trace.SpanStartOption{trace.WithSpanKind(s.deps.SpanKind)}
 	}
 	ctx, span := sessionTracer().Start(ctx, "request", spanOpts...)

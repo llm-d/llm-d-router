@@ -28,7 +28,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -330,7 +329,7 @@ func (opts *Options) Complete() error {
 	opts.EndpointTargetPorts = removeDuplicatePorts(opts.EndpointTargetPorts)
 
 	if opts.GRPCMaxRecvMsgSizeStr != "" {
-		s := sanitizeSizeString(opts.GRPCMaxRecvMsgSizeStr)
+		s := engine.SanitizeSizeString(opts.GRPCMaxRecvMsgSizeStr)
 		q, err := resource.ParseQuantity(s)
 		if err != nil {
 			return fmt.Errorf("invalid grpc-max-recv-msg-size: %w", err)
@@ -348,7 +347,7 @@ func (opts *Options) Complete() error {
 		opts.GRPCMaxRecvMsgSize = int(val)
 	}
 	if opts.GRPCMaxSendMsgSizeStr != "" {
-		s := sanitizeSizeString(opts.GRPCMaxSendMsgSizeStr)
+		s := engine.SanitizeSizeString(opts.GRPCMaxSendMsgSizeStr)
 		q, err := resource.ParseQuantity(s)
 		if err != nil {
 			return fmt.Errorf("invalid grpc-max-send-msg-size: %w", err)
@@ -366,7 +365,7 @@ func (opts *Options) Complete() error {
 		opts.GRPCMaxSendMsgSize = int(val)
 	}
 	if opts.MaxRequestBodySizeStr != "" {
-		s := sanitizeSizeString(opts.MaxRequestBodySizeStr)
+		s := engine.SanitizeSizeString(opts.MaxRequestBodySizeStr)
 		q, err := resource.ParseQuantity(s)
 		if err != nil {
 			return fmt.Errorf("invalid max-request-body-size: %w", err)
@@ -385,7 +384,7 @@ func (opts *Options) Complete() error {
 	}
 
 	if opts.RequestBodyMemoryLimitStr != "" {
-		s := sanitizeSizeString(opts.RequestBodyMemoryLimitStr)
+		s := engine.SanitizeSizeString(opts.RequestBodyMemoryLimitStr)
 		q, err := resource.ParseQuantity(s)
 		if err != nil {
 			return fmt.Errorf("invalid request-body-memory-limit: %w", err)
@@ -547,14 +546,6 @@ func (opts *Options) Validate() error {
 
 	// Validate logging options.
 	return opts.LoggingOptions.Validate()
-}
-
-func sanitizeSizeString(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) > 1 && (s[len(s)-1] == 'B' || s[len(s)-1] == 'b') {
-		return s[:len(s)-1]
-	}
-	return s
 }
 
 func removeDuplicatePorts(ports []int) []int {

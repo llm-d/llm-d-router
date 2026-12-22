@@ -1043,14 +1043,20 @@ trust
 Coordinator (router.coordinator): names, labels and derived settings.
 */}}
 {{- define "llm-d-router.coordinator.enabled" -}}
-{{- $enabled := dig "enabled" false (.Values.router.coordinator | default dict) -}}
-{{- if and (not (kindIs "invalid" $enabled)) (not (kindIs "bool" $enabled)) -}}
-{{- fail (printf ".Values.router.coordinator.enabled must be a boolean, got %T" $enabled) -}}
+{{- include "llm-d-router.coordinator.boolValue" (dict "key" "enabled" "value" (.Values.router.coordinator | default dict).enabled "default" false) -}}
 {{- end -}}
-{{- if $enabled -}}
-true
+
+{{/*
+"true" or "false" for the boolean router.coordinator.<key>, or the default when it is unset or null.
+Parameters: key (named in the error), value, default.
+*/}}
+{{- define "llm-d-router.coordinator.boolValue" -}}
+{{- if kindIs "invalid" .value -}}
+  {{- .default -}}
+{{- else if kindIs "bool" .value -}}
+  {{- .value -}}
 {{- else -}}
-false
+  {{- fail (printf ".Values.router.coordinator.%s must be a boolean, got %T" .key .value) -}}
 {{- end -}}
 {{- end -}}
 
@@ -1064,12 +1070,15 @@ llm-d-router-coordinator: {{ include "llm-d-router.coordinatorName" . }}
 {{- end -}}
 
 {{/*
-The port router.coordinator.<key>, or the default when it is unset or null.
+The port router.coordinator.<key>, or the default when it is unset or null. A key can be a path, such
+as renderService.port.
 Parameters: root, key, default.
 */}}
 {{- define "llm-d-router.coordinator.portValue" -}}
-{{- $coord := .root.Values.router.coordinator | default dict -}}
-{{- $raw := index $coord .key -}}
+{{- $raw := .root.Values.router.coordinator -}}
+{{- range $part := splitList "." .key -}}
+  {{- $raw = index ($raw | default dict) $part -}}
+{{- end -}}
 {{- if kindIs "invalid" $raw -}}
   {{- .default -}}
 {{- else -}}
@@ -1092,6 +1101,33 @@ Parameters: root, key, default.
 
 {{- define "llm-d-router.coordinator.metricsPort" -}}
 {{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "metricsPort" "default" 9090) -}}
+{{- end -}}
+
+{{/*
+The render Service (router.coordinator.renderService) over the model server pods that serve /render.
+*/}}
+{{- define "llm-d-router.coordinator.renderService.enabled" -}}
+{{- $renderService := (.Values.router.coordinator | default dict).renderService | default dict -}}
+{{- include "llm-d-router.coordinator.boolValue" (dict "key" "renderService.enabled" "value" $renderService.enabled "default" false) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.renderService.name" -}}
+{{- include "llm-d-router.baseName" . | trunc 40 }}-render
+{{- end -}}
+
+{{/*
+The pod labels that the render Service selects. A label of the pool has precedence.
+*/}}
+{{- define "llm-d-router.coordinator.renderService.selector" -}}
+{{- merge (dict) (.Values.router.modelServers.matchLabels | default dict) (.Values.router.coordinator.renderService.matchLabels | default dict) | toYaml -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.renderService.port" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "renderService.port" "default" 8000) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.renderService.targetPort" -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "renderService.targetPort" "default" (include "llm-d-router.proxy.fallbackPort" .)) -}}
 {{- end -}}
 
 {{/*
@@ -1118,13 +1154,8 @@ enabled value is false for encode and true for prefill and decode.
 {{- range $name := list "encode" "prefill" "decode" -}}
   {{- $role := index $roles $name -}}
   {{- if kindIs "map" $role -}}
-    {{- $enabled := $role.enabled -}}
-    {{- if kindIs "invalid" $enabled -}}
-      {{- $enabled = ne $name "encode" -}}
-    {{- else if not (kindIs "bool" $enabled) -}}
-      {{- fail (printf ".Values.router.coordinator.roles.%s.enabled must be a boolean, got %T" $name $enabled) -}}
-    {{- end -}}
-    {{- if $enabled -}}
+    {{- $enabled := include "llm-d-router.coordinator.boolValue" (dict "key" (printf "roles.%s.enabled" $name) "value" $role.enabled "default" (ne $name "encode")) -}}
+    {{- if eq $enabled "true" -}}
       {{- $out = append $out $name -}}
     {{- end -}}
   {{- end -}}
@@ -1240,8 +1271,9 @@ context named <release>-<role> with the router values of the role, or else for t
 
 {{/*
 The coordinator config: router.coordinator.config with the chart-owned server keys set,
-gateway.address defaulting to this release's proxy gateway listener, and gateway.auth_secret_file
-defaulting to the router.callerAuth Secret when one is set.
+gateway.address defaulting to this release's proxy gateway listener, gateway.auth_secret_file
+defaulting to the router.callerAuth Secret when one is set, and params.address of a render step
+defaulting to the render Service when it is enabled.
 */}}
 {{- define "llm-d-router.coordinator.config" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
@@ -1251,14 +1283,25 @@ defaulting to the router.callerAuth Secret when one is set.
 {{- $_ = set $server "metrics_port" (include "llm-d-router.coordinator.metricsPort" . | int) -}}
 {{- $_ = set $server "secure_serving" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
 {{- $_ = set $cfg "server" $server -}}
+{{- $serviceDomain := printf "%s.svc.%s" .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") -}}
 {{- $gateway := index $cfg "gateway" | default dict -}}
 {{- if not (index $gateway "address") -}}
-  {{- $_ = set $gateway "address" (printf "http://%s.%s.svc.%s:%d" (include "llm-d-router.proxyName" .) .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") (include "llm-d-router.coordinator.gatewayPort" . | int)) -}}
+  {{- $_ = set $gateway "address" (printf "http://%s.%s:%s" (include "llm-d-router.proxyName" .) $serviceDomain (include "llm-d-router.coordinator.gatewayPort" .)) -}}
 {{- end -}}
 {{- if and (include "llm-d-router.callerAuth.secretName" .) (not (or (index $gateway "auth_secret_env") (index $gateway "auth_secret_file"))) -}}
   {{- $_ = set $gateway "auth_secret_file" (include "llm-d-router.callerAuth.secretFile" .) -}}
 {{- end -}}
 {{- $_ = set $cfg "gateway" $gateway -}}
+{{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" -}}
+  {{- $renderAddress := printf "http://%s.%s:%s" (include "llm-d-router.coordinator.renderService.name" .) $serviceDomain (include "llm-d-router.coordinator.renderService.port" .) -}}
+  {{- range $step := (index $cfg "pipeline" | default dict).steps -}}
+    {{- $params := $step.params | default dict -}}
+    {{- if and (eq (toString $step.type) "render") (not $params.address) -}}
+      {{- $_ = set $params "address" $renderAddress -}}
+      {{- $_ = set $step "params" $params -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- toYaml $cfg -}}
 {{- end -}}
 
@@ -1282,7 +1325,15 @@ Coordinator validations.
   {{- $gatewayPort := include "llm-d-router.coordinator.gatewayPort" . | int -}}
   {{- $port := include "llm-d-router.coordinator.port" . | int -}}
   {{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
-  {{- range $key, $value := dict "gatewayPort" $gatewayPort "port" $port -}}
+  {{- $ports := dict "gatewayPort" $gatewayPort "port" $port -}}
+  {{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" -}}
+    {{- if and (eq (toString .Values.router.modelServers.protocol | lower) "grpc") (kindIs "invalid" $coord.renderService.targetPort) -}}
+      {{- fail ".Values.router.coordinator.renderService.targetPort is required when .Values.router.modelServers.protocol is grpc: the render step calls an HTTP port" -}}
+    {{- end -}}
+    {{- $_ := set $ports "renderService.port" (include "llm-d-router.coordinator.renderService.port" . | int) -}}
+    {{- $_ = set $ports "renderService.targetPort" (include "llm-d-router.coordinator.renderService.targetPort" . | int) -}}
+  {{- end -}}
+  {{- range $key, $value := $ports -}}
     {{- if or (lt $value 1) (gt $value 65535) -}}
       {{- fail (printf ".Values.router.coordinator.%s must be from 1 to 65535, got %d" $key $value) -}}
     {{- end -}}
@@ -1313,6 +1364,12 @@ Coordinator validations.
       {{- if not (or (kindIs "invalid" $value) (kindIs "map" $value)) -}}
         {{- fail (printf ".Values.router.coordinator.roles.%s.%s must be a map" $name $key) -}}
       {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $resolvedCfg := include "llm-d-router.coordinator.config" . | fromYaml -}}
+  {{- range $step := (index $resolvedCfg "pipeline" | default dict).steps -}}
+    {{- if and (eq (toString $step.type) "render") (not ($step.params | default dict).address) -}}
+      {{- fail ".Values.router.coordinator.config.pipeline has a render step without params.address: set the address, or set .Values.router.coordinator.renderService.enabled=true" -}}
     {{- end -}}
   {{- end -}}
   {{- $roleNames := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
@@ -1367,6 +1424,12 @@ Coordinator validations.
       {{- $stepType := toString (index $step "type") -}}
       {{- if and (has $stepType (list "encode" "prefill")) (not (has $stepType $roleNames)) -}}
         {{- fail (printf ".Values.router.coordinator.config.pipeline.steps has the step type %s, but .Values.router.coordinator.roles.%s is not enabled: no EPP schedules the %s calls" $stepType $stepType $stepType) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" -}}
+      {{- $role := index (include "llm-d-router.coordinator.renderService.selector" . | fromYaml) "llm-d.ai/role" -}}
+      {{- if and (has $role (list "encode" "prefill")) (not (has $role $roleNames)) -}}
+        {{- fail (printf ".Values.router.coordinator.renderService.matchLabels selects llm-d.ai/role: %s, but .Values.router.coordinator.roles.%s is not enabled: set the label to the role of the pods that serve /render, or to null to select every pod of router.modelServers.matchLabels" $role $role) -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}

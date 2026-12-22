@@ -1,6 +1,7 @@
 {{/*
 Coordinator (router.coordinator): ConfigMap, Deployment, headless Service (the proxy's coordinator
-cluster, and metrics scraping) and an optional PodDisruptionBudget.
+cluster, and metrics scraping), an optional render Service over the model server pods, and an optional
+PodDisruptionBudget.
 */}}
 {{- define "llm-d-router.coordinator" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
@@ -195,6 +196,24 @@ spec:
       targetPort: {{ $metricsPort }}
     {{- end }}
 ---
+{{- if eq (include "llm-d-router.coordinator.renderService.enabled" .) "true" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "llm-d-router.coordinator.renderService.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "llm-d-router.coordinator.renderService.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ include "llm-d-router.coordinator.renderService.port" . }}
+      targetPort: {{ include "llm-d-router.coordinator.renderService.targetPort" . }}
+---
+{{- end }}
 {{- $pdb := $coord.podDisruptionBudget | default dict -}}
 {{- if $pdb.enabled }}
 {{- if and (hasKey $pdb "minAvailable") (hasKey $pdb "maxUnavailable") -}}

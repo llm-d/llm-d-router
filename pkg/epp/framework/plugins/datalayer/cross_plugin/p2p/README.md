@@ -17,7 +17,8 @@ The plugin does not support request-level coordination: `GetOrSet` returns
 
 Enable this Alpha plugin with `--allow-experimental-plugins=true`. The plugin
 needs peer discovery to find its peers, and EPP fails at startup when
-`dataLayer.discovery.peers` is not configured.
+`dataLayer.discovery.peers` is not configured or a cluster-free discovery
+plugin, such as `file-discovery`, selects endpoints.
 
 ```yaml
 plugins:
@@ -198,7 +199,10 @@ can reach `port` can, and network isolation is the only control. Unless
 `acceptAnyAddress` is set, the listener refuses every source that is not a
 peer's IP, so do not point probes or debugging clients at `port`.
 
-The plugin binds `port` when it is created, so a port in use fails EPP startup.
+The plugin binds `port` when the EPP starts, even when only
+`flowControl.crossReplica` names it or no data-layer plugin contributes state.
+`--validate-config` checks the port number without binding it, so a port in
+use passes validation and fails EPP startup.
 Peers that are not reachable yet do not prevent startup: their links connect
 when the peer listens. Before the first message from a peer an EPP counts local
 state only for it.
