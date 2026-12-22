@@ -241,9 +241,15 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		}
 
 		restarted := z.hasLastLiveSeq && seq < z.lastLiveSeq
-		if id := batchPublisherID(payload); id != nil && !bytes.Equal(id, z.publisherID) {
-			restarted = restarted || z.publisherID != nil
-			z.publisherID = bytes.Clone(id)
+		if id := batchPublisherID(payload); id != nil {
+			if !bytes.Equal(id, z.publisherID) {
+				restarted = restarted || z.publisherID != nil
+				z.publisherID = bytes.Clone(id)
+			}
+		} else if restarted {
+			// Clear the prior publisher identity on a sequence reset when live frames
+			// carry no publisher ID, so requestSnapshot accepts the restarted engine.
+			z.publisherID = nil
 		}
 
 		snapshotAttempted := false
