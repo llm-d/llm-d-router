@@ -589,8 +589,9 @@ dataLayer:
 
 // --- Invalid Configurations (Syntax/Structure) ---
 
-// errorRemovedGroupText is successConfigText under the removed
-// inference.networking.x-k8s.io group. Its apiVersion alone makes it unloadable.
+// errorRemovedGroupText is successConfigText under apiVersion
+// inference.networking.x-k8s.io/v1alpha1, which the scheme does not register.
+// Its apiVersion alone makes it unloadable.
 const errorRemovedGroupText = `
 apiVersion: inference.networking.x-k8s.io/v1alpha1
 kind: EndpointPickerConfig
@@ -621,8 +622,9 @@ flowControl:
     pluginRef: utilization-detector
 `
 
-// errorRemovedV1alpha1Text is successConfigText under the removed
-// llm-d.ai/v1alpha1 apiVersion. The version alone makes it unloadable.
+// errorRemovedV1alpha1Text is successConfigText under apiVersion
+// llm-d.ai/v1alpha1, which the scheme does not register.
+// Its apiVersion alone makes it unloadable.
 const errorRemovedV1alpha1Text = `
 apiVersion: llm-d.ai/v1alpha1
 kind: EndpointPickerConfig
