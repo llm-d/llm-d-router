@@ -80,7 +80,7 @@ grpcAllowedMethods:
     {{- if $coordRoles }}
     {{- $eppFlags := include "llm-d-router.epp.flags" . | fromYaml }}
     {{- if not (index $eppFlags "allow-experimental-plugins") }}
-    {{- fail ".Values.router.coordinator.enabled uses the header-profile-handler plugin, which has Alpha stability: set router.epp.flags.allow-experimental-plugins=true" }}
+    {{- fail (printf "%s uses the header-profile-handler plugin, which has Alpha stability: set router.epp.flags.allow-experimental-plugins=true" (include "llm-d-router.coordinator.rolesOwner" .)) }}
     {{- end }}
     {{- end }}
     apiVersion: llm-d.ai/v1
