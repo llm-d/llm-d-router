@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -56,6 +57,7 @@ type FinalState struct {
 type FlowItem struct {
 	// --- Immutable fields during a single lifecycle ---
 
+	check              contracts.DispatchCheck
 	enqueueTime        time.Time
 	effectiveTTL       time.Duration
 	resumed            bool
@@ -69,6 +71,9 @@ type FlowItem struct {
 	span trace.Span
 
 	// --- Synchronized State ---
+
+	// Parallel lookups during Pick can reuse a successful check for this band evaluation.
+	allowedStep atomic.Uint64
 
 	// handle stores the types.QueueItemHandle atomically.
 	// Written by the Processor (SetHandle) when admitted.
@@ -107,6 +112,7 @@ func NewItem(
 		clk = clock.RealClock{}
 	}
 	return &FlowItem{
+		check:              contracts.DispatchCheckFrom(ctx),
 		enqueueTime:        enqueueTime,
 		effectiveTTL:       effectiveTTL,
 		resumed:            req != nil && req.Resumed(),
