@@ -808,6 +808,17 @@ verify_coordinator_validation_failure "an EPP that verifies a signature the coor
   --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}'
 verify_coordinator_validation_failure "the built-in role config without experimental plugins" \
   --set router.epp.flags.allow-experimental-plugins=false
+# The check reads the resolved flag: any true spelling, or the value that cross-replica sets.
+for flag_args in \
+  "--set-string router.epp.flags.allow-experimental-plugins=1" \
+  "--set-string router.epp.flags.allow-experimental-plugins=True" \
+  "--set router.epp.flags=null --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p"; do
+  if ! "${HELM}" template coordinator-validation "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" \
+      ${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${flag_args} >/dev/null; then
+    echo "Coordinator validation rejected enabled experimental plugins: ${flag_args}"
+    exit 1
+  fi
+done
 verify_coordinator_validation_failure "a role that does not exist" --set router.coordinator.roles.render.enabled=true
 verify_coordinator_validation_failure "a disabled decode role" --set router.coordinator.roles.decode.enabled=false
 for role in encode prefill decode; do

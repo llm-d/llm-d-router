@@ -532,8 +532,8 @@ coordinator:
   # to the decode profile. One pool, router.modelServers.matchLabels, holds the pods of every role;
   # each profile keeps the pods of its role by their llm-d.ai/role label. The built-in EPP config
   # (default-plugins.yaml) has one profile for each enabled role, uses the Alpha
-  # header-profile-handler plugin and requires router.epp.flags.allow-experimental-plugins=true. A
-  # config set in router.epp.pluginsConfig or pluginsCustomConfig replaces it.
+  # header-profile-handler plugin and requires router.epp.flags.allow-experimental-plugins=true, which
+  # router.epp.crossReplica.enabled sets. A config set in router.epp.pluginsConfig or pluginsCustomConfig replaces it.
   #   enabled      schedule the role. decode is required, and each encode or prefill step in
   #                config.pipeline.steps requires its role.
   #   plugins      plugins the role declares, as name: {type, parameters}. A plugin that two roles
