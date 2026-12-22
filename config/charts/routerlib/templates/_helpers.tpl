@@ -1210,15 +1210,15 @@ Coordinator validations.
     {{- end -}}
   {{- end -}}
   {{- $roleNames := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
-  {{- if not (has "decode" $roleNames) -}}
-    {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
-  {{- end -}}
   {{- $eppFile := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" -}}
   {{- $builtinEPPConfig := and (has $eppFile (list "default-plugins.yaml" "payload-agnostic.yaml")) (not .Values.router.epp.pluginsConfig) (not (hasKey (.Values.router.epp.pluginsCustomConfig | default dict) $eppFile)) -}}
   {{- if and $builtinEPPConfig (ne $eppFile "default-plugins.yaml") -}}
     {{- fail (printf ".Values.router.coordinator.enabled requires the built-in default-plugins.yaml or a custom EPP config: the built-in %s has no profile for each role" $eppFile) -}}
   {{- end -}}
   {{- if $builtinEPPConfig -}}
+    {{- if not (has "decode" $roleNames) -}}
+      {{- fail ".Values.router.coordinator.roles.decode must be enabled: the decode role takes the calls without a profile header" -}}
+    {{- end -}}
     {{- range $step := (index (index $cfg "pipeline" | default dict) "steps" | default list) -}}
       {{- $stepType := toString (index $step "type") -}}
       {{- if and (has $stepType (list "encode" "prefill")) (not (has $stepType $roleNames)) -}}

@@ -812,6 +812,10 @@ expect_reject llm-d-router-standalone 'router.coordinator.roles.render is not a 
   --set router.coordinator.roles.render.enabled=true
 expect_reject llm-d-router-standalone 'router.coordinator.roles.decode must be enabled' "${coordinator_args[@]}" \
   --set router.coordinator.roles.decode.enabled=false
+# A custom EPP config replaces the built-in one, so the roles have no effect.
+render_coordinator --set router.epp.pluginsConfigFile=custom.yaml --set router.coordinator.roles.decode.enabled=false \
+  --set router.coordinator.roles.prefill.plugins.my-scorer.parameters.threshold=1 --set router.latencyPredictor.enabled=true \
+  --set-string 'router.epp.pluginsCustomConfig.custom\.yaml=requestHandler: {trustedCallerAuth: {secretFile: /etc/key}}' > /dev/null
 for role in encode prefill decode; do
   expect_reject llm-d-router-standalone "router.coordinator.roles.${role}.enabled must be a boolean" \
     "${coordinator_args[@]}" --set-string "router.coordinator.roles.${role}.enabled=false"

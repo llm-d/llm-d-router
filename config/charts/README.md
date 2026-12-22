@@ -1235,7 +1235,7 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
 | `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` |
 | `router.coordinator.gatewayPort` | Proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
-| `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). `decode` is required. | `false` for `encode`, `true` for `prefill` and `decode` |
+| `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config requires `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
 | `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
 | `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. | `queue-scorer` |
 | `router.coordinator.upstreamIdleTimeout` | How long the proxy keeps an idle connection to a coordinator pod. Keep it below the coordinator's `server.read_timeout`. | `25s` |
