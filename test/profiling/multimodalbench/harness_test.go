@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -408,7 +409,7 @@ forwardUpstream:
 	respHeaders := make([]*configPb.HeaderValue, 0, len(upResp.Header)+1)
 	respHeaders = append(respHeaders, &configPb.HeaderValue{
 		Key:      ":status",
-		RawValue: []byte(fmt.Sprintf("%d", upResp.StatusCode)),
+		RawValue: []byte(strconv.Itoa(upResp.StatusCode)),
 	})
 	for k, vals := range upResp.Header {
 		lk := strings.ToLower(k)

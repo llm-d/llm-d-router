@@ -96,14 +96,16 @@ func resolveEnvelopePluginReqs(handle fwkplugin.HandlePlugins, director Director
 		}
 	}
 	if handle != nil {
-		for _, p := range handle.GetAllPlugins() {
-			classify(p)
-		}
 		for _, p := range handle.GetAllPluginsWithNames() {
 			classify(p)
 		}
 	}
-	if lister, ok := director.(pluginLister); ok {
+	if director != nil {
+		lister, ok := director.(pluginLister)
+		if !ok {
+			reqs.disabled = true
+			return reqs
+		}
 		for _, p := range lister.Plugins() {
 			classify(p)
 		}
