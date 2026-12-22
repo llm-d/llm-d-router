@@ -122,7 +122,7 @@ Linked mode deploys the router (`cmd/router`): the Coordinator pipeline and one 
 | Mode | Pipeline steps | KV connector | Requirements |
 | --- | --- | --- | --- |
 | `passthrough` (default) | none | none | none |
-| `tokenize-once` | `render`, `decode` | `kv-none` | `router.linked.renderAddress` |
+| `tokenize-once` | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | `router.linked.renderAddress` |
 | `disaggregated` | `prefill`, `decode`, after `render` when `router.linked.renderAddress` is set | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
 
 ```bash

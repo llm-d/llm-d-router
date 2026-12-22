@@ -29,7 +29,8 @@ router:
     # The pipeline of a request:
     #   passthrough    no pipeline step: the router selects a pod and forwards the request.
     #   tokenize-once  the render and decode steps with kv-none: the router tokenizes the
-    #                  prompt and one pod serves the request. Requires renderAddress.
+    #                  prompt and one pod serves the request from the token IDs (vLLM v0.27.0
+    #                  or later). Requires renderAddress.
     #   disaggregated  the prefill and decode steps with kv-nixl, after a render step when
     #                  renderAddress is set. The built-in EPP config has one profile for each
     #                  enabled role of router.coordinator.roles, uses the Alpha

@@ -53,9 +53,11 @@ The pipeline steps: router.linked.config.pipeline.steps, or the steps of the mod
     {{- $steps = append $steps (dict "type" "render" "params" (dict "address" .)) -}}
   {{- end -}}
   {{- if eq $mode "disaggregated" -}}
-    {{- $steps = append $steps (dict "type" "prefill") -}}
+    {{- $steps = concat $steps (list (dict "type" "prefill") (dict "type" "decode")) -}}
+  {{- else -}}
+    {{- /* Without the token IDs, the worker tokenizes the prompt a second time. */ -}}
+    {{- $steps = append $steps (dict "type" "decode" "params" (dict "forward_prompt_token_ids" true)) -}}
   {{- end -}}
-  {{- $steps = append $steps (dict "type" "decode") -}}
 {{- end -}}
 {{- toYaml $steps -}}
 {{- end -}}

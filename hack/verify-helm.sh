@@ -3203,7 +3203,7 @@ render_linked metrics-auth-null "${linked_args[@]}" --set router.monitoring.prom
 expect_linked "metrics authentication for a null value" "$(linked_router_config '.server.metrics_endpoint_auth') $("${YQ}" -N 'select(.kind == "ClusterRole") | .metadata.name' "${linked_output}") $("${YQ}" -N "${linked_router} | has(\"lifecycle\")" "${linked_output}")" "false  false"
 
 render_linked tokenize-once "${linked_args[@]}" --set router.linked.mode=tokenize-once --set router.linked.renderAddress=http://render:8000
-expect_linked "tokenize-once pipeline" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type) | join(",")) + " " + .pipeline.steps[0].params.address')" "kv-none render,decode http://render:8000"
+expect_linked "tokenize-once pipeline" "$(linked_router_config '.pipeline.kv_connector + " " + (.pipeline.steps | map(.type) | join(",")) + " " + .pipeline.steps[0].params.address + " " + (.pipeline.steps[1].params.forward_prompt_token_ids | tostring)')" "kv-none render,decode http://render:8000 true"
 expect_linked "tokenize-once profiles" "$(linked_epp_config '.schedulingProfiles | map(.name) | join(",")')" "default"
 
 render_linked disaggregated "${linked_disaggregated_args[@]}"
