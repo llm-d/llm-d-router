@@ -525,8 +525,6 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		validateV2Sizes(key, values, v2Limit, v2Failures)
 	}
 	for endpointID, err := range v2Failures {
-		// TODO(#5662): mark snapshot-only v2 failures as partial when sequenced
-		// peers succeed so crossReplicaPublisher still imports fresh snapshots.
 		failures[endpointID] = err
 	}
 	if hasV1 {
@@ -540,9 +538,11 @@ func (s *P2PSyncer) encodeSnapshotsV2(
 		}
 		for endpointID, err := range v1Failures {
 			if _, exists := failures[endpointID]; !exists {
-				// TODO(#5662): mark v1-only failures as partial when hasV2 so
-				// crossReplicaPublisher still imports fresh v2 PeerSnapshots.
-				failures[endpointID] = err
+				if hasV2 {
+					failures[endpointID] = &fwkdl.PartialPublishError{Err: err}
+				} else {
+					failures[endpointID] = err
+				}
 			}
 			if errors.Is(err, errMessageTooLarge) {
 				s.v1OversizeLog.Do(func() {
