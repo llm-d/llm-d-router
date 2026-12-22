@@ -105,6 +105,7 @@ var errMessageTooLarge = errors.New("message exceeds the size limit")
 var publishStream = grpc.StreamDesc{StreamName: publishName, ClientStreams: true}
 
 var _ fwkdl.CrossReplicaSyncer = (*P2PSyncer)(nil)
+var _ fwkdl.CrossReplicaCloser = (*P2PSyncer)(nil)
 var _ fwkdl.CoordinationChecker = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaPeerReader = (*P2PSyncer)(nil)
@@ -139,6 +140,8 @@ type P2PSyncer struct {
 
 	ctx       context.Context
 	stop      context.CancelFunc
+	leaving   chan struct{}
+	leaveOnce sync.Once
 	closeOnce sync.Once
 	startMu   sync.Mutex
 	listener  net.Listener
@@ -169,6 +172,9 @@ type P2PSyncer struct {
 	// for that replica is open or an older inbound stream has not yet identified
 	// itself, so expiry cannot revive a superseded stream.
 	peerStreams map[string]*replicaStreamState
+	// Without a per-replica record, a stream older than an evicted watermark
+	// must reconnect because it may belong to the superseded replica.
+	evictedStreamSeq uint64
 	// unidentifiedStreams holds sequences of open inbound streams that have not
 	// yet registered a replica, appended in ascending order under recvMu.
 	unidentifiedStreams []uint64
@@ -259,6 +265,7 @@ type peerLink struct {
 	v2MaxFrame    atomic.Int64
 	v2FallbackLog rate.Sometimes
 	cancel        context.CancelFunc
+	done          chan struct{}
 	// downSince is when the link last lost its stream, in Unix nanoseconds,
 	// or 0 while the stream is open.
 	downSince atomic.Int64
@@ -382,6 +389,7 @@ func newP2PSyncer(ctx context.Context, name, podName, listenAddress, port string
 		protocolVersion: protocolVersionV1,
 		ctx:             ctx,
 		stop:            stop,
+		leaving:         make(chan struct{}),
 		links:           map[types.NamespacedName]*peerLink{},
 		sent:            map[fwkdl.StateKey]map[string]*sentValue{},
 		specs:           map[fwkdl.StateKey]*keySpec{},
@@ -801,7 +809,11 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 // accepted=false when the peer is dropped due to maxPeers.
 func (s *P2PSyncer) acceptPeerStreamLocked(replica, pod string, streamSeq uint64, register bool, now time.Time) (accepted, active, registered bool) {
 	if streamSeq > 0 {
-		if st := s.peerStreams[replica]; st != nil && streamSeq < st.active {
+		watermark := s.evictedStreamSeq
+		if st := s.peerStreams[replica]; st != nil {
+			watermark = st.active
+		}
+		if streamSeq < watermark {
 			return false, false, false
 		}
 	}
@@ -886,9 +898,25 @@ func (s *P2PSyncer) releaseStreamPeer(replica string) {
 		return
 	}
 	st.open--
-	if st.open <= 0 && (!s.hasOlderUnidentifiedLocked(st.active) || len(s.peerStreams) > maxRetainedStreams) {
-		delete(s.peerStreams, replica)
+	if st.open > 0 {
+		return
 	}
+	if !s.hasOlderUnidentifiedLocked(st.active) {
+		delete(s.peerStreams, replica)
+		return
+	}
+	if len(s.peerStreams) <= maxRetainedStreams {
+		return
+	}
+	// Evict the oldest closed stream so more recent handshakes can still
+	// identify themselves without reconnecting.
+	for id, candidate := range s.peerStreams {
+		if candidate.open == 0 && candidate.active < st.active {
+			replica, st = id, candidate
+		}
+	}
+	s.evictedStreamSeq = max(s.evictedStreamSeq, st.active)
+	delete(s.peerStreams, replica)
 }
 
 func (s *P2PSyncer) ensureReceivedLocked(key fwkdl.StateKey) map[string]map[string]*receivedValue {
@@ -1078,8 +1106,12 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	defer s.linksMu.Unlock()
 	// close cancels ctx before it empties the links under linksMu, so a link
 	// dialed after this check would never be closed.
-	if s.ctx.Err() != nil {
+	select {
+	case <-s.ctx.Done():
 		return
+	case <-s.leaving:
+		return
+	default:
 	}
 	changed := false
 	for id, link := range s.links {
@@ -1144,6 +1176,7 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 		conn:          conn,
 		v2FallbackLog: rate.Sometimes{Interval: errorLogPeriod},
 		cancel:        cancel,
+		done:          make(chan struct{}),
 	}
 	if s.protocolVersion == protocolVersionV2 {
 		link.setProtocol(linkProtocolV2)
@@ -1159,11 +1192,19 @@ func (s *P2PSyncer) dial(id types.NamespacedName, address string, now time.Time)
 // send keeps one stream open to the link's peer and writes the link's queue
 // to it. Every value is resent on the next publish after the stream opens.
 func (s *P2PSyncer) send(ctx context.Context, link *peerLink) {
+	defer close(link.done)
 	for ctx.Err() == nil {
+		select {
+		case <-s.leaving:
+			return
+		default:
+		}
 		if err := s.runPeerStream(ctx, link); err != nil && ctx.Err() == nil {
 			ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link lost", "peer", link.id.String(), "error", err.Error())
 			select {
 			case <-ctx.Done():
+			case <-s.leaving:
+				return
 			case <-time.After(redialMaxDelay):
 			}
 		}
@@ -1220,6 +1261,23 @@ func (s *P2PSyncer) resendAll() {
 func (l *peerLink) close() {
 	l.cancel()
 	_ = l.conn.Close()
+}
+
+// Close asks connected v2 senders to withdraw this replica before shutdown.
+// A blocked send cannot hold up other links or outlive the shutdown budget.
+func (s *P2PSyncer) Close(ctx context.Context) {
+	defer s.stop()
+	s.leaveOnce.Do(func() { close(s.leaving) })
+	for _, link := range *s.linkList.Load() {
+		if link.downSince.Load() != 0 || link.protocol() != linkProtocolV2 {
+			continue
+		}
+		select {
+		case <-link.done:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // close stops the syncer. It runs when the context passed to newP2PSyncer

@@ -31,10 +31,13 @@ enum Capability {
 }
 
 message SyncRequest {
+  // Keep field 4 available for the sequence number.
+
   oneof body {
     Hello hello = 1;
     SnapshotBatch snapshot = 2;
     Heartbeat heartbeat = 3;
+    Leaving leaving = 5;
   }
 }
 
@@ -70,3 +73,6 @@ message SnapshotBatch {
 }
 
 message Heartbeat {}
+
+// Leaving ends the stream and withdraws all state for the replica in Hello.
+message Leaving {}

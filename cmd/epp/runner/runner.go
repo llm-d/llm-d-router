@@ -54,6 +54,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -209,9 +210,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		return r.runFileDiscovery(ctx, opts, rawConfig)
 	}
 
-	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
-
 	// --- Get Kubernetes Config ---
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
@@ -219,17 +217,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 
+	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
 	mgr, _, err := r.setup(ctx, r.servingCtx, cfg, opts, nil)
 	if err != nil {
+		r.stopServing()
 		return err
 	}
 
-	return r.runWithGracefulShutdown(ctx, mgr, opts.EnableLeaderElection, opts.DrainTimeout)
-}
-
-// runWithGracefulShutdown runs the ext_proc and health servers on a context that
-// outlives the manager; see serveWithDrain. setup() has stashed the servers on r.
-func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, leaderElection bool, drainTimeout time.Duration) error {
 	extProc := func(c context.Context) error {
 		return r.serverRunner.AsRunnable(ctrl.Log.WithName("ext-proc")).Start(c)
 	}
@@ -239,12 +233,19 @@ func (r *Runner) runWithGracefulShutdown(ctx context.Context, mgr ctrl.Manager, 
 	// Without leader election setup() sets isLeader for readiness alone, so it
 	// says nothing about a lease.
 	var elected *atomic.Bool
-	if leaderElection {
+	if opts.EnableLeaderElection {
 		elected = r.isLeader
 	}
+	return r.runWithGracefulShutdown(ctx, mgr.Start, extProc, health, elected, opts.DrainTimeout)
+}
+
+// runWithGracefulShutdown keeps serving dependencies alive until both servers stop.
+func (r *Runner) runWithGracefulShutdown(ctx context.Context, startManager, extProc, health func(context.Context) error,
+	elected *atomic.Bool, drainTimeout time.Duration) error {
+	defer r.stopServing()
 	stop := context.AfterFunc(ctx, r.drainPlugins)
 	defer stop()
-	return serveWithDrain(ctx, mgr.Start, extProc, health, r.draining, elected, drainTimeout)
+	return serveWithDrain(ctx, startManager, extProc, health, r.draining, elected, drainTimeout)
 }
 
 // drainPlugins tells every plugin that implements fwkplugin.Drainer that this
@@ -278,8 +279,35 @@ func (c extProcReadiness) CheckReady() error {
 }
 
 func (r *Runner) stopServing() {
-	if r.cancelServing != nil {
-		r.cancelServing()
+	if r.cancelServing == nil {
+		return
+	}
+	defer r.cancelServing()
+	if r.PluginHandle == nil || r.PluginHandle.Context().Err() != nil {
+		return
+	}
+	// Data layer and flow control may use separate syncers. Give both the
+	// same shutdown window even when one has an unresponsive peer.
+	ctx, cancel := context.WithTimeout(r.PluginHandle.Context(), time.Second)
+	defer cancel()
+	plugins := r.PluginHandle.GetAllPlugins()
+	done := make(chan struct{}, len(plugins))
+	pending := 0
+	for _, p := range plugins {
+		if closer, ok := p.(fwkdl.CrossReplicaCloser); ok {
+			pending++
+			go func() {
+				closer.Close(ctx)
+				done <- struct{}{}
+			}()
+		}
+	}
+	for range pending {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -687,7 +715,7 @@ func (r *Runner) validateConfig(ctx context.Context, opts *runserver.Options, ra
 // readiness draining. Only already-open streams finish.
 func (r *Runner) runWithFileDiscovery(ctx context.Context, opts *runserver.Options, rawConfig *configapiv1.EndpointPickerConfig) error {
 	r.servingCtx, r.cancelServing = context.WithCancel(context.WithoutCancel(ctx))
-	defer r.cancelServing()
+	defer r.stopServing()
 
 	// The standalone metrics server serves its handlers without the
 	// metrics-endpoint authentication and authorization filters, and a

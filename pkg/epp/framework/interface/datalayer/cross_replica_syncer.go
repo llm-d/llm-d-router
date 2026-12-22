@@ -64,6 +64,14 @@ type CrossReplicaStarter interface {
 	Start(ctx context.Context) error
 }
 
+// CrossReplicaCloser lets a syncer notify peers after requests drain and
+// before the serving context ends. Close must tolerate an unstarted syncer
+// and active publishers, and return when ctx expires.
+type CrossReplicaCloser interface {
+	CrossReplicaSyncer
+	Close(ctx context.Context)
+}
+
 // ErrCoordinationUnsupported is returned by GetOrSet from a CrossReplicaSyncer
 // that cannot provide linearizable request-level state across replicas.
 var ErrCoordinationUnsupported = errors.New("the cross-replica syncer does not support GetOrSet")

@@ -158,6 +158,8 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 			return nil
 		}
 		switch body := req.GetBody().(type) {
+		case *v2pb.SyncRequest_Leaving:
+			return s.applyLeavingV2(replicaID, streamSeq)
 		case *v2pb.SyncRequest_Heartbeat:
 			if !s.applySnapshotV2(heartbeatKey, replicaID, podName, nil, nil, streamSeq, time.Now()) {
 				return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
@@ -169,6 +171,23 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 			}
 		}
 	}
+}
+
+func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64) error {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	// Keep the stream watermark until endInboundStream retires it. An older
+	// stream may still be waiting to identify itself.
+	if st := s.peerStreams[replica]; st == nil || st.active != streamSeq {
+		return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
+	}
+	delete(s.peers, replica)
+	for key, byEndpoint := range s.received {
+		for endpointID := range byEndpoint {
+			s.applyDeletesLocked(key, replica, byEndpoint, []string{endpointID})
+		}
+	}
+	return nil
 }
 
 func (s *P2PSyncer) applySnapshotV2(
@@ -333,14 +352,22 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 	s.resendAll()
 	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String(), "protocol", protocolVersionV2)
 	defer func() { link.downSince.Store(time.Now().UnixNano()) }()
+sendLoop:
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-ended:
 			return fmt.Errorf("v2 stream ended: %w", err)
+		case <-s.leaving:
+			break sendLoop
 		case frame := <-q.ch:
 			q.bytes.Add(-int64(len(frame)))
+			select {
+			case <-s.leaving:
+				break sendLoop
+			default:
+			}
 			if int64(len(frame)) > negotiated {
 				continue
 			}
@@ -349,6 +376,19 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 			}
 		}
 	}
+	// The stream's only writer bypasses the bounded data queue. Half-close
+	// so peers that ignore Leaving also finish the RPC. Send alone does not
+	// guarantee delivery before the serving context is canceled.
+	if err := stream.Send(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Leaving{Leaving: &v2pb.Leaving{}}}); err != nil {
+		return err
+	}
+	if err := stream.CloseSend(); err != nil {
+		return err
+	}
+	if err := <-ended; !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 // linkProtocols inspects active link protocols and returns the minimum
