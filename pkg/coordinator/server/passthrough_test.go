@@ -791,18 +791,21 @@ func (f passthroughRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, er
 }
 
 func TestPassthrough_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
-	gw := gateway.NewWithRoundTripper(passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+	transport := passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     make(http.Header),
 			Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
 			Request:    r,
 		}, nil
-	}), "http://gw")
-	srv, err := New(config.ServerConfig{}, pipeline.New(nil), gw)
+	})
+	gwURL, err := url.Parse("http://gw")
 	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	get := func() {
-		rec := doPassthrough(t, srv, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		rec := httptest.NewRecorder()
+		proxy := newPassthroughProxy(logr.Discard(), gwURL, transport, "req-1", http.MethodGet, "/v1/models", false)
+		proxy.ServeHTTP(rec, req)
 		require.Equal(t, `{"data":[]}`, rec.Body.String())
 	}
 	// Warm the pool before measuring.
