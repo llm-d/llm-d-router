@@ -110,7 +110,7 @@ A non-disaggregated request follows the same steps with one phase. Section 6 sho
 
 Six facts about the code base make the design possible. Each fact has a detail section.
 
-1. **The decision layer does not depend on Envoy.** Scheduling, flow control, the datalayer, and the plugins import no Envoy package. Envoy types live only in the five `ext_proc` transport packages (`cmd/epp`, `cmd/epp/runner`, `pkg/common/envoy`, `pkg/epp/handlers`, and `pkg/epp/server`). Phase 1 extracted `pkg/epp/engine` without changing decision logic (Section 4).
+1. **The decision layer does not depend on Envoy.** Scheduling, flow control, the datalayer, and the plugins import no Envoy package. Envoy types live only in the four `ext_proc` transport packages (`cmd/epp/runner`, `pkg/common/envoy`, `pkg/epp/handlers`, and `pkg/epp/server`). Phase 1 extracted `pkg/epp/engine` without changing decision logic (Section 4).
 2. **An HTTP client call produces the same events as `ext_proc`.** Envoy sends EPP the request before it selects an upstream, and the response after. An `http.RoundTripper` sees the same moments in the same order. Both adapters therefore drive the same `Session` (Sections 5.2 and 5.3).
 3. **All Coordinator worker calls pass through one client.** Every worker-pool step (`conditional-decode`, `encode`, `prefill`, `decode`) and the passthrough route send through `gateway.Client`. The HTTP `render` step keeps its own direct client to a render Service. Under [PR #3992](https://github.com/llm-d/llm-d-router/pull/3992), a pod-local `Loopback` sidecar replaces that Service. A new transport in `gateway.Client` routes every worker call through the engine, and no step changes (Section 4.5).
 4. **Plugins see the same inputs from both adapters.** Plugins read pseudo-headers and two metadata keys that Envoy supplies. The `Session` supplies the same values, so `pkg/epp/framework/interface/**` and the plugins do not change (Section 4.3).
@@ -191,7 +191,7 @@ Section 11 lists the open items. All of them belong to Phase 4. A parallel Activ
 
 ## 4. Pre-Phase-1 Coupling Audit
 
-Phase 1 ([#5196](https://github.com/llm-d/llm-d-router/issues/5196)) resolved the transport coupling below on `upstream/main` and reduced Envoy-dependent packages from 28 to 5 `ext_proc` transport packages. This section records the baseline coupling that motivated the extraction.
+Phase 1 ([#5196](https://github.com/llm-d/llm-d-router/issues/5196)) resolved the transport coupling below on `upstream/main` and reduced Envoy-dependent packages from 28 to 5: the four `ext_proc` transport packages, and `cmd/epp`, which imports `cmd/epp/runner`. This section records the baseline coupling that motivated the extraction.
 
 The scheduling, flow-control, datalayer, and plugin packages in `pkg/epp` contain no Envoy imports. Before Phase 1, coupling to `ext_proc` and a standalone process model lived in five areas.
 
@@ -272,7 +272,8 @@ type Config struct {
 	// Configuration source.
 	ConfigFile               string
 	ConfigText               string
-	WatchConfigFile          bool // reload scheduling profiles when ConfigFile changes
+	WatchConfigFile          bool   // reload scheduling profiles when ConfigFile changes
+	StartupConfigRevision    string // expected ConfigFile revision at startup (for example from EPP_STARTUP_CONFIG_REVISION)
 	ObjectivesFile           string
 	FeatureGates             []string
 	AllowExperimentalPlugins bool
@@ -294,12 +295,14 @@ type Config struct {
 	PluginStateStalenessThreshold    time.Duration
 
 	// Request handling.
-	MaxRequestBodySize         int
-	RequestBodyMemoryLimit     int64
-	EmitEndpointScores         bool
-	EnableToolCallingTelemetry bool
-	TraceBaggageKeys           []string
-	FairnessIDMetricLabelLimit int
+	MaxRequestBodySize              int
+	RequestBodyMemoryLimit          int64
+	EmitEndpointScores              bool
+	EnableToolCallingTelemetry      bool
+	TraceBaggageKeys                []string
+	EnableRequestIDResponseHeader   bool
+	EnableTraceparentResponseHeader bool
+	FairnessIDMetricLabelLimit      int
 }
 
 func DefaultConfig() Config
@@ -339,14 +342,14 @@ func (e *Engine) RequestBodyBudget() *RequestBodyBudget
 func (e *Engine) NewSession(ctx context.Context) *Session
 ```
 
-Phase 1 assigns every field of `runserver.Options` and every duty of `ExtProcServerRunner` to one owner:
+Phase 1 assigns every exported field of `runserver.Options` and every duty of `ExtProcServerRunner` to one owner:
 
 | Owner | Fields and duties |
 |---|---|
-| `engine.Config` | Configuration source: `ConfigFile`, `ConfigText`, `WatchConfigFile`, `FeatureGates`, `AllowExperimentalPlugins`, `ObjectivesFile`. Pool: `PoolGroup`, `PoolNamespace`, `PoolName`, `PodName`, `EndpointSelector`, `EndpointTargetPorts`, `DataParallelStartRankLabel`, `DisableEndpointSubsetFilter`. Datalayer: `RefreshMetricsInterval`, `RefreshPrometheusMetricsInterval`, `MetricsStalenessThreshold`, `PluginStateStalenessThreshold`. Request handling: `MaxRequestBodySize`, `RequestBodyMemoryLimit`, `EmitEndpointScores`, `EnableToolCallingTelemetry`, `TraceBaggageKeys`, `FairnessIDMetricLabelLimit`. |
+| `engine.Config` | Configuration source: `ConfigFile`, `ConfigText`, `WatchConfigFile`, `StartupConfigRevision`, `FeatureGates`, `AllowExperimentalPlugins`, `ObjectivesFile`. Pool: `PoolGroup`, `PoolNamespace`, `PoolName`, `PodName`, `EndpointSelector`, `EndpointTargetPorts`, `DataParallelStartRankLabel`, `DisableEndpointSubsetFilter`. Datalayer: `RefreshMetricsInterval`, `RefreshPrometheusMetricsInterval`, `MetricsStalenessThreshold`, `PluginStateStalenessThreshold`. Request handling: `MaxRequestBodySize`, `RequestBodyMemoryLimit`, `EmitEndpointScores`, `EnableToolCallingTelemetry`, `TraceBaggageKeys`, `EnableRequestIDResponseHeader`, `EnableTraceparentResponseHeader`, `FairnessIDMetricLabelLimit`. |
 | Engine duties | The `InferenceObjective` and `InferenceModelRewrite` reconcilers (`SetupWithManager`). The pool gauges (`StartMetricsLogger`). Shared request-body size and budget checks (`CheckRequestBodyHeaderLimits`, `CheckRequestBodySize`, `ReserveRequestBodyChunk`). |
 | `cmd/epp` only | The `ext_proc` server: `GRPCPort`, `GRPCMaxRecvMsgSize`, `GRPCMaxSendMsgSize`, `GRPCMaxRecvMsgSizeStr`, `GRPCMaxSendMsgSizeStr`, `RequestBodyTimeout`, `EnableGRPCStreamMetrics`. CLI size strings and deprecated flags: `MaxRequestBodySizeStr`, `RequestBodyMemoryLimitStr`, and the five deprecated metric-name flags. The gRPC health server: `GRPCHealthPort`, `HealthChecking`. Leader election: `EnableLeaderElection`, `LeaseName`, `LeaseDuration`, `RenewDeadline`, `RetryPeriod`. |
-| Each binary | The manager and `DrainTimeout`. Listener TLS: `SecureServing`, `CertPath`, `EnableCertReload`, `ClientCAFile`, `TLSMinVersion`, `TLSCipherSuites`. The metrics and admin server: `MetricsPort`, `MetricsBindAddress`, `MetricsEndpointAuth`, `MetricsClientCAFile`, `MetricsCertDir`, `EnablePprof`, `EnableEndpointsAPI`. Scheduling decision history: `SchedulingDecisionsHistory` and `SchedulingDecisionsTopEndpoints` (each binary creates `decisionhistory.NewRecorder` and passes `engine.WithDecisionRecorder` to serve `/debug/scheduling/recent`). Process setup: `LoggingOptions`, `Tracing`, `ValidateConfig`, reading `POD_NAME` and `NAMESPACE` into config. |
+| Each binary | The manager and `DrainTimeout`. Listener TLS: `SecureServing`, `CertPath`, `EnableCertReload`, `ClientCAFile`, `TLSMinVersion`, `TLSCipherSuites`. The metrics and admin server: `MetricsPort`, `MetricsBindAddress`, `MetricsEndpointAuth`, `MetricsClientCAFile`, `MetricsCertDir`, `EnablePprof`, `EnableEndpointsAPI`. Scheduling decision history: `SchedulingDecisionsHistory` and `SchedulingDecisionsTopEndpoints` (each binary creates `decisionhistory.NewRecorder` and passes `engine.WithDecisionRecorder` to serve `/debug/scheduling/recent`). Process setup: `LoggingOptions`, `Tracing`, `ValidateConfig`, reading `POD_NAME`, `NAMESPACE`, and `EPP_STARTUP_CONFIG_REVISION` into config. |
 
 The binary owns the controller manager, the leader lease, and all listeners. With Kubernetes discovery, the binary builds `controller.ControllerConfig` once and passes it to `controller.NewDefaultManager` and `SetupWithManager`. `NewDefaultManager` keeps the Pod cache scope. `SetupWithManager` registers the reconcilers, the notification sources, and peer discovery into that manager. File discovery needs no manager, and the binary skips that call.
 
@@ -681,7 +684,7 @@ In remote-gateway mode, `gateway.Client` opens connections to one gateway host. 
 
 - **Active-Active replica model:** `cmd/router` runs EPP in the documented Active-Active mode (`router.epp.haMode: all-active` in the EPP charts). Every replica serves traffic behind an L4 or L7 load balancer, and leader election is off.
 - **Scaling couples both components:** Each `cmd/router` replica adds one Coordinator and one engine. Each engine polls every endpoint for metrics, every 50 ms by default, and runs a flow controller of its own. A deployment that must scale the Coordinator and EPP separately stays on the Envoy topology.
-- **Cost of each replica:** For `R` replicas and `E` endpoints, the pool sees `20 x R x E` metric polls each second at the default interval. Track 4 ([#5569](https://github.com/llm-d/llm-d-router/issues/5569)) shards metrics scraping across replicas to move pool scrape load from `O(R x E)` to `O(E)`. For backend traffic, each replica holds up to `min(max_idle_conns, max_idle_conns_per_host x E)` idle HTTP/1.1 sockets (`1,000` by default) and one multiplexed connection per pod over `h2c` or HTTP/2. Raise `max_idle_conns` and the pod file-descriptor limit when pools have hundreds of HTTP/1.1 pods. With `kv-events-source`, the pool also sees `R x E` subscriptions, and `p2p-syncer` holds `R x (R - 1)` links. The replicas together queue up to `R` times each flow-control limit. The replica count follows Coordinator load, so size these costs for the peak count.
+- **Cost of each replica:** For `R` replicas and `E` endpoints, the pool sees `20 x R x E` metric polls each second at the default interval. Track 4 ([#5569](https://github.com/llm-d/llm-d-router/issues/5569)) shards metrics scraping across replicas to move pool scrape load from `O(R x E)` to `O(E)`. For backend traffic, each replica holds up to `min(max_idle_conns, max_idle_conns_per_host x E)` idle HTTP/1.1 sockets and one multiplexed connection per pod over `h2c` or HTTP/2. With the defaults, the socket limit is `1,000` for 10 or more pods, and `100 x E` for a smaller pool. Raise `max_idle_conns` and the pod file-descriptor limit when pools have hundreds of HTTP/1.1 pods. With `kv-events-source`, the pool also sees `R x E` subscriptions, and `p2p-syncer` holds `R x (R - 1)` links. The replicas together queue up to `R` times each flow-control limit. The replica count follows Coordinator load, so size these costs for the peak count.
 - **Shared state with no external store:** Cross-replica sync is off by default, as in the EPP charts. For several replicas, `p2p-syncer` with `k8s-peer-discovery` shares in-flight load and approximate prefix state directly between the replicas. `redis-syncer` is the alternative with an external store. Peer discovery needs Kubernetes discovery, because `k8s-peer-discovery` is the only `PeerDiscovery` plugin. With file discovery, `cmd/router` rejects a syncer that needs peers at startup.
 - **Requirements of `p2p-syncer`:** The plugin has Alpha stability and needs `AllowExperimentalPlugins`. Each replica listens on one TCP port for peer state, and one replica holds state from at most 64 peers. The link has no encryption and no authentication, so a NetworkPolicy must limit that port to `cmd/router` pods. The `cmd/router` pods must run in the pool namespace, because `k8s-peer-discovery` reads the Pod cache of that namespace. A parallel Active-Active workstream ([RFC #1946](https://github.com/llm-d/llm-d-router/issues/1946)) tracks TLS, wire scaling, metrics, Beta graduation, and unsynced plugins.
 - **Revision coordination:** `p2p-syncer` does not support `GetOrSet`, and EPP fails at startup when `disaggregatedset-rollout-screener` requires it. In `cmd/router`, all worker calls of one request reach one engine, so a local decision is sufficient. The proposal adds a parameter to the screener, for example `revisionGating.localCoordination`. With that parameter, the screener keeps revision decisions in its local store while a syncer is active, and `RequiresCoordination` returns false. The `cmd/router` chart sets the parameter. The parameter is not correct for EPP behind Envoy with several replicas, and the plugin README must state that condition.
