@@ -38,8 +38,9 @@ import (
 )
 
 const (
-	defaultEvictionTTL           = time.Hour
-	defaultEvictionSweepInterval = 5 * time.Minute
+	defaultEvictionTTL            = time.Hour
+	defaultEvictionSweepInterval  = 5 * time.Minute
+	defaultSummaryRefreshInterval = time.Second
 	// defaultMaxSessions holds about 65 MiB of session state when every
 	// identity is defaultMaxIdentityBytes long.
 	defaultMaxSessions = 100000
@@ -67,12 +68,26 @@ type Parameters struct {
 	// approx-prefix-cache-producer; set it to a precise-prefix-cache-producer
 	// instance name to capture precise block hashes instead.
 	PrefixProducerName string `json:"prefixProducerName,omitempty"`
+	// SummaryRefreshSeconds is how often per-endpoint EndpointSessionSummary
+	// rollups are refreshed off the dispatch goroutine. Zero disables the
+	// background refresh ticker.
+	SummaryRefreshSeconds float64 `json:"summaryRefreshSeconds,omitempty"`
 }
 
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
 // disables eviction.
 func (p Parameters) evictionDurations() (ttl, sweep time.Duration, err error) {
 	return duration.TTLAndSweep("evictionTtlSeconds", p.EvictionTTLSeconds, "evictionSweepSeconds", p.EvictionSweepSeconds)
+}
+
+func (p Parameters) summaryRefreshDuration() (time.Duration, error) {
+	if p.SummaryRefreshSeconds == 0 {
+		return 0, nil
+	}
+	if p.SummaryRefreshSeconds < 0 {
+		return 0, fmt.Errorf("summaryRefreshSeconds must be >= 0, got %v", p.SummaryRefreshSeconds)
+	}
+	return duration.FromSeconds("summaryRefreshSeconds", p.SummaryRefreshSeconds)
 }
 
 // validate checks the parameters other than the eviction durations, which
@@ -97,6 +112,7 @@ var (
 	_ fwkplugin.ConsumerPlugin          = &Producer{}
 	_ fwkdl.Registrant                  = &Producer{}
 	_ fwkdl.EndpointExtractor           = (*Producer)(nil)
+	_ SessionReader                     = (*Producer)(nil)
 )
 
 // Producer tracks session history within one EPP instance.
@@ -104,22 +120,26 @@ type Producer struct {
 	typedName          fwkplugin.TypedName
 	dk                 fwkplugin.DataKey
 	endpointSessionsDK fwkplugin.DataKey
+	endpointSummaryDK  fwkplugin.DataKey
 	promptHashesDK     fwkplugin.DataKey
 
+	handle   fwkplugin.Handle
 	registry SessionStateRegistry
 
-	evictionTTL           time.Duration
-	evictionSweepInterval time.Duration
-	maxIdentityBytes      int
+	evictionTTL            time.Duration
+	evictionSweepInterval  time.Duration
+	summaryRefreshInterval time.Duration
+	maxIdentityBytes       int
 }
 
 // Factory builds a session-state producer.
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	params := Parameters{
-		EvictionTTLSeconds:   defaultEvictionTTL.Seconds(),
-		EvictionSweepSeconds: defaultEvictionSweepInterval.Seconds(),
-		MaxSessions:          defaultMaxSessions,
-		MaxIdentityBytes:     defaultMaxIdentityBytes,
+		EvictionTTLSeconds:    defaultEvictionTTL.Seconds(),
+		EvictionSweepSeconds:  defaultEvictionSweepInterval.Seconds(),
+		SummaryRefreshSeconds: defaultSummaryRefreshInterval.Seconds(),
+		MaxSessions:           defaultMaxSessions,
+		MaxIdentityBytes:      defaultMaxIdentityBytes,
 	}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
@@ -130,22 +150,34 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
 	}
+	summaryRefresh, err := params.summaryRefreshDuration()
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
+	}
 	if err := params.validate(); err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", SessionStateProducerType, name, err)
 	}
 
 	p := &Producer{
-		typedName:             fwkplugin.TypedName{Type: SessionStateProducerType, Name: name},
-		dk:                    SessionStateDataKey.WithNonEmptyProducerName(name),
-		endpointSessionsDK:    EndpointSessionsDataKey.WithNonEmptyProducerName(name),
-		promptHashesDK:        attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName(params.PrefixProducerName),
-		evictionTTL:           ttl,
-		evictionSweepInterval: sweep,
-		maxIdentityBytes:      params.MaxIdentityBytes,
+		typedName:              fwkplugin.TypedName{Type: SessionStateProducerType, Name: name},
+		dk:                     SessionStateDataKey.WithNonEmptyProducerName(name),
+		endpointSessionsDK:     EndpointSessionsDataKey.WithNonEmptyProducerName(name),
+		endpointSummaryDK:      EndpointSessionSummaryDataKey.WithNonEmptyProducerName(name),
+		promptHashesDK:         attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName(params.PrefixProducerName),
+		handle:                 handle,
+		evictionTTL:            ttl,
+		evictionSweepInterval:  sweep,
+		summaryRefreshInterval: summaryRefresh,
+		maxIdentityBytes:       params.MaxIdentityBytes,
 	}
 	p.registry.maxSessions = params.MaxSessions
-	if handle != nil && p.evictionTTL > 0 {
-		go p.runEviction(handle.Context())
+	if handle != nil {
+		if p.evictionTTL > 0 {
+			go p.runEviction(handle.Context())
+		}
+		if p.summaryRefreshInterval > 0 {
+			go p.runSummaryRefresh(handle.Context())
+		}
 	}
 	return p, nil
 }
@@ -160,6 +192,7 @@ func (p *Producer) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{
 		p.dk:                 SessionState{},
 		p.endpointSessionsDK: EndpointSessions{},
+		p.endpointSummaryDK:  EndpointSessionSummary{},
 	}
 }
 
@@ -211,6 +244,9 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 		view := p.registry.RegisterEndpoint(id, event.Endpoint)
 		if attrs := event.Endpoint.GetAttributes(); attrs != nil {
 			attrs.Put(p.endpointSessionsDK, view)
+			if view.bucket != nil {
+				fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.endpointSummaryDK).Put(attrs, view.bucket.summaryDynamicAttribute())
+			}
 		}
 		log.FromContext(ctx).V(logging.DEBUG).Info("Attached session view attribute to endpoint", "key", p.endpointSessionsDK.String(), "endpoint", id)
 	}

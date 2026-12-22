@@ -108,6 +108,7 @@ type endpointBucket struct {
 	byID        sync.Map                  // sessionID -> *sessionRecord
 	totalTokens atomic.Int64
 	cached      atomic.Pointer[[]SessionState]
+	summary     atomic.Pointer[EndpointSessionSummary]
 	alive       atomic.Bool
 }
 
@@ -118,6 +119,21 @@ func newEndpointBucket(registry *SessionStateRegistry, id string) *endpointBucke
 	}
 	b.alive.Store(true)
 	return b
+}
+
+func (b *endpointBucket) summaryDynamicAttribute() *fwkdl.DynamicAttribute {
+	return &fwkdl.DynamicAttribute{
+		Get: func() fwkdl.Cloneable {
+			if b == nil || !b.alive.Load() {
+				return nil
+			}
+			snap := b.summary.Load()
+			if snap == nil {
+				return nil
+			}
+			return snap
+		},
+	}
 }
 
 func (b *endpointBucket) session(id string) (SessionState, bool) {
@@ -291,6 +307,54 @@ func (r *SessionStateRegistry) observe(identity, requestID string) observation {
 // session as seen at the current time.
 func (r *SessionStateRegistry) GetState(identity string) SessionState {
 	return r.observe(identity, "").state()
+}
+
+// Lookup returns a cloned snapshot of the session's SessionState without creating a
+// record or updating LastSeenAt.
+func (r *SessionStateRegistry) Lookup(identity string) (SessionState, bool) {
+	if identity == "" {
+		return SessionState{}, false
+	}
+	r.mu.Lock()
+	record, exists := r.sessions[identity]
+	if !exists {
+		r.mu.Unlock()
+		return SessionState{}, false
+	}
+	state := cloneSessionState(record.state)
+	firstSeenAt := record.firstSeenAt
+	r.mu.Unlock()
+	state.Duration = max(time.Since(firstSeenAt), 0)
+	return state, true
+}
+
+// snapshotForSummary captures read-only copies of all tracked session states
+// and the active endpoint buckets under one brief lock so summary refresh runs
+// all prefix-cache peeks without holding r.mu.
+func (r *SessionStateRegistry) snapshotForSummary() ([]SessionState, map[string]*endpointBucket) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.byEndpoint) == 0 {
+		return nil, nil
+	}
+	buckets := make(map[string]*endpointBucket, len(r.byEndpoint))
+	for id, bucket := range r.byEndpoint {
+		if bucket != nil && bucket.alive.Load() {
+			buckets[id] = bucket
+		}
+	}
+	if len(buckets) == 0 {
+		return nil, nil
+	}
+	// record.state slices (PromptBlockHashes.Hashes, VisitedEndpoints,
+	// InFlightRequestIDs) are replaced rather than mutated in place, so value
+	// copies of record.state are safe to read after unlocking.
+	sessions := make([]SessionState, 0, len(r.sessions))
+	for _, record := range r.sessions {
+		sessions = append(sessions, record.state)
+	}
+	return sessions, buckets
 }
 
 // RecordDispatch records one request dispatched for the session, binds or moves
@@ -472,6 +536,7 @@ func (r *SessionStateRegistry) removeEndpointLocked(endpoint string) {
 	bucket := r.byEndpoint[endpoint]
 	if bucket != nil {
 		bucket.alive.Store(false)
+		bucket.summary.Store(nil)
 		delete(r.byEndpoint, endpoint)
 		for identity, record := range bucket.records {
 			record.state.Endpoint = ""
@@ -689,6 +754,7 @@ func (r *SessionStateRegistry) syncRecordLocked(identity string, record *session
 		old.cached.Store(nil)
 		if len(old.records) == 0 && (r.registeredEndpoints == nil || r.registeredEndpoints[old.id] == nil) && r.byEndpoint[old.id] == old {
 			old.alive.Store(false)
+			old.summary.Store(nil)
 			delete(r.byEndpoint, old.id)
 		}
 		record.bucket = nil

@@ -102,8 +102,14 @@ func TestFactoryAndProduces(t *testing.T) {
 	require.True(t, ok)
 	assert.IsType(t, EndpointSessions{}, producedEndpoint)
 
+	expectedSummaryKey := EndpointSessionSummaryDataKey.WithNonEmptyProducerName(SessionStateProducerType)
+	producedSummary, ok := producedMap[expectedSummaryKey]
+	require.True(t, ok)
+	assert.IsType(t, EndpointSessionSummary{}, producedSummary)
+
 	assert.Equal(t, defaultEvictionTTL, producer.evictionTTL)
 	assert.Equal(t, defaultEvictionSweepInterval, producer.evictionSweepInterval)
+	assert.Equal(t, defaultSummaryRefreshInterval, producer.summaryRefreshInterval)
 	assert.Equal(t, defaultMaxSessions, producer.registry.maxSessions)
 	assert.Equal(t, defaultMaxIdentityBytes, producer.maxIdentityBytes)
 

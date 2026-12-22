@@ -20,6 +20,8 @@ import (
 	"slices"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -40,6 +42,11 @@ var (
 	// endpoint published on each endpoint attribute map. The default producer is
 	// the session-state-producer.
 	EndpointSessionsDataKey = plugin.NewDataKey("EndpointSessionsDataKey", SessionStateProducerType)
+
+	// EndpointSessionSummaryDataKey identifies the periodically refreshed,
+	// block-deduplicated session rollup published on each endpoint attribute map
+	// as a DynamicAttribute. The default producer is the session-state-producer.
+	EndpointSessionSummaryDataKey = plugin.NewDataKey("EndpointSessionSummaryDataKey", SessionStateProducerType)
 )
 
 // LifecycleStatus describes the lifecycle phase of a session derived from
@@ -198,6 +205,36 @@ func ReadSessionState(r *fwksched.InferenceRequest) (SessionState, bool) {
 	return fwksched.ReadRequestAttribute[SessionState](r, SessionStateDataKey)
 }
 
+// EndpointSessionSummary is a precomputed, block-deduplicated per-endpoint
+// rollup of session KV residency broken down by lifecycle status. It is
+// refreshed off the dispatch goroutine and published as a DynamicAttribute so
+// fairness pickers read it in O(1) without scanning sessions.
+type EndpointSessionSummary struct {
+	Sessions       sets.Set[string]
+	ActingTokens   int64
+	IdleTokens     int64
+	ArchivedTokens int64
+	RefreshedAt    time.Time
+}
+
+// Clone implements datalayer.Cloneable.
+func (s *EndpointSessionSummary) Clone() fwkdl.Cloneable {
+	if s == nil {
+		return nil
+	}
+	var sessions sets.Set[string]
+	if len(s.Sessions) > 0 {
+		sessions = s.Sessions.Clone()
+	}
+	return &EndpointSessionSummary{
+		Sessions:       sessions,
+		ActingTokens:   s.ActingTokens,
+		IdleTokens:     s.IdleTokens,
+		ArchivedTokens: s.ArchivedTokens,
+		RefreshedAt:    s.RefreshedAt,
+	}
+}
+
 // PeekEndpointSessions returns the read-only EndpointSessions view published by
 // the default producer on ep without cloning, or the zero value and false if absent.
 func PeekEndpointSessions(ep fwkdl.Endpoint) (EndpointSessions, bool) {
@@ -222,4 +259,43 @@ func PeekEndpointSessions(ep fwkdl.Endpoint) (EndpointSessions, bool) {
 	}
 	view, ok := raw.(EndpointSessions)
 	return view, ok
+}
+
+// PeekEndpointSessionSummary returns the latest EndpointSessionSummary snapshot
+// published by the default producer on ep without cloning, or (nil, false)
+// before the first refresh or after endpoint removal. Callers must not mutate
+// the returned summary or its Sessions set.
+func PeekEndpointSessionSummary(ep fwkdl.Endpoint) (*EndpointSessionSummary, bool) {
+	return PeekEndpointSessionSummaryForKey(ep, EndpointSessionSummaryDataKey)
+}
+
+// PeekEndpointSessionSummaryForKey returns the latest EndpointSessionSummary
+// snapshot published under key on ep without cloning, or (nil, false) before
+// the first refresh or after endpoint removal. Callers must not mutate the
+// returned summary or its Sessions set.
+func PeekEndpointSessionSummaryForKey(ep fwkdl.Endpoint, key plugin.DataKey) (*EndpointSessionSummary, bool) {
+	if ep == nil {
+		return nil, false
+	}
+	attrs := ep.GetAttributes()
+	if attrs == nil {
+		return nil, false
+	}
+	var (
+		raw fwkdl.Cloneable
+		ok  bool
+	)
+	if peeker, isPeeker := attrs.(attributePeeker); isPeeker {
+		raw, ok = peeker.Peek(key)
+	} else {
+		raw, ok = attrs.Get(key)
+	}
+	if !ok {
+		return nil, false
+	}
+	summary, ok := raw.(*EndpointSessionSummary)
+	if !ok || summary == nil {
+		return nil, false
+	}
+	return summary, true
 }
