@@ -190,6 +190,10 @@ spec:
       protocol: TCP
       port: {{ $port }}
       targetPort: {{ $port }}
+      {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" }}
+      # gRPC calls need HTTP/2 from the Gateway. The coordinator serves it in plaintext.
+      appProtocol: kubernetes.io/h2c
+      {{- end }}
     {{- if gt $metricsPort 0 }}
     - name: metrics
       protocol: TCP

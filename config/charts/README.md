@@ -819,7 +819,7 @@ Settings for managing the `InferencePool` Kubernetes resource and optional `Infe
 | **Parameter Name** | **Description** | **Default** |
 | :--- | :--- | :--- |
 | `router.inferencePool.create` | Whether to create the `InferencePool` resource. Set to `false` in standalone mode for Service-backed routing. | `true` |
-| `router.inferencePool.failureMode` | EPP failure mode when external processing fails (configured on the pool). Options: `[FailOpen, FailClosed]`. | `FailOpen` |
+| `router.inferencePool.failureMode` | EPP failure mode when external processing fails (configured on the pool). Options: `[FailOpen, FailClose]`. | `FailOpen` |
 | `router.inferenceObjectives` | List of names and priorities to create optional `InferenceObjective` resources. | `[]` |
 
 #### Complete InferencePool & InferenceObjectives Example
@@ -829,8 +829,8 @@ router:
   inferencePool:
     # Enable or disable InferencePool resource creation (false in standalone service-backed mode)
     create: true
-    # If EPP fails to process the request, route anyway (FailOpen) or fail the request (FailClosed)
-    failureMode: FailClosed
+    # If EPP fails to process the request, route anyway (FailOpen) or fail the request (FailClose)
+    failureMode: FailClose
   
   # Optional: Define InferenceObjective(s) for this InferencePool
   inferenceObjectives:
@@ -1233,7 +1233,7 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
 | `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8081` |
 | `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
-| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart, `false` in the gateway chart |
+| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart; `false` in the gateway chart, which rejects `true` |
 | `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
 | `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config requires `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
 | `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
@@ -1294,8 +1294,9 @@ router:
 In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys the coordinator behind the Gateway. The coordinator objects, the roles, the EPP config and the caller authentication are the same as in the standalone chart. These parts differ:
 
 - `router.coordinator.config.gateway.address` is required. It is the address of the Gateway, to which the coordinator sends its calls.
-- `router.inferencePool.failureMode` must be `FailClose`: a call that skipped EPP would reach a model server without its scheduling profile.
-- `router.coordinator.secureServing` defaults to `false`, because a Gateway needs a policy of its provider to use an HTTPS Service as a backend.
+- `router.inferencePool.failureMode` must be `FailClose`: a call that skipped EPP would reach a model server without its scheduling profile. With `router.inferencePool.create: false`, the chart cannot check this: set `FailClose` on the `InferencePool` that you create.
+- `router.coordinator.secureServing` must be `false`, the default of this chart: a Gateway cannot verify the self-signed certificate of the coordinator. The port of the coordinator Service has `appProtocol: kubernetes.io/h2c`, because gRPC calls need HTTP/2.
+- Caller authentication is required, and the chart rejects `trustCaller`: clients and the coordinator share the listener of the Gateway.
 - The `<release>-coordinator` Service has a cluster IP.
 - `router.proxy`, `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
 
@@ -1304,11 +1305,13 @@ With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all 
 | `HTTPRoute` | Requests | Backend |
 | :--- | :--- | :--- |
 | `<release>` | Client requests. | The `<release>-coordinator` Service |
-| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step. | The `InferencePool` of the release |
+| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release |
 
 Without `httpRoute.create`, create equal routes. A call whose profile has no route matches the client route and goes back to the coordinator.
 
-A client that sets the `x-llm-d-epp-profile` header reaches the EPP without the coordinator. `router.callerAuth.secretName` protects the body fields that the coordinator writes. Use `trustCaller` only when a control in front of the Gateway keeps clients from setting the header.
+In the two charts, an `omni-stage` step adds its path, `/v1/run`, to the built-in EPP config and to the generated routes. With a custom EPP config, add the path to `requestHandler.httpAllowedPaths`.
+
+A client that sets the `x-llm-d-epp-profile` header reaches the EPP without the coordinator. `router.callerAuth.secretName` protects the body fields that the coordinator writes.
 
 With `provider.name: gke`, the chart renders no `HealthCheckPolicy` and no `GCPBackendPolicy` for the coordinator Service. Create them: the coordinator serves its readiness at `/readyz` on `router.coordinator.port`.
 
@@ -1331,5 +1334,6 @@ router:
         address: http://inference-gateway-istio.my-namespace.svc.cluster.local
 httpRoute:
   create: true
-  inferenceGatewayName: inference-gateway
+provider:
+  name: istio   # Istio names the Service of a Gateway <gateway>-istio
 ```
