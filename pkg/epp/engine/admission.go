@@ -146,7 +146,9 @@ func deriveFlowControlMaxBytes(requestBodyMemoryLimit int64) uint64 {
 	if requestBodyMemoryLimit <= 0 {
 		return 0
 	}
-	return uint64(requestBodyMemoryLimit) / 2
+	// A limit of 1, which DefaultRequestBodyMemoryLimit returns for a tiny
+	// GOMEMLIMIT, would halve to 0 and leave maxBytes unlimited.
+	return max(uint64(requestBodyMemoryLimit)/2, 1)
 }
 
 // ensureEvictionPlugins registers the default eviction policy plugins on handle
