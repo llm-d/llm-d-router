@@ -40,8 +40,8 @@ const (
 	protocolVersionV1 = "v1"
 	protocolVersionV2 = "v2"
 
-	// linkProtocolV1 is the zero value so peerLink values created without an
-	// explicit protocol default to v1.
+	// linkProtocolV1 and linkProtocolV2 also index P2PSyncer.lastSend; v1 is
+	// the zero value so peerLink values default to v1.
 	linkProtocolV1 int32 = 0
 	linkProtocolV2 int32 = 1
 
@@ -56,6 +56,7 @@ const (
 var (
 	errV2Unsupported    = errors.New("peer does not support p2p-syncer v2")
 	errHandshakeTimeout = errors.New("p2p-syncer: v2 handshake timed out")
+	errMissingHelloAck  = errors.New("p2p-syncer: first v2 response must be hello_ack")
 )
 
 func init() {
@@ -235,27 +236,19 @@ func (s *P2PSyncer) activateStreamPeer(replicaID, pod string, streamSeq uint64, 
 
 func (s *P2PSyncer) runPeerStream(ctx context.Context, link *peerLink) error {
 	if s.protocolVersion != protocolVersionV2 {
-		q := link.queue.Load()
-		if q == nil || q.protocol != linkProtocolV1 {
-			q = link.setProtocol(linkProtocolV1)
-		}
-		return s.stream(ctx, link, q)
+		return s.stream(ctx, link, link.ensureProtocol(linkProtocolV1))
 	}
-	q := link.queue.Load()
-	if q == nil || q.protocol != linkProtocolV2 {
-		q = link.setProtocol(linkProtocolV2)
-	}
-	err := s.streamV2(ctx, link, q)
+	err := s.streamV2(ctx, link)
 	if !errors.Is(err, errV2Unsupported) {
 		return err
 	}
 	link.v2FallbackLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer does not support v2, falling back to v1", "peer", link.id.String())
 	})
-	return s.stream(ctx, link, link.setProtocol(linkProtocolV1))
+	return s.stream(ctx, link, link.ensureProtocol(linkProtocolV1))
 }
 
-func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink, q *linkQueue) error {
+func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := v2pb.NewPeerSyncClient(link.conn).Sync(ctx,
@@ -319,7 +312,10 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink, q *linkQueue) 
 		}
 		ack = out.resp.GetHelloAck()
 	}
-	if ack == nil || !hasV2Capability(ack.GetCapabilities(), v2pb.Capability_CAPABILITY_SNAPSHOTS) {
+	if ack == nil {
+		return errMissingHelloAck
+	}
+	if !hasV2Capability(ack.GetCapabilities(), v2pb.Capability_CAPABILITY_SNAPSHOTS) {
 		return errV2Unsupported
 	}
 	negotiated := int64(ack.GetMaxFrameBytes())
@@ -330,6 +326,9 @@ func (s *P2PSyncer) streamV2(ctx context.Context, link *peerLink, q *linkQueue) 
 		negotiated = maxV2MessageBytes
 	}
 	link.v2MaxFrame.Store(negotiated)
+	// Switch from a prior v1 queue only after HelloAck succeeds, so a failed
+	// probe against a v1-only peer keeps queued deletes intact.
+	q := link.ensureProtocol(linkProtocolV2)
 	link.downSince.Store(0)
 	s.resendAll()
 	ctrl.LoggerFrom(s.ctx).Info("p2p-syncer: peer link connected", "peer", link.id.String(), "protocol", protocolVersionV2)
@@ -561,15 +560,35 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error
 }
 
 func (s *P2PSyncer) sendHeartbeat() {
+	s.sendHeartbeats(true, true)
+}
+
+func (s *P2PSyncer) sendHeartbeatsDue(now time.Time) {
+	dueV1 := now.Sub(time.Unix(0, s.lastSend[linkProtocolV1].Load())) >= s.refreshInterval
 	if s.protocolVersion != protocolVersionV2 {
-		_ = s.broadcast(heartbeatKey, envelope{})
+		if dueV1 {
+			_ = s.broadcast(heartbeatKey, envelope{})
+		}
+		return
+	}
+	dueV2 := now.Sub(time.Unix(0, s.lastSend[linkProtocolV2].Load())) >= s.refreshInterval
+	if dueV1 || dueV2 {
+		s.sendHeartbeats(dueV1, dueV2)
+	}
+}
+
+func (s *P2PSyncer) sendHeartbeats(sendV1, sendV2 bool) {
+	if s.protocolVersion != protocolVersionV2 {
+		if sendV1 {
+			_ = s.broadcast(heartbeatKey, envelope{})
+		}
 		return
 	}
 	hasV1, hasV2, _ := s.linkProtocols()
-	if hasV2 {
+	if sendV2 && hasV2 {
 		_ = s.marshalAndEnqueueV2(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Heartbeat{Heartbeat: &v2pb.Heartbeat{}}})
 	}
-	if hasV1 {
+	if sendV1 && hasV1 {
 		_ = s.broadcast(heartbeatKey, envelope{})
 	}
 }

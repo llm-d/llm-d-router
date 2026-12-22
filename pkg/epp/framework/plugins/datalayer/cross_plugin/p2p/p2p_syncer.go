@@ -177,8 +177,9 @@ type P2PSyncer struct {
 
 	cache sync.Map
 
-	// lastSend is the UnixNano time of the last message sent to peers.
-	lastSend atomic.Int64
+	// lastSend is the UnixNano time of the last message queued for each
+	// protocol, indexed by linkProtocolV1 (0) and linkProtocolV2 (1).
+	lastSend [2]atomic.Int64
 	// nextStreamSeq orders inbound peer streams; beginInboundStream increments it under recvMu.
 	nextStreamSeq atomic.Uint64
 
@@ -269,6 +270,13 @@ func (l *peerLink) setProtocol(protocol int32) *linkQueue {
 	q := newLinkQueue(protocol)
 	l.queue.Store(q)
 	return q
+}
+
+func (l *peerLink) ensureProtocol(protocol int32) *linkQueue {
+	if q := l.queue.Load(); q != nil && q.protocol == protocol {
+		return q
+	}
+	return l.setProtocol(protocol)
 }
 
 func (l *peerLink) protocol() int32 {
@@ -637,7 +645,7 @@ func (s *P2PSyncer) enqueue(msg []byte) {
 }
 
 func (s *P2PSyncer) enqueueProtocol(protocol int32, maxBytes int64, msg []byte) {
-	s.lastSend.Store(time.Now().UnixNano())
+	s.lastSend[protocol].Store(time.Now().UnixNano())
 	size := int64(len(msg))
 	for _, link := range *s.linkList.Load() {
 		q := link.queue.Load()
@@ -985,9 +993,7 @@ func (s *P2PSyncer) maintain() {
 			now := time.Now()
 			s.expire(now)
 			s.reconcileLinks(now)
-			if now.Sub(time.Unix(0, s.lastSend.Load())) >= s.refreshInterval {
-				s.sendHeartbeat()
-			}
+			s.sendHeartbeatsDue(now)
 		}
 	}
 }

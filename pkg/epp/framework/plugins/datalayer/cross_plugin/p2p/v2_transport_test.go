@@ -1059,3 +1059,257 @@ func TestFilterV1ValuesSkipsV2FailuresAndOversizedPayloads(t *testing.T) {
 	require.Len(t, v1Failures, 1)
 	require.ErrorIs(t, v1Failures["x/big"], errMessageTooLarge)
 }
+
+type reconnectV1Server struct {
+	v2pb.UnimplementedPeerSyncServer
+
+	mu            sync.Mutex
+	values        map[fwkdl.StateKey]map[string][]byte
+	v1Streams     atomic.Int64
+	v2Probes      atomic.Int64
+	dropFirstV1   chan struct{}
+	probeStarted  chan struct{}
+	releaseProbe  chan struct{}
+	probeSignaled sync.Once
+}
+
+func (r *reconnectV1Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if r.v2Probes.Add(1) == 2 {
+		r.probeSignaled.Do(func() { close(r.probeStarted) })
+		select {
+		case <-r.releaseProbe:
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
+	}
+	return status.Error(codes.Unimplemented, "v2 not supported")
+}
+
+func (r *reconnectV1Server) receiveV1(stream grpc.ServerStream) error {
+	isFirst := r.v1Streams.Add(1) == 1
+	msgCh := make(chan []byte, 8)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			var msg []byte
+			if err := stream.RecvMsg(&msg); err != nil {
+				errCh <- err
+				return
+			}
+			msgCh <- msg
+		}
+	}()
+	for {
+		var drop <-chan struct{}
+		if isFirst {
+			drop = r.dropFirstV1
+		}
+		select {
+		case <-drop:
+			return status.Error(codes.Unavailable, "simulated disconnect")
+		case <-errCh:
+			return nil
+		case msg := <-msgCh:
+			var env envelope
+			if err := gob.NewDecoder(bytes.NewReader(msg)).Decode(&env); err != nil {
+				continue
+			}
+			r.mu.Lock()
+			key := fwkdl.StateKey(env.Key)
+			if r.values[key] == nil {
+				r.values[key] = map[string][]byte{}
+			}
+			for endpointID, raw := range env.Values {
+				r.values[key][endpointID] = append([]byte(nil), raw...)
+			}
+			for _, endpointID := range env.Deleted {
+				delete(r.values[key], endpointID)
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *reconnectV1Server) has(endpointID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.values[testStateKey][endpointID]
+	return ok
+}
+
+func TestV2ReconnectToV1PreservesPendingDelete(t *testing.T) {
+	const (
+		deletedDuringBackoff = "x/deleted-backoff"
+		deletedDuringProbe   = "x/deleted-probe"
+		liveEndpoint         = "x/live"
+	)
+	peer := &reconnectV1Server{
+		values:       map[fwkdl.StateKey]map[string][]byte{},
+		dropFirstV1:  make(chan struct{}),
+		probeStarted: make(chan struct{}),
+		releaseProbe: make(chan struct{}),
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxV2MessageBytes))
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: serviceName,
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    publishStream.StreamName,
+			Handler:       func(_ any, stream grpc.ServerStream) error { return peer.receiveV1(stream) },
+			ClientStreams: true,
+		}},
+	}, peer)
+	v2pb.RegisterPeerSyncServer(srv, peer)
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(srv.Stop)
+
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	a.peers.set(peerOf("v1peer", listener.Addr().String()))
+	a.loads.set(deletedDuringBackoff, 7)
+	a.loads.set(deletedDuringProbe, 8)
+	require.Eventually(t, func() bool {
+		require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{deletedDuringBackoff, deletedDuringProbe}, time.Second))
+		l := a.link("v1peer")
+		return l != nil && l.protocol() == linkProtocolV1 && l.downSince.Load() == 0 &&
+			peer.has(deletedDuringBackoff) && peer.has(deletedDuringProbe)
+	}, eventually, tick)
+
+	// Drop the v1 stream and queue a Delete while backing off, before the next
+	// v2 probe runs.
+	close(peer.dropFirstV1)
+	require.Eventually(t, func() bool { return a.link("v1peer").downSince.Load() != 0 }, eventually, tick)
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, deletedDuringBackoff))
+
+	// Queue a second Delete while the v2 Hello probe is still in flight.
+	select {
+	case <-peer.probeStarted:
+	case <-time.After(eventually):
+		close(peer.releaseProbe)
+		t.Fatal("timed out waiting for second v2 probe")
+	}
+	require.NoError(t, a.syncer.Delete(t.Context(), testStateKey, deletedDuringProbe))
+	close(peer.releaseProbe)
+
+	a.loads.set(liveEndpoint, 5)
+	require.Eventually(t, func() bool {
+		require.Empty(t, a.syncer.SetBatch(t.Context(), a.loads.spec(), []string{liveEndpoint}, time.Second))
+		return peer.has(liveEndpoint)
+	}, eventually, tick)
+
+	require.Eventually(t, func() bool {
+		return !peer.has(deletedDuringBackoff) && !peer.has(deletedDuringProbe)
+	}, eventually, tick, "pending deletes must survive v2 probe and fallback to v1")
+	assert.Equal(t, linkProtocolV1, a.link("v1peer").protocol())
+}
+
+type missingAckV2Server struct {
+	v2pb.UnimplementedPeerSyncServer
+	v2Attempts atomic.Int64
+	v1Calls    atomic.Int64
+	inner      *v2Server
+}
+
+func (m *missingAckV2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]) error {
+	if m.v2Attempts.Add(1) == 1 {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		if err := stream.Send(&v2pb.SyncResponse{}); err != nil {
+			return err
+		}
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
+	return m.inner.Sync(stream)
+}
+
+func TestV2DoesNotDowngradeOnMissingHelloAck(t *testing.T) {
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	b.publish(t)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxV2MessageBytes))
+	missing := &missingAckV2Server{inner: &v2Server{syncer: b.syncer}}
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: serviceName,
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName: publishStream.StreamName,
+			Handler: func(_ any, stream grpc.ServerStream) error {
+				missing.v1Calls.Add(1)
+				return b.syncer.receive(stream)
+			},
+			ClientStreams: true,
+		}},
+	}, missing)
+	v2pb.RegisterPeerSyncServer(srv, missing)
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(srv.Stop)
+
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	a.peers.set(peerOf("b", listener.Addr().String()))
+	a.loads.set(testEndpointID, 9)
+	require.Eventually(t, func() bool {
+		a.publish(t)
+		return b.requests(testEndpointID) == 9
+	}, 5*time.Second, tick)
+
+	assert.GreaterOrEqual(t, missing.v2Attempts.Load(), int64(2), "v2 must retry after an empty SyncResponse")
+	assert.Zero(t, missing.v1Calls.Load(), "missing HelloAck must not downgrade to v1")
+	assert.Equal(t, linkProtocolV2, a.link("b").protocol())
+}
+
+func TestV2OversizedUpdatesDoNotSuppressV1Heartbeats(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	syncer := newP2PSyncer(ctx, "p2p", "a", "127.0.0.1:0", "", 30*time.Second, 100*time.Millisecond)
+	syncer.protocolVersion = protocolVersionV2
+	require.NoError(t, syncer.Start(ctx))
+	a := &replica{name: "a", syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
+	syncer.SetPeerSource(a.peers)
+
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	v1Peer := newV1OnlyPeer(t, "127.0.0.1:0")
+	a.peers.set(peerOf("b", b.address()), peerOf("v1peer", v1Peer.address()))
+	b.peers.set(peerOf("a", a.address()))
+
+	require.Eventually(t, func() bool {
+		lb := a.link("b")
+		lv1 := a.link("v1peer")
+		return lb != nil && lb.protocol() == linkProtocolV2 && lb.downSince.Load() == 0 &&
+			lv1 != nil && lv1.protocol() == linkProtocolV1 && lv1.downSince.Load() == 0 &&
+			v1Peer.count.Load() >= 1
+	}, eventually, tick)
+
+	const blobID = "x/v2-only"
+	payload := make([]byte, maxMessageBytes-64)
+	var seq byte
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey: "blob",
+		Read:     func(string) fwkdl.Cloneable { return &blob{Data: payload} },
+		Aggregate: func(values []any) any {
+			if len(values) == 0 {
+				return &blob{}
+			}
+			return values[0]
+		},
+	}
+	require.Empty(t, b.syncer.SetBatch(ctx, spec, []string{blobID}, time.Second))
+
+	beforeV1 := v1Peer.count.Load()
+	beforeV2Send := a.syncer.lastSend[linkProtocolV2].Load()
+	require.Eventually(t, func() bool {
+		seq++
+		payload[0] = seq
+		failures := a.syncer.SetBatch(ctx, spec, []string{blobID}, time.Second)
+		assert.ErrorIs(t, failures[blobID], errMessageTooLarge)
+		return v1Peer.count.Load() >= beforeV1+2
+	}, eventually, 20*time.Millisecond, "continuous v2-only updates must not suppress heartbeats to v1 peers")
+	assert.Greater(t, a.syncer.lastSend[linkProtocolV2].Load(), beforeV2Send)
+}
