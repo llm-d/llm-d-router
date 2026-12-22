@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/utils/clock"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
@@ -56,6 +57,7 @@ type FinalState struct {
 type FlowItem struct {
 	// --- Immutable fields during a single lifecycle ---
 
+	check              contracts.DispatchCheck
 	enqueueTime        time.Time
 	effectiveTTL       time.Duration
 	resumed            bool
@@ -69,6 +71,17 @@ type FlowItem struct {
 	span trace.Span
 
 	// --- Synchronized State ---
+
+	// A checked admission stays counted until finalization, which can race Add.
+	pendingChecks atomic.Pointer[atomic.Int64]
+
+	// Parallel lookups during Pick share one decision per band evaluation.
+	// checkMu also protects initialization of the immutable queue view.
+	checkMu     sync.Mutex
+	checkedStep uint64
+	allowed     bool
+	holdUntil   time.Time
+	pinnedView  pinnedQueueAccessor
 
 	// handle stores the types.QueueItemHandle atomically.
 	// Written by the Processor (SetHandle) when admitted.
@@ -107,6 +120,7 @@ func NewItem(
 		clk = clock.RealClock{}
 	}
 	return &FlowItem{
+		check:              contracts.DispatchCheckFrom(ctx),
 		enqueueTime:        enqueueTime,
 		effectiveTTL:       effectiveTTL,
 		resumed:            req != nil && req.Resumed(),
@@ -116,6 +130,28 @@ func NewItem(
 		clock:              clk,
 		span:               trace.SpanFromContext(ctx),
 		done:               make(chan *FinalState, 1),
+	}
+}
+
+// ClearDispatchHold permits a fresh check when a displaced item leads its queue again.
+func (fi *FlowItem) ClearDispatchHold() {
+	fi.checkMu.Lock()
+	fi.holdUntil = time.Time{}
+	fi.checkMu.Unlock()
+}
+
+func (fi *FlowItem) trackCheck(pending *atomic.Int64) {
+	pending.Add(1)
+	fi.pendingChecks.Store(pending)
+	// A cancellation or sweep may have finalized the item before publication.
+	if fi.FinalState() != nil {
+		fi.untrackCheck()
+	}
+}
+
+func (fi *FlowItem) untrackCheck() {
+	if pending := fi.pendingChecks.Swap(nil); pending != nil {
+		pending.Add(-1)
 	}
 }
 
@@ -179,6 +215,10 @@ func (fi *FlowItem) Finalize(cause error) {
 // It is idempotent.
 func (fi *FlowItem) FinalizeWithError(err error) {
 	fi.onceFinalize.Do(func() {
+		// Only the dispatch that wins against cancellation may commit the check.
+		if err == nil && fi.check != nil {
+			fi.check.Reserved(fi.originalRequest.ID())
+		}
 		fi.finalizeInternal(err)
 	})
 }
@@ -199,6 +239,9 @@ func (fi *FlowItem) finalizeInternal(err error) {
 
 	// Atomically store the pointer. This is the critical memory barrier that publishes the state safely.
 	fi.finalState.Store(finalState)
+	if fi.check != nil {
+		fi.untrackCheck()
+	}
 
 	duration := fi.clock.Since(fi.enqueueTime)
 	flowKey := fi.originalRequest.FlowKey()

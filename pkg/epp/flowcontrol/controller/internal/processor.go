@@ -104,6 +104,7 @@ type Processor struct {
 	registry             contracts.FlowRegistry
 	registryBackground   contracts.FlowRegistryBackground
 	saturationDetector   flowcontrol.SaturationDetector
+	poolSnapshotter      contracts.PoolLoadSnapshotter
 	burstDrain           bool
 	requiredStages       []string
 	endpointCandidates   contracts.EndpointCandidates
@@ -153,6 +154,16 @@ type Processor struct {
 	// loop reads it to pick the next dispatch timer interval; see idleDispatchInterval.
 	// Only accessed from the Run goroutine.
 	queued bool
+
+	// Cancellation and cleanup can finalize checked requests concurrently with admission.
+	pendingChecks atomic.Int64
+
+	eligibleBand  eligibleBandAccessor
+	stepFiltering bool
+	stepSeq       uint64
+	stepPool      []fwkdl.Endpoint
+	stepPoolSnap  any
+	stepCeiling   float64
 
 	// Run deletes a global utilization series only when its limit disappears.
 	globalRequestsRecorded bool
@@ -219,6 +230,8 @@ func NewProcessor(
 		reclamation:          reclamation,
 		drain:                newDrainEstimator(),
 	}
+	p.poolSnapshotter, _ = saturationDetector.(contracts.PoolLoadSnapshotter)
+	p.eligibleBand.init(p.allowItem)
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
 	p.regime.Store(&regimeSample{})
@@ -482,6 +495,11 @@ func (p *Processor) enqueue(item *FlowItem) {
 		return
 	}
 
+	var previous *FlowItem
+	if p.hasCheckedItems() {
+		previous, _ = flowQueue.Peek().(*FlowItem)
+	}
+
 	// --- Commitment Point ---
 	// The item is admitted. The ManagedQueue.Add implementation is responsible for calling item.SetHandle() atomically.
 	if err := managedQ.Add(item); err != nil {
@@ -492,6 +510,17 @@ func (p *Processor) enqueue(item *FlowItem) {
 		return
 	}
 	queued = true
+	// Custom queues may leave hold invalidation to the processor.
+	if previous != nil && flowQueue.Peek() != previous {
+		previous.ClearDispatchHold()
+	}
+	if item.check != nil {
+		item.trackCheck(&p.pendingChecks)
+		// Bound speculative preparation to one drain burst across the pool.
+		if prep, ok := item.check.(contracts.DispatchPreparer); ok && !regime.empty && stats.Global.Len < maxDispatchesPerTick {
+			prep.Prepare()
+		}
+	}
 	p.logger.V(logutil.TRACE).Info("Item enqueued.",
 		"flowKey", key, "requestID", req.ID())
 }
@@ -736,6 +765,10 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 	priorities := p.registry.AllOrderedPriorityLevels()
 	defer func() {
+		p.eligibleBand.bind(nil)
+		p.stepFiltering = false
+		p.stepPool = nil
+		p.stepPoolSnap = nil
 		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	}()
 	ceilings := p.ceilingsBuffer(len(priorities))
@@ -759,6 +792,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		Ceilings:   ceilings,
 	}, order)
 
+	filterEligible := p.hasCheckedItems()
 	for _, i := range order {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
@@ -774,20 +808,40 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			continue
 		}
 
-		item, err := p.selectItem(ctx, originalBand)
+		band := originalBand
+		if filterEligible {
+			if !p.stepFiltering {
+				p.stepPool = pool
+				if p.poolSnapshotter != nil {
+					p.stepPoolSnap = p.poolSnapshotter.BuildPoolLoadSnapshot(pool)
+				}
+				p.stepFiltering = true
+			}
+			// Each ceiling needs its own cache key. Zero marks an unchecked item.
+			p.stepSeq++
+			if p.stepSeq == 0 {
+				p.stepSeq = 1
+			}
+			p.stepCeiling = ceilings[i]
+			p.eligibleBand.bind(originalBand)
+			band = &p.eligibleBand
+		}
+		item, sweptPinned, err := p.selectItem(ctx, band)
 		if err != nil {
 			p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
 				"priority", priority)
 			continue // Continue to the next band to maximize work conservation.
 		}
+		if sweptPinned {
+			return dispatchStepProgressed
+		}
 		if item == nil {
 			continue
 		}
-
 		// --- Dispatch ---
-		req := item.OriginalRequest()
 		dispatched, err := p.dispatchItem(item)
 		if err != nil {
+			req := item.OriginalRequest()
 			p.logger.Error(err, "Failed to dispatch item, skipping priority band for this cycle",
 				"flowKey", req.FlowKey(), "requestID", req.ID())
 			continue // Continue to the next band to maximize work conservation.
@@ -887,31 +941,115 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 	return prefill, decode
 }
 
+func (p *Processor) hasCheckedItems() bool { return p.pendingChecks.Load() != 0 }
+
+// resolveFlowItem validates a policy's decorated view against the managed
+// queue. A sweep may have exposed a different request in the same flow.
+func (p *Processor) resolveFlowItem(item flowcontrol.QueueItemAccessor) (*FlowItem, bool) {
+	if fi, ok := item.(*FlowItem); ok {
+		return fi, fi != nil
+	}
+	if item == nil || p.registry == nil {
+		return nil, false
+	}
+	req := item.OriginalRequest()
+	if req == nil {
+		return nil, false
+	}
+	mq, err := p.registry.ManagedQueue(req.FlowKey())
+	if err != nil || mq == nil {
+		return nil, false
+	}
+	queue := mq.FlowQueueAccessor()
+	if queue == nil {
+		return nil, false
+	}
+	raw, ok := queue.Peek().(*FlowItem)
+	if !ok || raw == nil || !sameQueueItem(raw, item) {
+		return nil, false
+	}
+	return raw, true
+}
+
+func (p *Processor) allowItem(item flowcontrol.QueueItemAccessor) bool {
+	fi, ok := p.resolveFlowItem(item)
+	if !ok {
+		// Standalone scans can expose opaque pointer items. A filtered
+		// dispatch step must resolve every candidate to its original item.
+		return !p.stepFiltering && (!p.hasCheckedItems() || isPointer(item))
+	}
+	return p.allowFlowItem(fi)
+}
+
+// allowFlowItem lets dispatchItem clear finalized requests without waiting for
+// the next cleanup sweep, even when their checks would hold the flow.
+func (p *Processor) allowFlowItem(fi *FlowItem) bool {
+	if fi.check == nil {
+		return true
+	}
+	if fi.FinalState() != nil {
+		return true
+	}
+	fi.checkMu.Lock()
+	defer fi.checkMu.Unlock()
+	if fi.checkedStep == p.stepSeq {
+		return fi.allowed
+	}
+	if !fi.holdUntil.IsZero() && p.clock.Now().Before(fi.holdUntil) {
+		fi.checkedStep, fi.allowed = p.stepSeq, false
+		return false
+	}
+	allowed, retryAfter := fi.check.CanDispatch(p.stepPool, p.stepPoolSnap, p.stepCeiling)
+	fi.checkedStep, fi.allowed = p.stepSeq, allowed
+	fi.holdUntil = time.Time{}
+	if !allowed && retryAfter > 0 {
+		fi.holdUntil = p.clock.Now().Add(retryAfter)
+	}
+	return allowed
+}
+
 // selectItem applies the configured fairness and ordering policies to select a single item.
+// sweptPinned reports that a pinned queue's checked head disappeared before Peek.
 func (p *Processor) selectItem(
 	ctx context.Context,
 	flowGroup flowcontrol.PriorityBandAccessor,
-) (flowcontrol.QueueItemAccessor, error) {
+) (flowcontrol.QueueItemAccessor, bool, error) {
 	fairnessP, err := p.registry.FairnessPolicy(flowGroup.Priority())
 	if err != nil {
-		return nil, fmt.Errorf("could not get FairnessPolicy: %w", err)
+		return nil, false, fmt.Errorf("could not get FairnessPolicy: %w", err)
 	}
 	queue, err := fairnessP.Pick(ctx, flowGroup)
 	if err != nil {
-		return nil, fmt.Errorf("FairnessPolicy %q failed to select queue: %w", fairnessP.TypedName(), err)
+		return nil, false, fmt.Errorf("FairnessPolicy %q failed to select queue: %w", fairnessP.TypedName(), err)
 	}
 	if queue == nil {
 		// nothing to select
-		return nil, nil //nolint:nilnil
+		return nil, false, nil
 	}
 	// The queue itself is responsible for explicit ordering via its configured OrderingPolicy.
 	// We simply peek at the head.
-	return queue.Peek(), nil
+	item := queue.Peek()
+	if item == nil {
+		_, sweptPinned := queue.(*pinnedQueueAccessor)
+		return nil, sweptPinned, nil
+	}
+	return item, false, nil
 }
 
 // dispatchItem handles the final steps of dispatching an item: removing it from the queue and finalizing its outcome.
 // It reports whether the item was actually dispatched.
 func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, error) {
+	// A policy can return an unfiltered queue or a decorated item. Remove
+	// using the handle of the exact request approved for this step.
+	var approved *FlowItem
+	if p.stepFiltering || p.hasCheckedItems() {
+		var ok bool
+		approved, ok = p.resolveFlowItem(itemAcc)
+		if !ok || !p.allowFlowItem(approved) {
+			return false, nil
+		}
+		itemAcc = approved
+	}
 	req := itemAcc.OriginalRequest()
 	key := req.FlowKey()
 	managedQ, err := p.registry.ManagedQueue(key)
@@ -939,6 +1077,11 @@ func (p *Processor) dispatchItem(itemAcc flowcontrol.QueueItemAccessor) (bool, e
 	if finalState := removedItem.FinalState(); finalState != nil {
 		p.recordDrop(finalState.Outcome)
 		return false, nil
+	}
+	if removedItem.check != nil && removedItem != approved {
+		err := fmt.Errorf("%w: queue removed a request without dispatch approval", types.ErrEvicted)
+		p.finalizeAndRecordDrop(removedItem, err)
+		return false, err
 	}
 
 	reservationTracker, tracksReservations := p.saturationDetector.(flowcontrol.DispatchReservationTracker)
