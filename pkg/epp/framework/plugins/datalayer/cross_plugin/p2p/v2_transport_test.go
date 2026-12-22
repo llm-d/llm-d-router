@@ -247,6 +247,11 @@ func TestV2LeavingDropsOnlyDepartingReplica(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), eventually)
 	defer cancel()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { a.syncer.Close(ctx) })
+	}
+	wg.Wait()
 	a.syncer.Close(ctx)
 	require.NoError(t, ctx.Err())
 	assert.Equal(t, int64(3), b.requests(testEndpointID))

@@ -561,6 +561,38 @@ func TestStopServingBoundsSyncerShutdown(t *testing.T) {
 	})
 }
 
+func TestStopServingConcurrentCalls(t *testing.T) {
+	t.Parallel()
+	serving, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handle := fwkplugin.NewEppHandle(serving, nil)
+	blocked, release := context.WithCancel(t.Context())
+	defer release()
+	syncer := &drainTestSyncer{serving: serving, block: blocked.Done()}
+	handle.AddPlugin("slow", syncer)
+	r := &Runner{PluginHandle: handle, cancelServing: cancel}
+
+	done := make(chan error, 2)
+	stop := func() {
+		r.stopServing()
+		done <- serving.Err()
+	}
+	go stop()
+	require.Eventually(t, func() bool { return syncer.closed.Load() == 1 }, time.Second, time.Millisecond)
+	go stop()
+
+	select {
+	case <-done:
+		t.Fatal("stopServing returned while Close was blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	for range 2 {
+		require.ErrorIs(t, waitErr(t, done), context.Canceled)
+	}
+	require.Equal(t, int32(1), syncer.closed.Load())
+}
+
 func TestRunnerDrainKeepsCrossReplicaState(t *testing.T) {
 	fwkplugin.Register(localsyncer.LocalSyncerType, fwkplugin.StabilityBeta, func(name string, _ *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 		return &drainTestSyncer{LocalSyncer: localsyncer.NewLocalSyncer(name, "test-replica"), serving: handle.Context()}, nil

@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -91,6 +92,7 @@ type Runner struct {
 	// Serving dependencies must outlive SIGTERM until ext_proc finishes its streams.
 	servingCtx    context.Context
 	cancelServing context.CancelFunc
+	stopOnce      sync.Once
 	PluginHandle  fwkplugin.Handle
 	// rawConfig caches the result of parseConfigurationPhaseOne.
 	rawConfig           *configapiv1.EndpointPickerConfig
@@ -282,7 +284,13 @@ func (r *Runner) stopServing() {
 	if r.cancelServing == nil {
 		return
 	}
-	defer r.cancelServing()
+	r.stopOnce.Do(func() {
+		defer r.cancelServing()
+		r.closeSyncers()
+	})
+}
+
+func (r *Runner) closeSyncers() {
 	if r.PluginHandle == nil || r.PluginHandle.Context().Err() != nil {
 		return
 	}

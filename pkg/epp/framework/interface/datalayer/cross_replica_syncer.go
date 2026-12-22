@@ -65,10 +65,12 @@ type CrossReplicaStarter interface {
 }
 
 // CrossReplicaCloser lets a syncer notify peers after requests drain and
-// before the serving context ends. Close must tolerate an unstarted syncer
-// and active publishers, and return when ctx expires.
+// before the serving context ends.
 type CrossReplicaCloser interface {
 	CrossReplicaSyncer
+
+	// Close must be idempotent and safe for concurrent calls. It must tolerate
+	// an unstarted syncer and active publishers, and return when ctx expires.
 	Close(ctx context.Context)
 }
 
