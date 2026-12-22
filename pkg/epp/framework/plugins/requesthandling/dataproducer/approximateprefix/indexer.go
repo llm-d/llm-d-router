@@ -215,11 +215,16 @@ func (i *indexer) candidateCaches(candidates []ServerID, buf []*podCache) []*pod
 }
 
 func matchLongestPrefixInto(hashes []blockHash, caches []*podCache, res []int) {
+	if len(res) != len(caches) {
+		clear(res)
+		return
+	}
 	clear(res)
 	if len(hashes) == 0 {
 		return
 	}
-	for j, pc := range caches {
+	for j := 0; j < len(caches) && j < len(res); j++ {
+		pc := caches[j]
 		if pc == nil {
 			continue
 		}
