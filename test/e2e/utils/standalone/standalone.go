@@ -120,10 +120,12 @@ type Router struct {
 	// PoolName is the rendered InferencePool's name.
 	PoolName string
 
-	// eppWorkload and eppWorkloadKind name the rendered EPP workload. The chart
-	// renders a StatefulSet under leader election and a Deployment otherwise.
+	// eppWorkload and eppWorkloadKind name the rendered EPP workload, and
+	// eppReplicas is its spec.replicas. The chart renders a StatefulSet for
+	// priorityRouting or gkePreferredBackends and a Deployment otherwise.
 	eppWorkload     string
 	eppWorkloadKind string
+	eppReplicas     int
 	proxyReplicas   int
 	objects         []*unstructured.Unstructured
 	cfg             Config
@@ -150,19 +152,27 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 	})
 	ginkgo.By("Creating router resources from " + chartPath)
 	gomega.Expect(resources.Create(ctx, router.objects)).To(gomega.Succeed())
-	WaitForReadyLeader(cfg, replicas, cfg.Namespace, router.Selector)
+	// The StatefulSet modes run without leader election, so every EPP Pod
+	// becomes Ready and the count comes from the rendered workload.
+	eppStatefulSet := router.eppWorkloadKind == testutils.KindStatefulSet
+	if eppStatefulSet {
+		waitForReadyPods(cfg, router.Selector, router.eppReplicas)
+	} else {
+		WaitForReadyLeader(cfg, replicas, cfg.Namespace, router.Selector)
+	}
 	if router.ProxySelector != nil {
 		waitForReadyPods(cfg, router.ProxySelector, router.proxyReplicas)
 	}
 	if cfg.K8sContext != "" {
 		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:9090", cfg.MetricsPort)
 		if router.ProxySelector == nil {
-			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, false, httpPort, metricsPort))
+			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, eppStatefulSet, httpPort, metricsPort))
 		} else {
-			// In service mode any proxy Pod serves traffic, and only the EPP leader serves metrics.
+			// In service mode any proxy Pod serves traffic, and metrics come from
+			// one Ready EPP Pod: the leader, or any of them for a StatefulSet.
 			stopForwards = append(stopForwards,
 				startPortForward(cfg, router.ProxySelector, true, httpPort),
-				startPortForward(cfg, router.Selector, false, metricsPort))
+				startPortForward(cfg, router.Selector, eppStatefulSet, metricsPort))
 		}
 	}
 	router.WaitForRouting()
@@ -277,8 +287,9 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	router := &Router{objects: objects, cfg: cfg}
 	for _, obj := range objects {
 		switch obj.GetKind() {
-		// The chart renders the EPP as a StatefulSet under leader election and
-		// the proxy as a Deployment, so the proxy selector still discriminates.
+		// The chart renders the EPP as a StatefulSet for priorityRouting or
+		// gkePreferredBackends and the proxy as a Deployment, so the proxy
+		// selector still discriminates.
 		case testutils.KindDeployment, testutils.KindStatefulSet:
 			if err := testutils.ApplyDeploymentOverrides(obj, cfg.DeploymentOverrides); err != nil {
 				return nil, fmt.Errorf("apply deployment overrides to %s %s: %w", obj.GetKind(), obj.GetName(), err)
@@ -304,7 +315,15 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 			if router.Selector != nil {
 				return nil, errors.New("standalone chart must have one EPP workload")
 			}
+			eppReplicas, found, err := unstructured.NestedInt64(obj.Object, "spec", "replicas")
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				eppReplicas = 1
+			}
 			router.Selector, router.eppWorkload, router.eppWorkloadKind = selector, obj.GetName(), obj.GetKind()
+			router.eppReplicas = int(eppReplicas)
 		case "InferencePool":
 			router.PoolName = obj.GetName()
 		}

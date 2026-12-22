@@ -276,8 +276,8 @@ func TestApplyDeploymentOverrides_Probes(t *testing.T) {
 	}
 }
 
-// TestApplyDeploymentOverrides_StatefulSet asserts the EPP's leader-elected
-// shape receives the same pod template overrides as its Deployment shape.
+// TestApplyDeploymentOverrides_StatefulSet asserts the shape the chart renders
+// for priorityRouting receives the same pod template overrides as a Deployment.
 func TestApplyDeploymentOverrides_StatefulSet(t *testing.T) {
 	t.Parallel()
 

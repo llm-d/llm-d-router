@@ -27,7 +27,8 @@ import (
 )
 
 // Workload kinds carrying a spec.template that ApplyDeploymentOverrides mutates.
-// The EPP renders as either kind depending on the chart's HA mode.
+// The router chart renders the EPP as a StatefulSet for priorityRouting or
+// gkePreferredBackends and as a Deployment otherwise.
 const (
 	KindDeployment  = "Deployment"
 	KindStatefulSet = "StatefulSet"

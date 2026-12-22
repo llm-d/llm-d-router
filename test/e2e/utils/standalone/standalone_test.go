@@ -41,6 +41,7 @@ const (
 	poolName           = "food-review-inference-pool"
 	eppName            = poolName + "-epp"
 	proxyConfigMapName = poolName + "-envoy"
+	testImage          = "registry.example:5000/team/router:dev"
 
 	simpleConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -65,8 +66,8 @@ schedulingProfiles:
 
 var podSelector = map[string]string{"app": poolName}
 
-func testConfig(namespace, image string) Config {
-	return Config{Namespace: namespace, EPPImage: image, PodSelector: podSelector, ReleaseName: poolName}
+func testConfig(namespace string) Config {
+	return Config{Namespace: namespace, EPPImage: testImage, PodSelector: podSelector, ReleaseName: poolName}
 }
 
 func TestStandaloneChart(t *testing.T) {
@@ -87,8 +88,7 @@ func TestStandaloneChart(t *testing.T) {
 		{"no-traffic-interval", "e2e-6", 1, []int32{8000}, nil, "", "3s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			image := "registry.example:5000/team/router:dev"
-			cfg := testConfig(tc.namespace, image)
+			cfg := testConfig(tc.namespace)
 			cfg.FailOpen = tc.failOpen
 			cfg.HealthCheckInterval = tc.healthCheckInterval
 			cfg.HealthCheckNoTrafficInterval = tc.healthCheckNoTrafficInterval
@@ -133,8 +133,8 @@ func TestStandaloneChart(t *testing.T) {
 					t.Fatalf("%s has no readiness probe", c["name"])
 				}
 			}
-			if epp["image"] != image {
-				t.Fatalf("image = %v, want %s", epp["image"], image)
+			if epp["image"] != testImage {
+				t.Fatalf("image = %v, want %s", epp["image"], testImage)
 			}
 			if epp["imagePullPolicy"] != "IfNotPresent" {
 				t.Fatalf("unexpected EPP pull policy: %v", epp["imagePullPolicy"])
@@ -244,7 +244,7 @@ func TestStandaloneChartDefaults(t *testing.T) {
 	valuesPath = defaultValues
 	t.Cleanup(func() { valuesPath = originalValuesPath })
 
-	cfg := testConfig("e2e-defaults", "registry.example:5000/team/router:dev")
+	cfg := testConfig("e2e-defaults")
 	router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestStandaloneChartDefaults(t *testing.T) {
 }
 
 func TestStandaloneChartServiceModeFailOpen(t *testing.T) {
-	cfg := testConfig("e2e-1", "registry.example:5000/team/router:dev")
+	cfg := testConfig("e2e-1")
 	cfg.ProxyMode, cfg.FailOpen = ProxyModeService, ptr.To(true)
 	router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
 	if err != nil {
@@ -273,6 +273,9 @@ func TestStandaloneChartServiceModeFailOpen(t *testing.T) {
 	}
 	if router.eppWorkload != eppName || router.eppWorkloadKind != testutils.KindDeployment || router.Selector[proxySelectorKey] != "" {
 		t.Fatalf("EPP %s = %q, selector = %v", router.eppWorkloadKind, router.eppWorkload, router.Selector)
+	}
+	if router.eppReplicas != 1 {
+		t.Fatalf("recorded EPP replicas = %d, want 1", router.eppReplicas)
 	}
 	if router.ProxySelector == nil || router.proxyReplicas < 1 {
 		t.Fatalf("service mode proxy selector = %v, replicas = %d", router.ProxySelector, router.proxyReplicas)
@@ -377,7 +380,7 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{
 				Namespace:           "e2e-overrides",
-				EPPImage:            "registry.example:5000/team/router:dev",
+				EPPImage:            testImage,
 				PodSelector:         podSelector,
 				ReleaseName:         poolName,
 				ProxyMode:           tc.proxyMode,
@@ -443,7 +446,7 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 
 	cfg := Config{
 		Namespace:           "e2e-overrides",
-		EPPImage:            "registry.example:5000/team/router:dev",
+		EPPImage:            testImage,
 		PodSelector:         podSelector,
 		ReleaseName:         poolName,
 		DeploymentOverrides: testutils.DeploymentOverrides{ProbePeriodSeconds: -1},
@@ -454,7 +457,7 @@ func TestStandaloneChartDeploymentOverrides(t *testing.T) {
 }
 
 func TestStandaloneChartStatefulSetEPP(t *testing.T) {
-	cfg := testConfig("e2e-sts", "registry.example:5000/team/router:dev")
+	cfg := testConfig("e2e-sts")
 	cfg.ProxyMode, cfg.FailOpen = ProxyModeService, ptr.To(true)
 	cfg.PriorityRouting = &PriorityRouting{PrimaryReplicas: 2, StandbyReplicas: 1}
 
@@ -504,6 +507,10 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 	if replicas != 3 {
 		t.Fatalf("EPP StatefulSet replicas = %d, want 3", replicas)
 	}
+	// Create waits for this many Ready EPP Pods, so it must track the render.
+	if router.eppReplicas != 3 {
+		t.Fatalf("recorded EPP replicas = %d, want 3", router.eppReplicas)
+	}
 }
 
 func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
@@ -516,7 +523,7 @@ func TestStandaloneChartAllActiveEnvoyFailureDetection(t *testing.T) {
 	t.Cleanup(func() { valuesPath = originalValuesPath })
 
 	cfg := Config{
-		Namespace: "e2e-1", EPPImage: "registry.example:5000/team/router:dev", PodSelector: podSelector,
+		Namespace: "e2e-1", EPPImage: testImage, PodSelector: podSelector,
 		ReleaseName: poolName, ProxyMode: ProxyModeService, FailOpen: ptr.To(true),
 	}
 	router, err := renderRouter(context.Background(), cfg, simpleConfig, 2, []int32{8000})
