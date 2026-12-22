@@ -587,13 +587,22 @@ func (s *HTTPDataSource[T]) poll(ctx context.Context, ep fwkdl.Endpoint) (T, tim
 	if len(paths) == 1 {
 		raw, fetched, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
 	} else {
-		results, times, errs := make([]any, len(paths)), make([]time.Time, len(paths)), make([]error, len(paths))
+		results, errs := make([]any, len(paths)), make([]error, len(paths))
+		// Only a shared scrape reports fetch times; unshared polls skip the slice.
+		var times []time.Time
+		if s.shared != nil {
+			times = make([]time.Time, len(paths))
+		}
 		// Capture copies so the single-path poll keeps its query and timestamp on the stack.
 		extra, now := extraRawQuery, fallbackNow
 		var wg sync.WaitGroup
 		for i, p := range paths {
 			wg.Go(func() {
-				results[i], times[i], errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
+				var at time.Time
+				results[i], at, errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
+				if times != nil {
+					times[i] = at
+				}
 			})
 		}
 		wg.Wait()
@@ -606,7 +615,9 @@ func (s *HTTPDataSource[T]) poll(ctx context.Context, ep fwkdl.Endpoint) (T, tim
 				names[i] = p.String()
 			}
 			raw = s.merge(results, names)
-			fetched = slices.MinFunc(times, time.Time.Compare)
+			if times != nil {
+				fetched = slices.MinFunc(times, time.Time.Compare)
+			}
 		}
 	}
 	// The client's errors name the URL, not the endpoint, because endpoints
