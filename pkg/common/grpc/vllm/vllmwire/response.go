@@ -102,6 +102,36 @@ func (info *ResponseInfo) PreparedPrompt() (PreparedPrompt, error) {
 	return out, nil
 }
 
+// LastTokenNeedsMedia reports whether the last prompt token, which decode
+// recomputes after a full KV hit, is an embedding position of a prepared
+// media item. A missing or short is_embed mask marks the uncovered positions
+// as embeddings.
+func (p *PreparedPrompt) LastTokenNeedsMedia() bool {
+	n := protoscan.CountVarints(p.TokenIDsPacked)
+	if n <= 0 {
+		return true
+	}
+	last := uint64(n) - 1
+	items, err := p.MediaItems()
+	if err != nil {
+		return true
+	}
+	for _, item := range items {
+		if item.Offset > last || last-item.Offset >= item.Length {
+			continue
+		}
+		var msg vllmpb.MediaItem
+		if err := proto.Unmarshal(item.Body, &msg); err != nil {
+			return true
+		}
+		mask := msg.GetFeatures().GetIsEmbed()
+		if i := last - item.Offset; i >= uint64(len(mask)) || mask[i] {
+			return true
+		}
+	}
+	return false
+}
+
 // KVTransferParams decodes finish_info.kv_transfer_params_json when present,
 // falling back to finish_info.kv_transfer_params. It returns nil when the
 // frame carries neither.
