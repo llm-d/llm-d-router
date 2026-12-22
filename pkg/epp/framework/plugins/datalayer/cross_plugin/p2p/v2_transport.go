@@ -160,7 +160,7 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 		}
 		switch body := req.GetBody().(type) {
 		case *v2pb.SyncRequest_Leaving:
-			return s.applyLeavingV2(replicaID, streamSeq)
+			return s.applyLeavingV2(replicaID, streamSeq, time.Now())
 		case *v2pb.SyncRequest_Heartbeat:
 			if !s.applySnapshotV2(heartbeatKey, replicaID, podName, nil, nil, streamSeq, time.Now()) {
 				return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
@@ -185,7 +185,7 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 	}
 }
 
-func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64) error {
+func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64, now time.Time) error {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	// Keep the stream watermark until endInboundStream retires it. An older
@@ -194,22 +194,9 @@ func (s *P2PSyncer) applyLeavingV2(replica string, streamSeq uint64) error {
 		return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 	}
 	delete(s.peers, replica)
-	// Leaving ends the stream, so no later page can arrive on it and
-	// sequenced values need no per-endpoint delete tombstone.
 	for key, byEndpoint := range s.received {
-		for endpointID, byReplica := range byEndpoint {
-			rv := byReplica[replica]
-			if rv == nil {
-				continue
-			}
-			s.releaseSequencedBytesLocked(replica, rv)
-			delete(byReplica, replica)
-			if len(byReplica) == 0 {
-				delete(byEndpoint, endpointID)
-			}
-			if rv.value != nil {
-				s.refreshAggregateLocked(key, endpointID)
-			}
+		for endpointID := range byEndpoint {
+			s.applyDeletesLocked(key, replica, byEndpoint, []string{endpointID}, now)
 		}
 	}
 	return nil

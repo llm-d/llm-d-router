@@ -274,22 +274,22 @@ func TestV2LeavingReleasesSequencedState(t *testing.T) {
 	s, h := newSequenceTestSyncer(t, time.Minute, time.Second)
 	require.NoError(t, s.Start(t.Context()))
 	registerPrefixEndpoints(t, s, h, testEndpointID, deletedEndpoint)
-	publish := func(replica string, hash uint64) grpc.BidiStreamingClient[v2pb.SyncRequest, v2pb.SyncResponse] {
+	publish := func(replica string, epoch, hash uint64) grpc.BidiStreamingClient[v2pb.SyncRequest, v2pb.SyncResponse] {
 		t.Helper()
 		stream, _ := dialV2Sync(t, s.listener.Addr().String(), replica, uint32(maxV2MessageBytes))
 		require.NoError(t, stream.Send(&v2pb.SyncRequest{
 			Body: &v2pb.SyncRequest_Sequence{Sequence: &v2pb.SequenceBatch{
 				StateKey: string(testPrefixStateKey),
 				Pages: []*v2pb.SequencePage{
-					{EndpointId: testEndpointID, Epoch: 1, Elements: [][]byte{encodePrompt(hash)}},
-					{EndpointId: deletedEndpoint, Epoch: 1, Elements: [][]byte{encodePrompt(hash)}},
+					{EndpointId: testEndpointID, Epoch: epoch, Elements: [][]byte{encodePrompt(hash)}},
+					{EndpointId: deletedEndpoint, Epoch: epoch, Elements: [][]byte{encodePrompt(hash)}},
 				},
 			}},
 		}))
 		return stream
 	}
-	departing := publish("peer-1", 42)
-	publish("peer-2", 77)
+	departing := publish("peer-1", 1, 42)
+	publish("peer-2", 1, 77)
 	require.NoError(t, departing.Send(&v2pb.SyncRequest{
 		Body: &v2pb.SyncRequest_Snapshot{Snapshot: &v2pb.SnapshotBatch{
 			StateKey: string(testPrefixStateKey), Deleted: []string{deletedEndpoint},
@@ -305,7 +305,10 @@ func TestV2LeavingReleasesSequencedState(t *testing.T) {
 			assert.True(c, seq.rejected)
 		}
 	}, eventually, tick)
-	_, before, _ := s.PeerSnapshot(h.spec(), deletedEndpoint)
+	_, before, ok := s.PeerSnapshot(h.spec(), deletedEndpoint)
+	require.True(t, ok)
+	_, _, deletedAt, ok := storedPrefix(s, deletedEndpoint, "peer-1")
+	require.True(t, ok)
 
 	require.NoError(t, departing.Send(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Leaving{Leaving: &v2pb.Leaving{}}}))
 	_, err := departing.Recv()
@@ -313,16 +316,40 @@ func TestV2LeavingReleasesSequencedState(t *testing.T) {
 	snap, _, ok := s.PeerSnapshot(h.spec(), testEndpointID)
 	require.True(t, ok)
 	assert.Equal(t, [][]uint64{{77}}, snap.(*attrprefix.PrefixHashSet).Prompts)
-	_, after, _ := s.PeerSnapshot(h.spec(), deletedEndpoint)
-	assert.Equal(t, before, after, "removing a tombstone must not change the aggregate version")
+	_, after, ok := s.PeerSnapshot(h.spec(), deletedEndpoint)
+	require.True(t, ok)
+	assert.Equal(t, before, after, "Leaving must not rebuild an already deleted endpoint")
+	_, _, retainedAt, ok := storedPrefix(s, deletedEndpoint, "peer-1")
+	assert.True(t, ok)
+	assert.True(t, retainedAt.Equal(deletedAt), "Leaving must not extend an existing tombstone's TTL")
+	value, seq, _, ok := storedPrefix(s, testEndpointID, "peer-1")
+	if assert.True(t, ok) && assert.NotNil(t, seq) {
+		assert.Nil(t, value)
+		assert.True(t, seq.rejected)
+		assert.Zero(t, seq.bytes)
+	}
 	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
 	assert.NotContains(t, s.peers, "peer-1")
-	assert.NotContains(t, s.received[testPrefixStateKey][testEndpointID], "peer-1")
-	assert.NotContains(t, s.received[testPrefixStateKey][deletedEndpoint], "peer-1")
 	assert.NotContains(t, s.seqPeerBytes, "peer-1")
 	assert.Positive(t, s.seqPeerBytes["peer-2"])
 	assert.Equal(t, s.seqPeerBytes["peer-2"], s.seqTotalBytes)
+	s.recvMu.Unlock()
+
+	// A newer stream passes the stream watermark even when it replays the same epoch.
+	reconnect := func(epoch uint64, want [][]uint64) {
+		t.Helper()
+		stream := publish("peer-1", epoch, 42)
+		require.NoError(t, stream.CloseSend())
+		_, err := stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		for _, endpointID := range []string{testEndpointID, deletedEndpoint} {
+			snap, _, ok := s.PeerSnapshot(h.spec(), endpointID)
+			require.True(t, ok)
+			assert.Equal(t, want, snap.(*attrprefix.PrefixHashSet).Prompts, "endpoint %s", endpointID)
+		}
+	}
+	reconnect(1, [][]uint64{{77}})
+	reconnect(2, [][]uint64{{42}, {77}})
 }
 
 func TestV2LeavingWithStalledPeer(t *testing.T) {
