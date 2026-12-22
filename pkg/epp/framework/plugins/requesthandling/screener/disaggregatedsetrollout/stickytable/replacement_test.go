@@ -298,3 +298,56 @@ func TestARepickOfARejectedFirstAssignmentOutranksALaterAdoptedOne(t *testing.T)
 		t.Fatalf("the table stores %+v, want v2 one generation above v1", entry)
 	}
 }
+
+// adoptDuring makes the first GetOrSet of store return the assignment first,
+// after table has adopted adopted from a peer.
+func adoptDuring(t *testing.T, table *Table, store *replacementStore, first, adopted Entry) {
+	t.Helper()
+	store.first = func(ctx context.Context) (any, bool, error) {
+		store.setPeer(Shard{7: adopted})
+		if err := table.Publish(ctx, store); err != nil {
+			t.Errorf("adopting during GetOrSet: %v", err)
+		}
+		return first, true, nil
+	}
+}
+
+func TestAnExpiredFirstAssignmentDoesNotOutrankALiveAdoptedOne(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := &replacementStore{sharedStore: newSharedStore()}
+	old := c.t.UnixNano()
+	// The coordination entry outlives the idle TTL.
+	c.advance(70 * time.Second)
+	at := c.t.UnixNano()
+	adoptDuring(t, table, store,
+		Entry{Revision: "v1", AssignedAt: old, Replica: 'b', UsedAt: old},
+		Entry{Revision: "v3", AssignedAt: at, Replica: 'd', UsedAt: at})
+	rev, reused, err := table.Assign(context.Background(), store, 7, always, pick("v2"))
+	if rev != "v3" || !reused || err != nil {
+		t.Fatalf("Assign = %q reused=%v %v, want the live adopted v3", rev, reused, err)
+	}
+	if entry, _ := table.Lookup(nil, 7); entry.Revision != "v3" || entry.Generation != 0 {
+		t.Fatalf("the table stores %+v, want the live adopted v3", entry)
+	}
+}
+
+func TestACoordinatedReplacementOutranksAnOlderAdoptedAssignment(t *testing.T) {
+	c := &clock{t: time.Unix(1000, 0)}
+	table := newTable(c, 'a', 1024)
+	store := &replacementStore{sharedStore: newSharedStore()}
+	old := c.t.UnixNano()
+	c.advance(70 * time.Second)
+	at := c.t.UnixNano()
+	adoptDuring(t, table, store,
+		Entry{Revision: "v1", AssignedAt: old, Replica: 'b', UsedAt: old},
+		Entry{Revision: "v3", AssignedAt: at, Replica: 'd', UsedAt: at})
+	// Another replica has already replaced the expired v1 with v2.
+	store.replacement = func(context.Context) (any, bool, error) {
+		return Entry{Revision: "v2", Generation: 1, AssignedAt: at, Replica: 'b', UsedAt: at}, true, nil
+	}
+	rev, _, err := table.Assign(context.Background(), store, 7, always, pick("v4"))
+	if rev != "v2" || err != nil {
+		t.Fatalf("Assign = %q %v, want v2, which every replica merges to", rev, err)
+	}
+}

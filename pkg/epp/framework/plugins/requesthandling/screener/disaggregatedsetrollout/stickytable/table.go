@@ -516,12 +516,12 @@ func (t *Table) Assign(
 // GetOrSet, and returns the revision key gets.
 // It runs under the key's decide lock.
 // A live, covered assignment stored during GetOrSet, by a concurrent request
-// for key or by a publish, is reused instead, unless replaced outranks it.
-// replaced is the assignment candidate was picked to replace, or zero for a
-// first assignment.
-// A table entry that replaced outranks loses the merge to the peers' copy of
-// replaced, so keeping it would serve another revision than the replacement
-// the other replicas agree on.
+// for key or by a publish, is reused instead, unless a live assignment that
+// another replica may hold outranks it.
+// That is replaced, the assignment candidate was picked to replace, which is
+// zero for a first assignment, or candidate itself when reused is set.
+// The table entry loses the merge to either, so keeping it would serve another
+// revision than the one the replicas converge on.
 // A winner that is not covered is picked again one generation above it.
 // The returned assignment is used when it is stored, not when candidate was
 // built or a callback was called.
@@ -542,7 +542,14 @@ func (t *Table) settle(
 	coordErr error,
 	held bool,
 ) (string, bool, error) {
-	outranked := func(local Entry) bool { return replaced != (Entry{}) && replaced.precedes(local) }
+	outranked := func(local Entry) bool {
+		if reused && candidate.precedes(local) {
+			return true
+		}
+		// An expired assignment is dropped before any merge, so it outranks
+		// nothing.
+		return replaced != (Entry{}) && within(replaced.UsedAt, t.now(), t.replaceableAfter()) && replaced.precedes(local)
+	}
 	if local, ok := t.current(key, Entry{}, false, t.now(), t.replaceableAfter()); ok && !outranked(local) && covered(local.Revision) {
 		now := t.now()
 		// The store's merge keeps a later use already in the table.
@@ -573,9 +580,9 @@ func (t *Table) settle(
 		// The shard filled up during GetOrSet, so nothing is stored.
 		return candidate.Revision, reused, errors.Join(err, coordErr)
 	}
-	// A live, covered local entry was reused above unless replaced outranks
-	// it, and candidate outranks replaced, so a covered stored entry is the
-	// candidate itself.
+	// A live, covered local entry was reused above unless replaced or
+	// candidate outranks it, and candidate outranks replaced, so a covered
+	// stored entry is the candidate itself.
 	if covered(stored.Revision) {
 		// The use is taken after the callback, which may have been slow.
 		now = t.now()
