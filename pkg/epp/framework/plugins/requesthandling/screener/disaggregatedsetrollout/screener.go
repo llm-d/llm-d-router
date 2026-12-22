@@ -100,12 +100,14 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
-		routed, routePool := routedShares(request, distribution, allowedRevisions)
+		routed, routePool, matched := routedShares(request, distribution, allowedRevisions)
 		// A new sticky session is assigned among the revisions its request may
 		// use anywhere in the pool, so a routed one is not assigned to a
 		// revision its route never reaches.
+		// While a matched route has no covered revision, routePool is empty and
+		// the default serves the request without assigning the session.
 		assignShares := distribution.shares
-		if routePool != nil {
+		if matched {
 			assignShares = routePool
 		}
 		if routed != nil {

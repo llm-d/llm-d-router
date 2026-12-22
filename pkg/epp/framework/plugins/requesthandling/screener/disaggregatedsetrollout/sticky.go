@@ -182,6 +182,7 @@ var errStickyNotLoaded = errors.New("the sticky revision table has not loaded th
 // assignShares are the shares a new session is assigned by: the pool-wide
 // shares of the revisions the request's trafficSplit route targets, or of the
 // default traffic.
+// They are empty while the matched route has no covered revision.
 // reachable holds the covered revisions that default traffic or any route
 // reaches, and an assignment to one of them is kept.
 // A turn that does not match the session's usual route therefore leaves the
@@ -209,16 +210,17 @@ func (c *Screener) chooseStickyRevision(
 		return ok
 	}
 	pick := func() string { return pickRendezvousRevision(assignShares, key) }
-	if !c.stickyLoaded() {
+	loaded := c.stickyLoaded()
+	if !loaded {
 		// Before the table loads, a covered assignment already received is
 		// kept and counts as a use, so a session in use does not expire.
 		// The empty pick makes Assign store nothing for any other session.
 		pick = func() string { return "" }
 	}
 	revision, reused, err := c.sticky.Assign(ctx, c.stickySyncer, key, isCovered, pick)
-	// Only the empty pick leaves no revision: this request has an endpoint at
-	// a share above 0, so assignShares has one and rendezvous picks it.
-	if revision == "" {
+	// No revision is left while the table loads, or while assignShares is
+	// empty, when the check below serves the request by its own shares.
+	if revision == "" && !loaded {
 		// A session this replica has not seen may be held by a peer whose
 		// shards have not arrived, so it is served by rendezvous and not
 		// stored, and a later request gets the peer's assignment.

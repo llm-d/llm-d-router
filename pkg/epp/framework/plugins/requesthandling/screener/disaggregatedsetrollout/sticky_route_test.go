@@ -159,3 +159,34 @@ func TestReachableRevisionsLeavesOutARouteEarlierOnesTakeOver(t *testing.T) {
 		})
 	}
 }
+
+func TestStickyAffinityStoresNothingWhileTheMatchedRouteHasNoCoveredRevision(t *testing.T) {
+	screener := newRoutedStickyScreener(t, nil)
+	pool := candidateRevisions("s1", "c1", "c2")
+	notLoaded := stickyCount(stickyNotLoaded)
+	for s := range testSessions {
+		require.Equal(t, "s1", screenedRevision(t, screener, routedTurn(s, 0), pool), "the default did not serve a route with no covered revision")
+	}
+	require.Zero(t, screener.sticky.Len(), "a routed session was assigned outside its route")
+	require.InDelta(t, 0, stickyCount(stickyNotLoaded)-notLoaded, 0, "a loaded table counted a session as served before it loaded")
+
+	// Once the class is covered, the sessions are assigned in it and stay
+	// through its rollout.
+	seedClassPods(t, screener, "c1", "canary", 3)
+	for s := range testSessions {
+		require.Equal(t, "c1", screenedRevision(t, screener, routedTurn(s, 1), pool))
+	}
+	seedClassPods(t, screener, "c2", "canary", 9)
+	for s := range testSessions {
+		require.Equal(t, "c1", screenedRevision(t, screener, routedTurn(s, 2), pool), "routed session %d moved within its class", s)
+	}
+}
+
+func TestStickyAffinityKeepsADefaultAssignmentWhileTheMatchedRouteIsUncovered(t *testing.T) {
+	screener := newRoutedStickyScreener(t, nil)
+	pool := candidateRevisions("s1", "s2")
+	require.Equal(t, "s1", screenedRevision(t, screener, sessionTurn(0, 0), pool))
+	seedClassPods(t, screener, "s2", "stable", 40)
+	require.Equal(t, "s1", screenedRevision(t, screener, routedTurn(0, 1), pool), "the held default assignment did not serve the fallback")
+	require.Zero(t, storedEntry(t, screener, 0).Generation)
+}

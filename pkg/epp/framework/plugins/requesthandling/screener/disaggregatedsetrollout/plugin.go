@@ -537,11 +537,12 @@ func reachableRevisions(shares map[string]float64, routeShares []map[string]floa
 // routedShares returns the pod-count shares of the revisions that the first
 // matching route targets: eligible holds those in allowed, and pool all of
 // them.
-// Each is nil when no route matches or it would be empty.
-func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) (eligible, pool map[string]float64) {
+// Each is nil when it would be empty, and matched tells a route with no
+// covered revision from no matching route.
+func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) (eligible, pool map[string]float64, matched bool) {
 	split := distribution.split
 	if split == nil || len(split.Routes) == 0 || request == nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	for i := range split.Routes {
 		route := &split.Routes[i]
@@ -554,12 +555,12 @@ func routedShares(request *fwksched.InferenceRequest, distribution revisionDistr
 			if _, ok := allowed[revision]; !ok {
 				// A revision gone from this request's endpoints, such as
 				// during a rollout, would leave the request no endpoint.
-				return filterShares(shares, allowed), shares
+				return filterShares(shares, allowed), shares, true
 			}
 		}
-		return shares, shares
+		return shares, shares, true
 	}
-	return nil, nil
+	return nil, nil, false
 }
 
 func filterShares(shares map[string]float64, allowed map[string]struct{}) map[string]float64 {

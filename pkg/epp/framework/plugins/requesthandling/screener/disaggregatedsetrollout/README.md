@@ -629,6 +629,8 @@ assigned while that revision stays covered:
 - A new session whose request matches a `trafficSplit` route is assigned among
   the revisions of that route's class, and any other new session among the
   revisions default traffic reaches.
+  While that class has no covered revision, default traffic serves the
+  request and the session is not assigned.
   An assignment is kept while its revision is covered and either default
   traffic or some route reaches it.
 - A request whose endpoints or `trafficSplit` route lack the assigned
