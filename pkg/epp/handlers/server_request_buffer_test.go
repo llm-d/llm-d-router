@@ -161,43 +161,64 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 	}
 }
 
-// snapshotReaderDirector keeps the context of the first request it handles, so
-// the test can read its tool-calling snapshot later, as a tokenizer producer
-// that outlived its timeout can.
+// snapshotReaderDirector keeps the context of the last request it handled, so
+// the test can read that request's tool-calling snapshot later, as a tokenizer
+// producer that outlived its timeout can.
 type snapshotReaderDirector struct {
 	mockDirector
-	ctx  context.Context
-	body []byte
+	ctx context.Context
 }
 
 func (d *snapshotReaderDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
-	if d.ctx == nil {
-		d.ctx, d.body = ctx, bytes.Clone(reqCtx.Request.RawBody)
-	}
+	d.ctx = ctx
 	return reqCtx, nil
 }
 
 func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
+	// One P and no GC, so the buffer the first request puts back is the one the
+	// second request gets from the pool.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-	director := &snapshotReaderDirector{}
-	server := newTestStreamingServer(engine.Dependencies{
-		Config:         engine.Config{EnableToolCallingTelemetry: true},
-		Director:       director,
-		ParserRegistry: registry,
-	})
 	first := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"first"}]}`)
 	second := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"other"}]}`)
 
-	srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
-	srv.start(t, server)
-	// A later request takes a buffer from the pool while the first stream is open.
-	next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
-	next.start(t, server)
-	require.NoError(t, next.finish())
+	// The race detector drops some pool Puts. Each try uses a new server, whose
+	// pool can hand the second request no buffer but the first request's.
+	for range 32 {
+		director := &snapshotReaderDirector{}
+		server := newTestStreamingServer(engine.Dependencies{
+			Config:         engine.Config{EnableToolCallingTelemetry: true},
+			Director:       director,
+			ParserRegistry: registry,
+		})
+		created := 0
+		server.bufferPool.New = func() any {
+			created++
+			return bytes.NewBuffer(make([]byte, 0, max(len(first), len(second))))
+		}
 
-	_, ok := toolcalling.RequestSnapshotForBody(director.ctx, reqcommon.APITypeChatCompletions, director.body)
-	require.True(t, ok, "the first request's snapshot no longer matches its body")
-	require.NoError(t, srv.finish())
+		srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
+		srv.start(t, server)
+		firstCtx := director.ctx
+		// The second request runs while the first stream is open.
+		next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
+		next.start(t, server)
+		require.NoError(t, next.finish())
+		if created != 1 {
+			require.NoError(t, srv.finish())
+			continue
+		}
+
+		// The second request wrote its body over the first one's buffer.
+		_, ok := toolcalling.RequestSnapshotForBody(firstCtx, reqcommon.APITypeChatCompletions, first)
+		require.True(t, ok, "the first request's snapshot no longer matches its body")
+		_, ok = toolcalling.RequestSnapshotForBody(firstCtx, reqcommon.APITypeChatCompletions, second)
+		require.False(t, ok, "the first request's snapshot matches the body that reused its buffer")
+		require.NoError(t, srv.finish())
+		return
+	}
+	t.Fatal("no try reused the first request's buffer: the request buffer is not pooled")
 }
 
 // streamingResponse returns the response headers and a first response body chunk
