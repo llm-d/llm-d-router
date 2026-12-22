@@ -797,7 +797,7 @@ A `NetworkPolicy` with `policyTypes: ["Ingress"]` closes each port of the select
 
 | **Peer** | **Reason** | **Selector** |
 | :--- | :--- | :--- |
-| Gateway data plane | Sends the inference requests. The Coordinator also sends its requests through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
+| Gateway data plane | Sends the inference requests. The Coordinator sends its encode, prefill and decode calls through the gateway. | The gateway pods. For a load balancer outside the cluster, use `ipBlock` entries with the ranges of the load balancer and of its health checks. |
 | EPP | Scrapes metrics on the target port, or on `router.epp.metricsDataSource.port` when it is set. | `llm-d-router-gateway: <router.fullnameOverride or release>-epp` in gateway mode, `llm-d-router-standalone: <router.fullnameOverride or release>-epp` in standalone mode. |
 | Standalone proxy | Sends the inference requests. In `sidecar` mode it runs in the EPP pod. | In `service` mode, `llm-d-router-proxy: <router.fullnameOverride or release>-proxy`. |
 | Coordinator | Calls the `/render` endpoints of the model server pods when `router.coordinator.renderService.enabled` is `true`. | `llm-d-router-coordinator: <router.fullnameOverride or release>-coordinator`, on `router.coordinator.renderService.targetPort`. |

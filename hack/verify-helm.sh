@@ -937,6 +937,10 @@ for role_label in decode null; do
     exit 1
   fi
 done
+# Without pool labels, the error names the missing value.
+expect_reject llm-d-router-standalone 'router.modelServers.matchLabels is required' --set router.inferencePool.create=false \
+  --set router.proxy.mode=service --set router.proxy.failOpen=false --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth "${render_step_flags[@]}"
 # The Service selects only pods of the pool: renderService.matchLabels does not replace a pool label.
 output=$(render_coordinator "${render_step_flags[@]}" --set router.coordinator.renderService.matchLabels.app=other) || exit 1
 if [ "$("${YQ}" -N "${render_selector}" <<<"${output}")" != "app=llm-instance-gateway,llm-d.ai/role=prefill" ]; then
