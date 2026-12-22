@@ -273,7 +273,7 @@ Checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures
 
 #### Inputs consumed
 
-- `request.Body.TokenizedRequest` (`TokenizedPrompt`) — populated by `token-producer` with per-prompt `MultiModalFeatures`.
+- `request.Body.TokenizedRequest` (`TokenizedPrompt`): populated by `token-producer` with per-prompt `MultiModalFeatures`.
 
 #### Configuration
 
