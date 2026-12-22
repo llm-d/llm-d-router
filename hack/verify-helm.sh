@@ -971,8 +971,7 @@ hpa_out="${TEMP_DIR}/hpa-render.yaml"
 hpa_deploy="${TEMP_DIR}/hpa-deployment.yaml"
 render() {
   "${HELM}" template hpa "${SCRIPT_ROOT}/config/charts/${chart}" \
-    --set router.modelServers.matchLabels.app=test-app \
-    --set router.epp.autoscaling.enabled=true "${extra_args[@]}" "$@"
+    "${hpa_args[@]}" "$@"
 }
 # Renders the chart and extracts the EPP Deployment document into ${hpa_deploy}.
 render_ok() {
@@ -980,19 +979,23 @@ render_ok() {
   awk 'BEGIN{RS="---"} (/\nkind: Deployment/ || /^kind: Deployment/) && /name: hpa-epp/ {print}' "${hpa_out}" > "${hpa_deploy}"
   [ -s "${hpa_deploy}" ] || { echo "${chart}: EPP Deployment not rendered: $*"; exit 1; }
 }
-expect_fail() {
-  if render "$@" >/dev/null 2>&1; then echo "${chart}: expected failure for $*"; exit 1; fi
+expect_hpa_reject() {
+  local message="$1"
+  shift
+  expect_reject "${chart}" "${message}" "${hpa_args[@]}" "$@"
 }
 require() { grep -q -- "$1" "$2" || { echo "${chart}: expected '$1' in $2"; exit 1; }; }
 forbid() { ! grep -q -- "$1" "$2" || { echo "${chart}: unexpected '$1' in $2"; exit 1; }; }
 
 for chart in llm-d-router-gateway llm-d-router-standalone; do
-  extra_args=()
+  hpa_args=(--set router.modelServers.matchLabels.app=test-app --set router.epp.autoscaling.enabled=true)
   if [ "${chart}" == "llm-d-router-gateway" ]; then
     mode_flags=(--set provider.name=gke --set provider.gke.preferredBackends.enabled=true)
+    mode_error='is not supported when GKE preferredBackends is enabled'
   else
-    extra_args+=(--set router.inferencePool.create=false)
+    hpa_args+=(--set router.inferencePool.create=false)
     mode_flags=(--set router.proxy.mode=service --set router.proxy.priorityRouting.enabled=true)
+    mode_error='is not supported when priority routing is enabled'
   fi
 
   render_ok --set router.epp.autoscaling.enabled=false
@@ -1020,16 +1023,20 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   render_ok --set router.epp.autoscaling.behavior.scaleDown.stabilizationWindowSeconds=300
   require 'stabilizationWindowSeconds: 300' "${hpa_out}"
 
-  expect_fail "${mode_flags[@]}"
-  expect_fail --set router.epp.flags.ha-enable-leader-election=true
-  expect_fail --set router.epp.autoscaling.minReplicas=5 --set router.epp.autoscaling.maxReplicas=2
+  expect_hpa_reject "${mode_error}" "${mode_flags[@]}"
+  expect_hpa_reject 'router.epp.flags.ha-enable-leader-election cannot be true' \
+    --set router.epp.flags.ha-enable-leader-election=true
+  expect_hpa_reject 'router.epp.autoscaling.maxReplicas must be greater than or equal to minReplicas' \
+    --set router.epp.autoscaling.minReplicas=5 --set router.epp.autoscaling.maxReplicas=2
   for v in 0 -1; do
-    expect_fail --set router.epp.autoscaling.minReplicas="${v}"
-    expect_fail --set router.epp.autoscaling.maxReplicas="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.minReplicas must be at least 1' --set router.epp.autoscaling.minReplicas="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.maxReplicas must be at least 1' --set router.epp.autoscaling.maxReplicas="${v}"
   done
   for v in 0 101; do
-    expect_fail --set router.epp.autoscaling.targetCPUUtilizationPercentage="${v}"
-    expect_fail --set router.epp.autoscaling.targetMemoryUtilizationPercentage="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.targetCPUUtilizationPercentage must be between 1 and 100' \
+      --set router.epp.autoscaling.targetCPUUtilizationPercentage="${v}"
+    expect_hpa_reject 'router.epp.autoscaling.targetMemoryUtilizationPercentage must be between 1 and 100' \
+      --set router.epp.autoscaling.targetMemoryUtilizationPercentage="${v}"
   done
 
   echo "EPP autoscaling checks passed for ${chart}."
