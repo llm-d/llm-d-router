@@ -156,9 +156,6 @@ type SessionDeps struct {
 	ForwardInputControlHeaders  bool
 	RequestIDResponseHeader     bool
 	TraceparentResponseHeader   bool
-
-	envelopeReqs      envelopePluginReqs
-	envelopeReqsReady bool
 }
 
 // RequestHeadersInput carries the transport-neutral view of incoming request headers.
@@ -348,10 +345,6 @@ type Session struct {
 // NewSession copies deps to the heap. On a request path use
 // Engine.NewSession, which shares the engine's copy.
 func NewSession(ctx context.Context, deps SessionDeps) *Session {
-	if !deps.envelopeReqsReady {
-		deps.envelopeReqs = resolveEnvelopePluginReqs(nil, deps.Director)
-		deps.envelopeReqsReady = true
-	}
 	return newSession(ctx, &deps)
 }
 
@@ -891,17 +884,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		// mutating it in place, so inboundBody safely aliases body without copying.
 		apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(s.Request.Headers))
 	}
-	var (
-		parseResult *fwkrh.ParseResult
-		parseErr    error
-	)
-	if envResult, ok := s.tryParseEnvelope(ctx, parser, s.Request.RawBody); ok {
-		parseResult = envResult
-	} else {
-		before := time.Now()
-		parseResult, parseErr = parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
-		metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
-	}
+	before := time.Now()
+	parseResult, parseErr := parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
+	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
 
 	var inboundToolSnapshot toolcalling.RequestSnapshot
 	hasInboundToolSnapshot := false

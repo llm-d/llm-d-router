@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
@@ -240,13 +239,6 @@ func CacheSaltFromBody(body *fwkrequest.InferenceRequestBody) string {
 	case body.TextToSpeech != nil:
 		return speechCacheSalt(body.TextToSpeech)
 	default:
-		if payload, ok := body.Payload.(fwkrequest.PayloadMap); ok {
-			if val, found := reqcommon.FieldValue(payload, reqcommon.FieldCacheSalt); found {
-				if s, isStr := val.(string); isStr {
-					return s
-				}
-			}
-		}
 		return ""
 	}
 }
