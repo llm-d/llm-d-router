@@ -25,6 +25,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
 // SessionStateProducerType is the plugin type registered with the framework.
@@ -82,24 +83,28 @@ func (s ResponseSignal) isToolCall() bool {
 // publishes it from RequestHeader, so flow-control and scheduling plugins read
 // the latest counters, endpoint binding, and token totals while the request waits.
 type SessionState struct {
-	SessionID           string
-	TurnsTaken          int64
-	Duration            time.Duration
-	LastSeenAt          time.Time
-	LastResponseAt      time.Time
-	InFlightRequests    int64
-	InFlightRequestIDs  []string
-	CompletedRequests   int64
-	TotalInputTokens    int64
-	TotalOutputTokens   int64
-	TotalCachedTokens   int64
-	Endpoint            string
-	ContextTokens       int64
-	InFlightTokens      int64
-	Status              LifecycleStatus
-	LastStateChangeAt   time.Time
-	LastFinishReason    string
-	LastTurnHadToolCall bool
+	SessionID              string
+	TurnsTaken             int64
+	Duration               time.Duration
+	LastSeenAt             time.Time
+	LastResponseAt         time.Time
+	InFlightRequests       int64
+	InFlightRequestIDs     []string
+	CompletedRequests      int64
+	TotalInputTokens       int64
+	TotalOutputTokens      int64
+	TotalCachedTokens      int64
+	Endpoint               string
+	ContextTokens          int64
+	InFlightTokens         int64
+	Status                 LifecycleStatus
+	LastStateChangeAt      time.Time
+	LastFinishReason       string
+	LastTurnHadToolCall    bool
+	PromptBlockHashes      attrprefix.PromptBlockHashes
+	LastCompletionTokens   int64
+	LastCompletionEndpoint string
+	VisitedEndpoints       []string
 }
 
 // ContextSize returns the estimated context token footprint for the session.

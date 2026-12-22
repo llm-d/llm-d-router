@@ -32,6 +32,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 )
@@ -61,6 +62,11 @@ type Parameters struct {
 	// MaxIdentityBytes is the longest agent identity tracked; requests with a
 	// longer identity get no session state. Zero disables the limit.
 	MaxIdentityBytes int `json:"maxIdentityBytes,omitempty"`
+	// PrefixProducerName selects which prefix-cache producer's
+	// PromptBlockHashes attribute to capture in PreRequest. Empty defaults to
+	// approx-prefix-cache-producer; set it to a precise-prefix-cache-producer
+	// instance name to capture precise block hashes instead.
+	PrefixProducerName string `json:"prefixProducerName,omitempty"`
 }
 
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
@@ -98,6 +104,7 @@ type Producer struct {
 	typedName          fwkplugin.TypedName
 	dk                 fwkplugin.DataKey
 	endpointSessionsDK fwkplugin.DataKey
+	promptHashesDK     fwkplugin.DataKey
 
 	registry SessionStateRegistry
 
@@ -131,6 +138,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		typedName:             fwkplugin.TypedName{Type: SessionStateProducerType, Name: name},
 		dk:                    SessionStateDataKey.WithNonEmptyProducerName(name),
 		endpointSessionsDK:    EndpointSessionsDataKey.WithNonEmptyProducerName(name),
+		promptHashesDK:        attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName(params.PrefixProducerName),
 		evictionTTL:           ttl,
 		evictionSweepInterval: sweep,
 		maxIdentityBytes:      params.MaxIdentityBytes,
@@ -161,6 +169,7 @@ func (p *Producer) Produces() map[fwkplugin.DataKey]any {
 func (p *Producer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
+		Optional: map[fwkplugin.DataKey]any{p.promptHashesDK: attrprefix.PromptBlockHashes{}},
 	}
 }
 
@@ -255,7 +264,8 @@ func (p *Producer) PreRequest(ctx context.Context, request *fwksched.InferenceRe
 		return nil
 	}
 
-	if p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes)) {
+	promptHashes, _ := attrprefix.ReadPromptBlockHashes(request, p.promptHashesDK)
+	if p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes), promptHashes) {
 		if ctx != nil && request.RequestID != "" {
 			reqID := request.RequestID
 			stop := context.AfterFunc(ctx, func() {

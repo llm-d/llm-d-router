@@ -24,10 +24,12 @@ import (
 	"time"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
 type inflightRequest struct {
 	estimate   int64
+	endpoint   string
 	stopCancel func() bool
 }
 
@@ -53,8 +55,29 @@ type sessionRecord struct {
 	published atomic.Pointer[SessionState]
 
 	// Endpoint bucket accounting state, guarded by SessionStateRegistry.mu.
-	bucket          *endpointBucket
-	accountedTokens int64
+	bucket           *endpointBucket
+	accountedTokens  int64
+	visitedEndpoints map[string]struct{}
+}
+
+func (record *sessionRecord) syncVisitedEndpointsLocked() {
+	if len(record.visitedEndpoints) == 0 {
+		record.state.VisitedEndpoints = nil
+		return
+	}
+	eps := make([]string, 0, len(record.visitedEndpoints))
+	for ep := range record.visitedEndpoints {
+		eps = append(eps, ep)
+	}
+	slices.Sort(eps)
+	record.state.VisitedEndpoints = eps
+}
+
+func cloneSessionState(state SessionState) SessionState {
+	state.InFlightRequestIDs = slices.Clone(state.InFlightRequestIDs)
+	state.PromptBlockHashes = state.PromptBlockHashes.Clone()
+	state.VisitedEndpoints = slices.Clone(state.VisitedEndpoints)
+	return state
 }
 
 func (record *sessionRecord) syncInflightLocked() {
@@ -110,8 +133,7 @@ func (b *endpointBucket) session(id string) (SessionState, bool) {
 	if pub == nil || !b.alive.Load() || pub.Endpoint != b.id {
 		return SessionState{}, false
 	}
-	state := *pub
-	state.InFlightRequestIDs = slices.Clone(state.InFlightRequestIDs)
+	state := cloneSessionState(*pub)
 	state.Duration = max(time.Since(rec.firstSeenAt), 0)
 	return state, true
 }
@@ -143,8 +165,7 @@ func (b *endpointBucket) snapshotLocked() []SessionState {
 	now := time.Now()
 	out := make([]SessionState, 0, len(b.records))
 	for _, record := range b.records {
-		state := record.state
-		state.InFlightRequestIDs = slices.Clone(state.InFlightRequestIDs)
+		state := cloneSessionState(record.state)
 		state.Duration = max(now.Sub(record.firstSeenAt), 0)
 		out = append(out, state)
 	}
@@ -161,8 +182,7 @@ type observation struct {
 }
 
 func (o observation) state() SessionState {
-	state := *o.record.published.Load()
-	state.InFlightRequestIDs = slices.Clone(state.InFlightRequestIDs)
+	state := cloneSessionState(*o.record.published.Load())
 	state.LastSeenAt = o.prevSeenAt
 	state.Duration = o.observedAt.Sub(o.record.firstSeenAt)
 	return state
@@ -274,11 +294,12 @@ func (r *SessionStateRegistry) GetState(identity string) SessionState {
 }
 
 // RecordDispatch records one request dispatched for the session, binds or moves
-// its endpoint when non-empty and registered, charges promptEstimate into
+// its endpoint when non-empty and registered, records opaque producer-tagged
+// prompt block hashes when provided, charges promptEstimate into
 // InFlightTokens, and ends the pending state of requestID, if any. Returns true
 // when a new in-flight entry is inserted, and false for an empty identity or
 // requestID or a duplicate in-flight requestID on the same session.
-func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint string, promptEstimate int64) bool {
+func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint string, promptEstimate int64, promptHashes attrprefix.PromptBlockHashes) bool {
 	if identity == "" || requestID == "" {
 		return false
 	}
@@ -298,9 +319,24 @@ func (r *SessionStateRegistry) RecordDispatch(identity, requestID, endpoint stri
 	if record.inflight == nil {
 		record.inflight = make(map[string]inflightRequest)
 	}
-	record.inflight[requestID] = inflightRequest{estimate: max(promptEstimate, 0)}
+	dispatchedEndpoint := ""
 	if endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[endpoint] != nil) {
+		dispatchedEndpoint = endpoint
 		record.state.Endpoint = endpoint
+		if record.visitedEndpoints == nil {
+			record.visitedEndpoints = make(map[string]struct{})
+		}
+		if _, seen := record.visitedEndpoints[endpoint]; !seen {
+			record.visitedEndpoints[endpoint] = struct{}{}
+			record.syncVisitedEndpointsLocked()
+		}
+	}
+	record.inflight[requestID] = inflightRequest{
+		estimate: max(promptEstimate, 0),
+		endpoint: dispatchedEndpoint,
+	}
+	if promptHashes.ProducerName != "" && len(promptHashes.Hashes) > 0 {
+		record.state.PromptBlockHashes = promptHashes.Clone()
 	}
 	record.state.TurnsTaken++
 	record.syncInflightLocked()
@@ -409,6 +445,13 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 		record.state.TotalInputTokens += usage.InputTokens
 		record.state.TotalOutputTokens += usage.OutputTokens
 		record.state.TotalCachedTokens += usage.CachedTokens
+		if entry.endpoint != "" && (r.registeredEndpoints == nil || r.registeredEndpoints[entry.endpoint] != nil) {
+			record.state.LastCompletionTokens = usage.OutputTokens
+			record.state.LastCompletionEndpoint = entry.endpoint
+		} else {
+			record.state.LastCompletionTokens = 0
+			record.state.LastCompletionEndpoint = ""
+		}
 		turnHadToolCall = signal.isToolCall()
 		record.state.LastFinishReason = signal.FinishReason
 		record.state.LastTurnHadToolCall = turnHadToolCall
@@ -427,14 +470,35 @@ func (r *SessionStateRegistry) RecordResponse(identity, requestID string, natura
 
 func (r *SessionStateRegistry) removeEndpointLocked(endpoint string) {
 	bucket := r.byEndpoint[endpoint]
-	if bucket == nil {
-		return
+	if bucket != nil {
+		bucket.alive.Store(false)
+		delete(r.byEndpoint, endpoint)
+		for identity, record := range bucket.records {
+			record.state.Endpoint = ""
+			if record.state.LastCompletionEndpoint == endpoint {
+				record.state.LastCompletionEndpoint = ""
+				record.state.LastCompletionTokens = 0
+			}
+			delete(record.visitedEndpoints, endpoint)
+			record.syncVisitedEndpointsLocked()
+			r.syncRecordLocked(identity, record)
+		}
 	}
-	bucket.alive.Store(false)
-	delete(r.byEndpoint, endpoint)
-	for identity, record := range bucket.records {
-		record.state.Endpoint = ""
-		r.syncRecordLocked(identity, record)
+	for identity, record := range r.sessions {
+		changed := false
+		if _, visited := record.visitedEndpoints[endpoint]; visited {
+			delete(record.visitedEndpoints, endpoint)
+			record.syncVisitedEndpointsLocked()
+			changed = true
+		}
+		if record.state.LastCompletionEndpoint == endpoint {
+			record.state.LastCompletionEndpoint = ""
+			record.state.LastCompletionTokens = 0
+			changed = true
+		}
+		if changed {
+			r.syncRecordLocked(identity, record)
+		}
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"math"
+	"slices"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -33,6 +34,42 @@ import (
 )
 
 var PrefixCacheMatchInfoDataKey = plugin.NewDataKey("PrefixCacheMatchInfoDataKey", approxprefixconstants.ApproxPrefixCachePluginType)
+
+// PromptBlockHashesDataKey identifies the opaque, producer-tagged block-hash
+// chain published on the request attribute store by a prefix cache producer.
+var PromptBlockHashesDataKey = plugin.NewDataKey("PromptBlockHashesDataKey", approxprefixconstants.ApproxPrefixCachePluginType)
+
+// PromptBlockHashes holds the opaque block-hash chain for one request's prompt,
+// tagged with the issuing prefix producer's name and block size so readers only
+// peek against the producer whose hash domain generated Hashes.
+type PromptBlockHashes struct {
+	ProducerName    string
+	BlockSizeTokens int
+	Hashes          []uint64
+}
+
+// Clone returns a copy of p with an independent Hashes slice.
+func (p PromptBlockHashes) Clone() PromptBlockHashes {
+	return PromptBlockHashes{
+		ProducerName:    p.ProducerName,
+		BlockSizeTokens: p.BlockSizeTokens,
+		Hashes:          slices.Clone(p.Hashes),
+	}
+}
+
+// PrefixCachePeeker reads contiguous prefix residency for a sequence of
+// producer-issued block hashes on one endpoint without updating eviction recency
+// or emitting hot-path lookup metrics. The ok result is false when the
+// underlying index backend does not support non-promoting peek, so callers can
+// fall back instead of treating an unsupported backend as a zero hit.
+type PrefixCachePeeker interface {
+	PeekPrefixMatch(hashes []uint64, endpointID string) (matchedBlocks int, blockSize int, ok bool)
+}
+
+// ReadPromptBlockHashes reads the PromptBlockHashes published under key on r.
+func ReadPromptBlockHashes(r *fwksched.InferenceRequest, key plugin.DataKey) (PromptBlockHashes, bool) {
+	return fwksched.ReadRequestAttribute[PromptBlockHashes](r, key)
+}
 
 // PrefixHashSetDataKey carries the cross-replica recent-window of prefix block
 // hashes this EPP believes an endpoint holds. Used by approx-prefix-cache-producer

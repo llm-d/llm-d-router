@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
 func registrySessionCount(registry *SessionStateRegistry) int {
@@ -102,7 +103,7 @@ func TestRegistryRecordsDispatchAndResponse(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 10)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 10, attrprefix.PromptBlockHashes{})
 	state := registry.GetState("session-a")
 	assert.Equal(t, "session-a", state.SessionID)
 	assert.Equal(t, "default/pod-a", state.Endpoint)
@@ -128,12 +129,12 @@ func TestRegistryIgnoresEmptyIdentityOrRequestID(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("", "req-1", "default/pod-a", 100)
-	registry.RecordDispatch("session-a", "", "default/pod-a", 100)
+	registry.RecordDispatch("", "req-1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
+	registry.RecordDispatch("session-a", "", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	assert.Zero(t, registrySessionCount(registry))
 	assert.Empty(t, registryBucketSessions(registry, "default/pod-a"))
 
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 100)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("", "req-1", true, TurnUsage{TotalTokens: 500}, ResponseSignal{})
 	registry.RecordResponse("session-a", "", true, TurnUsage{TotalTokens: 500}, ResponseSignal{})
 	state := registry.GetState("session-a")
@@ -146,7 +147,7 @@ func TestRegistryRecordsAbnormalResponse(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 150)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 150, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-1", false, TurnUsage{InputTokens: 12, OutputTokens: 34}, ResponseSignal{})
 	state := registry.GetState("session-a")
 	assert.Zero(t, state.InFlightRequests)
@@ -170,7 +171,7 @@ func TestRegistrySessionsAreIsolated(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "", 0)
+	registry.RecordDispatch("session-a", "req-1", "", 0, attrprefix.PromptBlockHashes{})
 	other := registry.GetState("session-b")
 	assert.Zero(t, other.TurnsTaken)
 	assert.Zero(t, other.InFlightRequests)
@@ -185,7 +186,7 @@ func TestRegistryEvictsIdleSessions(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 50)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 50, attrprefix.PromptBlockHashes{})
 	ttl := time.Hour
 	start := time.Now().Add(-2 * ttl)
 	setRegistrySessionTimes(t, registry, "session-a", start, start)
@@ -237,7 +238,7 @@ func TestRegistryEvictionCountsResponseActivity(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "", 0)
+	registry.RecordDispatch("session-a", "req-1", "", 0, attrprefix.PromptBlockHashes{})
 	ttl := time.Hour
 	start := time.Now().Add(-2 * ttl)
 	setRegistrySessionTimes(t, registry, "session-a", start, start)
@@ -256,8 +257,8 @@ func TestRegistryRecordsResponseTimeAndCachedTokens(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "", 0)
-	registry.RecordDispatch("session-a", "req-2", "", 0)
+	registry.RecordDispatch("session-a", "req-1", "", 0, attrprefix.PromptBlockHashes{})
+	registry.RecordDispatch("session-a", "req-2", "", 0, attrprefix.PromptBlockHashes{})
 
 	before := time.Now()
 	registry.RecordResponse("session-a", "req-1", false, TurnUsage{InputTokens: 9, CachedTokens: 9}, ResponseSignal{})
@@ -293,7 +294,7 @@ func TestRegistryConcurrentUpdates(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			reqID := fmt.Sprintf("req-%d", idx)
-			registry.RecordDispatch("session-a", reqID, "default/pod-a", 10)
+			registry.RecordDispatch("session-a", reqID, "default/pod-a", 10, attrprefix.PromptBlockHashes{})
 			registry.RecordResponse("session-a", reqID, true, TurnUsage{InputTokens: 2, OutputTokens: 3, TotalTokens: 5}, ResponseSignal{})
 		}(i)
 	}
@@ -326,12 +327,12 @@ func TestRegistryParallelInFlightSettlesIndependently(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "turn-1", "default/pod-a", 100)
+	registry.RecordDispatch("session-a", "turn-1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "turn-1", true, TurnUsage{TotalTokens: 300}, ResponseSignal{})
 
 	// Two parallel requests overlap on the same session and settle out of order.
-	registry.RecordDispatch("session-a", "big", "default/pod-a", 500)
-	registry.RecordDispatch("session-a", "small", "default/pod-a", 100)
+	registry.RecordDispatch("session-a", "big", "default/pod-a", 500, attrprefix.PromptBlockHashes{})
+	registry.RecordDispatch("session-a", "small", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 
 	state := registry.GetState("session-a")
 	assert.Equal(t, int64(2), state.InFlightRequests)
@@ -357,10 +358,10 @@ func TestRegistryDuplicateDispatchDoesNotDoubleCharge(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 120)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 120, attrprefix.PromptBlockHashes{})
 	// A duplicate dispatch for an already in-flight requestID must not
 	// double-charge InFlightTokens or move the session's endpoint binding.
-	registry.RecordDispatch("session-a", "req-1", "default/pod-b", 240)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-b", 240, attrprefix.PromptBlockHashes{})
 
 	state := registry.GetState("session-a")
 	assert.Equal(t, int64(1), state.TurnsTaken)
@@ -387,8 +388,8 @@ func TestRegistryResponseDoesNotAffectOtherSession(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-from-a", "default/pod-a", 100)
-	registry.RecordDispatch("session-b", "req-from-b", "default/pod-b", 200)
+	registry.RecordDispatch("session-a", "req-from-a", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
+	registry.RecordDispatch("session-b", "req-from-b", "default/pod-b", 200, attrprefix.PromptBlockHashes{})
 
 	// Settling session-b with session-a's requestID must not touch either session.
 	registry.RecordResponse("session-b", "req-from-a", true, TurnUsage{TotalTokens: 999}, ResponseSignal{})
@@ -418,13 +419,13 @@ func TestRegistryContextTokensFallbackOnEmptyUsage(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 400)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 400, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-1", true, TurnUsage{}, ResponseSignal{})
 	state := registry.GetState("session-a")
 	assert.Equal(t, int64(400), state.ContextTokens)
 
 	// A smaller estimate on a turn without usage must not shrink ContextTokens.
-	registry.RecordDispatch("session-a", "req-2", "default/pod-a", 150)
+	registry.RecordDispatch("session-a", "req-2", "default/pod-a", 150, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-2", true, TurnUsage{}, ResponseSignal{})
 	state = registry.GetState("session-a")
 	assert.Equal(t, int64(400), state.ContextTokens)
@@ -439,14 +440,14 @@ func TestRegistryMovesSessionBetweenEndpointsAndUnregistersEndpoint(t *testing.T
 	viewA := registry.RegisterEndpoint("default/pod-a", epA)
 	viewB := registry.RegisterEndpoint("default/pod-b", epB)
 
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 100)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-1", true, TurnUsage{TotalTokens: 250}, ResponseSignal{})
-	registry.RecordDispatch("session-b", "req-2", "default/pod-a", 80)
+	registry.RecordDispatch("session-b", "req-2", "default/pod-a", 80, attrprefix.PromptBlockHashes{})
 
 	assert.Len(t, viewA.Sessions(), 2)
 
 	// Move session-a from pod-a to pod-b.
-	registry.RecordDispatch("session-a", "req-3", "default/pod-b", 300)
+	registry.RecordDispatch("session-a", "req-3", "default/pod-b", 300, attrprefix.PromptBlockHashes{})
 	assert.Equal(t, "default/pod-b", registry.GetState("session-a").Endpoint)
 
 	podASessions := viewA.Sessions()
@@ -472,18 +473,18 @@ func TestRegistryAbnormalResponseIgnoresPartialTotalTokens(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{}
-	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 200)
+	registry.RecordDispatch("session-a", "req-1", "default/pod-a", 200, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-1", true, TurnUsage{TotalTokens: 500}, ResponseSignal{})
 
 	// An aborted stream carrying partial TotalTokens must not shrink ContextTokens.
-	registry.RecordDispatch("session-a", "req-2", "default/pod-a", 150)
+	registry.RecordDispatch("session-a", "req-2", "default/pod-a", 150, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-2", false, TurnUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}, ResponseSignal{})
 	state := registry.GetState("session-a")
 	assert.Equal(t, int64(500), state.ContextTokens)
 	assert.Equal(t, int64(1), state.CompletedRequests)
 
 	// An aborted stream with a larger prompt estimate raises ContextTokens to the estimate.
-	registry.RecordDispatch("session-a", "req-3", "default/pod-a", 700)
+	registry.RecordDispatch("session-a", "req-3", "default/pod-a", 700, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "req-3", false, TurnUsage{TotalTokens: 20}, ResponseSignal{})
 	state = registry.GetState("session-a")
 	assert.Equal(t, int64(700), state.ContextTokens)
@@ -498,11 +499,11 @@ func TestRegistryEvictIdleAndRebindUpdateRegisteredViews(t *testing.T) {
 	viewA := registry.RegisterEndpoint("default/pod-a", epA)
 	viewB := registry.RegisterEndpoint("default/pod-b", epB)
 
-	registry.RecordDispatch("s1", "r1", "default/pod-a", 100)
+	registry.RecordDispatch("s1", "r1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("s1", "r1", true, TurnUsage{TotalTokens: 300}, ResponseSignal{})
-	registry.RecordDispatch("s2", "r2", "default/pod-a", 100)
+	registry.RecordDispatch("s2", "r2", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("s2", "r2", true, TurnUsage{TotalTokens: 200}, ResponseSignal{})
-	registry.RecordDispatch("s3", "r3", "default/pod-a", 100)
+	registry.RecordDispatch("s3", "r3", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("s3", "r3", true, TurnUsage{TotalTokens: 150}, ResponseSignal{})
 
 	now := time.Now()
@@ -526,7 +527,7 @@ func TestRegistryEvictIdleAndRebindUpdateRegisteredViews(t *testing.T) {
 	assert.False(t, found)
 
 	// Rebinding s2 to pod-b updates both pod-a and pod-b views.
-	registry.RecordDispatch("s2", "r2b", "default/pod-b", 250)
+	registry.RecordDispatch("s2", "r2b", "default/pod-b", 250, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("s2", "r2b", true, TurnUsage{TotalTokens: 260}, ResponseSignal{})
 	assert.Equal(t, int64(150), viewA.TotalContextTokens())
 	assert.Equal(t, int64(260), viewB.TotalContextTokens())
@@ -544,10 +545,10 @@ func TestRegistryDispatchToUnregisteredEndpointKeepsExistingBinding(t *testing.T
 	epA := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: "pod-a"}}, nil)
 	viewA := registry.RegisterEndpoint("default/pod-a", epA)
 
-	registry.RecordDispatch("s1", "r1", "default/pod-a", 100)
+	registry.RecordDispatch("s1", "r1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("s1", "r1", true, TurnUsage{TotalTokens: 200}, ResponseSignal{})
 
-	registry.RecordDispatch("s1", "r2", "default/pod-unregistered", 300)
+	registry.RecordDispatch("s1", "r2", "default/pod-unregistered", 300, attrprefix.PromptBlockHashes{})
 	state := registry.GetState("s1")
 	assert.Equal(t, "default/pod-a", state.Endpoint)
 	require.Len(t, viewA.Sessions(), 1)
@@ -585,7 +586,7 @@ func TestRegistryConcurrentReadsAndLifecycle(t *testing.T) {
 					registry.ReleasePending(reqID)
 					continue
 				}
-				registry.RecordDispatch(sid, reqID, ep, 100+int64(i))
+				registry.RecordDispatch(sid, reqID, ep, 100+int64(i), attrprefix.PromptBlockHashes{})
 				registry.RecordResponse(sid, reqID, i%3 != 0, TurnUsage{
 					InputTokens:  80,
 					OutputTokens: 20,
@@ -678,7 +679,7 @@ func TestRegistryEvictsLeastRecentlyActiveSessionAtBound(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{maxSessions: 2}
-	registry.RecordDispatch("session-a", "request-1", "", 0)
+	registry.RecordDispatch("session-a", "request-1", "", 0, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-a", "request-1", true, TurnUsage{}, ResponseSignal{})
 	registry.GetState("session-b")
 	// A new turn makes session-a the most recently active session.
@@ -695,7 +696,7 @@ func TestRegistryBoundCountsResponseActivity(t *testing.T) {
 	t.Parallel()
 
 	registry := &SessionStateRegistry{maxSessions: 2}
-	registry.RecordDispatch("session-a", "request-1", "", 0)
+	registry.RecordDispatch("session-a", "request-1", "", 0, attrprefix.PromptBlockHashes{})
 	registry.GetState("session-b")
 	// The response of session-a ends after session-b was last seen.
 	registry.RecordResponse("session-a", "request-1", true, TurnUsage{}, ResponseSignal{})
@@ -715,7 +716,7 @@ func TestRegistryBoundKeepsPendingAndInFlightSessions(t *testing.T) {
 	assert.Equal(t, 2, registrySessionCount(registry), "a session with a pending request is not evicted")
 	assertIdleListConsistent(t, registry)
 
-	registry.RecordDispatch("session-a", "request-1", "", 0)
+	registry.RecordDispatch("session-a", "request-1", "", 0, attrprefix.PromptBlockHashes{})
 	registry.GetState("session-c")
 	assert.True(t, registryHasSession(registry, "session-a"), "a session with an in-flight request is not evicted")
 	assert.False(t, registryHasSession(registry, "session-b"))
@@ -807,7 +808,7 @@ func TestRegistryBoundUnderConcurrentSessions(t *testing.T) {
 			identity := fmt.Sprintf("session-%d", i)
 			requestID := fmt.Sprintf("request-%d", i)
 			registry.observe(identity, requestID)
-			registry.RecordDispatch(identity, requestID, "", 0)
+			registry.RecordDispatch(identity, requestID, "", 0, attrprefix.PromptBlockHashes{})
 			registry.RecordResponse(identity, requestID, true, TurnUsage{}, ResponseSignal{})
 		}()
 	}
@@ -841,7 +842,7 @@ func TestRegistryLifecycleStatusTransitions(t *testing.T) {
 	assert.Equal(t, initialChangeAt, s.LastStateChangeAt)
 
 	// Dispatch moves new -> running.
-	registry.RecordDispatch("session-lifecycle", "req-1", "default/pod-a", 100)
+	registry.RecordDispatch("session-lifecycle", "req-1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	s = registry.GetState("session-lifecycle")
 	assert.Equal(t, LifecycleStatusRunning, s.Status)
 	assert.False(t, s.LastStateChangeAt.Before(initialChangeAt))
@@ -856,7 +857,7 @@ func TestRegistryLifecycleStatusTransitions(t *testing.T) {
 	assert.False(t, s.LastStateChangeAt.Before(runningChangeAt))
 
 	// Next dispatch moves acting -> running.
-	registry.RecordDispatch("session-lifecycle", "req-2", "default/pod-a", 150)
+	registry.RecordDispatch("session-lifecycle", "req-2", "default/pod-a", 150, attrprefix.PromptBlockHashes{})
 	s = registry.GetState("session-lifecycle")
 	assert.Equal(t, LifecycleStatusRunning, s.Status)
 
@@ -868,7 +869,7 @@ func TestRegistryLifecycleStatusTransitions(t *testing.T) {
 	assert.True(t, s.LastTurnHadToolCall)
 
 	// Natural response with stop moves running -> idle.
-	registry.RecordDispatch("session-lifecycle", "req-3", "default/pod-a", 200)
+	registry.RecordDispatch("session-lifecycle", "req-3", "default/pod-a", 200, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-lifecycle", "req-3", true, TurnUsage{TotalTokens: 250}, ResponseSignal{FinishReason: "stop"})
 	s = registry.GetState("session-lifecycle")
 	assert.Equal(t, LifecycleStatusIdle, s.Status)
@@ -876,7 +877,7 @@ func TestRegistryLifecycleStatusTransitions(t *testing.T) {
 	assert.False(t, s.LastTurnHadToolCall)
 
 	// Abnormal termination moves running -> idle without overwriting LastFinishReason/LastTurnHadToolCall.
-	registry.RecordDispatch("session-lifecycle", "req-4", "default/pod-a", 210)
+	registry.RecordDispatch("session-lifecycle", "req-4", "default/pod-a", 210, attrprefix.PromptBlockHashes{})
 	registry.RecordResponse("session-lifecycle", "req-4", false, TurnUsage{}, ResponseSignal{FinishReason: "tool_calls", HasToolCalls: true})
 	s = registry.GetState("session-lifecycle")
 	assert.Equal(t, LifecycleStatusIdle, s.Status)
@@ -891,7 +892,7 @@ func TestRegistryLifecycleStatusTransitions(t *testing.T) {
 	registry.mu.Unlock()
 	assert.Equal(t, LifecycleStatusArchived, registry.GetState("session-lifecycle").Status)
 
-	registry.RecordDispatch("session-lifecycle", "req-5", "default/pod-a", 220)
+	registry.RecordDispatch("session-lifecycle", "req-5", "default/pod-a", 220, attrprefix.PromptBlockHashes{})
 	assert.Equal(t, LifecycleStatusRunning, registry.GetState("session-lifecycle").Status)
 }
 
@@ -900,12 +901,12 @@ func TestRegistryLifecycleConcurrentTurnsReferenceCountedRunning(t *testing.T) {
 
 	registry := &SessionStateRegistry{}
 
-	registry.RecordDispatch("session-concurrent", "req-1", "default/pod-a", 100)
+	registry.RecordDispatch("session-concurrent", "req-1", "default/pod-a", 100, attrprefix.PromptBlockHashes{})
 	firstRunningAt := registry.GetState("session-concurrent").LastStateChangeAt
 	assert.Equal(t, LifecycleStatusRunning, registry.GetState("session-concurrent").Status)
 
 	// Second concurrent turn keeps status running without changing LastStateChangeAt.
-	registry.RecordDispatch("session-concurrent", "req-2", "default/pod-a", 120)
+	registry.RecordDispatch("session-concurrent", "req-2", "default/pod-a", 120, attrprefix.PromptBlockHashes{})
 	s := registry.GetState("session-concurrent")
 	assert.Equal(t, LifecycleStatusRunning, s.Status)
 	assert.Equal(t, int64(2), s.InFlightRequests)

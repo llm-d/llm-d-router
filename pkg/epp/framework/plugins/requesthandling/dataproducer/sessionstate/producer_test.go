@@ -37,6 +37,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	attrsession "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/session"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
@@ -110,7 +111,10 @@ func TestFactoryAndProduces(t *testing.T) {
 	consumed, ok := dependencies.Required[agentidentity.AgentIdentityKey]
 	require.True(t, ok)
 	assert.IsType(t, "", consumed)
-	assert.Empty(t, dependencies.Optional)
+	optHashes, ok := dependencies.Optional[attrprefix.PromptBlockHashesDataKey]
+	require.True(t, ok)
+	assert.IsType(t, attrprefix.PromptBlockHashes{}, optHashes)
+	assert.Len(t, dependencies.Optional, 1)
 }
 
 func TestAgentIdentityIsARequiredDependency(t *testing.T) {

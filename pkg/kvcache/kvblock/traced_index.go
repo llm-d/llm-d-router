@@ -181,6 +181,10 @@ func (t *tracedIndex) Clear(ctx context.Context, podIdentifier string) error {
 	return t.next.Clear(ctx, podIdentifier)
 }
 
+func (t *tracedIndex) Unwrap() Index {
+	return t.next
+}
+
 func keyTypeLabel(keyType KeyType) string {
 	switch keyType {
 	case EngineKey:

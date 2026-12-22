@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +73,7 @@ var (
 	_ datalayer.Registrant              = &dataProducer{}
 	_ datalayer.CrossReplicaContributor = (*dataProducer)(nil)
 	_ datalayer.CrossReplicaImporter    = (*dataProducer)(nil)
+	_ attrprefix.PrefixCachePeeker      = (*dataProducer)(nil)
 )
 
 // indexUpdateStateKey identifies the optimistic index update for a request.
@@ -90,8 +92,10 @@ type dataProducer struct {
 	pluginState           *plugin.PluginState
 	wg                    sync.WaitGroup // Used for waiting on async cache updates in tests.
 	dk                    plugin.DataKey
+	promptHashesDK        plugin.DataKey
 	syncHashDK            plugin.DataKey
 	syncCrossReplicaState bool
+	lastBlockSize         atomic.Int64
 	recent                *recentWindow
 	// registeredEndpoints maps endpointID to the Endpoint pointer last seen on
 	// AddOrUpdate so Extract can ignore stale deletes for a replaced object.
@@ -180,7 +184,10 @@ func (p *dataProducer) snapshotState() prefixIndexState {
 
 // Produces returns the data produced by the plugin.
 func (p *dataProducer) Produces() map[plugin.DataKey]any {
-	out := map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	out := map[plugin.DataKey]any{
+		p.dk:             attrprefix.PrefixCacheMatchInfo{},
+		p.promptHashesDK: attrprefix.PromptBlockHashes{},
+	}
 	if p.syncCrossReplicaState {
 		out[p.syncHashDK] = attrprefix.PrefixHashSet{}
 	}
@@ -267,6 +274,7 @@ func newDataProducer(ctx context.Context, name string, config config, handle plu
 		indexerInst:           indexer,
 		pluginState:           plugin.NewPluginState(ctx),
 		dk:                    attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(name),
+		promptHashesDK:        attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName(name),
 		syncHashDK:            attrprefix.PrefixHashSetDataKey.WithNonEmptyProducerName(name),
 		syncCrossReplicaState: syncCrossReplicaState,
 		recent:                newRecentWindow(maxSynced),
@@ -367,6 +375,47 @@ func (p *dataProducer) PluginState() *plugin.PluginState {
 	return p.pluginState
 }
 
+// PeekPrefixMatch returns the contiguous leading block count in hashes cached
+// on endpointID and the producer's block size in tokens, without updating eviction
+// recency.
+func (p *dataProducer) PeekPrefixMatch(hashes []uint64, endpointID string) (matchedBlocks int, blockSize int, ok bool) {
+	blockSize = p.peekBlockSize()
+	if p.indexerInst == nil {
+		return 0, blockSize, false
+	}
+	if len(hashes) == 0 || endpointID == "" {
+		return 0, blockSize, true
+	}
+	pod := parseServerID(endpointID)
+	blockHashes := uint64sToBlockHashes(hashes)
+	if concreteIdx, isConcrete := p.indexerInst.(*indexer); isConcrete {
+		return concreteIdx.peekPrefixMatch(blockHashes, pod), blockSize, true
+	}
+	res := p.indexerInst.MatchLongestPrefix(blockHashes, []ServerID{pod})
+	if len(res) == 0 {
+		return 0, blockSize, true
+	}
+	return res[0], blockSize, true
+}
+
+func (p *dataProducer) peekBlockSize() int {
+	if bs := int(p.lastBlockSize.Load()); bs > 0 {
+		return bs
+	}
+	if p.config.BlockSizeTokens > 0 {
+		return max(p.config.BlockSizeTokens, minBlockSizeTokens)
+	}
+	return max(defaultBlockSizeTokens, minBlockSizeTokens)
+}
+
+func parseServerID(endpointID string) ServerID {
+	ns, name, ok := strings.Cut(endpointID, "/")
+	if !ok {
+		return ServerID{Name: endpointID}
+	}
+	return ServerID{Namespace: ns, Name: name}
+}
+
 const stackCandidateLimit = 128
 
 // Produce is called by the director before scheduling requests.
@@ -376,7 +425,19 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	}
 
 	blockSize := p.GetBlockSize(pods)
+	p.lastBlockSize.Store(int64(blockSize))
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
+	if request != nil && len(perPromptHashes) > 0 && len(perPromptHashes[0]) > 0 {
+		rawHashes := make([]uint64, len(perPromptHashes[0]))
+		for i, h := range perPromptHashes[0] {
+			rawHashes[i] = uint64(h)
+		}
+		request.PutAttribute(p.promptHashesDK, attrprefix.PromptBlockHashes{
+			ProducerName:    p.typedName.Name,
+			BlockSizeTokens: blockSize,
+			Hashes:          rawHashes,
+		})
+	}
 
 	var stackCandidates [stackCandidateLimit]ServerID
 	candidates := stackCandidates[:0]

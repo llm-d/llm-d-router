@@ -163,6 +163,33 @@ type Index interface {
 	Clear(ctx context.Context, podIdentifier string) error
 }
 
+// KeyPeeker is an optional Index capability that inspects contiguous prefix
+// residency for a single pod identifier without updating eviction recency or
+// emitting hot-path lookup metrics.
+type KeyPeeker interface {
+	PeekPrefix(requestKeys []BlockHash, podIdentifier string) int
+}
+
+// PeekPrefix inspects contiguous prefix residency for podIdentifier on idx
+// without updating eviction recency, unwrapping instrumented or traced wrappers.
+// Returns (0, false) when idx does not support non-promoting peeks.
+func PeekPrefix(idx Index, requestKeys []BlockHash, podIdentifier string) (int, bool) {
+	type indexUnwrapper interface {
+		Unwrap() Index
+	}
+	for cur := idx; cur != nil; {
+		if peeker, ok := cur.(KeyPeeker); ok {
+			return peeker.PeekPrefix(requestKeys, podIdentifier), true
+		}
+		u, ok := cur.(indexUnwrapper)
+		if !ok {
+			return 0, false
+		}
+		cur = u.Unwrap()
+	}
+	return 0, false
+}
+
 // KeyType indicates whether a key passed to Evict is an engine key or a request key.
 type KeyType int
 
