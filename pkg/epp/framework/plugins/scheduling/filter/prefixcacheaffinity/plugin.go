@@ -329,7 +329,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				return endpoints
 			}
 			penalty := bestStickyTTFT - bestNonStickyTTFT
-			span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+			recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 			if penalty > p.config.MaxTTFTPenaltyMs {
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
 					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
@@ -350,7 +350,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
 			if stickyOk && nonStickyOk {
 				penalty := bestStickyTTFT - bestNonStickyTTFT
-				span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+				recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 				if penalty > p.config.MaxTTFTPenaltyMs {
 					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate break suppressed by maxColdKVCacheUsage",
 						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
@@ -460,6 +460,18 @@ func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 		}
 	}
 	return 0
+}
+
+// recordTTFTPenalty sets the penalty and the two estimates it is the difference of.
+func recordTTFTPenalty(span trace.Span, sticky, nonSticky, penalty float64) {
+	if !span.IsRecording() {
+		return
+	}
+	span.SetAttributes(
+		semconv.LLMDEPPFilterStickyTTFTMs(sticky),
+		semconv.LLMDEPPFilterNonStickyTTFTMs(nonSticky),
+		semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
+	)
 }
 
 // eligibleColdTargets returns non-sticky endpoints with KV cache usage below
