@@ -118,6 +118,40 @@ class ParseGoBenchMemTests(unittest.TestCase):
         self.assertEqual(allocs_entries[0]["name"], "BenchmarkReal")
         self.assertEqual(allocs_entries[0]["value"], 1.0)
 
+    def test_exclude_leaves_out_matching_benchmarks(self):
+        output = (
+            "pkg: github.com/llm-d/llm-d-router/pkg/kvcache\n"
+            "BenchmarkMatchBlockKeys/keys=3750/pods=96-4\t826\t1263685 ns/op\t32754 B/op\t225 allocs/op\n"
+            "BenchmarkMatchBlockKeysWithWriters-4\t460\t2536187 ns/op\t624028 B/op\t6401 allocs/op\n"
+        )
+        bytes_entries, allocs_entries = parser.parse_go_bench_mem(
+            output, exclude=["^BenchmarkMatchBlockKeysWithWriters$"]
+        )
+        self.assertEqual([e["name"] for e in bytes_entries], ["BenchmarkMatchBlockKeys/keys=3750/pods=96"])
+        self.assertEqual([e["name"] for e in allocs_entries], ["BenchmarkMatchBlockKeys/keys=3750/pods=96"])
+
+    def test_cli_exclude_may_be_given_more_than_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_path = tmp_dir / "bench-raw.txt"
+            bytes_path = tmp_dir / "bench-bytes.json"
+            allocs_path = tmp_dir / "bench-allocs.json"
+            raw_path.write_text(SAMPLE_OUTPUT)
+
+            with mock.patch("builtins.print"):
+                rc = parser.main([
+                    "--input", str(raw_path),
+                    "--bytes-output", str(bytes_path),
+                    "--allocs-output", str(allocs_path),
+                    "--exclude", "^BenchmarkRewriteModelName/",
+                    "--exclude", "^BenchmarkFlowController_FullPath$",
+                ])
+
+            self.assertEqual(rc, 0)
+            want = ["BenchmarkHandleRequestHeadersAndMutate/20headers (github.com/llm-d/llm-d-router/pkg/epp/handlers)"]
+            self.assertEqual([e["name"] for e in json.loads(bytes_path.read_text())], want)
+            self.assertEqual([e["name"] for e in json.loads(allocs_path.read_text())], want)
+
     def test_cli_writes_json_and_github_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
