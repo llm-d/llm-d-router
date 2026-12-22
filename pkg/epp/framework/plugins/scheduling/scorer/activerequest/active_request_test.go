@@ -17,6 +17,8 @@ limitations under the License.
 package activerequest
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -285,4 +287,28 @@ func inFlightRequests(t *testing.T, endpoint scheduling.Endpoint) int64 {
 	load, ok := val.(*attrconcurrency.InFlightLoad)
 	require.True(t, ok)
 	return load.Requests
+}
+
+func BenchmarkActiveRequestScorer_Score(b *testing.B) {
+	for _, n := range []int{5, 25, 100} {
+		b.Run(fmt.Sprintf("endpoints=%d", n), func(b *testing.B) {
+			ctx := context.Background()
+			scorer := NewActiveRequest(ctx, nil)
+			endpoints := make([]scheduling.Endpoint, n)
+			for i := range endpoints {
+				endpoints[i] = newTestEndpointWithLoad(fmt.Sprintf("pod-%d", i), int64(i%5))
+			}
+
+			scores := scorer.Score(ctx, nil, endpoints)
+			require.Len(b, scores, n)
+			for i, want := range []float64{1.0, 0.75, 0.5, 0.25, 0.0} {
+				require.InDelta(b, want, scores[endpoints[i]], 0.0001, "endpoint %d", i)
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = scorer.Score(ctx, nil, endpoints)
+			}
+		})
+	}
 }

@@ -18,6 +18,7 @@ package loadaware_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +177,38 @@ func TestLoadBasedScorerNeedsReportedQueue(t *testing.T) {
 			score, scored := got[endpoint]
 			if scored == tt.wantSkip || score != tt.wantScore {
 				t.Errorf("score = %v, scored = %v; want score %v, scored %v", score, scored, tt.wantScore, !tt.wantSkip)
+			}
+		})
+	}
+}
+
+func BenchmarkLoadAware_Score(b *testing.B) {
+	for _, n := range []int{5, 25, 100} {
+		b.Run(fmt.Sprintf("endpoints=%d", n), func(b *testing.B) {
+			ctx := context.Background()
+			scorer := loadaware.NewLoadAware(ctx, loadaware.QueueThresholdDefault)
+			endpoints := make([]scheduling.Endpoint, n)
+			for i := range endpoints {
+				endpoints[i] = scheduling.NewEndpoint(
+					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod-%d", i)}},
+					scraped(fwkdl.Metrics{WaitingQueueSize: i % 5 * 32}),
+					nil,
+				)
+			}
+
+			scores := scorer.Score(ctx, nil, endpoints)
+			if len(scores) != n {
+				b.Fatalf("scored %d endpoints, want %d", len(scores), n)
+			}
+			for i, want := range []float64{0.5, 0.375, 0.25, 0.125, 0} {
+				if got := scores[endpoints[i]]; got != want {
+					b.Fatalf("score of endpoint %d = %v, want %v", i, got, want)
+				}
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = scorer.Score(ctx, nil, endpoints)
 			}
 		})
 	}
