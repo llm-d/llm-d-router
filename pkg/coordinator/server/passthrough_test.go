@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -787,6 +788,40 @@ type passthroughRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f passthroughRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestPassthrough_BufferPoolAvoids32KBAllocPerRequest(t *testing.T) {
+	transport := passthroughRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
+			Request:    r,
+		}, nil
+	})
+	gwURL, err := url.Parse("http://gw")
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	get := func() {
+		rec := httptest.NewRecorder()
+		proxy := newPassthroughProxy(logr.Discard(), gwURL, transport, "req-1", http.MethodGet, "/v1/models", false)
+		proxy.ServeHTTP(rec, req)
+		require.Equal(t, `{"data":[]}`, rec.Body.String())
+	}
+	// Warm the pool before measuring.
+	get()
+
+	const requests = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range requests {
+		get()
+	}
+	runtime.ReadMemStats(&after)
+
+	allocBytesPerRequest := (after.TotalAlloc - before.TotalAlloc) / requests
+	require.Less(t, allocBytesPerRequest, uint64(frontendBufferSize),
+		"passthrough must not allocate a 32 KB copy buffer per request")
 }
 
 type syncWaitBody struct {
