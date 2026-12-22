@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -161,22 +162,30 @@ func (c *call) run() (*http.Response, error) {
 		c.closeReqBody()
 		return c.fail(err)
 	}
-	engineErr, readErr, err := c.awaitBody()
-	if err != nil {
-		return nil, err
-	}
-	if readErr != nil {
-		if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
-			return nil, c.timeoutError()
+	if segs, ok := reqcommon.SegmentedBody(c.req); ok {
+		if err := c.loadSegmentedBody(segs); err != nil {
+			c.sess.RecordError(err)
+			c.closeReqBody()
+			return c.fail(err)
 		}
-		if c.req.Context().Err() == nil {
-			c.sess.RecordError(readErr)
+	} else {
+		engineErr, readErr, err := c.awaitBody()
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("reading request body: %w", readErr)
-	}
-	if engineErr != nil {
-		c.sess.RecordError(engineErr)
-		return c.fail(engineErr)
+		if readErr != nil {
+			if errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
+				return nil, c.timeoutError()
+			}
+			if c.req.Context().Err() == nil {
+				c.sess.RecordError(readErr)
+			}
+			return nil, fmt.Errorf("reading request body: %w", readErr)
+		}
+		if engineErr != nil {
+			c.sess.RecordError(engineErr)
+			return c.fail(engineErr)
+		}
 	}
 
 	bodyCtx := c.callCtx
@@ -194,6 +203,33 @@ func (c *call) run() (*http.Response, error) {
 		return c.reply(decision.LocalReply), nil
 	}
 	return c.send(&decision)
+}
+
+// loadSegmentedBody takes an in-memory body from reqcommon.SetSegmentedBody
+// without reading it through awaitBody. It applies the size limit and reserves
+// the body length from the request body budget as readBody does, then uses a
+// single segment in place and joins multiple segments into one buffer.
+func (c *call) loadSegmentedBody(segs [][]byte) error {
+	c.bodyRead = true
+	total := reqcommon.SegmentsLen(segs)
+	if total > math.MaxInt {
+		return errcommon.Error{Code: errcommon.PayloadTooLarge, Msg: "request body too large"}
+	}
+	added, err := c.rt.engine.ReserveRequestBodyChunk(0, int(total))
+	if err != nil {
+		return err
+	}
+	c.reserved = added
+	if len(segs) == 1 {
+		c.body = segs[0]
+	} else if total > 0 {
+		c.body = make([]byte, 0, int(total))
+		for _, seg := range segs {
+			c.body = append(c.body, seg...)
+		}
+	}
+	c.closeReqBody()
+	return nil
 }
 
 // bodyRead is the result of readBody. engineErr is a limit the engine answers;
