@@ -205,7 +205,7 @@ func (s *P2PSyncer) applySnapshotV2(
 	for _, ev := range values {
 		s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now)
 	}
-	s.applyDeletesLocked(key, replica, byEndpoint, deleted)
+	s.applyDeletesLocked(key, replica, byEndpoint, deleted, now)
 	return true
 }
 

@@ -38,8 +38,13 @@ const (
 	maxSequencedWindowBytes  int64 = 16 << 20
 	sequencedElementOverhead int64 = 64
 	// maxSequencedPeerBytes prevents one peer from filling the total receive budget.
+	// At 502,048 charged bytes per window (32 prompts totaling 500,000 bytes plus
+	// 64 bytes per slot), 128 MiB holds 267 windows per peer.
 	maxSequencedPeerBytes int64 = 128 << 20
-	// maxSequencedTotalBytes caps cumulative sequenced receive storage across peers.
+	// maxSequencedTotalBytes caps cumulative sequenced receive storage across peers
+	// (2,138 windows at 502,048 bytes each, or 21 peers of 100 endpoints). A rejected
+	// epoch clears on a newer epoch or after the key's TTL, when the next marker
+	// ahead of the cursor requests repair from base.
 	maxSequencedTotalBytes int64 = 1 << 30
 )
 
@@ -60,10 +65,11 @@ func defaultSequencedLimits() sequencedLimits {
 }
 
 type sequencedState struct {
-	epoch    uint64
-	want     uint64
-	retryAt  time.Time
-	bytes    int64
+	epoch   uint64
+	want    uint64
+	retryAt time.Time
+	bytes   int64
+	// rejected blocks updates at epoch after limit rejection or peer delete until TTL expiry.
 	rejected bool
 }
 
@@ -127,7 +133,45 @@ func (s *P2PSyncer) applySequenceBatchV2(
 	} else if singleDirty != "" {
 		s.refreshAggregateLocked(key, singleDirty)
 	}
+	if len(repairs) > 1 || (len(repairs) == 1 && len(pages) > 1) {
+		repairs = finalizeRepairsLocked(byEndpoint, replica, repairs)
+	}
 	return true, repairs
+}
+
+func finalizeRepairsLocked(
+	byEndpoint map[string]map[string]*receivedValue,
+	replica string,
+	repairs []*v2pb.RepairRange,
+) []*v2pb.RepairRange {
+	var seen map[string]struct{}
+	if len(repairs) > 1 {
+		seen = make(map[string]struct{}, len(repairs))
+	}
+	out := repairs[:0]
+	for _, r := range repairs {
+		ep := r.GetEndpointId()
+		if seen != nil {
+			if _, dup := seen[ep]; dup {
+				continue
+			}
+			seen[ep] = struct{}{}
+		}
+		rv := byEndpoint[ep][replica]
+		if rv == nil || rv.seq == nil || rv.seq.rejected || rv.value == nil {
+			continue
+		}
+		cur := rv.value.(fwkdl.SequencedValue)
+		from := max(cur.SequenceTip(), cur.SequenceBase())
+		if rv.seq.want <= from {
+			continue
+		}
+		r.Epoch = rv.seq.epoch
+		r.From = from
+		out = append(out, r)
+	}
+	clear(repairs[len(out):])
+	return out
 }
 
 func (s *P2PSyncer) applySequencePageLocked(
@@ -215,6 +259,8 @@ func (s *P2PSyncer) applySequencePageLocked(
 	curBase, tip := cur.SequenceBase(), cur.SequenceTip()
 	from := max(tip, base)
 	if start > from {
+		// Gap pages discard their elements without decoding, so a newer epoch
+		// header transitions the window to an empty state at base like a marker.
 		changed := commitReplaced()
 		if base > curBase {
 			trimmed, err := cur.Advance(base, nil)
@@ -258,12 +304,8 @@ func (s *P2PSyncer) applySequencePageLocked(
 	if existing != nil && existing.seq != nil {
 		freedBytes = existing.seq.bytes
 	}
-	curBytes := int64(0)
-	if !replaced {
-		curBytes = rv.seq.bytes
-	}
-	estBytes, ok := s.estimateSequencedBytes(cur, curBase, tip, base, curBytes, suffix)
-	if !ok || !s.fitsSequencedLimitsLocked(replica, freedBytes, estBytes) {
+	minBytes, ok := minSequencedBytes(curBase, tip, base, suffix, s.seqLimits.window)
+	if !ok || !s.fitsSequencedLimitsLocked(replica, freedBytes, minBytes) {
 		return nil, reject()
 	}
 
@@ -297,26 +339,26 @@ func (s *P2PSyncer) applySequencePageLocked(
 	return nil, true
 }
 
-func (s *P2PSyncer) estimateSequencedBytes(
-	cur fwkdl.SequencedValue,
-	curBase, tip, base uint64,
-	curBytes int64,
-	suffix [][]byte,
-) (int64, bool) {
-	if s.seqLimits.window <= 0 {
+// minSequencedBytes computes a lower bound on the post-Advance window size so
+// Advance cannot allocate past the slot or byte cap, while still allowing
+// retractions in suffix to clear earlier prompts before measureSequencedLocked
+// enforces the exact retained limits.
+func minSequencedBytes(curBase, tip, base uint64, suffix [][]byte, limit int64) (int64, bool) {
+	if limit <= 0 {
 		return 0, false
 	}
-	var trimmed int64
-	if base > curBase {
-		trimEnd := min(base, tip)
-		for gen := curBase; gen < trimEnd; gen++ {
-			trimmed += sequencedElementOverhead + int64(cur.ElementSize(gen))
-		}
+	maxSlots := uint64(limit / sequencedElementOverhead)
+	var retained uint64
+	if start := max(curBase, base); tip > start {
+		retained = tip - start
 	}
-	total := max(curBytes-trimmed, 0)
+	if retained > maxSlots || uint64(len(suffix)) > maxSlots-retained {
+		return 0, false
+	}
+	total := int64(retained) * sequencedElementOverhead //#nosec G115 -- retained <= uint64(limit/sequencedElementOverhead)
 	for _, elem := range suffix {
 		entry := sequencedElementOverhead + int64(len(elem))
-		if entry > s.seqLimits.window-total {
+		if entry > limit-total {
 			return 0, false
 		}
 		total += entry
@@ -358,13 +400,7 @@ func (s *P2PSyncer) fitsSequencedLimitsLocked(replica string, freed, want int64)
 	return want <= s.seqLimits.total-totalAfter
 }
 
-func (s *P2PSyncer) rejectSequencedEpochLocked(
-	replica string,
-	rv *receivedValue,
-	key fwkdl.StateKey,
-	endpointID string,
-	now time.Time,
-) bool {
+func (s *P2PSyncer) clearSequencedEpochLocked(replica string, rv *receivedValue, now time.Time) bool {
 	hadValue := rv.value != nil
 	s.releaseSequencedBytesLocked(replica, rv)
 	rv.value = nil
@@ -372,6 +408,17 @@ func (s *P2PSyncer) rejectSequencedEpochLocked(
 	rv.seq.rejected = true
 	rv.seq.want = 0
 	rv.seq.retryAt = time.Time{}
+	return hadValue
+}
+
+func (s *P2PSyncer) rejectSequencedEpochLocked(
+	replica string,
+	rv *receivedValue,
+	key fwkdl.StateKey,
+	endpointID string,
+	now time.Time,
+) bool {
+	hadValue := s.clearSequencedEpochLocked(replica, rv, now)
 	s.seqLimitLog.Do(func() {
 		ctrl.LoggerFrom(s.ctx).Error(errSequencedWindowTooLarge, "p2p-syncer: dropped sequenced window",
 			"key", string(key), "endpoint", endpointID, "replica", replica, "epoch", rv.seq.epoch)
@@ -438,7 +485,8 @@ func sendRepairRequestsV2(
 				},
 			},
 		})
-		batch = batch[:0]
+		// Release batch so a retaining stream can inspect Ranges after Send returns.
+		batch = nil
 		reqSize = baseSize
 		return err
 	}

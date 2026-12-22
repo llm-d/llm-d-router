@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -526,6 +527,7 @@ func TestV2SequenceInvalidPagesAndDecodeErrors(t *testing.T) {
 		Start:      0,
 		Elements:   [][]byte{encodePrompt(1)},
 	}}, 1, t0)
+	wantBytes := s.seqTotalBytes
 
 	tests := []struct {
 		name string
@@ -556,6 +558,222 @@ func TestV2SequenceInvalidPagesAndDecodeErrors(t *testing.T) {
 	assert.Equal(t, uint64(2), seq.epoch)
 	assert.Equal(t, uint64(1), set.SequenceTip())
 	assert.Equal(t, [][]uint64{{1}}, set.Prompts)
+
+	_, _, hasOtherSnap := s.PeerSnapshot(h.spec(), "other")
+	assert.False(t, hasOtherSnap)
+	_, _, _, hasOther := storedPrefix(s, "other", "peer-1")
+	assert.False(t, hasOther)
+	s.recvMu.Lock()
+	assert.Equal(t, wantBytes, s.seqTotalBytes)
+	assert.Equal(t, wantBytes, s.seqPeerBytes["peer-1"])
+	assert.Empty(t, s.received["missing"])
+	s.recvMu.Unlock()
+}
+
+type retainingRepairStream struct {
+	grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]
+	msgs []*v2pb.SyncResponse
+}
+
+func (r *retainingRepairStream) Send(m *v2pb.SyncResponse) error {
+	r.msgs = append(r.msgs, m)
+	return nil
+}
+
+func TestV2SequenceRepairRequestsUseDisjointSlices(t *testing.T) {
+	stream := &retainingRepairStream{}
+	a := &v2pb.RepairRange{EndpointId: strings.Repeat("a", 600), Epoch: 1}
+	b := &v2pb.RepairRange{EndpointId: strings.Repeat("b", 600), Epoch: 1}
+	require.NoError(t, sendRepairRequestsV2(stream, string(testPrefixStateKey), []*v2pb.RepairRange{a, b}, minV2FrameBytes))
+	require.Len(t, stream.msgs, 2)
+	assert.Empty(t, cmp.Diff([]*v2pb.RepairRange{a}, stream.msgs[0].GetRepair().GetRanges(), protocmp.Transform()))
+	assert.Empty(t, cmp.Diff([]*v2pb.RepairRange{b}, stream.msgs[1].GetRepair().GetRanges(), protocmp.Transform()))
+}
+
+func TestV2SequenceDeleteTombstoneBlocksDelayedEpoch(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, 200*time.Millisecond, 50*time.Millisecond)
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+	t0 := time.Unix(100, 0)
+
+	apply := func(epoch, v uint64, at time.Time) {
+		active, _ := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+			EndpointId: testEndpointID, Epoch: epoch, Elements: [][]byte{encodePrompt(v)},
+		}}, 1, at)
+		require.True(t, active)
+	}
+	readPrompts := func() [][]uint64 {
+		snap, _, ok := s.PeerSnapshot(h.spec(), testEndpointID)
+		require.True(t, ok)
+		return snap.(*attrprefix.PrefixHashSet).Prompts
+	}
+
+	apply(7, 42, t0)
+	require.Equal(t, [][]uint64{{42}}, readPrompts())
+
+	tDel := t0.Add(10 * time.Millisecond)
+	require.True(t, s.applySnapshotV2(testPrefixStateKey, "peer-1", "pod-1", nil, []string{testEndpointID}, 1, tDel))
+	assert.Empty(t, readPrompts())
+	assert.Zero(t, s.seqTotalBytes)
+
+	// Delayed page and duplicate delete must neither restore epoch 7 nor extend tombstone expiry.
+	apply(7, 42, tDel.Add(50*time.Millisecond))
+	assert.Empty(t, readPrompts())
+	require.True(t, s.applySnapshotV2(testPrefixStateKey, "peer-1", "pod-1", nil, []string{testEndpointID}, 1, tDel.Add(150*time.Millisecond)))
+	_, seq, recvAt, ok := storedPrefix(s, testEndpointID, "peer-1")
+	require.True(t, ok)
+	assert.True(t, seq.rejected)
+	assert.True(t, recvAt.Equal(tDel))
+
+	// Expiry clears the tombstone without bumping another live peer's aggregate version.
+	s.applySequenceBatchV2(testPrefixStateKey, "peer-2", "pod-2", []*v2pb.SequencePage{{
+		EndpointId: testEndpointID, Epoch: 1, Elements: [][]byte{encodePrompt(99)},
+	}}, 2, tDel.Add(180*time.Millisecond))
+	_, verBefore, _ := s.PeerSnapshot(h.spec(), testEndpointID)
+	s.expire(tDel.Add(201 * time.Millisecond))
+	_, _, _, exists := storedPrefix(s, testEndpointID, "peer-1")
+	assert.False(t, exists)
+	_, verAfter, _ := s.PeerSnapshot(h.spec(), testEndpointID)
+	assert.Equal(t, verBefore, verAfter)
+
+	// A newer epoch immediately supersedes a live delete tombstone.
+	apply(7, 42, tDel.Add(210*time.Millisecond))
+	require.True(t, s.applySnapshotV2(testPrefixStateKey, "peer-1", "pod-1", nil, []string{testEndpointID}, 1, tDel.Add(220*time.Millisecond)))
+	apply(8, 77, tDel.Add(230*time.Millisecond))
+	apply(7, 42, tDel.Add(240*time.Millisecond))
+	set, seq, _, ok := storedPrefix(s, testEndpointID, "peer-1")
+	require.True(t, ok)
+	assert.Equal(t, uint64(8), seq.epoch)
+	assert.Equal(t, [][]uint64{{77}}, set.Prompts)
+}
+
+func TestV2SequenceRetractionAtWindowLimitAccepted(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+	t0 := time.Unix(100, 0)
+
+	payload := make([]byte, (1<<20)-sequencedElementOverhead)
+	for i := range 16 {
+		payload[0] = byte(i)
+		active, repairs := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+			EndpointId: testEndpointID, Epoch: 1, Start: uint64(i), Elements: [][]byte{append([]byte(nil), payload...)},
+		}}, 1, t0)
+		require.True(t, active)
+		require.Empty(t, repairs)
+	}
+	_, seq, _, ok := storedPrefix(s, testEndpointID, "peer-1")
+	require.True(t, ok)
+	require.Equal(t, maxSequencedWindowBytes, seq.bytes)
+
+	retract := encodeRetract(1)
+	active, repairs := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+		EndpointId: testEndpointID, Epoch: 1, Start: 16, Elements: [][]byte{retract},
+	}}, 1, t0.Add(time.Millisecond))
+	require.True(t, active)
+	require.Empty(t, repairs)
+
+	set, seqAfter, _, ok := storedPrefix(s, testEndpointID, "peer-1")
+	require.True(t, ok)
+	require.NotNil(t, set)
+	assert.False(t, seqAfter.rejected)
+	wantBytes := 15*(1<<20) + sequencedElementOverhead + (sequencedElementOverhead + int64(len(retract)))
+	assert.Equal(t, wantBytes, seqAfter.bytes)
+	assert.Equal(t, wantBytes, s.seqTotalBytes)
+
+	// A non-retraction payload pushing retained bytes past 16 MiB still rejects the epoch.
+	s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+		EndpointId: testEndpointID, Epoch: 1, Start: 17, Elements: [][]byte{payload},
+	}}, 1, t0.Add(2*time.Millisecond))
+	_, seqRejected, _, ok := storedPrefix(s, testEndpointID, "peer-1")
+	require.True(t, ok)
+	assert.True(t, seqRejected.rejected)
+	assert.Zero(t, s.seqTotalBytes)
+}
+
+func TestV2SequenceBatchFinalizesRepairs(t *testing.T) {
+	tests := []struct {
+		name   string
+		limit  int64
+		pages  []*v2pb.SequencePage
+		repair []*v2pb.RepairRange
+	}{
+		{
+			name: "moving_gap",
+			pages: []*v2pb.SequencePage{
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 4},
+				{EndpointId: testEndpointID, Epoch: 1, Base: 5, Start: 9},
+			},
+			repair: []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1, From: 5}},
+		},
+		{
+			name: "closed_gap",
+			pages: []*v2pb.SequencePage{
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 2},
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(11), encodePrompt(12)}},
+			},
+		},
+		{
+			name: "partial_fill",
+			pages: []*v2pb.SequencePage{
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 4},
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(1), encodePrompt(2)}},
+			},
+			repair: []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1, From: 2}},
+		},
+		{
+			name: "superseded_by_newer_epoch",
+			pages: []*v2pb.SequencePage{
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 4},
+				{EndpointId: testEndpointID, Epoch: 2, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(9)}},
+			},
+		},
+		{
+			name:  "dropped_on_limit_rejection",
+			limit: sequencedElementOverhead + 8,
+			pages: []*v2pb.SequencePage{
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 4},
+				{EndpointId: testEndpointID, Epoch: 1, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(1), encodePrompt(2)}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+			if tt.limit > 0 {
+				s.seqLimits.window = tt.limit
+			}
+			registerPrefixEndpoints(t, s, h, testEndpointID)
+			active, got := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", tt.pages, 1, time.Unix(10, 0))
+			require.True(t, active)
+			if len(tt.repair) == 0 {
+				assert.Empty(t, got)
+				return
+			}
+			assert.Empty(t, cmp.Diff(tt.repair, got, protocmp.Transform()))
+		})
+	}
+}
+
+func TestV2SequenceNewerEpochGapTransitionsOnHeader(t *testing.T) {
+	s, h := newSequenceTestSyncer(t, time.Second, 100*time.Millisecond)
+	registerPrefixEndpoints(t, s, h, testEndpointID)
+	t0 := time.Unix(100, 0)
+
+	s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+		EndpointId: testEndpointID, Epoch: 7, Base: 0, Start: 0, Elements: [][]byte{encodePrompt(42)},
+	}}, 1, t0)
+
+	active, repairs := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+		EndpointId: testEndpointID, Epoch: 8, Base: 0, Start: 1, Elements: [][]byte{{1, 2, 3}},
+	}}, 1, t0.Add(time.Millisecond))
+	require.True(t, active)
+	assert.Empty(t, cmp.Diff([]*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 8, From: 0}}, repairs, protocmp.Transform()))
+	set, seq, _, ok := storedPrefix(s, testEndpointID, "peer-1")
+	require.True(t, ok)
+	assert.Equal(t, uint64(8), seq.epoch)
+	assert.Empty(t, set.Prompts)
+	snap, _, hasSnap := s.PeerSnapshot(h.spec(), testEndpointID)
+	require.True(t, hasSnap)
+	assert.Empty(t, snap.(*attrprefix.PrefixHashSet).Prompts)
 }
 
 func TestV2SequenceRetractions(t *testing.T) {

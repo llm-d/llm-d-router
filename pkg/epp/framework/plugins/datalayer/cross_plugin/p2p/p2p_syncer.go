@@ -805,7 +805,7 @@ func (s *P2PSyncer) applyEnvelope(key fwkdl.StateKey, env envelope, streamSeq ui
 	for endpointID, raw := range env.Values {
 		s.applyValueLocked(key, env.Replica, ks, byEndpoint, endpointID, raw, now)
 	}
-	s.applyDeletesLocked(key, env.Replica, byEndpoint, env.Deleted)
+	s.applyDeletesLocked(key, env.Replica, byEndpoint, env.Deleted, now)
 	return true, registered
 }
 
@@ -947,20 +947,32 @@ func (s *P2PSyncer) applyValueLocked(
 	s.refreshAggregateLocked(key, endpointID)
 }
 
-func (s *P2PSyncer) applyDeletesLocked(key fwkdl.StateKey, replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string) {
+func (s *P2PSyncer) applyDeletesLocked(key fwkdl.StateKey, replica string, byEndpoint map[string]map[string]*receivedValue, deleted []string, now time.Time) {
 	for _, endpointID := range deleted {
-		if byReplica, ok := byEndpoint[endpointID]; ok {
-			rv, had := byReplica[replica]
-			if !had {
+		byReplica, ok := byEndpoint[endpointID]
+		if !ok {
+			continue
+		}
+		rv, had := byReplica[replica]
+		if !had {
+			continue
+		}
+		if rv.seq != nil {
+			// Retain the deleted epoch until TTL expiry so delayed pages from
+			// that epoch cannot restore removed state before a newer epoch.
+			if rv.seq.rejected {
 				continue
 			}
-			s.releaseSequencedBytesLocked(replica, rv)
-			delete(byReplica, replica)
-			if len(byReplica) == 0 {
-				delete(byEndpoint, endpointID)
+			if s.clearSequencedEpochLocked(replica, rv, now) {
+				s.refreshAggregateLocked(key, endpointID)
 			}
-			s.refreshAggregateLocked(key, endpointID)
+			continue
 		}
+		delete(byReplica, replica)
+		if len(byReplica) == 0 {
+			delete(byEndpoint, endpointID)
+		}
+		s.refreshAggregateLocked(key, endpointID)
 	}
 }
 
@@ -1028,9 +1040,11 @@ func (s *P2PSyncer) expire(now time.Time) {
 				age := now.Sub(rv.receivedAt)
 				if age > ttl {
 					s.releaseSequencedBytesLocked(replica, rv)
+					if rv.value != nil {
+						expired = true
+					}
 					delete(byReplica, replica)
-					expired = true
-				} else if age > s.stateTTL {
+				} else if age > s.stateTTL && rv.value != nil {
 					retained[replica] = struct{}{}
 				}
 			}
