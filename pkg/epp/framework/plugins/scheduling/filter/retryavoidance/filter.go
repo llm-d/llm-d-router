@@ -39,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -326,17 +327,60 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 		return
 	}
 	reason, failed := f.classifyFailure(response)
-	// A disaggregated decode endpoint relays failures from other stages.
-	if !failed || disaggregated(request.SchedulingResult) {
+	if !failed {
 		return
 	}
 	key := f.resolveKey(ctx, request)
 	if key == "" {
 		return
 	}
-	if ref, ok := servedEndpoint(request.SchedulingResult, response.ReqMetadata); ok {
+	if ref, ok := failedEndpoint(request, response); ok {
 		f.recordFailure(ctx, key, ref, reason)
 	}
+}
+
+// failedEndpoint returns the endpoint that ran the failed stage. A
+// disaggregated decode endpoint relays failures from every stage, so there the
+// response's x-llm-d-failed-stage names the stage, as endpoint-health-filter
+// reads it. A disaggregated failure without the marker, from a sidecar that
+// predates it, and an encode failure are charged to no endpoint.
+func failedEndpoint(request *fwksched.InferenceRequest, response *fwkrh.Response) (endpointRef, bool) {
+	result := request.SchedulingResult
+	if !disaggregated(result) {
+		return servedEndpoint(result, response.ReqMetadata)
+	}
+	switch response.Headers[routing.FailedStageHeader] {
+	case routing.StagePrefill:
+		return prefillEndpoint(request)
+	case routing.StageDecode, routing.StageNone, routing.StageNonePrefilled:
+		return servedEndpoint(result, response.ReqMetadata)
+	}
+	return endpointRef{}, false
+}
+
+// prefillEndpoint returns the prefill endpoint at the address the request's
+// prefill header names. Data-parallel ranks share an address, so a match on
+// more than one endpoint names none.
+func prefillEndpoint(request *fwksched.InferenceRequest) (endpointRef, bool) {
+	host, port, err := net.SplitHostPort(request.Headers[routing.PrefillEndpointHeader])
+	if err != nil {
+		return endpointRef{}, false
+	}
+	result := request.SchedulingResult
+	var match endpointRef
+	found := 0
+	for name, profile := range result.ProfileResults {
+		if name == result.PrimaryProfileName || profile == nil {
+			continue
+		}
+		for _, endpoint := range profile.TargetEndpoints {
+			if ref, ok := refOf(endpoint.GetMetadata()); ok && ref.ip == host && ref.port == port {
+				match = ref
+				found++
+			}
+		}
+	}
+	return match, found == 1
 }
 
 func (f *RetryAvoidanceFilter) classifyFailure(response *fwkrh.Response) (string, bool) {

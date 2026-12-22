@@ -81,7 +81,7 @@ The health filter removes a failing endpoint for every request once it has enoug
 
 ## Disaggregated requests
 
-An attempt that ran disaggregated prefill or encode in the same scheduling result is not recorded: the decode endpoint relays every stage's outcome, so its failure does not say which endpoint failed. When a coordinator schedules each stage as a separate request, each stage is an attempt of its own and is recorded against the endpoint that served it.
+When an attempt ran disaggregated prefill or encode in the same scheduling result, the decode endpoint relays every stage's outcome, so the filter reads the stage from the response's `x-llm-d-failed-stage` header, as `endpoint-health-filter` does: a `prefill` failure is recorded against the prefill endpoint the request's prefill header names, and a `decode`, `none` or `none-prefilled` failure against the decode endpoint. A failure without the header, from a sidecar that predates it, and an `encode` failure are not recorded. When a coordinator schedules each stage as a separate request, each stage is an attempt of its own and is recorded against the endpoint that served it.
 
 ## Multiple EPP replicas
 
