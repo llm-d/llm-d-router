@@ -113,16 +113,16 @@ func ToVLLMPriority(priority int) int32 {
 	return -int32(priority) //#nosec G115 -- range checked above
 }
 
-// EngineAgnosticPriorityRewriter delegates to RewritePriority and warns at most
+// LabelBasedPriorityRewriter delegates to RewritePriority and warns at most
 // once per parser instance when propagating priority to an endpoint without
 // llm-d.ai/engine-type and ctx.Logger has a configured sink.
-type EngineAgnosticPriorityRewriter struct {
+type LabelBasedPriorityRewriter struct {
 	warnedMissingEngineType atomic.Bool
 }
 
 // RewritePriority delegates to RewritePriority and emits a once-per-instance
 // warning when propagating priority without an engine-type label.
-func (r *EngineAgnosticPriorityRewriter) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
+func (r *LabelBasedPriorityRewriter) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
 	rewritten, mutated, err := RewritePriority(ctx, payload, priority)
 	if err != nil || !mutated {
 		return rewritten, mutated, err

@@ -26,6 +26,7 @@ import (
 	"mime/multipart"
 	"net/textproto"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,14 +122,15 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 	sglangCtx := fwkrh.PriorityRewriteContext{TargetEndpoint: &fwkdl.EndpointMetadata{
 		Labels: map[string]string{fwkplugins.EngineTypeLabelKey: "sglang"},
 	}}
-	tests := []struct {
+	type testCase struct {
 		name        string
 		ctx         fwkrh.PriorityRewriteContext
 		priority    int
 		want        map[string]any
 		wantMutated bool
 		payload     request.MarshalablePayload
-	}{
+	}
+	tests := []testCase{
 		{
 			name:        "strips client priority and writes resolved priority",
 			priority:    2,
@@ -180,14 +182,6 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 			wantMutated: true,
 		},
 		{
-			name:        "clamps_max_int_for_vllm",
-			priority:    math.MaxInt,
-			payload:     request.PayloadMap{"model": "test"},
-			ctx:         vllmCtx,
-			want:        map[string]any{"model": "test", "priority": math.MinInt32},
-			wantMutated: true,
-		},
-		{
 			name:        "vllm_zero_omitted_is_noop",
 			priority:    0,
 			payload:     request.PayloadMap{"model": "test"},
@@ -211,6 +205,16 @@ func TestOpenAIParser_RewritePriority(t *testing.T) {
 			want:        map[string]any{"model": "test", "priority": 0},
 			wantMutated: true,
 		},
+	}
+	if strconv.IntSize == 64 {
+		tests = append(tests, testCase{
+			name:        "clamps_max_int_for_vllm",
+			priority:    math.MaxInt,
+			payload:     request.PayloadMap{"model": "test"},
+			ctx:         vllmCtx,
+			want:        map[string]any{"model": "test", "priority": math.MinInt32},
+			wantMutated: true,
+		})
 	}
 
 	for _, tt := range tests {

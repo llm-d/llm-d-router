@@ -62,7 +62,7 @@ func TestDirector_PriorityRewrite(t *testing.T) {
 		{name: "openai_decisions_no_warning", parser: openai.NewOpenAIParser(), path: "/v1/" + fwkrequest.DecisionsPathSuffix, body: decisions, propagate: true},
 		{name: "vllmhttp_unlabeled_no_warning", parser: vllmhttp.NewVllmHTTPParser(), path: reqcommon.PathVLLMGenerate, body: vllmGenWithPrio, propagate: true, wantMutated: true},
 		{name: "vllmhttp_priority_zero_omitted_noop", parser: vllmhttp.NewVllmHTTPParser(), path: reqcommon.PathVLLMGenerate, body: vllmGen, propagate: true},
-		{name: "sglanghttp_unlabeled_no_warning", parser: sglanghttp.NewSGLangHTTPParser(), path: "/generate", body: sglangGen, propagate: true, wantMutated: true},
+		{name: "sglanghttp_unlabeled_no_warning", parser: sglanghttp.NewSGLangHTTPParser(), path: reqcommon.PathSGLangGenerate, body: sglangGen, propagate: true, wantMutated: true},
 		{name: "propagate_disabled_keeps_headers", parser: openai.NewOpenAIParser(), path: reqcommon.PathChatCompletions, body: chat},
 	}
 
@@ -90,6 +90,9 @@ func TestDirector_PriorityRewrite(t *testing.T) {
 				_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
 				require.NoError(t, err)
 				require.Equal(t, tt.wantMutated, parsed.Body.Mutated)
+				if tt.wantMutated {
+					require.Equal(t, 0, parsed.Body.Payload.(fwkrequest.PayloadMap)[reqcommon.FieldPriority])
+				}
 				for _, h := range []string{requtil.VllmPriorityHeader, requtil.SGLangOverridePriorityHeader} {
 					_, present := reqCtx.Request.Headers[h]
 					require.Equal(t, !tt.propagate, present, "header %s", h)

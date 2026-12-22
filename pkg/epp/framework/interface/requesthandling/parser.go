@@ -85,7 +85,7 @@ type PriorityRewriteContext struct {
 	TargetEndpoint *fwkdl.EndpointMetadata
 	// RequestPath is the request path without its query string.
 	RequestPath string
-	// Logger optionally receives once-per-instance warnings from engine-agnostic
+	// Logger optionally receives once-per-instance warnings from label-based
 	// priority rewriters.
 	Logger logr.Logger
 }

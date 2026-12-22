@@ -46,7 +46,7 @@ var (
 
 type SystemOneParser struct {
 	typedName        fwkplugin.TypedName
-	priorityRewriter parsers.EngineAgnosticPriorityRewriter
+	priorityRewriter parsers.LabelBasedPriorityRewriter
 }
 
 func NewSystemOneParser() *SystemOneParser {
@@ -116,7 +116,7 @@ func (p *SystemOneParser) RewriteModelName(payload request.MarshalablePayload, m
 	return m, nil
 }
 
-// RewritePriority delegates to parsers.EngineAgnosticPriorityRewriter; the request declares a top-level priority.
+// RewritePriority delegates to parsers.LabelBasedPriorityRewriter; the request declares a top-level priority.
 func (p *SystemOneParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload request.MarshalablePayload, priority int) (request.MarshalablePayload, bool, error) {
 	return p.priorityRewriter.RewritePriority(ctx, payload, priority)
 }
